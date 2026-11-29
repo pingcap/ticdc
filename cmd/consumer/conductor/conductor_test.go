@@ -16,7 +16,6 @@ package conductor
 
 import (
 	"context"
-	"maps"
 	"net/url"
 	"sync"
 	"sync/atomic"
@@ -130,7 +129,7 @@ func TestConductorPositionsNonMonotonicIdleAndBoundedMemory(t *testing.T) {
 	}})
 
 	confirm := func(checkpoint uint64) {
-		c.ackPositions(t.Context(), checkpoint, maps.Clone(c.positions))
+		c.ackPositions(t.Context(), checkpoint)
 	}
 
 	// At checkpoint 200, Partition 0 must NOT skip past through=500 to ack offset 2.
@@ -299,11 +298,12 @@ func TestConductorEffectiveWatermarkPendingDecode(t *testing.T) {
 	row1, ok := dml1.GetNextRow()
 	require.True(t, ok)
 	require.NoError(t, enc.AppendRowChangedEvent(t.Context(), "topic", &event.RowEvent{
-		TableInfo:      dml1.TableInfo,
-		CommitTs:       200,
-		Event:          row1,
-		ColumnSelector: columnselector.NewDefaultColumnSelector(),
-		Callback:       func() {},
+		PhysicalTableID: dml1.PhysicalTableID,
+		TableInfo:       dml1.TableInfo,
+		CommitTs:        200,
+		Event:           row1,
+		ColumnSelector:  columnselector.NewDefaultColumnSelector(),
+		Callback:        func() {},
 	}))
 	dmlMsgs := enc.Build()
 	require.Len(t, dmlMsgs, 1)
@@ -349,18 +349,9 @@ func TestConductorEffectiveWatermarkPendingDecode(t *testing.T) {
 			mu.Unlock()
 		}
 	}
-	newDML := func(commitTs uint64, label string) *event.DMLEvent {
-		dml := &event.DMLEvent{
-			PhysicalTableID: bootDDL.TableInfo.TableName.TableID,
-			CommitTs:        commitTs,
-			TableInfo:       bootDDL.TableInfo,
-			Rows:            chunk.NewChunkWithCapacity(nil, 0),
-			RowTypes:        []common.RowType{common.RowTypeInsert},
-			Length:          1,
-		}
-		dml.AddPostFlushFunc(record(label))
-		return dml
-	}
+	dml250 := helper.DML2Event("test", "t1", "insert into test.t1 values (2, 20)")
+	dml250.CommitTs = 250
+	dml250.AddPostFlushFunc(record("t1:dml@250"))
 
 	// Pending Simple DML at CommitTs=200 must cap effectiveW at 199 even when W=300.
 	require.NoError(t, group.Add(t.Context(), []*source.Payload{
@@ -387,7 +378,7 @@ func TestConductorEffectiveWatermarkPendingDecode(t *testing.T) {
 		Payload: &source.Payload{Partition: 0, Offset: 2},
 		Events: []event.Event{
 			ddl220,
-			newDML(250, "t1:dml@250"),
+			dml250,
 			&event.ResolvedEvent{ResolvedTs: 300},
 		},
 	})
@@ -826,4 +817,120 @@ func TestConductorSimpleCrossPartitionWakeupAndPrePostSchema(t *testing.T) {
 	}
 	require.NoError(t, c.flush(t.Context(), w))
 	require.Equal(t, uint64(250), w.Checkpoint())
+}
+
+func TestConductorDDLWakesAllMultipleTableInfos(t *testing.T) {
+	helper := event.NewEventTestHelper(t)
+	defer helper.Close()
+
+	d1 := helper.DDL2Event("create table test.t1(id int primary key, v int)")
+	d2 := helper.DDL2Event("create table test.t2(id int primary key, v int)")
+	d3 := helper.DDL2Event("create table test.t3(id int primary key, v int)")
+	d3.TableInfo.UpdateTS = 300
+	d3DML := helper.DML2Event("test", "t3", "insert into test.t3 values (1, 10)")
+
+	cfg := codecCommon.NewConfig(config.ProtocolSimple)
+	enc, err := simple.NewEncoder(cfg, nil)
+	require.NoError(t, err)
+	row, ok := d3DML.GetNextRow()
+	require.True(t, ok)
+	require.NoError(t, enc.AppendRowChangedEvent(t.Context(), "topic", &event.RowEvent{
+		TableInfo:      d3.TableInfo,
+		CommitTs:       310,
+		Event:          row,
+		ColumnSelector: columnselector.NewDefaultColumnSelector(),
+		Callback:       func() {},
+	}))
+	msgs := enc.Build()
+
+	upstreamURI, err := url.Parse("kafka://127.0.0.1:9092/topic")
+	require.NoError(t, err)
+	group := decode.NewGroup(t.Context(), decode.Options{
+		CodecConfig:   cfg,
+		ReplicaConfig: config.GetDefaultReplicaConfig(),
+		UpstreamURI:   upstreamURI,
+	})
+	runCtx, cancel := context.WithCancel(t.Context())
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- group.Run(runCtx)
+	}()
+	defer func() {
+		cancel()
+		require.ErrorIs(t, <-runDone, context.Canceled)
+		group.Close()
+	}()
+
+	c := New(&stubReader{partitions: 1}, group.Schemas(), group)
+	require.NoError(t, group.Add(t.Context(), []*source.Payload{{Partition: 0, Offset: 1, Value: msgs[0].Value}}))
+	f := <-group.Output()
+	require.NoError(t, f.Ready(t.Context()))
+	c.acceptFuture(f)
+	require.Equal(t, 1, c.waitingCount)
+	require.Equal(t, uint64(310), c.minWaitingTs)
+
+	// DDL carries three tables; the 3rd table in MultipleTableInfos must still wake t3's waiting DML.
+	c.accept(&event.DDLEvent{
+		FinishedTs:         300,
+		SchemaName:         "test",
+		TableName:          "t1",
+		Query:              "DROP TABLE test.t1, test.t2, test.t3",
+		TableInfo:          d1.TableInfo,
+		MultipleTableInfos: []*common.TableInfo{d1.TableInfo, d2.TableInfo, d3.TableInfo},
+	}, &source.Payload{Partition: 0, Offset: 2})
+
+	require.Empty(t, c.waiting)
+	require.Zero(t, c.waitingCount)
+	require.Zero(t, c.minWaitingTs)
+	c.advanceWatermark(400, 0)
+	require.Equal(t, uint64(400), c.effectiveWatermark())
+}
+
+func TestConductorMemoryBoundsForPositionsAndQueues(t *testing.T) {
+	c := New(&stubReader{partitions: 1}, codecCommon.NewTableInfoProvider(), nil)
+
+	// Consecutive positions sharing the same through coalesce onto the latest Ack.
+	var lastAcked int
+	for i := 1; i <= 5; i++ {
+		idx := i
+		c.recordPosition(200, &source.Payload{
+			Partition: 0,
+			Ack:       func(context.Context) error { lastAcked = idx; return nil },
+		})
+	}
+	require.Len(t, c.positions[0], 1)
+
+	// Once through <= checkpoint, recordPosition must not overwrite the ack slot in flight.
+	c.observeCheckpoint(200)
+	c.recordPosition(200, &source.Payload{
+		Partition: 0,
+		Ack:       func(context.Context) error { lastAcked = 99; return nil },
+	})
+	require.Len(t, c.positions[0], 2)
+	c.ackPositions(t.Context(), 200)
+	require.Equal(t, 99, lastAcked)
+
+	// dropPositions shrinks oversized slice when len*4 < cap.
+	c.positions[0] = make([]sourcePosition, 200, 2048)
+	c.dropPositions(0, 100)
+	require.Len(t, c.positions[0], 100)
+	require.Less(t, cap(c.positions[0]), 512)
+
+	// popDDL releases backing array when empty.
+	c.queueDDL(&event.DDLEvent{FinishedTs: 10, Query: "CREATE DATABASE d1"})
+	_ = c.popDDL()
+	require.Nil(t, c.pendingDDL)
+
+	// popDML compacts tableQueue.rows after draining a spike without reaching 0.
+	const totalRows = 1200
+	for i := range totalRows {
+		c.queueDML(&event.DMLEvent{PhysicalTableID: 7, CommitTs: uint64(100 + i)})
+	}
+	q := c.pendingDML[7]
+	require.GreaterOrEqual(t, cap(q.rows), totalRows)
+	for i := range 1050 {
+		c.popDML(&event.DMLEvent{PhysicalTableID: 7, CommitTs: uint64(100 + i)})
+	}
+	require.Equal(t, 150, len(q.rows))
+	require.Less(t, cap(q.rows), 512)
 }

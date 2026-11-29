@@ -436,3 +436,27 @@ func TestWriterAddDMLMergeBoundaries(t *testing.T) {
 	require.NotNil(t, w.pendingDML[0].Rows)
 	require.Equal(t, 1, w.pendingDML[0].Rows.NumRows())
 }
+
+func TestWriterReleasesLargePendingDMLAndMutations(t *testing.T) {
+	w := &Writer{
+		mutations: make(map[mutationKey]bool),
+		ddlWrites: make(map[ddl.Key]bool),
+	}
+
+	const count = 4100
+	items := make([]*event.DMLEvent, count)
+	for i := range count {
+		items[i] = &event.DMLEvent{PhysicalTableID: 1}
+		w.mutations[mutationKey{tableID: 1, commitTs: uint64(100 + i)}] = true
+	}
+	w.mutationsLarge = true
+	w.pendingDML = items
+
+	w.removeDML(items)
+	require.Nil(t, w.pendingDML)
+
+	w.Advance(10000, 0)
+	w.advanceCheckpoint()
+	require.Empty(t, w.mutations)
+	require.False(t, w.mutationsLarge)
+}

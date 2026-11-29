@@ -20,7 +20,6 @@ import (
 	"cmp"
 	"container/heap"
 	"context"
-	"maps"
 	"math"
 	"slices"
 	"sort"
@@ -162,9 +161,7 @@ func (c *Conductor) run(ctx context.Context, tasks <-chan *decode.Future, w *wri
 			if err := future.Ready(ctx); err != nil {
 				return err
 			}
-			if future.Payload != nil {
-				inBytes += int64(len(future.Payload.Key) + len(future.Payload.Value))
-			}
+			inBytes += future.Bytes
 
 			marker := c.acceptFuture(future)
 
@@ -333,8 +330,8 @@ func (c *Conductor) accept(e event.Event, payload *source.Payload) uint64 {
 		c.advanceWatermark(e.ResolvedTs, payload.Partition)
 	case *event.DDLEvent:
 		c.wakeWaiting(e.TableInfo)
-		if len(e.MultipleTableInfos) > 1 {
-			c.wakeWaiting(e.MultipleTableInfos[1])
+		for _, info := range e.MultipleTableInfos {
+			c.wakeWaiting(info)
 		}
 		if e.IsBootstrap || e.Query == "" {
 			return 0
@@ -363,12 +360,18 @@ func (c *Conductor) recordPosition(marker uint64, payload *source.Payload) {
 	}
 
 	c.positionsMu.Lock()
+	pending := c.positions[payload.Partition]
 	through := marker
-	if pending := c.positions[payload.Partition]; len(pending) != 0 {
-		through = max(through, pending[len(pending)-1].through)
+	if n := len(pending); n != 0 {
+		if through <= pending[n-1].through && (c.checkpoint == 0 || pending[n-1].through > c.checkpoint) {
+			pending[n-1].ack = payload.Ack
+			c.positionsMu.Unlock()
+			notifyConfirmation(c.confirmable)
+			return
+		}
+		through = max(through, pending[n-1].through)
 	}
-	c.positions[payload.Partition] = append(c.positions[payload.Partition],
-		sourcePosition{through: through, ack: payload.Ack})
+	c.positions[payload.Partition] = append(pending, sourcePosition{through: through, ack: payload.Ack})
 	c.positionsMu.Unlock()
 
 	notifyConfirmation(c.confirmable)
@@ -378,6 +381,7 @@ func (c *Conductor) recordPosition(marker uint64, payload *source.Payload) {
 type tableQueue struct {
 	tableID int64
 	rows    []*event.DMLEvent
+	dropped int
 	// heapIndex records the index in readyHeap, or -1 when blocked behind pendingDDL.
 	heapIndex int
 }
@@ -571,6 +575,7 @@ func (c *Conductor) popDML(row *event.DMLEvent) {
 	q := c.pendingDML[row.PhysicalTableID]
 	q.rows[0] = nil
 	q.rows = q.rows[1:]
+	q.dropped++
 
 	if len(q.rows) == 0 {
 		if q.heapIndex >= 0 {
@@ -578,6 +583,10 @@ func (c *Conductor) popDML(row *event.DMLEvent) {
 		}
 		delete(c.pendingDML, q.tableID)
 		return
+	}
+	if q.dropped >= 1024 && q.dropped >= len(q.rows) {
+		q.rows = slices.Clone(q.rows)
+		q.dropped = 0
 	}
 
 	c.syncTable(q)
@@ -587,6 +596,9 @@ func (c *Conductor) popDDL() *event.DDLEvent {
 	head := c.pendingDDL[0]
 	c.pendingDDL[0] = nil
 	c.pendingDDL = c.pendingDDL[1:]
+	if len(c.pendingDDL) == 0 {
+		c.pendingDDL = nil
+	}
 
 	for _, q := range c.pendingDML {
 		if q.heapIndex < 0 && !c.rowBlockedByDDL(q.rows[0]) {
@@ -746,6 +758,12 @@ func (c *Conductor) observeCheckpoint(checkpoint uint64) {
 	notifyConfirmation(c.confirmable)
 }
 
+type readyAck struct {
+	partition int32
+	count     int
+	ack       func(context.Context) error
+}
+
 func (c *Conductor) confirm(ctx context.Context) error {
 	for {
 		select {
@@ -754,14 +772,12 @@ func (c *Conductor) confirm(ctx context.Context) error {
 		case <-c.confirmable:
 			c.positionsMu.Lock()
 			checkpoint := c.checkpoint
+			c.positionsMu.Unlock()
 			if checkpoint == 0 {
-				c.positionsMu.Unlock()
 				continue
 			}
-			positions := maps.Clone(c.positions)
-			c.positionsMu.Unlock()
 
-			c.ackPositions(ctx, checkpoint, positions)
+			c.ackPositions(ctx, checkpoint)
 		}
 	}
 }
@@ -769,24 +785,33 @@ func (c *Conductor) confirm(ctx context.Context) error {
 // ackPositions acknowledges the checkpoint-covered prefix of every partition.
 // Superseded prefix entries are dropped immediately, while the final covered
 // position stays queued for retry if acknowledgement fails before shutdown.
-func (c *Conductor) ackPositions(ctx context.Context, checkpoint uint64, positions map[int32][]sourcePosition) {
-	for partition, pending := range positions {
+func (c *Conductor) ackPositions(ctx context.Context, checkpoint uint64) {
+	c.positionsMu.Lock()
+	var ready []readyAck
+	for partition, pending := range c.positions {
 		count := sort.Search(len(pending), func(i int) bool {
 			return pending[i].through > checkpoint
 		})
-		if count == 0 {
-			continue
+		if count > 0 {
+			ready = append(ready, readyAck{
+				partition: partition,
+				count:     count,
+				ack:       pending[count-1].ack,
+			})
 		}
+	}
+	c.positionsMu.Unlock()
 
-		if err := pending[count-1].ack(ctx); err != nil {
+	for _, item := range ready {
+		if err := item.ack(ctx); err != nil {
 			if ctx.Err() == nil {
 				log.Warn("consumer input confirmation failed", zap.Error(err))
-				c.dropPositions(partition, count-1)
+				c.dropPositions(item.partition, item.count-1)
 			}
 			continue
 		}
 
-		c.dropPositions(partition, count)
+		c.dropPositions(item.partition, item.count)
 	}
 }
 
@@ -801,7 +826,11 @@ func (c *Conductor) dropPositions(partition int32, count int) {
 
 	pending = slices.Delete(pending, 0, min(count, len(pending)))
 	if len(pending) == 0 && cap(pending) > 1024 {
-		pending = nil
+		c.positions[partition] = nil
+		return
+	}
+	if cap(pending) > 1024 && len(pending)*4 < cap(pending) {
+		pending = slices.Clone(pending)
 	}
 	c.positions[partition] = pending
 }

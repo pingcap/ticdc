@@ -17,11 +17,11 @@ package source
 import (
 	"cmp"
 	"context"
+	"net/url"
 	"strings"
 	"time"
 
 	"github.com/apache/pulsar-client-go/pulsar"
-	"github.com/apache/pulsar-client-go/pulsar/auth"
 	"github.com/pingcap/log"
 	"github.com/pingcap/ticdc/pkg/config"
 	"github.com/pingcap/ticdc/pkg/errors"
@@ -88,62 +88,11 @@ func newPulsarReader(opts Options) *pulsarReader {
 		MemoryLimitBytes:      64 << 20,
 	}
 
-	oauth2 := config.OAuth2{}
-	if pulsarConfig.OAuth2 != nil {
-		oauth2 = *pulsarConfig.OAuth2
+	authentication, err := pulsarAuthentication(query, pulsarConfig)
+	if err != nil {
+		log.Panic("pulsar authentication configuration is invalid", zap.Error(err))
 	}
-
-	for name, value := range map[string]*string{
-		"oauth2-issuer-url": &oauth2.OAuth2IssuerURL, "oauth2-private-key": &oauth2.OAuth2PrivateKey,
-		"oauth2-client-id": &oauth2.OAuth2ClientID, "oauth2-scope": &oauth2.OAuth2Scope, "oauth2-audience": &oauth2.OAuth2Audience,
-	} {
-		if query.Has(name) {
-			*value = query.Get(name)
-		}
-	}
-
-	token := cmp.Or(query.Get("authentication-token"), util.GetOrZero(pulsarConfig.AuthenticationToken))
-	tokenFile := cmp.Or(query.Get("token-from-file"), util.GetOrZero(pulsarConfig.TokenFromFile))
-	certificate := cmp.Or(query.Get("auth-tls-certificate-path"), util.GetOrZero(pulsarConfig.AuthTLSCertificatePath))
-	key := cmp.Or(query.Get("auth-tls-private-key-path"), util.GetOrZero(pulsarConfig.AuthTLSPrivateKeyPath))
-	if (certificate == "") != (key == "") {
-		log.Panic("pulsar authentication certificate and key must be configured together")
-	}
-
-	useOAuth2 := oauth2.OAuth2IssuerURL != "" || oauth2.OAuth2ClientID != "" || oauth2.OAuth2PrivateKey != "" || oauth2.OAuth2Audience != "" || oauth2.OAuth2Scope != ""
-
-	var authCount int
-	for _, enabled := range []bool{token != "", tokenFile != "", certificate != "", useOAuth2} {
-		if enabled {
-			authCount++
-		}
-	}
-	if authCount > 1 {
-		log.Panic("configure only one Pulsar authentication method")
-	}
-
-	switch {
-	case token != "":
-		clientOptions.Authentication = pulsar.NewAuthenticationToken(token)
-	case tokenFile != "":
-		clientOptions.Authentication = pulsar.NewAuthenticationTokenFromFile(tokenFile)
-	case certificate != "":
-		clientOptions.Authentication = pulsar.NewAuthenticationTLS(certificate, key)
-	case useOAuth2:
-		if oauth2.OAuth2IssuerURL == "" || oauth2.OAuth2ClientID == "" || oauth2.OAuth2PrivateKey == "" || oauth2.OAuth2Audience == "" {
-			log.Panic("pulsar OAuth2 requires issuer, client ID, private key and audience")
-		}
-
-		authentication, err := auth.NewAuthenticationOAuth2WithParams(map[string]string{
-			auth.ConfigParamType: auth.ConfigParamTypeClientCredentials, auth.ConfigParamIssuerURL: oauth2.OAuth2IssuerURL,
-			auth.ConfigParamClientID: oauth2.OAuth2ClientID, auth.ConfigParamKeyFile: oauth2.OAuth2PrivateKey,
-			auth.ConfigParamAudience: oauth2.OAuth2Audience, auth.ConfigParamScope: oauth2.OAuth2Scope,
-		})
-		if err != nil {
-			log.Panic("pulsar OAuth2 authentication initialization failed", zap.Error(err))
-		}
-		clientOptions.Authentication = authentication
-	}
+	clientOptions.Authentication = authentication
 
 	client, err := pulsar.NewClient(clientOptions)
 	if err != nil {
@@ -237,4 +186,68 @@ func (c *pulsarReader) toPayload(message pulsar.Message) *Payload {
 func (c *pulsarReader) Close() {
 	c.consumer.Close()
 	c.client.Close()
+}
+
+func pulsarAuthentication(query url.Values, pulsarConfig config.PulsarConfig) (pulsar.Authentication, error) {
+	oauth2 := config.OAuth2{}
+	if pulsarConfig.OAuth2 != nil {
+		oauth2 = *pulsarConfig.OAuth2
+	}
+	for name, dst := range map[string]*string{
+		"oauth2-issuer-url":  &oauth2.OAuth2IssuerURL,
+		"oauth2-private-key": &oauth2.OAuth2PrivateKey,
+		"oauth2-client-id":   &oauth2.OAuth2ClientID,
+		"oauth2-scope":       &oauth2.OAuth2Scope,
+		"oauth2-audience":    &oauth2.OAuth2Audience,
+	} {
+		if query.Has(name) {
+			*dst = query.Get(name)
+		}
+	}
+
+	token := cmp.Or(query.Get("authentication-token"), util.GetOrZero(pulsarConfig.AuthenticationToken))
+	tokenFile := cmp.Or(query.Get("token-from-file"), util.GetOrZero(pulsarConfig.TokenFromFile))
+	basicUser := cmp.Or(query.Get("basic-user-name"), util.GetOrZero(pulsarConfig.BasicUserName))
+	basicPass := cmp.Or(query.Get("basic-password"), util.GetOrZero(pulsarConfig.BasicPassword))
+	if (basicUser == "") != (basicPass == "") {
+		return nil, errors.ErrPulsarInvalidConfig.GenWithStack("pulsar basic username and password must be configured together")
+	}
+	certificate := cmp.Or(query.Get("auth-tls-certificate-path"), util.GetOrZero(pulsarConfig.AuthTLSCertificatePath))
+	key := cmp.Or(query.Get("auth-tls-private-key-path"), util.GetOrZero(pulsarConfig.AuthTLSPrivateKeyPath))
+	if (certificate == "") != (key == "") {
+		return nil, errors.ErrPulsarInvalidConfig.GenWithStack("pulsar authentication certificate and key must be configured together")
+	}
+
+	useOAuth2 := cmp.Or(oauth2.OAuth2IssuerURL, oauth2.OAuth2ClientID, oauth2.OAuth2PrivateKey, oauth2.OAuth2Audience, oauth2.OAuth2Scope) != ""
+	var authCount int
+	for _, enabled := range []bool{token != "", tokenFile != "", basicUser != "", certificate != "", useOAuth2} {
+		if enabled {
+			authCount++
+		}
+	}
+	if authCount > 1 {
+		return nil, errors.ErrPulsarInvalidConfig.GenWithStack("configure only one Pulsar authentication method")
+	}
+
+	var authCfg config.PulsarConfig
+	switch {
+	case token != "":
+		authCfg.AuthenticationToken = &token
+	case tokenFile != "":
+		authCfg.TokenFromFile = &tokenFile
+	case basicUser != "":
+		authCfg.BasicUserName = &basicUser
+		authCfg.BasicPassword = &basicPass
+	case certificate != "":
+		authCfg.AuthTLSCertificatePath = &certificate
+		authCfg.AuthTLSPrivateKeyPath = &key
+	case useOAuth2:
+		if oauth2.OAuth2IssuerURL == "" || oauth2.OAuth2ClientID == "" || oauth2.OAuth2PrivateKey == "" || oauth2.OAuth2Audience == "" {
+			return nil, errors.ErrPulsarInvalidConfig.GenWithStack("pulsar OAuth2 requires issuer, client ID, private key and audience")
+		}
+		authCfg.OAuth2 = &oauth2
+	}
+
+	_, authentication, err := pulsarutil.SetupAuthentication(&authCfg)
+	return authentication, err
 }

@@ -36,8 +36,8 @@ const (
 )
 
 // Payload is one unit of encoded source data and its transport acknowledgement.
-// Exactly one of Value, File, or Watermark is set. A File without a Value is a
-// storage schema record.
+// MQ inputs set Key/Value; storage DML inputs set both Value and File; storage
+// schema records set only File (with Value nil); storage watermarks set only Watermark.
 type Payload struct {
 	Partition int32
 	Key       []byte
@@ -97,11 +97,13 @@ const (
 // TypeOf classifies an upstream URI. It panics on an unsupported scheme
 // because the consumer cannot start without a known source.
 func TypeOf(uri *url.URL) Kind {
+	if config.IsPulsarScheme(uri.Scheme) {
+		return KindPulsar
+	}
+
 	switch uri.Scheme {
 	case config.KafkaScheme, config.KafkaSSLScheme:
 		return KindKafka
-	case config.PulsarScheme, config.PulsarSSLScheme, config.PulsarHTTPScheme, config.PulsarHTTPSScheme:
-		return KindPulsar
 	case config.FileScheme, "local", config.S3Scheme, "ks3", "oss",
 		config.GCSScheme, config.GSScheme, config.AzblobScheme, config.AzureScheme:
 		return KindStorage

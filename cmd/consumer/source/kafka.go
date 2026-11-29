@@ -18,9 +18,8 @@ import (
 	"cmp"
 	"context"
 	"crypto/tls"
-	"crypto/x509"
 	"math"
-	"os"
+	"net/url"
 	"strings"
 	"time"
 
@@ -30,6 +29,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/config"
 	"github.com/pingcap/ticdc/pkg/errors"
+	"github.com/pingcap/ticdc/pkg/security"
 	"github.com/pingcap/ticdc/pkg/util"
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kgo"
@@ -74,36 +74,11 @@ func newKafkaReader(ctx context.Context, opts Options) *kafkaReader {
 		kgo.BrokerMaxReadBytes(brokerMaxReadBytes),
 	}
 
-	query := upstreamURI.Query()
-	ca, cert, key := query.Get("ca"), query.Get("cert"), query.Get("key")
-	if upstreamURI.Scheme == config.KafkaSSLScheme || cmp.Or(ca, cert, key) != "" {
-		tlsConfig := &tls.Config{
-			MinVersion: tls.VersionTLS12,
-		}
-
-		if ca != "" {
-			pem, err := os.ReadFile(ca)
-			if err != nil {
-				log.Panic("kafka CA certificate loading failed", zap.Error(errors.WrapError(errors.ErrKafkaInvalidConfig, err)))
-			}
-
-			pool := x509.NewCertPool()
-			if !pool.AppendCertsFromPEM(pem) {
-				log.Panic("kafka CA certificate is invalid", zap.Error(errors.ErrKafkaInvalidConfig.GenWithStack("no certificate found in %s", ca)))
-			}
-			tlsConfig.RootCAs = pool
-		}
-
-		if cert != "" || key != "" {
-			certificate, err := tls.LoadX509KeyPair(cert, key)
-			if err != nil {
-				log.Panic("kafka client certificate loading failed", zap.Error(errors.WrapError(errors.ErrKafkaInvalidConfig, err)))
-			}
-			tlsConfig.Certificates = []tls.Certificate{
-				certificate,
-			}
-		}
-
+	tlsConfig, err := kafkaTLSConfig(upstreamURI)
+	if err != nil {
+		log.Panic("kafka TLS configuration failed", zap.Error(err))
+	}
+	if tlsConfig != nil {
 		kafkaOptions = append(kafkaOptions, kgo.DialTLSConfig(tlsConfig))
 	}
 
@@ -175,6 +150,31 @@ func (c *kafkaReader) Read(ctx context.Context) ([]*Payload, error) {
 
 func (c *kafkaReader) Close() {
 	c.client.Close()
+}
+
+func kafkaTLSConfig(upstreamURI *url.URL) (*tls.Config, error) {
+	query := upstreamURI.Query()
+	ca, cert, key := query.Get("ca"), query.Get("cert"), query.Get("key")
+	if upstreamURI.Scheme != config.KafkaSSLScheme && cmp.Or(ca, cert, key) == "" {
+		return nil, nil
+	}
+	if (cert == "") != (key == "") {
+		return nil, errors.ErrKafkaInvalidConfig.GenWithStack("kafka client certificate and key must be configured together")
+	}
+	if ca != "" {
+		cfg, err := (&security.Credential{CAPath: ca, CertPath: cert, KeyPath: key}).ToTLSConfig()
+		return cfg, errors.WrapError(errors.ErrKafkaInvalidConfig, err)
+	}
+
+	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12}
+	if cert != "" {
+		certificate, err := tls.LoadX509KeyPair(cert, key)
+		if err != nil {
+			return nil, errors.WrapError(errors.ErrKafkaInvalidConfig, err)
+		}
+		tlsConfig.Certificates = []tls.Certificate{certificate}
+	}
+	return tlsConfig, nil
 }
 
 func (c *kafkaReader) CheckDML(dml *event.DMLEvent, part int32, offset int64) {

@@ -49,12 +49,13 @@ import (
 
 const (
 	decoderQueueSize  = 128
+	storageQueueSize  = 2
 	decodeConcurrency = 16
 )
 
 // Future carries one input and the events decoded from it. The decoder owning
-// the input populates its events or pending Simple DMLs and closes done; the
-// conductor reads them after Ready.
+// the input populates its events or pending Simple DMLs, records its byte
+// size, clears raw input references, and closes done; the conductor reads them after Ready.
 type Future struct {
 	Payload *source.Payload
 	Events  []event.Event
@@ -64,7 +65,9 @@ type Future struct {
 	// Marker records the highest CommitTs of a duplicate DDL consumed without
 	// emitting an event so source acks stay behind it.
 	Marker uint64
-	done   chan struct{}
+	// Bytes retains len(Payload.Key)+len(Payload.Value) before runDecoder clears them.
+	Bytes int64
+	done  chan struct{}
 }
 
 // Group decodes inputs across concurrent decoders while preserving submission
@@ -110,6 +113,11 @@ func NewGroup(ctx context.Context, opts Options) *Group {
 	topic := strings.Trim(opts.UpstreamURI.Path, "/")
 	codecConfig := opts.CodecConfig
 
+	outputSize, queueSize := decoderQueueSize, decoderQueueSize
+	if kind == source.KindStorage {
+		outputSize, queueSize = decodeConcurrency, storageQueueSize
+	}
+
 	group := &Group{
 		kind:        kind,
 		codecConfig: codecConfig,
@@ -118,10 +126,10 @@ func NewGroup(ctx context.Context, opts Options) *Group {
 		seenDDLs:    make(map[ddl.Key]struct{}),
 		decoders:    make([]common.EventDecoder, decodeConcurrency),
 		queues:      make([]chan *Future, decodeConcurrency),
-		output:      make(chan *Future, decoderQueueSize),
+		output:      make(chan *Future, outputSize),
 	}
 	for i := range group.queues {
-		group.queues[i] = make(chan *Future, decoderQueueSize)
+		group.queues[i] = make(chan *Future, queueSize)
 	}
 
 	if codecConfig.Protocol == config.ProtocolCsv {
@@ -266,6 +274,12 @@ func (d *Group) runDecoder(ctx context.Context, dec common.EventDecoder, futures
 			if err := d.decodeInput(ctx, dec, f); err != nil {
 				return err
 			}
+			if f.Payload != nil {
+				f.Bytes = int64(len(f.Payload.Key) + len(f.Payload.Value))
+				f.Payload.Key = nil
+				f.Payload.Value = nil
+				f.Payload.File = nil
+			}
 
 			close(f.done)
 		}
@@ -407,9 +421,6 @@ func (d *Group) claimDDL(ddlEvent *event.DDLEvent) bool {
 func (d *Group) decodeStorage(ctx context.Context, future *Future) error {
 	payload := future.Payload
 	schema := payload.File.Schema
-	table := schema.TableInfo()
-	table.UpdateTS = schema.TableVersion
-
 	if payload.Value == nil {
 		scope := event.InfluenceTypeNormal
 		switch {
@@ -419,17 +430,17 @@ func (d *Group) decodeStorage(ctx context.Context, future *Future) error {
 			scope = event.InfluenceTypeDB
 		}
 
-		future.Events = append(future.Events, &event.DDLEvent{
-			FinishedTs:    schema.TableVersion,
-			Type:          schema.Type,
-			Query:         schema.Query,
-			SchemaName:    schema.Schema,
-			TableName:     schema.Table,
-			TableInfo:     table,
-			BlockedTables: &event.InfluencedTables{InfluenceType: scope},
-		})
+		ddlEvent := schema.DDLEvent()
+		if ddlEvent.TableInfo != nil {
+			ddlEvent.TableInfo.UpdateTS = schema.TableVersion
+		}
+		ddlEvent.BlockedTables = &event.InfluencedTables{InfluenceType: scope}
+		future.Events = append(future.Events, ddlEvent)
 		return nil
 	}
+
+	table := schema.TableInfo()
+	table.UpdateTS = schema.TableVersion
 
 	var decoder common.Decoder
 	switch d.codecConfig.Protocol {

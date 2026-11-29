@@ -530,6 +530,9 @@ func (c *storageReader) Read(ctx context.Context) ([]*Payload, error) {
 		default:
 			c.ranges[0] = storageRange{}
 			c.ranges = c.ranges[1:]
+			if len(c.ranges) == 0 {
+				c.ranges = nil
+			}
 			c.dispatchedFiles++
 		}
 

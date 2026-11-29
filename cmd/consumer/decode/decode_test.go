@@ -40,6 +40,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/sink/codec/debezium"
 	"github.com/pingcap/ticdc/pkg/sink/codec/schemamanager"
 	"github.com/pingcap/ticdc/pkg/sink/codec/simple"
+	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/stretchr/testify/require"
 )
 
@@ -453,7 +454,7 @@ func TestDecodeGroupSimplePendingAndDecodePending(t *testing.T) {
 
 	// Submit >128 missing-schema DMLs concurrently; Output drains them via Pending without blocking.
 	const totalMissing = 130
-	missingPayloads := make([]*source.Payload, 0, totalMissing+2)
+	missingPayloads := make([]*source.Payload, 0, totalMissing+1)
 	for i := range totalMissing {
 		missingPayloads = append(missingPayloads, &source.Payload{
 			Partition: 0,
@@ -461,10 +462,7 @@ func TestDecodeGroupSimplePendingAndDecodePending(t *testing.T) {
 			Value:     preMsgs[0].Value,
 		})
 	}
-	missingPayloads = append(missingPayloads,
-		&source.Payload{Partition: 1, Offset: 20, Value: postMsgs[0].Value},
-		&source.Payload{Partition: 2, Offset: 30, Value: alterMsg.Value},
-	)
+	missingPayloads = append(missingPayloads, &source.Payload{Partition: 1, Offset: 20, Value: postMsgs[0].Value})
 
 	addErr := make(chan error, 1)
 	go func() {
@@ -474,29 +472,29 @@ func TestDecodeGroupSimplePendingAndDecodePending(t *testing.T) {
 	var (
 		prePending  *simple.PendingMessage
 		postPending *simple.PendingMessage
-		alterEvent  *event.DDLEvent
 	)
 	for range len(missingPayloads) {
 		f := <-group.Output()
 		waitReady(t, f, runDone)
+		require.Empty(t, f.Events)
+		require.Len(t, f.Pending, 1)
 		if f.Payload.Partition == 0 {
-			require.Empty(t, f.Events)
-			require.Len(t, f.Pending, 1)
 			prePending = f.Pending[0]
 			continue
 		}
-		if f.Payload.Partition == 1 {
-			require.Empty(t, f.Events)
-			require.Len(t, f.Pending, 1)
-			postPending = f.Pending[0]
-			continue
-		}
-		require.Len(t, f.Events, 1)
-		alterEvent = f.Events[0].(*event.DDLEvent)
+		postPending = f.Pending[0]
 	}
 	require.NoError(t, <-addErr)
 	require.NotNil(t, prePending)
 	require.NotNil(t, postPending)
+
+	require.NoError(t, group.Add(t.Context(), []*source.Payload{
+		{Partition: 2, Offset: 30, Value: alterMsg.Value},
+	}))
+	fAlter := <-group.Output()
+	waitReady(t, fAlter, runDone)
+	require.Len(t, fAlter.Events, 1)
+	alterEvent := fAlter.Events[0].(*event.DDLEvent)
 	require.NotNil(t, alterEvent)
 
 	// Conductor decodes parked pre- and post-schema DMLs through DecodePending.
@@ -519,4 +517,118 @@ func TestDecodeGroupSimplePendingAndDecodePending(t *testing.T) {
 	waitReady(t, fDup, runDone)
 	require.Empty(t, fDup.Events)
 	require.Equal(t, uint64(200), fDup.Marker)
+}
+
+func TestDecodeStorageDDLScopes(t *testing.T) {
+	group := &Group{codecConfig: common.NewConfig(config.ProtocolCanalJSON)}
+	cases := []struct {
+		name   string
+		schema cloudstorage.SchemaFile
+		want   event.InfluenceType
+	}{
+		{
+			name: "table",
+			schema: cloudstorage.SchemaFile{
+				Schema: "test", Table: "t1", TableVersion: 100,
+				Type: byte(model.ActionAddColumn), Query: "ALTER TABLE test.t1 ADD COLUMN v INT",
+			},
+			want: event.InfluenceTypeNormal,
+		},
+		{
+			name: "database",
+			schema: cloudstorage.SchemaFile{
+				Schema: "test", TableVersion: 200,
+				Type: byte(model.ActionCreateSchema), Query: "CREATE DATABASE test",
+			},
+			want: event.InfluenceTypeDB,
+		},
+		{
+			name: "global-empty-schema",
+			schema: cloudstorage.SchemaFile{
+				TableVersion: 300,
+				Type:         byte(model.ActionCreateTable), Query: "CREATE TABLE test.t2(id INT)",
+			},
+			want: event.InfluenceTypeAll,
+		},
+		{
+			name: "global-view",
+			schema: cloudstorage.SchemaFile{
+				Schema: "test", Table: "v1", TableVersion: 400,
+				Type: byte(model.ActionCreateView), Query: "CREATE VIEW test.v1 AS SELECT 1",
+			},
+			want: event.InfluenceTypeAll,
+		},
+	}
+
+	for _, tc := range cases {
+		f := &Future{Payload: &source.Payload{File: &source.File{Schema: &tc.schema}}}
+		require.NoError(t, group.decodeStorage(t.Context(), f), tc.name)
+		require.Len(t, f.Events, 1)
+		ddlEvent := f.Events[0].(*event.DDLEvent)
+		require.Equal(t, tc.want, ddlEvent.BlockedTables.InfluenceType, tc.name)
+		require.Equal(t, tc.schema.TableVersion, ddlEvent.FinishedTs)
+		require.Equal(t, tc.schema.TableVersion, ddlEvent.TableInfo.UpdateTS)
+		require.Equal(t, tc.schema.Query, ddlEvent.Query)
+	}
+}
+
+func TestDecodeGroupReleasesPayloadAndBoundsStorageQueues(t *testing.T) {
+	storageURI, err := url.Parse("file:///tmp/storage")
+	require.NoError(t, err)
+	storageGroup := NewGroup(t.Context(), Options{
+		CodecConfig:   common.NewConfig(config.ProtocolCanalJSON),
+		ReplicaConfig: config.GetDefaultReplicaConfig(),
+		UpstreamURI:   storageURI,
+	})
+	require.Equal(t, decodeConcurrency, cap(storageGroup.output))
+	require.Equal(t, storageQueueSize, cap(storageGroup.queues[0]))
+
+	kafkaURI, err := url.Parse("kafka://127.0.0.1:9092/topic")
+	require.NoError(t, err)
+	cfg := common.NewConfig(config.ProtocolSimple)
+	group := NewGroup(t.Context(), Options{
+		CodecConfig:   cfg,
+		ReplicaConfig: config.GetDefaultReplicaConfig(),
+		UpstreamURI:   kafkaURI,
+	})
+
+	runCtx, cancel := context.WithCancel(t.Context())
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- group.Run(runCtx)
+	}()
+	defer func() {
+		cancel()
+		require.ErrorIs(t, <-runDone, context.Canceled)
+		group.Close()
+	}()
+
+	helper := event.NewEventTestHelper(t)
+	defer helper.Close()
+	ddlEvent := helper.DDL2Event("create table test.t1(id int primary key)")
+	enc, err := simple.NewEncoder(cfg, nil)
+	require.NoError(t, err)
+	msg, err := enc.EncodeDDLEvent(ddlEvent)
+	require.NoError(t, err)
+
+	var acked bool
+	key := []byte("k")
+	require.NoError(t, group.Add(t.Context(), []*source.Payload{{
+		Partition: 2,
+		Offset:    99,
+		Key:       key,
+		Value:     msg.Value,
+		Ack:       func(context.Context) error { acked = true; return nil },
+	}}))
+
+	f := <-group.Output()
+	require.NoError(t, f.Ready(t.Context()))
+	require.Equal(t, int64(len(key)+len(msg.Value)), f.Bytes)
+	require.Nil(t, f.Payload.Key)
+	require.Nil(t, f.Payload.Value)
+	require.Nil(t, f.Payload.File)
+	require.Equal(t, int32(2), f.Payload.Partition)
+	require.Equal(t, int64(99), f.Payload.Offset)
+	require.NoError(t, f.Payload.Ack(t.Context()))
+	require.True(t, acked)
 }
