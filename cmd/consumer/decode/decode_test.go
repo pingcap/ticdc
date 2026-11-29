@@ -142,7 +142,6 @@ func TestDecodeGroupBroadcastDDLDedupBootstrapAndStaleSkip(t *testing.T) {
 	group := &Group{
 		codecConfig: cfg,
 		schemas:     schemas,
-		waiting:     make(map[waitingSchemaKey][]waitingDML),
 		seenDDLs:    make(map[ddl.Key]struct{}),
 	}
 	dec0 := newSimple()
@@ -160,14 +159,16 @@ func TestDecodeGroupBroadcastDDLDedupBootstrapAndStaleSkip(t *testing.T) {
 	require.Empty(t, f0.Events)
 	require.Equal(t, ddlEvent.GetCommitTs(), f0.Marker)
 
-	// Bootstrap updates shared schemas without emitting an event or setting Marker.
+	// Bootstrap updates shared schemas and forwards the Bootstrap event to conductor.
 	fBoot := &Future{Payload: &source.Payload{Partition: 1, Value: bootMsg.Value}}
 	require.NoError(t, group.decodeInput(t.Context(), dec1, fBoot))
-	require.Empty(t, fBoot.Events)
+	require.Len(t, fBoot.Events, 1)
+	bootEvent := fBoot.Events[0].(*event.DDLEvent)
+	require.True(t, bootEvent.IsBootstrap)
 	require.Zero(t, fBoot.Marker)
 	require.NotNil(t, schemas.Read("test", "t2", 150))
 
-	// Replayed DML with CommitTs <= ReleasedWatermark is skipped before caching.
+	// Replayed DML with CommitTs <= ReleasedWatermark is skipped without emitting Pending.
 	schemas.ReleaseBefore(200)
 	fStale := &Future{Payload: &source.Payload{Partition: 0, Value: dmlMsgs[0].Value}}
 	require.NoError(t, group.decodeInput(t.Context(), dec0, fStale))
@@ -371,154 +372,18 @@ func TestDecodeGroupDebeziumAvroSharesSchemaManagerAndCloses(t *testing.T) {
 	require.Equal(t, int32(len(schemas)), lookupHits.Load())
 }
 
-func TestDecodeGroupSimpleCrossPartitionWakeupOutOfOrderAndOver128(t *testing.T) {
-	helper := event.NewEventTestHelper(t)
-	defer helper.Close()
-
-	bootDDL1 := helper.DDL2Event("create table test.t1(id int primary key, v int)")
-	dml1 := helper.DML2Event("test", "t1", "insert into test.t1 values (1, 10)")
-	bootDDL2 := helper.DDL2Event("create table test.t2(id int primary key, v int)")
-	dml2 := helper.DML2Event("test", "t2", "insert into test.t2 values (2, 20)")
-
-	bootDDL1.TableInfo.UpdateTS = 50
-	bootDDL2.TableInfo.UpdateTS = 60
-	dml1.TableInfo.UpdateTS = 50
-	dml2.TableInfo.UpdateTS = 60
-
-	cfg := common.NewConfig(config.ProtocolSimple)
-	enc, err := simple.NewEncoder(cfg, nil)
-	require.NoError(t, err)
-
-	bootMsg1, err := enc.EncodeDDLEvent(codec.NewBootstrapDDLEvent(bootDDL1.TableInfo))
-	require.NoError(t, err)
-	bootMsg2, err := enc.EncodeDDLEvent(codec.NewBootstrapDDLEvent(bootDDL2.TableInfo))
-	require.NoError(t, err)
-
-	row1, ok := dml1.GetNextRow()
-	require.True(t, ok)
-	require.NoError(t, enc.AppendRowChangedEvent(t.Context(), "topic", &event.RowEvent{
-		TableInfo:      dml1.TableInfo,
-		CommitTs:       200,
-		Event:          row1,
-		ColumnSelector: columnselector.NewDefaultColumnSelector(),
-		Callback:       func() {},
-	}))
-	dmlMsgs1 := enc.Build()
-	require.Len(t, dmlMsgs1, 1)
-
-	row2, ok := dml2.GetNextRow()
-	require.True(t, ok)
-	require.NoError(t, enc.AppendRowChangedEvent(t.Context(), "topic", &event.RowEvent{
-		TableInfo:      dml2.TableInfo,
-		CommitTs:       210,
-		Event:          row2,
-		ColumnSelector: columnselector.NewDefaultColumnSelector(),
-		Callback:       func() {},
-	}))
-	dmlMsgs2 := enc.Build()
-	require.Len(t, dmlMsgs2, 1)
-
-	upstreamURI, err := url.Parse("kafka://127.0.0.1:9092/topic")
-	require.NoError(t, err)
-	group := NewGroup(t.Context(), Options{
-		CodecConfig:   cfg,
-		ReplicaConfig: config.GetDefaultReplicaConfig(),
-		UpstreamURI:   upstreamURI,
-	})
-
-	runCtx, cancel := context.WithCancel(t.Context())
-	runDone := make(chan error, 1)
-	go func() {
-		runDone <- group.Run(runCtx)
-	}()
-	defer func() {
-		cancel()
-		require.ErrorIs(t, <-runDone, context.Canceled)
-		group.Close()
-	}()
-
-	const t1Count = 150
-	const t2Count = 2
-	dmlPayloads := make([]*source.Payload, 0, t1Count+t2Count)
-	for i := range t1Count {
-		dmlPayloads = append(dmlPayloads, &source.Payload{
-			Partition: 0,
-			Offset:    int64(i),
-			Value:     dmlMsgs1[0].Value,
-		})
-	}
-	for i := range t2Count {
-		dmlPayloads = append(dmlPayloads, &source.Payload{
-			Partition: 1,
-			Offset:    int64(200 + i),
-			Value:     dmlMsgs2[0].Value,
-		})
-	}
-
-	// Submit >128 missing-schema DMLs concurrently while draining Output() sequentially;
-	// every Future must become Ready with a Pending placeholder before any Bootstrap arrives.
-	addErr := make(chan error, 1)
-	go func() {
-		addErr <- group.Add(t.Context(), dmlPayloads)
-	}()
-
-	t1Pending := make(map[uint64]int64, t1Count)
-	t2Pending := make(map[uint64]int64, t2Count)
-	for range t1Count + t2Count {
-		f := <-group.Output()
-		waitReady(t, f, runDone)
-		require.Empty(t, f.Events)
-		require.Len(t, f.Pending, 1)
-		if f.Payload.Partition == 0 {
-			require.Equal(t, uint64(200), f.Pending[0].CommitTs)
-			t1Pending[f.Pending[0].ID] = f.Payload.Offset
-			continue
-		}
-		require.Equal(t, uint64(210), f.Pending[0].CommitTs)
-		t2Pending[f.Pending[0].ID] = f.Payload.Offset
-	}
-	require.NoError(t, <-addErr)
-
-	// Send Bootstrap(t2) on partition 2 out of order, then Bootstrap(t1) on partition 3.
-	require.NoError(t, group.Add(t.Context(), []*source.Payload{
-		{Partition: 2, Value: bootMsg2.Value},
-		{Partition: 3, Value: bootMsg1.Value},
-	}))
-
-	fBoot2 := <-group.Output()
-	waitReady(t, fBoot2, runDone)
-	require.Empty(t, fBoot2.Events)
-	require.Len(t, fBoot2.Resolved, t2Count)
-	for _, r := range fBoot2.Resolved {
-		expectedOffset, ok := t2Pending[r.ID]
-		require.True(t, ok)
-		require.Equal(t, int32(1), r.Partition)
-		require.Equal(t, expectedOffset, r.Offset)
-		r.DML.PostFlush()
-		delete(t2Pending, r.ID)
-	}
-	require.Empty(t, t2Pending)
-
-	fBoot1 := <-group.Output()
-	waitReady(t, fBoot1, runDone)
-	require.Empty(t, fBoot1.Events)
-	require.Len(t, fBoot1.Resolved, t1Count)
-	for _, r := range fBoot1.Resolved {
-		expectedOffset, ok := t1Pending[r.ID]
-		require.True(t, ok)
-		require.Equal(t, int32(0), r.Partition)
-		require.Equal(t, expectedOffset, r.Offset)
-		r.DML.PostFlush()
-		delete(t1Pending, r.ID)
-	}
-	require.Empty(t, t1Pending)
-
-	group.waitMu.Lock()
-	require.Empty(t, group.waiting)
-	group.waitMu.Unlock()
+type checkValidator struct {
+	mu     sync.Mutex
+	checks map[uint64][2]int64
 }
 
-func TestDecodeGroupSimpleDDLWakesPreAndPostSchemaWaiters(t *testing.T) {
+func (v *checkValidator) CheckDML(dml *event.DMLEvent, partition int32, offset int64) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.checks[dml.CommitTs] = [2]int64{int64(partition), offset}
+}
+
+func TestDecodeGroupSimplePendingAndDecodePending(t *testing.T) {
 	helper := event.NewEventTestHelper(t)
 	defer helper.Close()
 
@@ -567,10 +432,12 @@ func TestDecodeGroupSimpleDDLWakesPreAndPostSchemaWaiters(t *testing.T) {
 
 	upstreamURI, err := url.Parse("kafka://127.0.0.1:9092/topic")
 	require.NoError(t, err)
+	validator := &checkValidator{checks: make(map[uint64][2]int64)}
 	group := NewGroup(t.Context(), Options{
 		CodecConfig:   cfg,
 		ReplicaConfig: config.GetDefaultReplicaConfig(),
 		UpstreamURI:   upstreamURI,
+		Validator:     validator,
 	})
 
 	runCtx, cancel := context.WithCancel(t.Context())
@@ -584,48 +451,67 @@ func TestDecodeGroupSimpleDDLWakesPreAndPostSchemaWaiters(t *testing.T) {
 		group.Close()
 	}()
 
-	require.NoError(t, group.Add(t.Context(), []*source.Payload{
-		{Partition: 0, Offset: 10, Value: preMsgs[0].Value},
-		{Partition: 1, Offset: 20, Value: postMsgs[0].Value},
-	}))
-
-	fPre := <-group.Output()
-	waitReady(t, fPre, runDone)
-	require.Len(t, fPre.Pending, 1)
-
-	fPost := <-group.Output()
-	waitReady(t, fPost, runDone)
-	require.Len(t, fPost.Pending, 1)
-
-	require.NoError(t, group.Add(t.Context(), []*source.Payload{
-		{Partition: 2, Offset: 30, Value: alterMsg.Value},
-	}))
-
-	// First ALTER arrival wakes both PreTableSchema and post-DDL waiters and forwards the DDL.
-	fAlter := <-group.Output()
-	waitReady(t, fAlter, runDone)
-	require.Zero(t, fAlter.Marker)
-	require.Len(t, fAlter.Events, 1)
-	forwardedDDL := fAlter.Events[0].(*event.DDLEvent)
-	require.Equal(t, alterDDL.Query, forwardedDDL.Query)
-	require.Equal(t, uint64(200), forwardedDDL.GetCommitTs())
-	require.Len(t, fAlter.Resolved, 2)
-
-	resolvedByID := make(map[uint64]ResolvedDML, 2)
-	for _, r := range fAlter.Resolved {
-		resolvedByID[r.ID] = r
-		r.DML.PostFlush()
+	// Submit >128 missing-schema DMLs concurrently; Output drains them via Pending without blocking.
+	const totalMissing = 130
+	missingPayloads := make([]*source.Payload, 0, totalMissing+2)
+	for i := range totalMissing {
+		missingPayloads = append(missingPayloads, &source.Payload{
+			Partition: 0,
+			Offset:    int64(i),
+			Value:     preMsgs[0].Value,
+		})
 	}
-	wokenPre := resolvedByID[fPre.Pending[0].ID]
-	require.Equal(t, int32(0), wokenPre.Partition)
-	require.Equal(t, int64(10), wokenPre.Offset)
-	require.Equal(t, uint64(180), wokenPre.DML.CommitTs)
-	wokenPost := resolvedByID[fPost.Pending[0].ID]
-	require.Equal(t, int32(1), wokenPost.Partition)
-	require.Equal(t, int64(20), wokenPost.Offset)
-	require.Equal(t, uint64(210), wokenPost.DML.CommitTs)
+	missingPayloads = append(missingPayloads,
+		&source.Payload{Partition: 1, Offset: 20, Value: postMsgs[0].Value},
+		&source.Payload{Partition: 2, Offset: 30, Value: alterMsg.Value},
+	)
 
-	// Duplicate ALTER on another partition drops the DDL while retaining commit-ts as Marker.
+	addErr := make(chan error, 1)
+	go func() {
+		addErr <- group.Add(t.Context(), missingPayloads)
+	}()
+
+	var (
+		prePending  *simple.PendingMessage
+		postPending *simple.PendingMessage
+		alterEvent  *event.DDLEvent
+	)
+	for range len(missingPayloads) {
+		f := <-group.Output()
+		waitReady(t, f, runDone)
+		if f.Payload.Partition == 0 {
+			require.Empty(t, f.Events)
+			require.Len(t, f.Pending, 1)
+			prePending = f.Pending[0]
+			continue
+		}
+		if f.Payload.Partition == 1 {
+			require.Empty(t, f.Events)
+			require.Len(t, f.Pending, 1)
+			postPending = f.Pending[0]
+			continue
+		}
+		require.Len(t, f.Events, 1)
+		alterEvent = f.Events[0].(*event.DDLEvent)
+	}
+	require.NoError(t, <-addErr)
+	require.NotNil(t, prePending)
+	require.NotNil(t, postPending)
+	require.NotNil(t, alterEvent)
+
+	// Conductor decodes parked pre- and post-schema DMLs through DecodePending.
+	dml180 := group.DecodePending(prePending, alterEvent.MultipleTableInfos[1], 0, 10)
+	dml210 := group.DecodePending(postPending, alterEvent.TableInfo, 1, 20)
+	dml180.PostFlush()
+	dml210.PostFlush()
+	require.Equal(t, uint64(180), dml180.CommitTs)
+	require.Equal(t, uint64(210), dml210.CommitTs)
+	validator.mu.Lock()
+	require.Equal(t, [2]int64{0, 10}, validator.checks[180])
+	require.Equal(t, [2]int64{1, 20}, validator.checks[210])
+	validator.mu.Unlock()
+
+	// Duplicate ALTER drops the DDL while retaining commit-ts as Marker.
 	require.NoError(t, group.Add(t.Context(), []*source.Payload{
 		{Partition: 3, Offset: 40, Value: alterMsg.Value},
 	}))
@@ -633,9 +519,4 @@ func TestDecodeGroupSimpleDDLWakesPreAndPostSchemaWaiters(t *testing.T) {
 	waitReady(t, fDup, runDone)
 	require.Empty(t, fDup.Events)
 	require.Equal(t, uint64(200), fDup.Marker)
-	require.Empty(t, fDup.Resolved)
-
-	group.waitMu.Lock()
-	require.Empty(t, group.waiting)
-	group.waitMu.Unlock()
 }

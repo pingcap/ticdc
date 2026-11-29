@@ -65,16 +65,22 @@ func newConsumer(ctx context.Context, options *options) *consumer {
 		CodecConfig:   codecConfig,
 	})
 
+	var validator source.Validator
+	if v, ok := reader.(source.Validator); ok {
+		validator = v
+	}
+
 	decoder := decode.NewGroup(ctx, decode.Options{
 		CodecConfig:   codecConfig,
 		ReplicaConfig: replicaConfig,
 		UpstreamURI:   upstreamURI,
+		Validator:     validator,
 	})
 
 	c := &consumer{
 		reader:    reader,
 		decoder:   decoder,
-		conductor: conductor.New(reader, decoder.Schemas()),
+		conductor: conductor.New(reader, decoder.Schemas(), decoder),
 		writer:    writer.New(ctx, options.downstreamURI, replicaConfig),
 	}
 	return c

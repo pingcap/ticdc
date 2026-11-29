@@ -30,6 +30,8 @@ import (
 	"go.uber.org/zap"
 )
 
+// pulsarReader consumes messages from a Pulsar topic and maps partition names
+// to dense zero-based partition indices.
 type pulsarReader struct {
 	client     pulsar.Client
 	consumer   pulsar.Consumer
@@ -173,6 +175,7 @@ func newPulsarReader(opts Options) *pulsarReader {
 		partitions[partitionTopic] = int32(id)
 	}
 
+	log.Info("pulsar consumer initialized", zap.String("topic", topic), zap.Int("partitions", len(partitions)))
 	return &pulsarReader{
 		client:     client,
 		consumer:   consumer,
@@ -218,7 +221,15 @@ func (c *pulsarReader) toPayload(message pulsar.Message) *Payload {
 		Key:       key,
 		Value:     value,
 		Ack: func(ctx context.Context) error {
-			return c.confirmPosition(ctx, id)
+			if err := context.Cause(ctx); err != nil {
+				return err
+			}
+
+			if err := c.consumer.AckIDCumulative(id); err != nil {
+				return errors.WrapError(errors.ErrInternalCheckFailed, err, "confirm Pulsar messages")
+			}
+
+			return nil
 		},
 	}
 }
@@ -226,16 +237,4 @@ func (c *pulsarReader) toPayload(message pulsar.Message) *Payload {
 func (c *pulsarReader) Close() {
 	c.consumer.Close()
 	c.client.Close()
-}
-
-func (c *pulsarReader) confirmPosition(ctx context.Context, id pulsar.MessageID) error {
-	if err := context.Cause(ctx); err != nil {
-		return err
-	}
-
-	if err := c.consumer.AckIDCumulative(id); err != nil {
-		return errors.WrapError(errors.ErrInternalCheckFailed, err, "confirm Pulsar messages")
-	}
-
-	return nil
 }

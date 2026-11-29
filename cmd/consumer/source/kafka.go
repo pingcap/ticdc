@@ -36,6 +36,7 @@ import (
 	"go.uber.org/zap"
 )
 
+// kafkaReader consumes records from a Kafka topic and verifies partition routing.
 type kafkaReader struct {
 	protocol   config.Protocol
 	router     *eventrouter.EventRouter
@@ -122,6 +123,7 @@ func newKafkaReader(ctx context.Context, opts Options) *kafkaReader {
 	}
 
 	partitions := int32(len(topicMetadata.Partitions))
+	log.Info("kafka consumer initialized", zap.String("topic", topic), zap.Int32("partitions", partitions))
 	return &kafkaReader{
 		protocol:   codecConfig.Protocol,
 		router:     router,

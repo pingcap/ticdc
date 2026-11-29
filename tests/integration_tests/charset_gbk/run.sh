@@ -28,7 +28,6 @@ function run() {
 		;;
 	*) SINK_URI="mysql://normal:123456@127.0.0.1:3306/" ;;
 	esac
-	SINK_URI="mysql://normal:123456@127.0.0.1:3306/"
 	echo "==================== create gbk changefeed ===================="
 	# sleep 100000000
 	which cdc

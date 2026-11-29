@@ -54,27 +54,34 @@ const (
 	defaultS3Region       = "us-east-1"
 )
 
+// storageMetadata decodes the root cloud-storage metadata checkpoint file.
 type storageMetadata struct {
 	CheckpointTs uint64 `json:"checkpoint-ts"`
 }
 
+// storageIndexRange bounds new contiguous DML file indices to read for a key.
 type storageIndexRange struct {
 	start uint64
 	end   uint64
 }
 
+// storageRange represents a pending sequential cursor over DML files under key.
 type storageRange struct {
 	key   cloudstorage.DMLPathKey
 	index cloudstorage.FileIndex
 	end   uint64 // The pending range is expanded one file at a time.
 }
+
+// storageTableKey identifies one physical table/partition for synthetic TableID allocation.
 type storageTableKey struct {
 	schema    string
 	table     string
 	partition int64
 }
 
+// storageReader incrementally scans cloud-storage schema and DML index files.
 type storageReader struct {
+	// tableIDs assigns stable synthetic TableIDs per (schema, table, partition).
 	tableIDs         map[storageTableKey]int64
 	nextTableID      int64
 	storage          storeapi.Storage
@@ -83,15 +90,20 @@ type storageReader struct {
 	fileIndexWidth   int
 	sourceCheckpoint uint64
 	watermark        uint64
-	schemas          map[cloudstorage.SchemaPathKey]*cloudstorage.SchemaFile
-	pathTableKeys    map[string]string
-	fileIndices      map[cloudstorage.DMLPathKey]map[cloudstorage.FileIndexKey]uint64
-	ddlWatermarks    map[string]uint64
-	mu               sync.Mutex
-	ranges           []storageRange
-	scanned          bool
+	// schemas caches loaded SchemaFile entries until retired past ddlWatermarks.
+	schemas map[cloudstorage.SchemaPathKey]*cloudstorage.SchemaFile
+	// pathTableKeys maps filesystem-sanitized path keys back to quoted table names.
+	pathTableKeys map[string]string
+	// fileIndices tracks the highest dispatched file index per path and dispatcher.
+	fileIndices map[cloudstorage.DMLPathKey]map[cloudstorage.FileIndexKey]uint64
+	// mu guards ddlWatermarks updated concurrently by conductor via MarkProcessed.
+	ddlWatermarks map[string]uint64
+	mu            sync.Mutex
+	ranges        []storageRange
+	scanned       bool
 	// dispatchedFiles counts DML files read since the last completed scan was reported.
 	dispatchedFiles uint64
+	scanDuration    time.Duration
 	// Listing a directory needs a client that returns common prefixes.
 	bucket     string
 	bucketPath string
@@ -199,7 +211,8 @@ func (c *storageReader) walkStorage(
 				files[cloudstorage.NewSchemaFileDMLPathKey(key)] = nil
 			}
 		case strings.HasSuffix(normalized, ".index"):
-			if key, ok := c.parseIndexPath(normalized); ok {
+			var key cloudstorage.DMLPathKey
+			if key.ParseIndexFilePath(c.dateSeparator, normalized) == nil {
 				if err := c.addIndex(ctx, key, normalized, files); err != nil {
 					return err
 				}
@@ -251,8 +264,8 @@ func (c *storageReader) discoverDir(
 		if len(indices) > 0 {
 			matched := false
 			for _, indexPath := range indices {
-				key, ok := c.parseIndexPath(indexPath)
-				if !ok {
+				var key cloudstorage.DMLPathKey
+				if key.ParseIndexFilePath(c.dateSeparator, indexPath) != nil {
 					continue
 				}
 
@@ -287,15 +300,6 @@ func (c *storageReader) discoverDir(
 	}
 
 	return nil
-}
-
-func (c *storageReader) parseIndexPath(indexPath string) (cloudstorage.DMLPathKey, bool) {
-	var key cloudstorage.DMLPathKey
-	if key.ParseIndexFilePath(c.dateSeparator, indexPath) != nil {
-		return key, false
-	}
-
-	return key, true
 }
 
 // addIndex records any new DML file range referenced by indexPath.
@@ -481,6 +485,12 @@ func (c *storageReader) Read(ctx context.Context) ([]*Payload, error) {
 			if c.scanned && c.sourceCheckpoint > c.watermark {
 				c.watermark = c.sourceCheckpoint
 				// The metadata checkpoint covers every file in the completed scan.
+				log.Info("storage scan done",
+					zap.Uint64("checkpointTs", c.sourceCheckpoint),
+					zap.Uint64("files", c.dispatchedFiles),
+					zap.Int("tables", len(c.schemas)),
+					zap.Duration("duration", c.scanDuration))
+				c.dispatchedFiles = 0
 				return []*Payload{{Watermark: c.sourceCheckpoint}}, nil
 			}
 			if c.scanned {
@@ -495,18 +505,7 @@ func (c *storageReader) Read(ctx context.Context) ([]*Payload, error) {
 			if err := c.scanInputs(ctx); err != nil {
 				return nil, err
 			}
-			duration := time.Since(start)
-
-			if len(c.ranges) == 0 && c.sourceCheckpoint > c.watermark {
-				c.watermark = c.sourceCheckpoint
-				log.Info("storage scan done",
-					zap.Uint64("checkpointTs", c.sourceCheckpoint),
-					zap.Uint64("files", c.dispatchedFiles),
-					zap.Int("tables", len(c.schemas)),
-					zap.Duration("duration", duration))
-				c.dispatchedFiles = 0
-				return []*Payload{{Watermark: c.sourceCheckpoint}}, nil
-			}
+			c.scanDuration = time.Since(start)
 			continue
 		}
 		item := c.ranges[0]

@@ -22,6 +22,7 @@ import (
 	"reflect"
 	"slices"
 	"sync/atomic"
+	"time"
 
 	"github.com/pingcap/log"
 	"github.com/pingcap/ticdc/cmd/consumer/ddl"
@@ -32,8 +33,9 @@ import (
 	"github.com/pingcap/ticdc/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"go.uber.org/zap"
-	"golang.org/x/sync/errgroup"
 )
+
+const slowFlushLogInterval = 30 * time.Second
 
 // Writer owns the downstream sink, batching and checkpoint bookkeeping.
 //
@@ -43,14 +45,19 @@ import (
 type Writer struct {
 	target     sink.Sink
 	pendingDML []*event.DMLEvent
-	mutations  map[mutationKey]bool
-	ddlWrites  map[ddl.Key]bool
+	// mutations deduplicates row replays within the active checkpoint window.
+	mutations map[mutationKey]bool
+	// ddlWrites records DDLs already applied in-process to drop cross-partition replays.
+	ddlWrites map[ddl.Key]bool
 
-	watermark  uint64
-	pending    uint64
-	checkpoint uint64
+	watermark   uint64
+	pending     uint64
+	checkpoint  uint64
+	writtenRows int64
+	droppedRows int64
 }
 
+// mutationKey identifies one logical row mutation in the active dedup window.
 type mutationKey struct {
 	tableID  int64
 	commitTs uint64
@@ -81,28 +88,31 @@ func New(ctx context.Context, downstreamURI string, replicaConfig *config.Replic
 
 // Start runs the downstream sink until ctx is cancelled.
 func (w *Writer) Start(ctx context.Context) error {
-	g, ctx := errgroup.WithContext(ctx)
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- w.target.Run(ctx)
+	}()
 
-	g.Go(func() error {
-		err := w.target.Run(ctx)
-		if ctx.Err() != nil {
-			return context.Cause(ctx)
-		}
+	var err error
+	select {
+	case <-ctx.Done():
+		// Close also wakes sinks whose input channel is blocked while idle.
+		w.target.Close()
+		err = <-errCh
+	case err = <-errCh:
+		w.target.Close()
+	}
 
-		if err != nil {
-			log.Error("consumer downstream sink failed", zap.Error(err))
-			return err
-		}
+	if ctx.Err() != nil {
+		return context.Cause(ctx)
+	}
+	if err != nil {
+		log.Error("consumer downstream sink failed", zap.Error(err))
+		return err
+	}
 
-		log.Panic("consumer downstream sink stopped unexpectedly")
-		return nil
-	})
-
-	<-ctx.Done()
-	// Close also wakes sinks whose input channel is blocked while idle.
-	w.target.Close()
-
-	return g.Wait()
+	log.Panic("consumer downstream sink stopped unexpectedly")
+	return nil
 }
 
 // Advance records conductor progress used to compute safe checkpoints.
@@ -115,6 +125,11 @@ func (w *Writer) Advance(watermark, pending uint64) {
 // Checkpoint returns the last durable checkpoint.
 func (w *Writer) Checkpoint() uint64 {
 	return w.checkpoint
+}
+
+// Stats returns cumulative rows written to the sink and rows dropped as replays.
+func (w *Writer) Stats() (writtenRows, droppedRows int64) {
+	return w.writtenRows, w.droppedRows
 }
 
 // AddDML queues one decoded row, merging it into the table's latest pending
@@ -207,28 +222,35 @@ func (w *Writer) WriteDDL(ctx context.Context, block *event.DDLEvent) error {
 	// or Kafka DDL can become visible after progress has passed it, so only
 	// the in-process write record can prove it was applied.
 	key := ddl.KeyOf(block)
-	if !w.ddlWrites[key] {
-		err := context.Cause(ctx)
-		if err == nil {
-			err = w.target.FlushDMLBeforeBlock(block)
-		}
-		if err == nil {
-			err = w.target.WriteBlockEvent(block)
-		}
-		if err != nil {
-			if ctx.Err() == nil {
-				log.Error("consumer DDL write failed",
-					zap.String("schema", block.SchemaName),
-					zap.String("table", block.TableName),
-					zap.Uint64("commitTs", block.GetCommitTs()),
-					zap.Error(err))
-			}
-			return err
-		}
-
-		w.ddlWrites[key] = true
+	if w.ddlWrites[key] {
+		log.Info("consumer duplicate DDL skipped",
+			zap.String("schema", block.SchemaName),
+			zap.String("table", block.TableName),
+			zap.Uint64("commitTs", block.GetCommitTs()),
+			zap.String("query", block.Query))
+		w.advanceCheckpoint()
+		return nil
 	}
 
+	err := context.Cause(ctx)
+	if err == nil {
+		err = w.target.FlushDMLBeforeBlock(block)
+	}
+	if err == nil {
+		err = w.target.WriteBlockEvent(block)
+	}
+	if err != nil {
+		if ctx.Err() == nil {
+			log.Error("consumer DDL write failed",
+				zap.String("schema", block.SchemaName),
+				zap.String("table", block.TableName),
+				zap.Uint64("commitTs", block.GetCommitTs()),
+				zap.Error(err))
+		}
+		return err
+	}
+
+	w.ddlWrites[key] = true
 	w.advanceCheckpoint()
 	return nil
 }
@@ -336,7 +358,7 @@ func (w *Writer) writeBatch(ctx context.Context, items []*event.DMLEvent) error 
 	}
 
 	flushed := make(chan struct{})
-	remaining := &atomic.Int64{}
+	var remaining atomic.Int64
 	remaining.Store(int64(len(events)))
 
 	for _, dml := range events {
@@ -352,13 +374,25 @@ func (w *Writer) writeBatch(ctx context.Context, items []*event.DMLEvent) error 
 		w.target.AddDMLEvent(dml)
 	}
 
-	select {
-	case <-ctx.Done():
-		return context.Cause(ctx)
-	case <-flushed:
+	waitStart := time.Now()
+	ticker := time.NewTicker(slowFlushLogInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		case <-flushed:
+			for _, dml := range events {
+				w.writtenRows += int64(dml.Len())
+			}
+			return nil
+		case <-ticker.C:
+			log.Warn("consumer waiting for downstream sink flush",
+				zap.Int("events", len(events)),
+				zap.Int64("remaining", remaining.Load()),
+				zap.Duration("elapsed", time.Since(waitStart)))
+		}
 	}
-
-	return nil
 }
 
 // advanceCheckpoint publishes progress only through events the sink has written.
@@ -389,6 +423,7 @@ func (w *Writer) filterRows(dml *event.DMLEvent) *event.DMLEvent {
 		return dml
 	}
 	if dml.CommitTs <= w.checkpoint {
+		w.droppedRows += int64(dml.Len())
 		return nil
 	}
 
@@ -450,6 +485,9 @@ func (w *Writer) filterRows(dml *event.DMLEvent) *event.DMLEvent {
 		}
 	}
 
+	if kept < len(keep) {
+		w.droppedRows += int64(len(keep) - kept)
+	}
 	if kept == len(keep) {
 		return dml
 	}
@@ -457,6 +495,10 @@ func (w *Writer) filterRows(dml *event.DMLEvent) *event.DMLEvent {
 		return nil
 	}
 
+	return rebuildDML(dml, keep, physicalRows)
+}
+
+func rebuildDML(dml *event.DMLEvent, keep []bool, physicalRows int) *event.DMLEvent {
 	filtered := event.NewDMLEvent(dml.DispatcherID, dml.PhysicalTableID, dml.StartTs, dml.CommitTs, dml.TableInfo)
 	filtered.Version, filtered.Seq, filtered.Epoch = dml.Version, dml.Seq, dml.Epoch
 	filtered.ReplicatingTs, filtered.TableInfoVersion, filtered.ApproximateSize = dml.ReplicatingTs, dml.TableInfoVersion, dml.ApproximateSize

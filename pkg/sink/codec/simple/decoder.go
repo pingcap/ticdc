@@ -368,19 +368,6 @@ func (d *Decoder) DecodeDMLWithInfo(pending *PendingMessage, tableInfo *commonTy
 	return d.assembleDMLEvent(pending.msg, tableInfo)
 }
 
-// DecodeDDLEvent builds the current DDL or Bootstrap event without mutating memo.
-func (d *Decoder) DecodeDDLEvent() *commonEvent.DDLEvent {
-	if d.msg == nil {
-		log.Panic("msg is not set when parse the DDL event")
-	}
-	ddl := d.buildDDLEvent(d.msg)
-	d.msg = nil
-	if ddl.Query != "" {
-		ddl.BlockedTables = common.GetBlockedTables(d.memo, ddl)
-	}
-	return ddl
-}
-
 // newTiColumnInfo uses columnSchema and IndexSchema to construct a tidb column info.
 func newTiColumnInfo(
 	column *columnSchema, colID int64, indexes []*IndexSchema,
