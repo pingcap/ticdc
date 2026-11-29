@@ -1635,3 +1635,94 @@ func TestSnapshotLayoutNotCached(t *testing.T) {
 	_, cached = dec.cache.ReadAt("test", "t1", 101)
 	require.Same(t, cachedInfo, cached)
 }
+
+func TestSharedCacheValidatesLayoutAcrossPartitions(t *testing.T) {
+	ctx := t.Context()
+	cfg := common.NewConfig(config.ProtocolCanalJSON)
+	cfg.EnableTiDBExtension = true
+	provider := common.NewTableInfoProvider()
+
+	decA, err := NewDecoder(ctx, cfg, nil, nil)
+	require.NoError(t, err)
+	decA.ShareTableInfo(provider)
+	decB, err := NewDecoder(ctx, cfg, nil, nil)
+	require.NoError(t, err)
+	decB.ShareTableInfo(provider)
+
+	decodeRow := func(dec common.EventDecoder, payload string) *commonEvent.DMLEvent {
+		dec.AddKeyValue(nil, []byte(payload))
+		tp, hasNext := dec.HasNext()
+		require.True(t, hasNext)
+		require.Equal(t, common.MessageTypeRow, tp)
+		ev := dec.NextDMLMessage().ToDMLEvent()
+		t.Cleanup(ev.PostFlush)
+		return ev
+	}
+
+	// Partition A caches 2-column (id int, a int) at version 0.
+	ev100 := decodeRow(decA, `{"id":0,"database":"test","table":"t","pkNames":["id"],"isDdl":false,"type":"INSERT","es":1,"ts":1,"sql":"","mysqlType":{"id":"int","a":"int"},"data":[{"id":"1","a":"10"}],"old":null,"_tidb":{"commitTs":100}}`)
+	require.Len(t, ev100.TableInfo.GetColumns(), 2)
+
+	// Partition B decodes DML@210 after ADD COLUMN c + MODIFY COLUMN a VARCHAR(32)
+	// before Partition A processes DDL@200; no ParseInt panic and all 3 columns survive.
+	ev210 := decodeRow(decB, `{"id":0,"database":"test","table":"t","pkNames":["id"],"isDdl":false,"type":"INSERT","es":1,"ts":1,"sql":"","mysqlType":{"id":"int","a":"varchar(32)","c":"int"},"data":[{"id":"2","a":"abc","c":"42"}],"old":null,"_tidb":{"commitTs":210}}`)
+	require.NotSame(t, ev100.TableInfo, ev210.TableInfo)
+	require.Len(t, ev210.TableInfo.GetColumns(), 3)
+	row210, ok := ev210.GetNextRow()
+	require.True(t, ok)
+	require.Equal(t, "abc", string(row210.Row.GetBytes(0)))
+	require.Equal(t, int64(42), row210.Row.GetInt64(1))
+	require.Equal(t, int64(2), row210.Row.GetInt64(2))
+
+	// Subsequent DML@215 reuses the new layout cached at version 210.
+	ev215 := decodeRow(decB, `{"id":0,"database":"test","table":"t","pkNames":["id"],"isDdl":false,"type":"INSERT","es":1,"ts":1,"sql":"","mysqlType":{"id":"int","a":"varchar(32)","c":"int"},"data":[{"id":"3","a":"xyz","c":"43"}],"old":null,"_tidb":{"commitTs":215}}`)
+	require.Same(t, ev210.TableInfo, ev215.TableInfo)
+
+	// Lagging DML@150 still reuses intact version 0.
+	ev150 := decodeRow(decA, `{"id":0,"database":"test","table":"t","pkNames":["id"],"isDdl":false,"type":"INSERT","es":1,"ts":1,"sql":"","mysqlType":{"id":"int","a":"int"},"data":[{"id":"4","a":"20"}],"old":null,"_tidb":{"commitTs":150}}`)
+	require.Same(t, ev100.TableInfo, ev150.TableInfo)
+
+	// Poisoned empty DDL slot 300 filled first by leading DML@410 still allows lagging DML@350 rebuild.
+	provider.AddDDL("test", "t", 300)
+	ev410 := decodeRow(decB, `{"id":0,"database":"test","table":"t","pkNames":["id"],"isDdl":false,"type":"INSERT","es":1,"ts":1,"sql":"","mysqlType":{"id":"int","a":"varchar(32)","c":"int","d":"int"},"data":[{"id":"5","a":"k","c":"1","d":"9"}],"old":null,"_tidb":{"commitTs":410}}`)
+	ev350 := decodeRow(decA, `{"id":0,"database":"test","table":"t","pkNames":["id"],"isDdl":false,"type":"INSERT","es":1,"ts":1,"sql":"","mysqlType":{"id":"int","a":"varchar(32)","c":"int"},"data":[{"id":"6","a":"m","c":"2"}],"old":null,"_tidb":{"commitTs":350}}`)
+	require.NotSame(t, ev410.TableInfo, ev350.TableInfo)
+	require.Len(t, ev350.TableInfo.GetColumns(), 3)
+
+	// Primary-key-only change (identical mysqlType, different pkNames) triggers rebuild.
+	evPK := decodeRow(decB, `{"id":0,"database":"test","table":"t","pkNames":["id","c"],"isDdl":false,"type":"INSERT","es":1,"ts":1,"sql":"","mysqlType":{"id":"int","a":"varchar(32)","c":"int","d":"int"},"data":[{"id":"7","a":"n","c":"3","d":"4"}],"old":null,"_tidb":{"commitTs":420}}`)
+	require.NotSame(t, ev410.TableInfo, evPK.TableInfo)
+
+	// Key-only DELETE reuses cached TableInfo on matching PK type and rebuilds on PK type mismatch.
+	delReuse := decodeRow(decB, `{"id":0,"database":"test","table":"t","pkNames":["id","c"],"isDdl":false,"type":"DELETE","es":1,"ts":1,"sql":"","mysqlType":{"id":"int","c":"int"},"data":[{"id":"7","c":"3"}],"old":null,"_tidb":{"commitTs":421}}`)
+	require.Same(t, evPK.TableInfo, delReuse.TableInfo)
+	delMismatch := decodeRow(decB, `{"id":0,"database":"test","table":"t","pkNames":["id","c"],"isDdl":false,"type":"DELETE","es":1,"ts":1,"sql":"","mysqlType":{"id":"bigint","c":"int"},"data":[{"id":"7","c":"3"}],"old":null,"_tidb":{"commitTs":422}}`)
+	require.NotSame(t, evPK.TableInfo, delMismatch.TableInfo)
+	_, stillPK := provider.ReadAt("test", "t", 422)
+	require.Same(t, evPK.TableInfo, stillPK)
+}
+
+func BenchmarkCanalJSONQueryTableInfo50Cols(b *testing.B) {
+	mysqlTypes := make(map[string]string, 50)
+	mysqlTypes["id"] = "int"
+	for i := 1; i < 50; i++ {
+		mysqlTypes["col_"+strconv.Itoa(i)] = "varchar(64)"
+	}
+	msg := &canalJSONMessageWithTiDBExtension{
+		JSONMessage: &JSONMessage{
+			Schema:    "test",
+			Table:     "t50",
+			PKNames:   []string{"id"},
+			MySQLType: mysqlTypes,
+		},
+		Extensions: &tidbExtension{CommitTs: 100},
+	}
+	dec := &decoder{cache: common.NewTableInfoProvider()}
+	dec.queryTableInfo(msg, true)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		dec.queryTableInfo(msg, true)
+	}
+}
