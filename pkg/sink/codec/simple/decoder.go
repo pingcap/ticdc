@@ -59,14 +59,10 @@ type Decoder struct {
 	CachedDMLMessages []*common.DMLMessage
 }
 
-// NewDecoder returns a simple decoder, reusing externalStorage when provided.
+// NewDecoder returns a simple decoder, reusing storage when provided.
 func NewDecoder(
-	ctx context.Context, config *common.Config, db *sql.DB, externalStorage ...storeapi.Storage,
+	ctx context.Context, config *common.Config, db *sql.DB, storage storeapi.Storage,
 ) (common.EventDecoder, error) {
-	var storage storeapi.Storage
-	if len(externalStorage) > 0 {
-		storage = externalStorage[0]
-	}
 	var err error
 	if storage == nil && config.LargeMessageHandle.EnableClaimCheck() {
 		storageURI := config.LargeMessageHandle.ClaimCheckStorageURI

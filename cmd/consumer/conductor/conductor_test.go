@@ -16,6 +16,7 @@ package conductor
 
 import (
 	"context"
+	"maps"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -24,11 +25,11 @@ import (
 	"github.com/pingcap/ticdc/cmd/consumer/decode"
 	"github.com/pingcap/ticdc/cmd/consumer/source"
 	"github.com/pingcap/ticdc/cmd/consumer/writer"
-	commonType "github.com/pingcap/ticdc/pkg/common"
-	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
+	"github.com/pingcap/ticdc/pkg/common"
+	"github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/config"
 	codecCommon "github.com/pingcap/ticdc/pkg/sink/codec/common"
-	timodel "github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/stretchr/testify/require"
@@ -45,14 +46,14 @@ func (s *stubReader) Close()                                          {}
 type stubSchemaNotifierReader struct {
 	stubReader
 	processed []struct {
-		tables    []commonEvent.SchemaTableName
+		tables    []event.SchemaTableName
 		timestamp uint64
 	}
 }
 
-func (s *stubSchemaNotifierReader) MarkProcessed(tables []commonEvent.SchemaTableName, timestamp uint64) {
+func (s *stubSchemaNotifierReader) MarkProcessed(tables []event.SchemaTableName, timestamp uint64) {
 	s.processed = append(s.processed, struct {
-		tables    []commonEvent.SchemaTableName
+		tables    []event.SchemaTableName
 		timestamp uint64
 	}{
 		tables:    tables,
@@ -62,16 +63,13 @@ func (s *stubSchemaNotifierReader) MarkProcessed(tables []commonEvent.SchemaTabl
 
 func TestConductorFlushDDLWithoutDML(t *testing.T) {
 	c := New(&stubReader{partitions: 0}, codecCommon.NewTableInfoProvider())
-	w := writer.New(t.Context(), writer.Options{
-		DownstreamURI: "blackhole://",
-		ReplicaConfig: config.GetDefaultReplicaConfig(),
-	})
+	w := writer.New(t.Context(), "blackhole://", config.GetDefaultReplicaConfig())
 
 	var flushed []string
 	for i, q := range []string{"CREATE TABLE test.t1 (id INT PRIMARY KEY)", "CREATE TABLE test.t2 (id INT PRIMARY KEY)"} {
-		ddl := &commonEvent.DDLEvent{
+		ddl := &event.DDLEvent{
 			FinishedTs: uint64(100 + i),
-			Type:       byte(timodel.ActionCreateTable),
+			Type:       byte(model.ActionCreateTable),
 			SchemaName: "test",
 			TableName:  "t" + string(rune('1'+i)),
 			Query:      q,
@@ -101,94 +99,106 @@ func TestConductorPositionsNonMonotonicIdleAndBoundedMemory(t *testing.T) {
 	// Partition 0: larger CommitTs (500) followed by smaller CommitTs (150).
 	var acked0 atomic.Int64
 
-	dmlHigh := &commonEvent.DMLEvent{CommitTs: 500, PhysicalTableID: 1}
-	require.NoError(t, c.accept(dmlHigh, &source.Payload{Partition: 0, Offset: 1}))
-	c.recordPosition(&source.Payload{Partition: 0, Offset: 1, Ack: func(context.Context) error {
+	acceptAndRecord := func(e event.Event, payload *source.Payload) {
+		marker, err := c.acceptFuture(&decode.Future{
+			Events:  []event.Event{e},
+			Payload: payload,
+		})
+		require.NoError(t, err)
+		c.recordPosition(marker, payload)
+	}
+
+	dmlHigh := &event.DMLEvent{CommitTs: 500, PhysicalTableID: 1}
+	acceptAndRecord(dmlHigh, &source.Payload{Partition: 0, Offset: 1, Ack: func(context.Context) error {
 		acked0.Store(1)
 		return nil
 	}})
 
-	dmlLow := &commonEvent.DMLEvent{CommitTs: 150, PhysicalTableID: 1}
-	require.NoError(t, c.accept(dmlLow, &source.Payload{Partition: 0, Offset: 2}))
-	c.recordPosition(&source.Payload{Partition: 0, Offset: 2, Ack: func(context.Context) error {
+	dmlLow := &event.DMLEvent{CommitTs: 150, PhysicalTableID: 1}
+	acceptAndRecord(dmlLow, &source.Payload{Partition: 0, Offset: 2, Ack: func(context.Context) error {
 		acked0.Store(2)
 		return nil
 	}})
 
 	// Partition 1: idle partition receives only ResolvedEvent.
 	var acked1 atomic.Int64
-	require.NoError(t, c.accept(&commonEvent.ResolvedEvent{ResolvedTs: 200}, &source.Payload{Partition: 1, Offset: 10}))
-	c.recordPosition(&source.Payload{Partition: 1, Offset: 10, Ack: func(context.Context) error {
+	acceptAndRecord(&event.ResolvedEvent{ResolvedTs: 200}, &source.Payload{Partition: 1, Offset: 10, Ack: func(context.Context) error {
 		acked1.Store(10)
 		return nil
 	}})
 
+	confirm := func(checkpoint uint64) {
+		c.ackPositions(t.Context(), checkpoint, maps.Clone(c.positions))
+	}
+
 	// At checkpoint 200, Partition 0 must NOT skip past through=500 to ack offset 2.
 	// Partition 1's idle resolved payload (through=0 <= 200) must ack offset 10.
-	c.confirmPositions(t.Context(), 200)
+	confirm(200)
 	require.Equal(t, int64(0), acked0.Load())
 	require.Equal(t, int64(10), acked1.Load())
 
 	// At checkpoint 500, Partition 0 acks offset 2 and clears its slice.
-	c.confirmPositions(t.Context(), 500)
+	confirm(500)
 	require.Equal(t, int64(2), acked0.Load())
 	require.Empty(t, c.positions[0])
 
 	// Repeated enqueue + partial confirm keeps slice capacity bounded.
 	for i := uint64(1); i <= 2000; i++ {
-		require.NoError(t, c.accept(&commonEvent.DMLEvent{CommitTs: 1000 + i, PhysicalTableID: 1}, &source.Payload{Partition: 0}))
-		c.recordPosition(&source.Payload{Partition: 0, Ack: func(context.Context) error { return nil }})
+		acceptAndRecord(&event.DMLEvent{CommitTs: 1000 + i, PhysicalTableID: 1}, &source.Payload{
+			Partition: 0,
+			Ack:       func(context.Context) error { return nil },
+		})
 		if i%10 == 0 {
-			c.confirmPositions(t.Context(), 1000+i-1)
+			confirm(1000 + i - 1)
 			require.LessOrEqual(t, cap(c.positions[0]), 64)
 		}
 	}
-	c.confirmPositions(t.Context(), 5000)
+	confirm(5000)
 	require.Empty(t, c.positions[0])
 }
 
 func TestDDLBarrierScopeRenameExchangeAndCaseInsensitive(t *testing.T) {
-	alterRename := &commonEvent.DDLEvent{
-		Type:       byte(timodel.ActionRenameTable),
+	alterRename := &event.DDLEvent{
+		Type:       byte(model.ActionRenameTable),
 		SchemaName: "test",
 		TableName:  "t2",
 		Query:      "ALTER TABLE test.t1 RENAME TO test.t2",
 	}
 	require.NoError(t, setDDLTableNames(alterRename))
-	require.ElementsMatch(t, []commonEvent.SchemaTableName{
+	require.ElementsMatch(t, []event.SchemaTableName{
 		{SchemaName: "test", TableName: "t2"},
 		{SchemaName: "test", TableName: "t1"},
 	}, ddlProcessedTables(alterRename))
 
-	renameTables := &commonEvent.DDLEvent{
-		Type:       byte(timodel.ActionRenameTables),
+	renameTables := &event.DDLEvent{
+		Type:       byte(model.ActionRenameTables),
 		SchemaName: "test",
 		TableName:  "t3",
 		Query:      "RENAME TABLE test.t1 TO test.t3, test.t2 TO test.t4",
 	}
 	require.NoError(t, setDDLTableNames(renameTables))
-	require.ElementsMatch(t, []commonEvent.SchemaTableName{
+	require.ElementsMatch(t, []event.SchemaTableName{
 		{SchemaName: "test", TableName: "t3"},
 		{SchemaName: "test", TableName: "t1"},
 		{SchemaName: "test", TableName: "t2"},
 		{SchemaName: "test", TableName: "t4"},
 	}, ddlProcessedTables(renameTables))
 
-	exchange := &commonEvent.DDLEvent{
-		Type:       byte(timodel.ActionExchangeTablePartition),
+	exchange := &event.DDLEvent{
+		Type:       byte(model.ActionExchangeTablePartition),
 		SchemaName: "test",
 		TableName:  "p_tbl",
 		Query:      "ALTER TABLE test.p_tbl EXCHANGE PARTITION p0 WITH TABLE test.n_tbl",
 	}
 	require.NoError(t, setDDLTableNames(exchange))
-	require.ElementsMatch(t, []commonEvent.SchemaTableName{
+	require.ElementsMatch(t, []event.SchemaTableName{
 		{SchemaName: "test", TableName: "p_tbl"},
 		{SchemaName: "test", TableName: "n_tbl"},
 	}, ddlProcessedTables(exchange))
 
-	dml := &commonEvent.DMLEvent{
+	dml := &event.DMLEvent{
 		PhysicalTableID: 99,
-		TableInfo:       commonType.WrapTableInfo("TEST", &timodel.TableInfo{Name: ast.NewCIStr("T1")}),
+		TableInfo:       common.WrapTableInfo("TEST", &model.TableInfo{Name: ast.NewCIStr("T1")}),
 	}
 	require.True(t, ddl.BlocksTable(alterRename, dml))
 	require.True(t, ddl.BlocksTable(renameTables, dml))
@@ -196,7 +206,7 @@ func TestDDLBarrierScopeRenameExchangeAndCaseInsensitive(t *testing.T) {
 
 func TestConductorUnifiedWatermarkGateRowOrderAndHeapBlocking(t *testing.T) {
 	c := New(&stubReader{partitions: 0}, codecCommon.NewTableInfoProvider())
-	w := writer.New(t.Context(), writer.Options{DownstreamURI: "blackhole://", ReplicaConfig: config.GetDefaultReplicaConfig()})
+	w := writer.New(t.Context(), "blackhole://", config.GetDefaultReplicaConfig())
 
 	writerCtx, cancel := context.WithCancel(t.Context())
 	writerDone := make(chan error, 1)
@@ -208,8 +218,8 @@ func TestConductorUnifiedWatermarkGateRowOrderAndHeapBlocking(t *testing.T) {
 		<-writerDone
 	}()
 
-	t1Info := commonType.WrapTableInfo("test", &timodel.TableInfo{ID: 1, Name: ast.NewCIStr("t1")})
-	t2Info := commonType.WrapTableInfo("test", &timodel.TableInfo{ID: 2, Name: ast.NewCIStr("t2")})
+	t1Info := common.WrapTableInfo("test", &model.TableInfo{ID: 1, Name: ast.NewCIStr("t1")})
+	t2Info := common.WrapTableInfo("test", &model.TableInfo{ID: 2, Name: ast.NewCIStr("t2")})
 
 	var mu sync.Mutex
 	var flushed []string
@@ -220,32 +230,32 @@ func TestConductorUnifiedWatermarkGateRowOrderAndHeapBlocking(t *testing.T) {
 			mu.Unlock()
 		}
 	}
-	newDML := func(tableID int64, info *commonType.TableInfo, commitTs uint64, rt commonType.RowType, label string) *commonEvent.DMLEvent {
-		dml := &commonEvent.DMLEvent{
+	newDML := func(tableID int64, info *common.TableInfo, commitTs uint64, rt common.RowType, label string) *event.DMLEvent {
+		dml := &event.DMLEvent{
 			PhysicalTableID: tableID,
 			CommitTs:        commitTs,
 			TableInfo:       info,
 			Rows:            chunk.NewChunkWithCapacity(nil, 0),
-			RowTypes:        []commonType.RowType{rt},
+			RowTypes:        []common.RowType{rt},
 			Length:          1,
 		}
 		dml.AddPostFlushFunc(record(label))
 		return dml
 	}
 
-	require.NoError(t, c.accept(newDML(1, t1Info, 150, commonType.RowTypeInsert, "t1:insert@150"), &source.Payload{}))
-	require.NoError(t, c.accept(newDML(1, t1Info, 150, commonType.RowTypeDelete, "t1:delete@150"), &source.Payload{}))
-	ddl150 := &commonEvent.DDLEvent{
+	require.NoError(t, c.accept(newDML(1, t1Info, 150, common.RowTypeInsert, "t1:insert@150"), &source.Payload{}))
+	require.NoError(t, c.accept(newDML(1, t1Info, 150, common.RowTypeDelete, "t1:delete@150"), &source.Payload{}))
+	ddl150 := &event.DDLEvent{
 		FinishedTs: 150,
-		Type:       byte(timodel.ActionAddColumn),
+		Type:       byte(model.ActionAddColumn),
 		SchemaName: "test",
 		TableName:  "t1",
 		Query:      "ALTER TABLE test.t1 ADD COLUMN c INT",
 	}
 	ddl150.AddPostFlushFunc(record("t1:ddl@150"))
 	require.NoError(t, c.accept(ddl150, &source.Payload{}))
-	require.NoError(t, c.accept(newDML(1, t1Info, 160, commonType.RowTypeInsert, "t1:insert@160"), &source.Payload{}))
-	require.NoError(t, c.accept(newDML(2, t2Info, 130, commonType.RowTypeInsert, "t2:insert@130"), &source.Payload{}))
+	require.NoError(t, c.accept(newDML(1, t1Info, 160, common.RowTypeInsert, "t1:insert@160"), &source.Payload{}))
+	require.NoError(t, c.accept(newDML(2, t2Info, 130, common.RowTypeInsert, "t2:insert@130"), &source.Payload{}))
 
 	c.advanceWatermark(140, 0)
 	require.NoError(t, c.flush(t.Context(), w))
@@ -272,7 +282,7 @@ func TestConductorUnifiedWatermarkGateRowOrderAndHeapBlocking(t *testing.T) {
 func TestConductorEffectiveWatermarkPendingDecodeAndInvertedOrder(t *testing.T) {
 	schemas := codecCommon.NewTableInfoProvider()
 	c := New(&stubReader{partitions: 2}, schemas)
-	w := writer.New(t.Context(), writer.Options{DownstreamURI: "blackhole://", ReplicaConfig: config.GetDefaultReplicaConfig()})
+	w := writer.New(t.Context(), "blackhole://", config.GetDefaultReplicaConfig())
 
 	writerCtx, cancel := context.WithCancel(t.Context())
 	writerDone := make(chan error, 1)
@@ -284,7 +294,7 @@ func TestConductorEffectiveWatermarkPendingDecodeAndInvertedOrder(t *testing.T) 
 		<-writerDone
 	}()
 
-	t1Info := commonType.WrapTableInfo("test", &timodel.TableInfo{ID: 1, Name: ast.NewCIStr("t1"), UpdateTS: 200})
+	t1Info := common.WrapTableInfo("test", &model.TableInfo{ID: 1, Name: ast.NewCIStr("t1"), UpdateTS: 200})
 	schemas.WriteTableInfo(t1Info, 0)
 
 	var mu sync.Mutex
@@ -296,13 +306,13 @@ func TestConductorEffectiveWatermarkPendingDecodeAndInvertedOrder(t *testing.T) 
 			mu.Unlock()
 		}
 	}
-	newDML := func(commitTs uint64, label string) *commonEvent.DMLEvent {
-		dml := &commonEvent.DMLEvent{
+	newDML := func(commitTs uint64, label string) *event.DMLEvent {
+		dml := &event.DMLEvent{
 			PhysicalTableID: 1,
 			CommitTs:        commitTs,
 			TableInfo:       t1Info,
 			Rows:            chunk.NewChunkWithCapacity(nil, 0),
-			RowTypes:        []commonType.RowType{commonType.RowTypeInsert},
+			RowTypes:        []common.RowType{common.RowTypeInsert},
 			Length:          1,
 		}
 		dml.AddPostFlushFunc(record(label))
@@ -310,30 +320,33 @@ func TestConductorEffectiveWatermarkPendingDecodeAndInvertedOrder(t *testing.T) 
 	}
 
 	// Pending placeholder at CommitTs=200 must cap effectiveW at 199 even when W=300.
-	require.NoError(t, c.acceptFuture(&decode.Future{
+	_, err := c.acceptFuture(&decode.Future{
 		Payload: &source.Payload{Partition: 0, Offset: 1},
 		Pending: []decode.PendingDecode{{ID: 1, CommitTs: 200}},
-	}))
-	ddl220 := &commonEvent.DDLEvent{
+	})
+	require.NoError(t, err)
+	ddl220 := &event.DDLEvent{
 		FinishedTs: 220,
-		Type:       byte(timodel.ActionAddColumn),
+		Type:       byte(model.ActionAddColumn),
 		SchemaName: "test",
 		TableName:  "t1",
 		Query:      "ALTER TABLE test.t1 ADD COLUMN c INT",
 	}
 	ddl220.AddPostFlushFunc(record("t1:ddl@220"))
-	require.NoError(t, c.acceptFuture(&decode.Future{
+	_, err = c.acceptFuture(&decode.Future{
 		Payload: &source.Payload{Partition: 0, Offset: 2},
-		Events: []commonEvent.Event{
+		Events: []event.Event{
 			ddl220,
 			newDML(250, "t1:dml@250"),
-			&commonEvent.ResolvedEvent{ResolvedTs: 300},
+			&event.ResolvedEvent{ResolvedTs: 300},
 		},
-	}))
-	require.NoError(t, c.acceptFuture(&decode.Future{
+	})
+	require.NoError(t, err)
+	_, err = c.acceptFuture(&decode.Future{
 		Payload: &source.Payload{Partition: 1, Offset: 1},
-		Events:  []commonEvent.Event{&commonEvent.ResolvedEvent{ResolvedTs: 300}},
-	}))
+		Events:  []event.Event{&event.ResolvedEvent{ResolvedTs: 300}},
+	})
+	require.NoError(t, err)
 
 	require.NoError(t, c.flush(t.Context(), w))
 	require.Equal(t, uint64(199), c.effectiveWatermark())
@@ -342,10 +355,11 @@ func TestConductorEffectiveWatermarkPendingDecodeAndInvertedOrder(t *testing.T) 
 	require.Equal(t, uint64(199), w.Checkpoint())
 
 	// Resolving placeholder 1 releases effectiveW to 300, allowing 200 -> DDL 220 -> 250.
-	require.NoError(t, c.acceptFuture(&decode.Future{
+	_, err = c.acceptFuture(&decode.Future{
 		Payload:  &source.Payload{Partition: 1, Offset: 2},
 		Resolved: []decode.ResolvedDML{{ID: 1, DML: newDML(200, "t1:dml@200"), Partition: 0, Offset: 1}},
-	}))
+	})
+	require.NoError(t, err)
 	require.NoError(t, c.flush(t.Context(), w))
 	require.Equal(t, uint64(300), c.effectiveWatermark())
 	require.Equal(t, uint64(300), schemas.ReleasedWatermark())
@@ -353,14 +367,16 @@ func TestConductorEffectiveWatermarkPendingDecodeAndInvertedOrder(t *testing.T) 
 	require.Equal(t, uint64(300), w.Checkpoint())
 
 	// Inverted arrival: ResolvedDML arrives before PendingDecode must clear cleanly without leaking.
-	require.NoError(t, c.acceptFuture(&decode.Future{
+	_, err = c.acceptFuture(&decode.Future{
 		Payload:  &source.Payload{Partition: 1, Offset: 3},
 		Resolved: []decode.ResolvedDML{{ID: 2, DML: newDML(305, "t1:dml@305"), Partition: 0, Offset: 3}},
-	}))
-	require.NoError(t, c.acceptFuture(&decode.Future{
+	})
+	require.NoError(t, err)
+	_, err = c.acceptFuture(&decode.Future{
 		Payload: &source.Payload{Partition: 0, Offset: 3},
 		Pending: []decode.PendingDecode{{ID: 2, CommitTs: 305}},
-	}))
+	})
+	require.NoError(t, err)
 	require.Empty(t, c.pendingDecodes)
 	require.Empty(t, c.resolvedDecodes)
 	require.Equal(t, uint64(300), c.effectiveWatermark())
@@ -368,7 +384,7 @@ func TestConductorEffectiveWatermarkPendingDecodeAndInvertedOrder(t *testing.T) 
 
 func TestConductorBlockedTableReentersReadyHeapAndCreateTableLike(t *testing.T) {
 	c := New(&stubReader{partitions: 0}, codecCommon.NewTableInfoProvider())
-	w := writer.New(t.Context(), writer.Options{DownstreamURI: "blackhole://", ReplicaConfig: config.GetDefaultReplicaConfig()})
+	w := writer.New(t.Context(), "blackhole://", config.GetDefaultReplicaConfig())
 
 	writerCtx, cancel := context.WithCancel(t.Context())
 	writerDone := make(chan error, 1)
@@ -380,7 +396,7 @@ func TestConductorBlockedTableReentersReadyHeapAndCreateTableLike(t *testing.T) 
 		<-writerDone
 	}()
 
-	t1Info := commonType.WrapTableInfo("test", &timodel.TableInfo{ID: 1, Name: ast.NewCIStr("t1")})
+	t1Info := common.WrapTableInfo("test", &model.TableInfo{ID: 1, Name: ast.NewCIStr("t1")})
 	var mu sync.Mutex
 	var flushed []string
 	record := func(label string) func() {
@@ -390,13 +406,13 @@ func TestConductorBlockedTableReentersReadyHeapAndCreateTableLike(t *testing.T) 
 			mu.Unlock()
 		}
 	}
-	newDML := func(commitTs uint64, label string) *commonEvent.DMLEvent {
-		dml := &commonEvent.DMLEvent{
+	newDML := func(commitTs uint64, label string) *event.DMLEvent {
+		dml := &event.DMLEvent{
 			PhysicalTableID: 1,
 			CommitTs:        commitTs,
 			TableInfo:       t1Info,
 			Rows:            chunk.NewChunkWithCapacity(nil, 0),
-			RowTypes:        []commonType.RowType{commonType.RowTypeInsert},
+			RowTypes:        []common.RowType{common.RowTypeInsert},
 			Length:          1,
 		}
 		dml.AddPostFlushFunc(record(label))
@@ -404,9 +420,9 @@ func TestConductorBlockedTableReentersReadyHeapAndCreateTableLike(t *testing.T) 
 	}
 
 	// Queue ALTER@150 and DML@160 first so t1 stays blocked, then deliver an earlier DML@140.
-	ddl150 := &commonEvent.DDLEvent{
+	ddl150 := &event.DDLEvent{
 		FinishedTs: 150,
-		Type:       byte(timodel.ActionAddColumn),
+		Type:       byte(model.ActionAddColumn),
 		SchemaName: "test",
 		TableName:  "t1",
 		Query:      "ALTER TABLE test.t1 ADD COLUMN c INT",
@@ -416,20 +432,20 @@ func TestConductorBlockedTableReentersReadyHeapAndCreateTableLike(t *testing.T) 
 	require.NoError(t, c.accept(newDML(160, "t1:dml@160"), &source.Payload{}))
 	require.Empty(t, c.readyHeap)
 	require.Len(t, c.pendingDML, 1)
-	require.True(t, c.pendingDML[1].blocked)
+	require.Negative(t, c.pendingDML[1].heapIndex)
 
 	require.NoError(t, c.accept(newDML(140, "t1:dml@140"), &source.Payload{}))
 	require.Len(t, c.readyHeap, 1)
-	require.False(t, c.pendingDML[1].blocked)
+	require.GreaterOrEqual(t, c.pendingDML[1].heapIndex, 0)
 
 	c.advanceWatermark(150, 0)
 	require.NoError(t, c.flush(t.Context(), w))
 	require.Equal(t, []string{"t1:dml@140", "t1:ddl@150"}, flushed)
 
 	// CREATE TABLE ... LIKE ... references a source table, so it must wait for W >= FinishedTs.
-	createLike := &commonEvent.DDLEvent{
+	createLike := &event.DDLEvent{
 		FinishedTs: 200,
-		Type:       byte(timodel.ActionCreateTable),
+		Type:       byte(model.ActionCreateTable),
 		SchemaName: "test",
 		TableName:  "t2",
 		Query:      "CREATE TABLE test.t2 LIKE test.t1",
@@ -448,9 +464,9 @@ func TestConductorCreateTableLikeMarksOnlyCreatedTableProcessed(t *testing.T) {
 	reader := &stubSchemaNotifierReader{}
 	c := New(reader, codecCommon.NewTableInfoProvider())
 
-	createLike := &commonEvent.DDLEvent{
+	createLike := &event.DDLEvent{
 		FinishedTs: 200,
-		Type:       byte(timodel.ActionCreateTable),
+		Type:       byte(model.ActionCreateTable),
 		SchemaName: "test",
 		TableName:  "t2",
 		Query:      "CREATE TABLE test.t2 LIKE test.t1",
@@ -458,8 +474,8 @@ func TestConductorCreateTableLikeMarksOnlyCreatedTableProcessed(t *testing.T) {
 	require.NoError(t, c.accept(createLike, &source.Payload{}))
 	require.Len(t, reader.processed, 1)
 	require.Equal(t, uint64(200), reader.processed[0].timestamp)
-	require.Equal(t, []commonEvent.SchemaTableName{{SchemaName: "test", TableName: "t2"}}, reader.processed[0].tables)
-	require.Equal(t, []commonEvent.SchemaTableName{
+	require.Equal(t, []event.SchemaTableName{{SchemaName: "test", TableName: "t2"}}, reader.processed[0].tables)
+	require.Equal(t, []event.SchemaTableName{
 		{SchemaName: "test", TableName: "t2"},
 		{SchemaName: "test", TableName: "t1"},
 	}, createLike.BlockedTableNames)
@@ -467,15 +483,12 @@ func TestConductorCreateTableLikeMarksOnlyCreatedTableProcessed(t *testing.T) {
 
 func TestConductorWaitsWatermarkForOutOfOrderCreateDDLs(t *testing.T) {
 	c := New(&stubReader{partitions: 2}, codecCommon.NewTableInfoProvider())
-	w := writer.New(t.Context(), writer.Options{
-		DownstreamURI: "blackhole://",
-		ReplicaConfig: config.GetDefaultReplicaConfig(),
-	})
+	w := writer.New(t.Context(), "blackhole://", config.GetDefaultReplicaConfig())
 
 	var flushed []string
-	createTable := &commonEvent.DDLEvent{
+	createTable := &event.DDLEvent{
 		FinishedTs: 120,
-		Type:       byte(timodel.ActionCreateTable),
+		Type:       byte(model.ActionCreateTable),
 		SchemaName: "test",
 		TableName:  "t",
 		Query:      "CREATE TABLE test.t (id INT PRIMARY KEY)",
@@ -483,9 +496,9 @@ func TestConductorWaitsWatermarkForOutOfOrderCreateDDLs(t *testing.T) {
 	createTable.AddPostFlushFunc(func() {
 		flushed = append(flushed, "create_table@120")
 	})
-	createDB := &commonEvent.DDLEvent{
+	createDB := &event.DDLEvent{
 		FinishedTs: 100,
-		Type:       byte(timodel.ActionCreateSchema),
+		Type:       byte(model.ActionCreateSchema),
 		SchemaName: "test",
 		Query:      "CREATE DATABASE test",
 	}
@@ -507,10 +520,10 @@ func TestConductorWaitsWatermarkForOutOfOrderCreateDDLs(t *testing.T) {
 
 type stubValidatorReader struct {
 	stubReader
-	onCheck func(dml *commonEvent.DMLEvent)
+	onCheck func(dml *event.DMLEvent)
 }
 
-func (s *stubValidatorReader) CheckDML(dml *commonEvent.DMLEvent, _ int32, _ int64) {
+func (s *stubValidatorReader) CheckDML(dml *event.DMLEvent, _ int32, _ int64) {
 	if s.onCheck != nil {
 		s.onCheck(dml)
 	}
@@ -523,10 +536,7 @@ func TestConductorFlushDrainsWholeCommitTsGroupAndPreservesRoundBoundForZeroTs(t
 
 	reader := &stubValidatorReader{}
 	c := New(reader, codecCommon.NewTableInfoProvider())
-	w := writer.New(t.Context(), writer.Options{
-		DownstreamURI: "blackhole://",
-		ReplicaConfig: config.GetDefaultReplicaConfig(),
-	})
+	w := writer.New(t.Context(), "blackhole://", config.GetDefaultReplicaConfig())
 
 	writerCtx, cancel := context.WithCancel(t.Context())
 	writerDone := make(chan error, 1)
@@ -538,7 +548,7 @@ func TestConductorFlushDrainsWholeCommitTsGroupAndPreservesRoundBoundForZeroTs(t
 		<-writerDone
 	}()
 
-	reader.onCheck = func(dml *commonEvent.DMLEvent) {
+	reader.onCheck = func(dml *event.DMLEvent) {
 		if dml.CommitTs == 100 {
 			drainedOrder = append(drainedOrder, dml.PhysicalTableID)
 			if dml.PhysicalTableID == 1 {
@@ -551,15 +561,15 @@ func TestConductorFlushDrainsWholeCommitTsGroupAndPreservesRoundBoundForZeroTs(t
 		}
 	}
 
-	t1Info := commonType.WrapTableInfo("test", &timodel.TableInfo{ID: 1, Name: ast.NewCIStr("t1")})
-	t2Info := commonType.WrapTableInfo("test", &timodel.TableInfo{ID: 2, Name: ast.NewCIStr("t2")})
-	newDML := func(tableID int64, info *commonType.TableInfo, commitTs uint64, rt commonType.RowType) *commonEvent.DMLEvent {
-		dml := &commonEvent.DMLEvent{
+	t1Info := common.WrapTableInfo("test", &model.TableInfo{ID: 1, Name: ast.NewCIStr("t1")})
+	t2Info := common.WrapTableInfo("test", &model.TableInfo{ID: 2, Name: ast.NewCIStr("t2")})
+	newDML := func(tableID int64, info *common.TableInfo, commitTs uint64, rt common.RowType) *event.DMLEvent {
+		dml := &event.DMLEvent{
 			PhysicalTableID: tableID,
 			CommitTs:        commitTs,
 			TableInfo:       info,
 			Rows:            chunk.NewChunkWithCapacity(nil, 0),
-			RowTypes:        []commonType.RowType{rt},
+			RowTypes:        []common.RowType{rt},
 			Length:          1,
 		}
 		dml.AddPostFlushFunc(func() {
@@ -570,12 +580,12 @@ func TestConductorFlushDrainsWholeCommitTsGroupAndPreservesRoundBoundForZeroTs(t
 
 	// Queue roundRows+5 rows for t1@100 and 2 rows for t2@100 (both with Delete & Insert).
 	t1GroupRows := roundRows + 5
-	require.NoError(t, c.accept(newDML(1, t1Info, 100, commonType.RowTypeDelete), &source.Payload{}))
+	require.NoError(t, c.accept(newDML(1, t1Info, 100, common.RowTypeDelete), &source.Payload{}))
 	for i := 1; i < t1GroupRows; i++ {
-		require.NoError(t, c.accept(newDML(1, t1Info, 100, commonType.RowTypeInsert), &source.Payload{}))
+		require.NoError(t, c.accept(newDML(1, t1Info, 100, common.RowTypeInsert), &source.Payload{}))
 	}
-	require.NoError(t, c.accept(newDML(2, t2Info, 100, commonType.RowTypeInsert), &source.Payload{}))
-	require.NoError(t, c.accept(newDML(2, t2Info, 100, commonType.RowTypeDelete), &source.Payload{}))
+	require.NoError(t, c.accept(newDML(2, t2Info, 100, common.RowTypeInsert), &source.Payload{}))
+	require.NoError(t, c.accept(newDML(2, t2Info, 100, common.RowTypeDelete), &source.Payload{}))
 
 	c.advanceWatermark(100, 0)
 	require.NoError(t, c.flush(t.Context(), w))
@@ -596,7 +606,7 @@ func TestConductorFlushDrainsWholeCommitTsGroupAndPreservesRoundBoundForZeroTs(t
 	observedFlushedDuringT1 = nil
 	zeroRows := roundRows + 10
 	for range zeroRows {
-		require.NoError(t, c.accept(newDML(1, t1Info, 0, commonType.RowTypeInsert), &source.Payload{}))
+		require.NoError(t, c.accept(newDML(1, t1Info, 0, common.RowTypeInsert), &source.Payload{}))
 	}
 	require.NoError(t, c.flush(t.Context(), w))
 	require.Len(t, observedFlushedDuringT1, zeroRows)

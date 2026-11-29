@@ -20,7 +20,7 @@ import (
 
 	"github.com/golang/mock/gomock"
 	"github.com/pingcap/ticdc/cmd/consumer/ddl"
-	sinkmock "github.com/pingcap/ticdc/downstreamadapter/sink/mock"
+	"github.com/pingcap/ticdc/downstreamadapter/sink/mock"
 	"github.com/pingcap/ticdc/pkg/common"
 	"github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/integrity"
@@ -30,7 +30,7 @@ import (
 
 func TestWriterAdvanceCheckpointNotifiesTarget(t *testing.T) {
 	ctrl := gomock.NewController(t)
-	target := sinkmock.NewMockSink(ctrl)
+	target := mock.NewMockSink(ctrl)
 	gomock.InOrder(
 		target.EXPECT().AddCheckpointTs(uint64(100)).Times(1),
 		target.EXPECT().AddCheckpointTs(uint64(149)).Times(1),
@@ -41,12 +41,12 @@ func TestWriterAdvanceCheckpointNotifiesTarget(t *testing.T) {
 		mutations: make(map[mutationKey]bool),
 	}
 
-	w.Advance(Progress{Watermark: 100})
+	w.Advance(100, 0)
 	w.advanceCheckpoint()
 	// Calling again without progress must not re-emit the same checkpoint.
 	w.advanceCheckpoint()
 
-	w.Advance(Progress{Watermark: 200, Pending: 150})
+	w.Advance(200, 150)
 	w.advanceCheckpoint()
 
 	require.Equal(t, uint64(149), w.Checkpoint())
@@ -72,7 +72,7 @@ func TestWriterReplayDedupAcrossCheckpointAndOutOfOrder(t *testing.T) {
 	dml100Replay.AddPostFlushFunc(func() { replayed100Flushed = true })
 
 	ctrl := gomock.NewController(t)
-	target := sinkmock.NewMockSink(ctrl)
+	target := mock.NewMockSink(ctrl)
 	var written []uint64
 	gomock.InOrder(
 		target.EXPECT().AddDMLEvent(gomock.Any()).Do(func(dml *event.DMLEvent) {
@@ -93,7 +93,7 @@ func TestWriterReplayDedupAcrossCheckpointAndOutOfOrder(t *testing.T) {
 		ddlWrites: make(map[ddl.Key]bool),
 	}
 
-	w.Advance(Progress{Watermark: 100})
+	w.Advance(100, 0)
 	w.AddDML(dml200)
 	require.NoError(t, w.Flush(t.Context()))
 	require.Equal(t, uint64(100), w.Checkpoint())
@@ -110,7 +110,7 @@ func TestWriterReplayDedupAcrossCheckpointAndOutOfOrder(t *testing.T) {
 	require.True(t, replayed100Flushed)
 	require.Equal(t, []uint64{200, 150}, written)
 
-	w.Advance(Progress{Watermark: 200})
+	w.Advance(200, 0)
 	require.NoError(t, w.Flush(t.Context()))
 	require.Equal(t, uint64(200), w.Checkpoint())
 	require.Empty(t, w.mutations)
@@ -127,7 +127,7 @@ func TestWriterFlushOrdersDMLBeforeDDLAndRetainsDDLWrites(t *testing.T) {
 	ddlEvent.FinishedTs = 150
 
 	ctrl := gomock.NewController(t)
-	target := sinkmock.NewMockSink(ctrl)
+	target := mock.NewMockSink(ctrl)
 	gomock.InOrder(
 		target.EXPECT().AddDMLEvent(gomock.Any()).Do(func(dml *event.DMLEvent) {
 			dml.PostFlush()
@@ -146,7 +146,7 @@ func TestWriterFlushOrdersDMLBeforeDDLAndRetainsDDLWrites(t *testing.T) {
 	w.AddDML(dml100)
 	require.NoError(t, w.WriteDDL(t.Context(), ddlEvent))
 
-	w.Advance(Progress{Watermark: 200})
+	w.Advance(200, 0)
 	require.NoError(t, w.Flush(t.Context()))
 	require.Equal(t, uint64(200), w.Checkpoint())
 	require.True(t, w.ddlWrites[ddl.KeyOf(ddlEvent)])
@@ -190,7 +190,7 @@ func TestWriterFilterRowsPartialMultiRowWithUpdate(t *testing.T) {
 	batch.AddPostFlushFunc(func() { batchFlushed = true })
 
 	ctrl := gomock.NewController(t)
-	target := sinkmock.NewMockSink(ctrl)
+	target := mock.NewMockSink(ctrl)
 	var filtered *event.DMLEvent
 	gomock.InOrder(
 		target.EXPECT().AddDMLEvent(gomock.Any()).Do(func(dml *event.DMLEvent) {
@@ -293,7 +293,7 @@ func TestWriterAddDMLMergesSameTableCommitTsAndSetsDispatcherID(t *testing.T) {
 	t1Second.AddPostFlushFunc(func() { events = append(events, "t1-3:flush") })
 
 	ctrl := gomock.NewController(t)
-	target := sinkmock.NewMockSink(ctrl)
+	target := mock.NewMockSink(ctrl)
 	flushedByTable := make(map[int64]*event.DMLEvent)
 	target.EXPECT().AddDMLEvent(gomock.Any()).Do(func(dml *event.DMLEvent) {
 		flushedByTable[dml.PhysicalTableID] = dml
@@ -307,7 +307,7 @@ func TestWriterAddDMLMergesSameTableCommitTsAndSetsDispatcherID(t *testing.T) {
 		mutations: make(map[mutationKey]bool),
 		ddlWrites: make(map[ddl.Key]bool),
 	}
-	w.Advance(Progress{Watermark: 300})
+	w.Advance(300, 0)
 
 	// Interleave t1 and t2 events at the same CommitTs=300.
 	w.AddDML(ins1)
@@ -404,9 +404,10 @@ func TestWriterAddDMLMergeBoundaries(t *testing.T) {
 	require.Len(t, w.pendingDML, 2)
 	w.pendingDML = nil
 
-	// A merged CommitTs event exceeding batchRows is still kept whole by selectBatch.
+	// A merged CommitTs event exceeding 1024 rows is still kept whole by selectBatch.
+	const mergedRows = 1029
 	base := helper.DML2Event("test", "t", "insert into test.t values (8, 80, 1)")
-	for range batchRows + 5 {
+	for range mergedRows {
 		dml := event.NewDMLEvent(common.DispatcherID{}, base.PhysicalTableID, base.StartTs, 400, base.TableInfo)
 		dml.Rows = chunk.NewChunkWithCapacity(base.TableInfo.GetFieldSlice(), 1)
 		dml.Rows.Append(base.Rows, 0, 1)
@@ -415,10 +416,10 @@ func TestWriterAddDMLMergeBoundaries(t *testing.T) {
 		w.AddDML(dml)
 	}
 	require.Len(t, w.pendingDML, 1)
-	require.Equal(t, int32(batchRows+5), w.pendingDML[0].Len())
+	require.Equal(t, int32(mergedRows), w.pendingDML[0].Len())
 	selected := w.selectBatch()
 	require.Len(t, selected, 1)
-	require.Equal(t, int32(batchRows+5), selected[0].Len())
+	require.Equal(t, int32(mergedRows), selected[0].Len())
 	w.pendingDML = nil
 
 	// Merging into an event whose Rows is nil must preserve src.Rows.

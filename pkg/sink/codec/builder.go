@@ -56,15 +56,8 @@ func NewEventEncoder(
 	}
 }
 
-// NewEventDecoder creates a new event decoder.
+// NewEventDecoder creates an event decoder, reusing externalStorage or schemaM when provided.
 func NewEventDecoder(
-	ctx context.Context, codecConfig *common.Config, topic string, upstreamTiDB *sql.DB,
-) (common.EventDecoder, error) {
-	return NewEventDecoderWithResources(ctx, codecConfig, topic, upstreamTiDB, nil, nil)
-}
-
-// NewEventDecoderWithResources creates an event decoder, reusing externalStorage or schemaM when provided.
-func NewEventDecoderWithResources(
 	ctx context.Context,
 	codecConfig *common.Config,
 	topic string,

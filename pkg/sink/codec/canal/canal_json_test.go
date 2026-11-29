@@ -85,7 +85,7 @@ func TestIntegerContentCompatible(t *testing.T) {
 	messages := encoder.Build()
 	require.Len(t, messages, 1)
 
-	decoder, err := NewDecoder(ctx, codecConfig, nil)
+	decoder, err := NewDecoder(ctx, codecConfig, nil, nil)
 	require.NoError(t, err)
 
 	decoder.AddKeyValue(messages[0].Key, messages[0].Value)
@@ -169,7 +169,7 @@ func TestIntegerTypes(t *testing.T) {
 			messages := encoder.Build()
 			require.Len(t, messages, 1)
 
-			decoder, err := NewDecoder(ctx, codecConfig, nil)
+			decoder, err := NewDecoder(ctx, codecConfig, nil, nil)
 			require.NoError(t, err)
 
 			decoder.AddKeyValue(messages[0].Key, messages[0].Value)
@@ -230,7 +230,7 @@ func TestFloatTypes(t *testing.T) {
 
 	m := encoder.Build()[0]
 
-	decoder, err := NewDecoder(ctx, codecConfig, nil)
+	decoder, err := NewDecoder(ctx, codecConfig, nil, nil)
 	require.NoError(t, err)
 
 	decoder.AddKeyValue(m.Key, m.Value)
@@ -279,7 +279,7 @@ func TestTimeTypes(t *testing.T) {
 
 	m := encoder.Build()[0]
 
-	decoder, err := NewDecoder(ctx, codecConfig, nil)
+	decoder, err := NewDecoder(ctx, codecConfig, nil, nil)
 	require.NoError(t, err)
 
 	decoder.AddKeyValue(m.Key, m.Value)
@@ -329,7 +329,7 @@ func TestStringTypes(t *testing.T) {
 
 	m := encoder.Build()[0]
 
-	decoder, err := NewDecoder(ctx, codecConfig, nil)
+	decoder, err := NewDecoder(ctx, codecConfig, nil, nil)
 	require.NoError(t, err)
 
 	decoder.AddKeyValue(m.Key, m.Value)
@@ -379,7 +379,7 @@ func TestBlobTypes(t *testing.T) {
 
 	m := encoder.Build()[0]
 
-	decoder, err := NewDecoder(ctx, codecConfig, nil)
+	decoder, err := NewDecoder(ctx, codecConfig, nil, nil)
 	require.NoError(t, err)
 
 	decoder.AddKeyValue(m.Key, m.Value)
@@ -429,7 +429,7 @@ func TestTextTypes(t *testing.T) {
 
 	m := encoder.Build()[0]
 
-	decoder, err := NewDecoder(ctx, codecConfig, nil)
+	decoder, err := NewDecoder(ctx, codecConfig, nil, nil)
 	require.NoError(t, err)
 
 	decoder.AddKeyValue(m.Key, m.Value)
@@ -488,7 +488,7 @@ func TestOtherTypes(t *testing.T) {
 
 	m := encoder.Build()[0]
 
-	decoder, err := NewDecoder(ctx, codecConfig, nil)
+	decoder, err := NewDecoder(ctx, codecConfig, nil, nil)
 	require.NoError(t, err)
 
 	decoder.AddKeyValue(m.Key, m.Value)
@@ -546,7 +546,7 @@ func TestDMLEventWithColumnSelector(t *testing.T) {
 
 	m := encoder.Build()[0]
 
-	decoder, err := NewDecoder(ctx, codecConfig, nil)
+	decoder, err := NewDecoder(ctx, codecConfig, nil, nil)
 	require.NoError(t, err)
 
 	decoder.AddKeyValue(m.Key, m.Value)
@@ -605,7 +605,7 @@ func TestDMLMultiplePK(t *testing.T) {
 
 	m := encoder.Build()[0]
 
-	decoder, err := NewDecoder(ctx, codecConfig, nil)
+	decoder, err := NewDecoder(ctx, codecConfig, nil, nil)
 	require.NoError(t, err)
 
 	decoder.AddKeyValue(m.Key, m.Value)
@@ -793,7 +793,7 @@ func TestLargeMessageClaimCheck(t *testing.T) {
 	m := encoder.Build()[0]
 	require.NotNil(t, m.Callback)
 
-	dec, err := NewDecoder(ctx, codecConfig, nil)
+	dec, err := NewDecoder(ctx, codecConfig, nil, nil)
 	require.NoError(t, err)
 
 	dec.AddKeyValue(m.Key, m.Value)
@@ -884,7 +884,7 @@ func TestMessageLargeHandleKeyOnly(t *testing.T) {
 	m := encoder.Build()[0]
 	require.NotNil(t, m.Callback)
 
-	decoder, err := NewDecoder(ctx, codecConfig, nil)
+	decoder, err := NewDecoder(ctx, codecConfig, nil, nil)
 	require.NoError(t, err)
 
 	decoder.AddKeyValue(m.Key, m.Value)
@@ -964,7 +964,7 @@ func TestDMLTypeEvent(t *testing.T) {
 	encoder, err := NewJSONRowEventEncoder(codecConfig, nil)
 	require.NoError(t, err)
 
-	decoder, err := NewDecoder(ctx, codecConfig, nil)
+	decoder, err := NewDecoder(ctx, codecConfig, nil, nil)
 	require.NoError(t, err)
 
 	for _, event := range []*commonEvent.RowEvent{
@@ -1001,7 +1001,7 @@ func TestDMLTypeEvent(t *testing.T) {
 
 	message := encoder.Build()[0]
 
-	decoder, err = NewDecoder(ctx, codecConfig, nil)
+	decoder, err = NewDecoder(ctx, codecConfig, nil, nil)
 	require.NoError(t, err)
 
 	decoder.AddKeyValue(message.Key, message.Value)
@@ -1027,7 +1027,7 @@ func TestDDLSequence(t *testing.T) {
 	encoder, err := NewJSONRowEventEncoder(codecConfig, nil)
 	require.NoError(t, err)
 
-	dec, err := NewDecoder(ctx, codecConfig, nil)
+	dec, err := NewDecoder(ctx, codecConfig, nil, nil)
 	require.NoError(t, err)
 
 	createDB := helper.DDL2Event(`create database abc`)
@@ -1146,7 +1146,7 @@ func TestDecoderTableInfoCacheUsesDDLCommitTsAcrossColumnChanges(t *testing.T) {
 	codecConfig := common.NewConfig(config.ProtocolCanalJSON)
 	codecConfig.EnableTiDBExtension = true
 
-	decoder, err := NewDecoder(ctx, codecConfig, nil)
+	decoder, err := NewDecoder(ctx, codecConfig, nil, nil)
 	require.NoError(t, err)
 
 	buildRowMessage := func(commitTs uint64, mysqlTypes map[string]string) *canalJSONMessageWithTiDBExtension {
@@ -1299,7 +1299,7 @@ func TestCreateTableDDL(t *testing.T) {
 		message, err := encoder.EncodeDDLEvent(ddlEvent)
 		require.NoError(t, err)
 
-		decoder, err := NewDecoder(ctx, codecConfig, nil)
+		decoder, err := NewDecoder(ctx, codecConfig, nil, nil)
 		require.NoError(t, err)
 
 		decoder.AddKeyValue(message.Key, message.Value)
@@ -1339,7 +1339,7 @@ func TestCheckpointTs(t *testing.T) {
 	message, err = encoder.EncodeCheckpointEvent(watermark)
 	require.NoError(t, err)
 
-	decoder, err := NewDecoder(ctx, codecConfig, nil)
+	decoder, err := NewDecoder(ctx, codecConfig, nil, nil)
 	require.NoError(t, err)
 
 	decoder.AddKeyValue(message.Key, message.Value)
@@ -1455,7 +1455,7 @@ func TestDDLInvalidatesCache(t *testing.T) {
 	require.NoError(t, err)
 
 	provider := common.NewTableInfoProvider()
-	dec, err := NewDecoder(ctx, cfg, nil)
+	dec, err := NewDecoder(ctx, cfg, nil, nil)
 	require.NoError(t, err)
 	dec.ShareTableInfo(provider)
 
@@ -1572,10 +1572,10 @@ func TestColdDelete(t *testing.T) {
 	require.Len(t, insertMsgs, 1)
 
 	provider := common.NewTableInfoProvider()
-	decA, err := NewDecoder(ctx, cfg, nil)
+	decA, err := NewDecoder(ctx, cfg, nil, nil)
 	require.NoError(t, err)
 	decA.ShareTableInfo(provider)
-	decB, err := NewDecoder(ctx, cfg, nil)
+	decB, err := NewDecoder(ctx, cfg, nil, nil)
 	require.NoError(t, err)
 	decB.ShareTableInfo(provider)
 

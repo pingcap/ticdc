@@ -133,12 +133,11 @@ func TestDecodeGroupBroadcastDDLDedupBootstrapAndStaleSkip(t *testing.T) {
 	require.Len(t, dmlMsgs, 1)
 
 	schemas := common.NewTableInfoProvider()
-	newSimple := func() decoder {
-		raw, err := simple.NewDecoder(t.Context(), cfg, nil)
+	newSimple := func() common.EventDecoder {
+		raw, err := simple.NewDecoder(t.Context(), cfg, nil, nil)
 		require.NoError(t, err)
-		s := raw.(*simple.Decoder)
-		s.ShareTableInfo(schemas)
-		return decoder{EventDecoder: s, schema: s}
+		raw.ShareTableInfo(schemas)
+		return raw
 	}
 	group := &Group{
 		codecConfig: cfg,

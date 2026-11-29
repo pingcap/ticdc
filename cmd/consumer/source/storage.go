@@ -93,7 +93,6 @@ type storageReader struct {
 	// dispatchedFiles counts DML files read since the last completed scan was reported.
 	dispatchedFiles uint64
 	// Listing a directory needs a client that returns common prefixes.
-	scheme     string
 	bucket     string
 	bucketPath string
 	localPath  string
@@ -114,7 +113,6 @@ func newStorageReader(ctx context.Context, opts Options) *storageReader {
 		dateSeparator:  util.GetOrZero(replicaConfig.Sink.DateSeparator),
 		fileExtension:  helper.GetFileExtension(opts.CodecConfig.Protocol),
 		fileIndexWidth: util.GetOrZero(replicaConfig.Sink.FileIndexWidth),
-		scheme:         opts.UpstreamURI.Scheme,
 		schemas:        make(map[cloudstorage.SchemaPathKey]*cloudstorage.SchemaFile),
 		pathTableKeys:  make(map[string]string),
 		fileIndices:    make(map[cloudstorage.DMLPathKey]map[cloudstorage.FileIndexKey]uint64),
@@ -122,7 +120,7 @@ func newStorageReader(ctx context.Context, opts Options) *storageReader {
 		tableIDs:       make(map[storageTableKey]int64),
 	}
 
-	switch reader.scheme {
+	switch opts.UpstreamURI.Scheme {
 	case "file", "local":
 		reader.localPath = opts.UpstreamURI.Path
 	case "s3", "ks3", "oss":
@@ -131,7 +129,7 @@ func newStorageReader(ctx context.Context, opts Options) *storageReader {
 		reader.s3Client = newS3Client(ctx, opts.UpstreamURI)
 	case config.GCSScheme, config.GSScheme, config.AzblobScheme, config.AzureScheme:
 	default:
-		log.Panic("storage consumer does not support the storage schema", zap.String("scheme", reader.scheme))
+		log.Panic("storage consumer does not support the storage schema", zap.String("scheme", opts.UpstreamURI.Scheme))
 	}
 	return reader
 }

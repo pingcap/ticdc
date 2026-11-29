@@ -75,10 +75,7 @@ func newConsumer(ctx context.Context, options *options) *consumer {
 		reader:    reader,
 		decoder:   decoder,
 		conductor: conductor.New(reader, decoder.Schemas()),
-		writer: writer.New(ctx, writer.Options{
-			DownstreamURI: options.downstreamURI,
-			ReplicaConfig: replicaConfig,
-		}),
+		writer:    writer.New(ctx, options.downstreamURI, replicaConfig),
 	}
 	return c
 }

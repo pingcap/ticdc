@@ -35,26 +35,38 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
-const (
-	batchRows  = 1024
-	batchBytes = 2 << 20
-)
+// Writer owns the downstream sink, batching and checkpoint bookkeeping.
+//
+// AddDML, WriteDDL, Advance, and Flush are single-goroutine owned by conductor
+// (Start only runs the sink loop), so pendingDML entries mutated in AddDML have
+// not entered selectBatch/writeBatch yet.
+type Writer struct {
+	target     sink.Sink
+	pendingDML []*event.DMLEvent
+	mutations  map[mutationKey]bool
+	ddlWrites  map[ddl.Key]bool
 
-// Options configures a writer.
-type Options struct {
-	DownstreamURI string
-	ReplicaConfig *config.ReplicaConfig
+	watermark  uint64
+	pending    uint64
+	checkpoint uint64
+}
+
+type mutationKey struct {
+	tableID  int64
+	commitTs uint64
+	rowType  common.RowType
+	handle   string
 }
 
 // New creates a writer targeting the configured downstream sink.
-func New(ctx context.Context, opts Options) *Writer {
+func New(ctx context.Context, downstreamURI string, replicaConfig *config.ReplicaConfig) *Writer {
 	changefeedID := common.NewChangeFeedIDWithName("consumer", common.DefaultKeyspaceName)
 	target, err := sink.New(ctx, &config.ChangefeedConfig{
 		ChangefeedID:           changefeedID,
-		SinkURI:                opts.DownstreamURI,
-		SinkConfig:             opts.ReplicaConfig.Sink,
-		CaseSensitive:          util.GetOrZero(opts.ReplicaConfig.CaseSensitive),
-		EnableTableAcrossNodes: util.GetOrZero(opts.ReplicaConfig.Scheduler.EnableTableAcrossNodes),
+		SinkURI:                downstreamURI,
+		SinkConfig:             replicaConfig.Sink,
+		CaseSensitive:          util.GetOrZero(replicaConfig.CaseSensitive),
+		EnableTableAcrossNodes: util.GetOrZero(replicaConfig.Scheduler.EnableTableAcrossNodes),
 	}, changefeedID, common.DefaultKeyspaceID)
 	if err != nil {
 		log.Panic("consumer downstream sink initialization failed", zap.Error(err))
@@ -93,40 +105,11 @@ func (w *Writer) Start(ctx context.Context) error {
 	return g.Wait()
 }
 
-// Writer owns the downstream sink, batching and checkpoint bookkeeping.
-//
-// AddDML, WriteDDL, Advance, and Flush are single-goroutine owned by conductor
-// (Start only runs the sink loop), so pendingDML entries mutated in AddDML have
-// not entered selectBatch/writeBatch yet.
-type Writer struct {
-	target     sink.Sink
-	pendingDML []*event.DMLEvent
-	mutations  map[mutationKey]bool
-	ddlWrites  map[ddl.Key]bool
-
-	watermark  uint64
-	pending    uint64
-	checkpoint uint64
-}
-
-type mutationKey struct {
-	tableID  int64
-	commitTs uint64
-	rowType  common.RowType
-	handle   string
-}
-
-// Progress reports the input watermark and the earliest decoded event the
-// conductor still holds. A zero Pending means the conductor has nothing left.
-type Progress struct {
-	Watermark uint64
-	Pending   uint64
-}
-
 // Advance records conductor progress used to compute safe checkpoints.
-func (w *Writer) Advance(progress Progress) {
-	w.watermark = max(w.watermark, progress.Watermark)
-	w.pending = progress.Pending
+// A zero pending means the conductor has nothing left.
+func (w *Writer) Advance(watermark, pending uint64) {
+	w.watermark = max(w.watermark, watermark)
+	w.pending = pending
 }
 
 // Checkpoint returns the last durable checkpoint.
@@ -278,21 +261,12 @@ func (w *Writer) Flush(ctx context.Context) error {
 	return nil
 }
 
-// selectBatch takes pending events whose table schema consistency allows
-// batching. Merged CommitTs groups remain whole DMLEvents even if they exceed
-// batchRows or batchBytes, matching legacy storage consumer transaction
-// semantics. The price is that one such group is applied as one downstream
-// transaction, which the sink degrades to statement-by-statement execution once
-// it exceeds about half of max_allowed_packet.
+// selectBatch takes pending events whose table schema consistency allows batching.
 func (w *Writer) selectBatch() []*event.DMLEvent {
 	blocked := make(map[int64]bool)
 	tables := make(map[int64]*event.DMLEvent)
-	items := make([]*event.DMLEvent, 0, min(batchRows, len(w.pendingDML)))
+	items := make([]*event.DMLEvent, 0, len(w.pendingDML))
 
-	var (
-		rows  int
-		bytes int64
-	)
 	for _, dml := range w.pendingDML {
 		id := dml.PhysicalTableID
 		if blocked[id] {
@@ -305,13 +279,7 @@ func (w *Writer) selectBatch() []*event.DMLEvent {
 		}
 
 		tables[id] = dml
-		rows += int(dml.Len())
-		bytes += dml.Rows.MemoryUsage()
 		items = append(items, dml)
-
-		if rows >= batchRows || bytes >= batchBytes {
-			break
-		}
 	}
 
 	return items
@@ -468,9 +436,6 @@ func (w *Writer) filterRows(dml *event.DMLEvent) *event.DMLEvent {
 			_, exists := w.mutations[key]
 			retain = !exists
 			if retain {
-				if w.mutations == nil {
-					w.mutations = make(map[mutationKey]bool)
-				}
 				w.mutations[key] = true
 			}
 		}

@@ -91,18 +91,6 @@ type waitingDML struct {
 	offset    int64
 }
 
-type wokenDML struct {
-	waitingDML
-	tableInfo *commonType.TableInfo
-}
-
-// decoder pairs a generic codec decoder with the simple-protocol decoder when
-// the source needs schema-aware row buffering.
-type decoder struct {
-	common.EventDecoder
-	schema *simple.Decoder
-}
-
 // Group decodes inputs across concurrent decoders while preserving submission
 // order. Same-partition MQ inputs map deterministically to the same decoder,
 // and storage inputs round-robin across decoders.
@@ -113,7 +101,7 @@ type Group struct {
 	claimCheckStorage storeapi.Storage
 	schemaManager     schemamanager.SchemaManager
 	selectors         *columnselector.ColumnSelectors
-	decoders          []decoder
+	decoders          []common.EventDecoder
 	schemas           *common.TableInfoProvider
 	waitMu            sync.Mutex
 	nextPendingID     uint64
@@ -140,16 +128,14 @@ func NewGroup(ctx context.Context, opts Options) *Group {
 	kind := source.TypeOf(opts.UpstreamURI)
 	topic := strings.Trim(opts.UpstreamURI.Path, "/")
 	codecConfig := opts.CodecConfig
-	upstreamDB := newUpstreamDB(ctx, opts.UpstreamURI)
 
 	group := &Group{
 		kind:        kind,
 		codecConfig: codecConfig,
-		upstreamDB:  upstreamDB,
 		schemas:     common.NewTableInfoProvider(),
 		waiting:     make(map[waitingSchemaKey][]waitingDML),
 		seenDDLs:    make(map[ddl.Key]struct{}),
-		decoders:    make([]decoder, decodeConcurrency),
+		decoders:    make([]common.EventDecoder, decodeConcurrency),
 		queues:      make([]chan *Future, decodeConcurrency),
 		output:      make(chan *Future, decoderQueueSize),
 	}
@@ -171,6 +157,9 @@ func NewGroup(ctx context.Context, opts Options) *Group {
 		return group
 	}
 
+	upstreamDB := newUpstreamDB(ctx, opts.UpstreamURI)
+	group.upstreamDB = upstreamDB
+
 	if codecConfig.LargeMessageHandle.EnableClaimCheck() {
 		switch codecConfig.Protocol {
 		case config.ProtocolOpen, config.ProtocolDefault, config.ProtocolCanalJSON, config.ProtocolSimple:
@@ -191,20 +180,13 @@ func NewGroup(ctx context.Context, opts Options) *Group {
 	}
 
 	for i := range group.decoders {
-		item, err := codec.NewEventDecoderWithResources(ctx, codecConfig, topic, upstreamDB, group.claimCheckStorage, group.schemaManager)
+		item, err := codec.NewEventDecoder(ctx, codecConfig, topic, upstreamDB, group.claimCheckStorage, group.schemaManager)
 		if err != nil {
 			log.Panic("consumer event decoder initialization failed", zap.String("protocol", codecConfig.Protocol.String()), zap.Error(err))
 		}
 
 		item.ShareTableInfo(group.schemas)
-
-		schema, ok := item.(*simple.Decoder)
-		if !ok {
-			group.decoders[i] = decoder{EventDecoder: item}
-			continue
-		}
-
-		group.decoders[i] = decoder{EventDecoder: item, schema: schema}
+		group.decoders[i] = item
 	}
 
 	return group
@@ -275,23 +257,23 @@ func (d *Group) Output() <-chan *Future {
 func (d *Group) Run(ctx context.Context) error {
 	g, ctx := errgroup.WithContext(ctx)
 
-	for i, decoder := range d.decoders {
+	for i, dec := range d.decoders {
 		futures := d.queues[i]
 		g.Go(func() error {
-			return d.runDecoder(ctx, decoder, futures)
+			return d.runDecoder(ctx, dec, futures)
 		})
 	}
 
 	return g.Wait()
 }
 
-func (d *Group) runDecoder(ctx context.Context, decoder decoder, futures <-chan *Future) error {
+func (d *Group) runDecoder(ctx context.Context, dec common.EventDecoder, futures <-chan *Future) error {
 	for {
 		select {
 		case <-ctx.Done():
 			return context.Cause(ctx)
 		case f := <-futures:
-			if err := d.decodeInput(ctx, decoder, f); err != nil {
+			if err := d.decodeInput(ctx, dec, f); err != nil {
 				return err
 			}
 
@@ -323,9 +305,9 @@ func (d *Group) addRow(f *Future, dml *event.DMLEvent) {
 	f.Events = append(f.Events, dml)
 }
 
-func (d *Group) popWaitingLocked(info *commonType.TableInfo, dst []wokenDML) []wokenDML {
+func (d *Group) popWaitingLocked(info *commonType.TableInfo) []waitingDML {
 	if info == nil || info.TableName.Schema == "" || info.TableName.Table == "" {
-		return dst
+		return nil
 	}
 
 	key := waitingSchemaKey{
@@ -336,15 +318,11 @@ func (d *Group) popWaitingLocked(info *commonType.TableInfo, dst []wokenDML) []w
 
 	items := d.waiting[key]
 	if len(items) == 0 {
-		return dst
+		return nil
 	}
 
 	delete(d.waiting, key)
-	for _, item := range items {
-		dst = append(dst, wokenDML{waitingDML: item, tableInfo: info})
-	}
-
-	return dst
+	return items
 }
 
 func (d *Group) decodeSimpleRow(schemaDecoder *simple.Decoder, future *Future) {
@@ -354,41 +332,41 @@ func (d *Group) decodeSimpleRow(schemaDecoder *simple.Decoder, future *Future) {
 		return
 	}
 
+	if tableInfo := d.schemas.Read(pending.Schema, pending.Table, pending.SchemaVersion); tableInfo != nil {
+		d.addRow(future, schemaDecoder.DecodeDMLWithInfo(pending, tableInfo))
+		return
+	}
+
 	d.waitMu.Lock()
-
+	defer d.waitMu.Unlock()
 	if released := d.schemas.ReleasedWatermark(); released != 0 && pending.CommitTs <= released {
-		d.waitMu.Unlock()
 		return
 	}
 
-	tableInfo := d.schemas.Read(pending.Schema, pending.Table, pending.SchemaVersion)
-	if tableInfo == nil {
-		d.nextPendingID++
-		id := d.nextPendingID
-		key := waitingSchemaKey{
-			schema:  pending.Schema,
-			table:   pending.Table,
-			version: pending.SchemaVersion,
-		}
-
-		d.waiting[key] = append(d.waiting[key], waitingDML{
-			id:        id,
-			pending:   pending,
-			partition: future.Payload.Partition,
-			offset:    future.Payload.Offset,
-		})
-		future.Pending = append(future.Pending, PendingDecode{
-			ID:       id,
-			CommitTs: pending.CommitTs,
-		})
-		future.Marker = max(future.Marker, pending.CommitTs)
-		d.waitMu.Unlock()
+	if tableInfo := d.schemas.Read(pending.Schema, pending.Table, pending.SchemaVersion); tableInfo != nil {
+		d.addRow(future, schemaDecoder.DecodeDMLWithInfo(pending, tableInfo))
 		return
 	}
 
-	d.waitMu.Unlock()
+	d.nextPendingID++
+	id := d.nextPendingID
+	key := waitingSchemaKey{
+		schema:  pending.Schema,
+		table:   pending.Table,
+		version: pending.SchemaVersion,
+	}
 
-	d.addRow(future, schemaDecoder.DecodeDMLWithInfo(pending, tableInfo))
+	d.waiting[key] = append(d.waiting[key], waitingDML{
+		id:        id,
+		pending:   pending,
+		partition: future.Payload.Partition,
+		offset:    future.Payload.Offset,
+	})
+	future.Pending = append(future.Pending, PendingDecode{
+		ID:       id,
+		CommitTs: pending.CommitTs,
+	})
+	future.Marker = max(future.Marker, pending.CommitTs)
 }
 
 func (d *Group) decodeSimpleDDL(schemaDecoder *simple.Decoder, future *Future) {
@@ -398,30 +376,38 @@ func (d *Group) decodeSimpleDDL(schemaDecoder *simple.Decoder, future *Future) {
 	if !ddlEvent.IsBootstrap {
 		effectiveTs = ddlEvent.FinishedTs
 	}
-	var woken []wokenDML
+
 	d.waitMu.Lock()
 	d.schemas.WriteTableInfo(ddlEvent.TableInfo, effectiveTs)
-
-	woken = d.popWaitingLocked(ddlEvent.TableInfo, woken)
+	woken := d.popWaitingLocked(ddlEvent.TableInfo)
+	var (
+		extraInfo  *commonType.TableInfo
+		extraWoken []waitingDML
+	)
 	if len(ddlEvent.MultipleTableInfos) > 1 && ddlEvent.MultipleTableInfos[1] != nil {
-		d.schemas.WriteTableInfo(ddlEvent.MultipleTableInfos[1], 0)
-		woken = d.popWaitingLocked(ddlEvent.MultipleTableInfos[1], woken)
+		extraInfo = ddlEvent.MultipleTableInfos[1]
+		d.schemas.WriteTableInfo(extraInfo, 0)
+		extraWoken = d.popWaitingLocked(extraInfo)
 	}
 	d.waitMu.Unlock()
 
-	for _, item := range woken {
-		dml := schemaDecoder.DecodeDMLWithInfo(item.pending, item.tableInfo)
-		if dml == nil {
-			log.Panic("consumer DML decoding failed")
-		}
+	resolve := func(items []waitingDML, info *commonType.TableInfo) {
+		for _, item := range items {
+			dml := schemaDecoder.DecodeDMLWithInfo(item.pending, info)
+			if dml == nil {
+				log.Panic("consumer DML decoding failed")
+			}
 
-		future.Resolved = append(future.Resolved, ResolvedDML{
-			ID:        item.id,
-			DML:       dml,
-			Partition: item.partition,
-			Offset:    item.offset,
-		})
+			future.Resolved = append(future.Resolved, ResolvedDML{
+				ID:        item.id,
+				DML:       dml,
+				Partition: item.partition,
+				Offset:    item.offset,
+			})
+		}
 	}
+	resolve(woken, ddlEvent.TableInfo)
+	resolve(extraWoken, extraInfo)
 
 	if ddlEvent.IsBootstrap || ddlEvent.Query == "" {
 		return
@@ -436,7 +422,7 @@ func (d *Group) decodeSimpleDDL(schemaDecoder *simple.Decoder, future *Future) {
 }
 
 // decodeInput decodes one input payload into future.
-func (d *Group) decodeInput(ctx context.Context, decoder decoder, future *Future) error {
+func (d *Group) decodeInput(ctx context.Context, dec common.EventDecoder, future *Future) error {
 	payload := future.Payload
 	if payload.File != nil {
 		return d.decodeStorage(ctx, future)
@@ -447,36 +433,37 @@ func (d *Group) decodeInput(ctx context.Context, decoder decoder, future *Future
 		return nil
 	}
 
-	decoder.AddKeyValue(payload.Key, payload.Value)
+	simpleDec, _ := dec.(*simple.Decoder)
+	dec.AddKeyValue(payload.Key, payload.Value)
 	for {
 		if err := context.Cause(ctx); err != nil {
 			return err
 		}
 
-		kind, more := decoder.HasNext()
+		kind, more := dec.HasNext()
 		if !more {
 			return nil
 		}
 
 		switch kind {
 		case common.MessageTypeRow:
-			if decoder.schema != nil {
-				d.decodeSimpleRow(decoder.schema, future)
+			if simpleDec != nil {
+				d.decodeSimpleRow(simpleDec, future)
 				continue
 			}
 
-			msg := decoder.NextDMLMessage()
+			msg := dec.NextDMLMessage()
 			if msg == nil {
 				log.Panic("consumer DML decoding failed")
 			}
 			d.addRow(future, msg.ToDMLEvent())
 		case common.MessageTypeDDL:
-			if decoder.schema != nil {
-				d.decodeSimpleDDL(decoder.schema, future)
+			if simpleDec != nil {
+				d.decodeSimpleDDL(simpleDec, future)
 				continue
 			}
 
-			ddlEvent := decoder.NextDDLEvent()
+			ddlEvent := dec.NextDDLEvent()
 			if ddlEvent.IsBootstrap || ddlEvent.Query == "" {
 				continue
 			}
@@ -488,7 +475,7 @@ func (d *Group) decodeInput(ctx context.Context, decoder decoder, future *Future
 
 			future.Events = append(future.Events, ddlEvent)
 		case common.MessageTypeResolved:
-			future.Events = append(future.Events, &event.ResolvedEvent{ResolvedTs: decoder.NextResolvedEvent()})
+			future.Events = append(future.Events, &event.ResolvedEvent{ResolvedTs: dec.NextResolvedEvent()})
 		}
 	}
 }
