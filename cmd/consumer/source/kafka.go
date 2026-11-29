@@ -74,11 +74,7 @@ func newKafkaReader(ctx context.Context, opts Options) *kafkaReader {
 		kgo.BrokerMaxReadBytes(brokerMaxReadBytes),
 	}
 
-	tlsConfig, err := kafkaTLSConfig(upstreamURI)
-	if err != nil {
-		log.Panic("kafka TLS configuration failed", zap.Error(err))
-	}
-	if tlsConfig != nil {
+	if tlsConfig := kafkaTLSConfig(upstreamURI); tlsConfig != nil {
 		kafkaOptions = append(kafkaOptions, kgo.DialTLSConfig(tlsConfig))
 	}
 
@@ -152,29 +148,32 @@ func (c *kafkaReader) Close() {
 	c.client.Close()
 }
 
-func kafkaTLSConfig(upstreamURI *url.URL) (*tls.Config, error) {
+func kafkaTLSConfig(upstreamURI *url.URL) *tls.Config {
 	query := upstreamURI.Query()
 	ca, cert, key := query.Get("ca"), query.Get("cert"), query.Get("key")
 	if upstreamURI.Scheme != config.KafkaSSLScheme && cmp.Or(ca, cert, key) == "" {
-		return nil, nil
+		return nil
 	}
 	if (cert == "") != (key == "") {
-		return nil, errors.ErrKafkaInvalidConfig.GenWithStack("kafka client certificate and key must be configured together")
+		log.Panic("kafka client certificate and key must be configured together")
 	}
 	if ca != "" {
 		cfg, err := (&security.Credential{CAPath: ca, CertPath: cert, KeyPath: key}).ToTLSConfig()
-		return cfg, errors.WrapError(errors.ErrKafkaInvalidConfig, err)
+		if err != nil {
+			log.Panic("kafka TLS configuration failed", zap.Error(errors.WrapError(errors.ErrKafkaInvalidConfig, err)))
+		}
+		return cfg
 	}
 
 	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12}
 	if cert != "" {
 		certificate, err := tls.LoadX509KeyPair(cert, key)
 		if err != nil {
-			return nil, errors.WrapError(errors.ErrKafkaInvalidConfig, err)
+			log.Panic("kafka client certificate loading failed", zap.Error(errors.WrapError(errors.ErrKafkaInvalidConfig, err)))
 		}
 		tlsConfig.Certificates = []tls.Certificate{certificate}
 	}
-	return tlsConfig, nil
+	return tlsConfig
 }
 
 func (c *kafkaReader) CheckDML(dml *event.DMLEvent, part int32, offset int64) {

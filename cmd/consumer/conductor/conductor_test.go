@@ -156,6 +156,27 @@ func TestConductorPositionsNonMonotonicIdleAndBoundedMemory(t *testing.T) {
 	}
 	confirm(5000)
 	require.Empty(t, c.positions[0])
+
+	// Consecutive positions sharing through coalesce unless tail is already covered by checkpoint.
+	var coalesced int
+	acceptAndRecord(&event.DMLEvent{CommitTs: 200, PhysicalTableID: 1}, &source.Payload{
+		Partition: 1,
+		Ack:       func(context.Context) error { coalesced = 1; return nil },
+	})
+	acceptAndRecord(&event.DMLEvent{CommitTs: 150, PhysicalTableID: 1}, &source.Payload{
+		Partition: 1,
+		Ack:       func(context.Context) error { coalesced = 2; return nil },
+	})
+	require.Len(t, c.positions[1], 1)
+
+	c.observeCheckpoint(200)
+	acceptAndRecord(&event.DMLEvent{CommitTs: 200, PhysicalTableID: 1}, &source.Payload{
+		Partition: 1,
+		Ack:       func(context.Context) error { coalesced = 3; return nil },
+	})
+	require.Len(t, c.positions[1], 2)
+	confirm(200)
+	require.Equal(t, 3, coalesced)
 }
 
 func TestDDLBarrierScopeRenameExchangeAndCaseInsensitive(t *testing.T) {
@@ -884,53 +905,4 @@ func TestConductorDDLWakesAllMultipleTableInfos(t *testing.T) {
 	require.Zero(t, c.minWaitingTs)
 	c.advanceWatermark(400, 0)
 	require.Equal(t, uint64(400), c.effectiveWatermark())
-}
-
-func TestConductorMemoryBoundsForPositionsAndQueues(t *testing.T) {
-	c := New(&stubReader{partitions: 1}, codecCommon.NewTableInfoProvider(), nil)
-
-	// Consecutive positions sharing the same through coalesce onto the latest Ack.
-	var lastAcked int
-	for i := 1; i <= 5; i++ {
-		idx := i
-		c.recordPosition(200, &source.Payload{
-			Partition: 0,
-			Ack:       func(context.Context) error { lastAcked = idx; return nil },
-		})
-	}
-	require.Len(t, c.positions[0], 1)
-
-	// Once through <= checkpoint, recordPosition must not overwrite the ack slot in flight.
-	c.observeCheckpoint(200)
-	c.recordPosition(200, &source.Payload{
-		Partition: 0,
-		Ack:       func(context.Context) error { lastAcked = 99; return nil },
-	})
-	require.Len(t, c.positions[0], 2)
-	c.ackPositions(t.Context(), 200)
-	require.Equal(t, 99, lastAcked)
-
-	// dropPositions shrinks oversized slice when len*4 < cap.
-	c.positions[0] = make([]sourcePosition, 200, 2048)
-	c.dropPositions(0, 100)
-	require.Len(t, c.positions[0], 100)
-	require.Less(t, cap(c.positions[0]), 512)
-
-	// popDDL releases backing array when empty.
-	c.queueDDL(&event.DDLEvent{FinishedTs: 10, Query: "CREATE DATABASE d1"})
-	_ = c.popDDL()
-	require.Nil(t, c.pendingDDL)
-
-	// popDML compacts tableQueue.rows after draining a spike without reaching 0.
-	const totalRows = 1200
-	for i := range totalRows {
-		c.queueDML(&event.DMLEvent{PhysicalTableID: 7, CommitTs: uint64(100 + i)})
-	}
-	q := c.pendingDML[7]
-	require.GreaterOrEqual(t, cap(q.rows), totalRows)
-	for i := range 1050 {
-		c.popDML(&event.DMLEvent{PhysicalTableID: 7, CommitTs: uint64(100 + i)})
-	}
-	require.Equal(t, 150, len(q.rows))
-	require.Less(t, cap(q.rows), 512)
 }

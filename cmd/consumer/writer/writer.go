@@ -46,8 +46,7 @@ type Writer struct {
 	target     sink.Sink
 	pendingDML []*event.DMLEvent
 	// mutations deduplicates row replays within the active checkpoint window.
-	mutations      map[mutationKey]bool
-	mutationsLarge bool
+	mutations map[mutationKey]bool
 	// ddlWrites records DDLs already applied in-process to drop cross-partition replays.
 	ddlWrites map[ddl.Key]bool
 
@@ -321,11 +320,12 @@ func (w *Writer) removeDML(items []*event.DMLEvent) {
 		remaining = append(remaining, dml)
 	}
 
+	if len(remaining) == 0 {
+		w.pendingDML = nil
+		return
+	}
 	clear(w.pendingDML[len(remaining):])
 	w.pendingDML = remaining
-	if len(w.pendingDML) == 0 && cap(w.pendingDML) > 4096 {
-		w.pendingDML = nil
-	}
 }
 
 func sameTableSchema(a, b *common.TableInfo) bool {
@@ -412,14 +412,16 @@ func (w *Writer) advanceCheckpoint() {
 		w.target.AddCheckpointTs(w.checkpoint)
 	}
 
+	if len(w.mutations) == 0 {
+		return
+	}
 	for key := range w.mutations {
 		if key.commitTs > 0 && key.commitTs <= w.checkpoint {
 			delete(w.mutations, key)
 		}
 	}
-	if len(w.mutations) == 0 && w.mutationsLarge {
+	if len(w.mutations) == 0 {
 		w.mutations = make(map[mutationKey]bool)
-		w.mutationsLarge = false
 	}
 }
 
@@ -480,9 +482,6 @@ func (w *Writer) filterRows(dml *event.DMLEvent) *event.DMLEvent {
 			retain = !exists
 			if retain {
 				w.mutations[key] = true
-				if len(w.mutations) > 4096 {
-					w.mutationsLarge = true
-				}
 			}
 		}
 

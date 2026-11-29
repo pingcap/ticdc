@@ -88,11 +88,7 @@ func newPulsarReader(opts Options) *pulsarReader {
 		MemoryLimitBytes:      64 << 20,
 	}
 
-	authentication, err := pulsarAuthentication(query, pulsarConfig)
-	if err != nil {
-		log.Panic("pulsar authentication configuration is invalid", zap.Error(err))
-	}
-	clientOptions.Authentication = authentication
+	clientOptions.Authentication = pulsarAuthentication(query, pulsarConfig)
 
 	client, err := pulsar.NewClient(clientOptions)
 	if err != nil {
@@ -188,7 +184,7 @@ func (c *pulsarReader) Close() {
 	c.client.Close()
 }
 
-func pulsarAuthentication(query url.Values, pulsarConfig config.PulsarConfig) (pulsar.Authentication, error) {
+func pulsarAuthentication(query url.Values, pulsarConfig config.PulsarConfig) pulsar.Authentication {
 	oauth2 := config.OAuth2{}
 	if pulsarConfig.OAuth2 != nil {
 		oauth2 = *pulsarConfig.OAuth2
@@ -210,12 +206,12 @@ func pulsarAuthentication(query url.Values, pulsarConfig config.PulsarConfig) (p
 	basicUser := cmp.Or(query.Get("basic-user-name"), util.GetOrZero(pulsarConfig.BasicUserName))
 	basicPass := cmp.Or(query.Get("basic-password"), util.GetOrZero(pulsarConfig.BasicPassword))
 	if (basicUser == "") != (basicPass == "") {
-		return nil, errors.ErrPulsarInvalidConfig.GenWithStack("pulsar basic username and password must be configured together")
+		log.Panic("pulsar basic username and password must be configured together")
 	}
 	certificate := cmp.Or(query.Get("auth-tls-certificate-path"), util.GetOrZero(pulsarConfig.AuthTLSCertificatePath))
 	key := cmp.Or(query.Get("auth-tls-private-key-path"), util.GetOrZero(pulsarConfig.AuthTLSPrivateKeyPath))
 	if (certificate == "") != (key == "") {
-		return nil, errors.ErrPulsarInvalidConfig.GenWithStack("pulsar authentication certificate and key must be configured together")
+		log.Panic("pulsar authentication certificate and key must be configured together")
 	}
 
 	useOAuth2 := cmp.Or(oauth2.OAuth2IssuerURL, oauth2.OAuth2ClientID, oauth2.OAuth2PrivateKey, oauth2.OAuth2Audience, oauth2.OAuth2Scope) != ""
@@ -226,7 +222,7 @@ func pulsarAuthentication(query url.Values, pulsarConfig config.PulsarConfig) (p
 		}
 	}
 	if authCount > 1 {
-		return nil, errors.ErrPulsarInvalidConfig.GenWithStack("configure only one Pulsar authentication method")
+		log.Panic("configure only one Pulsar authentication method")
 	}
 
 	var authCfg config.PulsarConfig
@@ -243,11 +239,14 @@ func pulsarAuthentication(query url.Values, pulsarConfig config.PulsarConfig) (p
 		authCfg.AuthTLSPrivateKeyPath = &key
 	case useOAuth2:
 		if oauth2.OAuth2IssuerURL == "" || oauth2.OAuth2ClientID == "" || oauth2.OAuth2PrivateKey == "" || oauth2.OAuth2Audience == "" {
-			return nil, errors.ErrPulsarInvalidConfig.GenWithStack("pulsar OAuth2 requires issuer, client ID, private key and audience")
+			log.Panic("pulsar OAuth2 requires issuer, client ID, private key and audience")
 		}
 		authCfg.OAuth2 = &oauth2
 	}
 
 	_, authentication, err := pulsarutil.SetupAuthentication(&authCfg)
-	return authentication, err
+	if err != nil {
+		log.Panic("pulsar authentication initialization failed", zap.Error(err))
+	}
+	return authentication
 }
