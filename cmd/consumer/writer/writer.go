@@ -8,6 +8,7 @@
 //
 // Unless required by applicable law or agreed to in writing, software
 // distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
@@ -180,9 +181,10 @@ func mergeDMLEvent(dst, src *event.DMLEvent) {
 	dstRowTypeCount := len(dst.RowTypes)
 	srcRowTypeCount := len(src.RowTypes)
 	if src.Rows != nil && src.Rows.NumRows() > 0 {
-		if dst.Rows == nil {
+		switch dst.Rows {
+		case nil:
 			dst.Rows = src.Rows
-		} else {
+		default:
 			dst.Rows.Append(src.Rows, 0, src.Rows.NumRows())
 		}
 	}
@@ -200,9 +202,10 @@ func appendOptionalDMLValues[T any](dst, src []T, dstCount, srcCount int) []T {
 	if len(dst) == 0 && len(src) == 0 {
 		return nil
 	}
-	if len(dst) == 0 && len(src) != 0 {
+	if len(dst) == 0 {
 		dst = make([]T, dstCount)
-	} else if len(dst) != 0 && len(src) == 0 {
+	}
+	if len(src) == 0 {
 		src = make([]T, srcCount)
 	}
 	return append(dst, src...)
@@ -462,9 +465,9 @@ func (w *Writer) filterRows(dml *event.DMLEvent) *event.DMLEvent {
 				rowType:  row.RowType,
 				handle:   string(handle),
 			}
-			if _, exists := w.mutations[key]; exists {
-				retain = false
-			} else {
+			_, exists := w.mutations[key]
+			retain = !exists
+			if retain {
 				if w.mutations == nil {
 					w.mutations = make(map[mutationKey]bool)
 				}

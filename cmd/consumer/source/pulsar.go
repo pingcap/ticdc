@@ -8,6 +8,7 @@
 //
 // Unless required by applicable law or agreed to in writing, software
 // distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
@@ -184,21 +185,21 @@ func (c *pulsarReader) Partitions() int32 {
 }
 
 func (c *pulsarReader) Read(ctx context.Context) ([]*Payload, error) {
-	var message pulsar.ConsumerMessage
-
-	select {
-	case <-ctx.Done():
-		return nil, context.Cause(ctx)
-	case message = <-c.consumer.Chan():
+	msg, err := c.consumer.Receive(ctx)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, context.Cause(ctx)
+		}
+		return nil, err
 	}
 
 	batch := make([]*Payload, 1, min(len(c.consumer.Chan())+1, readBatchRows))
-	batch[0] = c.toPayload(message)
+	batch[0] = c.toPayload(msg)
 
 	for len(batch) < readBatchRows {
 		select {
-		case message = <-c.consumer.Chan():
-			batch = append(batch, c.toPayload(message))
+		case cm := <-c.consumer.Chan():
+			batch = append(batch, c.toPayload(cm.Message))
 		default:
 			return batch, nil
 		}
@@ -207,7 +208,7 @@ func (c *pulsarReader) Read(ctx context.Context) ([]*Payload, error) {
 	return batch, nil
 }
 
-func (c *pulsarReader) toPayload(message pulsar.ConsumerMessage) *Payload {
+func (c *pulsarReader) toPayload(message pulsar.Message) *Payload {
 	id := message.ID()
 	key := []byte(message.Key())
 	value := message.Payload()

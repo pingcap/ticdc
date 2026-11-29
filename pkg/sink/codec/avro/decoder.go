@@ -324,6 +324,17 @@ func assembleEvent(
 				column.SetDecimal(duration.Fsp)
 			}
 		}
+		if !precise {
+			precise = true
+			for _, column := range columns {
+				if column.GetType() == mysql.TypeDuration && data[column.Name.O] == nil {
+					if _, ok := beforeData[column.Name.O].(types.Duration); !ok {
+						precise = false
+						break
+					}
+				}
+			}
+		}
 	}
 
 	// Without a before image, represent an update as a keyed delete followed
@@ -368,7 +379,7 @@ func assembleEvent(
 		lookupTs = math.MaxUint64
 	}
 	event := new(commonEvent.DMLEvent)
-	event.TableInfo = queryTableInfo(cache, schemaName, tableName, lookupTs, columns, keyMap, hasValue && precise)
+	event.TableInfo = queryTableInfo(cache, schemaName, tableName, lookupTs, columns, keyMap, hasValue, precise)
 	event.StartTs = uint64(commitTs)
 	event.CommitTs = uint64(commitTs)
 	event.PhysicalTableID = event.TableInfo.TableName.TableID
@@ -521,19 +532,49 @@ func schemaAndTableName(schema map[string]any) (string, string) {
 
 func queryTableInfo(
 	cache *common.TableInfoProvider, schemaName, tableName string, commitTs uint64,
-	columns []*timodel.ColumnInfo, keyMap map[string]any, cacheable bool,
+	columns []*timodel.ColumnInfo, keyMap map[string]any, hasValue, precise bool,
 ) *commonType.TableInfo {
-	version, tableInfo := cache.ReadAt(schemaName, tableName, commitTs)
-	if tableInfo != nil {
-		return tableInfo
+	version, cached := cache.ReadAt(schemaName, tableName, commitTs)
+	if cached != nil && (!hasValue || tableInfoMatchesColumns(cached, columns, keyMap, precise)) {
+		return cached
 	}
-	tableInfo = newTableInfo(cache, schemaName, tableName, columns, keyMap)
+	tableInfo := newTableInfo(cache, schemaName, tableName, columns, keyMap)
 	// A key-only delete has the handle columns alone, and a NULL time column
 	// has no decimal yet; neither may define the layout of later rows.
-	if cacheable {
+	// When a cached entry already exists for this version with a different
+	// column layout (for example, decoders straddling an unrecorded DDL),
+	// rebuild for this event without overwriting the entry needed by lagging
+	// decoders.
+	if hasValue && precise && cached == nil {
 		cache.Write(schemaName, tableName, version, tableInfo)
 	}
 	return tableInfo
+}
+
+func tableInfoMatchesColumns(
+	tableInfo *commonType.TableInfo, columns []*timodel.ColumnInfo, keyMap map[string]any, precise bool,
+) bool {
+	cachedCols := tableInfo.GetColumns()
+	if len(cachedCols) != len(columns) {
+		return false
+	}
+	for i, col := range columns {
+		cachedCol := cachedCols[i]
+		if cachedCol.Name.O != col.Name.O || cachedCol.GetType() != col.GetType() {
+			return false
+		}
+		if precise && col.GetType() == mysql.TypeDuration && cachedCol.GetDecimal() != col.GetDecimal() {
+			return false
+		}
+		if (cachedCol.GetFlag() &^ mysql.PriKeyFlag) != (col.GetFlag() &^ mysql.PriKeyFlag) {
+			return false
+		}
+		_, inKey := keyMap[col.Name.O]
+		if inKey != mysql.HasPriKeyFlag(cachedCol.GetFlag()) {
+			return false
+		}
+	}
+	return true
 }
 
 func newTableInfo(cache *common.TableInfoProvider, schemaName, tableName string, columns []*timodel.ColumnInfo, keyMap map[string]any) *commonType.TableInfo {

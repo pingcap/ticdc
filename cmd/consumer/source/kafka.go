@@ -8,6 +8,7 @@
 //
 // Unless required by applicable law or agreed to in writing, software
 // distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
@@ -18,6 +19,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"math"
 	"os"
 	"strings"
 	"time"
@@ -57,6 +59,7 @@ func newKafkaReader(ctx context.Context, opts Options) *kafkaReader {
 		log.Panic("kafka event routing configuration is invalid", zap.Error(err))
 	}
 
+	brokerMaxReadBytes := int32(min(max(int64(32<<20), int64(codecConfig.MaxMessageBytes)+(4<<20)), math.MaxInt32))
 	kafkaOptions := []kgo.Opt{
 		kgo.SeedBrokers(strings.Split(upstreamURI.Host, ",")...),
 		kgo.ConsumerGroup(opts.ConsumerID),
@@ -67,7 +70,7 @@ func newKafkaReader(ctx context.Context, opts Options) *kafkaReader {
 		kgo.FetchMaxBytes(4 << 20),
 		kgo.FetchMaxPartitionBytes(1 << 20),
 		kgo.FetchMaxWait(100 * time.Millisecond),
-		kgo.BrokerMaxReadBytes(32 << 20),
+		kgo.BrokerMaxReadBytes(brokerMaxReadBytes),
 	}
 
 	query := upstreamURI.Query()

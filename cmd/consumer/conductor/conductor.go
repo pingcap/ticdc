@@ -8,6 +8,7 @@
 //
 // Unless required by applicable law or agreed to in writing, software
 // distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
@@ -382,14 +383,13 @@ func (c *Conductor) queueDDL(ddlEvent *event.DDLEvent) {
 	c.queuedDDLs[key] = struct{}{}
 
 	ts := ddlEvent.GetCommitTs()
-	if len(c.pendingDDL) == 0 || ts >= c.pendingDDL[len(c.pendingDDL)-1].GetCommitTs() {
-		c.pendingDDL = append(c.pendingDDL, ddlEvent)
-	} else {
-		index := sort.Search(len(c.pendingDDL), func(i int) bool {
+	index := len(c.pendingDDL)
+	if index != 0 && ts < c.pendingDDL[index-1].GetCommitTs() {
+		index = sort.Search(index, func(i int) bool {
 			return c.pendingDDL[i].GetCommitTs() > ts
 		})
-		c.pendingDDL = slices.Insert(c.pendingDDL, index, ddlEvent)
 	}
+	c.pendingDDL = slices.Insert(c.pendingDDL, index, ddlEvent)
 
 	// Rows already buffered above the DDL commit timestamp wait for it.
 	var blocked []*tableQueue

@@ -43,6 +43,19 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func waitReady(t *testing.T, f *Future, runDone chan error) {
+	t.Helper()
+	select {
+	case <-f.done:
+	case err := <-runDone:
+		runDone <- err
+		require.NoError(t, err, "decoder group exited before future became ready")
+		t.Fatal("decoder group exited before future became ready")
+	case <-t.Context().Done():
+		require.NoError(t, context.Cause(t.Context()))
+	}
+}
+
 func TestDecodeStorageCanalJSONSharesAlignedTableInfo(t *testing.T) {
 	cfg := common.NewConfig(config.ProtocolCanalJSON)
 	cfg.EnableTiDBExtension = true
@@ -204,7 +217,7 @@ func TestDecodeGroupConcurrentPoolPreservesOrderAndDynamicPartitions(t *testing.
 
 	for i, part := range partitions {
 		f := <-group.Output()
-		require.NoError(t, f.Ready(t.Context()))
+		waitReady(t, f, runDone)
 		require.Equal(t, part, f.Payload.Partition)
 		require.Len(t, f.Events, 1)
 		dml := f.Events[0].(*event.DMLEvent)
@@ -256,7 +269,7 @@ func TestDecodeGroupConcurrentPoolPreservesOrderAndDynamicPartitions(t *testing.
 
 	for i := range 4 {
 		f := <-storageGroup.Output()
-		require.NoError(t, f.Ready(t.Context()))
+		waitReady(t, f, storageDone)
 		dml := f.Events[0].(*event.DMLEvent)
 		dml.PostFlush()
 		require.Equal(t, uint64(200+i), dml.CommitTs)
@@ -350,7 +363,7 @@ func TestDecodeGroupDebeziumAvroSharesSchemaManagerAndCloses(t *testing.T) {
 
 	for range payloads {
 		f := <-group.Output()
-		require.NoError(t, f.Ready(t.Context()))
+		waitReady(t, f, runDone)
 		require.Len(t, f.Events, 1)
 		resolved := f.Events[0].(*event.ResolvedEvent)
 		require.Equal(t, uint64(12345), resolved.ResolvedTs)
@@ -454,16 +467,16 @@ func TestDecodeGroupSimpleCrossPartitionWakeupOutOfOrderAndOver128(t *testing.T)
 	t2Pending := make(map[uint64]int64, t2Count)
 	for range t1Count + t2Count {
 		f := <-group.Output()
-		require.NoError(t, f.Ready(t.Context()))
+		waitReady(t, f, runDone)
 		require.Empty(t, f.Events)
 		require.Len(t, f.Pending, 1)
 		if f.Payload.Partition == 0 {
 			require.Equal(t, uint64(200), f.Pending[0].CommitTs)
 			t1Pending[f.Pending[0].ID] = f.Payload.Offset
-		} else {
-			require.Equal(t, uint64(210), f.Pending[0].CommitTs)
-			t2Pending[f.Pending[0].ID] = f.Payload.Offset
+			continue
 		}
+		require.Equal(t, uint64(210), f.Pending[0].CommitTs)
+		t2Pending[f.Pending[0].ID] = f.Payload.Offset
 	}
 	require.NoError(t, <-addErr)
 
@@ -474,7 +487,7 @@ func TestDecodeGroupSimpleCrossPartitionWakeupOutOfOrderAndOver128(t *testing.T)
 	}))
 
 	fBoot2 := <-group.Output()
-	require.NoError(t, fBoot2.Ready(t.Context()))
+	waitReady(t, fBoot2, runDone)
 	require.Empty(t, fBoot2.Events)
 	require.Len(t, fBoot2.Resolved, t2Count)
 	for _, r := range fBoot2.Resolved {
@@ -488,7 +501,7 @@ func TestDecodeGroupSimpleCrossPartitionWakeupOutOfOrderAndOver128(t *testing.T)
 	require.Empty(t, t2Pending)
 
 	fBoot1 := <-group.Output()
-	require.NoError(t, fBoot1.Ready(t.Context()))
+	waitReady(t, fBoot1, runDone)
 	require.Empty(t, fBoot1.Events)
 	require.Len(t, fBoot1.Resolved, t1Count)
 	for _, r := range fBoot1.Resolved {
@@ -578,11 +591,11 @@ func TestDecodeGroupSimpleDDLWakesPreAndPostSchemaWaiters(t *testing.T) {
 	}))
 
 	fPre := <-group.Output()
-	require.NoError(t, fPre.Ready(t.Context()))
+	waitReady(t, fPre, runDone)
 	require.Len(t, fPre.Pending, 1)
 
 	fPost := <-group.Output()
-	require.NoError(t, fPost.Ready(t.Context()))
+	waitReady(t, fPost, runDone)
 	require.Len(t, fPost.Pending, 1)
 
 	require.NoError(t, group.Add(t.Context(), []*source.Payload{
@@ -591,7 +604,7 @@ func TestDecodeGroupSimpleDDLWakesPreAndPostSchemaWaiters(t *testing.T) {
 
 	// First ALTER arrival wakes both PreTableSchema and post-DDL waiters and forwards the DDL.
 	fAlter := <-group.Output()
-	require.NoError(t, fAlter.Ready(t.Context()))
+	waitReady(t, fAlter, runDone)
 	require.Zero(t, fAlter.Marker)
 	require.Len(t, fAlter.Events, 1)
 	forwardedDDL := fAlter.Events[0].(*event.DDLEvent)
@@ -618,7 +631,7 @@ func TestDecodeGroupSimpleDDLWakesPreAndPostSchemaWaiters(t *testing.T) {
 		{Partition: 3, Offset: 40, Value: alterMsg.Value},
 	}))
 	fDup := <-group.Output()
-	require.NoError(t, fDup.Ready(t.Context()))
+	waitReady(t, fDup, runDone)
 	require.Empty(t, fDup.Events)
 	require.Equal(t, uint64(200), fDup.Marker)
 	require.Empty(t, fDup.Resolved)

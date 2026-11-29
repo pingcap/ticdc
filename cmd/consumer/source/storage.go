@@ -42,6 +42,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/config"
 	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/util"
+	"github.com/pingcap/tidb/pkg/objstore"
 	"github.com/pingcap/tidb/pkg/objstore/storeapi"
 	"go.uber.org/zap"
 )
@@ -168,13 +169,14 @@ func (c *storageReader) scanFiles(ctx context.Context) (map[cloudstorage.DMLPath
 
 	files := make(map[cloudstorage.DMLPathKey]map[cloudstorage.FileIndexKey]storageIndexRange)
 
-	var err error
 	if c.localPath != "" || c.s3Client != nil {
-		err = c.discoverDir(ctx, "", 0, files)
-	} else {
-		err = c.walkStorage(ctx, files)
+		if err := c.discoverDir(ctx, "", 0, files); err != nil {
+			return nil, err
+		}
+		return files, nil
 	}
-	if err != nil {
+
+	if err := c.walkStorage(ctx, files); err != nil {
 		return nil, err
 	}
 
@@ -351,9 +353,9 @@ func (c *storageReader) listEntries(ctx context.Context, dir string) ([]string, 
 		for _, entry := range entries {
 			if entry.IsDir() {
 				dirs = append(dirs, entry.Name())
-			} else {
-				files = append(files, entry.Name())
+				continue
 			}
+			files = append(files, entry.Name())
 		}
 
 		slices.Sort(dirs)
@@ -682,14 +684,23 @@ func (c *storageReader) Close() {
 }
 
 func newS3Client(ctx context.Context, uri *url.URL) *s3.Client {
-	values := uri.Query()
-	region := cmp.Or(values.Get("s3.region"), values.Get("region"))
+	backend, err := objstore.ParseBackend(uri.String(), nil)
+	if err != nil {
+		log.Panic("storage client initialization failed", zap.String("uri", util.MaskSensitiveDataInURIForError(uri.String())))
+	}
+
+	s3Backend := backend.GetS3()
+	if s3Backend == nil {
+		log.Panic("storage client initialization failed", zap.String("uri", util.MaskSensitiveDataInURIForError(uri.String())))
+	}
+
+	region := s3Backend.GetRegion()
 	cfgOpts := []func(*awsconfig.LoadOptions) error{
 		awsconfig.WithRegion(cmp.Or(region, defaultS3Region)),
 	}
-	accessKey := values.Get("access-key")
-	secretKey := values.Get("secret-access-key")
-	sessionToken := values.Get("session-token")
+	accessKey := s3Backend.GetAccessKey()
+	secretKey := s3Backend.GetSecretAccessKey()
+	sessionToken := s3Backend.GetSessionToken()
 	if cmp.Or(accessKey, secretKey, sessionToken) != "" {
 		cfgOpts = append(cfgOpts, awsconfig.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(
 			accessKey,
@@ -704,10 +715,14 @@ func newS3Client(ctx context.Context, uri *url.URL) *s3.Client {
 	}
 
 	var options []func(*s3.Options)
-	endpoint := cmp.Or(values.Get("s3.endpoint"), values.Get("endpoint"))
+	endpoint := s3Backend.GetEndpoint()
 	if endpoint != "" {
 		options = append(options, func(o *s3.Options) {
 			o.BaseEndpoint = aws.String(endpoint)
+		})
+	}
+	if endpoint != "" || s3Backend.GetForcePathStyle() {
+		options = append(options, func(o *s3.Options) {
 			o.UsePathStyle = true
 		})
 	}
@@ -715,14 +730,15 @@ func newS3Client(ctx context.Context, uri *url.URL) *s3.Client {
 	client := s3.NewFromConfig(cfg, options...)
 
 	// Only an AWS bucket served without an endpoint needs region detection.
-	provider := cmp.Or(values.Get("s3.provider"), values.Get("provider"))
+	provider := s3Backend.GetProvider()
 	if region != "" || endpoint != "" || (provider != "" && !strings.EqualFold(provider, "aws")) {
 		return client
 	}
 
-	detected, err := manager.GetBucketRegion(ctx, client, uri.Host)
+	bucket := cmp.Or(s3Backend.GetBucket(), uri.Host)
+	detected, err := manager.GetBucketRegion(ctx, client, bucket)
 	if err != nil {
-		log.Panic("detect Storage bucket region failed", zap.String("bucket", uri.Host), zap.Error(err))
+		log.Panic("detect storage bucket region failed", zap.String("bucket", bucket), zap.Error(err))
 	}
 
 	if detected == "" || detected == cfg.Region {
