@@ -21,6 +21,7 @@ import (
 	"encoding/binary"
 	"reflect"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -35,13 +36,17 @@ import (
 	"go.uber.org/zap"
 )
 
-const slowFlushLogInterval = 30 * time.Second
+const (
+	slowFlushLogInterval    = 30 * time.Second
+	defaultMaxInFlightBytes = 32 << 20
+)
 
-// Writer owns the downstream sink, batching and checkpoint bookkeeping.
+// Writer owns the downstream sink, async submission, de-duplication, and checkpoints.
 //
-// AddDML, WriteDDL, Advance, and Flush are single-goroutine owned by conductor
-// (Start only runs the sink loop), so pendingDML entries mutated in AddDML have
-// not entered selectBatch/writeBatch yet.
+// AddDML, WriteDDL, Advance, Flush, Drain, SyncCheckpoint, and pendingDML are
+// single-goroutine owned by conductor (Start runs only the sink loop), while
+// PostFlush callbacks complete asynchronously on sink goroutines and synchronize
+// in-flight state via mu and writtenRows.
 type Writer struct {
 	target     sink.Sink
 	pendingDML []*event.DMLEvent
@@ -50,11 +55,31 @@ type Writer struct {
 	// ddlWrites records DDLs already applied in-process to drop cross-partition replays.
 	ddlWrites map[ddl.Key]bool
 
-	watermark   uint64
-	pending     uint64
-	checkpoint  uint64
-	writtenRows int64
-	droppedRows int64
+	watermark        uint64
+	pending          uint64
+	checkpoint       uint64
+	writtenRows      atomic.Int64
+	droppedRows      int64
+	maxInFlightBytes int64
+
+	mu             sync.Mutex
+	nextInFlightID uint64
+	inFlight       map[uint64]inFlightDML
+	inFlightTables map[int64]*inFlightTable
+	inFlightBytes  int64
+	waitCh         chan struct{}
+	doneCh         chan struct{}
+}
+
+type inFlightDML struct {
+	tableID  int64
+	commitTs uint64
+	bytes    int64
+}
+
+type inFlightTable struct {
+	schema *common.TableInfo
+	count  int
 }
 
 // mutationKey identifies one logical row mutation in the active dedup window.
@@ -80,9 +105,13 @@ func New(ctx context.Context, downstreamURI string, replicaConfig *config.Replic
 	}
 
 	return &Writer{
-		target:    target,
-		mutations: make(map[mutationKey]bool),
-		ddlWrites: make(map[ddl.Key]bool),
+		target:         target,
+		mutations:      make(map[mutationKey]bool),
+		ddlWrites:      make(map[ddl.Key]bool),
+		inFlight:       make(map[uint64]inFlightDML),
+		inFlightTables: make(map[int64]*inFlightTable),
+		waitCh:         make(chan struct{}, 1),
+		doneCh:         make(chan struct{}, 1),
 	}
 }
 
@@ -127,9 +156,42 @@ func (w *Writer) Checkpoint() uint64 {
 	return w.checkpoint
 }
 
+// Done returns a signal channel triggered when in-flight DMLs finish flushing.
+func (w *Writer) Done() <-chan struct{} {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.initInFlightLocked()
+	return w.doneCh
+}
+
+// SyncCheckpoint recomputes the durable checkpoint after async completions.
+func (w *Writer) SyncCheckpoint() {
+	w.advanceCheckpoint()
+}
+
+// Drain submits pending DMLs, waits for all in-flight DMLs to finish flushing,
+// and advances the checkpoint.
+func (w *Writer) Drain(ctx context.Context) error {
+	if err := w.submitPendingDML(ctx); err != nil {
+		return err
+	}
+	if err := w.drainInFlight(ctx); err != nil {
+		return err
+	}
+	w.advanceCheckpoint()
+	return nil
+}
+
+// InFlight returns the current number of in-flight DML events and bytes.
+func (w *Writer) InFlight() (events int, bytes int64) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return len(w.inFlight), w.inFlightBytes
+}
+
 // Stats returns cumulative rows written to the sink and rows dropped as replays.
 func (w *Writer) Stats() (writtenRows, droppedRows int64) {
-	return w.writtenRows, w.droppedRows
+	return w.writtenRows.Load(), w.droppedRows
 }
 
 // AddDML queues one decoded row, merging it into the table's latest pending
@@ -209,10 +271,13 @@ func appendOptionalDMLValues[T any](dst, src []T, dstCount, srcCount int) []T {
 	return append(dst, src...)
 }
 
-// WriteDDL drains all pending DML batches before writing block and advances the
-// checkpoint. Replays of an already written DDL are skipped.
+// WriteDDL drains all pending and in-flight DML events before writing block and
+// advances the checkpoint. Replays of an already written DDL are skipped.
 func (w *Writer) WriteDDL(ctx context.Context, block *event.DDLEvent) error {
-	if err := w.flushDML(ctx); err != nil {
+	if err := w.submitPendingDML(ctx); err != nil {
+		return err
+	}
+	if err := w.drainInFlight(ctx); err != nil {
 		return err
 	}
 
@@ -255,27 +320,10 @@ func (w *Writer) WriteDDL(ctx context.Context, block *event.DDLEvent) error {
 	return nil
 }
 
-func (w *Writer) flushDML(ctx context.Context) error {
-	for len(w.pendingDML) != 0 {
-		if err := context.Cause(ctx); err != nil {
-			return err
-		}
-
-		items := w.selectBatch()
-		if err := w.writeBatch(ctx, items); err != nil {
-			return err
-		}
-
-		w.removeDML(items)
-	}
-
-	return nil
-}
-
-// Flush drains all pending DML batches, waits for sink acceptance, and advances
-// the checkpoint.
+// Flush submits all pending DMLs asynchronously within in-flight limits and
+// advances the checkpoint through finished writes.
 func (w *Writer) Flush(ctx context.Context) error {
-	if err := w.flushDML(ctx); err != nil {
+	if err := w.submitPendingDML(ctx); err != nil {
 		return err
 	}
 
@@ -283,49 +331,208 @@ func (w *Writer) Flush(ctx context.Context) error {
 	return nil
 }
 
-// selectBatch takes pending events whose table schema consistency allows batching.
-func (w *Writer) selectBatch() []*event.DMLEvent {
-	blocked := make(map[int64]bool)
-	tables := make(map[int64]*event.DMLEvent)
-	items := make([]*event.DMLEvent, 0, len(w.pendingDML))
-
-	for _, dml := range w.pendingDML {
-		id := dml.PhysicalTableID
-		if blocked[id] {
-			continue
-		}
-
-		if previous := tables[id]; previous != nil && !sameTableSchema(previous.TableInfo, dml.TableInfo) {
-			blocked[id] = true
-			continue
-		}
-
-		tables[id] = dml
-		items = append(items, dml)
+func (w *Writer) initInFlightLocked() {
+	if w.inFlight == nil {
+		w.inFlight = make(map[uint64]inFlightDML)
 	}
-
-	return items
+	if w.inFlightTables == nil {
+		w.inFlightTables = make(map[int64]*inFlightTable)
+	}
+	if w.waitCh == nil {
+		w.waitCh = make(chan struct{}, 1)
+	}
+	if w.doneCh == nil {
+		w.doneCh = make(chan struct{}, 1)
+	}
 }
 
-func (w *Writer) removeDML(items []*event.DMLEvent) {
-	remaining := w.pendingDML[:0]
+func (w *Writer) inFlightLimit() int64 {
+	if w.maxInFlightBytes > 0 {
+		return w.maxInFlightBytes
+	}
+	return defaultMaxInFlightBytes
+}
 
-	dropped := 0
-	for _, dml := range w.pendingDML {
-		if dropped < len(items) && dml == items[dropped] {
-			dropped++
-			continue
-		}
+func dmlBytes(dml *event.DMLEvent) int64 {
+	var size int64
+	if dml.Rows != nil {
+		size = dml.Rows.MemoryUsage()
+	}
+	return max(size, dml.ApproximateSize, 1)
+}
 
-		remaining = append(remaining, dml)
+func (w *Writer) submitPendingDML(ctx context.Context) error {
+	if len(w.pendingDML) == 0 {
+		return nil
 	}
 
-	if len(remaining) == 0 {
-		w.pendingDML = nil
+	submitted := 0
+	defer func() {
+		if submitted == 0 {
+			return
+		}
+		if submitted == len(w.pendingDML) {
+			clear(w.pendingDML)
+			w.pendingDML = nil
+			return
+		}
+		remaining := copy(w.pendingDML, w.pendingDML[submitted:])
+		clear(w.pendingDML[remaining:])
+		w.pendingDML = w.pendingDML[:remaining]
+	}()
+
+	for _, dml := range w.pendingDML {
+		if err := context.Cause(ctx); err != nil {
+			return err
+		}
+		if err := w.submitDML(ctx, dml); err != nil {
+			return err
+		}
+		submitted++
+	}
+
+	return nil
+}
+
+func (w *Writer) submitDML(ctx context.Context, dml *event.DMLEvent) error {
+	limit := w.inFlightLimit()
+	if err := w.waitUntil(ctx, func() bool {
+		table := w.inFlightTables[dml.PhysicalTableID]
+		schemaReady := table == nil || sameTableSchema(table.schema, dml.TableInfo)
+		// Allow one event when empty so a large transaction never deadlocks.
+		capacityReady := len(w.inFlight) == 0 || w.inFlightBytes < limit
+		return schemaReady && capacityReady
+	}); err != nil {
+		return err
+	}
+
+	filtered := w.filterRows(dml)
+	if filtered == nil {
+		dml.PostFlush()
+		return nil
+	}
+
+	w.registerInFlight(filtered)
+	w.target.AddDMLEvent(filtered)
+	return nil
+}
+
+func (w *Writer) registerInFlight(dml *event.DMLEvent) {
+	item := inFlightDML{
+		tableID:  dml.PhysicalTableID,
+		commitTs: dml.CommitTs,
+		bytes:    dmlBytes(dml),
+	}
+	rows := int64(dml.Len())
+
+	w.mu.Lock()
+	w.initInFlightLocked()
+	w.nextInFlightID++
+	id := w.nextInFlightID
+	w.inFlight[id] = item
+	w.inFlightBytes += item.bytes
+	table := w.inFlightTables[item.tableID]
+	if table == nil {
+		table = &inFlightTable{schema: dml.TableInfo}
+		w.inFlightTables[item.tableID] = table
+	}
+	table.count++
+	w.mu.Unlock()
+
+	dml.AddPostFlushFunc(func() {
+		w.completeInFlight(id, rows)
+	})
+}
+
+func (w *Writer) completeInFlight(id uint64, rows int64) {
+	w.writtenRows.Add(rows)
+
+	w.mu.Lock()
+	if item, ok := w.inFlight[id]; ok {
+		delete(w.inFlight, id)
+		w.inFlightBytes -= item.bytes
+		if table := w.inFlightTables[item.tableID]; table != nil {
+			table.count--
+			if table.count <= 0 {
+				delete(w.inFlightTables, item.tableID)
+			}
+		}
+	}
+	waitCh := w.waitCh
+	doneCh := w.doneCh
+	w.mu.Unlock()
+
+	notifyChannel(waitCh)
+	notifyChannel(doneCh)
+}
+
+func notifyChannel(ch chan struct{}) {
+	if ch == nil {
 		return
 	}
-	clear(w.pendingDML[len(remaining):])
-	w.pendingDML = remaining
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+}
+
+func (w *Writer) waitUntil(ctx context.Context, ready func() bool) error {
+	w.mu.Lock()
+	w.initInFlightLocked()
+	if ready() {
+		w.mu.Unlock()
+		return nil
+	}
+	waitCh := w.waitCh
+	w.mu.Unlock()
+
+	waitStart := time.Now()
+	ticker := time.NewTicker(slowFlushLogInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		case <-waitCh:
+			w.mu.Lock()
+			done := ready()
+			w.mu.Unlock()
+			if done {
+				return nil
+			}
+		case <-ticker.C:
+			inFlightEvents, inFlightBytes := w.InFlight()
+			log.Warn("consumer waiting for downstream sink flush",
+				zap.Int("inFlightEvents", inFlightEvents),
+				zap.Int64("inFlightBytes", inFlightBytes),
+				zap.Duration("elapsed", time.Since(waitStart)))
+		}
+	}
+}
+
+func (w *Writer) drainInFlight(ctx context.Context) error {
+	return w.waitUntil(ctx, func() bool {
+		return len(w.inFlight) == 0
+	})
+}
+
+func (w *Writer) minInFlightCommitTs() (minTs uint64, hasZero, ok bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if len(w.inFlight) == 0 {
+		return 0, false, false
+	}
+	for _, item := range w.inFlight {
+		if item.commitTs == 0 {
+			return 0, true, true
+		}
+		if minTs == 0 || item.commitTs < minTs {
+			minTs = item.commitTs
+		}
+	}
+	return minTs, false, true
 }
 
 func sameTableSchema(a, b *common.TableInfo) bool {
@@ -337,73 +544,23 @@ func sameTableSchema(a, b *common.TableInfo) bool {
 		reflect.DeepEqual(a.GetIndices(), b.GetIndices()))
 }
 
-// writeBatch submits the batch and waits until the sink has flushed every event.
-func (w *Writer) writeBatch(ctx context.Context, items []*event.DMLEvent) error {
-	var events []*event.DMLEvent
-	var dropped []*event.DMLEvent
-	for _, dml := range items {
-		filtered := w.filterRows(dml)
-		if filtered == nil {
-			dropped = append(dropped, dml)
-			continue
-		}
-
-		events = append(events, filtered)
-	}
-
-	defer func() {
-		for _, dml := range dropped {
-			dml.PostFlush()
-		}
-	}()
-
-	if len(events) == 0 {
-		return nil
-	}
-
-	flushed := make(chan struct{})
-	var remaining atomic.Int64
-	remaining.Store(int64(len(events)))
-
-	for _, dml := range events {
-		if err := context.Cause(ctx); err != nil {
-			return err
-		}
-
-		dml.AddPostFlushFunc(func() {
-			if remaining.Add(-1) == 0 {
-				close(flushed)
-			}
-		})
-		w.target.AddDMLEvent(dml)
-	}
-
-	waitStart := time.Now()
-	ticker := time.NewTicker(slowFlushLogInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return context.Cause(ctx)
-		case <-flushed:
-			for _, dml := range events {
-				w.writtenRows += int64(dml.Len())
-			}
-			return nil
-		case <-ticker.C:
-			log.Warn("consumer waiting for downstream sink flush",
-				zap.Int("events", len(events)),
-				zap.Int64("remaining", remaining.Load()),
-				zap.Duration("elapsed", time.Since(waitStart)))
-		}
-	}
-}
-
 // advanceCheckpoint publishes progress only through events the sink has written.
 func (w *Writer) advanceCheckpoint() {
 	through := w.watermark
 	if w.pending != 0 {
-		through = min(w.watermark, w.pending-1)
+		through = min(through, w.pending-1)
+	}
+	for _, dml := range w.pendingDML {
+		if dml.CommitTs == 0 {
+			return
+		}
+		through = min(through, dml.CommitTs-1)
+	}
+	if minTs, hasZero, ok := w.minInFlightCommitTs(); ok {
+		if hasZero {
+			return
+		}
+		through = min(through, minTs-1)
 	}
 
 	previous := w.checkpoint

@@ -49,7 +49,6 @@ import (
 
 const (
 	decoderQueueSize  = 128
-	storageQueueSize  = 2
 	decodeConcurrency = 16
 )
 
@@ -113,9 +112,11 @@ func NewGroup(ctx context.Context, opts Options) *Group {
 	topic := strings.Trim(opts.UpstreamURI.Path, "/")
 	codecConfig := opts.CodecConfig
 
-	outputSize, queueSize := decoderQueueSize, decoderQueueSize
+	// MQ payloads hold single messages, whereas storage payloads hold whole data
+	// files; cap storage to one in-flight file per worker to bound buffered bytes.
+	queueSize := decoderQueueSize
 	if kind == source.KindStorage {
-		outputSize, queueSize = decodeConcurrency, storageQueueSize
+		queueSize = decodeConcurrency
 	}
 
 	group := &Group{
@@ -126,7 +127,7 @@ func NewGroup(ctx context.Context, opts Options) *Group {
 		seenDDLs:    make(map[ddl.Key]struct{}),
 		decoders:    make([]common.EventDecoder, decodeConcurrency),
 		queues:      make([]chan *Future, decodeConcurrency),
-		output:      make(chan *Future, outputSize),
+		output:      make(chan *Future, queueSize),
 	}
 	for i := range group.queues {
 		group.queues[i] = make(chan *Future, queueSize)

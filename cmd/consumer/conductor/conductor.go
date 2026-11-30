@@ -150,6 +150,7 @@ func (c *Conductor) run(ctx context.Context, tasks <-chan *decode.Future, w *wri
 	lastLogTime := time.Now()
 	ticker := time.NewTicker(progressLogInterval)
 	defer ticker.Stop()
+	writerDone := w.Done()
 
 	for {
 		select {
@@ -157,6 +158,9 @@ func (c *Conductor) run(ctx context.Context, tasks <-chan *decode.Future, w *wri
 			return context.Cause(ctx)
 		case <-ticker.C:
 			c.logProgress(w, inBytes, &lastLogTime, &lastInBytes, &lastOutRows)
+		case <-writerDone:
+			w.SyncCheckpoint()
+			c.observeCheckpoint(c.confirmCheckpoint(w.Checkpoint()))
 		case future := <-tasks:
 			if err := future.Ready(ctx); err != nil {
 				return err
@@ -185,6 +189,7 @@ func (c *Conductor) logProgress(w *writer.Writer, inBytes int64, lastLogTime *ti
 	}
 
 	outRows, droppedRows := w.Stats()
+	inFlightEvents, inFlightBytes := w.InFlight()
 	checkpoint := w.Checkpoint()
 	rowsPerSec := float64(outRows-*lastOutRows) / elapsed
 	bytesPerSec := float64(inBytes-*lastInBytes) / elapsed
@@ -204,6 +209,11 @@ func (c *Conductor) logProgress(w *writer.Writer, inBytes int64, lastLogTime *ti
 		zap.Int("pendingDMLTables", len(c.pendingDML)),
 		zap.Int("pendingDDL", len(c.pendingDDL)),
 		zap.Int("pendingDecode", c.waitingCount),
+	}
+	if inFlightEvents != 0 {
+		fields = append(fields,
+			zap.Int("inFlightEvents", inFlightEvents),
+			zap.Int64("inFlightBytes", inFlightBytes))
 	}
 	if droppedRows != 0 {
 		fields = append(fields, zap.Int64("droppedRows", droppedRows))

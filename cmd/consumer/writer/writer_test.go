@@ -16,6 +16,8 @@ package writer
 
 import (
 	"slices"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/golang/mock/gomock"
@@ -404,7 +406,7 @@ func TestWriterAddDMLMergeBoundaries(t *testing.T) {
 	require.Len(t, w.pendingDML, 2)
 	w.pendingDML = nil
 
-	// A merged CommitTs event exceeding 1024 rows is still kept whole by selectBatch.
+	// A merged CommitTs event exceeding 1024 rows is preserved as one pending event.
 	const mergedRows = 1029
 	base := helper.DML2Event("test", "t", "insert into test.t values (8, 80, 1)")
 	for range mergedRows {
@@ -417,9 +419,6 @@ func TestWriterAddDMLMergeBoundaries(t *testing.T) {
 	}
 	require.Len(t, w.pendingDML, 1)
 	require.Equal(t, int32(mergedRows), w.pendingDML[0].Len())
-	selected := w.selectBatch()
-	require.Len(t, selected, 1)
-	require.Equal(t, int32(mergedRows), selected[0].Len())
 	w.pendingDML = nil
 
 	// Merging into an event whose Rows is nil must preserve src.Rows.
@@ -435,4 +434,246 @@ func TestWriterAddDMLMergeBoundaries(t *testing.T) {
 	require.Equal(t, int32(1), w.pendingDML[0].Len())
 	require.NotNil(t, w.pendingDML[0].Rows)
 	require.Equal(t, 1, w.pendingDML[0].Rows.NumRows())
+}
+
+func TestWriterAsyncCheckpointTracksMinInFlightAndSignalsDone(t *testing.T) {
+	helper := event.NewEventTestHelper(t)
+	defer helper.Close()
+
+	_ = helper.DDL2Event("create table test.t(id int primary key, v int)")
+	dml100 := helper.DML2Event("test", "t", "insert into test.t values (1, 10)")
+	dml100.CommitTs = 100
+	dml200 := helper.DML2Event("test", "t", "insert into test.t values (2, 20)")
+	dml200.CommitTs = 200
+
+	ctrl := gomock.NewController(t)
+	target := mock.NewMockSink(ctrl)
+	var submitted []*event.DMLEvent
+	gomock.InOrder(
+		target.EXPECT().AddDMLEvent(gomock.Any()).Do(func(dml *event.DMLEvent) {
+			submitted = append(submitted, dml)
+		}).Times(2),
+		target.EXPECT().AddCheckpointTs(uint64(99)).Times(1),
+		target.EXPECT().AddCheckpointTs(uint64(250)).Times(1),
+	)
+
+	w := &Writer{
+		target:    target,
+		mutations: make(map[mutationKey]bool),
+		ddlWrites: make(map[ddl.Key]bool),
+	}
+	doneCh := w.Done()
+
+	w.Advance(250, 0)
+	w.AddDML(dml100)
+	w.AddDML(dml200)
+	require.NoError(t, w.Flush(t.Context()))
+	require.Equal(t, uint64(99), w.Checkpoint())
+	inFlightEvents, _ := w.InFlight()
+	require.Equal(t, 2, inFlightEvents)
+	written, _ := w.Stats()
+	require.Zero(t, written)
+
+	// Out-of-order completion of dml200 must keep checkpoint capped at 99 until dml100 finishes.
+	submitted[1].PostFlush()
+	<-doneCh
+	w.SyncCheckpoint()
+	require.Equal(t, uint64(99), w.Checkpoint())
+	require.Len(t, w.mutations, 2)
+
+	submitted[0].PostFlush()
+	<-doneCh
+	w.SyncCheckpoint()
+	require.Equal(t, uint64(250), w.Checkpoint())
+	require.Empty(t, w.mutations)
+	inFlightEvents, inFlightBytes := w.InFlight()
+	require.Zero(t, inFlightEvents)
+	require.Zero(t, inFlightBytes)
+	written, _ = w.Stats()
+	require.Equal(t, int64(2), written)
+}
+
+func TestWriterAsyncWriteDDLWaitsForInFlightDML(t *testing.T) {
+	helper := event.NewEventTestHelper(t)
+	defer helper.Close()
+
+	_ = helper.DDL2Event("create table test.t(id int primary key, v int)")
+	dml100 := helper.DML2Event("test", "t", "insert into test.t values (1, 10)")
+	dml100.CommitTs = 100
+	ddlEvent := helper.DDL2Event("alter table test.t add column c int")
+	ddlEvent.FinishedTs = 150
+
+	var dmlFlushed atomic.Bool
+	dml100.AddPostFlushFunc(func() { dmlFlushed.Store(true) })
+
+	ctrl := gomock.NewController(t)
+	target := mock.NewMockSink(ctrl)
+	var submitted atomic.Pointer[event.DMLEvent]
+	target.EXPECT().AddDMLEvent(gomock.Any()).Do(func(dml *event.DMLEvent) {
+		submitted.Store(dml)
+	}).Times(1)
+	gomock.InOrder(
+		target.EXPECT().FlushDMLBeforeBlock(ddlEvent).DoAndReturn(func(*event.DDLEvent) error {
+			require.True(t, dmlFlushed.Load())
+			return nil
+		}).Times(1),
+		target.EXPECT().WriteBlockEvent(ddlEvent).DoAndReturn(func(*event.DDLEvent) error {
+			require.True(t, dmlFlushed.Load())
+			return nil
+		}).Times(1),
+	)
+
+	w := &Writer{
+		target:    target,
+		mutations: make(map[mutationKey]bool),
+		ddlWrites: make(map[ddl.Key]bool),
+	}
+	w.AddDML(dml100)
+	require.NoError(t, w.Flush(t.Context()))
+	require.NotNil(t, submitted.Load())
+
+	ddlDone := make(chan error, 1)
+	go func() {
+		ddlDone <- w.WriteDDL(t.Context(), ddlEvent)
+	}()
+
+	submitted.Load().PostFlush()
+	require.NoError(t, <-ddlDone)
+}
+
+func TestWriterAsyncSameTableSchemaBarrier(t *testing.T) {
+	helper := event.NewEventTestHelper(t)
+	defer helper.Close()
+
+	_ = helper.DDL2Event("create table test.t1(id int primary key, v int)")
+	_ = helper.DDL2Event("create table test.t2(id int primary key, v int)")
+	t1V1 := helper.DML2Event("test", "t1", "insert into test.t1 values (1, 10)")
+	t1V1.CommitTs = 100
+	t2A := helper.DML2Event("test", "t2", "insert into test.t2 values (1, 10)")
+	t2A.CommitTs = 100
+	alterT1 := helper.DDL2Event("alter table test.t1 add column c int")
+	t1V2 := helper.DML2Event("test", "t1", "insert into test.t1 values (2, 20, 30)")
+	t1V2.CommitTs = 200
+	t1V2.TableInfo = alterT1.TableInfo
+
+	var t1V1Flushed, t2AFlushed atomic.Bool
+	t1V1.AddPostFlushFunc(func() { t1V1Flushed.Store(true) })
+	t2A.AddPostFlushFunc(func() { t2AFlushed.Store(true) })
+
+	ctrl := gomock.NewController(t)
+	target := mock.NewMockSink(ctrl)
+	var (
+		mu        sync.Mutex
+		submitted []*event.DMLEvent
+	)
+	target.EXPECT().AddDMLEvent(gomock.Any()).Do(func(dml *event.DMLEvent) {
+		mu.Lock()
+		submitted = append(submitted, dml)
+		idx := len(submitted)
+		mu.Unlock()
+		if idx == 3 {
+			// t1(v2) must wait for t1(v1), while t2 may remain in-flight concurrently.
+			require.True(t, t1V1Flushed.Load())
+			require.False(t, t2AFlushed.Load())
+		}
+	}).Times(3)
+
+	w := &Writer{
+		target:    target,
+		mutations: make(map[mutationKey]bool),
+		ddlWrites: make(map[ddl.Key]bool),
+	}
+	w.AddDML(t1V1)
+	w.AddDML(t2A)
+	require.NoError(t, w.Flush(t.Context()))
+	inFlightEvents, _ := w.InFlight()
+	require.Equal(t, 2, inFlightEvents)
+
+	w.AddDML(t1V2)
+	flushDone := make(chan error, 1)
+	go func() {
+		flushDone <- w.Flush(t.Context())
+	}()
+
+	mu.Lock()
+	firstT1 := submitted[0]
+	firstT2 := submitted[1]
+	mu.Unlock()
+
+	firstT1.PostFlush()
+	require.NoError(t, <-flushDone)
+
+	mu.Lock()
+	secondT1 := submitted[2]
+	mu.Unlock()
+	secondT1.PostFlush()
+	firstT2.PostFlush()
+	require.NoError(t, w.Drain(t.Context()))
+}
+
+func TestWriterAsyncBackpressureAndOversizedProgress(t *testing.T) {
+	helper := event.NewEventTestHelper(t)
+	defer helper.Close()
+
+	_ = helper.DDL2Event("create table test.t(id int primary key, v int)")
+	dml1 := helper.DML2Event("test", "t", "insert into test.t values (1, 10)")
+	dml1.CommitTs = 100
+	dml1.ApproximateSize = 150
+	dml2 := helper.DML2Event("test", "t", "insert into test.t values (2, 20)")
+	dml2.CommitTs = 200
+	dml2.ApproximateSize = 50
+
+	var dml1Flushed atomic.Bool
+	dml1.AddPostFlushFunc(func() { dml1Flushed.Store(true) })
+
+	ctrl := gomock.NewController(t)
+	target := mock.NewMockSink(ctrl)
+	var (
+		mu        sync.Mutex
+		submitted []*event.DMLEvent
+	)
+	target.EXPECT().AddDMLEvent(gomock.Any()).Do(func(dml *event.DMLEvent) {
+		mu.Lock()
+		submitted = append(submitted, dml)
+		idx := len(submitted)
+		mu.Unlock()
+		if idx == 2 {
+			require.True(t, dml1Flushed.Load())
+		}
+	}).Times(2)
+
+	w := &Writer{
+		target:           target,
+		mutations:        make(map[mutationKey]bool),
+		ddlWrites:        make(map[ddl.Key]bool),
+		maxInFlightBytes: 100,
+	}
+
+	// An oversized transaction must proceed when no events are in-flight.
+	expectedBytes := dmlBytes(dml1)
+	require.Greater(t, expectedBytes, w.maxInFlightBytes)
+	w.AddDML(dml1)
+	require.NoError(t, w.Flush(t.Context()))
+	inFlightEvents, inFlightBytes := w.InFlight()
+	require.Equal(t, 1, inFlightEvents)
+	require.Equal(t, expectedBytes, inFlightBytes)
+
+	// Subsequent events block until in-flight bytes drop below the limit.
+	w.AddDML(dml2)
+	flushDone := make(chan error, 1)
+	go func() {
+		flushDone <- w.Flush(t.Context())
+	}()
+
+	mu.Lock()
+	first := submitted[0]
+	mu.Unlock()
+	first.PostFlush()
+	require.NoError(t, <-flushDone)
+
+	mu.Lock()
+	second := submitted[1]
+	mu.Unlock()
+	second.PostFlush()
+	require.NoError(t, w.Drain(t.Context()))
 }

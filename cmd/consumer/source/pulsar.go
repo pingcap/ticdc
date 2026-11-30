@@ -80,6 +80,7 @@ func newPulsarReader(opts Options) *pulsarReader {
 		URL:                   brokerScheme + "://" + upstreamURI.Host,
 		ConnectionTimeout:     5 * time.Second,
 		OperationTimeout:      5 * time.Second,
+		Authentication:        pulsarAuthentication(query, pulsarConfig),
 		TLSValidateHostname:   true,
 		TLSTrustCertsFilePath: tlsTrustCerts,
 		TLSCertificateFile:    tlsCert,
@@ -87,8 +88,6 @@ func newPulsarReader(opts Options) *pulsarReader {
 		Logger:                pulsarutil.NewPulsarLogger(log.L()),
 		MemoryLimitBytes:      64 << 20,
 	}
-
-	clientOptions.Authentication = pulsarAuthentication(query, pulsarConfig)
 
 	client, err := pulsar.NewClient(clientOptions)
 	if err != nil {

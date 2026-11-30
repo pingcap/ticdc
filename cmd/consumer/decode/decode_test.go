@@ -276,7 +276,7 @@ func TestDecodeGroupConcurrentPoolPreservesOrderAndDynamicPartitions(t *testing.
 	}
 }
 
-func TestDecodeGroupDebeziumAvroSharesSchemaManagerAndCloses(t *testing.T) {
+func TestDecodeGroupDebeziumAvroSharesSchemaManager(t *testing.T) {
 	const registryURL = "http://127.0.0.1:8081"
 
 	httpmock.Activate()
@@ -383,6 +383,22 @@ func (v *checkValidator) CheckDML(dml *event.DMLEvent, partition int32, offset i
 	v.checks[dml.CommitTs] = [2]int64{int64(partition), offset}
 }
 
+func encodeSimpleRow(t *testing.T, enc common.EventEncoder, dml *event.DMLEvent, commitTs uint64) []byte {
+	t.Helper()
+	row, ok := dml.GetNextRow()
+	require.True(t, ok)
+	require.NoError(t, enc.AppendRowChangedEvent(t.Context(), "topic", &event.RowEvent{
+		TableInfo:      dml.TableInfo,
+		CommitTs:       commitTs,
+		Event:          row,
+		ColumnSelector: columnselector.NewDefaultColumnSelector(),
+		Callback:       func() {},
+	}))
+	msgs := enc.Build()
+	require.Len(t, msgs, 1)
+	return msgs[0].Value
+}
+
 func TestDecodeGroupSimplePendingAndDecodePending(t *testing.T) {
 	helper := event.NewEventTestHelper(t)
 	defer helper.Close()
@@ -403,29 +419,8 @@ func TestDecodeGroupSimplePendingAndDecodePending(t *testing.T) {
 	enc, err := simple.NewEncoder(cfg, nil)
 	require.NoError(t, err)
 
-	preRow, ok := preDML.GetNextRow()
-	require.True(t, ok)
-	require.NoError(t, enc.AppendRowChangedEvent(t.Context(), "topic", &event.RowEvent{
-		TableInfo:      preDML.TableInfo,
-		CommitTs:       180,
-		Event:          preRow,
-		ColumnSelector: columnselector.NewDefaultColumnSelector(),
-		Callback:       func() {},
-	}))
-	preMsgs := enc.Build()
-	require.Len(t, preMsgs, 1)
-
-	postRow, ok := postDML.GetNextRow()
-	require.True(t, ok)
-	require.NoError(t, enc.AppendRowChangedEvent(t.Context(), "topic", &event.RowEvent{
-		TableInfo:      postDML.TableInfo,
-		CommitTs:       210,
-		Event:          postRow,
-		ColumnSelector: columnselector.NewDefaultColumnSelector(),
-		Callback:       func() {},
-	}))
-	postMsgs := enc.Build()
-	require.Len(t, postMsgs, 1)
+	preVal := encodeSimpleRow(t, enc, preDML, 180)
+	postVal := encodeSimpleRow(t, enc, postDML, 210)
 
 	alterMsg, err := enc.EncodeDDLEvent(alterDDL)
 	require.NoError(t, err)
@@ -458,10 +453,10 @@ func TestDecodeGroupSimplePendingAndDecodePending(t *testing.T) {
 		missingPayloads = append(missingPayloads, &source.Payload{
 			Partition: 0,
 			Offset:    int64(i),
-			Value:     preMsgs[0].Value,
+			Value:     preVal,
 		})
 	}
-	missingPayloads = append(missingPayloads, &source.Payload{Partition: 1, Offset: 20, Value: postMsgs[0].Value})
+	missingPayloads = append(missingPayloads, &source.Payload{Partition: 1, Offset: 20, Value: postVal})
 
 	addErr := make(chan error, 1)
 	go func() {
