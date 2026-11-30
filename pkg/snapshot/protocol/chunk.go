@@ -21,7 +21,7 @@ func DecodeChunk(ref Chunk, expected Header, span Span, emit func([]byte, []byte
 	if err != nil {
 		return zero, Wrap(err)
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	info, err := f.Stat()
 	if err != nil {
 		return zero, Wrap(err)
@@ -66,8 +66,8 @@ func (r *bufferReader) take(n uint32) ([]byte, error) {
 	return b, nil
 }
 
-func readN(r io.Reader, n uint32, max uint32) ([]byte, error) {
-	if n > max {
+func readN(r io.Reader, n uint32, maxBytes uint32) ([]byte, error) {
+	if n > maxBytes {
 		return nil, Invalid("frame exceeds limit")
 	}
 	if r, ok := r.(*bufferReader); ok {
@@ -165,7 +165,7 @@ func decode(r io.Reader, expected Header, span Span, ref Chunk, emit func([]byte
 			return seen, e
 		}
 		block := &bufferReader{data: b}
-		for i := uint32(0); i < count; i++ {
+		for range count {
 			kl, e := readU32(block)
 			if e != nil {
 				return seen, e

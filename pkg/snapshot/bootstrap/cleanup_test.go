@@ -16,7 +16,7 @@ func TestRemoveAppliedChunksOnlyInsideJobAttempts(t *testing.T) {
 	require.NoError(t, os.MkdirAll(attempt, 0o700))
 	chunk := filepath.Join(attempt, "chunk-000000.skv")
 	require.NoError(t, os.WriteFile(chunk, []byte("data"), 0o600))
-	export := protocol.Export{JobID: "job", Chunks: []protocol.Chunk{{ObjectRef: protocol.ObjectRef{URI: chunk}}}}
+	export := protocol.Export{JobID: "job", Chunks: []protocol.Chunk{{URI: chunk}}}
 	require.NoError(t, removeExportChunks(root, "job", export))
 	require.NoFileExists(t, chunk)
 	require.NoError(t, removeExportChunks(root, "job", export))

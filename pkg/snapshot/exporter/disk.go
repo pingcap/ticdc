@@ -13,7 +13,7 @@ import (
 
 func directoryUsage(root string) (int64, error) {
 	var bytes int64
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+	err := filepath.WalkDir(root, func(_ string, d fs.DirEntry, err error) error {
 		if err != nil {
 			if os.IsNotExist(err) {
 				return nil

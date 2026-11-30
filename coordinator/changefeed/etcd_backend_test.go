@@ -139,7 +139,7 @@ func TestUpdateChangefeed(t *testing.T) {
 		Return(&clientv3.TxnResponse{Succeeded: false}, nil).Times(20)
 	require.NotNil(t, backend.UpdateChangefeed(context.Background(), &config.ChangeFeedInfo{}, 0, config.ProgressStopping))
 
-	etcdClient.EXPECT().Txn(gomock.Any(), gomock.Len(1), NewFuncMatcher(func(i interface{}) bool {
+	etcdClient.EXPECT().Txn(gomock.Any(), gomock.Len(1), NewFuncMatcher(func(i any) bool {
 		ops := i.([]clientv3.Op)
 		require.Len(t, ops, 2)
 		require.True(t, ops[0].IsPut())

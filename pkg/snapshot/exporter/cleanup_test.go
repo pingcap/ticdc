@@ -17,7 +17,7 @@ func TestCleanupPreservesUnjournaledWinnerAndAcceptedPlan(t *testing.T) {
 		require.NoError(t, os.MkdirAll(filepath.Join(root, name), 0o700))
 		require.NoError(t, os.WriteFile(filepath.Join(root, name, "file"), []byte("data"), 0o600))
 	}
-	_, err := s.Objects.Put("br/job/range-exports/range.json", protocol.Export{Chunks: []protocol.Chunk{{ObjectRef: protocol.ObjectRef{URI: filepath.Join(root, "published", "file")}}}})
+	_, err := s.Objects.Put("br/job/range-exports/range.json", protocol.Export{Chunks: []protocol.Chunk{{URI: filepath.Join(root, "published", "file")}}})
 	require.NoError(t, err)
 	// Simulate death after winner publication but before append to Job.Exports.
 	require.NoError(t, s.cleanupAttempts("job", Job{PlanRef: protocol.ObjectRef{URI: filepath.Join(root, "plan", "file")}}))

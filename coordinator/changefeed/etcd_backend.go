@@ -181,7 +181,7 @@ func (b *EtcdBackend) UpdateChangefeed(ctx context.Context, info *config.ChangeF
 	if err != nil {
 		return errors.Trace(err)
 	}
-	for retry := 0; retry < 20; retry++ {
+	for range 20 {
 		status, revision, err := b.etcdClient.GetChangeFeedStatus(ctx, info.ChangefeedID)
 		if err != nil {
 			return errors.Trace(err)
@@ -473,7 +473,7 @@ func (b *EtcdBackend) UpdateChangefeedCheckpointTs(ctx context.Context, cps map[
 	}
 	for start := 0; start < len(ids); start += 128 {
 		saved := false
-		for retry := 0; retry < 20; retry++ {
+		for range 20 {
 			var ops []clientv3.Op
 			var comparisons []clientv3.Cmp
 			for _, id := range ids[start:min(start+128, len(ids))] {

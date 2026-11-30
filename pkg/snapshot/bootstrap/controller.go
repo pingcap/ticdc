@@ -48,11 +48,11 @@ func (c Controller) Run(ctx context.Context) (result error) {
 	if err != nil {
 		return protocol.Wrap(err)
 	}
-	defer lock.Close()
+	defer func() { _ = lock.Close() }()
 	if err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		return protocol.Invalid("previous snapshot writer has not drained")
 	}
-	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+	defer func() { _ = syscall.Flock(int(lock.Fd()), syscall.LOCK_UN) }()
 	// An aborted writer must stop actual sink mutation before a new owner can
 	// acquire the lock. Process death releases flock; old process cannot retry.
 	defer func() {
@@ -266,9 +266,7 @@ func (c Controller) applyRanges(ctx context.Context, tasks store.Tasks, spec pro
 	jobs := make(chan store.Task, c.Config.ApplyConcurrency())
 	results := make(chan receipt, c.Config.ApplyConcurrency())
 	for i := 0; i < c.Config.ApplyConcurrency(); i++ {
-		workers.Add(1)
-		go func() {
-			defer workers.Done()
+		workers.Go(func() {
 			for {
 				select {
 				case <-ctx.Done():
@@ -291,7 +289,7 @@ func (c Controller) applyRanges(ctx context.Context, tasks store.Tasks, spec pro
 					}
 				}
 			}
-		}()
+		})
 	}
 	ticker := time.NewTicker(200 * time.Millisecond)
 	defer ticker.Stop()

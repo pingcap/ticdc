@@ -87,7 +87,7 @@ func TestVerifiedBufferTruncationAndRetainedRows(t *testing.T) {
 	expected := Header{Version: 1, Compression: "none", JobID: "golden", SnapshotID: "golden", SnapshotTS: 42, PlanDigest: "golden", RangeID: "r0", AttemptID: "a0", TableID: 1}
 	ref := Chunk{KVCount: 2, LogicalBytes: 12, First: []byte("a"), Last: []byte("b")}
 	span := Span{Start: []byte("a"), End: []byte("z")}
-	for i := 0; i < len(b); i++ {
+	for i := range b {
 		_, err := decode(&bufferReader{data: b[:i]}, expected, span, ref, func([]byte, []byte) error { return nil })
 		require.Error(t, err, "truncation at %d", i)
 	}

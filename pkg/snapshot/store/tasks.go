@@ -62,7 +62,7 @@ func (t Tasks) Init() error {
 }
 
 func (t Tasks) edit(index int, fn func(*Page) error, adopt bool) error {
-	for retry := 0; retry < 20; retry++ {
+	for range 20 {
 		var p Page
 		v, e := t.Objects.Read(t.key(index), &p)
 		if e != nil {

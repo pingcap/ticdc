@@ -154,7 +154,7 @@ func TestMaterializeRangesBoundedAndComplete(t *testing.T) {
 			return nil
 		})
 	}()
-	for i := 0; i < 4; i++ {
+	for range 4 {
 		select {
 		case <-started:
 		case <-ctx.Done():
@@ -201,7 +201,7 @@ func TestMaterializeRangesFailureCancelsAndJoins(t *testing.T) {
 			return ctx.Err()
 		})
 	}()
-	for i := 0; i < 4; i++ {
+	for range 4 {
 		select {
 		case <-started:
 		case <-ctx.Done():

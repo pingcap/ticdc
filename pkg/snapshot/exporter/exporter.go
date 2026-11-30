@@ -18,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/metrics"
 	"github.com/pingcap/ticdc/pkg/snapshot/protocol"
 	"github.com/pingcap/ticdc/pkg/snapshot/store"
@@ -63,7 +64,7 @@ func validID(id string) bool {
 		return false
 	}
 	for _, r := range id {
-		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-') {
+		if (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9') && r != '-' {
 			return false
 		}
 	}
@@ -71,7 +72,7 @@ func validID(id string) bool {
 }
 
 func (s *Runner) update(id string, fn func(*Job) error) error {
-	for retry := 0; retry < 30; retry++ {
+	for range 30 {
 		var j Job
 		v, e := s.Objects.Read(key(id), &j)
 		if e != nil {
@@ -207,6 +208,7 @@ func (s *Runner) batch(ctx context.Context, id, command string, task map[string]
 	if s.ReadMemoryQuota > 0 {
 		args = append(args, "--file-memory-limit-mib", strconv.FormatInt(s.ReadMemoryQuota>>20, 10))
 	}
+	// #nosec G204 -- The executable is trusted CDC server configuration; arguments never use a shell.
 	cmd := exec.CommandContext(ctx, s.Binary, args...)
 	configureProcess(cmd)
 	cmd.Stdout = output
@@ -222,7 +224,7 @@ func (s *Runner) batch(ctx context.Context, id, command string, task map[string]
 	_ = os.WriteFile(filepath.Join(dir, "worker.log"), output.safe(), 0o600)
 	cancel(nil)
 	<-monitorDone
-	if cause := context.Cause(ctx); cause != context.Canceled && cause != nil {
+	if cause := context.Cause(ctx); cause != nil && !errors.Is(cause, context.Canceled) {
 		e = cause
 	}
 	// Observability only: worker resource accounting is not part of the export
@@ -321,10 +323,7 @@ func (s *Runner) run(ctx context.Context, id string) error {
 	if e := protocol.Read(j.PlanRef, &plan); e != nil {
 		return e
 	}
-	workers := s.Workers
-	if workers < 1 {
-		workers = 1
-	}
+	workers := max(s.Workers, 1)
 	s.Statistics.Start("export")
 	if e := materializeRanges(ctx, workers, plan.Ranges, func(ctx context.Context, r protocol.Span) error {
 		return s.materialize(ctx, id, j, r)
@@ -366,7 +365,7 @@ func materializeRanges(ctx context.Context, workers int, ranges []protocol.Span,
 		}
 		return nil
 	})
-	for i := 0; i < workers; i++ {
+	for range workers {
 		group.Go(func() error {
 			for r := range jobs {
 				if e := ctx.Err(); e != nil {
@@ -471,7 +470,7 @@ func (s *Runner) materialize(ctx context.Context, id string, j Job, r protocol.S
 // are never retried; callers validate each successful candidate before publish.
 func retryBatch(ctx context.Context, run func() (protocol.ObjectRef, error), onRetry ...func()) (protocol.ObjectRef, error) {
 	var err error
-	for attempt := 0; attempt < 3; attempt++ {
+	for attempt := range 3 {
 		if e := ctx.Err(); e != nil {
 			return protocol.ObjectRef{}, protocol.Wrap(e)
 		}

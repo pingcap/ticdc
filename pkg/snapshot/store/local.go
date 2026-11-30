@@ -50,11 +50,11 @@ func (s Local) CAS(key, expected string, value any) (bool, error) {
 	if e != nil {
 		return false, protocol.Wrap(e)
 	}
-	defer lock.Close()
+	defer func() { _ = lock.Close() }()
 	if e = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); e != nil {
 		return false, protocol.Wrap(e)
 	}
-	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+	defer func() { _ = syscall.Flock(int(lock.Fd()), syscall.LOCK_UN) }()
 	old, e := os.ReadFile(p)
 	if e != nil && !os.IsNotExist(e) {
 		return false, protocol.Wrap(e)
@@ -74,8 +74,8 @@ func (s Local) CAS(key, expected string, value any) (bool, error) {
 	if e != nil {
 		return false, protocol.Wrap(e)
 	}
-	defer os.Remove(f.Name())
-	defer f.Close()
+	defer func() { _ = os.Remove(f.Name()) }()
+	defer func() { _ = f.Close() }()
 	if _, e = f.Write(b); e != nil {
 		return false, protocol.Wrap(e)
 	}
@@ -92,7 +92,7 @@ func (s Local) CAS(key, expected string, value any) (bool, error) {
 	if e != nil {
 		return false, protocol.Wrap(e)
 	}
-	defer dir.Close()
+	defer func() { _ = dir.Close() }()
 	return true, protocol.Wrap(dir.Sync())
 }
 

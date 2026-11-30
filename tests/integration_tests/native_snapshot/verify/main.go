@@ -102,7 +102,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer client.Close()
+	defer func() { _ = client.Close() }()
 	partitions, err := client.Partitions(*topic)
 	if err != nil || len(partitions) != 1 {
 		log.Fatalf("expected one partition: %v %v", partitions, err)
@@ -118,12 +118,12 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer consumer.Close()
+	defer func() { _ = consumer.Close() }()
 	pc, err := consumer.ConsumePartition(*topic, 0, sarama.OffsetOldest)
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer pc.Close()
+	defer func() { _ = pc.Close() }()
 	rows := map[int64]map[string]any{}
 	seen := map[string]int64{}
 	snapshotRows := 0
@@ -240,7 +240,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	enc := json.NewEncoder(f)
 	enc.SetIndent("", "  ")
 	if err = enc.Encode(result); err != nil {

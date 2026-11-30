@@ -40,7 +40,7 @@ func (b *Repository) Bind(ctx context.Context, id common.ChangeFeedID, epoch uin
 func (b *Repository) save(ctx context.Context, id common.ChangeFeedID, epoch uint64, next *protocol.State, previous *string) error {
 	infoKey := etcd.GetEtcdKeyChangeFeedInfo(b.Client.GetClusterID(), id.DisplayName)
 	statusKey := etcd.GetEtcdKeyJob(b.Client.GetClusterID(), id.DisplayName)
-	for retry := 0; retry < 20; retry++ {
+	for range 20 {
 		ir, e := b.Client.GetEtcdClient().Get(ctx, infoKey)
 		if e != nil {
 			return protocol.Wrap(e)

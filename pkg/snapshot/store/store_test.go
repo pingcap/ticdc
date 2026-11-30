@@ -15,10 +15,8 @@ func TestCASAndTaskRecovery(t *testing.T) {
 	require.NoError(t, e)
 	require.True(t, ok)
 	var wg sync.WaitGroup
-	for i := 0; i < 16; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range 16 {
+		wg.Go(func() {
 			for {
 				var n int
 				v, e := s.Read("counter", &n)
@@ -35,7 +33,7 @@ func TestCASAndTaskRecovery(t *testing.T) {
 					return
 				}
 			}
-		}()
+		})
 	}
 	wg.Wait()
 	var n int

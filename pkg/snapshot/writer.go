@@ -364,8 +364,11 @@ func newWriter(
 	for _, output := range outputs {
 		group.Go(func() error {
 			err := output.Run(runCtx)
-			if runCtx.Err() != nil {
+			// An intentional shutdown cancels the callback loop after range ACKs.
+			select {
+			case <-runCtx.Done():
 				return nil
+			default:
 			}
 			if err == nil {
 				return protocol.Invalid("snapshot output stopped unexpectedly")
@@ -386,17 +389,17 @@ func NewWriter(ctx context.Context, sk sink.Sink, cfg *protocol.Config, epoch ui
 	return newWriter(ctx, []snapshotOutput{storageOutput{sk}}, cfg, epoch, stats)
 }
 
-func (w *Writer) Close() {
-	w.closeOnce.Do(func() {
-		w.writePathClosed.Store(true)
-		w.cancel()
-		<-w.sinkStopped
-		for _, output := range w.outputs {
+func (e *Writer) Close() {
+	e.closeOnce.Do(func() {
+		e.writePathClosed.Store(true)
+		e.cancel()
+		<-e.sinkStopped
+		for _, output := range e.outputs {
 			output.Close()
 		}
-		if w.cleanup != nil {
-			w.cleanup()
+		if e.cleanup != nil {
+			e.cleanup()
 		}
 	})
 }
-func (w *Writer) AbortSnapshot(common.ChangeFeedID) { w.Close() }
+func (e *Writer) AbortSnapshot(common.ChangeFeedID) { e.Close() }

@@ -6,4 +6,4 @@ package exporter
 
 import "os/exec"
 
-func configureProcess(cmd *exec.Cmd) {}
+func configureProcess(_ *exec.Cmd) {}

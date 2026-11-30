@@ -25,7 +25,7 @@ func TestApplyReadyBoundedReceiptsAndCancellation(t *testing.T) {
 			objects := store.Local{Root: t.TempDir()}
 			spec := protocol.Spec{ProtocolVersion: 1, JobID: "j", SnapshotID: "s", SnapshotTS: 42}
 			plan := protocol.Plan{ProtocolVersion: 1, JobID: "j", SnapshotID: "s", SnapshotTS: 42}
-			for i := 0; i < 6; i++ {
+			for i := range 6 {
 				plan.Ranges = append(plan.Ranges, protocol.Span{RangeID: fmt.Sprint(i), TableID: int64(i + 1), Start: []byte("a"), End: []byte("z")})
 			}
 			ref, err := objects.Put("plan", plan)
@@ -71,7 +71,7 @@ func TestApplyReadyBoundedReceiptsAndCancellation(t *testing.T) {
 			go func() {
 				done <- c.applyRanges(ctx, tasks, spec, ref, func() (bool, error) { return true, nil }, func(int) error { return nil })
 			}()
-			for i := 0; i < 2; i++ {
+			for range 2 {
 				select {
 				case <-started:
 				case <-ctx.Done():
@@ -167,7 +167,7 @@ func TestApplyRangesDiscoversWorkWhileAnotherRangeWaitsForAck(t *testing.T) {
 	objects := store.Local{Root: t.TempDir()}
 	spec := protocol.Spec{ProtocolVersion: 1, JobID: "pipeline", SnapshotID: "s", SnapshotTS: 42}
 	plan := protocol.Plan{ProtocolVersion: 1, JobID: spec.JobID, SnapshotID: "s", SnapshotTS: 42}
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		plan.Ranges = append(plan.Ranges, protocol.Span{RangeID: fmt.Sprint(i), TableID: int64(i + 1), Start: []byte("a"), End: []byte("z")})
 	}
 	ref, err := objects.Put("plan", plan)

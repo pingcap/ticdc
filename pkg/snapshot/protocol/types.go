@@ -185,7 +185,7 @@ func Ref(path string) (ObjectRef, error) {
 	if e != nil {
 		return ObjectRef{}, Wrap(e)
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	h := sha256.New()
 	n, e := io.Copy(h, f)
 	return ObjectRef{path, hex.EncodeToString(h.Sum(nil)), n}, Wrap(e)
@@ -199,7 +199,7 @@ func Read(ref ObjectRef, dst any) error {
 	if e != nil {
 		return Wrap(e)
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	b, e := io.ReadAll(io.LimitReader(f, (4<<20)+1))
 	if e != nil {
 		return Wrap(e)
