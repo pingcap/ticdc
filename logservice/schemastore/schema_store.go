@@ -30,7 +30,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/filter"
 	"github.com/pingcap/ticdc/pkg/keyspace"
-	"github.com/pingcap/ticdc/pkg/metrics"
+	"github.com/pingcap/ticdc/pkg/ordering"
 	"github.com/pingcap/ticdc/pkg/pdutil"
 	"github.com/pingcap/ticdc/pkg/txnutil/gc"
 	"github.com/tikv/client-go/v2/oracle"
@@ -41,7 +41,7 @@ import (
 type SchemaStore interface {
 	common.SubModule
 
-	GetAllPhysicalTables(ctx context.Context, keyspaceMeta common.KeyspaceMeta, snapTs uint64, filter filter.Filter) ([]commonEvent.Table, error)
+	GetAllPhysicalTables(ctx context.Context, keyspaceMeta common.KeyspaceMeta, snapTs uint64, filter filter.Filter, txnOrderMatcher *ordering.TxnOrderMatcher) ([]commonEvent.Table, error)
 
 	RegisterTable(ctx context.Context, keyspaceMeta common.KeyspaceMeta, tableID int64, startTs uint64) error
 
@@ -59,9 +59,9 @@ type SchemaStore interface {
 	// FetchTableDDLEvents returns the next ddl events which finishedTs are within the range (start, end]
 	// The caller must ensure end <= current resolvedTs
 	// TODO: add a parameter limit
-	FetchTableDDLEvents(keyspaceMeta common.KeyspaceMeta, dispatcherID common.DispatcherID, tableID int64, tableFilter filter.Filter, start, end uint64) ([]commonEvent.DDLEvent, error)
+	FetchTableDDLEvents(keyspaceMeta common.KeyspaceMeta, dispatcherID common.DispatcherID, tableID int64, tableFilter filter.Filter, txnOrderMatcher *ordering.TxnOrderMatcher, start, end uint64) ([]commonEvent.DDLEvent, error)
 
-	FetchTableTriggerDDLEvents(keyspaceMeta common.KeyspaceMeta, dispatcherID common.DispatcherID, tableFilter filter.Filter, start uint64, limit int) ([]commonEvent.DDLEvent, uint64, error)
+	FetchTableTriggerDDLEvents(keyspaceMeta common.KeyspaceMeta, dispatcherID common.DispatcherID, tableFilter filter.Filter, txnOrderMatcher *ordering.TxnOrderMatcher, start uint64, limit int) ([]commonEvent.DDLEvent, uint64, error)
 
 	// RegisterKeyspace register a keyspace to fetch table ddl
 	RegisterKeyspace(ctx context.Context, keyspaceMeta common.KeyspaceMeta) error
@@ -163,7 +163,7 @@ func (s *keyspaceSchemaStore) tryUpdateResolvedTs() {
 		pdPhyTs := oracle.GetPhysical(s.pdClock.CurrentTime())
 		resolvedPhyTs := oracle.ExtractPhysical(pendingTs)
 		resolvedLag := float64(pdPhyTs-resolvedPhyTs) / 1e3
-		metrics.SchemaStoreResolvedTsLagGauge.Set(resolvedLag)
+		schemaStoreResolvedTsLagGauge.Set(resolvedLag)
 	}()
 
 	if pendingTs <= resolvedTs {
@@ -307,7 +307,7 @@ func (s *keyspaceSchemaStore) waitResolvedTs(ctx context.Context, tableID int64,
 	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()
 	defer func() {
-		metrics.SchemaStoreWaitResolvedTsDurationHist.Observe(time.Since(start).Seconds())
+		schemaStoreWaitResolvedTsDurationHist.Observe(time.Since(start).Seconds())
 	}()
 	for {
 		if s.resolvedTs.Load() >= ts {
@@ -435,10 +435,7 @@ func (s *schemaStore) Close(ctx context.Context) error {
 			log.Warn("schema store close failed", zap.Uint32("keyspaceID", keyspaceID), zap.Error(err))
 		}
 		if store.gcKeeper != nil {
-			err := closeSchemaStoreGCKeeper(keyspaceID, store.gcKeeper)
-			if err != nil {
-				log.Warn("gc keeper close failed", zap.Uint32("keyspaceID", keyspaceID), zap.Error(err))
-			}
+			_ = closeSchemaStoreGCKeeper(keyspaceID, store.gcKeeper)
 		}
 	}
 	log.Info("schema store closed", zap.Uint32s("keyspaceIDs", keyspaceIDs))
@@ -460,7 +457,7 @@ func closeSchemaStoreGCKeeper(keyspaceID uint32, gcKeeper *schemaStoreGCKeeper) 
 	return err
 }
 
-func (s *schemaStore) GetAllPhysicalTables(ctx context.Context, keyspaceMeta common.KeyspaceMeta, snapTs uint64, filter filter.Filter) ([]commonEvent.Table, error) {
+func (s *schemaStore) GetAllPhysicalTables(ctx context.Context, keyspaceMeta common.KeyspaceMeta, snapTs uint64, filter filter.Filter, txnOrderMatcher *ordering.TxnOrderMatcher) ([]commonEvent.Table, error) {
 	store, err := s.acquireKeyspaceSchemaStore(ctx, keyspaceMeta)
 	if err != nil {
 		return nil, err
@@ -470,7 +467,7 @@ func (s *schemaStore) GetAllPhysicalTables(ctx context.Context, keyspaceMeta com
 	if err := store.waitResolvedTs(ctx, 0, snapTs, 10*time.Second); err != nil {
 		return nil, err
 	}
-	return store.dataStorage.getAllPhysicalTables(snapTs, filter)
+	return store.dataStorage.getAllPhysicalTables(snapTs, filter, txnOrderMatcher)
 }
 
 func (s *schemaStore) RegisterTable(ctx context.Context, keyspaceMeta common.KeyspaceMeta, tableID int64, startTs uint64) error {
@@ -483,7 +480,7 @@ func (s *schemaStore) RegisterTable(ctx context.Context, keyspaceMeta common.Key
 	if err := store.waitResolvedTs(ctx, tableID, startTs, 5*time.Second); err != nil {
 		return err
 	}
-	metrics.SchemaStoreResolvedRegisterTableGauge.Inc()
+	schemaStoreResolvedRegisterTableGauge.Inc()
 	log.Info("register table",
 		zap.Any("keyspace", keyspaceMeta),
 		zap.Int64("tableID", tableID),
@@ -498,7 +495,7 @@ func (s *schemaStore) UnregisterTable(keyspaceMeta common.KeyspaceMeta, tableID 
 		return err
 	}
 	defer store.release()
-	metrics.SchemaStoreResolvedRegisterTableGauge.Dec()
+	schemaStoreResolvedRegisterTableGauge.Dec()
 	return store.dataStorage.unregisterTable(tableID)
 }
 
@@ -509,10 +506,10 @@ func (s *schemaStore) GetTableInfo(ctx context.Context, keyspaceMeta common.Keys
 	}
 	defer store.release()
 
-	metrics.SchemaStoreGetTableInfoCounter.Inc()
+	schemaStoreGetTableInfoCounter.Inc()
 	start := time.Now()
 	defer func() {
-		metrics.SchemaStoreGetTableInfoLagHist.Observe(time.Since(start).Seconds())
+		schemaStoreGetTableInfoLagHist.Observe(time.Since(start).Seconds())
 	}()
 	if err := store.waitResolvedTs(ctx, tableID, ts, 2*time.Second); err != nil {
 		return nil, err
@@ -537,7 +534,7 @@ func (s *schemaStore) GetTableDDLEventState(keyspaceMeta common.KeyspaceMeta, ta
 
 // FetchTableDDLEvents returns the ddl events which finishedTs are within the range (start, end]
 func (s *schemaStore) FetchTableDDLEvents(
-	keyspaceMeta common.KeyspaceMeta, dispatcherID common.DispatcherID, tableID int64, tableFilter filter.Filter, start, end uint64,
+	keyspaceMeta common.KeyspaceMeta, dispatcherID common.DispatcherID, tableID int64, tableFilter filter.Filter, txnOrderMatcher *ordering.TxnOrderMatcher, start, end uint64,
 ) ([]commonEvent.DDLEvent, error) {
 	store, err := s.acquireKeyspaceSchemaStore(context.Background(), keyspaceMeta)
 	if err != nil {
@@ -556,7 +553,7 @@ func (s *schemaStore) FetchTableDDLEvents(
 			zap.Uint64("currentResolvedTs", currentResolvedTs))
 		return nil, errors.New(fmt.Sprintf("end %d should not be greater than current resolved ts %d", end, currentResolvedTs))
 	}
-	events, err := store.dataStorage.fetchTableDDLEvents(dispatcherID, tableID, tableFilter, start, end)
+	events, err := store.dataStorage.fetchTableDDLEvents(dispatcherID, tableID, tableFilter, txnOrderMatcher, start, end)
 	if err != nil {
 		return nil, err
 	}
@@ -564,7 +561,7 @@ func (s *schemaStore) FetchTableDDLEvents(
 }
 
 // FetchTableTriggerDDLEvents returns the next ddl events which finishedTs are within the range (start, end]
-func (s *schemaStore) FetchTableTriggerDDLEvents(keyspaceMeta common.KeyspaceMeta, dispatcherID common.DispatcherID, tableFilter filter.Filter, start uint64, limit int) ([]commonEvent.DDLEvent, uint64, error) {
+func (s *schemaStore) FetchTableTriggerDDLEvents(keyspaceMeta common.KeyspaceMeta, _ common.DispatcherID, tableFilter filter.Filter, txnOrderMatcher *ordering.TxnOrderMatcher, start uint64, limit int) ([]commonEvent.DDLEvent, uint64, error) {
 	store, err := s.acquireKeyspaceSchemaStore(context.Background(), keyspaceMeta)
 	if err != nil {
 		return nil, 0, err
@@ -577,7 +574,7 @@ func (s *schemaStore) FetchTableTriggerDDLEvents(keyspaceMeta common.KeyspaceMet
 		return nil, currentResolvedTs, nil
 	}
 
-	events, err := store.dataStorage.fetchTableTriggerDDLEvents(tableFilter, start, limit)
+	events, err := store.dataStorage.fetchTableTriggerDDLEvents(tableFilter, txnOrderMatcher, start, limit)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -591,13 +588,6 @@ func (s *schemaStore) FetchTableTriggerDDLEvents(keyspaceMeta common.KeyspaceMet
 	if len(events) > 0 && events[len(events)-1].FinishedTs > currentResolvedTs {
 		end = events[len(events)-1].FinishedTs
 	}
-	log.Debug("FetchTableTriggerDDLEvents end",
-		zap.Any("keyspace", keyspaceMeta),
-		zap.Stringer("dispatcherID", dispatcherID),
-		zap.Uint64("start", start),
-		zap.Int("limit", limit),
-		zap.Uint64("end", end),
-		zap.Any("events", events))
 	return events, end, nil
 }
 
@@ -653,10 +643,7 @@ func (s *schemaStore) RegisterKeyspace(
 	storage := newPersistentStorage(keyspaceCtx, s.root, keyspaceMeta.ID, s.pdCli, kvStorage)
 	if err := storage.initialize(initializationCtx, gcSafePoint); err != nil {
 		cancelKeyspace()
-		if closeErr := closeSchemaStoreGCKeeper(keyspaceMeta.ID, gcKeeper); closeErr != nil {
-			log.Warn("cleanup schema store gc keeper failed after storage init error",
-				zap.Any("keyspace", keyspaceMeta), zap.Error(closeErr))
-		}
+		_ = closeSchemaStoreGCKeeper(keyspaceMeta.ID, gcKeeper)
 		return err
 	}
 	store := &keyspaceSchemaStore{
@@ -700,10 +687,7 @@ func (s *schemaStore) RegisterKeyspace(
 			log.Warn("cleanup schema store failed after fetcher init error",
 				zap.Any("keyspace", keyspaceMeta), zap.Error(closeErr))
 		}
-		if closeErr := closeSchemaStoreGCKeeper(keyspaceMeta.ID, gcKeeper); closeErr != nil {
-			log.Warn("cleanup schema store gc keeper failed after fetcher init error",
-				zap.Any("keyspace", keyspaceMeta), zap.Error(closeErr))
-		}
+		_ = closeSchemaStoreGCKeeper(keyspaceMeta.ID, gcKeeper)
 		return err
 	}
 	store.dataStorage.run()

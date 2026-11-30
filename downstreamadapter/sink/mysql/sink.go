@@ -22,11 +22,11 @@ import (
 
 	"github.com/pingcap/log"
 	"github.com/pingcap/ticdc/downstreamadapter/sink/mysql/causality"
+	"github.com/pingcap/ticdc/downstreamadapter/sink/statistics"
 	"github.com/pingcap/ticdc/pkg/common"
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/config"
 	"github.com/pingcap/ticdc/pkg/errors"
-	"github.com/pingcap/ticdc/pkg/metrics"
 	"github.com/pingcap/ticdc/pkg/sink/mysql"
 	"github.com/pingcap/ticdc/pkg/writelease"
 	"github.com/pingcap/tidb/pkg/parser/ast"
@@ -56,7 +56,7 @@ type Sink struct {
 	dmlDB          *sql.DB
 	controlDB      *sql.DB
 	controlAsyncDB *sql.DB
-	statistics     *metrics.Statistics
+	statistics     *statistics.Statistics
 
 	conflictDetector *causality.ConflictDetector
 
@@ -109,14 +109,14 @@ func New(
 	}
 
 	// Expose whether the MySQL-compatible downstream is confirmed to be TiDB, so
-	// dashboards can display "tidb" when we can prove it. Otherwise, the
-	// scheme-based label remains "mysql/tidb".
+	// dashboards can display "tidb" for downstreams configured with MySQL URIs.
+	// Otherwise, the label is derived from the sink URI scheme.
 	keyspace := changefeedID.Keyspace()
 	name := changefeedID.Name()
 	if cfg.IsTiDB {
-		metrics.ChangefeedDownstreamIsTiDBGauge.WithLabelValues(keyspace, name).Set(1)
+		changefeedDownstreamIsTiDBGauge.WithLabelValues(keyspace, name).Set(1)
 	} else {
-		metrics.ChangefeedDownstreamIsTiDBGauge.DeleteLabelValues(keyspace, name)
+		changefeedDownstreamIsTiDBGauge.DeleteLabelValues(keyspace, name)
 	}
 
 	return newMySQLSinkWithControlAsyncDB(ctx, changefeedID, cfg, dmlDB, controlDB, controlAsyncDB, config.BDRMode, config.EnableActiveActive, config.ActiveActiveProgressInterval, keyspaceID), nil
@@ -195,7 +195,7 @@ func newMySQLSinkWithDBs(
 		controlAsyncDB = controlDB
 	}
 
-	stat := metrics.NewStatistics(changefeedID, keyspaceID, "TxnSink")
+	stats := statistics.New(changefeedID, keyspaceID)
 
 	var activeActiveSyncStatsCollector *mysql.ActiveActiveSyncStatsCollector
 	if enableActiveActive && cfg.IsTiDB && cfg.ActiveActiveSyncStatsInterval > 0 {
@@ -220,14 +220,14 @@ func newMySQLSinkWithDBs(
 		controlDB:      controlDB,
 		controlAsyncDB: controlAsyncDB,
 		dmlWriter:      make([]*mysql.Writer, cfg.WorkerCount),
-		statistics:     stat,
+		statistics:     stats,
 		conflictDetector: causality.New(defaultConflictDetectorSlots,
 			causality.TxnCacheOption{
 				Count:         cfg.WorkerCount,
 				Size:          1024,
 				BlockStrategy: causality.BlockStrategyWaitEmpty,
 			},
-			changefeedID),
+			changefeedID, cfg.TxnOrderMatcher),
 		isNormal:                       atomic.NewBool(true),
 		cfg:                            cfg,
 		maxTxnRows:                     cfg.MaxTxnRow,
@@ -236,9 +236,9 @@ func newMySQLSinkWithDBs(
 		activeActiveSyncStatsCollector: activeActiveSyncStatsCollector,
 	}
 	for i := 0; i < len(result.dmlWriter); i++ {
-		result.dmlWriter[i] = mysql.NewWriter(ctx, i, dmlDB, cfg, changefeedID, stat, activeActiveSyncStatsCollector)
+		result.dmlWriter[i] = mysql.NewWriter(ctx, i, dmlDB, cfg, changefeedID, stats, activeActiveSyncStatsCollector)
 	}
-	result.ddlWriter = mysql.NewWriter(ctx, len(result.dmlWriter), controlDB, cfg, changefeedID, stat, nil)
+	result.ddlWriter = mysql.NewWriter(ctx, len(result.dmlWriter), controlDB, cfg, changefeedID, stats, nil)
 	result.ddlWriter.SetControlAsyncDB(controlAsyncDB)
 	if enableActiveActive {
 		result.progressTableWriter = mysql.NewProgressTableWriter(ctx, controlDB, changefeedID, cfg.MaxTxnRow, progressInterval)
@@ -266,18 +266,18 @@ func (s *Sink) runDMLWriter(ctx context.Context, idx int) error {
 	keyspace := s.changefeedID.Keyspace()
 	changefeed := s.changefeedID.Name()
 
-	workerBatchFlushDuration := mysql.WorkerBatchFlushDuration.WithLabelValues(keyspace, changefeed, strconv.Itoa(idx))
-	workerFlushDuration := mysql.WorkerFlushDuration.WithLabelValues(keyspace, changefeed, strconv.Itoa(idx))
-	workerTotalDuration := mysql.WorkerTotalDuration.WithLabelValues(keyspace, changefeed, strconv.Itoa(idx))
-	workerHandledRows := mysql.WorkerHandledRows.WithLabelValues(keyspace, changefeed, strconv.Itoa(idx))
-	workerEventRowCount := mysql.WorkerEventRowCount.WithLabelValues(keyspace, changefeed, strconv.Itoa(idx))
+	workerBatchFlushDuration := workerBatchFlushDurationHistogram.WithLabelValues(keyspace, changefeed, strconv.Itoa(idx))
+	workerFlushDuration := workerFlushDurationHistogram.WithLabelValues(keyspace, changefeed, strconv.Itoa(idx))
+	workerTotalDuration := workerTotalDurationHistogram.WithLabelValues(keyspace, changefeed, strconv.Itoa(idx))
+	workerHandledRows := workerHandledRowsCounter.WithLabelValues(keyspace, changefeed, strconv.Itoa(idx))
+	workerEventRowCount := workerEventRowCountHistogram.WithLabelValues(keyspace, changefeed, strconv.Itoa(idx))
 
 	defer func() {
-		mysql.WorkerFlushDuration.DeleteLabelValues(keyspace, changefeed, strconv.Itoa(idx))
-		mysql.WorkerTotalDuration.DeleteLabelValues(keyspace, changefeed, strconv.Itoa(idx))
-		mysql.WorkerHandledRows.DeleteLabelValues(keyspace, changefeed, strconv.Itoa(idx))
-		mysql.WorkerBatchFlushDuration.DeleteLabelValues(keyspace, changefeed, strconv.Itoa(idx))
-		mysql.WorkerEventRowCount.DeleteLabelValues(keyspace, changefeed, strconv.Itoa(idx))
+		workerFlushDurationHistogram.DeleteLabelValues(keyspace, changefeed, strconv.Itoa(idx))
+		workerTotalDurationHistogram.DeleteLabelValues(keyspace, changefeed, strconv.Itoa(idx))
+		workerHandledRowsCounter.DeleteLabelValues(keyspace, changefeed, strconv.Itoa(idx))
+		workerBatchFlushDurationHistogram.DeleteLabelValues(keyspace, changefeed, strconv.Itoa(idx))
+		workerEventRowCountHistogram.DeleteLabelValues(keyspace, changefeed, strconv.Itoa(idx))
 	}()
 
 	inputCh := s.conflictDetector.GetOutChByCacheID(idx)
@@ -303,6 +303,9 @@ func (s *Sink) runDMLWriter(ctx context.Context, idx int) error {
 			singleFlushStart := time.Now()
 
 			flushEvent := func(beginIndex, endIndex int, rowCount int32) error {
+				if beginIndex == endIndex {
+					return nil
+				}
 				workerHandledRows.Add(float64(rowCount))
 				err := writer.Flush(txnEvents[beginIndex:endIndex])
 				if err != nil {
@@ -313,18 +316,28 @@ func (s *Sink) runDMLWriter(ctx context.Context, idx int) error {
 				return nil
 			}
 
-			beginIndex, rowCount := 0, txnEvents[0].Len()
-			workerEventRowCount.Observe(float64(rowCount))
-			for i := 1; i < len(txnEvents); i++ {
-				workerEventRowCount.Observe(float64(txnEvents[i].Len()))
-				if rowCount+txnEvents[i].Len() > int32(s.maxTxnRows) {
+			beginIndex, rowCount := 0, int32(0)
+			for i, txnEvent := range txnEvents {
+				eventRowCount := txnEvent.Len()
+				workerEventRowCount.Observe(float64(eventRowCount))
+				tableInfo := txnEvent.TableInfo
+				if s.cfg.TxnOrderMatcher != nil && s.cfg.TxnOrderMatcher.Match(tableInfo.GetSchemaName(), tableInfo.GetTableName()) {
 					if err := flushEvent(beginIndex, i, rowCount); err != nil {
 						return errors.Trace(err)
 					}
-					beginIndex, rowCount = i, txnEvents[i].Len()
-				} else {
-					rowCount += txnEvents[i].Len()
+					if err := flushEvent(i, i+1, eventRowCount); err != nil {
+						return errors.Trace(err)
+					}
+					beginIndex, rowCount = i+1, 0
+					continue
 				}
+				if rowCount+eventRowCount > int32(s.maxTxnRows) {
+					if err := flushEvent(beginIndex, i, rowCount); err != nil {
+						return errors.Trace(err)
+					}
+					beginIndex, rowCount = i, 0
+				}
+				rowCount += eventRowCount
 			}
 			// flush last batch
 			if err := flushEvent(beginIndex, len(txnEvents), rowCount); err != nil {
@@ -376,6 +389,20 @@ func (s *Sink) FlushDMLBeforeBlock(_ commonEvent.BlockEvent) error {
 	return nil
 }
 
+// IsTablePartitioned checks the current downstream schema before replaying legacy DDLs.
+func (s *Sink) IsTablePartitioned(ctx context.Context, schema, table string) (bool, error) {
+	const query = "SELECT EXISTS(SELECT 1 FROM information_schema.partitions WHERE table_schema = ? AND table_name = ? AND partition_name IS NOT NULL)"
+	var partitioned bool
+	if err := s.controlDB.QueryRowContext(ctx, query, schema, table).Scan(&partitioned); err != nil {
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		// Downstream errors can contain arbitrary server text, including credentials.
+		return false, errors.ErrMySQLQueryError.GenWithStack("partition metadata query failed (%T)", err)
+	}
+	return partitioned, nil
+}
+
 func (s *Sink) WriteBlockEvent(event commonEvent.BlockEvent) error {
 	var err error
 	switch event.GetType() {
@@ -403,7 +430,7 @@ func (s *Sink) WriteBlockEvent(event commonEvent.BlockEvent) error {
 		log.Panic("mysql sink meet unknown event type",
 			zap.String("keyspace", s.changefeedID.Keyspace()),
 			zap.String("changefeed", s.changefeedID.Name()),
-			zap.Any("event", event))
+			zap.String("eventType", commonEvent.TypeToString(event.GetType())))
 	}
 	if err != nil {
 		s.isNormal.Store(false)
@@ -511,7 +538,7 @@ func (s *Sink) Close() {
 	s.statistics.Close()
 	mysql.DeleteDMLEventRowsAffectedMetrics(s.changefeedID)
 
-	metrics.ChangefeedDownstreamIsTiDBGauge.DeleteLabelValues(s.changefeedID.Keyspace(), s.changefeedID.Name())
+	changefeedDownstreamIsTiDBGauge.DeleteLabelValues(s.changefeedID.Keyspace(), s.changefeedID.Name())
 }
 
 func (s *Sink) closeDBPool(role string, db *sql.DB) {

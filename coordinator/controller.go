@@ -233,7 +233,8 @@ func NewController(
 func (c *Controller) collectMetrics(ctx context.Context) error {
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
-	defer metrics.ResetOwnerChangefeedMetrics()
+	defer changefeed.ResetOwnerChangefeedMetrics()
+	defer changefeedErrorInfoGauge.Reset()
 
 	// changefeedDownstreamTypeCache is used to cleanup the previous downstream type
 	// label value when a changefeed's sink-uri is updated.
@@ -244,11 +245,11 @@ func (c *Controller) collectMetrics(ctx context.Context) error {
 		case <-ctx.Done():
 			return context.Cause(ctx)
 		case <-ticker.C:
-			metrics.ChangefeedStateGauge.WithLabelValues("Total").Set(float64(c.changefeedDB.GetSize()))
-			metrics.ChangefeedStateGauge.WithLabelValues("Working").Set(float64(c.changefeedDB.GetReplicatingSize()))
-			metrics.ChangefeedStateGauge.WithLabelValues("Scheduling").Set(float64(c.operatorController.OperatorSize()))
-			metrics.ChangefeedStateGauge.WithLabelValues("Absent").Set(float64(c.changefeedDB.GetAbsentSize()))
-			metrics.ChangefeedStateGauge.WithLabelValues("Stopped").Set(float64(c.changefeedDB.GetStoppedSize()))
+			changefeedStateGauge.WithLabelValues("Total").Set(float64(c.changefeedDB.GetSize()))
+			changefeedStateGauge.WithLabelValues("Working").Set(float64(c.changefeedDB.GetReplicatingSize()))
+			changefeedStateGauge.WithLabelValues("Scheduling").Set(float64(c.operatorController.OperatorSize()))
+			changefeedStateGauge.WithLabelValues("Absent").Set(float64(c.changefeedDB.GetAbsentSize()))
+			changefeedStateGauge.WithLabelValues("Stopped").Set(float64(c.changefeedDB.GetStoppedSize()))
 
 			changefeedDownstreamTypes := make(map[common.ChangeFeedDisplayName]struct{})
 			currentChangefeeds := make(map[common.ChangeFeedID]struct{})
@@ -267,14 +268,14 @@ func (c *Controller) collectMetrics(ctx context.Context) error {
 				keyspace := displayName.Keyspace
 				name := displayName.Name
 
-				downstreamType := metrics.DownstreamTypeFromSinkURI(info.SinkURI)
+				_, downstreamType := config.ParseSinkURI(info.SinkURI)
 				if oldType, ok := changefeedDownstreamTypeCache[displayName]; ok && oldType != downstreamType {
-					metrics.ChangefeedDownstreamInfoGauge.DeleteLabelValues(keyspace, name, oldType)
+					changefeed.ChangefeedDownstreamInfoGauge.DeleteLabelValues(keyspace, name, oldType)
 				}
 				changefeedDownstreamTypeCache[displayName] = downstreamType
-				metrics.ChangefeedDownstreamInfoGauge.WithLabelValues(keyspace, name, downstreamType).Set(1)
+				changefeed.ChangefeedDownstreamInfoGauge.WithLabelValues(keyspace, name, downstreamType).Set(1)
 
-				metrics.ChangefeedStatusGauge.WithLabelValues(
+				changefeed.ChangefeedStatusGauge.WithLabelValues(
 					keyspace,
 					name,
 					metrics.FormatKeyspaceID(info.KeyspaceID),
@@ -299,11 +300,11 @@ func (c *Controller) collectMetrics(ctx context.Context) error {
 				}
 				// If there was an old metric, delete it, as the state has changed.
 				if exists {
-					metrics.ChangefeedErrorInfoGauge.DeleteLabelValues(oldLabels.labelValues()...)
+					changefeedErrorInfoGauge.DeleteLabelValues(oldLabels.labelValues()...)
 				}
 				if hasError {
 					// An error exists (either new or changed). Set the new metric and update cache.
-					metrics.ChangefeedErrorInfoGauge.WithLabelValues(newLabels.labelValues()...).Set(1)
+					changefeedErrorInfoGauge.WithLabelValues(newLabels.labelValues()...).Set(1)
 					errorMetricLabels[cf.ID] = newLabels
 				} else {
 					// The error has disappeared, remove from cache.
@@ -316,7 +317,7 @@ func (c *Controller) collectMetrics(ctx context.Context) error {
 				if _, ok := changefeedDownstreamTypes[displayName]; ok {
 					continue
 				}
-				metrics.ChangefeedDownstreamInfoGauge.DeleteLabelValues(
+				changefeed.ChangefeedDownstreamInfoGauge.DeleteLabelValues(
 					displayName.Keyspace,
 					displayName.Name,
 					downstreamType,
@@ -327,7 +328,7 @@ func (c *Controller) collectMetrics(ctx context.Context) error {
 				if _, ok := currentChangefeeds[changefeedID]; ok {
 					continue
 				}
-				metrics.ChangefeedErrorInfoGauge.DeleteLabelValues(labels.labelValues()...)
+				changefeedErrorInfoGauge.DeleteLabelValues(labels.labelValues()...)
 				delete(errorMetricLabels, changefeedID)
 			}
 		}
@@ -344,15 +345,15 @@ func updateChangefeedCheckpointMetrics(
 ) {
 	switch state {
 	case config.StateFailed, config.StateStopped, config.StateFinished, config.StateRemoved:
-		metrics.DeleteChangefeedCheckpointMetrics(keyspace, name, keyspaceID)
+		changefeed.DeleteChangefeedCheckpointMetrics(keyspace, name, keyspaceID)
 		return
 	}
 
 	pdPhysicalTime := oracle.GetPhysical(pdTime)
 	phyCkpTs := oracle.ExtractPhysical(checkpointTs)
 	lag := float64(pdPhysicalTime-phyCkpTs) / 1e3
-	metrics.ChangefeedCheckpointTsGauge.WithLabelValues(keyspace, name).Set(float64(phyCkpTs))
-	metrics.ChangefeedCheckpointTsLagGauge.WithLabelValues(
+	changefeed.ChangefeedCheckpointTsGauge.WithLabelValues(keyspace, name).Set(float64(phyCkpTs))
+	changefeed.ChangefeedCheckpointTsLagGauge.WithLabelValues(
 		keyspace,
 		name,
 		metrics.FormatKeyspaceID(keyspaceID),
@@ -463,8 +464,7 @@ func (c *Controller) onMessage(ctx context.Context, msg *messaging.TargetMessage
 		c.drainController.ObserveEventBrokerDispatcherCountResponse(msg.Message[0].(*logservicepb.EventBrokerDispatcherCountResponse))
 	default:
 		log.Warn("unknown message type, ignore it",
-			zap.String("type", msg.Type.String()),
-			zap.Any("message", msg.Message))
+			zap.String("type", msg.Type.String()))
 	}
 }
 
@@ -488,6 +488,12 @@ func (c *Controller) shouldHandleMaintainerHeartbeat(from node.ID) bool {
 
 func (c *Controller) onLogCoordinatorReportResolvedTs(msg *messaging.TargetMessage) {
 	resp := msg.Message[0].(*heartbeatpb.LogCoordinatorResolvedTsResponse)
+	if resp.ChangefeedID == nil {
+		log.Warn("ignore invalid log coordinator resolved ts message",
+			zap.Stringer("from", msg.From),
+			zap.String("type", msg.Type.String()))
+		return
+	}
 	c.changefeedDB.UpdateLogCoordinatorResolvedTsByID(common.NewChangefeedIDFromPB(resp.ChangefeedID), resp.ResolvedTs)
 }
 
@@ -524,10 +530,6 @@ func (c *Controller) RequestResolvedTsFromLogCoordinator(ctx context.Context, ch
 		case <-ticker.C:
 			newTs := c.changefeedDB.GetLogCoordinatorResolvedTsByName(changefeedDisplayName)
 			if newTs != oldTs {
-				log.Debug("received log coordinator resolved ts",
-					zap.String("changefeed", changefeedDisplayName.String()),
-					zap.Uint64("oldTs", oldTs),
-					zap.Uint64("newTs", newTs))
 				return
 			}
 		case <-ctx.Done():
@@ -565,10 +567,10 @@ func (c *Controller) onNodeChanged(ctx context.Context) {
 
 func (c *Controller) handleCaptureWriteLeaseHeartbeat(from node.ID, heartbeat *heartbeatpb.NodeHeartbeat) {
 	if c.bootstrapper == nil || !c.bootstrapper.NodeInitialized(from) {
-		metrics.CaptureLeaseHeartbeatCounter.WithLabelValues("uninitialized").Inc()
+		captureLeaseHeartbeatCounter.WithLabelValues("uninitialized").Inc()
 		return
 	}
-	metrics.CaptureLeaseHeartbeatCounter.WithLabelValues("received").Inc()
+	captureLeaseHeartbeatCounter.WithLabelValues("received").Inc()
 	var initializedNodes []node.ID
 	if from == c.writeLease.selfNodeID {
 		// Only the coordinator capture needs remote membership to select a witness.
@@ -577,9 +579,9 @@ func (c *Controller) handleCaptureWriteLeaseHeartbeat(from node.ID, heartbeat *h
 	}
 	messages := c.writeLease.handleHeartbeat(from, heartbeat, initializedNodes)
 	if len(messages) == 0 {
-		metrics.CaptureLeaseHeartbeatCounter.WithLabelValues("no_response").Inc()
+		captureLeaseHeartbeatCounter.WithLabelValues("no_response").Inc()
 	} else {
-		metrics.CaptureLeaseHeartbeatCounter.WithLabelValues("response").Add(float64(len(messages)))
+		captureLeaseHeartbeatCounter.WithLabelValues("response").Add(float64(len(messages)))
 	}
 	hasGrant := false
 	for _, message := range messages {
@@ -626,7 +628,7 @@ func (c *Controller) handleCaptureWriteLeaseHeartbeat(from node.ID, heartbeat *h
 	})
 	for _, message := range messages {
 		if err := c.messageCenter.SendCommand(message); err != nil {
-			metrics.CaptureLeaseHeartbeatCounter.WithLabelValues("send_failed").Inc()
+			captureLeaseHeartbeatCounter.WithLabelValues("send_failed").Inc()
 		}
 	}
 }
@@ -667,6 +669,11 @@ func (c *Controller) handleBootstrapResponses(ctx context.Context, responses map
 	runningCfs := make(map[common.ChangeFeedID][]remoteMaintainer)
 	for nodeID, resp := range responses {
 		for _, status := range resp.Statuses {
+			// AddMaintainerRequest omits the ID when the field is empty, so a peer
+			// can report a status without one. Skip it instead of dereferencing nil.
+			if status.ChangefeedID == nil {
+				continue
+			}
 			changeFeedID := common.NewChangefeedIDFromPB(status.ChangefeedID)
 			runningCfs[changeFeedID] = append(runningCfs[changeFeedID], remoteMaintainer{
 				nodeID: nodeID,
@@ -686,6 +693,10 @@ func (c *Controller) handleBootstrapResponses(ctx context.Context, responses map
 func (c *Controller) handleMaintainerStatus(from node.ID, statusList []*heartbeatpb.MaintainerStatus) {
 	changes := make([]*changefeedChange, 0, len(statusList))
 	for _, status := range statusList {
+		if status.ChangefeedID == nil {
+			log.Warn("ignore maintainer status without changefeed ID", zap.Stringer("from", from))
+			continue
+		}
 		cfID := common.NewChangefeedIDFromPB(status.ChangefeedID)
 		change := c.handleSingleMaintainerStatus(from, status, cfID)
 		if change != nil {
@@ -1064,7 +1075,7 @@ func (c *Controller) stopStaleBootstrapMaintainers(
 }
 
 func (c *Controller) Stop() {
-	metrics.CaptureP2PWitnessAvailable.Set(0)
+	captureP2PWitnessAvailable.Set(0)
 	c.taskHandlerMutex.Lock()
 	for _, h := range c.taskHandlers {
 		h.Cancel()

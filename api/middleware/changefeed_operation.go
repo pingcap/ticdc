@@ -26,7 +26,6 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/pingcap/log"
 	"github.com/pingcap/ticdc/pkg/api"
-	"github.com/pingcap/ticdc/pkg/metrics"
 	"go.uber.org/zap"
 )
 
@@ -91,7 +90,7 @@ func (s *recentChangefeedOperationStore) record(
 	// The dashboard only needs a recent investigation window. Keep this cache
 	// bounded so user names and detail strings do not become unbounded metric
 	// cardinality over long-running clusters.
-	metrics.ChangefeedOperationTimeGauge.WithLabelValues(labels.labelValues()...).Set(float64(operationTime.UnixMilli()))
+	changefeedOperationTimeGauge.WithLabelValues(labels.labelValues()...).Set(float64(operationTime.UnixMilli()))
 	s.events = append(s.events, labels)
 	if len(s.events) <= s.limit {
 		return
@@ -99,7 +98,7 @@ func (s *recentChangefeedOperationStore) record(
 
 	oldest := s.events[0]
 	s.events = s.events[1:]
-	metrics.ChangefeedOperationTimeGauge.DeleteLabelValues(oldest.labelValues()...)
+	changefeedOperationTimeGauge.DeleteLabelValues(oldest.labelValues()...)
 }
 
 // ChangefeedOperationMiddleware records user initiated changefeed mutations for
@@ -111,6 +110,12 @@ func ChangefeedOperationMiddleware(operation string) gin.HandlerFunc {
 
 		statusCode := c.Writer.Status()
 		lastError := c.Errors.Last()
+		// ErrorHandleMiddleware writes the error response after this middleware
+		// returns, so sample the status it is about to write. A handler that
+		// already wrote a response keeps its status.
+		if lastError != nil && statusCode < http.StatusBadRequest && !c.Writer.Written() {
+			statusCode = errorResponseStatus(lastError.Err)
+		}
 		result := "success"
 		if statusCode >= http.StatusBadRequest || lastError != nil {
 			result = "failed"
@@ -124,6 +129,8 @@ func ChangefeedOperationMiddleware(operation string) gin.HandlerFunc {
 			info.changefeed = c.Param(api.APIOpVarChangefeedID)
 		}
 
+		// The name is the one the caller supplied, the same as LogMiddleware
+		// records. It is verified only when client user authentication is on.
 		username, _, _ := c.Request.BasicAuth()
 		if username == "" {
 			username = "anonymous"

@@ -26,6 +26,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/config/outdated"
 	cerror "github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/integrity"
+	"github.com/pingcap/ticdc/pkg/ordering"
 	"github.com/pingcap/ticdc/pkg/redo"
 	"github.com/pingcap/ticdc/pkg/snapshot/protocol"
 	"github.com/pingcap/ticdc/pkg/util"
@@ -138,13 +139,6 @@ func GetDefaultReplicaConfig() *ReplicaConfig {
 // Duration wrap time.Duration to override UnmarshalText func
 type Duration struct {
 	time.Duration
-}
-
-// UnmarshalText unmarshal byte to duration
-func (d *Duration) UnmarshalText(text []byte) error {
-	var err error
-	d.Duration, err = time.ParseDuration(string(text))
-	return err
 }
 
 // ReplicaConfig represents some addition replication config for a changefeed
@@ -317,6 +311,10 @@ func (c *ReplicaConfig) ValidateAndAdjust(sinkURI *url.URL) error { // check sin
 			return err
 		}
 	}
+	txnOrderMatcher, err := ordering.NewTxnOrderMatcher(c.Sink.GetTxnOrderTables(GetScheme(sinkURI)), util.GetOrZero(c.CaseSensitive))
+	if err != nil {
+		return err
+	}
 
 	if c.Consistent != nil {
 		err := c.Consistent.validateAndAdjust(enableRedoIOCheck)
@@ -358,6 +356,11 @@ func (c *ReplicaConfig) ValidateAndAdjust(sinkURI *url.URL) error { // check sin
 		if err != nil {
 			return err
 		}
+	}
+	if txnOrderMatcher != nil && util.GetOrZero(c.Scheduler.EnableTableAcrossNodes) {
+		// A table must have one dispatcher to preserve its transaction order.
+		return cerror.ErrInvalidReplicaConfig.FastGenByArgs(
+			"sink.mysql-config.txn-order-tables cannot be used with scheduler.enable-table-across-nodes = true")
 	}
 
 	if c.Integrity != nil {

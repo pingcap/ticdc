@@ -206,7 +206,7 @@ func TestWriterOwnsSinkLifetimeAndClosesOnce(t *testing.T) {
 func snapshotMetricValue(t *testing.T, name, changefeed, stage string) float64 {
 	t.Helper()
 	registry := prometheus.NewRegistry()
-	metrics.InitMetrics(registry)
+	metrics.RegisterMetrics(registry)
 	families, err := registry.Gather()
 	require.NoError(t, err)
 	for _, family := range families {

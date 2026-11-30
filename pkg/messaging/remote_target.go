@@ -24,7 +24,6 @@ import (
 	"github.com/pingcap/ticdc/pkg/config"
 	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/messaging/proto"
-	"github.com/pingcap/ticdc/pkg/metrics"
 	"github.com/pingcap/ticdc/pkg/node"
 	"github.com/pingcap/ticdc/pkg/security"
 	"github.com/pingcap/ticdc/utils/conn"
@@ -193,17 +192,17 @@ func newRemoteMessageTarget(
 		errCh:           make(chan error, 32),
 
 		// Initialize metrics
-		sendEventCounter:           metrics.MessagingSendMsgCounter.WithLabelValues("event"),
-		dropEventCounter:           metrics.MessagingDropMsgCounter.WithLabelValues("event"),
-		recvEventCounter:           metrics.MessagingReceiveMsgCounter.WithLabelValues("event"),
-		congestedEventErrorCounter: metrics.MessagingErrorCounter.WithLabelValues("event", "message_congested"),
+		sendEventCounter:           messagingSendMsgCounter.WithLabelValues("event"),
+		dropEventCounter:           messagingDropMsgCounter.WithLabelValues("event"),
+		recvEventCounter:           messagingReceiveMsgCounter.WithLabelValues("event"),
+		congestedEventErrorCounter: messagingErrorCounter.WithLabelValues("event", "message_congested"),
 
-		sendCmdCounter:           metrics.MessagingSendMsgCounter.WithLabelValues("command"),
-		dropCmdCounter:           metrics.MessagingDropMsgCounter.WithLabelValues("command"),
-		recvCmdCounter:           metrics.MessagingReceiveMsgCounter.WithLabelValues("command"),
-		congestedCmdErrorCounter: metrics.MessagingErrorCounter.WithLabelValues("command", "message_congested"),
+		sendCmdCounter:           messagingSendMsgCounter.WithLabelValues("command"),
+		dropCmdCounter:           messagingDropMsgCounter.WithLabelValues("command"),
+		recvCmdCounter:           messagingReceiveMsgCounter.WithLabelValues("command"),
+		congestedCmdErrorCounter: messagingErrorCounter.WithLabelValues("command", "message_congested"),
 
-		errorCounter: metrics.MessagingErrorCounter.WithLabelValues("message", "error"),
+		errorCounter: messagingErrorCounter.WithLabelValues("message", "error"),
 	}
 
 	// initialize streams placeholder
@@ -480,13 +479,6 @@ func (s *remoteMessageTarget) runSendMessages(ctx context.Context, streamType st
 		if err != nil {
 			s.collectErr(err)
 		}
-		log.Info("exit runSendMessages",
-			zap.Stringer("localID", s.messageCenterID),
-			zap.String("localAddr", s.localAddr),
-			zap.Stringer("remoteID", s.targetId),
-			zap.String("remoteAddr", s.targetAddr),
-			zap.String("streamType", streamType),
-			zap.Error(err))
 	}()
 
 	// wait stream ready
@@ -553,13 +545,6 @@ func (s *remoteMessageTarget) runReceiveMessages(ctx context.Context, streamType
 		if err != nil {
 			s.collectErr(err)
 		}
-		log.Info("exit runReceiveMessages",
-			zap.Stringer("localID", s.messageCenterID),
-			zap.String("localAddr", s.localAddr),
-			zap.Stringer("remoteID", s.targetId),
-			zap.String("remoteAddr", s.targetAddr),
-			zap.String("streamType", streamType),
-			zap.Error(err))
 	}()
 
 	// wait stream ready
@@ -618,12 +603,25 @@ func (s *remoteMessageTarget) handleIncomingMessage(ctx context.Context, stream 
 			err = errors.AppError{Type: errors.ErrorTypeMessageReceiveFailed, Reason: errors.Trace(err).Error()}
 			return err
 		}
-
+		if message == nil {
+			return errors.AppError{
+				Type:   errors.ErrorTypeInvalidMessage,
+				Reason: "received a nil message",
+			}
+		}
+		if node.ID(message.From) != s.targetId || node.ID(message.To) != s.messageCenterID {
+			return errors.AppError{
+				Type: errors.ErrorTypeInvalidMessage,
+				Reason: fmt.Sprintf(
+					"message identity mismatch: expected %s -> %s, got %s -> %s",
+					s.targetId, s.messageCenterID, message.From, message.To),
+			}
+		}
 		mt := IOType(message.Type)
 
 		targetMsg := &TargetMessage{
-			From:  node.ID(message.From),
-			To:    node.ID(message.To),
+			From:  s.targetId,
+			To:    s.messageCenterID,
 			Topic: message.Topic,
 			Type:  mt,
 		}
@@ -640,6 +638,14 @@ func (s *remoteMessageTarget) handleIncomingMessage(ctx context.Context, stream 
 				continue
 			}
 			targetMsg.Message = append(targetMsg.Message, msg)
+		}
+		if len(targetMsg.Message) == 0 {
+			log.Warn("drop message without a valid payload",
+				zap.Stringer("localID", s.messageCenterID),
+				zap.Stringer("remoteID", s.targetId),
+				zap.String("topic", message.Topic),
+				zap.String("type", mt.String()))
+			continue
 		}
 
 		ch <- targetMsg

@@ -60,6 +60,12 @@ func (l *LogCoordinatorClient) MessageCenterHandler(_ context.Context, targetMes
 		case *common.LogCoordinatorBroadcastRequest:
 			l.setCoordinatorInfo(targetMessage.From)
 		case *logservicepb.ReusableEventServiceResponse:
+			if msg.ID == nil {
+				log.Warn("ignore reusable event service response without dispatcher ID",
+					zap.Stringer("from", targetMessage.From),
+					zap.String("type", targetMessage.Type.String()))
+				continue
+			}
 			dispatcherID := common.NewDispatcherIDFromPB(msg.ID)
 			dispatcher := l.eventCollector.getDispatcherStatByID(dispatcherID)
 			if dispatcher != nil && l.enableRemoteEventService {
@@ -67,8 +73,7 @@ func (l *LogCoordinatorClient) MessageCenterHandler(_ context.Context, targetMes
 			}
 		default:
 			log.Warn("unknown message type, ignore it",
-				zap.String("type", targetMessage.Type.String()),
-				zap.Any("msg", msg))
+				zap.String("type", targetMessage.Type.String()))
 		}
 	}
 	return nil

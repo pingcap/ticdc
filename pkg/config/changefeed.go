@@ -248,6 +248,9 @@ func (cfg *ChangefeedConfig) String() string {
 	if cloned.SinkConfig != nil {
 		cloned.SinkConfig.MaskSensitiveData()
 	}
+	if cloned.Consistent != nil {
+		cloned.Consistent.MaskSensitiveData()
+	}
 	res, err := json.Marshal(cloned)
 	if err != nil {
 		log.Error("failed to marshal changefeed config", zap.Error(err))
@@ -538,6 +541,10 @@ func (info *ChangeFeedInfo) RmUnusedFields() {
 	}
 	if !IsMQScheme(uri.Scheme) {
 		info.rmMQOnlyFields()
+		// Encoder concurrency is shared by MQ and storage sinks.
+		if !IsStorageScheme(uri.Scheme) {
+			info.Config.Sink.EncoderConcurrency = nil
+		}
 	} else {
 		// remove schema registry for MQ downstream with
 		// protocol other than avro or debezium-avro
@@ -574,7 +581,6 @@ func (info *ChangeFeedInfo) rmMQOnlyFields() {
 		rule.TopicRule = ""
 	}
 	info.Config.Sink.SchemaRegistry = nil
-	info.Config.Sink.EncoderConcurrency = nil
 	info.Config.Sink.OnlyOutputUpdatedColumns = nil
 	info.Config.Sink.DeleteOnlyOutputHandleKeyColumns = nil
 	info.Config.Sink.ContentCompatible = nil
