@@ -242,6 +242,9 @@ func (cfg *ChangefeedConfig) String() string {
 		return ""
 	}
 	cloned.SinkURI = util.MaskSensitiveDataInURI(cloned.SinkURI)
+	if cloned.Snapshot != nil {
+		cloned.Snapshot.BackupURI = util.MaskSensitiveDataInURI(cloned.Snapshot.BackupURI)
+	}
 	if cloned.SinkConfig != nil {
 		cloned.SinkConfig.MaskSensitiveData()
 	}

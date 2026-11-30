@@ -17,16 +17,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["prepare", "start", "stop", "create", "wait", "verify"])
     parser.add_argument("--root", required=True, type=Path)
-    parser.add_argument("--artifact-root", type=Path, help="persistent snapshot artifact directory")
     parser.add_argument("--keyspace", default="snap_demo_0921")
     parser.add_argument("--database", default="snapshot_demo")
     parser.add_argument("--pd", default="http://127.0.0.1:2379")
     parser.add_argument("--sql-port", default="4400")
     parser.add_argument("--broker", default="10.2.15.7:9092")
     parser.add_argument("--server", default="http://127.0.0.1:18300")
-    parser.add_argument("--provider-workers", type=int, default=1)
-    parser.add_argument("--provider", default="http://127.0.0.1:18400")
-    parser.add_argument("--embedded-provider", action="store_true", help="run the CSE export controller inside TiCDC")
+    parser.add_argument("--export-workers", type=int, default=1)
     parser.add_argument("--worker", default="http://127.0.0.1:39000")
     parser.add_argument("--name", default="native-snapshot-demo")
     parser.add_argument("--topic", default="native-snapshot-demo-20260921")
@@ -39,7 +36,6 @@ def main():
     if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", args.database):
         raise SystemExit("database must be a simple SQL identifier")
     root = args.root.resolve()
-    artifact_root = args.artifact_root.resolve() if args.artifact_root else root / "artifacts"
     root.mkdir(parents=True, exist_ok=True)
     (root / "logs").mkdir(exist_ok=True)
 
@@ -93,9 +89,7 @@ def main():
         write("target.json", {"checkpoint_ts": target})
         config_text = '[filter]\nrules=['+json.dumps(args.database+".*")+']\n[snapshot]\n'
         snapshot_config = {"backup-uri": manifest["backup_uri"], "backup-digest": manifest["backup_digest"]}
-        if not args.embedded_provider:
-            snapshot_config["provider-url"] = args.provider
-            snapshot_config["artifact-dir"] = str(artifact_root)
+        snapshot_config["export-workers"] = args.export_workers
         for k, v in snapshot_config.items():
             config_text += k+"="+json.dumps(v)+"\n"
         (root / "changefeed.toml").write_text(config_text)
@@ -107,12 +101,9 @@ def main():
         env.update(DFS_S3_KEY_ID=config("s3-key-id"), DFS_S3_SECRET_KEY=config("s3-secret-key"))
         from urllib.parse import urlsplit
         commands = {
-            "provider": [str(root/"bin/snapshot-provider"), "-root", str(artifact_root), "-cse-binary", args.cse_binary, "-listen", urlsplit(args.provider).netloc, "-workers", str(args.provider_workers)],
             "cdc": [str(root/"bin/cdc"), "server", "--pd="+args.pd, "--addr=0.0.0.0:"+str(urlsplit(args.server).port), "--advertise-addr="+args.advertise_addr, "--cluster-id="+args.cluster_id, "--data-dir="+str(root/"cdc-data"), "--log-file="+str(root/"logs/cdc.log"), "--config="+str(root/"cdc.toml")],
         }
-        if args.embedded_provider:
-            commands.pop("provider")
-            commands["cdc"].extend(["--snapshot-cse-binary="+args.cse_binary, "--snapshot-artifact-dir="+str(artifact_root), "--snapshot-export-workers="+str(args.provider_workers)])
+        commands["cdc"].extend(["--snapshot-cse-binary="+args.cse_binary])
         for name, command in commands.items():
             pidfile = root/(name+".pid")
             if pidfile.exists() and Path("/proc/"+pidfile.read_text()+"/cmdline").exists():
@@ -132,7 +123,7 @@ def main():
         else:
             raise SystemExit("capture did not become ready; inspect logs/cdc.log")
     elif args.action == "stop":
-        for name, binary in [("cdc", "cdc"), ("provider", "snapshot-provider")]:
+        for name, binary in [("cdc", "cdc")]:
             pidfile = root/(name+".pid")
             if not pidfile.exists():
                 continue

@@ -3,6 +3,7 @@ package bootstrap
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"sync"
@@ -11,25 +12,27 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/pingcap/ticdc/pkg/common"
+	"github.com/pingcap/ticdc/pkg/metrics"
+	"github.com/pingcap/ticdc/pkg/snapshot/exporter"
 	"github.com/pingcap/ticdc/pkg/snapshot/protocol"
-	"github.com/pingcap/ticdc/pkg/snapshot/provider"
 	"github.com/pingcap/ticdc/pkg/snapshot/store"
 	"golang.org/x/sync/errgroup"
 )
 
 type Controller struct {
-	ID            common.ChangeFeedID
-	Epoch         uint64
-	TS            uint64
-	Keyspace      uint32
-	Config        *protocol.Config
-	ArtifactDir   string
-	CSEBinary     string
-	ExportWorkers int
-	MinFreeBytes  int64
-	Repository    Repository
-	Capture       Capture
-	Freeze        func() (SchemaBundle, []protocol.Span, error)
+	Statistics        *metrics.SnapshotStatistics
+	DestinationDigest string
+	ID                common.ChangeFeedID
+	Epoch             uint64
+	TS                uint64
+	Keyspace          uint32
+	Config            *protocol.Config
+	ArtifactDir       string
+	CSEBinary         string
+	MinFreeBytes      int64
+	Repository        Repository
+	Capture           Capture
+	Freeze            func() (SchemaBundle, []protocol.Span, error)
 }
 
 func (c Controller) Run(ctx context.Context) (result error) {
@@ -37,9 +40,6 @@ func (c Controller) Run(ctx context.Context) (result error) {
 		return err
 	}
 	artifactDir := c.ArtifactDir
-	if artifactDir == "" {
-		artifactDir = c.Config.ArtifactDir
-	}
 	objects := store.Local{Root: artifactDir}
 	dir := filepath.Join(objects.Root, "cdc", c.ID.ID().String())
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -65,7 +65,7 @@ func (c Controller) Run(ctx context.Context) (result error) {
 	if err != nil {
 		return err
 	}
-	if state != nil && state.Marker != nil {
+	if state != nil && state.Phase == "SNAPSHOT_COMMITTED" {
 		return nil
 	}
 	if state == nil {
@@ -76,11 +76,26 @@ func (c Controller) Run(ctx context.Context) (result error) {
 		}
 	}
 	save := func() error { return c.Repository.SaveSnapshot(ctx, c.ID, c.Epoch, state) }
+	bundle, spans, err := c.Freeze()
+	if err != nil {
+		return err
+	}
+	input, err := json.Marshal(struct {
+		BackupURI, BackupDigest string
+		DestinationDigest       string
+		Keyspace                uint32
+		Bundle                  SchemaBundle
+		Spans                   []protocol.Span
+	}{c.Config.BackupURI, c.Config.BackupDigest, c.DestinationDigest, c.Keyspace, bundle, spans})
+	if err != nil {
+		return protocol.Wrap(err)
+	}
+	digest := protocol.Digest(input)
+	if state.InputDigest != "" && state.InputDigest != digest {
+		return protocol.Invalid("frozen snapshot input changed")
+	}
+	state.InputDigest = digest
 	if state.SpecRef.URI == "" {
-		bundle, spans, err := c.Freeze()
-		if err != nil {
-			return err
-		}
 		schema, err := objects.Put("cdc/"+state.Generation+"/schema.json", bundle)
 		if err != nil {
 			return err
@@ -99,19 +114,18 @@ func (c Controller) Run(ctx context.Context) (result error) {
 	if err = protocol.Read(state.SpecRef, &spec); err != nil {
 		return err
 	}
-	var client provider.Caller = provider.Client{URL: c.Config.ProviderURL}
-	if c.Config.ProviderURL == "" {
-		if c.CSEBinary == "" {
-			return protocol.Invalid("embedded snapshot export requires a configured CSE binary")
-		}
-		local := provider.New(artifactDir, c.CSEBinary)
-		local.Workers = c.ExportWorkers
-		local.MinFreeBytes = c.MinFreeBytes
-		defer local.Close()
-		client = provider.LocalClient{Server: local}
+	if c.CSEBinary == "" {
+		return protocol.Invalid("snapshot export requires a configured CSE binary")
 	}
-	var job provider.Job
-	if err = client.Call(ctx, "ensure", provider.Request{SpecRef: state.SpecRef}, &job); err != nil {
+	local := exporter.New(artifactDir, c.CSEBinary)
+	local.Statistics = c.Statistics
+	local.Workers = c.Config.ExportConcurrency()
+	local.MinFreeBytes = c.MinFreeBytes
+	local.ReadMemoryQuota = c.Config.ReadLimit()
+	local.DiskQuota = c.Config.DiskLimit()
+	defer local.Close()
+	job, err := local.Ensure(state.SpecRef)
+	if err != nil {
 		return err
 	}
 	wait := func() error {
@@ -129,7 +143,7 @@ func (c Controller) Run(ctx context.Context) (result error) {
 		if err = wait(); err != nil {
 			return err
 		}
-		if err = client.Call(ctx, "status", provider.Request{JobID: spec.JobID}, &job); err != nil {
+		if job, err = local.Status(spec.JobID); err != nil {
 			return err
 		}
 	}
@@ -145,7 +159,8 @@ func (c Controller) Run(ctx context.Context) (result error) {
 	}
 	state.PlanRef = job.PlanRef
 	state.Total = len(plan.Ranges)
-	state.Barrier = true
+	c.Statistics.Set("total_ranges", float64(state.Total))
+	c.Statistics.Set("committed_ranges", float64(state.Applied))
 	state.Phase = "APPLYING"
 	if err = save(); err != nil {
 		return err
@@ -154,7 +169,7 @@ func (c Controller) Run(ctx context.Context) (result error) {
 	if err = tasks.Init(); err != nil {
 		return err
 	}
-	if c.Config.ProviderURL == "" {
+	{
 		if err = cleanupAppliedChunks(artifactDir, spec.JobID, tasks); err != nil {
 			return err
 		}
@@ -174,19 +189,22 @@ func (c Controller) Run(ctx context.Context) (result error) {
 				ready = append(ready, task)
 			}
 		}
+		c.Statistics.Set("ready_ranges", float64(len(ready)))
+		c.Statistics.Set("committed_ranges", float64(applied))
 		if err = c.applyReady(ctx, tasks, spec, state.PlanRef, ready); err != nil {
 			return err
 		}
 		applied += len(ready)
 		state.Applied = applied
+		c.Statistics.Set("committed_ranges", float64(applied))
 		if err = save(); err != nil {
 			return err
 		}
 		if complete && applied == len(plan.Ranges) {
 			break
 		}
-		var page provider.Page
-		if err = client.Call(ctx, "list", provider.Request{JobID: spec.JobID, Cursor: state.Cursor, Limit: 64}, &page); err != nil {
+		page, err := local.List(spec.JobID, state.Cursor, 64)
+		if err != nil {
 			return err
 		}
 		for _, ref := range page.Exports {
@@ -205,7 +223,7 @@ func (c Controller) Run(ctx context.Context) (result error) {
 				}
 			}
 			if !found {
-				return protocol.Invalid("provider returned unknown range")
+				return protocol.Invalid("exporter returned unknown range")
 			}
 			if err = tasks.Ready(ex.Range.RangeID, ref); err != nil {
 				return err
@@ -218,7 +236,7 @@ func (c Controller) Run(ctx context.Context) (result error) {
 			return err
 		}
 		if len(page.Exports) == 0 {
-			if err = client.Call(ctx, "status", provider.Request{JobID: spec.JobID}, &job); err != nil {
+			if job, err = local.Status(spec.JobID); err != nil {
 				return err
 			}
 			if job.Phase == "FAILED" || job.Phase == "CANCELED" {
@@ -233,6 +251,7 @@ func (c Controller) Run(ctx context.Context) (result error) {
 	if err = save(); err != nil {
 		return err
 	}
+	local.Close() // Join export workers before closing the sink and committing.
 	if err = c.Capture.DrainSnapshot(ctx, c.ID, c.Epoch); err != nil {
 		return err
 	}
@@ -245,7 +264,6 @@ func (c Controller) Run(ctx context.Context) (result error) {
 			return protocol.Invalid("incomplete exact range receipts")
 		}
 	}
-	state.Marker = &protocol.Marker{SnapshotTS: spec.SnapshotTS, SnapshotID: spec.SnapshotID, OutputFence: "single-capture-all-broker-acks"}
 	state.Phase = "SNAPSHOT_COMMITTED"
 	return save()
 }
@@ -298,11 +316,15 @@ func (c Controller) applyReady(ctx context.Context, tasks store.Tasks, spec prot
 				}
 				taskMu.Lock()
 				err = tasks.Commit(task.Range.RangeID, assigned.Lease, rows)
+				if err == nil {
+					c.Statistics.Add("committed_ranges", 1)
+					c.Statistics.Add("ready_ranges", -1)
+				}
 				taskMu.Unlock()
 				if err != nil {
 					return err
 				}
-				if c.Config.ProviderURL == "" {
+				{
 					if err = removeExportChunks(c.artifactDir(), spec.JobID, ex); err != nil {
 						return err
 					}
@@ -314,9 +336,4 @@ func (c Controller) applyReady(ctx context.Context, tasks store.Tasks, spec prot
 	return group.Wait()
 }
 
-func (c Controller) artifactDir() string {
-	if c.ArtifactDir != "" {
-		return c.ArtifactDir
-	}
-	return c.Config.ArtifactDir
-}
+func (c Controller) artifactDir() string { return c.ArtifactDir }

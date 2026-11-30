@@ -8,10 +8,8 @@ import (
 	"github.com/pingcap/ticdc/pkg/snapshot/protocol"
 )
 
-const RepositoryService = "SnapshotRuntimeRepository"
-
-// Repository is implemented by Coordinator, using the existing changefeed
-// runtime status key and ownership epoch. Mutate preserves concurrent fields.
+// Repository persists into the existing changefeed runtime status and fences
+// every mutation by its ownership epoch. It preserves concurrent status fields.
 type Repository interface {
 	LoadSnapshot(context.Context, common.ChangeFeedID, uint64) (*protocol.State, error)
 	SaveSnapshot(context.Context, common.ChangeFeedID, uint64, *protocol.State) error

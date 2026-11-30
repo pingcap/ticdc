@@ -1,9 +1,8 @@
 // Copyright 2026 PingCAP, Inc. Licensed under Apache-2.0.
-package provider
+package exporter
 
 import (
 	"context"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"sync"
@@ -30,33 +29,34 @@ func TestPublishedExportRecoveredAndCursorFinalTail(t *testing.T) {
 		_, e = s.Objects.Put("br/job/range-exports/"+r.RangeID+".json", protocol.Export{ProtocolVersion: 1, JobID: "job", SnapshotID: "s", SnapshotTS: 42, PlanDigest: ref.Digest, Range: r, AttemptID: "a"})
 		require.NoError(t, e)
 	}
-	server := httptest.NewServer(s)
-	defer server.Close()
-	client := Client{URL: server.URL}
-	// Simulate Provider restart after export publication but before journal
-	// update. A status poll must restart reconciliation without another Ensure.
+	_, err := s.Ensure(specRef)
+	require.NoError(t, err)
 	var recovered Job
 	require.Eventually(t, func() bool {
-		err := client.Call(context.Background(), "status", Request{JobID: "job"}, &recovered)
+		var err error
+		recovered, err = s.Status("job")
 		return err == nil && recovered.Phase == "SOURCE_COMPLETE"
-	}, time.Second, 10*time.Millisecond)
-	var page Page
-	require.NoError(t, client.Call(context.Background(), "list", Request{JobID: "job", Limit: 1}, &page))
+	}, 3*time.Second, 10*time.Millisecond)
+	page, err := s.List("job", "", 1)
+	require.NoError(t, err)
 	require.Len(t, page.Exports, 1)
 	require.False(t, page.Complete)
 	first := page.Cursor
-	require.NoError(t, client.Call(context.Background(), "list", Request{JobID: "job", Limit: 1, Cursor: first}, &page))
+	page, err = s.List("job", first, 1)
+	require.NoError(t, err)
 	require.True(t, page.Complete)
 	require.Len(t, page.Exports, 1)
-	require.NoError(t, (LocalClient{Server: s}).Call(context.Background(), "list", Request{JobID: "job", Limit: 1, Cursor: first}, &page))
+	page, err = s.List("job", first, 1)
+	require.NoError(t, err)
 	require.True(t, page.Complete)
-	var job Job
-	require.NoError(t, client.Call(context.Background(), "ensure", Request{SpecRef: specRef}, &job))
+	job, err := s.Ensure(specRef)
+	require.NoError(t, err)
 	require.Equal(t, "SOURCE_COMPLETE", job.Phase)
 	spec.BackupDigest = "different"
 	other, e := s.Objects.Put("other-spec", spec)
 	require.NoError(t, e)
-	require.Error(t, client.Call(context.Background(), "ensure", Request{SpecRef: other}, &job))
+	_, err = s.Ensure(other)
+	require.Error(t, err)
 }
 
 func TestEmbeddedCloseStopsExportWithoutFailingJob(t *testing.T) {
@@ -69,12 +69,12 @@ func TestEmbeddedCloseStopsExportWithoutFailingJob(t *testing.T) {
 	spec := protocol.Spec{ProtocolVersion: 1, JobID: "job", SnapshotID: "s", SnapshotTS: 42, SelectedSpans: []protocol.Span{{TableID: 1, Start: []byte("a"), End: []byte("z")}}}
 	ref, err := s.Objects.Put("spec", spec)
 	require.NoError(t, err)
-	var job Job
-	require.NoError(t, (LocalClient{Server: s}).Call(context.Background(), "ensure", Request{SpecRef: ref}, &job))
+	job, err := s.Ensure(ref)
+	require.NoError(t, err)
 	require.Eventually(t, func() bool {
 		_, err := os.Stat(marker)
 		return err == nil
-	}, 5*time.Second, 10*time.Millisecond)
+	}, 20*time.Second, 10*time.Millisecond)
 	s.Close()
 	_, err = s.Objects.Read(key("job"), &job)
 	require.NoError(t, err)

@@ -460,6 +460,9 @@ func (c *ReplicaConfig) FixMemoryQuota() {
 
 // MaskSensitiveData masks sensitive data in ReplicaConfig
 func (c *ReplicaConfig) MaskSensitiveData() {
+	if c.Snapshot != nil {
+		c.Snapshot.BackupURI = util.MaskSensitiveDataInURI(c.Snapshot.BackupURI)
+	}
 	if c.Sink != nil {
 		c.Sink.MaskSensitiveData()
 	}

@@ -1,5 +1,5 @@
 // Copyright 2026 PingCAP, Inc. Licensed under Apache-2.0.
-package dispatchermanager
+package snapshot
 
 import (
 	"bytes"
@@ -8,9 +8,11 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/pingcap/ticdc/downstreamadapter/sink"
 	"github.com/pingcap/ticdc/pkg/common"
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/integrity"
+	"github.com/pingcap/ticdc/pkg/metrics"
 	"github.com/pingcap/ticdc/pkg/snapshot/bootstrap"
 	"github.com/pingcap/ticdc/pkg/snapshot/protocol"
 	"github.com/pingcap/tidb/pkg/util/chunk"
@@ -34,7 +36,7 @@ type snapshotRuntime struct {
 // The immutable schema bundle is shared by all range workers of this capture.
 // Its digest and snapshot identity prevent using live or another generation's
 // TableInfo while decoding the frozen backup.
-func (e *DispatcherManager) getSnapshotRuntime(spec protocol.Spec) (*snapshotRuntime, error) {
+func (e *Writer) getSnapshotRuntime(spec protocol.Spec) (*snapshotRuntime, error) {
 	e.snapshotMu.Lock()
 	defer e.snapshotMu.Unlock()
 	if r := e.snapshotRuntime; r != nil {
@@ -45,7 +47,7 @@ func (e *DispatcherManager) getSnapshotRuntime(spec protocol.Spec) (*snapshotRun
 	}
 	var cfg *protocol.Config
 	if e.config != nil {
-		cfg = e.config.Snapshot
+		cfg = e.config
 	}
 	if err := cfg.ValidateRuntime(); err != nil {
 		return nil, err
@@ -111,10 +113,10 @@ func (a *snapshotAcks) wait(ctx context.Context) error {
 	return nil
 }
 
-// ApplySnapshot mounts bounded batches into the existing capture-owned sink.
+// ApplySnapshot mounts bounded batches into this execution attempt's independent sink.
 // Workers share a byte budget released by broker ACKs. Only range completion
 // drains all its callbacks; ordinary submission keeps the sink pipeline fed.
-func (e *DispatcherManager) ApplySnapshot(ctx context.Context, epoch uint64, spec protocol.Spec, ref protocol.ObjectRef, ex protocol.Export) (uint64, error) {
+func (e *Writer) ApplySnapshot(ctx context.Context, _ common.ChangeFeedID, epoch uint64, spec protocol.Spec, ref protocol.ObjectRef, ex protocol.Export) (uint64, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	if e.sinkStopped != nil {
@@ -137,7 +139,7 @@ func (e *DispatcherManager) ApplySnapshot(ctx context.Context, epoch uint64, spe
 		if err := ctx.Err(); err != nil {
 			return protocol.Wrap(err)
 		}
-		if e.GetMaintainerEpoch() != epoch || e.writePathClosed.Load() {
+		if e.epoch != epoch || e.writePathClosed.Load() {
 			return protocol.Invalid("snapshot writer fenced")
 		}
 		return nil
@@ -145,6 +147,9 @@ func (e *DispatcherManager) ApplySnapshot(ctx context.Context, epoch uint64, spe
 	if err := authorized(); err != nil {
 		return 0, err
 	}
+	e.applyStarted.Do(func() { e.statistics.Start("apply") })
+	e.statistics.Worker("apply", 1)
+	defer e.statistics.Worker("apply", -1)
 	runtime, err := e.getSnapshotRuntime(spec)
 	if err != nil {
 		return 0, err
@@ -166,14 +171,24 @@ func (e *DispatcherManager) ApplySnapshot(ctx context.Context, epoch uint64, spe
 		if charge > runtime.limit {
 			return protocol.Invalid("snapshot batch exceeds in-flight byte budget")
 		}
+		waitStarted := time.Now()
 		if err := runtime.budget.Acquire(ctx, charge); err != nil {
 			return protocol.Wrap(err)
 		}
+		e.statistics.Observe("write_budget_wait", time.Since(waitStarted))
 		if err := authorized(); err != nil {
 			runtime.budget.Release(charge)
 			return err
 		}
-		batch.AddPostFlushFunc(acks.add(func() { runtime.budget.Release(charge) }))
+		batchBytes, batchRows := uint64(batch.ApproximateSize), uint64(batch.Length)
+		submittedAt := time.Now()
+		e.statistics.Add("inflight_bytes", float64(charge))
+		batch.AddPostFlushFunc(acks.add(func() {
+			runtime.budget.Release(charge)
+			e.statistics.Add("inflight_bytes", -float64(charge))
+			e.statistics.Output("apply", batchBytes, batchRows)
+			e.statistics.Observe("sink_ack", time.Since(submittedAt))
+		}))
 		e.writeSink.AddDMLEvent(batch)
 		batch = nil
 		return nil
@@ -186,10 +201,10 @@ func (e *DispatcherManager) ApplySnapshot(ctx context.Context, epoch uint64, spe
 			}
 			if batch == nil {
 				batch = commonEvent.NewDMLEvent(dispatcherID, ex.Range.TableID, 0, spec.SnapshotTS, table)
+				batch.TableInfoVersion = spec.SnapshotTS
 				batch.Rows = chunk.NewChunkWithCapacity(table.GetFieldSlice(), snapshotBatchRows)
 				batch.RowTypes = make([]common.RowType, 0, snapshotBatchRows)
 				batch.RowKeys = make([][]byte, 0, snapshotBatchRows)
-				batch.Snapshot = &commonEvent.SnapshotRow{SnapshotID: spec.SnapshotID, Timestamp: spec.SnapshotTS}
 			}
 			raw := &common.RawKVEntry{Key: key, Value: value, CRTs: spec.SnapshotTS}
 			n, checksum, err := mounter.DecodeToChunk(raw, table, batch.Rows)
@@ -230,12 +245,58 @@ func (e *DispatcherManager) ApplySnapshot(ctx context.Context, epoch uint64, spe
 	return rows, nil
 }
 
-func (e *DispatcherManager) DrainSnapshot(ctx context.Context, epoch uint64) error {
+func (e *Writer) DrainSnapshot(ctx context.Context, _ common.ChangeFeedID, epoch uint64) error {
 	if err := ctx.Err(); err != nil {
 		return protocol.Wrap(err)
 	}
-	if e.GetMaintainerEpoch() != epoch || e.writePathClosed.Load() {
+	if e.epoch != epoch || e.writePathClosed.Load() {
 		return protocol.Invalid("snapshot drain fenced")
 	}
+	select {
+	case <-e.sinkStopped:
+		return protocol.Invalid("snapshot sink stopped before drain")
+	default:
+	}
+	e.Close()
 	return nil
 }
+
+// Writer owns exactly one snapshot sink. All workers share its write budget.
+type Writer struct {
+	ctx             context.Context
+	cancel          context.CancelFunc
+	writeSink       sink.Sink
+	sinkStopped     chan struct{}
+	sinkErr         error
+	epoch           uint64
+	config          *protocol.Config
+	snapshotMu      sync.Mutex
+	snapshotRuntime *snapshotRuntime
+	writePathClosed atomic.Bool
+	closeOnce       sync.Once
+	applyStarted    sync.Once
+	statistics      *metrics.SnapshotStatistics
+}
+
+func NewWriter(ctx context.Context, sk sink.Sink, cfg *protocol.Config, epoch uint64, statistics ...*metrics.SnapshotStatistics) *Writer {
+	ctx, cancel := context.WithCancel(ctx)
+	w := &Writer{ctx: ctx, cancel: cancel, writeSink: sk, config: cfg, epoch: epoch, sinkStopped: make(chan struct{})}
+	if len(statistics) > 0 {
+		w.statistics = statistics[0]
+	}
+	go func() {
+		w.sinkErr = sk.Run(ctx)
+		if ctx.Err() != nil {
+			w.sinkErr = nil
+		} else if w.sinkErr == nil {
+			w.sinkErr = protocol.Invalid("snapshot sink stopped unexpectedly")
+		}
+		close(w.sinkStopped)
+	}()
+	return w
+}
+
+func (w *Writer) Close() {
+	w.closeOnce.Do(func() { w.writePathClosed.Store(true); w.cancel(); <-w.sinkStopped; w.writeSink.Close() })
+}
+func (w *Writer) AbortSnapshot(common.ChangeFeedID) { w.Close() }

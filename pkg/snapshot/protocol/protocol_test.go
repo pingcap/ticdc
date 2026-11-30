@@ -22,9 +22,6 @@ func TestCoverageAndStableIdentity(t *testing.T) {
 		p.Ranges[1] = r
 		require.Error(t, ValidatePlan(spec, p))
 	}
-	require.Equal(t, RecordID("s", 1, []byte("a")), RecordID("s", 1, []byte("a")))
-	require.NotEqual(t, RecordID("s", 1, []byte("a")), RecordID("s", 2, []byte("a")))
-	require.NotEqual(t, RecordID("ab", 1, []byte("c")), RecordID("a", 1, []byte("bc")))
 }
 
 func TestRustGoldenAndCorruption(t *testing.T) {
@@ -76,7 +73,7 @@ func TestRustGoldenAndCorruption(t *testing.T) {
 }
 
 func TestStateRoundTrip(t *testing.T) {
-	state := State{Generation: "g", Phase: "SNAPSHOT_COMMITTED", Marker: &Marker{SnapshotTS: 42}}
+	state := State{Generation: "g", Phase: "SNAPSHOT_COMMITTED"}
 	b, e := json.Marshal(state)
 	require.NoError(t, e)
 	var out State
@@ -108,9 +105,9 @@ func TestRuntimeLimits(t *testing.T) {
 	var defaults *Config
 	require.NoError(t, defaults.ValidateRuntime())
 	require.Equal(t, 4, defaults.ApplyConcurrency())
-	require.EqualValues(t, 64<<20, defaults.InflightLimit())
-	for _, c := range []Config{{ApplyWorkers: -1}, {ApplyWorkers: 33}, {InflightBytes: 1}, {InflightBytes: (1 << 30) + 1}} {
+	require.EqualValues(t, 256<<20, defaults.InflightLimit())
+	for _, c := range []Config{{ApplyWorkers: -1}, {ApplyWorkers: 33}, {WriteMemoryQuota: 1}, {WriteMemoryQuota: (1 << 30) + 1}} {
 		require.Error(t, c.ValidateRuntime())
 	}
-	require.NoError(t, (&Config{ApplyWorkers: 16, InflightBytes: 32 << 20}).ValidateRuntime())
+	require.NoError(t, (&Config{ApplyWorkers: 16, WriteMemoryQuota: 32 << 20}).ValidateRuntime())
 }

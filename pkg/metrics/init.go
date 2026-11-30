@@ -46,6 +46,7 @@ func InitMetrics(registry *prometheus.Registry) {
 	metrics.InitCloudStorageMetrics(registry)
 	initRedoMetrics(registry)
 	initDDLMetrics(registry)
+	initSnapshotMetrics(registry)
 }
 
 // GetKeyspaceLabel returns the keyspace label name used by TiCDC metrics.

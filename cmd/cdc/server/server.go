@@ -77,8 +77,6 @@ func (o *options) addFlags(cmd *cobra.Command) {
 
 	cmd.Flags().StringVar(&o.serverConfig.DataDir, "data-dir", o.serverConfig.DataDir, "the path to the directory used to store TiCDC-generated data")
 	cmd.Flags().StringVar(&o.serverConfig.SnapshotCSEBinary, "snapshot-cse-binary", o.serverConfig.SnapshotCSEBinary, "CSE binary for embedded packed-backup snapshot export")
-	cmd.Flags().StringVar(&o.serverConfig.SnapshotArtifactDir, "snapshot-artifact-dir", o.serverConfig.SnapshotArtifactDir, "persistent artifact directory for embedded snapshot export")
-	cmd.Flags().IntVar(&o.serverConfig.SnapshotExportWorkers, "snapshot-export-workers", o.serverConfig.SnapshotExportWorkers, "maximum concurrent local snapshot export processes per changefeed")
 	cmd.Flags().Int64Var(&o.serverConfig.SnapshotMinFreeBytes, "snapshot-min-free-bytes", o.serverConfig.SnapshotMinFreeBytes, "minimum free bytes before starting another snapshot range")
 
 	cmd.Flags().StringSliceVar(&o.pdEndpoints, "pd", []string{"http://127.0.0.1:2379"}, "Set the PD endpoints to use. Use ',' to separate multiple PDs")
@@ -219,9 +217,7 @@ func (o *options) complete(command *cobra.Command) error {
 		case "snapshot-cse-binary":
 			cfg.SnapshotCSEBinary = o.serverConfig.SnapshotCSEBinary
 		case "snapshot-artifact-dir":
-			cfg.SnapshotArtifactDir = o.serverConfig.SnapshotArtifactDir
 		case "snapshot-export-workers":
-			cfg.SnapshotExportWorkers = o.serverConfig.SnapshotExportWorkers
 		case "snapshot-min-free-bytes":
 			cfg.SnapshotMinFreeBytes = o.serverConfig.SnapshotMinFreeBytes
 		case "ca":

@@ -124,7 +124,6 @@ func New(node *node.Info,
 		changefeedChangeCh: make(chan []*changefeedChange, 1024),
 		backend:            backend,
 	}
-	appcontext.SetService(bootstrap.RepositoryService, bootstrap.Repository(c))
 	// handle messages from message center
 	mc.RegisterHandler(messaging.CoordinatorTopic, c.recvMessages)
 	c.controller = NewController(

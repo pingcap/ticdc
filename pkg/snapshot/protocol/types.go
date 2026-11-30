@@ -4,7 +4,6 @@ package protocol
 import (
 	"bytes"
 	"crypto/sha256"
-	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -95,37 +94,36 @@ type Footer struct {
 
 // State is the optional snapshot child of ChangeFeedStatus, never a second job key.
 type State struct {
-	Generation string    `json:"generation"`
-	SnapshotID string    `json:"snapshot_id"`
-	SnapshotTS uint64    `json:"snapshot_ts"`
-	Phase      string    `json:"phase"`
-	SpecRef    ObjectRef `json:"spec_ref"`
-	PlanRef    ObjectRef `json:"plan_ref"`
-	Cursor     string    `json:"ready_cursor"`
-	Barrier    bool      `json:"sink_bootstrap_barrier"`
-	Applied    int       `json:"applied"`
-	Total      int       `json:"total"`
-	Marker     *Marker   `json:"global_marker,omitempty"`
-}
-type Marker struct {
-	SnapshotTS  uint64 `json:"snapshot_ts"`
-	SnapshotID  string `json:"snapshot_id"`
-	OutputFence string `json:"output_fence"`
+	Generation  string    `json:"generation"`
+	SnapshotID  string    `json:"snapshot_id"`
+	SnapshotTS  uint64    `json:"snapshot_ts"`
+	Phase       string    `json:"phase"`
+	SpecRef     ObjectRef `json:"spec_ref"`
+	PlanRef     ObjectRef `json:"plan_ref"`
+	Cursor      string    `json:"ready_cursor"`
+	Applied     int       `json:"applied"`
+	Total       int       `json:"total"`
+	Executor    string    `json:"executor,omitempty"`
+	InputDigest string    `json:"input_digest,omitempty"`
 }
 
-// Config is opt-in. An empty ProviderURL selects the embedded local runner;
-// ArtifactDir and ProviderURL remain for the standalone demo adapter.
+// Config controls the independent snapshot pipeline. Quotas are in bytes.
 type Config struct {
-	ApplyWorkers  int    `toml:"apply-workers" json:"apply-workers,omitempty"`
-	InflightBytes int64  `toml:"inflight-bytes" json:"inflight-bytes,omitempty"`
-	BackupURI     string `toml:"backup-uri" json:"backup-uri"`
-	BackupDigest  string `toml:"backup-digest" json:"backup-digest"`
-	ProviderURL   string `toml:"provider-url" json:"provider-url"`
-	ArtifactDir   string `toml:"artifact-dir" json:"artifact-dir"`
+	ApplyWorkers int `toml:"apply-workers" json:"apply-workers,omitempty"`
+	// WriteMemoryQuota bounds mounted rows awaiting sink ACKs across all apply
+	// workers. Default: 256 MiB. Chunk buffers and sink overhead are additional.
+	WriteMemoryQuota int64 `toml:"write-memory-quota" json:"write-memory-quota,omitempty"`
+	// ReadMemoryQuotaPerProcess bounds SST file contents cached in memory, not process RSS.
+	ReadMemoryQuotaPerProcess int64 `toml:"read-memory-quota-per-process" json:"read-memory-quota-per-process,omitempty"`
+	ExportWorkers             int   `toml:"export-workers" json:"export-workers,omitempty"`
+	// DiskQuota covers this changefeed's complete snapshot directory. Default: 200 GB.
+	DiskQuota    int64  `toml:"disk-quota" json:"disk-quota,omitempty"`
+	BackupURI    string `toml:"backup-uri" json:"backup-uri"`
+	BackupDigest string `toml:"backup-digest" json:"backup-digest"`
 }
 
 // ApplyConcurrency and InflightLimit bound capture-side work independently of
-// provider export workers. The byte budget covers mounted data awaiting ACK;
+// CSE export workers. The byte budget covers mounted data awaiting ACK;
 // each worker additionally owns at most one bounded input chunk and batch.
 func (c *Config) ApplyConcurrency() int {
 	if c == nil || c.ApplyWorkers == 0 {
@@ -133,18 +131,50 @@ func (c *Config) ApplyConcurrency() int {
 	}
 	return c.ApplyWorkers
 }
+
 func (c *Config) InflightLimit() int64 {
-	if c == nil || c.InflightBytes == 0 {
-		return 64 << 20
+	if c == nil || c.WriteMemoryQuota == 0 {
+		return 256 << 20
 	}
-	return c.InflightBytes
+	return c.WriteMemoryQuota
 }
+
+func (c *Config) ReadLimit() int64 {
+	if c == nil || c.ReadMemoryQuotaPerProcess == 0 {
+		return 512 << 20
+	}
+	return c.ReadMemoryQuotaPerProcess
+}
+
+func (c *Config) DiskLimit() int64 {
+	if c == nil || c.DiskQuota == 0 {
+		return 200_000_000_000
+	}
+	return c.DiskQuota
+}
+
+func (c *Config) ExportConcurrency() int {
+	if c == nil || c.ExportWorkers == 0 {
+		return 1
+	}
+	return c.ExportWorkers
+}
+
 func (c *Config) ValidateRuntime() error {
+	if c.ReadLimit() < 1<<20 || c.ReadLimit()%(1<<20) != 0 {
+		return Invalid("read-memory-quota-per-process must be a positive whole MiB")
+	}
+	if c.DiskLimit() < 128<<20 || c.DiskLimit() <= int64(c.ExportConcurrency())*(64<<20)+(4<<20) {
+		return Invalid("disk-quota must be at least 128 MiB and allow one 64 MiB chunk per export worker plus metadata")
+	}
+	if c.ExportConcurrency() < 1 || c.ExportConcurrency() > 32 {
+		return Invalid("export-workers must be between 1 and 32")
+	}
 	if c.ApplyConcurrency() < 1 || c.ApplyConcurrency() > 32 {
 		return Invalid("apply-workers must be between 1 and 32")
 	}
 	if c.InflightLimit() < 32<<20 || c.InflightLimit() > 1<<30 {
-		return Invalid("inflight-bytes must be between 32 MiB and 1 GiB")
+		return Invalid("write-memory-quota must be between 32 MiB and 1 GiB")
 	}
 	return nil
 }
@@ -244,19 +274,4 @@ func ValidateExport(spec Spec, plan ObjectRef, r Span, e Export) error {
 		return Invalid("export count mismatch")
 	}
 	return nil
-}
-
-func RecordID(snapshot string, table int64, key []byte) string {
-	h := sha256.New()
-	h.Write([]byte("snapshot-key-v1\x00"))
-	var b [8]byte
-	binary.BigEndian.PutUint32(b[:4], uint32(len(snapshot)))
-	h.Write(b[:4])
-	h.Write([]byte(snapshot))
-	binary.BigEndian.PutUint64(b[:], uint64(table))
-	h.Write(b[:])
-	binary.BigEndian.PutUint32(b[:4], uint32(len(key)))
-	h.Write(b[:4])
-	h.Write(key)
-	return hex.EncodeToString(h.Sum(nil))
 }

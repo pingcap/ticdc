@@ -45,6 +45,8 @@ import (
 	"github.com/pingcap/ticdc/pkg/pdutil"
 	"github.com/pingcap/ticdc/pkg/security"
 	tiserver "github.com/pingcap/ticdc/pkg/server"
+	"github.com/pingcap/ticdc/pkg/snapshot"
+	snapshotstate "github.com/pingcap/ticdc/pkg/snapshot/state"
 	"github.com/pingcap/ticdc/pkg/tcpserver"
 	"github.com/pingcap/ticdc/pkg/upstream"
 	"github.com/pingcap/ticdc/pkg/writelease"
@@ -239,7 +241,9 @@ func (c *server) initialize(ctx context.Context) error {
 		NewElector(c, conf.Debug.Scheduler),
 	}
 
+	snapshotService := snapshot.NewService(ctx, c.info, nodeManager, &snapshotstate.Repository{Client: c.EtcdClient}, appctx.GetService[messaging.MessageCenter](appctx.MessageCenter), appctx.GetService[keyspace.Manager](appctx.KeyspaceManager).GetStorage)
 	c.subModules = []common.SubModule{
+		snapshotService,
 		subscriptionClient,
 		schemaStore,
 		eventStore,

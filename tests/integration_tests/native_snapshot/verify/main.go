@@ -17,8 +17,6 @@ import (
 	"github.com/pingcap/ticdc/pkg/common"
 	"github.com/pingcap/ticdc/pkg/snapshot/bootstrap"
 	"github.com/pingcap/ticdc/pkg/snapshot/protocol"
-	"github.com/pingcap/tidb/pkg/kv"
-	"github.com/pingcap/tidb/pkg/tablecodec"
 )
 
 type key struct {
@@ -179,34 +177,27 @@ func main() {
 					cols = v.Delete
 				}
 				id := number(cols["id"].Value)
-				if k.ID != "" {
+				if k.TS == spec.SnapshotTS {
 					if incremental > 0 || ddls > 0 {
 						log.Fatal("snapshot output after incremental activation")
 					}
-					if k.TS != k.SnapshotTS || k.SnapshotTS == 0 || boundary != 0 && boundary != k.TS {
-						log.Fatal("snapshot boundary changed")
-					}
 					boundary = k.TS
-
 					tableID := tableIDs[k.DB+"."+k.Table]
-					if k.Schema != "" || tableID == 0 || k.Snapshot != spec.SnapshotID || k.SnapshotTS != spec.SnapshotTS {
-						log.Fatal("snapshot metadata mismatch")
+					if tableID == 0 || k.Schema != "" || k.ID != "" || k.Snapshot != "" || k.SnapshotTS != 0 {
+						log.Fatal("unexpected snapshot envelope")
 					}
-					rawKey := tablecodec.EncodeRowKeyWithHandle(tableID, kv.IntHandle(id))
-					if protocol.RecordID(k.Snapshot, tableID, rawKey) != k.ID {
-						log.Fatal("record ID differs from domain hash")
-					}
+					recordID := fmt.Sprintf("%d/%d", tableID, id)
 					if id < 1 || id > int64(*seed) || number(cols["balance"].Value) != id*10 || cols["note"].Value != fmt.Sprintf("snapshot-%d", id) || len(cols) != 3 {
 						log.Fatal("snapshot differs from frozen SQL fixture")
 					}
-					if old, ok := seen[k.ID]; ok {
+					if old, ok := seen[recordID]; ok {
 						if old != id {
-							log.Fatal("record ID collision")
+							log.Fatal("row key collision")
 						}
 						duplicates++
 						continue
 					}
-					seen[k.ID] = id
+					seen[recordID] = id
 					snapshotRows++
 				} else {
 					if boundary == 0 || k.TS <= boundary {

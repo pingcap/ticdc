@@ -1542,6 +1542,9 @@ func (c *ReplicaConfig) omitSensitiveData() {
 
 // maskSensitiveData masks configured API fields without populating omitted fields.
 func (c *ReplicaConfig) maskSensitiveData() {
+	if c != nil && c.Snapshot != nil {
+		c.Snapshot.BackupURI = util.MaskSensitiveDataInURI(c.Snapshot.BackupURI)
+	}
 	if c == nil {
 		return
 	}

@@ -19,6 +19,7 @@ import (
 
 	"github.com/pingcap/ticdc/pkg/common"
 	"github.com/pingcap/ticdc/pkg/errors"
+	"github.com/pingcap/ticdc/pkg/snapshot/protocol"
 	"github.com/pingcap/ticdc/pkg/util"
 	"github.com/stretchr/testify/require"
 )
@@ -215,6 +216,7 @@ func TestChangeFeedInfoToChangefeedConfigIntegrity(t *testing.T) {
 
 func TestChangeFeedInfoStringMasksSensitiveData(t *testing.T) {
 	cfg := GetDefaultReplicaConfig()
+	cfg.Snapshot = &protocol.Config{BackupURI: "s3://bucket/backup?secret-key=snapshot-secret-sentinel"}
 	cfg.Sink.SchemaRegistry = util.AddressOf("https://registry.example.com?access-key=registry-secret-sentinel")
 	cfg.Sink.PulsarConfig = &PulsarConfig{
 		OAuth2: &OAuth2{OAuth2IssuerURL: "https://user:pulsar-issuer-secret-sentinel@oauth.example.com"},
@@ -244,6 +246,7 @@ func TestChangeFeedInfoStringMasksSensitiveData(t *testing.T) {
 		"sink-password-sentinel",
 		"uri-secret-sentinel",
 		"registry-secret-sentinel",
+		"snapshot-secret-sentinel",
 		"plain-password-sentinel",
 		"gssapi-password-sentinel",
 		"oauth-secret-sentinel",
@@ -270,6 +273,7 @@ func TestChangefeedConfigStringMasksSensitiveData(t *testing.T) {
 		SASLPassword: new("plain-password-sentinel"),
 	}
 	changefeedConfig := &ChangefeedConfig{
+		Snapshot:   &protocol.Config{BackupURI: "s3://bucket/backup?secret-key=snapshot-secret-sentinel"},
 		SinkURI:    "mysql://user:sink-password-sentinel@127.0.0.1:3306/?secret=uri-secret-sentinel",
 		SinkConfig: cfg.Sink,
 	}
@@ -281,6 +285,7 @@ func TestChangefeedConfigStringMasksSensitiveData(t *testing.T) {
 		"sink-password-sentinel",
 		"uri-secret-sentinel",
 		"plain-password-sentinel",
+		"snapshot-secret-sentinel",
 	} {
 		require.NotContains(t, output, secret)
 	}

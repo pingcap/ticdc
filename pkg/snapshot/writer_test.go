@@ -1,11 +1,12 @@
 // Copyright 2026 PingCAP, Inc. Licensed under Apache-2.0.
-package dispatchermanager
+package snapshot
 
 import (
 	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -13,10 +14,13 @@ import (
 
 	"github.com/golang/mock/gomock"
 	"github.com/pingcap/ticdc/downstreamadapter/sink/mock"
+	"github.com/pingcap/ticdc/pkg/common"
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
+	"github.com/pingcap/ticdc/pkg/metrics"
 	"github.com/pingcap/ticdc/pkg/snapshot/bootstrap"
 	"github.com/pingcap/ticdc/pkg/snapshot/protocol"
 	"github.com/pingcap/ticdc/pkg/snapshot/store"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 )
 
@@ -67,12 +71,13 @@ func TestSnapshotBatchAcksBudgetAndFence(t *testing.T) {
 	sk := mock.NewMockSink(gomock.NewController(t))
 	submitted := make(chan *commonEvent.DMLEvent, 4)
 	sk.EXPECT().AddDMLEvent(gomock.Any()).Do(func(ev *commonEvent.DMLEvent) { submitted <- ev }).AnyTimes()
-	manager := &DispatcherManager{ctx: context.Background(), writeSink: sk, sinkStopped: make(chan struct{})}
-	manager.meta.maintainerEpoch = 7
+	metricFeed := fmt.Sprintf("snapshot-ack-%d", time.Now().UnixNano())
+	statistics := metrics.NewSnapshotStatistics("test", metricFeed)
+	manager := &Writer{statistics: statistics, epoch: 7, ctx: context.Background(), writeSink: sk, sinkStopped: make(chan struct{})}
 	run := func(ctx context.Context) <-chan error {
 		done := make(chan error, 1)
 		go func() {
-			n, err := manager.ApplySnapshot(ctx, 7, spec, plan, ex)
+			n, err := manager.ApplySnapshot(ctx, common.ChangeFeedID{}, 7, spec, plan, ex)
 			if err == nil && n != 3 {
 				done <- protocol.Invalid("unexpected count")
 				return
@@ -89,6 +94,7 @@ func TestSnapshotBatchAcksBudgetAndFence(t *testing.T) {
 		t.Fatal("no batch")
 	}
 	require.EqualValues(t, 3, ev.Length)
+	require.Equal(t, spec.SnapshotTS, ev.TableInfoVersion)
 	require.Equal(t, 3, ev.Rows.NumRows())
 	require.Equal(t, "first", ev.Rows.GetRow(0).GetString(1))
 	require.Equal(t, "third", ev.Rows.GetRow(2).GetString(1))
@@ -99,9 +105,13 @@ func TestSnapshotBatchAcksBudgetAndFence(t *testing.T) {
 		t.Fatal("range completed before ACK")
 	default:
 	}
+	// Metrics must count downstream confirmation, never enqueue.
+	require.Equal(t, float64(0), snapshotMetricValue(t, "rows_total", metricFeed, "apply"))
 	ev.PostFlush()
 	ev.PostFlush() // duplicate callback must not release budget twice
 	require.NoError(t, <-done)
+	require.Equal(t, float64(3), snapshotMetricValue(t, "rows_total", metricFeed, "apply"))
+	require.Equal(t, float64(size), snapshotMetricValue(t, "bytes_total", metricFeed, "apply"))
 	runtime, err := manager.getSnapshotRuntime(spec)
 	require.NoError(t, err)
 	require.True(t, runtime.budget.TryAcquire(runtime.limit))
@@ -159,4 +169,64 @@ func TestSnapshotAcksCancellation(t *testing.T) {
 	second()
 	require.NoError(t, acks.wait(context.Background()))
 	require.Equal(t, 2, released)
+}
+
+func TestWriterOwnsSinkLifetimeAndClosesOnce(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		t.Run(fmt.Sprint(fail), func(t *testing.T) {
+			sk := mock.NewMockSink(gomock.NewController(t))
+			started := make(chan struct{})
+			failure := protocol.Invalid("sink failed")
+			sk.EXPECT().Run(gomock.Any()).DoAndReturn(func(ctx context.Context) error {
+				close(started)
+				if fail {
+					return failure
+				}
+				<-ctx.Done()
+				return ctx.Err()
+			})
+			sk.EXPECT().Close().Times(1)
+			w := NewWriter(context.Background(), sk, nil, 7)
+			<-started
+			if fail {
+				<-w.sinkStopped
+				require.ErrorIs(t, w.sinkErr, failure)
+			} else {
+				require.NoError(t, w.DrainSnapshot(context.Background(), common.ChangeFeedID{}, 7))
+			}
+			w.Close()
+			w.Close()
+			if !fail {
+				require.NoError(t, w.sinkErr)
+			}
+		})
+	}
+}
+
+func snapshotMetricValue(t *testing.T, name, changefeed, stage string) float64 {
+	t.Helper()
+	registry := prometheus.NewRegistry()
+	metrics.InitMetrics(registry)
+	families, err := registry.Gather()
+	require.NoError(t, err)
+	for _, family := range families {
+		if family.GetName() != "ticdc_snapshot_"+name {
+			continue
+		}
+		for _, metric := range family.Metric {
+			matchFeed, matchStage := false, false
+			for _, label := range metric.Label {
+				if label.GetName() == "changefeed" && label.GetValue() == changefeed {
+					matchFeed = true
+				}
+				if label.GetName() == "stage" && label.GetValue() == stage {
+					matchStage = true
+				}
+			}
+			if matchFeed && matchStage {
+				return metric.GetCounter().GetValue()
+			}
+		}
+	}
+	return 0
 }

@@ -56,6 +56,7 @@ func (r *bufferReader) Read(p []byte) (int, error) {
 	r.data = r.data[n:]
 	return n, nil
 }
+
 func (r *bufferReader) take(n uint32) ([]byte, error) {
 	if uint64(n) > uint64(len(r.data)) {
 		return nil, Wrap(io.ErrUnexpectedEOF)
@@ -64,6 +65,7 @@ func (r *bufferReader) take(n uint32) ([]byte, error) {
 	r.data = r.data[n:]
 	return b, nil
 }
+
 func readN(r io.Reader, n uint32, max uint32) ([]byte, error) {
 	if n > max {
 		return nil, Invalid("frame exceeds limit")

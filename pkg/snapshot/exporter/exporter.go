@@ -1,14 +1,13 @@
 // Copyright 2026 PingCAP, Inc. Licensed under Apache-2.0.
-// Package provider implements BR's export controller. It never decodes rows or
+// Package exporter manages embedded CSE export subprocesses. It never decodes rows or
 // opens a sink. The local Runner is confined to this package/process.
-package provider
+package exporter
 
 import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/pingcap/ticdc/pkg/metrics"
 	"github.com/pingcap/ticdc/pkg/snapshot/protocol"
 	"github.com/pingcap/ticdc/pkg/snapshot/store"
 	"golang.org/x/sync/errgroup"
@@ -37,28 +37,25 @@ type Page struct {
 	Cursor   string               `json:"next_cursor"`
 	Complete bool                 `json:"source_complete"`
 }
-type Request struct {
-	JobID   string             `json:"job_id"`
-	SpecRef protocol.ObjectRef `json:"spec_ref"`
-	Cursor  string             `json:"cursor"`
-	Limit   int                `json:"limit"`
-}
-type Server struct {
-	Objects store.Local
-	Binary  string
+type Runner struct {
+	Statistics *metrics.SnapshotStatistics
+	Objects    store.Local
+	Binary     string
 	// MinFreeBytes pauses new ranges while the artifact filesystem is low on space.
 	MinFreeBytes int64
 	// Workers bounds concurrent local materialize-range processes per job.
 	// Configure before serving requests; values below one retain serial execution.
-	Workers int
-	mu      sync.Mutex
-	running map[string]context.CancelFunc
-	closed  bool
-	workers sync.WaitGroup
+	ReadMemoryQuota int64
+	DiskQuota       int64
+	Workers         int
+	mu              sync.Mutex
+	running         map[string]context.CancelFunc
+	closed          bool
+	workers         sync.WaitGroup
 }
 
-func New(root, binary string) *Server {
-	return &Server{Objects: store.Local{Root: root}, Binary: binary, running: map[string]context.CancelFunc{}}
+func New(root, binary string) *Runner {
+	return &Runner{Objects: store.Local{Root: root}, Binary: binary, running: map[string]context.CancelFunc{}}
 }
 func key(id string) string { return "br/" + id + "/control.json" }
 func validID(id string) bool {
@@ -73,7 +70,7 @@ func validID(id string) bool {
 	return true
 }
 
-func (s *Server) update(id string, fn func(*Job) error) error {
+func (s *Runner) update(id string, fn func(*Job) error) error {
 	for retry := 0; retry < 30; retry++ {
 		var j Job
 		v, e := s.Objects.Read(key(id), &j)
@@ -97,7 +94,7 @@ func (s *Server) update(id string, fn func(*Job) error) error {
 	return protocol.Invalid("job CAS contention")
 }
 
-func (s *Server) Ensure(ref protocol.ObjectRef) (Job, error) {
+func (s *Runner) Ensure(ref protocol.ObjectRef) (Job, error) {
 	var spec protocol.Spec
 	if e := protocol.Read(ref, &spec); e != nil {
 		return Job{}, e
@@ -117,13 +114,24 @@ func (s *Server) Ensure(ref protocol.ObjectRef) (Job, error) {
 	if j.SpecRef != ref {
 		return j, protocol.Invalid("Ensure identity conflict")
 	}
-	if j.Phase != "SOURCE_COMPLETE" && j.Phase != "FAILED" && j.Phase != "CANCELED" {
+	if j.Phase == "FAILED" || j.Phase == "CANCELED" {
+		if err := s.update(spec.JobID, func(j *Job) error { j.Phase = "ACCEPTED"; j.Error = ""; return nil }); err != nil {
+			return j, err
+		}
+		j.Phase = "ACCEPTED"
+		j.Error = ""
+	}
+	if j.Phase == "SOURCE_COMPLETE" {
+		if err := s.cleanupAttempts(spec.JobID, j); err != nil {
+			return j, err
+		}
+	} else {
 		s.start(spec.JobID)
 	}
 	return j, nil
 }
 
-func (s *Server) start(id string) {
+func (s *Runner) start(id string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
@@ -156,7 +164,7 @@ func (s *Server) start(id string) {
 }
 
 // Close stops all local export processes and waits for their work to finish.
-func (s *Server) Close() {
+func (s *Runner) Close() {
 	s.mu.Lock()
 	s.closed = true
 	for _, cancel := range s.running {
@@ -166,7 +174,7 @@ func (s *Server) Close() {
 	s.workers.Wait()
 }
 
-func (s *Server) batch(ctx context.Context, id, command string, task map[string]any) (protocol.ObjectRef, error) {
+func (s *Runner) batch(ctx context.Context, id, command string, task map[string]any) (protocol.ObjectRef, error) {
 	parent := filepath.Join(s.Objects.Root, "br", id, "attempts")
 	if e := os.MkdirAll(parent, 0o700); e != nil {
 		return protocol.ObjectRef{}, protocol.Wrap(e)
@@ -187,16 +195,36 @@ func (s *Server) batch(ctx context.Context, id, command string, task map[string]
 	if e = os.WriteFile(taskFile, b, 0o600); e != nil {
 		return protocol.ObjectRef{}, protocol.Wrap(e)
 	}
-	log, e := os.Create(filepath.Join(dir, "worker.log"))
-	if e != nil {
-		return protocol.ObjectRef{}, protocol.Wrap(e)
+	output := &diagnostics{}
+	if spec, ok := task["spec"].(protocol.Spec); ok {
+		output.backupURI = spec.BackupURI
 	}
-	defer log.Close()
-	cmd := exec.CommandContext(ctx, s.Binary, "snapshot", command, "--task-spec", taskFile)
-	cmd.Stdout = log
-	cmd.Stderr = log
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	monitorDone := make(chan struct{})
+	go func() { defer close(monitorDone); s.monitorDisk(ctx, cancel) }()
+	args := []string{"snapshot", command, "--task-spec", taskFile}
+	if s.ReadMemoryQuota > 0 {
+		args = append(args, "--file-memory-limit-mib", strconv.FormatInt(s.ReadMemoryQuota>>20, 10))
+	}
+	cmd := exec.CommandContext(ctx, s.Binary, args...)
+	configureProcess(cmd)
+	cmd.Stdout = output
+	cmd.Stderr = output
 	started := time.Now()
+	s.Statistics.Worker("export", 1)
 	e = cmd.Run()
+	s.Statistics.Worker("export", -1)
+	s.Statistics.Observe(command, time.Since(started))
+	if e != nil {
+		s.Statistics.Error(command)
+	}
+	_ = os.WriteFile(filepath.Join(dir, "worker.log"), output.safe(), 0o600)
+	cancel(nil)
+	<-monitorDone
+	if cause := context.Cause(ctx); cause != context.Canceled && cause != nil {
+		e = cause
+	}
 	// Observability only: worker resource accounting is not part of the export
 	// protocol and must never turn a completed export into a failed attempt.
 	if state := cmd.ProcessState; state != nil {
@@ -207,12 +235,20 @@ func (s *Server) batch(ctx context.Context, id, command string, task map[string]
 				peakRSS *= 1024
 			}
 			stats["peak_rss_bytes"] = peakRSS
+			s.Statistics.Process(state.UserTime().Seconds()+state.SystemTime().Seconds(), peakRSS)
 		}
 		if data, err := json.Marshal(stats); err == nil {
 			_ = os.WriteFile(filepath.Join(dir, "worker-stats.json"), data, 0o600)
 		}
 	}
 	if e != nil {
+		// Failed attempts never own published receipts, so their partial output is disposable.
+		entries, _ := os.ReadDir(dir)
+		for _, entry := range entries {
+			if entry.Name() != "worker.log" && entry.Name() != "worker-stats.json" {
+				_ = os.RemoveAll(filepath.Join(dir, entry.Name()))
+			}
+		}
 		return protocol.ObjectRef{}, protocol.Wrap(e)
 	}
 	name := "candidate.json"
@@ -222,10 +258,13 @@ func (s *Server) batch(ctx context.Context, id, command string, task map[string]
 	return protocol.Ref(filepath.Join(dir, name))
 }
 
-func (s *Server) run(ctx context.Context, id string) error {
+func (s *Runner) run(ctx context.Context, id string) error {
 	var j Job
 	if _, e := s.Objects.Read(key(id), &j); e != nil {
 		return e
+	}
+	if err := s.cleanupAttempts(id, j); err != nil {
+		return err
 	}
 
 	if j.PlanRef.URI == "" {
@@ -240,7 +279,7 @@ func (s *Server) run(ctx context.Context, id string) error {
 		}
 		ref, e := retryBatch(ctx, func() (protocol.ObjectRef, error) {
 			return s.batch(ctx, id, "plan", map[string]any{"spec": j.Spec})
-		})
+		}, func() { s.Statistics.Retry("plan") })
 		if e != nil {
 			return e
 		}
@@ -278,11 +317,13 @@ func (s *Server) run(ctx context.Context, id string) error {
 	if workers < 1 {
 		workers = 1
 	}
+	s.Statistics.Start("export")
 	if e := materializeRanges(ctx, workers, plan.Ranges, func(ctx context.Context, r protocol.Span) error {
 		return s.materialize(ctx, id, j, r)
 	}); e != nil {
 		return e
 	}
+	s.Statistics.Finish("export")
 	return s.update(id, func(j *Job) error {
 		if e := activeJob(j); e != nil {
 			return e
@@ -333,7 +374,7 @@ func materializeRanges(ctx context.Context, workers int, ranges []protocol.Span,
 	return group.Wait()
 }
 
-func (s *Server) materialize(ctx context.Context, id string, j Job, r protocol.Span) error {
+func (s *Runner) materialize(ctx context.Context, id string, j Job, r protocol.Span) error {
 	// A deterministic URI is the completion authority. Recover a published
 	// winner before launching work, then reconcile the append-only journal.
 	exportKey := "br/" + id + "/range-exports/" + r.RangeID + ".json"
@@ -348,7 +389,7 @@ func (s *Server) materialize(ctx context.Context, id string, j Job, r protocol.S
 		}
 		ref, e := retryBatch(ctx, func() (protocol.ObjectRef, error) {
 			return s.batch(ctx, id, "materialize-range", map[string]any{"spec": j.Spec, "range": r, "plan_digest": j.PlanRef.Digest, "chunk_bytes": 64 << 20})
-		})
+		}, func() { s.Statistics.Retry("materialize-range") })
 		if e != nil {
 			return e
 		}
@@ -383,7 +424,9 @@ func (s *Server) materialize(ctx context.Context, id string, j Job, r protocol.S
 	if e != nil {
 		return e
 	}
+	published := false
 	if e = s.update(id, func(j *Job) error {
+		published = false
 		if e := activeJob(j); e != nil {
 			return e
 		}
@@ -396,20 +439,33 @@ func (s *Server) materialize(ctx context.Context, id string, j Job, r protocol.S
 			}
 		}
 		j.Exports = append(j.Exports, ref)
+		published = true
 		return nil
 	}); e != nil {
 		return e
+	}
+	if published {
+		var bytes uint64
+		for _, chunk := range ex.Chunks {
+			bytes += chunk.LogicalBytes
+		}
+		s.Statistics.Output("export", bytes, ex.KVCount)
 	}
 	return nil
 }
 
 // A failed CSE process gets a fresh attempt directory. Published range winners
 // are never retried; callers validate each successful candidate before publish.
-func retryBatch(ctx context.Context, run func() (protocol.ObjectRef, error)) (protocol.ObjectRef, error) {
+func retryBatch(ctx context.Context, run func() (protocol.ObjectRef, error), onRetry ...func()) (protocol.ObjectRef, error) {
 	var err error
 	for attempt := 0; attempt < 3; attempt++ {
 		if e := ctx.Err(); e != nil {
 			return protocol.ObjectRef{}, protocol.Wrap(e)
+		}
+		if attempt > 0 {
+			for _, notify := range onRetry {
+				notify()
+			}
 		}
 		var ref protocol.ObjectRef
 		ref, err = run()
@@ -430,8 +486,8 @@ func retryBatch(ctx context.Context, run func() (protocol.ObjectRef, error)) (pr
 	return protocol.ObjectRef{}, err
 }
 
-func (s *Server) waitForSpace(ctx context.Context, id string) error {
-	if s.MinFreeBytes == 0 {
+func (s *Runner) waitForSpace(ctx context.Context, id string) error {
+	if s.MinFreeBytes == 0 && s.DiskQuota == 0 {
 		return nil
 	}
 	blocked := false
@@ -443,7 +499,12 @@ func (s *Server) waitForSpace(ctx context.Context, id string) error {
 		if err := syscall.Statfs(s.Objects.Root, &stat); err != nil {
 			return protocol.Wrap(err)
 		}
-		if int64(stat.Bavail)*int64(stat.Bsize) >= s.MinFreeBytes {
+		used, err := directoryUsage(s.Objects.Root)
+		if err != nil {
+			return err
+		}
+		reserve := int64(max(1, s.Workers)) * (64 << 20)
+		if int64(stat.Bavail)*int64(stat.Bsize) >= s.MinFreeBytes && (s.DiskQuota == 0 || used+reserve < s.DiskQuota) {
 			if blocked {
 				return s.update(id, func(j *Job) error {
 					if err := activeJob(j); err != nil {
@@ -475,90 +536,49 @@ func (s *Server) waitForSpace(ctx context.Context, id string) error {
 	}
 }
 
-func (s *Server) invoke(method string, req Request) (any, error) {
-	var out any
-	var err error
-	if method == "ensure" {
-		out, err = s.Ensure(req.SpecRef)
-	} else if !validID(req.JobID) {
-		err = protocol.Invalid("invalid job ID")
-	} else {
-		var j Job
-		var v string
-		v, err = s.Objects.Read(key(req.JobID), &j)
-		if err == nil && v == "" {
-			err = protocol.Invalid("unknown job")
-		}
-		if err == nil {
-			// A Provider can restart between CDC polls without losing an HTTP
-			// request. Reconcile durable work even when Ensure is not repeated.
-			if (method == "status" || method == "list") && j.Phase != "SOURCE_COMPLETE" && j.Phase != "FAILED" && j.Phase != "CANCELED" {
-				s.start(req.JobID)
-			}
-			switch method {
-			case "status":
-				out = j
-			case "list":
-				var offset int
-				if req.Cursor != "" {
-					b, e := base64.RawURLEncoding.DecodeString(req.Cursor)
-					if e != nil {
-						err = protocol.Wrap(e)
-						break
-					}
-					parts := strings.Split(string(b), ":")
-					if len(parts) != 3 || parts[0] != req.JobID || parts[1] != j.PlanRef.Digest {
-						err = protocol.Invalid("cursor identity mismatch")
-						break
-					}
-					offset, e = strconv.Atoi(parts[2])
-					if e != nil {
-						err = protocol.Wrap(e)
-						break
-					}
-				}
-				if offset < 0 || offset > len(j.Exports) {
-					err = protocol.Invalid("cursor outside journal")
-					break
-				}
-				limit := req.Limit
-				if limit < 1 || limit > 256 {
-					limit = 64
-				}
-				end := min(offset+limit, len(j.Exports))
-				cursor := base64.RawURLEncoding.EncodeToString([]byte(fmt.Sprintf("%s:%s:%d", req.JobID, j.PlanRef.Digest, end)))
-				out = Page{j.Exports[offset:end], cursor, j.Phase == "SOURCE_COMPLETE" && end == len(j.Exports)}
-			case "cancel":
-				err = s.update(req.JobID, func(j *Job) error { j.Phase = "CANCELED"; return nil })
-				s.mu.Lock()
-				if cancel := s.running[req.JobID]; cancel != nil {
-					cancel()
-				}
-				s.mu.Unlock()
-				out = map[string]bool{"canceled": true}
-			default:
-				err = protocol.Invalid("unknown provider method")
-			}
-		}
+// Status observes one durable export job; Ensure is the only restart entry point.
+func (s *Runner) Status(id string) (Job, error) {
+	var j Job
+	if !validID(id) {
+		return j, protocol.Invalid("invalid export job ID")
 	}
-	return out, err
+	digest, err := s.Objects.Read(key(id), &j)
+	if err != nil {
+		return j, err
+	}
+	if digest == "" {
+		return j, protocol.Invalid("unknown export job")
+	}
+	return j, nil
 }
 
-func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-	if r.Method != "POST" {
-		http.Error(w, "POST required", 405)
-		return
-	}
-	var req Request
-	if e := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); e != nil {
-		http.Error(w, "invalid request", 400)
-		return
-	}
-	out, err := s.invoke(strings.TrimPrefix(r.URL.Path, "/"), req)
+func (s *Runner) List(id, cursor string, limit int) (Page, error) {
+	j, err := s.Status(id)
 	if err != nil {
-		http.Error(w, err.Error(), 400)
-		return
+		return Page{}, err
 	}
-	_ = json.NewEncoder(w).Encode(out)
+	offset := 0
+	if cursor != "" {
+		b, err := base64.RawURLEncoding.DecodeString(cursor)
+		if err != nil {
+			return Page{}, protocol.Wrap(err)
+		}
+		parts := strings.Split(string(b), ":")
+		if len(parts) != 3 || parts[0] != id || parts[1] != j.PlanRef.Digest {
+			return Page{}, protocol.Invalid("cursor identity mismatch")
+		}
+		offset, err = strconv.Atoi(parts[2])
+		if err != nil {
+			return Page{}, protocol.Wrap(err)
+		}
+	}
+	if offset < 0 || offset > len(j.Exports) {
+		return Page{}, protocol.Invalid("cursor outside journal")
+	}
+	if limit < 1 || limit > 256 {
+		limit = 64
+	}
+	end := min(offset+limit, len(j.Exports))
+	next := base64.RawURLEncoding.EncodeToString([]byte(fmt.Sprintf("%s:%s:%d", id, j.PlanRef.Digest, end)))
+	return Page{Exports: j.Exports[offset:end], Cursor: next, Complete: j.Phase == "SOURCE_COMPLETE" && end == len(j.Exports)}, nil
 }

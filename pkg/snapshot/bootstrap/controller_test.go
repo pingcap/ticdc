@@ -4,6 +4,8 @@ package bootstrap
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -102,4 +104,59 @@ func TestApplyReadyBoundedReceiptsAndCancellation(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestControllerRecoversCommitFailureWithoutReexport(t *testing.T) {
+	root := t.TempDir()
+	binary := filepath.Join(root, "cse")
+	script := `#!/usr/bin/env python3
+import sys,json,pathlib
+p=pathlib.Path(sys.argv[sys.argv.index('--task-spec')+1]);t=json.loads(p.read_text());s=t['spec']
+if sys.argv[2]!='plan': raise RuntimeError('must not materialize empty plan')
+plan={k:s[k] for k in ('protocol_version','job_id','snapshot_id','snapshot_ts')};plan['ranges']=[]
+(pathlib.Path(t['output_dir'])/'plan.json').write_text(json.dumps(plan))
+`
+	require.NoError(t, os.WriteFile(binary, []byte(script), 0o700))
+	ctrl := gomock.NewController(t)
+	repo := NewMockRepository(ctrl)
+	capture := NewMockCapture(ctrl)
+	id := common.NewChangeFeedIDWithName("empty", common.DefaultKeyspaceName)
+	var saved *protocol.State
+	repo.EXPECT().LoadSnapshot(gomock.Any(), id, uint64(1)).DoAndReturn(func(context.Context, common.ChangeFeedID, uint64) (*protocol.State, error) {
+		if saved == nil {
+			return nil, nil
+		}
+		s := *saved
+		return &s, nil
+	}).AnyTimes()
+	failCommit := true
+	drained := false
+	repo.EXPECT().SaveSnapshot(gomock.Any(), id, uint64(1), gomock.Any()).DoAndReturn(func(_ context.Context, _ common.ChangeFeedID, _ uint64, s *protocol.State) error {
+		if s.Phase == "SNAPSHOT_COMMITTED" {
+			require.True(t, drained)
+			require.Equal(t, s.Total, s.Applied)
+			if failCommit {
+				failCommit = false
+				return protocol.Invalid("commit interrupted")
+			}
+		}
+		copy := *s
+		saved = &copy
+		return nil
+	}).AnyTimes()
+	capture.EXPECT().DrainSnapshot(gomock.Any(), id, uint64(1)).DoAndReturn(func(context.Context, common.ChangeFeedID, uint64) error { drained = true; return nil }).Times(2)
+	capture.EXPECT().AbortSnapshot(id).Times(1)
+	c := Controller{ID: id, Epoch: 1, TS: 42, Config: &protocol.Config{BackupURI: "existing-backup"}, ArtifactDir: root, CSEBinary: binary, Repository: repo, Capture: capture, Freeze: func() (SchemaBundle, []protocol.Span, error) { return SchemaBundle{SnapshotTS: 42}, nil, nil }}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	require.ErrorContains(t, c.Run(ctx), "commit interrupted")
+	require.Equal(t, "DRAINING", saved.Phase)
+	require.NoError(t, c.Run(ctx))
+	require.Equal(t, "SNAPSHOT_COMMITTED", saved.Phase)
+	// A committed snapshot skips CSE, freeze and sink entirely.
+	c.Freeze = func() (SchemaBundle, []protocol.Span, error) {
+		t.Fatal("committed snapshot refrozen")
+		return SchemaBundle{}, nil, nil
+	}
+	require.NoError(t, c.Run(ctx))
 }

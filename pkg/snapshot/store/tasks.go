@@ -15,7 +15,6 @@ type Task struct {
 	Export protocol.ObjectRef `json:"export"`
 	Lease  uint64             `json:"lease"`
 	Rows   uint64             `json:"rows"`
-	Ack    string             `json:"ack,omitempty"`
 }
 type Page struct {
 	Job        string `json:"job"`
@@ -151,7 +150,6 @@ func (t Tasks) Commit(id string, lease, rows uint64) error {
 		}
 		x.State = "APPLIED"
 		x.Rows = rows
-		x.Ack = "kafka-broker-ack"
 		return nil
 	}, false)
 }

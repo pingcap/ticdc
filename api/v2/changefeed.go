@@ -621,7 +621,7 @@ func CfInfoToAPIModel(
 
 	apiInfoModel := &ChangeFeedInfo{
 		Snapshot:          status.Snapshot,
-		BootstrapComplete: info.Config == nil || info.Config.Snapshot == nil || status.Snapshot != nil && status.Snapshot.Marker != nil,
+		BootstrapComplete: info.Config == nil || info.Config.Snapshot == nil || status.Snapshot != nil && status.Snapshot.Phase == "SNAPSHOT_COMMITTED",
 		UpstreamID:        info.UpstreamID,
 		ID:                info.ChangefeedID.Name(),
 		Keyspace:          info.ChangefeedID.Keyspace(),
