@@ -1656,7 +1656,7 @@ func TestSharedCacheValidatesLayoutAcrossPartitions(t *testing.T) {
 		tp, hasNext := dec.HasNext()
 		require.True(t, hasNext)
 		require.Equal(t, common.MessageTypeRow, tp)
-		ev := dec.NextDMLMessage().ToDMLEvent()
+		ev := dec.NextDMLEvent()
 		t.Cleanup(ev.PostFlush)
 		return ev
 	}

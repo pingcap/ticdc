@@ -760,13 +760,13 @@ func TestAvroSharedTableInfoMismatchDoesNotDropColumns(t *testing.T) {
 
 		oldMsg1 := encodeInsert(oldTableInfo, 1024, oldRow)
 		d1.AddKeyValue(oldMsg1.Key, oldMsg1.Value)
-		oldEvent1 := d1.NextDMLMessage().ToDMLEvent()
+		oldEvent1 := d1.NextDMLEvent()
 		t.Cleanup(oldEvent1.PostFlush)
 		require.Equal(t, 1, oldEvent1.Rows.NumCols())
 
 		newMsg := encodeInsert(newTableInfo, 1025, newRow)
 		d2.AddKeyValue(newMsg.Key, newMsg.Value)
-		newEvent := d2.NextDMLMessage().ToDMLEvent()
+		newEvent := d2.NextDMLEvent()
 		t.Cleanup(newEvent.PostFlush)
 		require.Len(t, newEvent.TableInfo.GetColumns(), 2)
 		require.Equal(t, "id", newEvent.TableInfo.GetColumns()[0].Name.O)
@@ -777,7 +777,7 @@ func TestAvroSharedTableInfoMismatchDoesNotDropColumns(t *testing.T) {
 
 		oldMsg2 := encodeInsert(oldTableInfo, 1026, oldRow)
 		d1.AddKeyValue(oldMsg2.Key, oldMsg2.Value)
-		oldEvent2 := d1.NextDMLMessage().ToDMLEvent()
+		oldEvent2 := d1.NextDMLEvent()
 		t.Cleanup(oldEvent2.PostFlush)
 		require.Same(t, oldEvent1.TableInfo, oldEvent2.TableInfo)
 	})
@@ -791,13 +791,13 @@ func TestAvroSharedTableInfoMismatchDoesNotDropColumns(t *testing.T) {
 
 		newMsg1 := encodeInsert(newTableInfo, 1024, newRow)
 		d2.AddKeyValue(newMsg1.Key, newMsg1.Value)
-		newEvent1 := d2.NextDMLMessage().ToDMLEvent()
+		newEvent1 := d2.NextDMLEvent()
 		t.Cleanup(newEvent1.PostFlush)
 		require.Equal(t, 2, newEvent1.Rows.NumCols())
 
 		oldMsg := encodeInsert(oldTableInfo, 1025, oldRow)
 		d1.AddKeyValue(oldMsg.Key, oldMsg.Value)
-		oldEvent := d1.NextDMLMessage().ToDMLEvent()
+		oldEvent := d1.NextDMLEvent()
 		t.Cleanup(oldEvent.PostFlush)
 		require.Len(t, oldEvent.TableInfo.GetColumns(), 1)
 		require.Equal(t, "id", oldEvent.TableInfo.GetColumns()[0].Name.O)
@@ -806,7 +806,7 @@ func TestAvroSharedTableInfoMismatchDoesNotDropColumns(t *testing.T) {
 
 		newMsg2 := encodeInsert(newTableInfo, 1026, newRow)
 		d2.AddKeyValue(newMsg2.Key, newMsg2.Value)
-		newEvent2 := d2.NextDMLMessage().ToDMLEvent()
+		newEvent2 := d2.NextDMLEvent()
 		t.Cleanup(newEvent2.PostFlush)
 		require.Same(t, newEvent1.TableInfo, newEvent2.TableInfo)
 	})

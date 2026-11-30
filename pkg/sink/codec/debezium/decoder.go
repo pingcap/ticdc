@@ -159,11 +159,6 @@ func (d *decoder) ShareTableInfo(cache *common.TableInfoProvider) {
 	d.cache = cache
 }
 
-// NextDMLMessage implements the Decoder interface.
-func (d *decoder) NextDMLMessage() *common.DMLMessage {
-	return common.NewDMLMessage(d.NextDMLEvent())
-}
-
 // NextDMLEvent returns the next dml event if exists
 func (d *decoder) NextDMLEvent() *commonEvent.DMLEvent {
 	if len(d.valuePayload) == 0 {

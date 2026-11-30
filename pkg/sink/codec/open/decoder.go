@@ -188,11 +188,6 @@ func (b *decoder) NextDDLEvent() *commonEvent.DDLEvent {
 	return result
 }
 
-// NextDMLMessage implements the Decoder interface.
-func (b *decoder) NextDMLMessage() *common.DMLMessage {
-	return common.NewDMLMessage(b.NextDMLEvent())
-}
-
 // NextDMLEvent implements the Decoder interface
 func (b *decoder) NextDMLEvent() *commonEvent.DMLEvent {
 	if b.nextKey.Type != common.MessageTypeRow {

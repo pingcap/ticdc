@@ -214,11 +214,6 @@ func (b *decoder) NextResolvedEvent() uint64 {
 	return 0
 }
 
-// NextDMLMessage implements the Decoder interface.
-func (b *decoder) NextDMLMessage() *common.DMLMessage {
-	return common.NewDMLMessage(b.NextDMLEvent())
-}
-
 // NextDMLEvent implements the Decoder interface.
 func (b *decoder) NextDMLEvent() *commonEvent.DMLEvent {
 	if b.closed {

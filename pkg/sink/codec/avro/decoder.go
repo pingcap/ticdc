@@ -125,11 +125,6 @@ func (d *decoder) NextResolvedEvent() uint64 {
 	return ts
 }
 
-// NextDMLMessage implements the Decoder interface.
-func (d *decoder) NextDMLMessage() *common.DMLMessage {
-	return common.NewDMLMessage(d.NextDMLEvent())
-}
-
 // NextDMLEvent returns the next row changed event if exists
 func (d *decoder) NextDMLEvent() *commonEvent.DMLEvent {
 	keyMap, valueMap, valueSchema, isDelete, hasValue, deleteCommitTs := d.decodeDMLPayload()

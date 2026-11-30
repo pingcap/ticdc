@@ -150,11 +150,6 @@ func (d *Decoder) NextResolvedEvent() uint64 {
 	return ts
 }
 
-// NextDMLMessage implements the Decoder interface.
-func (d *Decoder) NextDMLMessage() *common.DMLMessage {
-	return common.NewDMLMessage(d.NextDMLEvent())
-}
-
 // NextDMLEvent returns the next dml event if exists
 func (d *Decoder) NextDMLEvent() *commonEvent.DMLEvent {
 	if d.msg == nil || (d.msg.Data == nil && d.msg.Old == nil) {
