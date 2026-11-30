@@ -35,11 +35,13 @@ import (
 
 const kvEventsCacheMaxSize = 32
 
-// subscribedSpan represents a span to subscribe.
-// It contains a sub span of a table(or the total span of a table),
-// the startTs of the table, and the output event channel.
+// subscribedSpan holds the state for pulling events from a table key range:
+// its Region range lock, event buffer, start timestamp, and consumer callbacks.
+// For a split subscription, each child has its own subscribedSpan to process
+// Region events; the original instance retains the caller's range and callbacks.
 type subscribedSpan struct {
-	// splitSubscription owns this internal span when splitting is enabled.
+	// splitSubscription forwards this child's events and progress to the
+	// original subscription. It is nil on the original subscribedSpan.
 	splitSubscription *splitSubscription
 	subID             SubscriptionID
 	startTs           uint64

@@ -24,8 +24,12 @@ import (
 	"github.com/pingcap/ticdc/pkg/config"
 )
 
-// spanSplitPlan retains only prospective boundaries, rather than all Region
-// metadata. Discovery must finish before any child can publish progress.
+// spanSplitPlan divides one subscription's table key range at Region boundaries.
+// It counts Regions in key order and records a boundary after each configured
+// RegionCountPerSpan. finish uses these boundaries only if the total Region
+// count exceeds RegionThreshold; otherwise it returns the original range.
+// The plan retains key boundaries so its memory use grows with the number of
+// candidate spans, without retaining metadata for every Region.
 type spanSplitPlan struct {
 	span        heartbeatpb.TableSpan
 	config      config.PullerSplitConfig
@@ -34,6 +38,8 @@ type spanSplitPlan struct {
 	spans       []heartbeatpb.TableSpan
 }
 
+// addRegion visits the next Region in key order. The last Region may extend
+// past the subscription's range, so its boundary is clipped to the range end.
 func (p *spanSplitPlan) addRegion(region *metapb.Region) {
 	p.regionCount++
 	if p.regionCount%p.config.RegionCountPerSpan != 0 {
@@ -48,12 +54,16 @@ func (p *spanSplitPlan) addRegion(region *metapb.Region) {
 
 func (p *spanSplitPlan) appendSpan(endKey []byte) {
 	span := p.span
+	// Copy keys so the completed plan owns its boundaries independently of the
+	// Region metadata returned by the cache.
 	span.StartKey = bytes.Clone(p.startKey)
 	span.EndKey = bytes.Clone(endKey)
 	p.spans = append(p.spans, span)
 	p.startKey = span.EndKey
 }
 
+// finish is called after the entire original range has been visited. It makes
+// the split decision and includes any trailing group smaller than the target.
 func (p *spanSplitPlan) finish() []heartbeatpb.TableSpan {
 	if p.regionCount <= p.config.RegionThreshold {
 		return []heartbeatpb.TableSpan{p.span}
@@ -64,27 +74,45 @@ func (p *spanSplitPlan) finish() []heartbeatpb.TableSpan {
 	return p.spans
 }
 
+// splitSubscriptionProgress tracks one child span's progress reported by the
+// Region event handler. If the consumer processes a batch asynchronously, that
+// handler reports its resolved timestamp only after the completion callback.
 type splitSubscriptionProgress struct {
 	span       *subscribedSpan
 	resolvedTs uint64
-	ready      bool
+	// ready records the first progress report, so the parent waits for every
+	// child to report before publishing any resolved timestamp to the caller.
+	ready bool
 }
 
-// splitSubscription preserves one public subscription while each child owns a
-// dynstream path and independently waits for its consumer acknowledgment.
-// Only acknowledged child watermarks participate in the public minimum.
+// splitSubscription combines the internal child spans of one Subscribe call.
+// Each child has its own Region range lock, event buffer, and dynstream path
+// (the event-processing queue for that span). A child waiting for the consumer's
+// completion callback therefore does not block event processing in other children.
+//
+// All children send events to the original subscription's consumer. The resolved
+// timestamp reported to the caller is the minimum of the children's progress,
+// so it advances only after every child has consumed all events up to that time.
 type splitSubscription struct {
 	client *subscriptionClient
+	// parent holds the caller's original range, ID, and callbacks. Only the
+	// children are registered to receive Region events in the event sink.
 	parent *subscribedSpan
 
-	mu         sync.Mutex
-	children   map[SubscriptionID]*splitSubscriptionProgress
+	// mu protects children, resolvedTs, and notified. All children are added
+	// before any Region request is scheduled and removed as their ranges drain.
+	mu       sync.Mutex
+	children map[SubscriptionID]*splitSubscriptionProgress
+	// resolvedTs is the last minimum reported to the caller. notified records
+	// whether the first report has been sent, even if it equals parent.startTs.
 	resolvedTs uint64
 	notified   bool
 
-	// Serialize consumer invocations without waiting for their acknowledgments.
-	// Progress has a separate lock because a consumer may acknowledge inline.
+	// consumeMu serializes calls to the shared consumer; it is released when
+	// the consumer returns, allowing several children to await completion.
 	consumeMu sync.Mutex
+	// advanceMu serializes progress reports to the caller. It is separate from
+	// consumeMu because a consumer may report completion before returning.
 	advanceMu sync.Mutex
 }
 
@@ -97,8 +125,10 @@ func newSplitSubscription(client *subscriptionClient, parent *subscribedSpan) *s
 	}
 }
 
-// prepare registers every child at startTs before scheduling any Region. This
-// prevents a fast child from advancing past a not-yet-discovered tail.
+// prepare creates every child span with a new subscription ID and the parent's
+// startTs. Each child gets its own event path and a progress entry. The caller
+// schedules Region requests only after all children are registered, ensuring
+// that progress for the full range always accounts for every child.
 func (g *splitSubscription) prepare(spans []heartbeatpb.TableSpan) []*subscribedSpan {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -125,6 +155,11 @@ func (g *splitSubscription) prepare(spans []heartbeatpb.TableSpan) []*subscribed
 	return children
 }
 
+// consume forwards a child's batch to the original consumer. If the consumer
+// returns true, that child's event handler waits for wakeCallback before
+// reporting progress and resuming its event path. Returning false lets it
+// continue immediately. Other children can process events while a callback
+// is outstanding.
 func (g *splitSubscription) consume(events []common.RawKVEntry, wakeCallback func()) bool {
 	g.consumeMu.Lock()
 	defer g.consumeMu.Unlock()
@@ -134,9 +169,12 @@ func (g *splitSubscription) consume(events []common.RawKVEntry, wakeCallback fun
 	return g.parent.consumeKVEvents(events, wakeCallback)
 }
 
+// advance records a child's consumed progress and reports the minimum to the
+// original subscription's callback once all children have reported at least once.
 func (g *splitSubscription) advance(id SubscriptionID, ts uint64) {
-	// The public callback must remain serialized even when children complete
-	// concurrently. Never invoke it under mu, which also guards child teardown.
+	// Hold advanceMu through the callback so concurrent child completions cannot
+	// report timestamps out of order. Release mu before calling external code,
+	// which may call Unsubscribe and need mu to stop the children.
 	g.advanceMu.Lock()
 	defer g.advanceMu.Unlock()
 	g.mu.Lock()
@@ -166,6 +204,8 @@ func (g *splitSubscription) advance(id SubscriptionID, ts uint64) {
 	g.parent.advanceResolvedTs(minimum)
 }
 
+// stop marks the original subscription as canceled before stopping its children,
+// so advance ignores subsequent progress reports from consumer completions.
 func (g *splitSubscription) stop() {
 	g.mu.Lock()
 	if !g.parent.stopped.CompareAndSwap(false, true) {
@@ -178,11 +218,16 @@ func (g *splitSubscription) stop() {
 	}
 	g.removeIfDrained()
 	g.mu.Unlock()
+	// Stopping a child with no locked ranges can call drained immediately.
+	// Release mu first because drained takes the same lock.
 	for _, child := range children {
 		g.client.setTableStopped(child)
 	}
 }
 
+// drained is called after a stopped child has released all Region ranges and
+// its event path has been removed. The original subscription remains registered
+// for Unsubscribe until every child reaches this state.
 func (g *splitSubscription) drained(id SubscriptionID) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -190,8 +235,8 @@ func (g *splitSubscription) drained(id SubscriptionID) {
 	g.removeIfDrained()
 }
 
-// removeIfDrained is called with mu held. The child set is fixed before the
-// split subscription is published and can only shrink during teardown.
+// removeIfDrained removes the caller's subscription ID after cancellation and
+// the last child's cleanup. The caller must hold mu.
 func (g *splitSubscription) removeIfDrained() {
 	if g.parent.stopped.Load() && len(g.children) == 0 {
 		g.client.removeLogicalSubscription(g.parent)

@@ -47,9 +47,12 @@ type PullerDebugInfo struct {
 	SlowSubscriptions []PullerSubscriptionDebugInfo `json:"slow_subscriptions"`
 }
 
-// PullerSubscriptionDebugInfo reports one subscription and its slowest Regions.
+// PullerSubscriptionDebugInfo reports one span receiving Region events and its
+// slowest Regions. A split subscription has one entry per internal child span.
 type PullerSubscriptionDebugInfo struct {
-	SubscriptionID       SubscriptionID             `json:"subscription_id,string"`
+	SubscriptionID SubscriptionID `json:"subscription_id,string"`
+	// ParentSubscriptionID identifies the original Subscribe call for an
+	// internal child span. It is zero and omitted for an unsplit subscription.
 	ParentSubscriptionID SubscriptionID             `json:"parent_subscription_id,string,omitempty"`
 	KeyspaceID           uint32                     `json:"keyspace_id"`
 	TableID              int64                      `json:"table_id,string"`

@@ -83,7 +83,9 @@ type rangeTask struct {
 	subscribedSpan *subscribedSpan
 	filterLoop     bool
 	priority       ScanPriorityLevel
-	// logicalSubscription is set only on the initial split planning task.
+	// logicalSubscription is set on the first task when span splitting is enabled.
+	// It counts Regions and chooses internal spans before scheduling requests.
+	// Child tasks and Region retries leave it nil and use subscribedSpan directly.
 	logicalSubscription *logicalSubscription
 }
 
@@ -136,13 +138,17 @@ type subscriptionClient struct {
 	failureHandler *regionFailureHandler
 	// eventSink delivers region events and owns dynstream interaction.
 	eventSink *regionEventSink
-	// spanRegistry tracks subscribed spans and owns span-level background tasks.
+	// spanRegistry tracks spans that receive Region events and runs their
+	// background maintenance. A split subscription registers its children here.
 	spanRegistry *spanRegistry
 	// regionScheduler assigns locked region requests to per-store workers.
 	regionScheduler *regionRequestScheduler
 	// memoryQuota owns event-memory accounting and initial-scan admission.
 	memoryQuota *memoryQuotaController
-	// logicalSubscriptions keeps one owner per public ID from creation through drain.
+	// logicalSubscriptions maps each caller-assigned ID to its Subscribe call,
+	// whether it is still planning, using one span, or using internal child spans.
+	// Unsubscribe looks up this map; entries remain until all Region ranges are
+	// released, or are removed immediately if canceled before activation.
 	logicalSubscriptions sync.Map // SubscriptionID -> *logicalSubscription
 	splitConfig          config.PullerSplitConfig
 
@@ -227,11 +233,13 @@ func (s *subscriptionClient) updateMetrics(ctx context.Context) error {
 	}
 }
 
-// Subscribe the given table span.
-// NOTE: `span.TableID` must be set correctly.
-// It new a subscribedSpan and store it in `s.spanRegistry`,
-// and send a rangeTask to `s.rangeTaskCh`.
-// The rangeTask will be handled in `handleRangeTasks` goroutine.
+// Subscribe starts pulling events for a table key range from startTs. TableID
+// must be nonzero. The supplied subID identifies the subscription to Unsubscribe.
+//
+// With span splitting enabled, the queued task first counts Regions and decides
+// whether to create internal child spans. All children use the supplied consumer,
+// and advanceResolvedTs receives their minimum consumed progress. Without
+// splitting, the original span is registered immediately for the queued task.
 func (s *subscriptionClient) Subscribe(
 	subID SubscriptionID,
 	span heartbeatpb.TableSpan,
@@ -285,8 +293,9 @@ func (s *subscriptionClient) Subscribe(
 	}
 }
 
-// Unsubscribe the given table span. All covered regions will be deregistered asynchronously.
-// NOTE: `span.TableID` must be set correctly.
+// Unsubscribe cancels the Subscribe call identified by subID, including any
+// internal child spans. Active Region requests are deregistered asynchronously;
+// a subscription still planning its spans is canceled before requests are made.
 func (s *subscriptionClient) Unsubscribe(subID SubscriptionID) {
 	value, ok := s.logicalSubscriptions.Load(subID)
 	if !ok {
@@ -357,6 +366,9 @@ func (s *subscriptionClient) onTableDrained(rt *subscribedSpan) {
 	}
 }
 
+// removeLogicalSubscription removes the original span's caller-assigned ID.
+// Checking the span as well as the ID keeps delayed cleanup from removing a
+// different Subscribe call that has since registered the same ID.
 func (s *subscriptionClient) removeLogicalSubscription(span *subscribedSpan) {
 	if value, ok := s.logicalSubscriptions.Load(span.subID); ok && value.(*logicalSubscription).span == span {
 		s.logicalSubscriptions.CompareAndDelete(span.subID, value)
@@ -398,6 +410,8 @@ func (s *subscriptionClient) divideSpanAndScheduleRegionRequests(
 			EndKey:     regionMeta.EndKey,
 			KeyspaceID: subscribedSpan.span.KeyspaceID,
 		}
+		// PD uses an empty EndKey for an unbounded Region. Normalize it to
+		// the table span representation before intersecting the two ranges.
 		regionSpan = common.HackTableSpan(regionSpan)
 		intersectSpan := common.GetIntersectSpan(subscribedSpan.span, regionSpan)
 		if common.IsEmptySpan(intersectSpan) {
@@ -411,15 +425,21 @@ func (s *subscriptionClient) divideSpanAndScheduleRegionRequests(
 	})
 }
 
-// forEachRegion walks only a contiguous cover of span. Both initial split
-// planning and ordinary subscription/retry requests use the same discovery.
+// forEachRegion calls visit for the Regions covering span, in key order. It
+// loads metadata in batches and retries gaps before visiting later ranges, so
+// the callbacks cover a continuous range from span.StartKey to span.EndKey.
+// Split planning uses visit to count Regions and record boundaries; subscription
+// and retry tasks use it to schedule Region requests. Cancellation of
+// subscribedSpan stops the walk and returns nil; context cancellation returns
+// the context error.
 func (s *subscriptionClient) forEachRegion(
 	ctx context.Context,
 	span heartbeatpb.TableSpan,
 	subscribedSpan *subscribedSpan,
 	visit func(*metapb.Region),
 ) error {
-	// Limit the number of regions loaded at a time to make the load more stable.
+	// Bound the metadata loaded per request, even for subscriptions that cover
+	// millions of Regions.
 	limit := 1024
 	nextSpan := span
 	backoffBeforeLoad := false
@@ -476,8 +496,8 @@ func (s *subscriptionClient) forEachRegion(
 			visit(regionMeta)
 
 			nextSpan.StartKey = regionMeta.EndKey
-			// If the nextSpan.StartKey is larger than the subscribedSpan.span.EndKey,
-			// it means all span of the subscribedSpan have been requested. So we return.
+			// The last Region may extend past the requested range. Once its end
+			// reaches span.EndKey, the full range has been visited.
 			if common.EndCompare(nextSpan.StartKey, span.EndKey) >= 0 {
 				return nil
 			}

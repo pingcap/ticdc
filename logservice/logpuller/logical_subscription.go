@@ -23,16 +23,32 @@ import (
 	"go.uber.org/zap"
 )
 
-// logicalSubscription owns one public ID throughout planning, activation and drain.
-// Planning selects either the original span or a fixed set of internal spans;
-// cancellation always uses this same owner.
+// logicalSubscription represents one Subscribe call: a table key range, its
+// caller-assigned subscription ID, and the callbacks that receive its events
+// and resolved timestamps. Unsubscribe uses this ID throughout the subscription.
+//
+// When span splitting is enabled, the initial Region count determines whether
+// the range is pulled as one subscribedSpan or as several internal child spans.
+// This decision and the child boundaries stay fixed for this subscription.
+// A splitSubscription forwards child events to the original callbacks and
+// combines their resolved timestamps into progress for the full range.
 type logicalSubscription struct {
-	mu     sync.Mutex
-	span   *subscribedSpan
+	// mu protects active and split, and serializes activation with cancellation
+	// so a canceled subscription cannot register new spans or event paths.
+	mu sync.Mutex
+	// span holds the original range, ID, callbacks, and cancellation flag. It
+	// handles Region events directly only when the subscription is not split.
+	span *subscribedSpan
+	// active is true once the original span or all child spans are registered
+	// with spanRegistry and the event sink, ready to receive Region events.
 	active bool
-	split  *splitSubscription
+	// split is set during activation if the original range is divided into children.
+	split *splitSubscription
 }
 
+// run counts the Regions covering the original range, activates the selected
+// spans, and schedules their Region requests. It runs once when splitting is
+// enabled; later Region retries use the boundaries chosen here.
 func (s *logicalSubscription) run(ctx context.Context, client *subscriptionClient) error {
 	plan := spanSplitPlan{
 		span:     s.span.span,
@@ -63,6 +79,10 @@ func (s *logicalSubscription) run(ctx context.Context, client *subscriptionClien
 	return nil
 }
 
+// activate registers the spans that will pull Region events. A single span
+// keeps the caller's ID; multiple spans each receive a new internal ID while
+// the caller's ID continues to identify this logicalSubscription.
+// It returns no spans if Unsubscribe has already canceled the subscription.
 func (s *logicalSubscription) activate(client *subscriptionClient, spans []heartbeatpb.TableSpan) []*subscribedSpan {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -82,6 +102,10 @@ func (s *logicalSubscription) activate(client *subscriptionClient, spans []heart
 	return subscriptions
 }
 
+// stop cancels planning or stops every registered span. Before activation there
+// are no Region requests to release, so the subscription can be removed at once.
+// After activation, cleanup finishes when all registered Region ranges have
+// been released (onTableDrained), including those of any internal child spans.
 func (s *logicalSubscription) stop(client *subscriptionClient) {
 	s.mu.Lock()
 	if !s.active {

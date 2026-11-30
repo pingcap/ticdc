@@ -49,7 +49,9 @@ func TestSpanSplitPlan(t *testing.T) {
 			for i := 0; i < test.regions; i++ {
 				end := []byte{byte('c' + i)}
 				if i == test.regions-1 {
-					end = nil // The final Region extends beyond the subscribed range.
+					// An empty Region EndKey means no upper bound; the plan must
+					// clip it to the subscription's end key ("y").
+					end = nil
 				}
 				plan.addRegion(&metapb.Region{EndKey: end})
 			}
@@ -139,16 +141,18 @@ func TestSplitSubscriptionAcknowledgedProgress(t *testing.T) {
 	send(1, 30)
 	callbacks[1]()
 	require.Empty(t, published)
-	// The fast child can consume another batch while the slow child's first
-	// write is outstanding. Public progress still waits for the slow child.
+	// Child 1 has completed its batch at ts=30 and can process another batch.
+	// Child 0 still awaits its first completion callback, so the original
+	// subscription must not report a resolved timestamp yet.
 	send(1, 40)
 	callbacks[2]()
 	require.Empty(t, published)
 	callbacks[0]()
 	require.Equal(t, []uint64{20}, published)
 
-	// A retry hole must retain the child's old watermark until its replacement
-	// regions are initialized and advance again.
+	// Replace child 0's Region with two new Regions, as after a Region split.
+	// Its last reported resolved timestamp (20) must hold back the original
+	// subscription until both replacements initialize and report progress.
 	first := children[0]
 	first.rangeLock.UnlockRange(first.span.StartKey, first.span.EndKey, 1, 1)
 	left := first.rangeLock.LockRange(client.ctx, []byte("a"), []byte("g"), 3, 2)
@@ -165,7 +169,8 @@ func TestSplitSubscriptionAcknowledgedProgress(t *testing.T) {
 	}
 	require.Equal(t, []uint64{20, 35}, published)
 
-	// Delayed completion after unsubscribe cannot publish a new watermark.
+	// Complete an outstanding consumer batch after Unsubscribe. Its progress
+	// must be ignored because the original subscription has been canceled.
 	send(1, 50)
 	client.Unsubscribe(group.parent.subID)
 	callbacks[3]()
@@ -175,7 +180,9 @@ func TestSplitSubscriptionAcknowledgedProgress(t *testing.T) {
 func TestSplitSubscriptionConcurrentProgress(t *testing.T) {
 	var published []uint64
 	client, group := newSplitSubscriptionForTest(t, func(_ []common.RawKVEntry, done func()) bool {
-		done() // Inline acknowledgment must not deadlock with progress reporting.
+		// The consumer may complete a batch before returning. Reporting progress
+		// from that callback must not deadlock with the lock around consume.
+		done()
 		return true
 	}, func(ts uint64) { published = append(published, ts) })
 	children := group.prepare([]heartbeatpb.TableSpan{
@@ -257,7 +264,8 @@ func TestSplitSubscriptionIndependentPaths(t *testing.T) {
 	require.Equal(t, uint64(2), fast.regionID)
 	fast.done()
 	push(1, 40)
-	fast = receive() // No acknowledgment has been given to the slow child.
+	// Child 1 must receive another batch while child 0 still awaits slow.done().
+	fast = receive()
 	require.Equal(t, uint64(2), fast.regionID)
 	fast.done()
 	select {

@@ -197,8 +197,9 @@ func TestSubscriptionConcurrentActivationAndCancel(t *testing.T) {
 				close(start)
 				wg.Wait()
 				require.True(t, parent.stopped.Load())
-				// A planning task retaining this owner must observe cancellation
-				// and cannot recreate the ordinary span or internal children.
+				// A queued planning task can still hold the logicalSubscription
+				// after Unsubscribe removes it from the map. Running that task
+				// must leave both the original span and child spans unregistered.
 				require.NoError(t, owner.run(client.ctx, client))
 				_, exists := client.logicalSubscriptions.Load(parent.subID)
 				require.False(t, exists)
