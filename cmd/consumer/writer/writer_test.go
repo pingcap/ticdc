@@ -509,7 +509,11 @@ func TestWriterAsyncWriteDDLWaitsForInFlightDML(t *testing.T) {
 	tAfterInfo := newTestTableInfo(1, "t", "id", "v", "c")
 	ddlEvent := newTestAlterDDL(tAfterInfo, 150, "alter table test.t add column c int")
 
-	var dmlFlushed atomic.Bool
+	var (
+		dmlFlushed            atomic.Bool
+		flushObservedAfterDML atomic.Bool
+		writeObservedAfterDML atomic.Bool
+	)
 	dml100.AddPostFlushFunc(func() { dmlFlushed.Store(true) })
 
 	ctrl := gomock.NewController(t)
@@ -520,19 +524,26 @@ func TestWriterAsyncWriteDDLWaitsForInFlightDML(t *testing.T) {
 	}).Times(1)
 	gomock.InOrder(
 		target.EXPECT().FlushDMLBeforeBlock(ddlEvent).DoAndReturn(func(*event.DDLEvent) error {
-			require.True(t, dmlFlushed.Load())
+			flushObservedAfterDML.Store(dmlFlushed.Load())
 			return nil
 		}).Times(1),
 		target.EXPECT().WriteBlockEvent(ddlEvent).DoAndReturn(func(*event.DDLEvent) error {
-			require.True(t, dmlFlushed.Load())
+			writeObservedAfterDML.Store(dmlFlushed.Load())
 			return nil
 		}).Times(1),
 	)
 
+	waiting := make(chan struct{}, 1)
 	w := &Writer{
 		target:    target,
 		mutations: make(map[mutationKey]bool),
 		ddlWrites: make(map[ddl.Key]bool),
+		onWait: func() {
+			select {
+			case waiting <- struct{}{}:
+			default:
+			}
+		},
 	}
 	w.AddDML(dml100)
 	require.NoError(t, w.Flush(t.Context()))
@@ -543,8 +554,15 @@ func TestWriterAsyncWriteDDLWaitsForInFlightDML(t *testing.T) {
 		ddlDone <- w.WriteDDL(t.Context(), ddlEvent)
 	}()
 
+	select {
+	case <-waiting:
+	case err := <-ddlDone:
+		t.Fatalf("expected WriteDDL to block on in-flight DML, got %v", err)
+	}
 	submitted.Load().PostFlush()
 	require.NoError(t, <-ddlDone)
+	require.True(t, flushObservedAfterDML.Load())
+	require.True(t, writeObservedAfterDML.Load())
 }
 
 func TestWriterAsyncSameTableSchemaBarrier(t *testing.T) {
@@ -555,7 +573,12 @@ func TestWriterAsyncSameTableSchemaBarrier(t *testing.T) {
 	t2A := newInsertDML(t2Info, 100, 1, 10)
 	t1V2 := newInsertDML(t1V2Info, 200, 2, 20, 30)
 
-	var t1V1Flushed, t2AFlushed atomic.Bool
+	var (
+		t1V1Flushed          atomic.Bool
+		t2AFlushed           atomic.Bool
+		t1V2SawOldFlushed    atomic.Bool
+		t1V2SawT2StillActive atomic.Bool
+	)
 	t1V1.AddPostFlushFunc(func() { t1V1Flushed.Store(true) })
 	t2A.AddPostFlushFunc(func() { t2AFlushed.Store(true) })
 
@@ -572,15 +595,22 @@ func TestWriterAsyncSameTableSchemaBarrier(t *testing.T) {
 		mu.Unlock()
 		if idx == 3 {
 			// t1(v2) must wait for t1(v1), while t2 may remain in-flight concurrently.
-			require.True(t, t1V1Flushed.Load())
-			require.False(t, t2AFlushed.Load())
+			t1V2SawOldFlushed.Store(t1V1Flushed.Load())
+			t1V2SawT2StillActive.Store(!t2AFlushed.Load())
 		}
 	}).Times(3)
 
+	waiting := make(chan struct{}, 1)
 	w := &Writer{
 		target:    target,
 		mutations: make(map[mutationKey]bool),
 		ddlWrites: make(map[ddl.Key]bool),
+		onWait: func() {
+			select {
+			case waiting <- struct{}{}:
+			default:
+			}
+		},
 	}
 	w.AddDML(t1V1)
 	w.AddDML(t2A)
@@ -594,6 +624,12 @@ func TestWriterAsyncSameTableSchemaBarrier(t *testing.T) {
 		flushDone <- w.Flush(t.Context())
 	}()
 
+	select {
+	case <-waiting:
+	case err := <-flushDone:
+		t.Fatalf("expected t1 schema change to block on prior in-flight schema, got %v", err)
+	}
+
 	mu.Lock()
 	firstT1 := submitted[0]
 	firstT2 := submitted[1]
@@ -601,6 +637,8 @@ func TestWriterAsyncSameTableSchemaBarrier(t *testing.T) {
 
 	firstT1.PostFlush()
 	require.NoError(t, <-flushDone)
+	require.True(t, t1V2SawOldFlushed.Load())
+	require.True(t, t1V2SawT2StillActive.Load())
 
 	mu.Lock()
 	secondT1 := submitted[2]
@@ -616,9 +654,17 @@ func TestWriterAsyncBackpressureAndOversizedProgress(t *testing.T) {
 	dml1.ApproximateSize = 150
 	dml2 := newInsertDML(tInfo, 200, 2, 20)
 	dml2.ApproximateSize = 50
+	dml3 := newInsertDML(tInfo, 300, 3, 30)
+	dml4 := newInsertDML(tInfo, 400, 4, 40)
 
-	var dml1Flushed atomic.Bool
+	var (
+		dml1Flushed      atomic.Bool
+		dml3Flushed      atomic.Bool
+		dml2SawDML1Flush atomic.Bool
+		dml4SawDML3Flush atomic.Bool
+	)
 	dml1.AddPostFlushFunc(func() { dml1Flushed.Store(true) })
+	dml3.AddPostFlushFunc(func() { dml3Flushed.Store(true) })
 
 	ctrl := gomock.NewController(t)
 	target := mock.NewMockSink(ctrl)
@@ -632,15 +678,25 @@ func TestWriterAsyncBackpressureAndOversizedProgress(t *testing.T) {
 		idx := len(submitted)
 		mu.Unlock()
 		if idx == 2 {
-			require.True(t, dml1Flushed.Load())
+			dml2SawDML1Flush.Store(dml1Flushed.Load())
 		}
-	}).Times(2)
+		if idx == 4 {
+			dml4SawDML3Flush.Store(dml3Flushed.Load())
+		}
+	}).Times(4)
 
+	waiting := make(chan struct{}, 1)
 	w := &Writer{
 		target:           target,
 		mutations:        make(map[mutationKey]bool),
 		ddlWrites:        make(map[ddl.Key]bool),
 		maxInFlightBytes: 100,
+		onWait: func() {
+			select {
+			case waiting <- struct{}{}:
+			default:
+			}
+		},
 	}
 
 	// An oversized transaction must proceed when no events are in-flight.
@@ -652,22 +708,61 @@ func TestWriterAsyncBackpressureAndOversizedProgress(t *testing.T) {
 	require.Equal(t, 1, inFlightEvents)
 	require.Equal(t, expectedBytes, inFlightBytes)
 
-	// Subsequent events block until in-flight bytes drop below the limit.
+	// Subsequent events block until in-flight bytes drop within budget.
 	w.AddDML(dml2)
 	flushDone := make(chan error, 1)
 	go func() {
 		flushDone <- w.Flush(t.Context())
 	}()
 
+	select {
+	case <-waiting:
+	case err := <-flushDone:
+		t.Fatalf("expected backpressure to block dml2, got %v", err)
+	}
+
 	mu.Lock()
 	first := submitted[0]
 	mu.Unlock()
 	first.PostFlush()
 	require.NoError(t, <-flushDone)
+	require.True(t, dml2SawDML1Flush.Load())
 
 	mu.Lock()
 	second := submitted[1]
 	mu.Unlock()
 	second.PostFlush()
+	require.NoError(t, w.Drain(t.Context()))
+
+	// Incoming DML size is included so partial budget cannot overshoot maxInFlightBytes.
+	dml3Bytes := dmlBytes(dml3)
+	dml4Bytes := dmlBytes(dml4)
+	w.maxInFlightBytes = dml3Bytes + dml4Bytes - 1
+	w.AddDML(dml3)
+	require.NoError(t, w.Flush(t.Context()))
+
+	w.AddDML(dml4)
+	flushDone = make(chan error, 1)
+	go func() {
+		flushDone <- w.Flush(t.Context())
+	}()
+
+	select {
+	case <-waiting:
+	case err := <-flushDone:
+		t.Fatalf("expected combined in-flight budget check to block dml4, got %v", err)
+	}
+
+	mu.Lock()
+	third := submitted[2]
+	mu.Unlock()
+	third.PostFlush()
+	require.NoError(t, <-flushDone)
+	require.True(t, dml4SawDML3Flush.Load())
+
+	mu.Lock()
+	fourth := submitted[3]
+	mu.Unlock()
+	fourth.PostFlush()
 	require.NoError(t, w.Drain(t.Context()))
 }

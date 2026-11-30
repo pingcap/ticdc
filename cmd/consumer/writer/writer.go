@@ -19,6 +19,7 @@ package writer
 import (
 	"context"
 	"encoding/binary"
+	"net/url"
 	"reflect"
 	"slices"
 	"sync"
@@ -61,6 +62,7 @@ type Writer struct {
 	writtenRows      atomic.Int64
 	droppedRows      int64
 	maxInFlightBytes int64
+	onWait           func()
 
 	mu             sync.Mutex
 	nextInFlightID uint64
@@ -92,6 +94,17 @@ type mutationKey struct {
 
 // New creates a writer targeting the configured downstream sink.
 func New(ctx context.Context, downstreamURI string, replicaConfig *config.ReplicaConfig) *Writer {
+	uri, err := url.Parse(downstreamURI)
+	if err != nil {
+		log.Panic("consumer downstream URI parsing failed", zap.Error(util.MaskSensitiveDataInURLError(err)))
+	}
+	scheme := config.GetScheme(uri)
+	switch scheme {
+	case config.MySQLScheme, config.MySQLSSLScheme, config.TiDBScheme, config.TiDBSSLScheme, config.BlackHoleScheme:
+	default:
+		log.Panic("consumer downstream scheme is unsupported", zap.String("scheme", scheme))
+	}
+
 	changefeedID := common.NewChangeFeedIDWithName("consumer", common.DefaultKeyspaceName)
 	target, err := sink.New(ctx, &config.ChangefeedConfig{
 		ChangefeedID:           changefeedID,
@@ -396,11 +409,12 @@ func (w *Writer) submitPendingDML(ctx context.Context) error {
 
 func (w *Writer) submitDML(ctx context.Context, dml *event.DMLEvent) error {
 	limit := w.inFlightLimit()
+	incomingBytes := dmlBytes(dml)
 	if err := w.waitUntil(ctx, func() bool {
 		table := w.inFlightTables[dml.PhysicalTableID]
 		schemaReady := table == nil || sameTableSchema(table.schema, dml.TableInfo)
 		// Allow one event when empty so a large transaction never deadlocks.
-		capacityReady := len(w.inFlight) == 0 || w.inFlightBytes < limit
+		capacityReady := len(w.inFlight) == 0 || w.inFlightBytes+incomingBytes <= limit
 		return schemaReady && capacityReady
 	}); err != nil {
 		return err
@@ -485,6 +499,9 @@ func (w *Writer) waitUntil(ctx context.Context, ready func() bool) error {
 	}
 	waitCh := w.waitCh
 	w.mu.Unlock()
+	if w.onWait != nil {
+		w.onWait()
+	}
 
 	waitStart := time.Now()
 	ticker := time.NewTicker(slowFlushLogInterval)
@@ -565,7 +582,10 @@ func (w *Writer) advanceCheckpoint() {
 
 	previous := w.checkpoint
 	w.checkpoint = max(w.checkpoint, through)
-	if w.checkpoint > previous && w.target != nil {
+	if w.checkpoint <= previous {
+		return
+	}
+	if w.target != nil {
 		w.target.AddCheckpointTs(w.checkpoint)
 	}
 

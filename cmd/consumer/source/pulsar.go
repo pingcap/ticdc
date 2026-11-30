@@ -60,6 +60,8 @@ func newPulsarReader(opts Options) *pulsarReader {
 		log.Panic("pulsar TLS certificate and key must be configured together")
 	}
 
+	authentication, useTLS := pulsarAuthentication(query, pulsarConfig)
+
 	brokerScheme := upstreamURI.Scheme
 	switch brokerScheme {
 	case config.PulsarHTTPScheme:
@@ -67,7 +69,7 @@ func newPulsarReader(opts Options) *pulsarReader {
 	case config.PulsarHTTPSScheme:
 		brokerScheme = "https"
 	}
-	if cmp.Or(tlsTrustCerts, tlsCert, tlsKey) != "" {
+	if useTLS || cmp.Or(tlsTrustCerts, tlsCert, tlsKey) != "" {
 		switch brokerScheme {
 		case config.PulsarScheme:
 			brokerScheme = config.PulsarSSLScheme
@@ -80,7 +82,7 @@ func newPulsarReader(opts Options) *pulsarReader {
 		URL:                   brokerScheme + "://" + upstreamURI.Host,
 		ConnectionTimeout:     5 * time.Second,
 		OperationTimeout:      5 * time.Second,
-		Authentication:        pulsarAuthentication(query, pulsarConfig),
+		Authentication:        authentication,
 		TLSValidateHostname:   true,
 		TLSTrustCertsFilePath: tlsTrustCerts,
 		TLSCertificateFile:    tlsCert,
@@ -183,7 +185,7 @@ func (c *pulsarReader) Close() {
 	c.client.Close()
 }
 
-func pulsarAuthentication(query url.Values, pulsarConfig config.PulsarConfig) pulsar.Authentication {
+func pulsarAuthentication(query url.Values, pulsarConfig config.PulsarConfig) (pulsar.Authentication, bool) {
 	oauth2 := config.OAuth2{}
 	if pulsarConfig.OAuth2 != nil {
 		oauth2 = *pulsarConfig.OAuth2
@@ -243,9 +245,9 @@ func pulsarAuthentication(query url.Values, pulsarConfig config.PulsarConfig) pu
 		authCfg.OAuth2 = &oauth2
 	}
 
-	_, authentication, err := pulsarutil.SetupAuthentication(&authCfg)
+	useTLS, authentication, err := pulsarutil.SetupAuthentication(&authCfg)
 	if err != nil {
 		log.Panic("pulsar authentication initialization failed", zap.Error(err))
 	}
-	return authentication
+	return authentication, useTLS
 }
