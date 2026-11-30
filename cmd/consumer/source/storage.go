@@ -32,8 +32,10 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/credentials/stscreds"
 	"github.com/aws/aws-sdk-go-v2/feature/s3/manager"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/sts"
 	"github.com/pingcap/log"
 	"github.com/pingcap/ticdc/downstreamadapter/sink/helper"
 	"github.com/pingcap/ticdc/pkg/cloudstorage"
@@ -42,6 +44,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/config"
 	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/util"
+	"github.com/pingcap/tidb/pkg/objstore"
 	"github.com/pingcap/tidb/pkg/objstore/storeapi"
 	"go.uber.org/zap"
 )
@@ -53,27 +56,34 @@ const (
 	defaultS3Region       = "us-east-1"
 )
 
+// storageMetadata decodes the root cloud-storage metadata checkpoint file.
 type storageMetadata struct {
 	CheckpointTs uint64 `json:"checkpoint-ts"`
 }
 
+// storageIndexRange bounds new contiguous DML file indices to read for a key.
 type storageIndexRange struct {
 	start uint64
 	end   uint64
 }
 
+// storageRange represents a pending sequential cursor over DML files under key.
 type storageRange struct {
 	key   cloudstorage.DMLPathKey
 	index cloudstorage.FileIndex
 	end   uint64 // The pending range is expanded one file at a time.
 }
+
+// storageTableKey identifies one physical table/partition for synthetic TableID allocation.
 type storageTableKey struct {
 	schema    string
 	table     string
 	partition int64
 }
 
+// storageReader incrementally scans cloud-storage schema and DML index files.
 type storageReader struct {
+	// tableIDs assigns stable synthetic TableIDs per (schema, table, partition).
 	tableIDs         map[storageTableKey]int64
 	nextTableID      int64
 	storage          storeapi.Storage
@@ -82,17 +92,21 @@ type storageReader struct {
 	fileIndexWidth   int
 	sourceCheckpoint uint64
 	watermark        uint64
-	schemas          map[cloudstorage.SchemaPathKey]*cloudstorage.SchemaFile
-	pathTableKeys    map[string]string
-	fileIndices      map[cloudstorage.DMLPathKey]map[cloudstorage.FileIndexKey]uint64
-	ddlWatermarks    map[string]uint64
-	mu               sync.Mutex
-	ranges           []storageRange
-	scanned          bool
+	// schemas caches loaded SchemaFile entries until retired past ddlWatermarks.
+	schemas map[cloudstorage.SchemaPathKey]*cloudstorage.SchemaFile
+	// pathTableKeys maps filesystem-sanitized path keys back to quoted table names.
+	pathTableKeys map[string]string
+	// fileIndices tracks the highest dispatched file index per path and dispatcher.
+	fileIndices map[cloudstorage.DMLPathKey]map[cloudstorage.FileIndexKey]uint64
+	// mu guards ddlWatermarks updated concurrently by conductor via MarkProcessed.
+	ddlWatermarks map[string]uint64
+	mu            sync.Mutex
+	ranges        []storageRange
+	scanned       bool
 	// dispatchedFiles counts DML files read since the last completed scan was reported.
 	dispatchedFiles uint64
+	scanDuration    time.Duration
 	// Listing a directory needs a client that returns common prefixes.
-	scheme     string
 	bucket     string
 	bucketPath string
 	localPath  string
@@ -113,7 +127,6 @@ func newStorageReader(ctx context.Context, opts Options) *storageReader {
 		dateSeparator:  util.GetOrZero(replicaConfig.Sink.DateSeparator),
 		fileExtension:  helper.GetFileExtension(opts.CodecConfig.Protocol),
 		fileIndexWidth: util.GetOrZero(replicaConfig.Sink.FileIndexWidth),
-		scheme:         opts.UpstreamURI.Scheme,
 		schemas:        make(map[cloudstorage.SchemaPathKey]*cloudstorage.SchemaFile),
 		pathTableKeys:  make(map[string]string),
 		fileIndices:    make(map[cloudstorage.DMLPathKey]map[cloudstorage.FileIndexKey]uint64),
@@ -121,7 +134,7 @@ func newStorageReader(ctx context.Context, opts Options) *storageReader {
 		tableIDs:       make(map[storageTableKey]int64),
 	}
 
-	switch reader.scheme {
+	switch opts.UpstreamURI.Scheme {
 	case "file", "local":
 		reader.localPath = opts.UpstreamURI.Path
 	case "s3", "ks3", "oss":
@@ -130,7 +143,7 @@ func newStorageReader(ctx context.Context, opts Options) *storageReader {
 		reader.s3Client = newS3Client(ctx, opts.UpstreamURI)
 	case config.GCSScheme, config.GSScheme, config.AzblobScheme, config.AzureScheme:
 	default:
-		log.Panic("storage consumer does not support the storage schema", zap.String("scheme", reader.scheme))
+		log.Panic("storage consumer does not support the storage schema", zap.String("scheme", opts.UpstreamURI.Scheme))
 	}
 	return reader
 }
@@ -168,13 +181,14 @@ func (c *storageReader) scanFiles(ctx context.Context) (map[cloudstorage.DMLPath
 
 	files := make(map[cloudstorage.DMLPathKey]map[cloudstorage.FileIndexKey]storageIndexRange)
 
-	var err error
 	if c.localPath != "" || c.s3Client != nil {
-		err = c.discoverDir(ctx, "", 0, files)
-	} else {
-		err = c.walkStorage(ctx, files)
+		if err := c.discoverDir(ctx, "", 0, files); err != nil {
+			return nil, err
+		}
+		return files, nil
 	}
-	if err != nil {
+
+	if err := c.walkStorage(ctx, files); err != nil {
 		return nil, err
 	}
 
@@ -199,8 +213,11 @@ func (c *storageReader) walkStorage(
 				files[cloudstorage.NewSchemaFileDMLPathKey(key)] = nil
 			}
 		case strings.HasSuffix(normalized, ".index"):
-			if _, err := c.addIndex(ctx, normalized, files); err != nil {
-				return err
+			var key cloudstorage.DMLPathKey
+			if key.ParseIndexFilePath(c.dateSeparator, normalized) == nil {
+				if err := c.addIndex(ctx, key, normalized, files); err != nil {
+					return err
+				}
 			}
 		}
 
@@ -249,13 +266,14 @@ func (c *storageReader) discoverDir(
 		if len(indices) > 0 {
 			matched := false
 			for _, indexPath := range indices {
-				ok, err := c.addIndex(ctx, indexPath, files)
-				if err != nil {
-					return err
+				var key cloudstorage.DMLPathKey
+				if key.ParseIndexFilePath(c.dateSeparator, indexPath) != nil {
+					continue
 				}
 
-				if ok {
-					matched = true
+				matched = true
+				if err := c.addIndex(ctx, key, indexPath, files); err != nil {
+					return err
 				}
 			}
 
@@ -287,25 +305,18 @@ func (c *storageReader) discoverDir(
 }
 
 // addIndex records any new DML file range referenced by indexPath.
-// It reports whether indexPath matched a valid TiCDC DML index path (including
-// versions skipped by checkpoint or watermark) so discoverDir can stop descending.
 func (c *storageReader) addIndex(
-	ctx context.Context, indexPath string,
+	ctx context.Context, key cloudstorage.DMLPathKey, indexPath string,
 	files map[cloudstorage.DMLPathKey]map[cloudstorage.FileIndexKey]storageIndexRange,
-) (bool, error) {
-	var key cloudstorage.DMLPathKey
-	if err := key.ParseIndexFilePath(c.dateSeparator, indexPath); err != nil {
-		return false, nil
-	}
-
+) error {
 	if (c.sourceCheckpoint > 0 && key.TableVersion > c.sourceCheckpoint) ||
 		key.TableVersion < c.schemaWatermark(key.SchemaPathKey, c.schemas[key.SchemaPathKey]) {
-		return true, nil
+		return nil
 	}
 
 	index, err := c.readIndex(ctx, indexPath)
 	if err != nil {
-		return false, err
+		return err
 	}
 
 	indices := c.fileIndices[key]
@@ -327,7 +338,7 @@ func (c *storageReader) addIndex(
 		}
 	}
 
-	return true, nil
+	return nil
 }
 
 // listEntries returns the immediate child directories and files of dir.
@@ -346,9 +357,9 @@ func (c *storageReader) listEntries(ctx context.Context, dir string) ([]string, 
 		for _, entry := range entries {
 			if entry.IsDir() {
 				dirs = append(dirs, entry.Name())
-			} else {
-				files = append(files, entry.Name())
+				continue
 			}
+			files = append(files, entry.Name())
 		}
 
 		slices.Sort(dirs)
@@ -411,7 +422,12 @@ func (c *storageReader) readIndex(ctx context.Context, path string) (cloudstorag
 	if err != nil {
 		return cloudstorage.FileIndex{}, err
 	}
-	return cloudstorage.ParseFileIndexFromFileName(strings.TrimSuffix(string(data), "\n"), c.fileExtension)
+	index, err := cloudstorage.ParseFileIndexFromFileName(strings.TrimSuffix(string(data), "\n"), c.fileExtension)
+	if err != nil {
+		log.Error("parse storage index file failed", zap.String("path", path), zap.Error(err))
+		return cloudstorage.FileIndex{}, err
+	}
+	return index, nil
 }
 
 func (c *storageReader) readSchema(ctx context.Context, path string) (cloudstorage.SchemaPathKey, bool, error) {
@@ -434,7 +450,11 @@ func (c *storageReader) readSchema(ctx context.Context, path string) (cloudstora
 		return key, false, errors.WrapError(errors.ErrCodecDecode, err)
 	}
 
-	checksumText := strings.TrimSuffix(path[strings.LastIndex(path, "_")+1:], ".json")
+	_, checksumText, found := strings.CutLast(path, "_")
+	if !found {
+		return key, false, errors.ErrStorageSinkInvalidFileName.FastGen("Storage schema file name does not contain a checksum")
+	}
+	checksumText = strings.TrimSuffix(checksumText, ".json")
 	checksum, err := strconv.ParseUint(checksumText, 10, 32)
 	if err != nil {
 		return key, false, errors.WrapError(errors.ErrStorageSinkInvalidFileName, err)
@@ -467,6 +487,12 @@ func (c *storageReader) Read(ctx context.Context) ([]*Payload, error) {
 			if c.scanned && c.sourceCheckpoint > c.watermark {
 				c.watermark = c.sourceCheckpoint
 				// The metadata checkpoint covers every file in the completed scan.
+				log.Info("storage scan done",
+					zap.Uint64("checkpointTs", c.sourceCheckpoint),
+					zap.Uint64("files", c.dispatchedFiles),
+					zap.Int("tables", len(c.schemas)),
+					zap.Duration("duration", c.scanDuration))
+				c.dispatchedFiles = 0
 				return []*Payload{{Watermark: c.sourceCheckpoint}}, nil
 			}
 			if c.scanned {
@@ -481,22 +507,22 @@ func (c *storageReader) Read(ctx context.Context) ([]*Payload, error) {
 			if err := c.scanInputs(ctx); err != nil {
 				return nil, err
 			}
-			duration := time.Since(start)
-
-			if len(c.ranges) == 0 && c.sourceCheckpoint > c.watermark {
-				c.watermark = c.sourceCheckpoint
-				log.Info("storage scan done",
-					zap.Uint64("checkpointTs", c.sourceCheckpoint),
-					zap.Uint64("files", c.dispatchedFiles),
-					zap.Int("tables", len(c.schemas)),
-					zap.Duration("duration", duration))
-				c.dispatchedFiles = 0
-				return []*Payload{{Watermark: c.sourceCheckpoint}}, nil
-			}
+			c.scanDuration = time.Since(start)
 			continue
 		}
 		item := c.ranges[0]
 		key := item.key
+		// Ranges are sorted by TableVersion ascending, and every row or DDL under
+		// a schema version has CommitTs >= TableVersion. Once every lower-version
+		// range has been dispatched, advancing the watermark up to
+		// min(key.TableVersion-1, c.sourceCheckpoint) lets the writer flush
+		// earlier versions before the full scan finishes.
+		if c.sourceCheckpoint > 0 && key.TableVersion > 0 {
+			if candidate := min(key.TableVersion-1, c.sourceCheckpoint); candidate > c.watermark {
+				c.watermark = candidate
+				return []*Payload{{Watermark: candidate}}, nil
+			}
+		}
 		schema := c.schemas[key.SchemaPathKey]
 		ddlWatermark := c.schemaWatermark(key.SchemaPathKey, schema)
 
@@ -506,6 +532,9 @@ func (c *storageReader) Read(ctx context.Context) ([]*Payload, error) {
 		default:
 			c.ranges[0] = storageRange{}
 			c.ranges = c.ranges[1:]
+			if len(c.ranges) == 0 {
+				c.ranges = nil
+			}
 			c.dispatchedFiles++
 		}
 
@@ -657,15 +686,28 @@ func (c *storageReader) Close() {
 }
 
 func newS3Client(ctx context.Context, uri *url.URL) *s3.Client {
-	values := uri.Query()
-	region := cmp.Or(values.Get("s3.region"), values.Get("region"))
+	backend, err := objstore.ParseBackend(uri.String(), nil)
+	if err != nil {
+		log.Panic("storage client initialization failed", zap.String("uri", util.MaskSensitiveDataInURIForError(uri.String())))
+	}
+
+	s3Backend := backend.GetS3()
+	if s3Backend == nil {
+		log.Panic("storage client initialization failed", zap.String("uri", util.MaskSensitiveDataInURIForError(uri.String())))
+	}
+
+	region := s3Backend.GetRegion()
 	cfgOpts := []func(*awsconfig.LoadOptions) error{
 		awsconfig.WithRegion(cmp.Or(region, defaultS3Region)),
 	}
-	accessKey := values.Get("access-key")
-	secretKey := values.Get("secret-access-key")
-	sessionToken := values.Get("session-token")
-	if cmp.Or(accessKey, secretKey, sessionToken) != "" {
+	profile := s3Backend.GetProfile()
+	if profile != "" {
+		cfgOpts = append(cfgOpts, awsconfig.WithSharedConfigProfile(profile))
+	}
+	accessKey := s3Backend.GetAccessKey()
+	secretKey := s3Backend.GetSecretAccessKey()
+	sessionToken := s3Backend.GetSessionToken()
+	if profile == "" && cmp.Or(accessKey, secretKey, sessionToken) != "" {
 		cfgOpts = append(cfgOpts, awsconfig.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(
 			accessKey,
 			secretKey,
@@ -678,11 +720,27 @@ func newS3Client(ctx context.Context, uri *url.URL) *s3.Client {
 		log.Panic("storage client initialization failed", zap.Error(err))
 	}
 
+	if roleARN := s3Backend.GetRoleArn(); roleARN != "" {
+		// Create STS client before overriding cfg.Credentials with the assumed-role provider.
+		stsClient := sts.NewFromConfig(cfg)
+		var assumeOpts []func(*stscreds.AssumeRoleOptions)
+		if externalID := s3Backend.GetExternalId(); externalID != "" {
+			assumeOpts = append(assumeOpts, func(o *stscreds.AssumeRoleOptions) {
+				o.ExternalID = aws.String(externalID)
+			})
+		}
+		cfg.Credentials = aws.NewCredentialsCache(stscreds.NewAssumeRoleProvider(stsClient, roleARN, assumeOpts...))
+	}
+
 	var options []func(*s3.Options)
-	endpoint := cmp.Or(values.Get("s3.endpoint"), values.Get("endpoint"))
+	endpoint := s3Backend.GetEndpoint()
 	if endpoint != "" {
 		options = append(options, func(o *s3.Options) {
 			o.BaseEndpoint = aws.String(endpoint)
+		})
+	}
+	if endpoint != "" || s3Backend.GetForcePathStyle() {
+		options = append(options, func(o *s3.Options) {
 			o.UsePathStyle = true
 		})
 	}
@@ -690,14 +748,19 @@ func newS3Client(ctx context.Context, uri *url.URL) *s3.Client {
 	client := s3.NewFromConfig(cfg, options...)
 
 	// Only an AWS bucket served without an endpoint needs region detection.
-	provider := cmp.Or(values.Get("s3.provider"), values.Get("provider"))
-	if region != "" || (provider != "aws" && (provider != "" || endpoint != "")) {
+	provider := s3Backend.GetProvider()
+	if region != "" || endpoint != "" || (provider != "" && !strings.EqualFold(provider, "aws")) {
 		return client
 	}
 
-	detected, err := manager.GetBucketRegion(ctx, client, uri.Host)
+	bucket := cmp.Or(s3Backend.GetBucket(), uri.Host)
+	detected, err := manager.GetBucketRegion(ctx, client, bucket, func(o *s3.Options) {
+		if cred := client.Options().Credentials; cred != nil {
+			o.Credentials = cred
+		}
+	})
 	if err != nil {
-		log.Panic("detect Storage bucket region failed", zap.String("bucket", uri.Host), zap.Error(err))
+		log.Panic("detect storage bucket region failed", zap.String("bucket", bucket), zap.Error(err))
 	}
 
 	if detected == "" || detected == cfg.Region {

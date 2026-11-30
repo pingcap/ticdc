@@ -103,6 +103,11 @@ func (d *txnDecoder) HasNext() (common.MessageType, bool) {
 	return d.msg.messageType(), true
 }
 
+// NextDMLMessage implements the Decoder interface.
+func (d *txnDecoder) NextDMLMessage() *common.DMLMessage {
+	return common.NewDMLMessage(d.NextDMLEvent())
+}
+
 func (d *txnDecoder) NextDMLEvent() *commonEvent.DMLEvent {
 	if d.msg == nil || d.msg.messageType() != common.MessageTypeRow {
 		messageType := common.MessageTypeUnknown

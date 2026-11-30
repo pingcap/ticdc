@@ -57,6 +57,10 @@ func (d *dmlMessageDecoderStub) NextDMLEvent() *commonEvent.DMLEvent {
 	return message.ToDMLEvent()
 }
 
+func (d *dmlMessageDecoderStub) NextDMLMessage() *codeccommon.DMLMessage {
+	return codeccommon.NewDMLMessage(d.NextDMLEvent())
+}
+
 func (d *dmlMessageDecoderStub) NextDDLEvent() *commonEvent.DDLEvent { return nil }
 
 func newTestDMLMessage(commitTs uint64) *DMLMessage {

@@ -110,3 +110,53 @@ func TestReleaseBefore(t *testing.T) {
 	require.Equal(t, uint64(100), version)
 	require.Same(t, oldT1, info)
 }
+
+func TestReadWriteAtWithMeta(t *testing.T) {
+	provider := NewTableInfoProvider()
+	oldT1 := commonType.WrapTableInfo("test", &timodel.TableInfo{ID: 1, Name: ast.NewCIStr("t1")})
+	newT1 := commonType.WrapTableInfo("test", &timodel.TableInfo{ID: 1, Name: ast.NewCIStr("t1")})
+
+	v, cached, meta := provider.ReadAtWithMeta("test", "t1", 100)
+	require.Zero(t, v)
+	require.Nil(t, cached)
+	require.Nil(t, meta)
+
+	provider.WriteWithMeta("test", "t1", 0, oldT1, "v0")
+	v, cached, meta = provider.ReadAtWithMeta("test", "t1", 150)
+	require.Zero(t, v)
+	require.Same(t, oldT1, cached)
+	require.Equal(t, "v0", meta)
+
+	// New layout stored at commitTs preserves the earlier entry for lagging reads.
+	provider.WriteWithMeta("test", "t1", 210, newT1, "v210")
+	v, cached, meta = provider.ReadAtWithMeta("test", "t1", 150)
+	require.Zero(t, v)
+	require.Same(t, oldT1, cached)
+	require.Equal(t, "v0", meta)
+
+	v, cached, meta = provider.ReadAtWithMeta("test", "t1", 215)
+	require.Equal(t, uint64(210), v)
+	require.Same(t, newT1, cached)
+	require.Equal(t, "v210", meta)
+
+	// AddDDL creates an empty boundary clearing metadata past that ts.
+	provider.AddDDL("test", "t1", 300)
+	v, cached, meta = provider.ReadAtWithMeta("test", "t1", 310)
+	require.Equal(t, uint64(300), v)
+	require.Nil(t, cached)
+	require.Nil(t, meta)
+
+	// InvalidateAll creates a global boundary clearing metadata past that ts.
+	provider.InvalidateAll(400)
+	v, cached, meta = provider.ReadAtWithMeta("test", "t1", 410)
+	require.Equal(t, uint64(400), v)
+	require.Nil(t, cached)
+	require.Nil(t, meta)
+
+	// ReleaseBefore reclaims superseded metadata while keeping latest boundary.
+	provider.ReleaseBefore(350)
+	v, cached, meta = provider.ReadAtWithMeta("test", "t1", 410)
+	require.Equal(t, uint64(400), v)
+	require.Nil(t, cached)
+	require.Nil(t, meta)
+}

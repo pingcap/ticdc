@@ -291,6 +291,11 @@ func (d *decoder) assembleHandleKeyOnlyDMLEvent(
 	return d.canalJSONMessage2DMLEvent(result, false)
 }
 
+// NextDMLMessage implements the Decoder interface.
+func (d *decoder) NextDMLMessage() *common.DMLMessage {
+	return common.NewDMLMessage(d.NextDMLEvent())
+}
+
 // NextDMLEvent implements the Decoder interface
 // `HasNext` should be called before this.
 func (d *decoder) NextDMLEvent() *commonEvent.DMLEvent {

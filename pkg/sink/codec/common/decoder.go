@@ -36,6 +36,10 @@ type Decoder interface {
 	// NextDMLEvent returns the next DML event if exists
 	NextDMLEvent() *commonEvent.DMLEvent
 
+	// NextDMLMessage returns the next DML event wrapped as a message.
+	// It is kept for the old consumers and removed together with them.
+	NextDMLMessage() *DMLMessage
+
 	// NextDDLEvent returns the next DDL event if exists
 	NextDDLEvent() *commonEvent.DDLEvent
 }

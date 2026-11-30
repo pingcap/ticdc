@@ -27,8 +27,11 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/golang/mock/gomock"
 	"github.com/jarcoal/httpmock"
+	"github.com/pingcap/ticdc/cmd/consumer/ddl"
 	"github.com/pingcap/ticdc/cmd/consumer/source"
+	sourcemock "github.com/pingcap/ticdc/cmd/consumer/source/mock"
 	"github.com/pingcap/ticdc/downstreamadapter/sink/columnselector"
 	"github.com/pingcap/ticdc/pkg/cloudstorage"
 	commonType "github.com/pingcap/ticdc/pkg/common"
@@ -39,8 +42,66 @@ import (
 	"github.com/pingcap/ticdc/pkg/sink/codec/debezium"
 	"github.com/pingcap/ticdc/pkg/sink/codec/schemamanager"
 	"github.com/pingcap/ticdc/pkg/sink/codec/simple"
+	"github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
+	"github.com/pingcap/tidb/pkg/types"
+	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/stretchr/testify/require"
 )
+
+func newTestTableInfo(id int64, name string, updateTS uint64, colNames ...string) *commonType.TableInfo {
+	cols := make([]*model.ColumnInfo, 0, len(colNames))
+	for i, colName := range colNames {
+		ft := types.NewFieldType(mysql.TypeLong)
+		if i == 0 {
+			ft.AddFlag(mysql.PriKeyFlag | mysql.NotNullFlag)
+		}
+		cols = append(cols, &model.ColumnInfo{
+			ID:        int64(i + 1),
+			Name:      ast.NewCIStr(colName),
+			Offset:    i,
+			FieldType: *ft,
+			State:     model.StatePublic,
+			Version:   model.CurrLatestColumnInfoVersion,
+		})
+	}
+	return commonType.WrapTableInfo("test", &model.TableInfo{
+		ID:         id,
+		Name:       ast.NewCIStr(name),
+		Charset:    "utf8mb4",
+		Collate:    "utf8mb4_bin",
+		PKIsHandle: true,
+		UpdateTS:   updateTS,
+		Columns:    cols,
+		State:      model.StatePublic,
+	})
+}
+
+func newInsertDML(info *commonType.TableInfo, commitTs uint64, vals ...int64) *event.DMLEvent {
+	chk := chunk.NewChunkWithCapacity(info.GetFieldSlice(), 1)
+	for i, val := range vals {
+		chk.AppendInt64(i, val)
+	}
+	dml := event.NewDMLEvent(commonType.DispatcherID{}, info.TableName.TableID, commitTs-10, commitTs, info)
+	dml.Rows = chk
+	dml.RowTypes = []commonType.RowType{commonType.RowTypeInsert}
+	dml.Length = 1
+	return dml
+}
+
+func waitReady(t *testing.T, f *Future, runDone chan error) {
+	t.Helper()
+	select {
+	case <-f.done:
+	case err := <-runDone:
+		runDone <- err
+		require.NoError(t, err, "decoder group exited before future became ready")
+		t.Fatal("decoder group exited before future became ready")
+	case <-t.Context().Done():
+		require.NoError(t, context.Cause(t.Context()))
+	}
+}
 
 func TestDecodeStorageCanalJSONSharesAlignedTableInfo(t *testing.T) {
 	cfg := common.NewConfig(config.ProtocolCanalJSON)
@@ -88,13 +149,21 @@ func TestDecodeStorageCanalJSONSharesAlignedTableInfo(t *testing.T) {
 }
 
 func TestDecodeGroupBroadcastDDLDedupBootstrapAndStaleSkip(t *testing.T) {
-	helper := event.NewEventTestHelper(t)
-	defer helper.Close()
-
-	ddlEvent := helper.DDL2Event("create table test.t1(id int primary key, v int)")
-	dmlEvent := helper.DML2Event("test", "t1", "insert into test.t1 values (1, 10)")
-	bootDDL := helper.DDL2Event("create table test.t2(id int primary key)")
-	bootDDL.TableInfo.UpdateTS = 150
+	t1Info := newTestTableInfo(1, "t1", 50, "id", "v")
+	ddlEvent := &event.DDLEvent{
+		FinishedTs: 100,
+		Type:       byte(model.ActionCreateTable),
+		SchemaName: "test",
+		TableName:  "t1",
+		Query:      "create table test.t1(id int primary key, v int)",
+		TableInfo:  t1Info,
+		BlockedTables: &event.InfluencedTables{
+			InfluenceType: event.InfluenceTypeNormal,
+			TableIDs:      []int64{t1Info.TableName.TableID},
+		},
+	}
+	dmlEvent := newInsertDML(t1Info, 200, 1, 10)
+	t2Info := newTestTableInfo(2, "t2", 150, "id")
 
 	cfg := common.NewConfig(config.ProtocolSimple)
 	enc, err := simple.NewEncoder(cfg, nil)
@@ -102,31 +171,22 @@ func TestDecodeGroupBroadcastDDLDedupBootstrapAndStaleSkip(t *testing.T) {
 
 	ddlMsg, err := enc.EncodeDDLEvent(ddlEvent)
 	require.NoError(t, err)
-	bootMsg, err := enc.EncodeDDLEvent(codec.NewBootstrapDDLEvent(bootDDL.TableInfo))
+	bootMsg, err := enc.EncodeDDLEvent(codec.NewBootstrapDDLEvent(t2Info))
 	require.NoError(t, err)
-
-	row, ok := dmlEvent.GetNextRow()
-	require.True(t, ok)
-	dmlEvent.TableInfo.UpdateTS = 50
-	require.NoError(t, enc.AppendRowChangedEvent(t.Context(), "topic", &event.RowEvent{
-		TableInfo:      dmlEvent.TableInfo,
-		CommitTs:       200,
-		Event:          row,
-		ColumnSelector: columnselector.NewDefaultColumnSelector(),
-		Callback:       func() {},
-	}))
-	dmlMsgs := enc.Build()
-	require.Len(t, dmlMsgs, 1)
+	dmlVal := encodeSimpleRow(t, enc, dmlEvent, 200)
 
 	schemas := common.NewTableInfoProvider()
-	newSimple := func() decoder {
-		raw, err := simple.NewDecoder(t.Context(), cfg, nil)
+	newSimple := func() common.EventDecoder {
+		raw, err := simple.NewDecoder(t.Context(), cfg, nil, nil)
 		require.NoError(t, err)
-		s := raw.(*simple.Decoder)
-		s.ShareTableInfo(schemas)
-		return decoder{EventDecoder: s, schema: s}
+		raw.ShareTableInfo(schemas)
+		return raw
 	}
-	group := &Group{codecConfig: cfg, schemas: schemas}
+	group := &Group{
+		codecConfig: cfg,
+		schemas:     schemas,
+		seenDDLs:    make(map[ddl.Key]struct{}),
+	}
 	dec0 := newSimple()
 	dec1 := newSimple()
 
@@ -142,16 +202,18 @@ func TestDecodeGroupBroadcastDDLDedupBootstrapAndStaleSkip(t *testing.T) {
 	require.Empty(t, f0.Events)
 	require.Equal(t, ddlEvent.GetCommitTs(), f0.Marker)
 
-	// Bootstrap updates shared schemas without emitting an event or setting Marker.
+	// Bootstrap updates shared schemas and forwards the Bootstrap event to conductor.
 	fBoot := &Future{Payload: &source.Payload{Partition: 1, Value: bootMsg.Value}}
 	require.NoError(t, group.decodeInput(t.Context(), dec1, fBoot))
-	require.Empty(t, fBoot.Events)
+	require.Len(t, fBoot.Events, 1)
+	bootEvent := fBoot.Events[0].(*event.DDLEvent)
+	require.True(t, bootEvent.IsBootstrap)
 	require.Zero(t, fBoot.Marker)
 	require.NotNil(t, schemas.Read("test", "t2", 150))
 
-	// Replayed DML with CommitTs <= ReleasedWatermark is skipped before caching.
+	// Replayed DML with CommitTs <= ReleasedWatermark is skipped without emitting Pending.
 	schemas.ReleaseBefore(200)
-	fStale := &Future{Payload: &source.Payload{Partition: 0, Value: dmlMsgs[0].Value}}
+	fStale := &Future{Payload: &source.Payload{Partition: 0, Value: dmlVal}}
 	require.NoError(t, group.decodeInput(t.Context(), dec0, fStale))
 	require.Empty(t, fStale.Events)
 	require.Empty(t, fStale.Pending)
@@ -198,13 +260,12 @@ func TestDecodeGroupConcurrentPoolPreservesOrderAndDynamicPartitions(t *testing.
 
 	for i, part := range partitions {
 		f := <-group.Output()
-		require.NoError(t, f.Ready(t.Context()))
+		waitReady(t, f, runDone)
 		require.Equal(t, part, f.Payload.Partition)
-		require.Len(t, f.Events, 2)
+		require.Len(t, f.Events, 1)
 		dml := f.Events[0].(*event.DMLEvent)
 		dml.PostFlush()
 		require.Equal(t, uint64(100+i), dml.CommitTs)
-		require.Nil(t, f.Events[1])
 	}
 
 	// 2. Storage group decodes across multiple concurrent decoders while preserving submission order.
@@ -251,14 +312,14 @@ func TestDecodeGroupConcurrentPoolPreservesOrderAndDynamicPartitions(t *testing.
 
 	for i := range 4 {
 		f := <-storageGroup.Output()
-		require.NoError(t, f.Ready(t.Context()))
+		waitReady(t, f, storageDone)
 		dml := f.Events[0].(*event.DMLEvent)
 		dml.PostFlush()
 		require.Equal(t, uint64(200+i), dml.CommitTs)
 	}
 }
 
-func TestDecodeGroupDebeziumAvroSharesSchemaManagerAndCloses(t *testing.T) {
+func TestDecodeGroupDebeziumAvroSharesSchemaManager(t *testing.T) {
 	const registryURL = "http://127.0.0.1:8081"
 
 	httpmock.Activate()
@@ -345,216 +406,73 @@ func TestDecodeGroupDebeziumAvroSharesSchemaManagerAndCloses(t *testing.T) {
 
 	for range payloads {
 		f := <-group.Output()
-		require.NoError(t, f.Ready(t.Context()))
-		require.Len(t, f.Events, 2)
+		waitReady(t, f, runDone)
+		require.Len(t, f.Events, 1)
 		resolved := f.Events[0].(*event.ResolvedEvent)
 		require.Equal(t, uint64(12345), resolved.ResolvedTs)
-		require.Nil(t, f.Events[1])
 	}
 	// Shared SchemaManager singleflights and caches lookup across all decoders.
 	require.Equal(t, int32(len(schemas)), lookupHits.Load())
 }
 
-func TestDecodeGroupSimpleCrossPartitionWakeupOutOfOrderAndOver128(t *testing.T) {
-	helper := event.NewEventTestHelper(t)
-	defer helper.Close()
-
-	bootDDL1 := helper.DDL2Event("create table test.t1(id int primary key, v int)")
-	dml1 := helper.DML2Event("test", "t1", "insert into test.t1 values (1, 10)")
-	bootDDL2 := helper.DDL2Event("create table test.t2(id int primary key, v int)")
-	dml2 := helper.DML2Event("test", "t2", "insert into test.t2 values (2, 20)")
-
-	bootDDL1.TableInfo.UpdateTS = 50
-	bootDDL2.TableInfo.UpdateTS = 60
-	dml1.TableInfo.UpdateTS = 50
-	dml2.TableInfo.UpdateTS = 60
-
-	cfg := common.NewConfig(config.ProtocolSimple)
-	enc, err := simple.NewEncoder(cfg, nil)
-	require.NoError(t, err)
-
-	bootMsg1, err := enc.EncodeDDLEvent(codec.NewBootstrapDDLEvent(bootDDL1.TableInfo))
-	require.NoError(t, err)
-	bootMsg2, err := enc.EncodeDDLEvent(codec.NewBootstrapDDLEvent(bootDDL2.TableInfo))
-	require.NoError(t, err)
-
-	row1, ok := dml1.GetNextRow()
+func encodeSimpleRow(t *testing.T, enc common.EventEncoder, dml *event.DMLEvent, commitTs uint64) []byte {
+	t.Helper()
+	row, ok := dml.GetNextRow()
 	require.True(t, ok)
 	require.NoError(t, enc.AppendRowChangedEvent(t.Context(), "topic", &event.RowEvent{
-		TableInfo:      dml1.TableInfo,
-		CommitTs:       200,
-		Event:          row1,
+		TableInfo:      dml.TableInfo,
+		CommitTs:       commitTs,
+		Event:          row,
 		ColumnSelector: columnselector.NewDefaultColumnSelector(),
 		Callback:       func() {},
 	}))
-	dmlMsgs1 := enc.Build()
-	require.Len(t, dmlMsgs1, 1)
-
-	row2, ok := dml2.GetNextRow()
-	require.True(t, ok)
-	require.NoError(t, enc.AppendRowChangedEvent(t.Context(), "topic", &event.RowEvent{
-		TableInfo:      dml2.TableInfo,
-		CommitTs:       210,
-		Event:          row2,
-		ColumnSelector: columnselector.NewDefaultColumnSelector(),
-		Callback:       func() {},
-	}))
-	dmlMsgs2 := enc.Build()
-	require.Len(t, dmlMsgs2, 1)
-
-	upstreamURI, err := url.Parse("kafka://127.0.0.1:9092/topic")
-	require.NoError(t, err)
-	group := NewGroup(t.Context(), Options{
-		CodecConfig:   cfg,
-		ReplicaConfig: config.GetDefaultReplicaConfig(),
-		UpstreamURI:   upstreamURI,
-	})
-
-	runCtx, cancel := context.WithCancel(t.Context())
-	runDone := make(chan error, 1)
-	go func() {
-		runDone <- group.Run(runCtx)
-	}()
-	defer func() {
-		cancel()
-		require.ErrorIs(t, <-runDone, context.Canceled)
-		group.Close()
-	}()
-
-	const t1Count = 150
-	const t2Count = 2
-	dmlPayloads := make([]*source.Payload, 0, t1Count+t2Count)
-	for i := range t1Count {
-		dmlPayloads = append(dmlPayloads, &source.Payload{
-			Partition: 0,
-			Offset:    int64(i),
-			Value:     dmlMsgs1[0].Value,
-		})
-	}
-	for i := range t2Count {
-		dmlPayloads = append(dmlPayloads, &source.Payload{
-			Partition: 1,
-			Offset:    int64(200 + i),
-			Value:     dmlMsgs2[0].Value,
-		})
-	}
-
-	// Submit >128 missing-schema DMLs concurrently while draining Output() sequentially;
-	// every Future must become Ready with a Pending placeholder before any Bootstrap arrives.
-	addErr := make(chan error, 1)
-	go func() {
-		addErr <- group.Add(t.Context(), dmlPayloads)
-	}()
-
-	t1Pending := make(map[uint64]int64, t1Count)
-	t2Pending := make(map[uint64]int64, t2Count)
-	for range t1Count + t2Count {
-		f := <-group.Output()
-		require.NoError(t, f.Ready(t.Context()))
-		require.Equal(t, []event.Event{nil}, f.Events)
-		require.Len(t, f.Pending, 1)
-		if f.Payload.Partition == 0 {
-			require.Equal(t, uint64(200), f.Pending[0].CommitTs)
-			t1Pending[f.Pending[0].ID] = f.Payload.Offset
-		} else {
-			require.Equal(t, uint64(210), f.Pending[0].CommitTs)
-			t2Pending[f.Pending[0].ID] = f.Payload.Offset
-		}
-	}
-	require.NoError(t, <-addErr)
-
-	// Send Bootstrap(t2) on partition 2 out of order, then Bootstrap(t1) on partition 3.
-	require.NoError(t, group.Add(t.Context(), []*source.Payload{
-		{Partition: 2, Value: bootMsg2.Value},
-		{Partition: 3, Value: bootMsg1.Value},
-	}))
-
-	fBoot2 := <-group.Output()
-	require.NoError(t, fBoot2.Ready(t.Context()))
-	require.Equal(t, []event.Event{nil}, fBoot2.Events)
-	require.Len(t, fBoot2.Resolved, t2Count)
-	for _, r := range fBoot2.Resolved {
-		expectedOffset, ok := t2Pending[r.ID]
-		require.True(t, ok)
-		require.Equal(t, int32(1), r.Partition)
-		require.Equal(t, expectedOffset, r.Offset)
-		r.DML.PostFlush()
-		delete(t2Pending, r.ID)
-	}
-	require.Empty(t, t2Pending)
-
-	fBoot1 := <-group.Output()
-	require.NoError(t, fBoot1.Ready(t.Context()))
-	require.Equal(t, []event.Event{nil}, fBoot1.Events)
-	require.Len(t, fBoot1.Resolved, t1Count)
-	for _, r := range fBoot1.Resolved {
-		expectedOffset, ok := t1Pending[r.ID]
-		require.True(t, ok)
-		require.Equal(t, int32(0), r.Partition)
-		require.Equal(t, expectedOffset, r.Offset)
-		r.DML.PostFlush()
-		delete(t1Pending, r.ID)
-	}
-	require.Empty(t, t1Pending)
-
-	group.waitMu.Lock()
-	require.Empty(t, group.waiting)
-	group.waitMu.Unlock()
+	msgs := enc.Build()
+	require.Len(t, msgs, 1)
+	return msgs[0].Value
 }
 
-func TestDecodeGroupSimpleDDLWakesPreAndPostSchemaWaiters(t *testing.T) {
-	helper := event.NewEventTestHelper(t)
-	defer helper.Close()
-
-	preDDL := helper.DDL2Event("create table test.t1(id int primary key, v int)")
-	preDML := helper.DML2Event("test", "t1", "insert into test.t1 values (1, 10)")
-	alterDDL := helper.DDL2Event("alter table test.t1 add column c int")
-	postDML := helper.DML2Event("test", "t1", "insert into test.t1 values (2, 20, 30)")
-
-	preDDL.TableInfo.UpdateTS = 100
-	preDML.TableInfo.UpdateTS = 100
-	alterDDL.FinishedTs = 200
-	alterDDL.TableInfo.UpdateTS = 200
-	alterDDL.MultipleTableInfos = []*commonType.TableInfo{alterDDL.TableInfo, preDDL.TableInfo}
-	postDML.TableInfo.UpdateTS = 200
+func TestDecodeGroupSimplePendingAndDecodePending(t *testing.T) {
+	preInfo := newTestTableInfo(1, "t1", 100, "id", "v")
+	postInfo := newTestTableInfo(1, "t1", 200, "id", "v", "c")
+	preDML := newInsertDML(preInfo, 100, 1, 10)
+	postDML := newInsertDML(postInfo, 200, 2, 20, 30)
+	alterDDL := &event.DDLEvent{
+		FinishedTs:         200,
+		Type:               byte(model.ActionAddColumn),
+		SchemaName:         "test",
+		TableName:          "t1",
+		Query:              "alter table test.t1 add column c int",
+		TableInfo:          postInfo,
+		MultipleTableInfos: []*commonType.TableInfo{postInfo, preInfo},
+		BlockedTables: &event.InfluencedTables{
+			InfluenceType: event.InfluenceTypeNormal,
+			TableIDs:      []int64{postInfo.TableName.TableID},
+		},
+	}
 
 	cfg := common.NewConfig(config.ProtocolSimple)
 	enc, err := simple.NewEncoder(cfg, nil)
 	require.NoError(t, err)
 
-	preRow, ok := preDML.GetNextRow()
-	require.True(t, ok)
-	require.NoError(t, enc.AppendRowChangedEvent(t.Context(), "topic", &event.RowEvent{
-		TableInfo:      preDML.TableInfo,
-		CommitTs:       180,
-		Event:          preRow,
-		ColumnSelector: columnselector.NewDefaultColumnSelector(),
-		Callback:       func() {},
-	}))
-	preMsgs := enc.Build()
-	require.Len(t, preMsgs, 1)
-
-	postRow, ok := postDML.GetNextRow()
-	require.True(t, ok)
-	require.NoError(t, enc.AppendRowChangedEvent(t.Context(), "topic", &event.RowEvent{
-		TableInfo:      postDML.TableInfo,
-		CommitTs:       210,
-		Event:          postRow,
-		ColumnSelector: columnselector.NewDefaultColumnSelector(),
-		Callback:       func() {},
-	}))
-	postMsgs := enc.Build()
-	require.Len(t, postMsgs, 1)
+	preVal := encodeSimpleRow(t, enc, preDML, 180)
+	postVal := encodeSimpleRow(t, enc, postDML, 210)
 
 	alterMsg, err := enc.EncodeDDLEvent(alterDDL)
 	require.NoError(t, err)
 
 	upstreamURI, err := url.Parse("kafka://127.0.0.1:9092/topic")
 	require.NoError(t, err)
+	ctrl := gomock.NewController(t)
+	validator := sourcemock.NewMockValidator(ctrl)
+	gomock.InOrder(
+		validator.EXPECT().CheckDML(gomock.Any(), int32(0), int64(10)).Times(1),
+		validator.EXPECT().CheckDML(gomock.Any(), int32(1), int64(20)).Times(1),
+	)
 	group := NewGroup(t.Context(), Options{
 		CodecConfig:   cfg,
 		ReplicaConfig: config.GetDefaultReplicaConfig(),
 		UpstreamURI:   upstreamURI,
+		Validator:     validator,
 	})
 
 	runCtx, cancel := context.WithCancel(t.Context())
@@ -568,59 +486,65 @@ func TestDecodeGroupSimpleDDLWakesPreAndPostSchemaWaiters(t *testing.T) {
 		group.Close()
 	}()
 
-	require.NoError(t, group.Add(t.Context(), []*source.Payload{
-		{Partition: 0, Offset: 10, Value: preMsgs[0].Value},
-		{Partition: 1, Offset: 20, Value: postMsgs[0].Value},
-	}))
+	// Submit >128 missing-schema DMLs concurrently; Output drains them via Pending without blocking.
+	const totalMissing = 130
+	missingPayloads := make([]*source.Payload, 0, totalMissing+1)
+	for i := range totalMissing {
+		missingPayloads = append(missingPayloads, &source.Payload{
+			Partition: 0,
+			Offset:    int64(i),
+			Value:     preVal,
+		})
+	}
+	missingPayloads = append(missingPayloads, &source.Payload{Partition: 1, Offset: 20, Value: postVal})
 
-	fPre := <-group.Output()
-	require.NoError(t, fPre.Ready(t.Context()))
-	require.Len(t, fPre.Pending, 1)
+	addErr := make(chan error, 1)
+	go func() {
+		addErr <- group.Add(t.Context(), missingPayloads)
+	}()
 
-	fPost := <-group.Output()
-	require.NoError(t, fPost.Ready(t.Context()))
-	require.Len(t, fPost.Pending, 1)
+	var (
+		prePending  *simple.PendingMessage
+		postPending *simple.PendingMessage
+	)
+	for range len(missingPayloads) {
+		f := <-group.Output()
+		waitReady(t, f, runDone)
+		require.Empty(t, f.Events)
+		require.Len(t, f.Pending, 1)
+		if f.Payload.Partition == 0 {
+			prePending = f.Pending[0]
+			continue
+		}
+		postPending = f.Pending[0]
+	}
+	require.NoError(t, <-addErr)
+	require.NotNil(t, prePending)
+	require.NotNil(t, postPending)
 
 	require.NoError(t, group.Add(t.Context(), []*source.Payload{
 		{Partition: 2, Offset: 30, Value: alterMsg.Value},
 	}))
-
-	// First ALTER arrival wakes both PreTableSchema and post-DDL waiters and forwards the DDL.
 	fAlter := <-group.Output()
-	require.NoError(t, fAlter.Ready(t.Context()))
-	require.Zero(t, fAlter.Marker)
-	require.Len(t, fAlter.Events, 2)
-	forwardedDDL := fAlter.Events[0].(*event.DDLEvent)
-	require.Equal(t, alterDDL.Query, forwardedDDL.Query)
-	require.Equal(t, uint64(200), forwardedDDL.GetCommitTs())
-	require.Nil(t, fAlter.Events[1])
-	require.Len(t, fAlter.Resolved, 2)
+	waitReady(t, fAlter, runDone)
+	require.Len(t, fAlter.Events, 1)
+	alterEvent := fAlter.Events[0].(*event.DDLEvent)
+	require.NotNil(t, alterEvent)
 
-	resolvedByID := make(map[uint64]ResolvedDML, 2)
-	for _, r := range fAlter.Resolved {
-		resolvedByID[r.ID] = r
-		r.DML.PostFlush()
-	}
-	wokenPre := resolvedByID[fPre.Pending[0].ID]
-	require.Equal(t, int32(0), wokenPre.Partition)
-	require.Equal(t, int64(10), wokenPre.Offset)
-	require.Equal(t, uint64(180), wokenPre.DML.CommitTs)
-	wokenPost := resolvedByID[fPost.Pending[0].ID]
-	require.Equal(t, int32(1), wokenPost.Partition)
-	require.Equal(t, int64(20), wokenPost.Offset)
-	require.Equal(t, uint64(210), wokenPost.DML.CommitTs)
+	// Conductor decodes parked pre- and post-schema DMLs through DecodePending.
+	dml180 := group.DecodePending(prePending, alterEvent.MultipleTableInfos[1], 0, 10)
+	dml210 := group.DecodePending(postPending, alterEvent.TableInfo, 1, 20)
+	dml180.PostFlush()
+	dml210.PostFlush()
+	require.Equal(t, uint64(180), dml180.CommitTs)
+	require.Equal(t, uint64(210), dml210.CommitTs)
 
-	// Duplicate ALTER on another partition drops the DDL while retaining commit-ts as Marker.
+	// Duplicate ALTER drops the DDL while retaining commit-ts as Marker.
 	require.NoError(t, group.Add(t.Context(), []*source.Payload{
 		{Partition: 3, Offset: 40, Value: alterMsg.Value},
 	}))
 	fDup := <-group.Output()
-	require.NoError(t, fDup.Ready(t.Context()))
-	require.Equal(t, []event.Event{nil}, fDup.Events)
+	waitReady(t, fDup, runDone)
+	require.Empty(t, fDup.Events)
 	require.Equal(t, uint64(200), fDup.Marker)
-	require.Empty(t, fDup.Resolved)
-
-	group.waitMu.Lock()
-	require.Empty(t, group.waiting)
-	group.waitMu.Unlock()
 }

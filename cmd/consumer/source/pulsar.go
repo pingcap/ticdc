@@ -8,6 +8,7 @@
 //
 // Unless required by applicable law or agreed to in writing, software
 // distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
@@ -16,11 +17,11 @@ package source
 import (
 	"cmp"
 	"context"
+	"net/url"
 	"strings"
 	"time"
 
 	"github.com/apache/pulsar-client-go/pulsar"
-	"github.com/apache/pulsar-client-go/pulsar/auth"
 	"github.com/pingcap/log"
 	"github.com/pingcap/ticdc/pkg/config"
 	"github.com/pingcap/ticdc/pkg/errors"
@@ -29,6 +30,8 @@ import (
 	"go.uber.org/zap"
 )
 
+// pulsarReader consumes messages from a Pulsar topic and maps partition names
+// to dense zero-based partition indices.
 type pulsarReader struct {
 	client     pulsar.Client
 	consumer   pulsar.Consumer
@@ -50,6 +53,15 @@ func newPulsarReader(opts Options) *pulsarReader {
 		pulsarConfig = *replicaConfig.Sink.PulsarConfig
 	}
 
+	tlsTrustCerts := cmp.Or(query.Get("ca"), util.GetOrZero(pulsarConfig.TLSTrustCertsFilePath))
+	tlsCert := cmp.Or(query.Get("cert"), util.GetOrZero(pulsarConfig.TLSCertificateFile))
+	tlsKey := cmp.Or(query.Get("key"), util.GetOrZero(pulsarConfig.TLSKeyFilePath))
+	if (tlsCert == "") != (tlsKey == "") {
+		log.Panic("pulsar TLS certificate and key must be configured together")
+	}
+
+	authentication, useTLS := pulsarAuthentication(query, pulsarConfig)
+
 	brokerScheme := upstreamURI.Scheme
 	switch brokerScheme {
 	case config.PulsarHTTPScheme:
@@ -57,77 +69,26 @@ func newPulsarReader(opts Options) *pulsarReader {
 	case config.PulsarHTTPSScheme:
 		brokerScheme = "https"
 	}
+	if useTLS || cmp.Or(tlsTrustCerts, tlsCert, tlsKey) != "" {
+		switch brokerScheme {
+		case config.PulsarScheme:
+			brokerScheme = config.PulsarSSLScheme
+		case "http":
+			brokerScheme = "https"
+		}
+	}
 
 	clientOptions := pulsar.ClientOptions{
 		URL:                   brokerScheme + "://" + upstreamURI.Host,
 		ConnectionTimeout:     5 * time.Second,
 		OperationTimeout:      5 * time.Second,
+		Authentication:        authentication,
 		TLSValidateHostname:   true,
-		TLSTrustCertsFilePath: cmp.Or(query.Get("ca"), util.GetOrZero(pulsarConfig.TLSTrustCertsFilePath)),
-		TLSCertificateFile:    cmp.Or(query.Get("cert"), util.GetOrZero(pulsarConfig.TLSCertificateFile)),
-		TLSKeyFilePath:        cmp.Or(query.Get("key"), util.GetOrZero(pulsarConfig.TLSKeyFilePath)),
+		TLSTrustCertsFilePath: tlsTrustCerts,
+		TLSCertificateFile:    tlsCert,
+		TLSKeyFilePath:        tlsKey,
 		Logger:                pulsarutil.NewPulsarLogger(log.L()),
 		MemoryLimitBytes:      64 << 20,
-	}
-	if (clientOptions.TLSCertificateFile == "") != (clientOptions.TLSKeyFilePath == "") {
-		log.Panic("pulsar TLS certificate and key must be configured together")
-	}
-
-	oauth2 := config.OAuth2{}
-	if pulsarConfig.OAuth2 != nil {
-		oauth2 = *pulsarConfig.OAuth2
-	}
-
-	for name, value := range map[string]*string{
-		"oauth2-issuer-url": &oauth2.OAuth2IssuerURL, "oauth2-private-key": &oauth2.OAuth2PrivateKey,
-		"oauth2-client-id": &oauth2.OAuth2ClientID, "oauth2-scope": &oauth2.OAuth2Scope, "oauth2-audience": &oauth2.OAuth2Audience,
-	} {
-		if query.Has(name) {
-			*value = query.Get(name)
-		}
-	}
-
-	token := cmp.Or(query.Get("authentication-token"), util.GetOrZero(pulsarConfig.AuthenticationToken))
-	tokenFile := cmp.Or(query.Get("token-from-file"), util.GetOrZero(pulsarConfig.TokenFromFile))
-	certificate := cmp.Or(query.Get("auth-tls-certificate-path"), util.GetOrZero(pulsarConfig.AuthTLSCertificatePath))
-	key := cmp.Or(query.Get("auth-tls-private-key-path"), util.GetOrZero(pulsarConfig.AuthTLSPrivateKeyPath))
-	if (certificate == "") != (key == "") {
-		log.Panic("pulsar authentication certificate and key must be configured together")
-	}
-
-	useOAuth2 := oauth2.OAuth2IssuerURL != "" || oauth2.OAuth2ClientID != "" || oauth2.OAuth2PrivateKey != "" || oauth2.OAuth2Audience != "" || oauth2.OAuth2Scope != ""
-
-	var authCount int
-	for _, enabled := range []bool{token != "", tokenFile != "", certificate != "", useOAuth2} {
-		if enabled {
-			authCount++
-		}
-	}
-	if authCount > 1 {
-		log.Panic("configure only one Pulsar authentication method")
-	}
-
-	switch {
-	case token != "":
-		clientOptions.Authentication = pulsar.NewAuthenticationToken(token)
-	case tokenFile != "":
-		clientOptions.Authentication = pulsar.NewAuthenticationTokenFromFile(tokenFile)
-	case certificate != "":
-		clientOptions.Authentication = pulsar.NewAuthenticationTLS(certificate, key)
-	case useOAuth2:
-		if oauth2.OAuth2IssuerURL == "" || oauth2.OAuth2ClientID == "" || oauth2.OAuth2PrivateKey == "" || oauth2.OAuth2Audience == "" {
-			log.Panic("pulsar OAuth2 requires issuer, client ID, private key and audience")
-		}
-
-		authentication, err := auth.NewAuthenticationOAuth2WithParams(map[string]string{
-			auth.ConfigParamType: auth.ConfigParamTypeClientCredentials, auth.ConfigParamIssuerURL: oauth2.OAuth2IssuerURL,
-			auth.ConfigParamClientID: oauth2.OAuth2ClientID, auth.ConfigParamKeyFile: oauth2.OAuth2PrivateKey,
-			auth.ConfigParamAudience: oauth2.OAuth2Audience, auth.ConfigParamScope: oauth2.OAuth2Scope,
-		})
-		if err != nil {
-			log.Panic("pulsar OAuth2 authentication initialization failed", zap.Error(err))
-		}
-		clientOptions.Authentication = authentication
 	}
 
 	client, err := pulsar.NewClient(clientOptions)
@@ -160,6 +121,7 @@ func newPulsarReader(opts Options) *pulsarReader {
 		partitions[partitionTopic] = int32(id)
 	}
 
+	log.Info("pulsar consumer initialized", zap.String("topic", topic), zap.Int("partitions", len(partitions)))
 	return &pulsarReader{
 		client:     client,
 		consumer:   consumer,
@@ -172,21 +134,21 @@ func (c *pulsarReader) Partitions() int32 {
 }
 
 func (c *pulsarReader) Read(ctx context.Context) ([]*Payload, error) {
-	var message pulsar.ConsumerMessage
-
-	select {
-	case <-ctx.Done():
-		return nil, context.Cause(ctx)
-	case message = <-c.consumer.Chan():
+	msg, err := c.consumer.Receive(ctx)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, context.Cause(ctx)
+		}
+		return nil, err
 	}
 
 	batch := make([]*Payload, 1, min(len(c.consumer.Chan())+1, readBatchRows))
-	batch[0] = c.toPayload(message)
+	batch[0] = c.toPayload(msg)
 
 	for len(batch) < readBatchRows {
 		select {
-		case message = <-c.consumer.Chan():
-			batch = append(batch, c.toPayload(message))
+		case cm := <-c.consumer.Chan():
+			batch = append(batch, c.toPayload(cm.Message))
 		default:
 			return batch, nil
 		}
@@ -195,7 +157,7 @@ func (c *pulsarReader) Read(ctx context.Context) ([]*Payload, error) {
 	return batch, nil
 }
 
-func (c *pulsarReader) toPayload(message pulsar.ConsumerMessage) *Payload {
+func (c *pulsarReader) toPayload(message pulsar.Message) *Payload {
 	id := message.ID()
 	key := []byte(message.Key())
 	value := message.Payload()
@@ -205,7 +167,15 @@ func (c *pulsarReader) toPayload(message pulsar.ConsumerMessage) *Payload {
 		Key:       key,
 		Value:     value,
 		Ack: func(ctx context.Context) error {
-			return c.confirmPosition(ctx, id)
+			if err := context.Cause(ctx); err != nil {
+				return err
+			}
+
+			if err := c.consumer.AckIDCumulative(id); err != nil {
+				return errors.WrapError(errors.ErrInternalCheckFailed, err, "confirm Pulsar messages")
+			}
+
+			return nil
 		},
 	}
 }
@@ -215,14 +185,69 @@ func (c *pulsarReader) Close() {
 	c.client.Close()
 }
 
-func (c *pulsarReader) confirmPosition(ctx context.Context, id pulsar.MessageID) error {
-	if err := context.Cause(ctx); err != nil {
-		return err
+func pulsarAuthentication(query url.Values, pulsarConfig config.PulsarConfig) (pulsar.Authentication, bool) {
+	oauth2 := config.OAuth2{}
+	if pulsarConfig.OAuth2 != nil {
+		oauth2 = *pulsarConfig.OAuth2
+	}
+	for name, dst := range map[string]*string{
+		"oauth2-issuer-url":  &oauth2.OAuth2IssuerURL,
+		"oauth2-private-key": &oauth2.OAuth2PrivateKey,
+		"oauth2-client-id":   &oauth2.OAuth2ClientID,
+		"oauth2-scope":       &oauth2.OAuth2Scope,
+		"oauth2-audience":    &oauth2.OAuth2Audience,
+	} {
+		if query.Has(name) {
+			*dst = query.Get(name)
+		}
 	}
 
-	if err := c.consumer.AckIDCumulative(id); err != nil {
-		return errors.WrapError(errors.ErrInternalCheckFailed, err, "confirm Pulsar messages")
+	token := cmp.Or(query.Get("authentication-token"), util.GetOrZero(pulsarConfig.AuthenticationToken))
+	tokenFile := cmp.Or(query.Get("token-from-file"), util.GetOrZero(pulsarConfig.TokenFromFile))
+	basicUser := cmp.Or(query.Get("basic-user-name"), util.GetOrZero(pulsarConfig.BasicUserName))
+	basicPass := cmp.Or(query.Get("basic-password"), util.GetOrZero(pulsarConfig.BasicPassword))
+	if (basicUser == "") != (basicPass == "") {
+		log.Panic("pulsar basic username and password must be configured together")
+	}
+	certificate := cmp.Or(query.Get("auth-tls-certificate-path"), util.GetOrZero(pulsarConfig.AuthTLSCertificatePath))
+	key := cmp.Or(query.Get("auth-tls-private-key-path"), util.GetOrZero(pulsarConfig.AuthTLSPrivateKeyPath))
+	if (certificate == "") != (key == "") {
+		log.Panic("pulsar authentication certificate and key must be configured together")
 	}
 
-	return nil
+	useOAuth2 := cmp.Or(oauth2.OAuth2IssuerURL, oauth2.OAuth2ClientID, oauth2.OAuth2PrivateKey, oauth2.OAuth2Audience, oauth2.OAuth2Scope) != ""
+	var authCount int
+	for _, enabled := range []bool{token != "", tokenFile != "", basicUser != "", certificate != "", useOAuth2} {
+		if enabled {
+			authCount++
+		}
+	}
+	if authCount > 1 {
+		log.Panic("configure only one Pulsar authentication method")
+	}
+
+	var authCfg config.PulsarConfig
+	switch {
+	case token != "":
+		authCfg.AuthenticationToken = &token
+	case tokenFile != "":
+		authCfg.TokenFromFile = &tokenFile
+	case basicUser != "":
+		authCfg.BasicUserName = &basicUser
+		authCfg.BasicPassword = &basicPass
+	case certificate != "":
+		authCfg.AuthTLSCertificatePath = &certificate
+		authCfg.AuthTLSPrivateKeyPath = &key
+	case useOAuth2:
+		if oauth2.OAuth2IssuerURL == "" || oauth2.OAuth2ClientID == "" || oauth2.OAuth2PrivateKey == "" || oauth2.OAuth2Audience == "" {
+			log.Panic("pulsar OAuth2 requires issuer, client ID, private key and audience")
+		}
+		authCfg.OAuth2 = &oauth2
+	}
+
+	useTLS, authentication, err := pulsarutil.SetupAuthentication(&authCfg)
+	if err != nil {
+		log.Panic("pulsar authentication initialization failed", zap.Error(err))
+	}
+	return authentication, useTLS
 }

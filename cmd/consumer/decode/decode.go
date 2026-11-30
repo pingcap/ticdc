@@ -8,6 +8,7 @@
 //
 // Unless required by applicable law or agreed to in writing, software
 // distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
@@ -51,56 +52,21 @@ const (
 	decodeConcurrency = 16
 )
 
-// PendingDecode marks a Simple DML parked until its table schema arrives.
-type PendingDecode struct {
-	ID       uint64
-	CommitTs uint64
-}
-
-// ResolvedDML carries a parked DML decoded once its table schema arrived.
-type ResolvedDML struct {
-	ID        uint64
-	DML       *event.DMLEvent
-	Partition int32
-	Offset    int64
-}
-
 // Future carries one input and the events decoded from it. The decoder owning
-// the input populates its events, pending placeholders, and woken DMLs and
-// closes done; the conductor reads them after Ready. A nil event marks the end
-// of an input, including inputs that produce no events.
+// the input populates its events or pending Simple DMLs, records its byte
+// size, clears raw input references, and closes done; the conductor reads them after Ready.
 type Future struct {
-	Payload  *source.Payload
-	Events   []event.Event
-	Pending  []PendingDecode
-	Resolved []ResolvedDML
-	Marker   uint64
-	done     chan struct{}
-}
-
-type waitingSchemaKey struct {
-	schema  string
-	table   string
-	version uint64
-}
-
-type waitingDML struct {
-	id        uint64
-	pending   *simple.PendingMessage
-	partition int32
-	offset    int64
-}
-
-type wokenDML struct {
-	waitingDML
-	tableInfo *commonType.TableInfo
-}
-
-// decoder pairs a generic codec decoder with the simple-protocol decoder when
-// the source needs schema-aware row buffering.
-type decoder struct {
-	common.EventDecoder
-	schema *simple.Decoder
+	Payload *source.Payload
+	Events  []event.Event
+	// Pending holds Simple DMLs whose table schema was absent when decoded so
+	// Conductor can park and wake them on its own goroutine.
+	Pending []*simple.PendingMessage
+	// Marker records the highest CommitTs of a duplicate DDL consumed without
+	// emitting an event so source acks stay behind it.
+	Marker uint64
+	// Bytes retains len(Payload.Key)+len(Payload.Value) before runDecoder clears them.
+	Bytes int64
+	done  chan struct{}
 }
 
 // Group decodes inputs across concurrent decoders while preserving submission
@@ -113,14 +79,18 @@ type Group struct {
 	claimCheckStorage storeapi.Storage
 	schemaManager     schemamanager.SchemaManager
 	selectors         *columnselector.ColumnSelectors
-	decoders          []decoder
-	schemas           *common.TableInfoProvider
-	waitMu            sync.Mutex
-	nextPendingID     uint64
-	waiting           map[waitingSchemaKey][]waitingDML
-	ddlMu             sync.Mutex
-	seenDDLs          map[ddl.Key]struct{}
-	index             int
+	validator         source.Validator
+	decoders          []common.EventDecoder
+	// pendingDecoder is a Simple decoder dedicated to Conductor's single-goroutine
+	// assembly of parked DMLs via DecodePending.
+	pendingDecoder *simple.Decoder
+	// schemas caches table versions shared across all decoders.
+	schemas *common.TableInfoProvider
+	// ddlMu guards seenDDLs when deduplicating DDLs broadcast across partitions.
+	ddlMu    sync.Mutex
+	seenDDLs map[ddl.Key]struct{}
+	// index round-robins storage inputs across decoders during serial Add calls.
+	index int
 	// queues dispatches undecoded inputs to the decoder pipelines.
 	queues []chan *Future
 	// output queues inputs for the conductor in submission order. A Future may
@@ -133,6 +103,7 @@ type Options struct {
 	CodecConfig   *common.Config
 	ReplicaConfig *config.ReplicaConfig
 	UpstreamURI   *url.URL
+	Validator     source.Validator
 }
 
 // NewGroup builds a decode group with concurrency decoupled from source partitions.
@@ -140,21 +111,26 @@ func NewGroup(ctx context.Context, opts Options) *Group {
 	kind := source.TypeOf(opts.UpstreamURI)
 	topic := strings.Trim(opts.UpstreamURI.Path, "/")
 	codecConfig := opts.CodecConfig
-	upstreamDB := newUpstreamDB(ctx, opts.UpstreamURI)
+
+	// MQ queues single messages, whereas storage queues whole data files;
+	// cap each storage worker queue to 1 so buffered files stay bounded near decodeConcurrency.
+	outputSize, workerQueueSize := decoderQueueSize, decoderQueueSize
+	if kind == source.KindStorage {
+		outputSize, workerQueueSize = decodeConcurrency, 1
+	}
 
 	group := &Group{
 		kind:        kind,
 		codecConfig: codecConfig,
-		upstreamDB:  upstreamDB,
+		validator:   opts.Validator,
 		schemas:     common.NewTableInfoProvider(),
-		waiting:     make(map[waitingSchemaKey][]waitingDML),
 		seenDDLs:    make(map[ddl.Key]struct{}),
-		decoders:    make([]decoder, decodeConcurrency),
+		decoders:    make([]common.EventDecoder, decodeConcurrency),
 		queues:      make([]chan *Future, decodeConcurrency),
-		output:      make(chan *Future, decoderQueueSize),
+		output:      make(chan *Future, outputSize),
 	}
 	for i := range group.queues {
-		group.queues[i] = make(chan *Future, decoderQueueSize)
+		group.queues[i] = make(chan *Future, workerQueueSize)
 	}
 
 	if codecConfig.Protocol == config.ProtocolCsv {
@@ -170,6 +146,9 @@ func NewGroup(ctx context.Context, opts Options) *Group {
 	if kind == source.KindStorage {
 		return group
 	}
+
+	upstreamDB := newUpstreamDB(ctx, opts.UpstreamURI)
+	group.upstreamDB = upstreamDB
 
 	if codecConfig.LargeMessageHandle.EnableClaimCheck() {
 		switch codecConfig.Protocol {
@@ -197,14 +176,16 @@ func NewGroup(ctx context.Context, opts Options) *Group {
 		}
 
 		item.ShareTableInfo(group.schemas)
+		group.decoders[i] = item
+	}
 
-		schema, ok := item.(*simple.Decoder)
-		if !ok {
-			group.decoders[i] = decoder{EventDecoder: item}
-			continue
+	if codecConfig.Protocol == config.ProtocolSimple {
+		raw, err := simple.NewDecoder(ctx, codecConfig, upstreamDB, group.claimCheckStorage)
+		if err != nil {
+			log.Panic("consumer event decoder initialization failed", zap.String("protocol", codecConfig.Protocol.String()), zap.Error(err))
 		}
-
-		group.decoders[i] = decoder{EventDecoder: item, schema: schema}
+		raw.ShareTableInfo(group.schemas)
+		group.pendingDecoder = raw.(*simple.Decoder)
 	}
 
 	return group
@@ -275,27 +256,33 @@ func (d *Group) Output() <-chan *Future {
 func (d *Group) Run(ctx context.Context) error {
 	g, ctx := errgroup.WithContext(ctx)
 
-	for i, decoder := range d.decoders {
+	for i, dec := range d.decoders {
 		futures := d.queues[i]
 		g.Go(func() error {
-			return d.runDecoder(ctx, decoder, futures)
+			return d.runDecoder(ctx, dec, futures)
 		})
 	}
 
 	return g.Wait()
 }
 
-func (d *Group) runDecoder(ctx context.Context, decoder decoder, futures <-chan *Future) error {
+func (d *Group) runDecoder(ctx context.Context, dec common.EventDecoder, futures <-chan *Future) error {
 	for {
 		select {
 		case <-ctx.Done():
 			return context.Cause(ctx)
 		case f := <-futures:
-			if err := d.decodeInput(ctx, decoder, f); err != nil {
+			if err := d.decodeInput(ctx, dec, f); err != nil {
 				return err
 			}
+			if f.Payload != nil {
+				f.Bytes = int64(len(f.Payload.Key) + len(f.Payload.Value))
+				f.Payload.Key = nil
+				f.Payload.Value = nil
+				f.Payload.File = nil
+			}
 
-			f.finish()
+			close(f.done)
 		}
 	}
 }
@@ -311,137 +298,56 @@ func (f *Future) Ready(ctx context.Context) error {
 	return nil
 }
 
-func (f *Future) finish() {
-	f.Events = append(f.Events, nil)
-	close(f.done)
+// DecodePending assembles a parked Simple DML once its table schema is ready
+// and validates its original partition routing. Called serially by Conductor.
+func (d *Group) DecodePending(pending *simple.PendingMessage, tableInfo *commonType.TableInfo, partition int32, offset int64) *event.DMLEvent {
+	dml := d.pendingDecoder.DecodeDMLWithInfo(pending, tableInfo)
+	if dml == nil {
+		log.Panic("consumer DML decoding failed",
+			zap.Int32("partition", partition),
+			zap.Int64("offset", offset),
+			zap.String("schema", pending.Schema),
+			zap.String("table", pending.Table),
+			zap.Uint64("tableVersion", pending.SchemaVersion))
+	}
+
+	if d.validator != nil {
+		d.validator.CheckDML(dml, partition, offset)
+	}
+
+	return dml
 }
 
 func (d *Group) addRow(f *Future, dml *event.DMLEvent) {
 	if dml == nil {
-		log.Panic("consumer DML decoding failed")
+		log.Panic("consumer DML decoding failed",
+			zap.Int32("partition", f.Payload.Partition),
+			zap.Int64("offset", f.Payload.Offset))
+	}
+
+	if d.validator != nil {
+		d.validator.CheckDML(dml, f.Payload.Partition, f.Payload.Offset)
 	}
 
 	f.Events = append(f.Events, dml)
 }
 
-func (d *Group) popWaitingLocked(info *commonType.TableInfo, dst []wokenDML) []wokenDML {
-	if info == nil || info.TableName.Schema == "" || info.TableName.Table == "" {
-		return dst
-	}
-
-	key := waitingSchemaKey{
-		schema:  info.TableName.Schema,
-		table:   info.TableName.Table,
-		version: info.GetUpdateTS(),
-	}
-
-	items := d.waiting[key]
-	if len(items) == 0 {
-		return dst
-	}
-
-	delete(d.waiting, key)
-	for _, item := range items {
-		dst = append(dst, wokenDML{waitingDML: item, tableInfo: info})
-	}
-
-	return dst
-}
-
 func (d *Group) decodeSimpleRow(schemaDecoder *simple.Decoder, future *Future) {
 	pending := schemaDecoder.TakePendingDML()
-
 	if released := d.schemas.ReleasedWatermark(); released != 0 && pending.CommitTs <= released {
 		return
 	}
 
-	d.waitMu.Lock()
-
-	if released := d.schemas.ReleasedWatermark(); released != 0 && pending.CommitTs <= released {
-		d.waitMu.Unlock()
+	if tableInfo := d.schemas.Read(pending.Schema, pending.Table, pending.SchemaVersion); tableInfo != nil {
+		d.addRow(future, schemaDecoder.DecodeDMLWithInfo(pending, tableInfo))
 		return
 	}
 
-	tableInfo := d.schemas.Read(pending.Schema, pending.Table, pending.SchemaVersion)
-	if tableInfo == nil {
-		if d.waiting == nil {
-			d.waiting = make(map[waitingSchemaKey][]waitingDML)
-		}
-
-		d.nextPendingID++
-		id := d.nextPendingID
-		key := waitingSchemaKey{
-			schema:  pending.Schema,
-			table:   pending.Table,
-			version: pending.SchemaVersion,
-		}
-
-		d.waiting[key] = append(d.waiting[key], waitingDML{
-			id:        id,
-			pending:   pending,
-			partition: future.Payload.Partition,
-			offset:    future.Payload.Offset,
-		})
-		future.Pending = append(future.Pending, PendingDecode{
-			ID:       id,
-			CommitTs: pending.CommitTs,
-		})
-		future.Marker = max(future.Marker, pending.CommitTs)
-		d.waitMu.Unlock()
-		return
-	}
-
-	d.waitMu.Unlock()
-
-	d.addRow(future, schemaDecoder.DecodeDMLWithInfo(pending, tableInfo))
-}
-
-func (d *Group) decodeSimpleDDL(schemaDecoder *simple.Decoder, future *Future) {
-	ddlEvent := schemaDecoder.DecodeDDLEvent()
-
-	var effectiveTs uint64
-	if !ddlEvent.IsBootstrap {
-		effectiveTs = ddlEvent.FinishedTs
-	}
-	var woken []wokenDML
-	d.waitMu.Lock()
-	d.schemas.WriteTableInfo(ddlEvent.TableInfo, effectiveTs)
-
-	woken = d.popWaitingLocked(ddlEvent.TableInfo, woken)
-	if len(ddlEvent.MultipleTableInfos) > 1 && ddlEvent.MultipleTableInfos[1] != nil {
-		d.schemas.WriteTableInfo(ddlEvent.MultipleTableInfos[1], 0)
-		woken = d.popWaitingLocked(ddlEvent.MultipleTableInfos[1], woken)
-	}
-	d.waitMu.Unlock()
-
-	for _, item := range woken {
-		dml := schemaDecoder.DecodeDMLWithInfo(item.pending, item.tableInfo)
-		if dml == nil {
-			log.Panic("consumer DML decoding failed")
-		}
-
-		future.Resolved = append(future.Resolved, ResolvedDML{
-			ID:        item.id,
-			DML:       dml,
-			Partition: item.partition,
-			Offset:    item.offset,
-		})
-	}
-
-	if ddlEvent.IsBootstrap || ddlEvent.Query == "" {
-		return
-	}
-
-	if !d.claimDDL(ddlEvent) {
-		future.Marker = max(future.Marker, ddlEvent.GetCommitTs())
-		return
-	}
-
-	future.Events = append(future.Events, ddlEvent)
+	future.Pending = append(future.Pending, pending)
 }
 
 // decodeInput decodes one input payload into future.
-func (d *Group) decodeInput(ctx context.Context, decoder decoder, future *Future) error {
+func (d *Group) decodeInput(ctx context.Context, dec common.EventDecoder, future *Future) error {
 	payload := future.Payload
 	if payload.File != nil {
 		return d.decodeStorage(ctx, future)
@@ -452,36 +358,38 @@ func (d *Group) decodeInput(ctx context.Context, decoder decoder, future *Future
 		return nil
 	}
 
-	decoder.AddKeyValue(payload.Key, payload.Value)
+	simpleDec, _ := dec.(*simple.Decoder)
+	dec.AddKeyValue(payload.Key, payload.Value)
 	for {
 		if err := context.Cause(ctx); err != nil {
 			return err
 		}
 
-		kind, more := decoder.HasNext()
+		kind, more := dec.HasNext()
 		if !more {
 			return nil
 		}
 
 		switch kind {
 		case common.MessageTypeRow:
-			if decoder.schema != nil {
-				d.decodeSimpleRow(decoder.schema, future)
+			if simpleDec != nil {
+				d.decodeSimpleRow(simpleDec, future)
 				continue
 			}
 
-			dml := decoder.NextDMLEvent()
-			if dml != nil {
-				d.addRow(future, dml)
+			msg := dec.NextDMLMessage()
+			if msg == nil {
+				log.Panic("consumer DML decoding failed",
+					zap.Int32("partition", payload.Partition),
+					zap.Int64("offset", payload.Offset))
 			}
+			d.addRow(future, msg.ToDMLEvent())
 		case common.MessageTypeDDL:
-			if decoder.schema != nil {
-				d.decodeSimpleDDL(decoder.schema, future)
-				continue
-			}
-
-			ddlEvent := decoder.NextDDLEvent()
+			ddlEvent := dec.NextDDLEvent()
 			if ddlEvent.IsBootstrap || ddlEvent.Query == "" {
+				if simpleDec != nil {
+					future.Events = append(future.Events, ddlEvent)
+				}
 				continue
 			}
 
@@ -492,24 +400,17 @@ func (d *Group) decodeInput(ctx context.Context, decoder decoder, future *Future
 
 			future.Events = append(future.Events, ddlEvent)
 		case common.MessageTypeResolved:
-			future.Events = append(future.Events, &event.ResolvedEvent{ResolvedTs: decoder.NextResolvedEvent()})
+			future.Events = append(future.Events, &event.ResolvedEvent{ResolvedTs: dec.NextResolvedEvent()})
 		}
 	}
 }
 
 func (d *Group) claimDDL(ddlEvent *event.DDLEvent) bool {
-	if ddlEvent == nil {
-		return false
-	}
-
 	key := ddl.KeyOf(ddlEvent)
 
 	d.ddlMu.Lock()
 	defer d.ddlMu.Unlock()
 
-	if d.seenDDLs == nil {
-		d.seenDDLs = make(map[ddl.Key]struct{})
-	}
 	if _, ok := d.seenDDLs[key]; ok {
 		return false
 	}
@@ -521,9 +422,6 @@ func (d *Group) claimDDL(ddlEvent *event.DDLEvent) bool {
 func (d *Group) decodeStorage(ctx context.Context, future *Future) error {
 	payload := future.Payload
 	schema := payload.File.Schema
-	table := schema.TableInfo()
-	table.UpdateTS = schema.TableVersion
-
 	if payload.Value == nil {
 		scope := event.InfluenceTypeNormal
 		switch {
@@ -533,17 +431,17 @@ func (d *Group) decodeStorage(ctx context.Context, future *Future) error {
 			scope = event.InfluenceTypeDB
 		}
 
-		future.Events = append(future.Events, &event.DDLEvent{
-			FinishedTs:    schema.TableVersion,
-			Type:          schema.Type,
-			Query:         schema.Query,
-			SchemaName:    schema.Schema,
-			TableName:     schema.Table,
-			TableInfo:     table,
-			BlockedTables: &event.InfluencedTables{InfluenceType: scope},
-		})
+		ddlEvent := schema.DDLEvent()
+		if ddlEvent.TableInfo != nil {
+			ddlEvent.TableInfo.UpdateTS = schema.TableVersion
+		}
+		ddlEvent.BlockedTables = &event.InfluencedTables{InfluenceType: scope}
+		future.Events = append(future.Events, ddlEvent)
 		return nil
 	}
+
+	table := schema.TableInfo()
+	table.UpdateTS = schema.TableVersion
 
 	var decoder common.Decoder
 	switch d.codecConfig.Protocol {
@@ -574,14 +472,24 @@ func (d *Group) decodeStorage(ctx context.Context, future *Future) error {
 			continue
 		}
 
-		dml := decoder.NextDMLEvent()
+		msg := decoder.NextDMLMessage()
+		if msg == nil {
+			log.Panic("consumer DML decoding failed",
+				zap.String("schema", schema.Schema),
+				zap.String("table", schema.Table),
+				zap.Uint64("tableVersion", schema.TableVersion))
+		}
+		dml := msg.ToDMLEvent()
 		if dml == nil {
-			log.Panic("consumer DML decoding failed")
+			log.Panic("consumer DML decoding failed",
+				zap.String("schema", schema.Schema),
+				zap.String("table", schema.Table),
+				zap.Uint64("tableVersion", schema.TableVersion))
 		}
 
 		dml.PhysicalTableID = payload.File.TableID
 		dml.TableInfo.UpdateTS = schema.TableVersion
-		d.addRow(future, dml)
+		future.Events = append(future.Events, dml)
 	}
 }
 

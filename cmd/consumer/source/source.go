@@ -36,8 +36,8 @@ const (
 )
 
 // Payload is one unit of encoded source data and its transport acknowledgement.
-// Exactly one of Value, File, or Watermark is set. A File without a Value is a
-// storage schema record.
+// MQ inputs set Key/Value; storage DML inputs set both Value and File; storage
+// schema records set only File (with Value nil); storage watermarks set only Watermark.
 type Payload struct {
 	Partition int32
 	Key       []byte
@@ -48,12 +48,13 @@ type Payload struct {
 	File *File
 	// Watermark marks a completed storage scan.
 	Watermark uint64
-	// Ack confirms this input and all preceding inputs on its partition. It runs
-	// only after the downstream checkpoint covers them.
+	// Ack confirms this input and all preceding inputs on its partition. The
+	// closure keeps transport-specific ack handles (Kafka offset, Pulsar ID)
+	// inside each source implementation.
 	Ack func(context.Context) error
 }
 
-// file is the storage file context needed to decode its rows.
+// File is the storage file context needed to decode its rows.
 type File struct {
 	Schema  *cloudstorage.SchemaFile
 	TableID int64
@@ -70,16 +71,16 @@ type Reader interface {
 	Close()
 }
 
-// validator is implemented by sources that can verify encoded inputs against
-// their own routing and size limits.
+// Validator is implemented by sources that can verify decoded inputs against
+// their partition routing rules.
 type Validator interface {
 	// CheckDML validates that a dispatched row batch was read from the
 	// partition its routing selects.
 	CheckDML(dml *event.DMLEvent, partition int32, offset int64)
 }
 
-// schemaNotifier is implemented by sources that retire schema files once the
-// scheduler has delivered their DDL.
+// SchemaNotifier is implemented by sources that retire schema files once the
+// conductor has scheduled their DDL.
 type SchemaNotifier interface {
 	MarkProcessed(tables []event.SchemaTableName, timestamp uint64)
 }
@@ -96,11 +97,13 @@ const (
 // TypeOf classifies an upstream URI. It panics on an unsupported scheme
 // because the consumer cannot start without a known source.
 func TypeOf(uri *url.URL) Kind {
+	if config.IsPulsarScheme(uri.Scheme) {
+		return KindPulsar
+	}
+
 	switch uri.Scheme {
 	case config.KafkaScheme, config.KafkaSSLScheme:
 		return KindKafka
-	case config.PulsarScheme, config.PulsarSSLScheme, config.PulsarHTTPScheme, config.PulsarHTTPSScheme:
-		return KindPulsar
 	case config.FileScheme, "local", config.S3Scheme, "ks3", "oss",
 		config.GCSScheme, config.GSScheme, config.AzblobScheme, config.AzureScheme:
 		return KindStorage
