@@ -98,7 +98,7 @@ func newSplitSubscriptionForTest(
 		10, consume, advance, 0, true, clock, time.Minute)
 	parent.baseScanPriority = ScanPriorityHigh
 	group := newSplitSubscription(client, parent)
-	client.subscriptions.Store(parent.subID, &subscription{span: parent, active: true, split: group})
+	client.logicalSubscriptions.Store(parent.subID, &logicalSubscription{span: parent, active: true, split: group})
 	return client, group
 }
 
@@ -127,23 +127,23 @@ func TestSplitSubscriptionDiscovery(t *testing.T) {
 			client.upstream.regionCache = cache
 			client.splitConfig.EnableSpanSplit = test.enabled
 			client.splitConfig.RegionThreshold = test.threshold
-			client.subscriptions.Delete(group.parent.subID)
+			client.logicalSubscriptions.Delete(group.parent.subID)
 			parent := group.parent
 			client.Subscribe(parent.subID, parent.span, parent.startTs, parent.consumeKVEvents,
 				parent.advanceResolvedTs, 0, true, ScanPriorityHigh)
 			task := <-client.rangeTaskCh
-			value, exists := client.subscriptions.Load(parent.subID)
+			value, exists := client.logicalSubscriptions.Load(parent.subID)
 			require.True(t, exists)
-			owner := value.(*subscription)
+			owner := value.(*logicalSubscription)
 			if test.enabled {
-				require.Same(t, owner, task.subscription)
+				require.Same(t, owner, task.logicalSubscription)
 				require.Nil(t, owner.split, "planning must not create a split subscription")
-				require.NoError(t, task.subscription.run(client.ctx, client))
+				require.NoError(t, task.logicalSubscription.run(client.ctx, client))
 			} else {
-				require.Nil(t, task.subscription)
+				require.Nil(t, task.logicalSubscription)
 				require.NoError(t, client.divideSpanAndScheduleRegionRequests(client.ctx, task))
 			}
-			value, exists = client.subscriptions.Load(parent.subID)
+			value, exists = client.logicalSubscriptions.Load(parent.subID)
 			require.True(t, exists)
 			require.Same(t, owner, value, "the public ID must keep the same owner after planning")
 			require.Equal(t, test.split, owner.split != nil)
@@ -176,7 +176,7 @@ func TestSplitSubscriptionDiscovery(t *testing.T) {
 				}
 			}
 			client.Unsubscribe(parent.subID)
-			value, exists = client.subscriptions.Load(parent.subID)
+			value, exists = client.logicalSubscriptions.Load(parent.subID)
 			require.True(t, exists, "the owner must remain until all Regions drain")
 			require.Same(t, owner, value)
 			for _, region := range regions {
@@ -186,7 +186,7 @@ func TestSplitSubscriptionDiscovery(t *testing.T) {
 				client.onTableDrained(span)
 			}
 			require.Empty(t, client.spanRegistry.spans)
-			_, exists = client.subscriptions.Load(parent.subID)
+			_, exists = client.logicalSubscriptions.Load(parent.subID)
 			require.False(t, exists)
 		})
 	}
@@ -290,7 +290,7 @@ func TestSplitSubscriptionConcurrentProgress(t *testing.T) {
 		require.Greater(t, published[i], published[i-1])
 	}
 	client.Unsubscribe(group.parent.subID)
-	_, exists := client.subscriptions.Load(group.parent.subID)
+	_, exists := client.logicalSubscriptions.Load(group.parent.subID)
 	require.False(t, exists)
 }
 
@@ -300,17 +300,17 @@ func TestSubscriptionCanceledBeforePlanning(t *testing.T) {
 		return false
 	}, func(uint64) { t.Fatal("a canceled planner must not publish progress") })
 	parent := group.parent
-	client.subscriptions.Delete(parent.subID)
+	client.logicalSubscriptions.Delete(parent.subID)
 	client.Subscribe(parent.subID, parent.span, parent.startTs, parent.consumeKVEvents,
 		parent.advanceResolvedTs, 0, true, ScanPriorityHigh)
 	task := <-client.rangeTaskCh
-	require.NotNil(t, task.subscription)
+	require.NotNil(t, task.logicalSubscription)
 	client.Unsubscribe(parent.subID)
 	require.True(t, task.subscribedSpan.stopped.Load())
-	_, exists := client.subscriptions.Load(parent.subID)
+	_, exists := client.logicalSubscriptions.Load(parent.subID)
 	require.False(t, exists)
-	require.NoError(t, task.subscription.run(client.ctx, client))
-	_, exists = client.subscriptions.Load(parent.subID)
+	require.NoError(t, task.logicalSubscription.run(client.ctx, client))
+	_, exists = client.logicalSubscriptions.Load(parent.subID)
 	require.False(t, exists)
 	require.Empty(t, client.spanRegistry.spans)
 	require.Zero(t, client.regionScheduler.taskQueue.Len())
@@ -321,8 +321,8 @@ func TestSubscriptionCancelAfterActivation(t *testing.T) {
 		t.Run(fmt.Sprint(split), func(t *testing.T) {
 			client, group := newSplitSubscriptionForTest(t, func([]common.RawKVEntry, func()) bool { return false }, func(uint64) {})
 			parent := group.parent
-			owner := &subscription{span: parent}
-			client.subscriptions.Store(parent.subID, owner)
+			owner := &logicalSubscription{span: parent}
+			client.logicalSubscriptions.Store(parent.subID, owner)
 			spans := []heartbeatpb.TableSpan{parent.span}
 			if split {
 				spans = []heartbeatpb.TableSpan{
@@ -332,7 +332,7 @@ func TestSubscriptionCancelAfterActivation(t *testing.T) {
 			}
 			subscriptions := owner.activate(client, spans)
 			require.Len(t, subscriptions, len(spans))
-			value, exists := client.subscriptions.Load(parent.subID)
+			value, exists := client.logicalSubscriptions.Load(parent.subID)
 			require.True(t, exists)
 			require.Same(t, owner, value)
 			client.Unsubscribe(parent.subID)
@@ -340,7 +340,7 @@ func TestSubscriptionCancelAfterActivation(t *testing.T) {
 				require.True(t, span.stopped.Load())
 			}
 			require.Empty(t, client.spanRegistry.spans)
-			_, exists = client.subscriptions.Load(parent.subID)
+			_, exists = client.logicalSubscriptions.Load(parent.subID)
 			require.False(t, exists)
 		})
 	}
@@ -352,8 +352,8 @@ func TestSubscriptionConcurrentActivationAndCancel(t *testing.T) {
 			for range 32 {
 				client, group := newSplitSubscriptionForTest(t, func([]common.RawKVEntry, func()) bool { return false }, func(uint64) {})
 				parent := group.parent
-				owner := &subscription{span: parent}
-				client.subscriptions.Store(parent.subID, owner)
+				owner := &logicalSubscription{span: parent}
+				client.logicalSubscriptions.Store(parent.subID, owner)
 				spans := []heartbeatpb.TableSpan{parent.span}
 				if split {
 					spans = []heartbeatpb.TableSpan{
@@ -377,7 +377,7 @@ func TestSubscriptionConcurrentActivationAndCancel(t *testing.T) {
 				// A planning task retaining this owner must observe cancellation
 				// and cannot recreate the ordinary span or internal children.
 				require.NoError(t, owner.run(client.ctx, client))
-				_, exists := client.subscriptions.Load(parent.subID)
+				_, exists := client.logicalSubscriptions.Load(parent.subID)
 				require.False(t, exists)
 				require.Empty(t, client.spanRegistry.spans)
 			}

@@ -67,17 +67,17 @@ func (p *spanSplitPlan) finish() []heartbeatpb.TableSpan {
 	return p.spans
 }
 
-// subscription owns one public ID throughout planning, activation and drain.
+// logicalSubscription owns one public ID throughout planning, activation and drain.
 // Planning selects either the original span or a fixed set of internal spans;
 // cancellation always uses this same owner.
-type subscription struct {
+type logicalSubscription struct {
 	mu     sync.Mutex
 	span   *subscribedSpan
 	active bool
 	split  *splitSubscription
 }
 
-func (s *subscription) run(ctx context.Context, client *subscriptionClient) error {
+func (s *logicalSubscription) run(ctx context.Context, client *subscriptionClient) error {
 	plan := spanSplitPlan{
 		span:     s.span.span,
 		config:   client.splitConfig,
@@ -107,7 +107,7 @@ func (s *subscription) run(ctx context.Context, client *subscriptionClient) erro
 	return nil
 }
 
-func (s *subscription) activate(client *subscriptionClient, spans []heartbeatpb.TableSpan) []*subscribedSpan {
+func (s *logicalSubscription) activate(client *subscriptionClient, spans []heartbeatpb.TableSpan) []*subscribedSpan {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.span.stopped.Load() {
@@ -126,11 +126,11 @@ func (s *subscription) activate(client *subscriptionClient, spans []heartbeatpb.
 	return subscriptions
 }
 
-func (s *subscription) stop(client *subscriptionClient) {
+func (s *logicalSubscription) stop(client *subscriptionClient) {
 	s.mu.Lock()
 	if !s.active {
 		s.span.stopped.Store(true)
-		client.subscriptions.CompareAndDelete(s.span.subID, s)
+		client.logicalSubscriptions.CompareAndDelete(s.span.subID, s)
 		s.mu.Unlock()
 		return
 	}
@@ -273,6 +273,6 @@ func (g *splitSubscription) drained(id SubscriptionID) {
 // split subscription is published and can only shrink during teardown.
 func (g *splitSubscription) removeIfDrained() {
 	if g.parent.stopped.Load() && len(g.children) == 0 {
-		g.client.removeSubscription(g.parent)
+		g.client.removeLogicalSubscription(g.parent)
 	}
 }
