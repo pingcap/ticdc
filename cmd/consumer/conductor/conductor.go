@@ -788,7 +788,8 @@ func (c *Conductor) confirm(ctx context.Context) error {
 
 // ackPositions acknowledges the checkpoint-covered prefix of every partition.
 // Superseded prefix entries are dropped immediately, while the final covered
-// position stays queued for retry if acknowledgement fails before shutdown.
+// position remains queued until subsequent watermark progress or incoming
+// positions re-trigger confirmation if acknowledgement fails before shutdown.
 func (c *Conductor) ackPositions(ctx context.Context, checkpoint uint64) {
 	c.positionsMu.Lock()
 	var ready []readyAck

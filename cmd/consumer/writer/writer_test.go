@@ -112,7 +112,7 @@ func TestWriterAdvanceCheckpointNotifiesTarget(t *testing.T) {
 
 	w := &Writer{
 		target:    target,
-		mutations: make(map[mutationKey]bool),
+		mutations: make(map[mutationKey]struct{}),
 	}
 
 	w.Advance(100, 0)
@@ -155,8 +155,8 @@ func TestWriterReplayDedupAcrossCheckpointAndOutOfOrder(t *testing.T) {
 
 	w := &Writer{
 		target:    target,
-		mutations: make(map[mutationKey]bool),
-		ddlWrites: make(map[ddl.Key]bool),
+		mutations: make(map[mutationKey]struct{}),
+		ddlWrites: make(map[ddl.Key]struct{}),
 	}
 
 	w.Advance(100, 0)
@@ -201,8 +201,8 @@ func TestWriterFlushOrdersDMLBeforeDDLAndRetainsDDLWrites(t *testing.T) {
 
 	w := &Writer{
 		target:    target,
-		mutations: make(map[mutationKey]bool),
-		ddlWrites: make(map[ddl.Key]bool),
+		mutations: make(map[mutationKey]struct{}),
+		ddlWrites: make(map[ddl.Key]struct{}),
 	}
 
 	w.AddDML(dml100)
@@ -211,7 +211,8 @@ func TestWriterFlushOrdersDMLBeforeDDLAndRetainsDDLWrites(t *testing.T) {
 	w.Advance(200, 0)
 	require.NoError(t, w.Flush(t.Context()))
 	require.Equal(t, uint64(200), w.Checkpoint())
-	require.True(t, w.ddlWrites[ddl.KeyOf(ddlEvent)])
+	_, ok := w.ddlWrites[ddl.KeyOf(ddlEvent)]
+	require.True(t, ok)
 
 	// Historical DDL replay after checkpoint advancement is still deduplicated.
 	require.NoError(t, w.WriteDDL(t.Context(), ddlEvent))
@@ -256,8 +257,8 @@ func TestWriterFilterRowsPartialMultiRowWithUpdate(t *testing.T) {
 
 	w := &Writer{
 		target:    target,
-		mutations: make(map[mutationKey]bool),
-		ddlWrites: make(map[ddl.Key]bool),
+		mutations: make(map[mutationKey]struct{}),
+		ddlWrites: make(map[ddl.Key]struct{}),
 	}
 
 	w.AddDML(ins1Seen)
@@ -339,8 +340,8 @@ func TestWriterAddDMLMergesSameTableCommitTsAndSetsDispatcherID(t *testing.T) {
 
 	w := &Writer{
 		target:    target,
-		mutations: make(map[mutationKey]bool),
-		ddlWrites: make(map[ddl.Key]bool),
+		mutations: make(map[mutationKey]struct{}),
+		ddlWrites: make(map[ddl.Key]struct{}),
 	}
 	w.Advance(300, 0)
 
@@ -393,8 +394,8 @@ func TestWriterAddDMLMergeBoundaries(t *testing.T) {
 	row0B := newInsertDML(tInfo, 0, 2, 20)
 
 	w := &Writer{
-		mutations: make(map[mutationKey]bool),
-		ddlWrites: make(map[ddl.Key]bool),
+		mutations: make(map[mutationKey]struct{}),
+		ddlWrites: make(map[ddl.Key]struct{}),
 	}
 
 	// Zero CommitTs rows must never merge.
@@ -469,8 +470,8 @@ func TestWriterAsyncCheckpointTracksMinInFlightAndSignalsDone(t *testing.T) {
 
 	w := &Writer{
 		target:    target,
-		mutations: make(map[mutationKey]bool),
-		ddlWrites: make(map[ddl.Key]bool),
+		mutations: make(map[mutationKey]struct{}),
+		ddlWrites: make(map[ddl.Key]struct{}),
 	}
 	doneCh := w.Done()
 
@@ -536,8 +537,8 @@ func TestWriterAsyncWriteDDLWaitsForInFlightDML(t *testing.T) {
 	waiting := make(chan struct{}, 1)
 	w := &Writer{
 		target:    target,
-		mutations: make(map[mutationKey]bool),
-		ddlWrites: make(map[ddl.Key]bool),
+		mutations: make(map[mutationKey]struct{}),
+		ddlWrites: make(map[ddl.Key]struct{}),
 		onWait: func() {
 			select {
 			case waiting <- struct{}{}:
@@ -603,8 +604,8 @@ func TestWriterAsyncSameTableSchemaBarrier(t *testing.T) {
 	waiting := make(chan struct{}, 1)
 	w := &Writer{
 		target:    target,
-		mutations: make(map[mutationKey]bool),
-		ddlWrites: make(map[ddl.Key]bool),
+		mutations: make(map[mutationKey]struct{}),
+		ddlWrites: make(map[ddl.Key]struct{}),
 		onWait: func() {
 			select {
 			case waiting <- struct{}{}:
@@ -688,8 +689,8 @@ func TestWriterAsyncBackpressureAndOversizedProgress(t *testing.T) {
 	waiting := make(chan struct{}, 1)
 	w := &Writer{
 		target:           target,
-		mutations:        make(map[mutationKey]bool),
-		ddlWrites:        make(map[ddl.Key]bool),
+		mutations:        make(map[mutationKey]struct{}),
+		ddlWrites:        make(map[ddl.Key]struct{}),
 		maxInFlightBytes: 100,
 		onWait: func() {
 			select {

@@ -52,9 +52,9 @@ type Writer struct {
 	target     sink.Sink
 	pendingDML []*event.DMLEvent
 	// mutations deduplicates row replays within the active checkpoint window.
-	mutations map[mutationKey]bool
+	mutations map[mutationKey]struct{}
 	// ddlWrites records DDLs already applied in-process to drop cross-partition replays.
-	ddlWrites map[ddl.Key]bool
+	ddlWrites map[ddl.Key]struct{}
 
 	watermark        uint64
 	pending          uint64
@@ -119,8 +119,8 @@ func New(ctx context.Context, downstreamURI string, replicaConfig *config.Replic
 
 	return &Writer{
 		target:         target,
-		mutations:      make(map[mutationKey]bool),
-		ddlWrites:      make(map[ddl.Key]bool),
+		mutations:      make(map[mutationKey]struct{}),
+		ddlWrites:      make(map[ddl.Key]struct{}),
 		inFlight:       make(map[uint64]inFlightDML),
 		inFlightTables: make(map[int64]*inFlightTable),
 		waitCh:         make(chan struct{}, 1),
@@ -300,7 +300,7 @@ func (w *Writer) WriteDDL(ctx context.Context, block *event.DDLEvent) error {
 	// or Kafka DDL can become visible after progress has passed it, so only
 	// the in-process write record can prove it was applied.
 	key := ddl.KeyOf(block)
-	if w.ddlWrites[key] {
+	if _, ok := w.ddlWrites[key]; ok {
 		log.Info("consumer duplicate DDL skipped",
 			zap.String("schema", block.SchemaName),
 			zap.String("table", block.TableName),
@@ -328,7 +328,7 @@ func (w *Writer) WriteDDL(ctx context.Context, block *event.DDLEvent) error {
 		return err
 	}
 
-	w.ddlWrites[key] = true
+	w.ddlWrites[key] = struct{}{}
 	w.advanceCheckpoint()
 	return nil
 }
@@ -598,7 +598,7 @@ func (w *Writer) advanceCheckpoint() {
 		}
 	}
 	if len(w.mutations) == 0 {
-		w.mutations = make(map[mutationKey]bool)
+		w.mutations = make(map[mutationKey]struct{})
 	}
 }
 
@@ -658,7 +658,7 @@ func (w *Writer) filterRows(dml *event.DMLEvent) *event.DMLEvent {
 			_, exists := w.mutations[key]
 			retain = !exists
 			if retain {
-				w.mutations[key] = true
+				w.mutations[key] = struct{}{}
 			}
 		}
 

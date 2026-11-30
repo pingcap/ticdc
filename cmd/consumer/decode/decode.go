@@ -112,11 +112,11 @@ func NewGroup(ctx context.Context, opts Options) *Group {
 	topic := strings.Trim(opts.UpstreamURI.Path, "/")
 	codecConfig := opts.CodecConfig
 
-	// MQ payloads hold single messages, whereas storage payloads hold whole data
-	// files; cap storage to one in-flight file per worker to bound buffered bytes.
-	queueSize := decoderQueueSize
+	// MQ queues single messages, whereas storage queues whole data files;
+	// cap each storage worker queue to 1 so buffered files stay bounded near decodeConcurrency.
+	outputSize, workerQueueSize := decoderQueueSize, decoderQueueSize
 	if kind == source.KindStorage {
-		queueSize = decodeConcurrency
+		outputSize, workerQueueSize = decodeConcurrency, 1
 	}
 
 	group := &Group{
@@ -127,10 +127,10 @@ func NewGroup(ctx context.Context, opts Options) *Group {
 		seenDDLs:    make(map[ddl.Key]struct{}),
 		decoders:    make([]common.EventDecoder, decodeConcurrency),
 		queues:      make([]chan *Future, decodeConcurrency),
-		output:      make(chan *Future, queueSize),
+		output:      make(chan *Future, outputSize),
 	}
 	for i := range group.queues {
-		group.queues[i] = make(chan *Future, queueSize)
+		group.queues[i] = make(chan *Future, workerQueueSize)
 	}
 
 	if codecConfig.Protocol == config.ProtocolCsv {
