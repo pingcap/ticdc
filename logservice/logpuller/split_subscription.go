@@ -67,31 +67,30 @@ func (p *spanSplitPlan) finish() []heartbeatpb.TableSpan {
 	return p.spans
 }
 
-// pendingSubscription owns only the asynchronous creation of a subscription.
-// Once the decision is installed, a caller already holding this object can
-// still cancel the selected implementation safely.
-type pendingSubscription struct {
+// subscription owns one public ID throughout planning, activation and drain.
+// Planning selects either the original span or a fixed set of internal spans;
+// cancellation always uses this same owner.
+type subscription struct {
 	mu     sync.Mutex
 	span   *subscribedSpan
 	active bool
 	split  *splitSubscription
 }
 
-func (p *pendingSubscription) run(ctx context.Context, client *subscriptionClient) error {
-	defer client.pendingSubscriptions.CompareAndDelete(p.span.subID, p)
+func (s *subscription) run(ctx context.Context, client *subscriptionClient) error {
 	plan := spanSplitPlan{
-		span:     p.span.span,
+		span:     s.span.span,
 		config:   client.splitConfig,
-		startKey: p.span.span.StartKey,
+		startKey: s.span.span.StartKey,
 	}
-	if err := client.forEachRegion(ctx, p.span.span, p.span, plan.addRegion); err != nil {
+	if err := client.forEachRegion(ctx, s.span.span, s.span, plan.addRegion); err != nil {
 		return err
 	}
-	spans := p.activate(client, plan.finish())
+	spans := s.activate(client, plan.finish())
 	if len(spans) > 1 {
 		log.Info("split upstream subscription into internal spans",
-			zap.Uint64("subscriptionID", uint64(p.span.subID)),
-			zap.Int64("tableID", p.span.span.TableID),
+			zap.Uint64("subscriptionID", uint64(s.span.subID)),
+			zap.Int64("tableID", s.span.span.TableID),
 			zap.Int("regionCount", plan.regionCount),
 			zap.Int("spanCount", len(spans)))
 	}
@@ -108,42 +107,39 @@ func (p *pendingSubscription) run(ctx context.Context, client *subscriptionClien
 	return nil
 }
 
-func (p *pendingSubscription) activate(client *subscriptionClient, spans []heartbeatpb.TableSpan) []*subscribedSpan {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.span.stopped.Load() {
+func (s *subscription) activate(client *subscriptionClient, spans []heartbeatpb.TableSpan) []*subscribedSpan {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.span.stopped.Load() {
 		return nil
 	}
 	var subscriptions []*subscribedSpan
 	if len(spans) == 1 {
-		client.spanRegistry.Add(p.span)
-		client.eventSink.AddPath(p.span)
-		subscriptions = []*subscribedSpan{p.span}
+		client.spanRegistry.Add(s.span)
+		client.eventSink.AddPath(s.span)
+		subscriptions = []*subscribedSpan{s.span}
 	} else {
-		p.split = newSplitSubscription(client, p.span)
-		subscriptions = p.split.prepare(spans)
-		client.splitSubscriptions.Store(p.span.subID, p.split)
+		s.split = newSplitSubscription(client, s.span)
+		subscriptions = s.split.prepare(spans)
 	}
-	p.active = true
-	// Publish the selected implementation before removing the pending entry.
-	// Unsubscribe can consequently find an owner throughout this handoff.
-	client.pendingSubscriptions.CompareAndDelete(p.span.subID, p)
+	s.active = true
 	return subscriptions
 }
 
-func (p *pendingSubscription) stop(client *subscriptionClient) {
-	p.mu.Lock()
-	if !p.active {
-		p.span.stopped.Store(true)
-		p.mu.Unlock()
+func (s *subscription) stop(client *subscriptionClient) {
+	s.mu.Lock()
+	if !s.active {
+		s.span.stopped.Store(true)
+		client.subscriptions.CompareAndDelete(s.span.subID, s)
+		s.mu.Unlock()
 		return
 	}
-	split := p.split
-	p.mu.Unlock()
+	split := s.split
+	s.mu.Unlock()
 	if split != nil {
 		split.stop()
 	} else {
-		client.setTableStopped(p.span)
+		client.setTableStopped(s.span)
 	}
 }
 
@@ -277,6 +273,6 @@ func (g *splitSubscription) drained(id SubscriptionID) {
 // split subscription is published and can only shrink during teardown.
 func (g *splitSubscription) removeIfDrained() {
 	if g.parent.stopped.Load() && len(g.children) == 0 {
-		g.client.splitSubscriptions.CompareAndDelete(g.parent.subID, g)
+		g.client.removeSubscription(g.parent)
 	}
 }

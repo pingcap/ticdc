@@ -83,8 +83,8 @@ type rangeTask struct {
 	subscribedSpan *subscribedSpan
 	filterLoop     bool
 	priority       ScanPriorityLevel
-	// pendingSubscription is set only on the initial planning task.
-	pendingSubscription *pendingSubscription
+	// subscription is set only on the initial split planning task.
+	subscription *subscription
 }
 
 // upstreamHandle contains the stable TiKV and PD dependencies shared by the
@@ -142,12 +142,9 @@ type subscriptionClient struct {
 	regionScheduler *regionRequestScheduler
 	// memoryQuota owns event-memory accounting and initial-scan admission.
 	memoryQuota *memoryQuotaController
-	// splitSubscriptions maps externally visible IDs to their internal spans.
-	splitSubscriptions sync.Map // SubscriptionID -> *splitSubscription
-	// pendingSubscriptions owns cancellation until the static split decision
-	// has installed either an ordinary span or a split subscription.
-	pendingSubscriptions sync.Map // SubscriptionID -> *pendingSubscription
-	splitConfig          config.PullerSplitConfig
+	// subscriptions keeps one owner per public ID from creation through drain.
+	subscriptions sync.Map // SubscriptionID -> *subscription
+	splitConfig   config.PullerSplitConfig
 
 	// rangeTaskCh is used to receive range tasks.
 	// The tasks will be handled in `handleRangeTask` goroutine.
@@ -271,13 +268,12 @@ func (s *subscriptionClient) Subscribe(
 		filterLoop:     rt.filterLoop,
 		priority:       rt.baseScanPriority,
 	}
+	sub := &subscription{span: rt}
+	s.subscriptions.Store(subID, sub)
 	if s.splitConfig.EnableSpanSplit {
-		pending := &pendingSubscription{span: rt}
-		s.pendingSubscriptions.Store(subID, pending)
-		task.pendingSubscription = pending
+		task.subscription = sub
 	} else {
-		s.spanRegistry.Add(rt)
-		s.eventSink.AddPath(rt)
+		sub.activate(s, []heartbeatpb.TableSpan{span})
 	}
 
 	select {
@@ -292,25 +288,12 @@ func (s *subscriptionClient) Subscribe(
 // Unsubscribe the given table span. All covered regions will be deregistered asynchronously.
 // NOTE: `span.TableID` must be set correctly.
 func (s *subscriptionClient) Unsubscribe(subID SubscriptionID) {
-	if value, ok := s.pendingSubscriptions.Load(subID); ok {
-		value.(*pendingSubscription).stop(s)
-		return
-	}
-	if value, ok := s.splitSubscriptions.Load(subID); ok {
-		value.(*splitSubscription).stop()
-		return
-	}
-	// NOTE: `subID` is cleared from `s.spanRegistry` in `onTableDrained`.
-	rt := s.spanRegistry.Get(subID)
-	if rt == nil {
+	value, ok := s.subscriptions.Load(subID)
+	if !ok {
 		log.Warn("unknown subscription", zap.Uint64("subscriptionID", uint64(subID)))
 		return
 	}
-	s.setTableStopped(rt)
-
-	log.Info("unsubscribe span success",
-		zap.Uint64("subscriptionID", uint64(rt.subID)),
-		zap.Bool("exists", rt != nil))
+	value.(*subscription).stop(s)
 }
 
 func (s *subscriptionClient) Run(ctx context.Context) error {
@@ -369,6 +352,14 @@ func (s *subscriptionClient) onTableDrained(rt *subscribedSpan) {
 	s.spanRegistry.Remove(rt.subID)
 	if rt.splitSubscription != nil {
 		rt.splitSubscription.drained(rt.subID)
+	} else {
+		s.removeSubscription(rt)
+	}
+}
+
+func (s *subscriptionClient) removeSubscription(span *subscribedSpan) {
+	if value, ok := s.subscriptions.Load(span.subID); ok && value.(*subscription).span == span {
+		s.subscriptions.CompareAndDelete(span.subID, value)
 	}
 }
 
@@ -382,8 +373,8 @@ func (s *subscriptionClient) handleRangeTasks(ctx context.Context) error {
 			return ctx.Err()
 		case task := <-s.rangeTaskCh:
 			g.Go(func() error {
-				if task.pendingSubscription != nil {
-					return task.pendingSubscription.run(ctx, s)
+				if task.subscription != nil {
+					return task.subscription.run(ctx, s)
 				}
 				return s.divideSpanAndScheduleRegionRequests(ctx, task)
 			})
