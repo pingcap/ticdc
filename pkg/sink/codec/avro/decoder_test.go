@@ -78,7 +78,7 @@ func TestDecodedTableInfoLocatesRowByPrimaryKey(t *testing.T) {
 	}
 	for _, primaryKeys := range [][]string{{"a", "b"}, {"b"}} {
 		t.Run(strings.Join(primaryKeys, ","), func(t *testing.T) {
-			columns, _, _, err := avroData2Columns(map[string]any{
+			columns, _, err := avroData2Columns(map[string]any{
 				"a": int64(1), "b": int64(2), "c": int64(3),
 			}, fields)
 			require.NoError(t, err)
@@ -347,7 +347,7 @@ func TestDecodedTableInfoWithoutKeyColumnsHasNoRowLocator(t *testing.T) {
 		map[string]any{"name": "a", "type": map[string]any{"connect.parameters": map[string]any{"tidb_type": "INT"}}},
 		map[string]any{"name": "b", "type": map[string]any{"connect.parameters": map[string]any{"tidb_type": "INT"}}},
 	}
-	columns, _, _, err := avroData2Columns(map[string]any{"a": int64(1), "b": int64(2)}, fields)
+	columns, _, err := avroData2Columns(map[string]any{"a": int64(1), "b": int64(2)}, fields)
 	require.NoError(t, err)
 
 	tableInfo := newTableInfo(common.NewTableInfoProvider(), "test", "t", columns, nil)
@@ -365,24 +365,22 @@ func TestNullTimeColumnPrecision(t *testing.T) {
 		map[string]any{"name": "t", "type": map[string]any{"connect.parameters": map[string]any{"tidb_type": "TIME"}}},
 	}
 
-	columns, _, precise, err := avroData2Columns(map[string]any{"id": int64(1), "t": nil}, fields)
+	nullColumns, nullData, err := avroData2Columns(map[string]any{"id": int64(1), "t": nil}, fields)
 	require.NoError(t, err)
-	require.False(t, precise)
-	require.Equal(t, types.MaxFsp, columns[1].GetDecimal())
+	require.Equal(t, types.MaxFsp, nullColumns[1].GetDecimal())
 
-	columns, _, precise, err = avroData2Columns(map[string]any{
+	columns, data, err := avroData2Columns(map[string]any{
 		"id": int64(1), "t": "01:02:03.123",
 	}, fields)
 	require.NoError(t, err)
-	require.True(t, precise)
 	require.Equal(t, 3, columns[1].GetDecimal())
 
 	cache := common.NewTableInfoProvider()
-	queryTableInfo(cache, "test", "t", 100, columns, nil, false)
+	queryTableInfo(cache, "test", "t", 100, nullColumns, nil, nullData, nil)
 	_, cached := cache.ReadAt("test", "t", 101)
 	require.Nil(t, cached)
 
-	queryTableInfo(cache, "test", "t", 100, columns, nil, true)
+	queryTableInfo(cache, "test", "t", 100, columns, nil, data, nil)
 	_, cached = cache.ReadAt("test", "t", 101)
 	require.NotNil(t, cached)
 	require.Equal(t, 3, cached.GetColumns()[1].GetDecimal())

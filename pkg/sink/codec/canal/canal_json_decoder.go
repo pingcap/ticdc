@@ -19,6 +19,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -89,15 +90,12 @@ type decoder struct {
 	cache        *common.TableInfoProvider
 }
 
-// NewDecoder returns a canal-json decoder.
+// NewDecoder returns a canal-json decoder, reusing storage when provided.
 func NewDecoder(
-	ctx context.Context, codecConfig *common.Config, db *sql.DB,
+	ctx context.Context, codecConfig *common.Config, db *sql.DB, storage storeapi.Storage,
 ) (common.EventDecoder, error) {
-	var (
-		storage storeapi.Storage
-		err     error
-	)
-	if codecConfig.LargeMessageHandle.EnableClaimCheck() {
+	var err error
+	if storage == nil && codecConfig.LargeMessageHandle.EnableClaimCheck() {
 		storageURI := codecConfig.LargeMessageHandle.ClaimCheckStorageURI
 		storage, err = util.GetExternalStorageWithDefaultTimeout(ctx, storageURI)
 		if err != nil {
@@ -558,6 +556,47 @@ func (d *decoder) ShareTableInfo(cache *common.TableInfoProvider) {
 	d.cache = cache
 }
 
+type canalLayout struct {
+	mysqlTypes map[string]string
+	pkNames    []string
+}
+
+func (l *canalLayout) matches(msg canalJSONMessageInterface) bool {
+	if !samePKNames(l.pkNames, msg.getPKNames()) {
+		return false
+	}
+	types := msg.getMySQLType()
+	if msg.eventType() != canal.EventType_DELETE && len(types) != len(l.mysqlTypes) {
+		return false
+	}
+	for col, typ := range types {
+		if cached, ok := l.mysqlTypes[col]; !ok || cached != typ {
+			return false
+		}
+	}
+	return true
+}
+
+func samePKNames(lhs, rhs []string) bool {
+	if len(lhs) != len(rhs) {
+		return false
+	}
+	if slices.Equal(lhs, rhs) {
+		return true
+	}
+	for _, name := range rhs {
+		if !slices.Contains(lhs, name) {
+			return false
+		}
+	}
+	for _, name := range lhs {
+		if !slices.Contains(rhs, name) {
+			return false
+		}
+	}
+	return true
+}
+
 func (d *decoder) queryTableInfo(
 	msg canalJSONMessageInterface, cacheable bool,
 ) *commonType.TableInfo {
@@ -566,18 +605,33 @@ func (d *decoder) queryTableInfo(
 
 	// A message rebuilt from a snapshot describes its own layout: the snapshot
 	// reports enum/set as labels, while the shared layout holds the wire types.
-	var version uint64
+	var (
+		version uint64
+		cached  *commonType.TableInfo
+		meta    any
+	)
 	if cacheable {
-		var tableInfo *commonType.TableInfo
-		version, tableInfo = d.cache.ReadAt(schemaName, tableName, msg.getCommitTs())
-		if tableInfo != nil {
-			return tableInfo
+		version, cached, meta = d.cache.ReadAtWithMeta(schemaName, tableName, msg.getCommitTs())
+		if layout, ok := meta.(*canalLayout); cached != nil && ok && layout.matches(msg) {
+			return cached
 		}
 	}
 	tableInfo := newTableInfo(d.cache, msg)
 	d.cache.AddBlockTableID(schemaName, tableName, tableInfo.TableName.TableID)
 	if cacheable && isCacheableCanalTableInfo(msg) {
-		d.cache.Write(schemaName, tableName, version, tableInfo)
+		writeVersion := version
+		if cached != nil {
+			commitTs := msg.getCommitTs()
+			if commitTs <= version {
+				return tableInfo
+			}
+			writeVersion = commitTs
+		}
+		layout := &canalLayout{
+			mysqlTypes: maps.Clone(msg.getMySQLType()),
+			pkNames:    slices.Clone(msg.getPKNames()),
+		}
+		d.cache.WriteWithMeta(schemaName, tableName, writeVersion, tableInfo, layout)
 	}
 	return tableInfo
 }
