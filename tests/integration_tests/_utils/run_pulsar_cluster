@@ -54,40 +54,49 @@ mtls_client_conf=$(
 	EOF
 )
 
-oauth_client_conf=$(
-	cat <<-EOF
+if [ "$cluster_type" == "oauth" ]; then
+	set +x
+	oauth_token_secret=$(openssl rand -base64 48 | tr -d '\n')
+	oauth_token_secret_base64=$(printf '%s' "$oauth_token_secret" | base64 | tr -d '\n')
+	oauth_client_id=1234
+	oauth_client_secret=$(openssl rand -base64 32 | tr -d '\n')
 
-		    webServiceUrl=http://localhost:8080/
-		    brokerServiceUrl=pulsar://localhost:6650/
-		    authPlugin=org.apache.pulsar.client.impl.auth.oauth2.AuthenticationOAuth2
-		    authParams={"privateKey":"${workdir}/credential.json","audience":"cdc-api-uri","issuerUrl":"http://localhost:9096"}
-	EOF
-)
+	oauth_client_conf=$(
+		cat <<-EOF
 
-oauth_conf=$(
-	cat <<-EOF
+			    webServiceUrl=http://localhost:8080/
+			    brokerServiceUrl=pulsar://localhost:6650/
+			    authPlugin=org.apache.pulsar.client.impl.auth.oauth2.AuthenticationOAuth2
+			    authParams={"privateKey":"${workdir}/credential.json","audience":"cdc-api-uri","issuerUrl":"http://localhost:9096"}
+		EOF
+	)
 
-		authenticationEnabled=true
-		authenticationProviders=org.apache.pulsar.broker.authentication.AuthenticationProviderToken
+	oauth_conf=$(
+		cat <<-EOF
 
-		brokerClientAuthenticationPlugin=org.apache.pulsar.client.impl.auth.oauth2.AuthenticationOAuth2
-		brokerClientAuthenticationParameters={"privateKey":"file://${workdir}/credential.json","audience":"cdc-api-uri","issuerUrl":"http://localhost:9096"}
-		tokenSecretKey=data:;base64,U0poWDM2X0thcFlTeWJCdEpxMzVseFhfQnJyNExSVVJTa203UW1YSkdteThwVUZXOUVJT2NWUVBzeWt6OS1qag==
-	EOF
-)
+			authenticationEnabled=true
+			authenticationProviders=org.apache.pulsar.broker.authentication.AuthenticationProviderToken
 
-credential_json=$(
-	cat <<-EOF
+			brokerClientAuthenticationPlugin=org.apache.pulsar.client.impl.auth.oauth2.AuthenticationOAuth2
+			brokerClientAuthenticationParameters={"privateKey":"file://${workdir}/credential.json","audience":"cdc-api-uri","issuerUrl":"http://localhost:9096"}
+			tokenSecretKey=data:;base64,${oauth_token_secret_base64}
+		EOF
+	)
 
-		    {
-		        "client_id":"1234",
-		        "client_secret":"e0KVlA2EiBfjoN13olyZd2kv1KL",
-		        "audience":"cdc-api-uri",
-		        "issuer_url":"http://localhost:9096",
-		        "type": "client_credentials"
-		    }
-	EOF
-)
+	credential_json=$(
+		cat <<-EOF
+
+			    {
+			        "client_id":"${oauth_client_id}",
+			        "client_secret":"${oauth_client_secret}",
+			        "audience":"cdc-api-uri",
+			        "issuer_url":"http://localhost:9096",
+			        "type": "client_credentials"
+			    }
+		EOF
+	)
+	set -x
+fi
 
 cert_server_conf=$(
 	cat <<-'EOF'
@@ -143,7 +152,13 @@ if [ "$cluster_type" == "mtls" ]; then
 	pulsar_port=6651
 	gen_mtls_config
 elif [ "$cluster_type" == "oauth" ]; then
-	oauth2-server >>$workdir/oauth_server.log 2>&1 &
+	set +x
+	oauth2-server \
+		--token-secret "$oauth_token_secret" \
+		--client-id "$oauth_client_id" \
+		--client-secret "$oauth_client_secret" \
+		>>$workdir/oauth_server.log 2>&1 &
+	set -x
 	echo "Waiting for oauth2 server to be ready..."
 	i=0
 	while ! nc -z localhost "9096"; do

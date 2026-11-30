@@ -403,6 +403,9 @@ func TestPrepareRootDirRecreatesOwnedChangefeedDir(t *testing.T) {
 	)
 	require.NoError(t, err)
 	t.Cleanup(manager.Close)
+	workDirInfo, err := os.Stat(manager.workDir)
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0o700), workDirInfo.Mode().Perm())
 
 	_, err = os.Stat(segmentPath)
 	require.ErrorIs(t, err, os.ErrNotExist)
@@ -433,8 +436,9 @@ func TestCloseRemovesOwnedChangefeedDir(t *testing.T) {
 	require.True(t, entry.IsSpilled())
 
 	segmentPath := filepath.Join(manager.workDir, "segment-000001.log")
-	_, err = os.Stat(segmentPath)
+	segmentInfo, err := os.Stat(segmentPath)
 	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0o600), segmentInfo.Mode().Perm())
 
 	manager.Close()
 

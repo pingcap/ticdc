@@ -103,10 +103,13 @@ func main() {
 	}
 	// Flags for the root command
 	cmd.Flags().StringVar(&serverConfig.tokenSignSecret, "token-secret",
-		"SJhX36_KapYSybBtJq35lxX_Brr4LRURSkm7QmXJGmy8pUFW9EIOcVQPsykz9-jj", "Secret to sign token")
-	cmd.Flags().StringVar(&serverConfig.clientID, "client-id", "1234", "Client ID of oauth2")
-	cmd.Flags().StringVar(&serverConfig.clientSecret, "client-secret", "e0KVlA2EiBfjoN13olyZd2kv1KL", "Client secret of oauth2")
+		"", "Secret to sign token")
+	cmd.Flags().StringVar(&serverConfig.clientID, "client-id", "", "Client ID of oauth2")
+	cmd.Flags().StringVar(&serverConfig.clientSecret, "client-secret", "", "Client secret of oauth2")
 	cmd.Flags().IntVar(&serverConfig.port, "log-file", 9096, "log file path")
+	_ = cmd.MarkFlagRequired("token-secret")
+	_ = cmd.MarkFlagRequired("client-id")
+	_ = cmd.MarkFlagRequired("client-secret")
 	if err := cmd.Execute(); err != nil {
 		fmt.Println(err)
 	}
