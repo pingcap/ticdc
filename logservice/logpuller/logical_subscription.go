@@ -21,6 +21,7 @@ import (
 	"github.com/pingcap/log"
 	"github.com/pingcap/ticdc/heartbeatpb"
 	"go.uber.org/zap"
+	"golang.org/x/sync/errgroup"
 )
 
 // logicalSubscription represents one Subscribe call: a table key range, its
@@ -46,37 +47,65 @@ type logicalSubscription struct {
 	split *splitSubscription
 }
 
-// run counts the Regions covering the original range, activates the selected
-// spans, and schedules their Region requests. It runs once when splitting is
-// enabled; later Region retries use the boundaries chosen here.
-func (s *logicalSubscription) run(ctx context.Context, client *subscriptionClient) error {
+// handleSubscriptions initializes new subscriptions with bounded concurrency.
+// Initialization selects and registers their spans before submitting range tasks,
+// so the Region scheduling pipeline only receives spans ready to pull events.
+func (s *subscriptionClient) handleSubscriptions(ctx context.Context) error {
+	g, ctx := errgroup.WithContext(ctx)
+	g.SetLimit(1024)
+	for {
+		select {
+		case <-ctx.Done():
+			if err := g.Wait(); err != nil {
+				return err
+			}
+			return ctx.Err()
+		case sub := <-s.subscriptionCh:
+			g.Go(func() error { return sub.initialize(ctx, s) })
+		}
+	}
+}
+
+// initialize selects the spans for one Subscribe call and registers their event
+// paths. Splitting is decided once from the initial Region count when enabled;
+// otherwise the original span is used without a planning pass. It then queues
+// ordinary range tasks for Region scheduling, including for internal child spans.
+func (s *logicalSubscription) initialize(ctx context.Context, client *subscriptionClient) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	plan := spanSplitPlan{
 		span:     s.span.span,
 		config:   client.splitConfig,
 		startKey: s.span.span.StartKey,
 	}
-	if err := client.forEachRegion(ctx, s.span.span, s.span, plan.addRegion); err != nil {
-		return err
+	spans := []heartbeatpb.TableSpan{s.span.span}
+	if client.splitConfig.EnableSpanSplit {
+		if err := client.forEachRegion(ctx, s.span.span, s.span, plan.addRegion); err != nil {
+			return err
+		}
+		spans = plan.finish()
 	}
-	spans := s.activate(client, plan.finish())
-	if len(spans) > 1 {
+	subscriptions := s.activate(client, spans)
+	if len(subscriptions) > 1 {
 		log.Info("split upstream subscription into internal spans",
 			zap.Uint64("subscriptionID", uint64(s.span.subID)),
 			zap.Int64("tableID", s.span.span.TableID),
 			zap.Int("regionCount", plan.regionCount),
-			zap.Int("spanCount", len(spans)))
+			zap.Int("spanCount", len(subscriptions)))
 	}
-	for _, span := range spans {
-		if err := client.divideSpanAndScheduleRegionRequests(ctx, rangeTask{
+	for _, span := range subscriptions {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		client.scheduleRangeRequest(ctx, rangeTask{
 			span:           span.span,
 			subscribedSpan: span,
 			filterLoop:     span.filterLoop,
 			priority:       span.baseScanPriority,
-		}); err != nil {
-			return err
-		}
+		})
 	}
-	return nil
+	return ctx.Err()
 }
 
 // activate registers the spans that will pull Region events. A single span

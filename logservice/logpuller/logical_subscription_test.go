@@ -15,9 +15,11 @@
 package logpuller
 
 import (
+	"context"
 	"fmt"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/pingcap/ticdc/heartbeatpb"
 	"github.com/pingcap/ticdc/pkg/common"
@@ -56,16 +58,27 @@ func TestSplitSubscriptionDiscovery(t *testing.T) {
 			parent := group.parent
 			client.Subscribe(parent.subID, parent.span, parent.startTs, parent.consumeKVEvents,
 				parent.advanceResolvedTs, 0, true, ScanPriorityHigh)
-			task := <-client.rangeTaskCh
+			owner := <-client.subscriptionCh
 			value, exists := client.logicalSubscriptions.Load(parent.subID)
 			require.True(t, exists)
-			owner := value.(*logicalSubscription)
-			if test.enabled {
-				require.Same(t, owner, task.logicalSubscription)
-				require.Nil(t, owner.split, "planning must not create a split subscription")
-				require.NoError(t, task.logicalSubscription.run(client.ctx, client))
-			} else {
-				require.Nil(t, task.logicalSubscription)
+			require.Same(t, owner, value)
+			require.Nil(t, owner.split, "queuing a subscription must not create child spans")
+			require.Empty(t, client.spanRegistry.spans)
+			require.Empty(t, client.rangeTaskCh)
+			if !test.enabled {
+				// Disabled splitting must initialize without loading Region metadata.
+				client.upstream.regionCache = nil
+			}
+			require.NoError(t, owner.initialize(client.ctx, client))
+			client.upstream.regionCache = cache
+			require.Zero(t, client.regionScheduler.taskQueue.Len(), "initialization must only queue range tasks")
+			expectedTasks := 1
+			if test.split {
+				expectedTasks = 3
+			}
+			require.Len(t, client.rangeTaskCh, expectedTasks)
+			for range expectedTasks {
+				task := <-client.rangeTaskCh
 				require.NoError(t, client.divideSpanAndScheduleRegionRequests(client.ctx, task))
 			}
 			value, exists = client.logicalSubscriptions.Load(parent.subID)
@@ -96,7 +109,7 @@ func TestSplitSubscriptionDiscovery(t *testing.T) {
 					}
 				} else {
 					require.Equal(t, parent.subID, region.subscribedSpan.subID)
-					require.Same(t, task.subscribedSpan, region.subscribedSpan)
+					require.Same(t, owner.span, region.subscribedSpan)
 					require.Nil(t, region.subscribedSpan.splitSubscription)
 				}
 			}
@@ -118,25 +131,60 @@ func TestSplitSubscriptionDiscovery(t *testing.T) {
 }
 
 func TestSubscriptionCanceledBeforePlanning(t *testing.T) {
-	client, group := newSplitSubscriptionForTest(t, func([]common.RawKVEntry, func()) bool {
-		t.Fatal("a canceled planner must not deliver events")
-		return false
-	}, func(uint64) { t.Fatal("a canceled planner must not publish progress") })
+	for _, enabled := range []bool{false, true} {
+		t.Run(fmt.Sprint(enabled), func(t *testing.T) {
+			client, group := newSplitSubscriptionForTest(t, func([]common.RawKVEntry, func()) bool {
+				t.Fatal("a canceled subscription must not deliver events")
+				return false
+			}, func(uint64) { t.Fatal("a canceled subscription must not publish progress") })
+			client.splitConfig.EnableSpanSplit = enabled
+			parent := group.parent
+			client.logicalSubscriptions.Delete(parent.subID)
+			client.Subscribe(parent.subID, parent.span, parent.startTs, parent.consumeKVEvents,
+				parent.advanceResolvedTs, 0, true, ScanPriorityHigh)
+			owner := <-client.subscriptionCh
+			client.Unsubscribe(parent.subID)
+			require.True(t, owner.span.stopped.Load())
+			_, exists := client.logicalSubscriptions.Load(parent.subID)
+			require.False(t, exists)
+			require.NoError(t, owner.initialize(client.ctx, client))
+			_, exists = client.logicalSubscriptions.Load(parent.subID)
+			require.False(t, exists)
+			require.Empty(t, client.spanRegistry.spans)
+			require.Empty(t, client.rangeTaskCh)
+			require.Zero(t, client.regionScheduler.taskQueue.Len())
+		})
+	}
+}
+
+func TestSubscriptionInitializationCanceledWhileQueuing(t *testing.T) {
+	client, group := newSplitSubscriptionForTest(t, func([]common.RawKVEntry, func()) bool { return false }, func(uint64) {})
+	client.splitConfig.EnableSpanSplit = false
+	// Keep the Region scheduling queue blocked to exercise initialization's
+	// backpressure without starting Region requests.
+	client.rangeTaskCh = make(chan rangeTask)
 	parent := group.parent
 	client.logicalSubscriptions.Delete(parent.subID)
 	client.Subscribe(parent.subID, parent.span, parent.startTs, parent.consumeKVEvents,
 		parent.advanceResolvedTs, 0, true, ScanPriorityHigh)
-	task := <-client.rangeTaskCh
-	require.NotNil(t, task.logicalSubscription)
+	ctx, cancel := context.WithCancel(client.ctx)
+	t.Cleanup(cancel)
+	done := make(chan error, 1)
+	go func() { done <- client.handleSubscriptions(ctx) }()
+	require.Eventually(t, func() bool {
+		return client.spanRegistry.Get(parent.subID) != nil
+	}, 5*time.Second, time.Millisecond)
 	client.Unsubscribe(parent.subID)
-	require.True(t, task.subscribedSpan.stopped.Load())
+	cancel()
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(5 * time.Second):
+		t.Fatal("subscription initialization did not stop while queuing a range task")
+	}
+	require.Empty(t, client.spanRegistry.spans)
 	_, exists := client.logicalSubscriptions.Load(parent.subID)
 	require.False(t, exists)
-	require.NoError(t, task.logicalSubscription.run(client.ctx, client))
-	_, exists = client.logicalSubscriptions.Load(parent.subID)
-	require.False(t, exists)
-	require.Empty(t, client.spanRegistry.spans)
-	require.Zero(t, client.regionScheduler.taskQueue.Len())
 }
 
 func TestSubscriptionCancelAfterActivation(t *testing.T) {
@@ -197,10 +245,10 @@ func TestSubscriptionConcurrentActivationAndCancel(t *testing.T) {
 				close(start)
 				wg.Wait()
 				require.True(t, parent.stopped.Load())
-				// A queued planning task can still hold the logicalSubscription
+				// A queued initialization task can still hold the logicalSubscription
 				// after Unsubscribe removes it from the map. Running that task
 				// must leave both the original span and child spans unregistered.
-				require.NoError(t, owner.run(client.ctx, client))
+				require.NoError(t, owner.initialize(client.ctx, client))
 				_, exists := client.logicalSubscriptions.Load(parent.subID)
 				require.False(t, exists)
 				require.Empty(t, client.spanRegistry.spans)

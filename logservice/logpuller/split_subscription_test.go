@@ -88,6 +88,7 @@ func newSplitSubscriptionForTest(
 		resolveLockTaskCh:      make(chan resolveLockTask, 10),
 		memoryQuota:            newMemoryQuotaController(1<<20, 1024),
 		regionScheduler:        &regionRequestScheduler{taskQueue: priorityqueue.New[*regionPriorityTask]()},
+		subscriptionCh:         make(chan *logicalSubscription, 10),
 		rangeTaskCh:            make(chan rangeTask, 10),
 		splitConfig:            config.PullerSplitConfig{EnableSpanSplit: true, RegionThreshold: 2, RegionCountPerSpan: 1},
 	}

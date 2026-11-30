@@ -83,10 +83,6 @@ type rangeTask struct {
 	subscribedSpan *subscribedSpan
 	filterLoop     bool
 	priority       ScanPriorityLevel
-	// logicalSubscription is set on the first task when span splitting is enabled.
-	// It counts Regions and chooses internal spans before scheduling requests.
-	// Child tasks and Region retries leave it nil and use subscribedSpan directly.
-	logicalSubscription *logicalSubscription
 }
 
 // upstreamHandle contains the stable TiKV and PD dependencies shared by the
@@ -152,8 +148,11 @@ type subscriptionClient struct {
 	logicalSubscriptions sync.Map // SubscriptionID -> *logicalSubscription
 	splitConfig          config.PullerSplitConfig
 
-	// rangeTaskCh is used to receive range tasks.
-	// The tasks will be handled in `handleRangeTask` goroutine.
+	// subscriptionCh queues new subscriptions for initialization. Once their
+	// spans are selected and registered, they submit ordinary range tasks.
+	subscriptionCh chan *logicalSubscription
+	// rangeTaskCh queues ranges of registered spans for Region discovery and
+	// scheduling in handleRangeTasks, including retries of existing requests.
 	rangeTaskCh chan rangeTask
 	// resolveLockTaskCh is used to receive resolve lock tasks.
 	// The tasks will be handled in `handleResolveLockTasks` goroutine.
@@ -176,6 +175,7 @@ func NewSubscriptionClient(
 		},
 		lockResolver: lockResolver,
 
+		subscriptionCh:         make(chan *logicalSubscription, 1024),
 		rangeTaskCh:            make(chan rangeTask, 1024),
 		resolveLockTaskCh:      make(chan resolveLockTask, 1024),
 		resolveLockRateLimiter: newResolveLockRateLimiter(),
@@ -236,10 +236,11 @@ func (s *subscriptionClient) updateMetrics(ctx context.Context) error {
 // Subscribe starts pulling events for a table key range from startTs. TableID
 // must be nonzero. The supplied subID identifies the subscription to Unsubscribe.
 //
-// With span splitting enabled, the queued task first counts Regions and decides
-// whether to create internal child spans. All children use the supplied consumer,
-// and advanceResolvedTs receives their minimum consumed progress. Without
-// splitting, the original span is registered immediately for the queued task.
+// Initialization runs asynchronously: it selects and registers the spans, then
+// submits their Region scheduling tasks. With span splitting enabled, it first
+// counts Regions to decide whether to create internal child spans. All children
+// use the supplied consumer, and advanceResolvedTs receives their minimum
+// consumed progress.
 func (s *subscriptionClient) Subscribe(
 	subID SubscriptionID,
 	span heartbeatpb.TableSpan,
@@ -270,24 +271,13 @@ func (s *subscriptionClient) Subscribe(
 		time.Duration(config.GetGlobalServerConfig().Debug.Puller.OldStartTsScanLowPriorityThreshold),
 	)
 	rt.baseScanPriority = normalizeScanPriority(scanPriority)
-	task := rangeTask{
-		span:           span,
-		subscribedSpan: rt,
-		filterLoop:     rt.filterLoop,
-		priority:       rt.baseScanPriority,
-	}
 	sub := &logicalSubscription{span: rt}
 	s.logicalSubscriptions.Store(subID, sub)
-	if s.splitConfig.EnableSpanSplit {
-		task.logicalSubscription = sub
-	} else {
-		sub.activate(s, []heartbeatpb.TableSpan{span})
-	}
 
 	select {
 	case <-s.ctx.Done():
 		log.Warn("subscribes span failed, the subscription client has closed")
-	case s.rangeTaskCh <- task:
+	case s.subscriptionCh <- sub:
 		log.Info("subscribes span done", zap.Uint64("subscriptionID", uint64(subID)),
 			zap.Int64("tableID", span.TableID), zap.Uint64("startTs", startTs))
 	}
@@ -312,6 +302,7 @@ func (s *subscriptionClient) Run(ctx context.Context) error {
 
 	// The goroutines are listed by data flow; errgroup does not guarantee their
 	// actual startup order.
+	g.Go(func() error { return s.handleSubscriptions(ctx) })
 	g.Go(func() error { return s.handleRangeTasks(ctx) })
 	g.Go(func() error { return s.regionScheduler.Run(ctx, g) })
 	g.Go(func() error { return s.failureHandler.Run(ctx) })
@@ -385,9 +376,6 @@ func (s *subscriptionClient) handleRangeTasks(ctx context.Context) error {
 			return ctx.Err()
 		case task := <-s.rangeTaskCh:
 			g.Go(func() error {
-				if task.logicalSubscription != nil {
-					return task.logicalSubscription.run(ctx, s)
-				}
 				return s.divideSpanAndScheduleRegionRequests(ctx, task)
 			})
 		}
