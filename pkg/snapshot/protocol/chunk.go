@@ -144,7 +144,15 @@ func decode(r io.Reader, expected Header, span Span, ref Chunk, emit func([]byte
 			if n, err := r.Read(tail[:]); n != 0 || err != io.EOF {
 				return seen, Invalid("trailing chunk bytes")
 			}
-			if footer.Blocks != seen.Blocks || footer.KVCount != seen.KVCount || footer.LogicalBytes != seen.LogicalBytes || !bytes.Equal(footer.First, seen.First) || !bytes.Equal(footer.Last, seen.Last) || footer.KVCount != ref.KVCount || footer.LogicalBytes != ref.LogicalBytes || !bytes.Equal(footer.First, ref.First) || !bytes.Equal(footer.Last, ref.Last) {
+			if footer.Blocks != seen.Blocks ||
+				footer.KVCount != seen.KVCount ||
+				footer.LogicalBytes != seen.LogicalBytes ||
+				!bytes.Equal(footer.First, seen.First) ||
+				!bytes.Equal(footer.Last, seen.Last) ||
+				footer.KVCount != ref.KVCount ||
+				footer.LogicalBytes != ref.LogicalBytes ||
+				!bytes.Equal(footer.First, ref.First) ||
+				!bytes.Equal(footer.Last, ref.Last) {
 				return seen, Invalid("footer/statistics mismatch")
 			}
 			return footer, nil

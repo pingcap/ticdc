@@ -19,7 +19,12 @@ import (
 
 // FreezeSchema reads metadata at the backup timestamp directly. It never
 // registers tables or versions in the incremental SchemaStore.
-func FreezeSchema(ctx context.Context, storage kv.Storage, ts uint64, cfg *config.ChangefeedConfig) (bootstrap.SchemaBundle, []protocol.Span, error) {
+func FreezeSchema(
+	ctx context.Context,
+	storage kv.Storage,
+	ts uint64,
+	cfg *config.ChangefeedConfig,
+) (bootstrap.SchemaBundle, []protocol.Span, error) {
 	bundle := bootstrap.SchemaBundle{SnapshotTS: ts}
 	f, err := filter.NewFilter(cfg.Filter, "", cfg.CaseSensitive, cfg.ForceReplicate)
 	if err != nil {

@@ -240,7 +240,11 @@ func ValidatePlan(spec Spec, p Plan) error {
 		next := s.Start
 		for idx < len(ranges) && ranges[idx].TableID == s.TableID && bytes.Compare(ranges[idx].Start, s.End) < 0 {
 			r := ranges[idx]
-			if r.RangeID == "" || ids[r.RangeID] || !bytes.Equal(r.Start, next) || bytes.Compare(r.Start, r.End) >= 0 || bytes.Compare(r.End, s.End) > 0 {
+			if r.RangeID == "" ||
+				ids[r.RangeID] ||
+				!bytes.Equal(r.Start, next) ||
+				bytes.Compare(r.Start, r.End) >= 0 ||
+				bytes.Compare(r.End, s.End) > 0 {
 				return Invalid("coverage hole, overlap, or duplicate range")
 			}
 			ids[r.RangeID] = true
@@ -258,13 +262,26 @@ func ValidatePlan(spec Spec, p Plan) error {
 }
 
 func ValidateExport(spec Spec, plan ObjectRef, r Span, e Export) error {
-	if e.ProtocolVersion != 1 || e.JobID != spec.JobID || e.SnapshotID != spec.SnapshotID || e.SnapshotTS != spec.SnapshotTS || e.PlanDigest != plan.Digest || !SameSpan(r, e.Range) || e.AttemptID == "" {
+	if e.ProtocolVersion != 1 ||
+		e.JobID != spec.JobID ||
+		e.SnapshotID != spec.SnapshotID ||
+		e.SnapshotTS != spec.SnapshotTS ||
+		e.PlanDigest != plan.Digest ||
+		!SameSpan(r, e.Range) ||
+		e.AttemptID == "" {
 		return Invalid("export identity mismatch")
 	}
 	var count uint64
 	var last []byte
 	for _, c := range e.Chunks {
-		if c.Size <= 0 || c.Size > 64<<20 || c.KVCount == 0 || len(c.Digest) != 64 || bytes.Compare(c.First, r.Start) < 0 || bytes.Compare(c.First, c.Last) > 0 || bytes.Compare(c.Last, r.End) >= 0 || last != nil && bytes.Compare(last, c.First) >= 0 {
+		if c.Size <= 0 ||
+			c.Size > 64<<20 ||
+			c.KVCount == 0 ||
+			len(c.Digest) != 64 ||
+			bytes.Compare(c.First, r.Start) < 0 ||
+			bytes.Compare(c.First, c.Last) > 0 ||
+			bytes.Compare(c.Last, r.End) >= 0 ||
+			last != nil && bytes.Compare(last, c.First) >= 0 {
 			return Invalid("invalid chunk bounds or size")
 		}
 		last = c.Last

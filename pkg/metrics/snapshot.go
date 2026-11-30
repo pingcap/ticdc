@@ -10,20 +10,82 @@ import (
 var snapshotLabels = []string{GetKeyspaceLabel(), "changefeed", "stage"}
 
 var (
-	snapshotRetries  = prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: "ticdc", Subsystem: "snapshot", Name: "retries_total", Help: "CSE command retries started after a failed attempt."}, snapshotLabels)
-	snapshotBytes    = prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: "ticdc", Subsystem: "snapshot", Name: "bytes_total", Help: "Logical KV bytes published by export or acknowledged by the sink, including replayed writes."}, snapshotLabels)
-	snapshotRows     = prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: "ticdc", Subsystem: "snapshot", Name: "rows_total", Help: "KV rows published by export or acknowledged by the sink, including replayed writes."}, snapshotLabels)
-	snapshotStarted  = prometheus.NewGaugeVec(prometheus.GaugeOpts{Namespace: "ticdc", Subsystem: "snapshot", Name: "stage_started_timestamp_seconds", Help: "Start of the latest execution attempt's stage. Export and apply overlap."}, snapshotLabels)
-	snapshotFinished = prometheus.NewGaugeVec(prometheus.GaugeOpts{Namespace: "ticdc", Subsystem: "snapshot", Name: "stage_finished_timestamp_seconds", Help: "Successful finish of the latest execution attempt's stage; zero while unfinished."}, snapshotLabels)
-	snapshotWorkers  = prometheus.NewGaugeVec(prometheus.GaugeOpts{Namespace: "ticdc", Subsystem: "snapshot", Name: "active_workers", Help: "Active CSE commands or range apply workers."}, snapshotLabels)
-	snapshotDuration = prometheus.NewHistogramVec(prometheus.HistogramOpts{Namespace: "ticdc", Subsystem: "snapshot", Name: "operation_duration_seconds", Help: "CSE command, shared write-budget acquisition, and batch enqueue-to-ACK duration.", Buckets: prometheus.ExponentialBuckets(0.001, 4, 11)}, snapshotLabels)
-	snapshotErrors   = prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: "ticdc", Subsystem: "snapshot", Name: "errors_total", Help: "Failed CSE commands or snapshot executions. Canceled executions are included."}, snapshotLabels)
-	snapshotCPU      = prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: "ticdc", Subsystem: "snapshot", Name: "cse_cpu_seconds_total", Help: "Completed CSE commands' user and system CPU seconds."}, []string{GetKeyspaceLabel(), "changefeed"})
-	snapshotValues   = prometheus.NewGaugeVec(prometheus.GaugeOpts{Namespace: "ticdc", Subsystem: "snapshot", Name: "resource", Help: "Snapshot resource/progress values; kind identifies bytes, configured limits, or range counts."}, []string{GetKeyspaceLabel(), "changefeed", "kind"})
+	snapshotRetries = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: "ticdc",
+		Subsystem: "snapshot",
+		Name:      "retries_total",
+		Help:      "CSE command retries started after a failed attempt.",
+	}, snapshotLabels)
+	snapshotBytes = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: "ticdc",
+		Subsystem: "snapshot",
+		Name:      "bytes_total",
+		Help:      "Logical KV bytes published by export or acknowledged by the sink, including replayed writes.",
+	}, snapshotLabels)
+	snapshotRows = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: "ticdc",
+		Subsystem: "snapshot",
+		Name:      "rows_total",
+		Help:      "KV rows published by export or acknowledged by the sink, including replayed writes.",
+	}, snapshotLabels)
+	snapshotStarted = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Namespace: "ticdc",
+		Subsystem: "snapshot",
+		Name:      "stage_started_timestamp_seconds",
+		Help:      "Start of the latest execution attempt's stage. Export and apply overlap.",
+	}, snapshotLabels)
+	snapshotFinished = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Namespace: "ticdc",
+		Subsystem: "snapshot",
+		Name:      "stage_finished_timestamp_seconds",
+		Help:      "Successful finish of the latest execution attempt's stage; zero while unfinished.",
+	}, snapshotLabels)
+	snapshotWorkers = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Namespace: "ticdc",
+		Subsystem: "snapshot",
+		Name:      "active_workers",
+		Help:      "Active CSE commands or range apply workers.",
+	}, snapshotLabels)
+	snapshotDuration = prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Namespace: "ticdc",
+		Subsystem: "snapshot",
+		Name:      "operation_duration_seconds",
+		Help:      "CSE command, shared write-budget acquisition, and batch enqueue-to-ACK duration.",
+		Buckets:   prometheus.ExponentialBuckets(0.001, 4, 11),
+	}, snapshotLabels)
+	snapshotErrors = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: "ticdc",
+		Subsystem: "snapshot",
+		Name:      "errors_total",
+		Help:      "Failed CSE commands or snapshot executions. Canceled executions are included.",
+	}, snapshotLabels)
+	snapshotCPU = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: "ticdc",
+		Subsystem: "snapshot",
+		Name:      "cse_cpu_seconds_total",
+		Help:      "Completed CSE commands' user and system CPU seconds.",
+	}, []string{GetKeyspaceLabel(), "changefeed"})
+	snapshotValues = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Namespace: "ticdc",
+		Subsystem: "snapshot",
+		Name:      "resource",
+		Help:      "Snapshot resource/progress values; kind identifies bytes, configured limits, or range counts.",
+	}, []string{GetKeyspaceLabel(), "changefeed", "kind"})
 )
 
 func initSnapshotMetrics(r *prometheus.Registry) {
-	r.MustRegister(snapshotBytes, snapshotRows, snapshotStarted, snapshotFinished, snapshotWorkers, snapshotDuration, snapshotErrors, snapshotRetries, snapshotCPU, snapshotValues)
+	r.MustRegister(
+		snapshotBytes,
+		snapshotRows,
+		snapshotStarted,
+		snapshotFinished,
+		snapshotWorkers,
+		snapshotDuration,
+		snapshotErrors,
+		snapshotRetries,
+		snapshotCPU,
+		snapshotValues,
+	)
 }
 
 // SnapshotStatistics is shared by one executor's exporter, controller and sink.
@@ -88,13 +150,14 @@ func (s *SnapshotStatistics) Add(kind string, delta float64) {
 	}
 }
 
-func (s *SnapshotStatistics) Process(cpu float64, peakRSS int64) {
+func (s *SnapshotStatistics) Process(cpu float64, accountingPeakRSS int64) {
 	if s == nil {
 		return
 	}
 	snapshotCPU.WithLabelValues(s.keyspace, s.changefeed).Add(cpu)
-	// Per-command peak, rather than a sum of non-concurrent high-water marks.
-	s.Set("last_cse_peak_rss_bytes", float64(peakRSS))
+	// This is child resource accounting from wait4. On Linux, its RSS high-water
+	// mark may include parent memory inherited before exec, rather than CSE runtime RSS.
+	s.Set("last_child_accounting_peak_rss_bytes", float64(accountingPeakRSS))
 }
 
 func (s *SnapshotStatistics) Retry(operation string) {

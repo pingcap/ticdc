@@ -82,7 +82,10 @@ func (b *Repository) save(ctx context.Context, id common.ChangeFeedID, epoch uin
 		if e != nil {
 			return e
 		}
-		res, e := b.Client.GetEtcdClient().Txn(ctx, []clientv3.Cmp{clientv3.Compare(clientv3.ModRevision(infoKey), "=", ir.Kvs[0].ModRevision), clientv3.Compare(clientv3.ModRevision(statusKey), "=", rev)}, []clientv3.Op{clientv3.OpPut(statusKey, bts)}, nil)
+		res, e := b.Client.GetEtcdClient().Txn(ctx, []clientv3.Cmp{
+			clientv3.Compare(clientv3.ModRevision(infoKey), "=", ir.Kvs[0].ModRevision),
+			clientv3.Compare(clientv3.ModRevision(statusKey), "=", rev),
+		}, []clientv3.Op{clientv3.OpPut(statusKey, bts)}, nil)
 		if e != nil {
 			return protocol.Wrap(e)
 		}

@@ -40,10 +40,21 @@ def main():
     (root / "logs").mkdir(exist_ok=True)
 
     def sql(query):
-        return subprocess.check_output(["mysql", "--batch", "--raw", "--skip-column-names", "-h127.0.0.1", "-P"+args.sql_port, "-uroot", "-e", query], text=True)
+        return subprocess.check_output(["mysql",
+             "--batch",
+             "--raw",
+             "--skip-column-names",
+             "-h127.0.0.1",
+             "-P"+args.sql_port,
+             "-uroot",
+             "-e",
+             query],
+             text=True)
 
     def http(url, data=None):
-        request = urllib.request.Request(url, data=None if data is None else json.dumps(data).encode(), headers={"Content-Type": "application/json"})
+        request = urllib.request.Request(url,
+             data=None if data is None else json.dumps(data).encode(),
+             headers={"Content-Type": "application/json"})
         return json.load(urllib.request.urlopen(request, timeout=120))
 
     def write(name, value):
@@ -63,27 +74,58 @@ def main():
             raise SystemExit("TiCDC keyspace names must be at most 20 characters")
         if args.reset_fixture:
             sql("DROP DATABASE IF EXISTS " + args.database)
-        sql('CREATE DATABASE '+args.database+'; CREATE TABLE '+args.database+'.accounts(id BIGINT PRIMARY KEY,balance BIGINT NOT NULL,note VARCHAR(100)); CREATE TABLE '+args.database+'.empty_table(id INT PRIMARY KEY); SET GLOBAL tidb_gc_life_time="24h";')
+        sql('CREATE DATABASE '+args.database+'; CREATE TABLE '+args.database+'.accounts(id BIGINT PRIMARY KEY,balance BIGINT NOT NULL,note'
+            ' VARCHAR(100)); CREATE TABLE '+args.database+'.empty_table(id INT PRIMARY KEY); SET GLOBAL tidb_gc_life_time="24h";')
         for start in range(1, 3001, 500):
             values = ",".join("(%d,%d,'snapshot-%d')" % (i, i*10, i) for i in range(start, start+500))
             sql("INSERT INTO "+args.database+".accounts VALUES " + values)
         backup = http(args.worker+"/api/v1/x/cluster/lightweight_backup", {})
         write("backup.json", backup)
         with (root / "logs/pack.log").open("w") as log:
-            subprocess.run([args.cse_binary, "pack-backup", "--config", args.cse_config, "--backup-name", backup["backup_name"], "--keyspace-name", args.keyspace, "--data-dir", str(root/"pack-work")], stdout=log, stderr=subprocess.STDOUT, check=True)
-        info = subprocess.check_output([args.cse_binary, "show", "backup", "--config", args.cse_config, "--name", backup["backup_name"]], stderr=subprocess.STDOUT, text=True)
+            subprocess.run([args.cse_binary,
+                 "pack-backup",
+                 "--config",
+                 args.cse_config,
+                 "--backup-name",
+                 backup["backup_name"],
+                 "--keyspace-name",
+                 args.keyspace,
+                 "--data-dir",
+                 str(root/"pack-work")],
+                 stdout=log,
+                 stderr=subprocess.STDOUT,
+                 check=True)
+        info = subprocess.check_output([args.cse_binary,
+             "show",
+             "backup",
+             "--config",
+             args.cse_config,
+             "--name",
+             backup["backup_name"]],
+             stderr=subprocess.STDOUT,
+             text=True)
         (root / "logs/backup-info.log").write_text(info)
         ts = int(re.search(r"backup_ts:\s*(\d+)", info).group(1))
         path = re.search(r"Copyable path: (\S+)", (root/"logs/pack.log").read_text()).group(1)
         bucket, key = path.split("/", 1)
         import boto3  # Only the backup preparation helper needs this dependency.
         config = cse_config()
-        client = boto3.client("s3", endpoint_url=config("s3-endpoint"), aws_access_key_id=config("s3-key-id"), aws_secret_access_key=config("s3-secret-key"))
+        client = boto3.client("s3",
+             endpoint_url=config("s3-endpoint"),
+             aws_access_key_id=config("s3-key-id"),
+             aws_secret_access_key=config("s3-secret-key"))
         data = client.get_object(Bucket=bucket, Key=key)["Body"].read()
         keyspace = http(args.pd+"/pd/api/v2/keyspaces/"+args.keyspace)
-        manifest = {"snapshot_ts": ts, "keyspace_id": keyspace["id"], "backup_uri": "s3://"+path+"?endpoint="+config("s3-endpoint")+"&region=local", "backup_digest": hashlib.sha256(data).hexdigest()}
+        manifest = {"snapshot_ts": ts,
+             "keyspace_id": keyspace["id"],
+             "backup_uri": "s3://"+path+"?endpoint="+config("s3-endpoint")+"&region=local",
+             "backup_digest": hashlib.sha256(data).hexdigest()}
         write("manifest.json", manifest)
-        sql("USE "+args.database+"; UPDATE accounts SET balance=99999,note='updated-after-B' WHERE id=1; DELETE FROM accounts WHERE id=2; INSERT INTO accounts VALUES(3001,30010,'inserted-after-B'); ALTER TABLE accounts ADD COLUMN revision INT DEFAULT 0; INSERT INTO accounts VALUES(3002,30020,'after-DDL',1);")
+        sql("USE "+args.database+"; UPDATE accounts SET balance=99999,note='updated-after-B' W"
+            'HERE id=1; DELETE FROM accounts WHERE id=2; INSERT INTO acco'
+            "unts VALUES(3001,30010,'inserted-after-B'); ALTER TABLE acco"
+            'unts ADD COLUMN revision INT DEFAULT 0; INSERT INTO accounts'
+            " VALUES(3002,30020,'after-DDL',1);")
         # An SQL snapshot TSO taken after all fixture commits bounds the wait.
         target = int(sql("BEGIN; SELECT @@tidb_current_ts; COMMIT;").strip())
         write("target.json", {"checkpoint_ts": target})
@@ -101,7 +143,15 @@ def main():
         env.update(DFS_S3_KEY_ID=config("s3-key-id"), DFS_S3_SECRET_KEY=config("s3-secret-key"))
         from urllib.parse import urlsplit
         commands = {
-            "cdc": [str(root/"bin/cdc"), "server", "--pd="+args.pd, "--addr=0.0.0.0:"+str(urlsplit(args.server).port), "--advertise-addr="+args.advertise_addr, "--cluster-id="+args.cluster_id, "--data-dir="+str(root/"cdc-data"), "--log-file="+str(root/"logs/cdc.log"), "--config="+str(root/"cdc.toml")],
+            "cdc": [str(root/"bin/cdc"),
+                 "server",
+                 "--pd="+args.pd,
+                 "--addr=0.0.0.0:"+str(urlsplit(args.server).port),
+                 "--advertise-addr="+args.advertise_addr,
+                 "--cluster-id="+args.cluster_id,
+                 "--data-dir="+str(root/"cdc-data"),
+                 "--log-file="+str(root/"logs/cdc.log"),
+                 "--config="+str(root/"cdc.toml")],
         }
         commands["cdc"].extend(["--snapshot-cse-binary="+args.cse_binary])
         for name, command in commands.items():
@@ -142,7 +192,19 @@ def main():
             pidfile.unlink()
     elif args.action == "create":
         manifest = json.loads((root/"manifest.json").read_text())
-        subprocess.run([str(root/"bin/cdc"), "cli", "changefeed", "create", "--server="+args.server, "--keyspace="+args.keyspace, "--changefeed-id="+args.name, "--sink-uri=kafka://"+args.broker+"/"+args.topic+"?protocol=open-protocol&partition-num=1&replication-factor=1&required-acks=-1", "--start-ts="+str(manifest["snapshot_ts"]), "--config="+str(root/"changefeed.toml"), "--no-confirm"], check=True)
+        subprocess.run([str(root/"bin/cdc"),
+             "cli",
+             "changefeed",
+             "create",
+             "--server="+args.server,
+             "--keyspace="+args.keyspace,
+             "--changefeed-id="+args.name,
+             "--sink-uri=kafka://"+args.broker+"/"+args.topic+"?protocol=open-protocol&partition-num=1"
+             "&replication-factor=1&required-acks=-1",
+             "--start-ts="+str(manifest["snapshot_ts"]),
+             "--config="+str(root/"changefeed.toml"),
+             "--no-confirm"],
+             check=True)
     elif args.action == "wait":
         target = json.loads((root/"target.json").read_text())["checkpoint_ts"]
         state = {}
@@ -170,8 +232,24 @@ def main():
             raise SystemExit("changefeed did not catch up: "+str(state.get("error")))
     elif args.action == "verify":
         output = root/(args.name+"-verification.json")
-        subprocess.run([str(root/"bin/snapshot-verify"), "-broker", args.broker, "-topic", args.topic, "-output", str(output), "-spec", http(args.server+"/api/v2/changefeeds/"+args.name+"?keyspace="+args.keyspace)["snapshot"]["spec_ref"]["uri"]], check=True)
-        subprocess.run(["python3", str(Path(__file__).with_name("compare.py")), str(output), "--port", args.sql_port, "--database", args.database], check=True)
+        subprocess.run([str(root/"bin/snapshot-verify"),
+             "-broker",
+             args.broker,
+             "-topic",
+             args.topic,
+             "-output",
+             str(output),
+             "-spec",
+             http(args.server+"/api/v2/changefeeds/"+args.name+"?keyspace="+args.keyspace)["snapshot"]["spec_ref"]["uri"]],
+             check=True)
+        subprocess.run(["python3",
+             str(Path(__file__).with_name("compare.py")),
+             str(output),
+             "--port",
+             args.sql_port,
+             "--database",
+             args.database],
+             check=True)
 
 
 if __name__ == "__main__":

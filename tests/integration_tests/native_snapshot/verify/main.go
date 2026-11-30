@@ -187,7 +187,11 @@ func main() {
 						log.Fatal("unexpected snapshot envelope")
 					}
 					recordID := fmt.Sprintf("%d/%d", tableID, id)
-					if id < 1 || id > int64(*seed) || number(cols["balance"].Value) != id*10 || cols["note"].Value != fmt.Sprintf("snapshot-%d", id) || len(cols) != 3 {
+					if id < 1 ||
+						id > int64(*seed) ||
+						number(cols["balance"].Value) != id*10 ||
+						cols["note"].Value != fmt.Sprintf("snapshot-%d", id) ||
+						len(cols) != 3 {
 						log.Fatal("snapshot differs from frozen SQL fixture")
 					}
 					if old, ok := seen[recordID]; ok {
@@ -223,7 +227,15 @@ func main() {
 	if snapshotRows != *seed {
 		log.Fatalf("snapshot rows %d != %d", snapshotRows, *seed)
 	}
-	result := map[string]any{"snapshot_unique_rows": snapshotRows, "snapshot_duplicates": duplicates, "incremental_rows": incremental, "ddl_events": ddls, "snapshot_ts": boundary, "kafka_end_offset": end, "final_rows": rows}
+	result := map[string]any{
+		"snapshot_unique_rows": snapshotRows,
+		"snapshot_duplicates":  duplicates,
+		"incremental_rows":     incremental,
+		"ddl_events":           ddls,
+		"snapshot_ts":          boundary,
+		"kafka_end_offset":     end,
+		"final_rows":           rows,
+	}
 	f, err := os.Create(*out)
 	if err != nil {
 		log.Fatal(err)
@@ -234,5 +246,13 @@ func main() {
 	if err = enc.Encode(result); err != nil {
 		log.Fatal(err)
 	}
-	fmt.Printf("snapshot=%d duplicates=%d incremental=%d ddl=%d final=%d end_offset=%d\n", snapshotRows, duplicates, incremental, ddls, len(rows), end)
+	fmt.Printf(
+		"snapshot=%d duplicates=%d incremental=%d ddl=%d final=%d end_offset=%d\n",
+		snapshotRows,
+		duplicates,
+		incremental,
+		ddls,
+		len(rows),
+		end,
+	)
 }

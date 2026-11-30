@@ -15,8 +15,21 @@ if not args.database.replace("_", "").isalnum():
     raise SystemExit("invalid database")
 result = json.load(open(args.result))
 sql = "SELECT JSON_OBJECT('id',id,'balance',balance,'note',note,'revision',revision) FROM "+args.database+".accounts ORDER BY id"
-data = subprocess.check_output(["mysql", "--batch", "--raw", "--skip-column-names", "-h"+args.host, "-P"+args.port, "-u"+args.user, "-e", sql], text=True)
+data = subprocess.check_output(["mysql",
+     "--batch",
+     "--raw",
+     "--skip-column-names",
+     "-h"+args.host,
+     "-P"+args.port,
+     "-u"+args.user,
+     "-e",
+     sql],
+     text=True)
 expected = {str(row["id"]): row for row in map(json.loads, data.splitlines())}
 assert result["final_rows"] == expected, "Kafka replay differs from SQL rows"
 assert result["incremental_rows"] >= 4 and result["ddl_events"] >= 1
-print(json.dumps({"sql_rows": len(expected), "all_columns_equal": True, **{k: v for k, v in result.items() if k != "final_rows"}}, indent=2))
+print(json.dumps({"sql_rows": len(expected),
+     "all_columns_equal": True,
+     **{k: v for k,
+     v in result.items() if k != "final_rows"}},
+     indent=2))

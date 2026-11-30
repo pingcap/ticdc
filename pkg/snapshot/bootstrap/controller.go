@@ -100,7 +100,17 @@ func (c Controller) Run(ctx context.Context) (result error) {
 		if err != nil {
 			return err
 		}
-		spec := protocol.Spec{ProtocolVersion: 1, JobID: state.Generation, SnapshotID: state.SnapshotID, SnapshotTS: c.TS, KeyspaceID: c.Keyspace, BackupURI: c.Config.BackupURI, BackupDigest: c.Config.BackupDigest, SelectedSpans: spans, SchemaRef: schema}
+		spec := protocol.Spec{
+			ProtocolVersion: 1,
+			JobID:           state.Generation,
+			SnapshotID:      state.SnapshotID,
+			SnapshotTS:      c.TS,
+			KeyspaceID:      c.Keyspace,
+			BackupURI:       c.Config.BackupURI,
+			BackupDigest:    c.Config.BackupDigest,
+			SelectedSpans:   spans,
+			SchemaRef:       schema,
+		}
 		state.SpecRef, err = objects.Put("cdc/"+state.Generation+"/spec.json", spec)
 		if err != nil {
 			return err
@@ -270,7 +280,13 @@ func (c Controller) Run(ctx context.Context) (result error) {
 
 // All workers are joined before Run can abort the sink or release writer.lock.
 // Task page writes stay serialized; data application is bounded and concurrent.
-func (c Controller) applyReady(ctx context.Context, tasks store.Tasks, spec protocol.Spec, ref protocol.ObjectRef, ready []store.Task) error {
+func (c Controller) applyReady(
+	ctx context.Context,
+	tasks store.Tasks,
+	spec protocol.Spec,
+	ref protocol.ObjectRef,
+	ready []store.Task,
+) error {
 	if len(ready) == 0 {
 		return nil
 	}

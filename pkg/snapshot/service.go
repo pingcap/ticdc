@@ -71,8 +71,24 @@ type Service struct {
 	waiters map[string]chan response
 }
 
-func NewService(ctx context.Context, self *node.Info, nodes Nodes, repo Repository, mc messaging.MessageCenter, storage StorageGetter) *Service {
-	s := &Service{ctx: ctx, self: self, nodes: nodes, repo: repo, mc: mc, storage: storage, jobs: make(map[common.ChangeFeedID]*execution), waiters: make(map[string]chan response)}
+func NewService(
+	ctx context.Context,
+	self *node.Info,
+	nodes Nodes,
+	repo Repository,
+	mc messaging.MessageCenter,
+	storage StorageGetter,
+) *Service {
+	s := &Service{
+		ctx:     ctx,
+		self:    self,
+		nodes:   nodes,
+		repo:    repo,
+		mc:      mc,
+		storage: storage,
+		jobs:    make(map[common.ChangeFeedID]*execution),
+		waiters: make(map[string]chan response),
+	}
 	mc.RegisterHandler(controlTopic, s.handle)
 	return s
 }
@@ -167,7 +183,10 @@ func (s *Service) poll(ctx context.Context, target node.ID, req request) (respon
 	if err != nil {
 		return response{}, protocol.Wrap(err)
 	}
-	if err = s.mc.SendCommand(messaging.NewSingleTargetMessage(target, controlTopic, &protocol.Message{RequestID: id, Payload: payload})); err != nil {
+	if err = s.mc.SendCommand(messaging.NewSingleTargetMessage(target, controlTopic, &protocol.Message{
+		RequestID: id,
+		Payload:   payload,
+	})); err != nil {
 		return response{}, err
 	}
 	timer := time.NewTimer(time.Second)
@@ -211,7 +230,11 @@ func (s *Service) handle(_ context.Context, msg *messaging.TargetMessage) error 
 	if err != nil {
 		return protocol.Wrap(err)
 	}
-	return s.mc.SendCommand(messaging.NewSingleTargetMessage(msg.From, controlTopic, &protocol.Message{RequestID: m.RequestID, Response: true, Payload: b}))
+	return s.mc.SendCommand(messaging.NewSingleTargetMessage(msg.From, controlTopic, &protocol.Message{
+		RequestID: m.RequestID,
+		Response:  true,
+		Payload:   b,
+	}))
 }
 
 func (s *Service) status(req request) response {
@@ -331,9 +354,23 @@ func (s *Service) execute(ctx context.Context, req request) error {
 			}
 		}
 	}()
-	ctl := bootstrap.Controller{Statistics: statistics, DestinationDigest: protocol.Digest(destination), ID: cfg.ChangefeedID, Epoch: cfg.Epoch, TS: cfg.StartTS, Keyspace: req.Keyspace, Config: cfg.Snapshot, ArtifactDir: dir, CSEBinary: server.SnapshotCSEBinary, MinFreeBytes: server.SnapshotMinFreeBytes, Repository: s.repo, Capture: writer, Freeze: func() (bootstrap.SchemaBundle, []protocol.Span, error) {
-		return bundle, spans, nil
-	}}
+	ctl := bootstrap.Controller{
+		Statistics:        statistics,
+		DestinationDigest: protocol.Digest(destination),
+		ID:                cfg.ChangefeedID,
+		Epoch:             cfg.Epoch,
+		TS:                cfg.StartTS,
+		Keyspace:          req.Keyspace,
+		Config:            cfg.Snapshot,
+		ArtifactDir:       dir,
+		CSEBinary:         server.SnapshotCSEBinary,
+		MinFreeBytes:      server.SnapshotMinFreeBytes,
+		Repository:        s.repo,
+		Capture:           writer,
+		Freeze: func() (bootstrap.SchemaBundle, []protocol.Span, error) {
+			return bundle, spans, nil
+		},
+	}
 	err = ctl.Run(ctx)
 	if err == nil {
 		statistics.Finish("apply")

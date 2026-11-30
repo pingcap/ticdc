@@ -620,26 +620,28 @@ func CfInfoToAPIModel(
 	}
 
 	apiInfoModel := &ChangeFeedInfo{
-		Snapshot:          status.Snapshot,
-		BootstrapComplete: info.Config == nil || info.Config.Snapshot == nil || status.Snapshot != nil && status.Snapshot.Phase == "SNAPSHOT_COMMITTED",
-		UpstreamID:        info.UpstreamID,
-		ID:                info.ChangefeedID.Name(),
-		Keyspace:          info.ChangefeedID.Keyspace(),
-		SinkURI:           util.MaskSensitiveDataInURI(info.SinkURI),
-		CreateTime:        info.CreateTime,
-		StartTs:           info.StartTs,
-		TargetTs:          info.TargetTs,
-		AdminJobType:      info.AdminJobType,
-		Config:            replicaConfig,
-		State:             info.State,
-		Error:             runningError,
-		CreatorVersion:    info.CreatorVersion,
-		CheckpointTs:      status.CheckpointTs,
-		ResolvedTs:        status.CheckpointTs,
-		CheckpointTime:    api.JSONTime(oracle.GetTimeFromTS(status.CheckpointTs)),
-		TaskStatus:        taskStatus,
-		MaintainerAddr:    status.GetMaintainerAddr(),
-		GID:               info.ChangefeedID.ID(),
+		Snapshot: status.Snapshot,
+		BootstrapComplete: info.Config == nil ||
+			info.Config.Snapshot == nil ||
+			status.Snapshot != nil && status.Snapshot.Phase == "SNAPSHOT_COMMITTED",
+		UpstreamID:     info.UpstreamID,
+		ID:             info.ChangefeedID.Name(),
+		Keyspace:       info.ChangefeedID.Keyspace(),
+		SinkURI:        util.MaskSensitiveDataInURI(info.SinkURI),
+		CreateTime:     info.CreateTime,
+		StartTs:        info.StartTs,
+		TargetTs:       info.TargetTs,
+		AdminJobType:   info.AdminJobType,
+		Config:         replicaConfig,
+		State:          info.State,
+		Error:          runningError,
+		CreatorVersion: info.CreatorVersion,
+		CheckpointTs:   status.CheckpointTs,
+		ResolvedTs:     status.CheckpointTs,
+		CheckpointTime: api.JSONTime(oracle.GetTimeFromTS(status.CheckpointTs)),
+		TaskStatus:     taskStatus,
+		MaintainerAddr: status.GetMaintainerAddr(),
+		GID:            info.ChangefeedID.ID(),
 	}
 	return apiInfoModel
 }

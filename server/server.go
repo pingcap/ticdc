@@ -241,7 +241,14 @@ func (c *server) initialize(ctx context.Context) error {
 		NewElector(c, conf.Debug.Scheduler),
 	}
 
-	snapshotService := snapshot.NewService(ctx, c.info, nodeManager, &snapshotstate.Repository{Client: c.EtcdClient}, appctx.GetService[messaging.MessageCenter](appctx.MessageCenter), appctx.GetService[keyspace.Manager](appctx.KeyspaceManager).GetStorage)
+	snapshotService := snapshot.NewService(
+		ctx,
+		c.info,
+		nodeManager,
+		&snapshotstate.Repository{Client: c.EtcdClient},
+		appctx.GetService[messaging.MessageCenter](appctx.MessageCenter),
+		appctx.GetService[keyspace.Manager](appctx.KeyspaceManager).GetStorage,
+	)
 	c.subModules = []common.SubModule{
 		snapshotService,
 		subscriptionClient,

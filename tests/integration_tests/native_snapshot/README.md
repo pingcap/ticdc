@@ -78,7 +78,9 @@ when a batch is enqueued, and count replayed writes again. Export and apply run
 concurrently, so their wall-clock durations must not be added.
 
 `ticdc_snapshot_cse_cpu_seconds_total` accounts for completed subprocesses' user
-and system CPU time; `last_cse_peak_rss_bytes` in `ticdc_snapshot_resource` is the
-last completed command's peak RSS, not aggregate live CSE memory. Use process
-monitoring for live CDC/CSE CPU and RSS. Artifact disk usage is sampled while CSE
-commands run and retains its last sample afterward.
+and system CPU time. `last_child_accounting_peak_rss_bytes` in
+`ticdc_snapshot_resource` and `peak_rss_bytes` in `worker-stats.json` report the
+last completed child's `wait4` resource-accounting high-water mark. On Linux,
+this can include parent RSS inherited before exec; it does not measure CSE's
+runtime RSS. Use live process sampling for CDC/CSE CPU and RSS. Artifact disk
+usage is sampled while CSE commands run and retains its last sample afterward.

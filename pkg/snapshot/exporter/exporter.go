@@ -228,7 +228,15 @@ func (s *Runner) batch(ctx context.Context, id, command string, task map[string]
 	// Observability only: worker resource accounting is not part of the export
 	// protocol and must never turn a completed export into a failed attempt.
 	if state := cmd.ProcessState; state != nil {
-		stats := map[string]any{"command": command, "pid": state.Pid(), "started_at": started.UnixNano(), "finished_at": time.Now().UnixNano(), "user_cpu_seconds": state.UserTime().Seconds(), "system_cpu_seconds": state.SystemTime().Seconds(), "success": state.Success()}
+		stats := map[string]any{
+			"command":            command,
+			"pid":                state.Pid(),
+			"started_at":         started.UnixNano(),
+			"finished_at":        time.Now().UnixNano(),
+			"user_cpu_seconds":   state.UserTime().Seconds(),
+			"system_cpu_seconds": state.SystemTime().Seconds(),
+			"success":            state.Success(),
+		}
 		if usage, ok := state.SysUsage().(*syscall.Rusage); ok {
 			peakRSS := usage.Maxrss
 			if runtime.GOOS != "darwin" {
@@ -388,7 +396,12 @@ func (s *Runner) materialize(ctx context.Context, id string, j Job, r protocol.S
 			return e
 		}
 		ref, e := retryBatch(ctx, func() (protocol.ObjectRef, error) {
-			return s.batch(ctx, id, "materialize-range", map[string]any{"spec": j.Spec, "range": r, "plan_digest": j.PlanRef.Digest, "chunk_bytes": 64 << 20})
+			return s.batch(ctx, id, "materialize-range", map[string]any{
+				"spec":        j.Spec,
+				"range":       r,
+				"plan_digest": j.PlanRef.Digest,
+				"chunk_bytes": 64 << 20,
+			})
 		}, func() { s.Statistics.Retry("materialize-range") })
 		if e != nil {
 			return e

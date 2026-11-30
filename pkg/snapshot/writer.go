@@ -40,7 +40,10 @@ func (e *Writer) getSnapshotRuntime(spec protocol.Spec) (*snapshotRuntime, error
 	e.snapshotMu.Lock()
 	defer e.snapshotMu.Unlock()
 	if r := e.snapshotRuntime; r != nil {
-		if r.spec.JobID != spec.JobID || r.spec.SnapshotID != spec.SnapshotID || r.spec.SnapshotTS != spec.SnapshotTS || r.spec.SchemaRef != spec.SchemaRef {
+		if r.spec.JobID != spec.JobID ||
+			r.spec.SnapshotID != spec.SnapshotID ||
+			r.spec.SnapshotTS != spec.SnapshotTS ||
+			r.spec.SchemaRef != spec.SchemaRef {
 			return nil, protocol.Invalid("snapshot schema identity changed")
 		}
 		return r, nil
@@ -116,7 +119,14 @@ func (a *snapshotAcks) wait(ctx context.Context) error {
 // ApplySnapshot mounts bounded batches into this execution attempt's independent sink.
 // Workers share a byte budget released by broker ACKs. Only range completion
 // drains all its callbacks; ordinary submission keeps the sink pipeline fed.
-func (e *Writer) ApplySnapshot(ctx context.Context, _ common.ChangeFeedID, epoch uint64, spec protocol.Spec, ref protocol.ObjectRef, ex protocol.Export) (uint64, error) {
+func (e *Writer) ApplySnapshot(
+	ctx context.Context,
+	_ common.ChangeFeedID,
+	epoch uint64,
+	spec protocol.Spec,
+	ref protocol.ObjectRef,
+	ex protocol.Export,
+) (uint64, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	if e.sinkStopped != nil {
@@ -194,7 +204,18 @@ func (e *Writer) ApplySnapshot(ctx context.Context, _ common.ChangeFeedID, epoch
 		return nil
 	}
 	for seq, c := range ex.Chunks {
-		expected := protocol.Header{Version: 1, Compression: "none", JobID: spec.JobID, SnapshotID: spec.SnapshotID, SnapshotTS: spec.SnapshotTS, PlanDigest: ref.Digest, RangeID: ex.Range.RangeID, AttemptID: ex.AttemptID, TableID: ex.Range.TableID, Seq: uint64(seq)}
+		expected := protocol.Header{
+			Version:     1,
+			Compression: "none",
+			JobID:       spec.JobID,
+			SnapshotID:  spec.SnapshotID,
+			SnapshotTS:  spec.SnapshotTS,
+			PlanDigest:  ref.Digest,
+			RangeID:     ex.Range.RangeID,
+			AttemptID:   ex.AttemptID,
+			TableID:     ex.Range.TableID,
+			Seq:         uint64(seq),
+		}
 		_, err := protocol.DecodeChunk(c, expected, ex.Range, func(key, value []byte) error {
 			if err := authorized(); err != nil {
 				return err
