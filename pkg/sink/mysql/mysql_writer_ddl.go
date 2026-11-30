@@ -91,7 +91,7 @@ func (w *Writer) execDDL(event *commonEvent.DDLEvent) error {
 	if timodel.ActionType(event.Type) == timodel.ActionRenameTables {
 		var skip bool
 		var err error
-		query, skip, err = commonEvent.FixRenameTablesQuery(event)
+		query, skip, err = commonEvent.BuildAtomicRenameTablesQuery(event)
 		if err != nil {
 			return err
 		}
@@ -302,7 +302,7 @@ func (w *Writer) useAsyncDB(event *commonEvent.DDLEvent) bool {
 func (w *Writer) waitDDLDone(ctx context.Context, ddl *commonEvent.DDLEvent, ddlCreateTime string) error {
 	query := ddl.GetDDLQuery()
 	if timodel.ActionType(ddl.Type) == timodel.ActionRenameTables {
-		executedQuery, skip, err := commonEvent.FixRenameTablesQuery(ddl)
+		executedQuery, skip, err := commonEvent.BuildAtomicRenameTablesQuery(ddl)
 		if err != nil {
 			return errors.Trace(err)
 		}
