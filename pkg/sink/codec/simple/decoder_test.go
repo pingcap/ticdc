@@ -14,7 +14,6 @@
 package simple
 
 import (
-	"container/list"
 	"encoding/binary"
 	"hash/crc32"
 	"testing"
@@ -124,9 +123,8 @@ func TestCachedDMLReturnsMessage(t *testing.T) {
 	)
 
 	decoder := &Decoder{
-		config:         common.NewConfig(config.ProtocolSimple),
-		memo:           common.NewTableInfoProvider(),
-		cachedMessages: list.New(),
+		config: common.NewConfig(config.ProtocolSimple),
+		memo:   common.NewTableInfoProvider(),
 	}
 	decoder.msg = &message{
 		Version:       defaultVersion,
@@ -139,8 +137,8 @@ func TestCachedDMLReturnsMessage(t *testing.T) {
 		Data:          map[string]any{"id": int64(1)},
 	}
 
-	require.Nil(t, decoder.NextDMLEvent())
-	require.Equal(t, 1, decoder.cachedMessages.Len())
+	pending := decoder.TakePendingDML()
+	require.NotNil(t, pending)
 
 	decoder.msg = &message{
 		Version:  defaultVersion,
@@ -167,11 +165,9 @@ func TestCachedDMLReturnsMessage(t *testing.T) {
 	ddl := decoder.NextDDLEvent()
 	require.NotNil(t, ddl)
 
-	cachedEvents := decoder.GetCachedEvents()
-	require.Len(t, cachedEvents, 1)
-	require.Zero(t, decoder.cachedMessages.Len())
-
-	dmlEvent := cachedEvents[0]
+	tableInfo := decoder.memo.Read(pending.Schema, pending.Table, pending.SchemaVersion)
+	require.NotNil(t, tableInfo)
+	dmlEvent := decoder.DecodeDMLWithInfo(pending, tableInfo)
 	require.Equal(t, physicalTableID, dmlEvent.PhysicalTableID)
 	require.Equal(t, schema, dmlEvent.TableInfo.GetSchemaName())
 	require.Equal(t, table, dmlEvent.TableInfo.GetTableName())

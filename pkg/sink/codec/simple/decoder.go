@@ -14,7 +14,6 @@
 package simple
 
 import (
-	"container/list"
 	"context"
 	"database/sql"
 	"encoding/base64"
@@ -52,11 +51,6 @@ type Decoder struct {
 	value []byte
 	msg   *message
 	memo  *common.TableInfoProvider
-
-	// cachedMessages is used to store the messages which does not have received corresponding table info yet.
-	cachedMessages *list.List
-	// CachedRowChangedEvents are events just decoded from the cachedMessages.
-	CachedRowChangedEvents []*commonEvent.DMLEvent
 }
 
 // NewDecoder returns a simple decoder, reusing storage when provided.
@@ -85,8 +79,7 @@ func NewDecoder(
 		storage:      storage,
 		upstreamTiDB: db,
 
-		memo:           common.NewTableInfoProvider(),
-		cachedMessages: list.New(),
+		memo: common.NewTableInfoProvider(),
 	}, errors.Trace(err)
 }
 
@@ -161,12 +154,6 @@ func (d *Decoder) NextDMLEvent() *commonEvent.DMLEvent {
 
 	tableInfo := d.memo.Read(msg.Schema, msg.Table, msg.SchemaVersion)
 	if tableInfo == nil {
-		log.Debug("table info not found for the message, "+
-			"the consumer should cache this message temporarily, and update the tableInfo after it's received",
-			zap.String("schema", msg.Schema),
-			zap.String("table", msg.Table),
-			zap.Uint64("version", msg.SchemaVersion))
-		d.cachedMessages.PushBack(msg)
 		return nil
 	}
 
@@ -295,26 +282,7 @@ func (d *Decoder) NextDDLEvent() *commonEvent.DDLEvent {
 	}
 	d.memo.WriteTableInfo(ddl.TableInfo, effectiveTs)
 	d.memo.WriteTableInfo(ddl.MultipleTableInfos[1], 0)
-
-	for ele := d.cachedMessages.Front(); ele != nil; {
-		msg := ele.Value.(*message)
-		next := ele.Next()
-		tableInfo := d.memo.Read(msg.Schema, msg.Table, msg.SchemaVersion)
-		if tableInfo != nil {
-			d.memo.AddBlockTableID(msg.Schema, msg.Table, msg.TableID)
-			d.CachedRowChangedEvents = append(d.CachedRowChangedEvents, d.assembleDMLEvent(msg, tableInfo))
-			d.cachedMessages.Remove(ele)
-		}
-		ele = next
-	}
 	return ddl
-}
-
-// GetCachedEvents returns the events decoded from the cached messages.
-func (d *Decoder) GetCachedEvents() []*commonEvent.DMLEvent {
-	result := d.CachedRowChangedEvents
-	d.CachedRowChangedEvents = nil
-	return result
 }
 
 // PendingMessage holds a parsed Simple DML message awaiting its table schema.

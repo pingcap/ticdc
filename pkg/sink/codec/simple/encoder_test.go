@@ -1255,7 +1255,9 @@ func TestE2EPartitionTableDMLBeforeDDL(t *testing.T) {
 
 		dec, err := NewDecoder(ctx, codecConfig, nil, nil)
 		require.NoError(t, err)
+		simpleDec := dec.(*Decoder)
 
+		var pendingDMLs []*PendingMessage
 		columnSelector := columnselector.NewDefaultColumnSelector()
 		codecConfig.EncodingFormat = format
 		for _, e := range events {
@@ -1279,8 +1281,9 @@ func TestE2EPartitionTableDMLBeforeDDL(t *testing.T) {
 			require.True(t, hasNext)
 			require.Equal(t, common.MessageTypeRow, tp)
 
-			decodedEvent := dec.NextDMLEvent()
-			require.Nil(t, decodedEvent)
+			pending := simpleDec.TakePendingDML()
+			require.NotNil(t, pending)
+			pendingDMLs = append(pendingDMLs, pending)
 
 			e.Rewind()
 		}
@@ -1296,8 +1299,10 @@ func TestE2EPartitionTableDMLBeforeDDL(t *testing.T) {
 		decodedDDL := dec.NextDDLEvent()
 		require.NotNil(t, decodedDDL)
 
-		cachedEvents := dec.(*Decoder).GetCachedEvents()
-		for idx, decodedRow := range cachedEvents {
+		for idx, pending := range pendingDMLs {
+			tableInfo := simpleDec.memo.Read(pending.Schema, pending.Table, pending.SchemaVersion)
+			require.NotNil(t, tableInfo)
+			decodedRow := simpleDec.DecodeDMLWithInfo(pending, tableInfo)
 			require.NotNil(t, decodedRow)
 			require.NotNil(t, decodedRow.TableInfo)
 			require.Equal(t, decodedRow.GetTableID(), events[idx].GetTableID())
@@ -1345,8 +1350,8 @@ func TestEncodeDMLBeforeDDL(t *testing.T) {
 	require.True(t, hasNext)
 	require.Equal(t, common.MessageTypeRow, messageType)
 
-	decodedRow := dec.NextDMLEvent()
-	require.Nil(t, decodedRow)
+	pending := dec.TakePendingDML()
+	require.NotNil(t, pending)
 
 	m, err := enc.EncodeDDLEvent(ddlEvent)
 	require.NoError(t, err)
@@ -1360,12 +1365,12 @@ func TestEncodeDMLBeforeDDL(t *testing.T) {
 	ddlEvent = dec.NextDDLEvent()
 	require.NotNil(t, ddlEvent)
 
-	cachedEvents := dec.GetCachedEvents()
-	for _, decodedRow = range cachedEvents {
-		require.NotNil(t, decodedRow)
-		require.NotNil(t, decodedRow.TableInfo)
-		require.Equal(t, decodedRow.TableInfo.TableName.TableID, ddlEvent.TableInfo.TableName.TableID)
-	}
+	tableInfo := dec.memo.Read(pending.Schema, pending.Table, pending.SchemaVersion)
+	require.NotNil(t, tableInfo)
+	decodedRow := dec.DecodeDMLWithInfo(pending, tableInfo)
+	require.NotNil(t, decodedRow)
+	require.NotNil(t, decodedRow.TableInfo)
+	require.Equal(t, decodedRow.TableInfo.TableName.TableID, ddlEvent.TableInfo.TableName.TableID)
 }
 
 func TestEncodeBootstrapEvent(t *testing.T) {
@@ -1889,6 +1894,7 @@ func TestLargeMessageHandleKeyOnly(t *testing.T) {
 
 			enc.(*Encoder).config.MaxMessageBytes = 500
 			dec.config.MaxMessageBytes = 500
+			var pendingDMLs []*PendingMessage
 			for _, event = range events {
 				err = enc.AppendRowChangedEvent(ctx, "", event)
 				require.NoError(t, err)
@@ -1903,8 +1909,9 @@ func TestLargeMessageHandleKeyOnly(t *testing.T) {
 				require.Equal(t, common.MessageTypeRow, messageType)
 				require.True(t, dec.msg.HandleKeyOnly)
 
-				decodedRow := dec.NextDMLEvent()
-				require.Nil(t, decodedRow)
+				pending := dec.TakePendingDML()
+				require.NotNil(t, pending)
+				pendingDMLs = append(pendingDMLs, pending)
 			}
 
 			enc.(*Encoder).config.MaxMessageBytes = config.DefaultMaxMessageBytes
@@ -1940,9 +1947,11 @@ func TestLargeMessageHandleKeyOnly(t *testing.T) {
 			}
 			_ = dec.NextDDLEvent()
 
-			decodedRows := dec.GetCachedEvents()
-			for idx, decodedRow := range decodedRows {
+			for idx, pending := range pendingDMLs {
 				event := events[idx]
+				tableInfo := dec.memo.Read(pending.Schema, pending.Table, pending.SchemaVersion)
+				require.NotNil(t, tableInfo)
+				decodedRow := dec.DecodeDMLWithInfo(pending, tableInfo)
 
 				require.Equal(t, decodedRow.CommitTs, event.CommitTs)
 				require.Equal(t, decodedRow.TableInfo.GetSchemaName(), event.TableInfo.GetSchemaName())
