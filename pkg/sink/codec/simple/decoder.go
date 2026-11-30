@@ -59,14 +59,10 @@ type Decoder struct {
 	CachedRowChangedEvents []*commonEvent.DMLEvent
 }
 
-// NewDecoder returns a simple decoder, reusing externalStorage when provided.
+// NewDecoder returns a simple decoder, reusing storage when provided.
 func NewDecoder(
-	ctx context.Context, config *common.Config, db *sql.DB, externalStorage ...storeapi.Storage,
+	ctx context.Context, config *common.Config, db *sql.DB, storage storeapi.Storage,
 ) (common.EventDecoder, error) {
-	var storage storeapi.Storage
-	if len(externalStorage) > 0 {
-		storage = externalStorage[0]
-	}
 	var err error
 	if storage == nil && config.LargeMessageHandle.EnableClaimCheck() {
 		storageURI := config.LargeMessageHandle.ClaimCheckStorageURI
@@ -165,9 +161,6 @@ func (d *Decoder) NextDMLEvent() *commonEvent.DMLEvent {
 
 	tableInfo := d.memo.Read(msg.Schema, msg.Table, msg.SchemaVersion)
 	if tableInfo == nil {
-		if released := d.memo.ReleasedWatermark(); released != 0 && msg.CommitTs <= released {
-			return nil
-		}
 		log.Debug("table info not found for the message, "+
 			"the consumer should cache this message temporarily, and update the tableInfo after it's received",
 			zap.String("schema", msg.Schema),
@@ -354,19 +347,6 @@ func (d *Decoder) TakePendingDML() *PendingMessage {
 func (d *Decoder) DecodeDMLWithInfo(pending *PendingMessage, tableInfo *commonType.TableInfo) *commonEvent.DMLEvent {
 	d.memo.AddBlockTableID(pending.msg.Schema, pending.msg.Table, pending.msg.TableID)
 	return d.assembleDMLEvent(pending.msg, tableInfo)
-}
-
-// DecodeDDLEvent builds the current DDL or Bootstrap event without mutating memo.
-func (d *Decoder) DecodeDDLEvent() *commonEvent.DDLEvent {
-	if d.msg == nil {
-		log.Panic("msg is not set when parse the DDL event")
-	}
-	ddl := d.buildDDLEvent(d.msg)
-	d.msg = nil
-	if ddl.Query != "" {
-		ddl.BlockedTables = common.GetBlockedTables(d.memo, ddl)
-	}
-	return ddl
 }
 
 // newTiColumnInfo uses columnSchema and IndexSchema to construct a tidb column info.

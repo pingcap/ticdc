@@ -90,14 +90,10 @@ type decoder struct {
 	cache        *common.TableInfoProvider
 }
 
-// NewDecoder returns a canal-json decoder, reusing externalStorage when provided.
+// NewDecoder returns a canal-json decoder, reusing storage when provided.
 func NewDecoder(
-	ctx context.Context, codecConfig *common.Config, db *sql.DB, externalStorage ...storeapi.Storage,
+	ctx context.Context, codecConfig *common.Config, db *sql.DB, storage storeapi.Storage,
 ) (common.EventDecoder, error) {
-	var storage storeapi.Storage
-	if len(externalStorage) > 0 {
-		storage = externalStorage[0]
-	}
 	var err error
 	if storage == nil && codecConfig.LargeMessageHandle.EnableClaimCheck() {
 		storageURI := codecConfig.LargeMessageHandle.ClaimCheckStorageURI
@@ -188,7 +184,6 @@ func (d *decoder) assembleClaimCheckDMLEvent(
 		log.Panic("unmarshal claim check message failed", zap.Any("value", util.RedactAny(value)), zap.Error(err))
 	}
 
-	d.msg = message
 	return d.decodeDMLMessage(message)
 }
 
@@ -383,8 +378,6 @@ func (d *decoder) NextDDLEvent() *commonEvent.DDLEvent {
 	d.cache.AddBlockTableID(result.SchemaName, result.TableName, d.cache.AllocateTableID(result.SchemaName, result.TableName))
 
 	result.BlockedTables = common.GetBlockedTables(d.cache, result)
-	// Rows after this DDL carry its commit ts, so they read the new table info;
-	// rows buffered before it keep reading the cached older version.
 	d.cache.RecordDDL(result)
 	return result
 }

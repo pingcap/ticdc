@@ -56,14 +56,10 @@ type decoder struct {
 	upstreamTiDB *sql.DB
 }
 
-// NewDecoder creates a new decoder, reusing externalStorage when provided.
+// NewDecoder creates a new decoder, reusing storage when provided.
 func NewDecoder(
-	ctx context.Context, config *common.Config, db *sql.DB, externalStorage ...storeapi.Storage,
+	ctx context.Context, config *common.Config, db *sql.DB, storage storeapi.Storage,
 ) (common.EventDecoder, error) {
-	var storage storeapi.Storage
-	if len(externalStorage) > 0 {
-		storage = externalStorage[0]
-	}
 	var err error
 	if storage == nil && config.LargeMessageHandle.EnableClaimCheck() {
 		storageURI := config.LargeMessageHandle.ClaimCheckStorageURI
@@ -291,24 +287,6 @@ func (b *decoder) snapshotColumns(ctx context.Context, key *messageKey, ts uint6
 	return result
 }
 
-// A row at a DDL commit ts still reads the previous version: it is flushed
-// before that DDL.
-func isEnumOrSet(col *timodel.ColumnInfo) bool {
-	return col.GetType() == mysql.TypeEnum || col.GetType() == mysql.TypeSet
-}
-
-func projection(info *commonType.TableInfo) string {
-	names := make([]string, 0, len(info.GetColumns()))
-	for _, col := range info.GetColumns() {
-		name := commonType.QuoteName(col.Name.O)
-		if isEnumOrSet(col) {
-			name = "CAST(" + name + " AS UNSIGNED) AS " + name
-		}
-		names = append(names, name)
-	}
-	return strings.Join(names, ",")
-}
-
 func (b *decoder) assembleHandleKeyOnlyDMLEvent(ctx context.Context, key *messageKey, row *messageRow) *commonEvent.DMLEvent {
 	commitTs := key.Ts
 	conditions := make(map[string]interface{}, 1)
@@ -370,6 +348,24 @@ func (b *decoder) assembleEventFromClaimCheckStorage(ctx context.Context, key *m
 	rowMsg.decode(value)
 
 	return b.assembleDMLEvent(msgKey, rowMsg)
+}
+
+// A row at a DDL commit ts still reads the previous version: it is flushed
+// before that DDL.
+func isEnumOrSet(col *timodel.ColumnInfo) bool {
+	return col.GetType() == mysql.TypeEnum || col.GetType() == mysql.TypeSet
+}
+
+func projection(info *commonType.TableInfo) string {
+	names := make([]string, 0, len(info.GetColumns()))
+	for _, col := range info.GetColumns() {
+		name := commonType.QuoteName(col.Name.O)
+		if isEnumOrSet(col) {
+			name = "CAST(" + name + " AS UNSIGNED) AS " + name
+		}
+		names = append(names, name)
+	}
+	return strings.Join(names, ",")
 }
 
 // ShareTableInfo reads table info through the cache shared by all partitions.
