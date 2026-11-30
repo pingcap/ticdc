@@ -17,7 +17,6 @@ import (
 	"sync/atomic"
 
 	"github.com/pingcap/log"
-	commonType "github.com/pingcap/ticdc/pkg/common"
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/errors"
 	"go.uber.org/zap"
@@ -30,8 +29,7 @@ type DMLMessageData struct {
 	ID             uint64
 	Key            []byte
 	Value          []byte
-	Restorer       *DMLMessageRestorer
-	SourcePosition int64
+	Restorer *DMLMessageRestorer
 
 	nextDMLIndex uint64
 
@@ -102,7 +100,6 @@ type DMLMessage struct {
 	TableID int64
 	Schema  string
 	Table   string
-	RowType commonType.RowType
 
 	commitTs uint64
 	// toDMLEvent may be called after the decoder has consumed later messages.
@@ -117,14 +114,12 @@ func NewDMLMessage(
 	schema string,
 	table string,
 	commitTs uint64,
-	rowType commonType.RowType,
 	toDMLEvent func() *commonEvent.DMLEvent,
 ) *DMLMessage {
 	return &DMLMessage{
 		TableID:    tableID,
 		Schema:     schema,
 		Table:      table,
-		RowType:    rowType,
 		commitTs:   commitTs,
 		toDMLEvent: toDMLEvent,
 	}
@@ -132,18 +127,14 @@ func NewDMLMessage(
 
 func NewDMLMessageFromEvent(event *commonEvent.DMLEvent) *DMLMessage {
 	var (
-		schema  string
-		table   string
-		rowType commonType.RowType
+		schema string
+		table  string
 	)
 	if event.TableInfo != nil {
 		schema = event.TableInfo.GetSchemaName()
 		table = event.TableInfo.GetTableName()
 	}
-	if len(event.RowTypes) > 0 {
-		rowType = event.RowTypes[0]
-	}
-	return NewDMLMessage(event.GetTableID(), schema, table, event.GetCommitTs(), rowType, func() *commonEvent.DMLEvent {
+	return NewDMLMessage(event.GetTableID(), schema, table, event.GetCommitTs(), func() *commonEvent.DMLEvent {
 		return event
 	})
 }

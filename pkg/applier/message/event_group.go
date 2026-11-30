@@ -27,7 +27,6 @@ import (
 	"github.com/pingcap/log"
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/errors"
-	codeccommon "github.com/pingcap/ticdc/pkg/sink/codec/common"
 	"github.com/pingcap/ticdc/pkg/spill"
 	"go.uber.org/zap"
 	"golang.org/x/sys/unix"
@@ -42,8 +41,6 @@ const (
 const (
 	defaultSpillSegmentBytes    = 128 * 1024 * 1024
 	defaultSpillSegmentMessages = 100000
-	defaultPendingHighBytes     = 1024 * 1024 * 1024
-	defaultPendingLowBytes      = 512 * 1024 * 1024
 	defaultResolveBatchBytes    = 64 * 1024 * 1024
 	defaultResolveBatchMessages = 10000
 	defaultMessageMetadataBytes = 128
@@ -55,14 +52,12 @@ const (
 	defaultIndexMemTableBytes   = 16 * 1024 * 1024
 	spillRecordLengthBytes      = 8
 	eventIndexKeyBytes          = 3 * 8
-	eventIndexValueBytes        = 6 * 8
+	eventIndexValueBytes        = 5 * 8
 )
 
 type spillConfig struct {
 	segmentBytes         int64
 	segmentMessages      int
-	pendingHighBytes     int64
-	pendingLowBytes      int64
 	resolveBatchBytes    int64
 	resolveBatchMessages int
 	messageMetadataBytes int64
@@ -76,8 +71,6 @@ func defaultSpillConfig() spillConfig {
 	return spillConfig{
 		segmentBytes:         defaultSpillSegmentBytes,
 		segmentMessages:      defaultSpillSegmentMessages,
-		pendingHighBytes:     defaultPendingHighBytes,
-		pendingLowBytes:      defaultPendingLowBytes,
 		resolveBatchBytes:    defaultResolveBatchBytes,
 		resolveBatchMessages: defaultResolveBatchMessages,
 		messageMetadataBytes: defaultMessageMetadataBytes,
@@ -146,12 +139,11 @@ type payloadCacheEntry struct {
 }
 
 type spilledMessage struct {
-	key            []byte
-	commitTs       uint64
-	location       payloadLocation
-	dmlIndex       uint64
-	restorerID     uint64
-	sourcePosition int64
+	key        []byte
+	commitTs   uint64
+	location   payloadLocation
+	dmlIndex   uint64
+	restorerID uint64
 }
 
 // SpillStore owns a disk-backed ordered event index and append-only payload
@@ -176,7 +168,6 @@ type SpillStore struct {
 	cacheBytes          int64
 	pendingBytes        int64
 	livePayloads        int
-	draining            bool
 	nextSegmentID       uint64
 	nextGroupID         uint64
 	nextSequence        uint64
@@ -225,11 +216,6 @@ func (s *SpillStore) PendingBytes() int64 {
 	return s.pendingBytes
 }
 
-// ShouldDrain reports whether pending spill data has crossed the high watermark and not yet fallen below the low watermark.
-func (s *SpillStore) ShouldDrain() bool {
-	return s.draining
-}
-
 // Stats returns a snapshot of process-wide spill activity.
 func (s *SpillStore) Stats() SpillStats {
 	stats := s.stats
@@ -244,13 +230,6 @@ func (s *SpillStore) addPending(bytes int64) {
 		return
 	}
 	s.pendingBytes += bytes
-	if !s.draining && s.pendingBytes >= s.config.pendingHighBytes {
-		s.draining = true
-		log.Info("spill pending bytes reached high watermark",
-			zap.Int64("pendingBytes", s.pendingBytes),
-			zap.Int64("highWatermarkBytes", s.config.pendingHighBytes),
-			zap.Int64("lowWatermarkBytes", s.config.pendingLowBytes))
-	}
 }
 
 func (s *SpillStore) releasePending(bytes int64) {
@@ -261,13 +240,6 @@ func (s *SpillStore) releasePending(bytes int64) {
 	if s.pendingBytes < 0 {
 		log.Panic("spill pending bytes underflow",
 			zap.Int64("releasedBytes", bytes), zap.Int64("pendingBytes", s.pendingBytes))
-	}
-	if s.draining && s.pendingBytes <= s.config.pendingLowBytes {
-		s.draining = false
-		log.Info("spill pending bytes fell below low watermark",
-			zap.Int64("pendingBytes", s.pendingBytes),
-			zap.Int64("highWatermarkBytes", s.config.pendingHighBytes),
-			zap.Int64("lowWatermarkBytes", s.config.pendingLowBytes))
 	}
 }
 
@@ -287,7 +259,6 @@ type EventsGroup struct {
 	lastAppendedTs uint64
 	resolvedTs     uint64
 	appliedTs      uint64
-	postRestore    func(*DMLMessage, int64) *DMLMessage
 	HighWatermark  uint64
 
 	// indexCursor is the first logical key not acknowledged by the downstream.
@@ -318,15 +289,6 @@ func NewEventsGroup(partition int32, tableID int64, stores ...*SpillStore) *Even
 		indexCursor:       lower,
 		indexCleanupStart: append([]byte(nil), lower...),
 	}
-}
-
-// SetPostRestore installs a bounded group-level hook for source metadata that
-// must be applied after lazy decoding. Unlike the old per-input closure, this
-// hook does not grow with the backlog.
-func (g *EventsGroup) SetPostRestore(
-	restore func(*DMLMessage, int64) *DMLMessage,
-) {
-	g.postRestore = restore
 }
 
 func (s *SpillStore) ensureOpen() error {
@@ -526,7 +488,7 @@ func nextEventIndexKey(key []byte) []byte {
 }
 
 func encodeEventIndexValue(
-	location payloadLocation, dmlIndex, restorerID uint64, sourcePosition int64,
+	location payloadLocation, dmlIndex, restorerID uint64,
 ) []byte {
 	value := make([]byte, eventIndexValueBytes)
 	binary.BigEndian.PutUint64(value[0:8], location.segmentID)
@@ -534,7 +496,6 @@ func encodeEventIndexValue(
 	binary.BigEndian.PutUint64(value[16:24], location.handle.Length)
 	binary.BigEndian.PutUint64(value[24:32], dmlIndex)
 	binary.BigEndian.PutUint64(value[32:40], restorerID)
-	binary.BigEndian.PutUint64(value[40:48], uint64(sourcePosition))
 	return value
 }
 
@@ -563,9 +524,8 @@ func decodeSpilledMessage(key, value []byte) (spilledMessage, error) {
 				Length: binary.BigEndian.Uint64(value[16:24]),
 			},
 		},
-		dmlIndex:       binary.BigEndian.Uint64(value[24:32]),
-		restorerID:     binary.BigEndian.Uint64(value[32:40]),
-		sourcePosition: int64(binary.BigEndian.Uint64(value[40:48])),
+		dmlIndex:   binary.BigEndian.Uint64(value[24:32]),
+		restorerID: binary.BigEndian.Uint64(value[32:40]),
 	}, nil
 }
 
@@ -795,7 +755,6 @@ func (s *SpillStore) Cleanup() error {
 	s.cacheBytes = 0
 	s.pendingBytes = 0
 	s.livePayloads = 0
-	s.draining = false
 	s.indexBatchCount = 0
 	return cleanupErr
 }
@@ -830,7 +789,7 @@ func (g *EventsGroup) AppendMessage(
 		g.HighWatermark = commitTs
 	}
 	g.lastAppendedTs = commitTs
-	value := encodeEventIndexValue(location, dmlIndex, messageData.Restorer.ID, messageData.SourcePosition)
+	value := encodeEventIndexValue(location, dmlIndex, messageData.Restorer.ID)
 	if err := g.store.appendEventIndex(key, value); err != nil {
 		return err
 	}
@@ -995,13 +954,6 @@ func (g *EventsGroup) PrepareResolve(
 			g.store.unpinPayloads(batch.payloads)
 			return nil, false, errors.ErrSpillFileOp.FastGenByArgs("DML spill message is nil")
 		}
-		if g.postRestore != nil {
-			restored = g.postRestore(restored, message.sourcePosition)
-		}
-		if restored == nil {
-			g.store.unpinPayloads(batch.payloads)
-			return nil, false, errors.ErrSpillFileOp.FastGenByArgs("post-restore returned nil DML message")
-		}
 		batch.Messages = append(batch.Messages, restored)
 		batch.ResolvedBytes += readBytes
 	}
@@ -1068,31 +1020,6 @@ func (s *SpillStore) loadAndPinPayload(message spilledMessage) (*payloadCacheEnt
 	s.stats.PayloadDecodeCount++
 	s.trimPayloadCache()
 	return entry, int64(message.location.handle.Length), nil
-}
-
-// ResolveInto appends all messages with CommitTs <= resolve into dst in commit-ts order.
-func (g *EventsGroup) ResolveInto(
-	resolve uint64, dst []*DMLMessage,
-) ([]*DMLMessage, error) {
-	dst, _, _, err := g.ResolveIntoBatch(resolve, dst, ResolveLimit{})
-	return dst, err
-}
-
-// ResolveIntoBatch appends one bounded batch of messages with CommitTs <= resolve into dst in commit-ts order.
-// A single commit-ts group can exceed the limits so that one transaction is never split.
-func (g *EventsGroup) ResolveIntoBatch(
-	resolve uint64, dst []*DMLMessage, limit ResolveLimit,
-) ([]*DMLMessage, bool, int64, error) {
-	batch, hasMore, err := g.PrepareResolve(resolve, limit)
-	if err != nil || batch == nil {
-		return dst, hasMore, 0, err
-	}
-	dst = append(dst, batch.Messages...)
-	resolvedBytes := batch.ResolvedBytes
-	if err := batch.Ack(); err != nil {
-		return dst, hasMore, resolvedBytes, err
-	}
-	return dst, hasMore, resolvedBytes, nil
 }
 
 func (g *EventsGroup) ack(batch *ResolveBatch) error {
@@ -1215,50 +1142,6 @@ func appendOptionalDMLValues[T any](last, row []T, lastRowTypeCount, rowRowTypeC
 		row = make([]T, rowRowTypeCount)
 	}
 	return append(last, row...)
-}
-
-// NewDMLMessageDataWithDecoderFactory is for decoders such as CSV whose
-// input is supplied during construction rather than through AddKeyValue.
-func NewDMLMessageDataWithDecoderFactory(
-	key, value []byte,
-	decoderFactory func([]byte, []byte) (codeccommon.Decoder, error),
-) *DMLMessageData {
-	return NewDMLMessageDataWithRestorer(key, value, NewDMLMessageRestorer(
-		func(data []byte) ([]*DMLMessage, error) {
-			key, value, err := UnmarshalDMLMessageData(data)
-			if err != nil {
-				return nil, err
-			}
-			decoder, err := decoderFactory(key, value)
-			if err != nil {
-				return nil, errors.WrapError(errors.ErrSpillFileOp, err, "create DML spill decoder")
-			}
-			return restoreDMLMessages(decoder, key, value)
-		}))
-}
-
-func restoreDMLMessages(
-	decoder codeccommon.Decoder, key, value []byte,
-) ([]*DMLMessage, error) {
-	decoder.AddKeyValue(key, value)
-	messages := make([]*DMLMessage, 0, 1)
-	for {
-		messageType, hasNext := decoder.HasNext()
-		if !hasNext {
-			if len(messages) == 0 {
-				return nil, errors.ErrSpillFileOp.FastGenByArgs("DML spill payload has no message")
-			}
-			return messages, nil
-		}
-		if messageType != codeccommon.MessageTypeRow {
-			return nil, errors.ErrSpillFileOp.FastGenByArgs("DML spill payload contains a non-DML message")
-		}
-		dml := decoder.NextDMLEvent()
-		if dml == nil {
-			return nil, errors.ErrSpillFileOp.FastGenByArgs("DML spill payload cannot be restored")
-		}
-		messages = append(messages, NewDMLMessageFromEvent(dml))
-	}
 }
 
 // UnmarshalDMLMessageData restores the original key and value from a spill payload.

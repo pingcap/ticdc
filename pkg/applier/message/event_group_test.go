@@ -25,7 +25,6 @@ import (
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/integrity"
-	codeccommon "github.com/pingcap/ticdc/pkg/sink/codec/common"
 	"github.com/pingcap/ticdc/pkg/spill"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
@@ -36,28 +35,25 @@ import (
 	"go.uber.org/zap/zapcore"
 )
 
-type dmlMessageDecoderStub struct {
-	messages []*DMLMessage
+func resolveInto(group *EventsGroup, resolve uint64, dst []*DMLMessage) ([]*DMLMessage, error) {
+	dst, _, _, err := resolveIntoBatch(group, resolve, dst, ResolveLimit{})
+	return dst, err
 }
 
-func (d *dmlMessageDecoderStub) AddKeyValue(_, _ []byte) {}
-
-func (d *dmlMessageDecoderStub) HasNext() (codeccommon.MessageType, bool) {
-	return codeccommon.MessageTypeRow, len(d.messages) > 0
-}
-
-func (d *dmlMessageDecoderStub) NextResolvedEvent() uint64 { return 0 }
-
-func (d *dmlMessageDecoderStub) NextDMLEvent() *commonEvent.DMLEvent {
-	if len(d.messages) == 0 {
-		return nil
+func resolveIntoBatch(
+	group *EventsGroup, resolve uint64, dst []*DMLMessage, limit ResolveLimit,
+) ([]*DMLMessage, bool, int64, error) {
+	batch, hasMore, err := group.PrepareResolve(resolve, limit)
+	if err != nil || batch == nil {
+		return dst, hasMore, 0, err
 	}
-	message := d.messages[0]
-	d.messages = d.messages[1:]
-	return message.ToDMLEvent()
+	dst = append(dst, batch.Messages...)
+	resolvedBytes := batch.ResolvedBytes
+	if err := batch.Ack(); err != nil {
+		return dst, hasMore, resolvedBytes, err
+	}
+	return dst, hasMore, resolvedBytes, nil
 }
-
-func (d *dmlMessageDecoderStub) NextDDLEvent() *commonEvent.DDLEvent { return nil }
 
 func newTestDMLMessage(commitTs uint64) *DMLMessage {
 	return NewDMLMessageFromEvent(newTestDMLEvent(commitTs, common.RowTypeInsert))
@@ -176,7 +172,7 @@ func TestEventsGroupRestoresLateEventBehindAppliedCursor(t *testing.T) {
 		require.NoError(t, group.AppendMessage(
 			attachTestDMLMessageData(newTestDMLMessage(commitTs))))
 	}
-	resolved, err := group.ResolveInto(20, nil)
+	resolved, err := resolveInto(group, 20, nil)
 	require.NoError(t, err)
 	require.Equal(t, []uint64{10, 20}, []uint64{
 		resolved[0].GetCommitTs(), resolved[1].GetCommitTs(),
@@ -186,7 +182,7 @@ func TestEventsGroupRestoresLateEventBehindAppliedCursor(t *testing.T) {
 	require.NoError(t, group.AppendMessage(
 		attachTestDMLMessageData(newTestDMLMessage(15))))
 	require.Equal(t, int64(1), store.indexDeleteRangeCount)
-	resolved, err = group.ResolveInto(math.MaxUint64, nil)
+	resolved, err = resolveInto(group, math.MaxUint64, nil)
 	require.NoError(t, err)
 	require.Equal(t, []uint64{15, 30}, []uint64{
 		resolved[0].GetCommitTs(), resolved[1].GetCommitTs(),
@@ -241,7 +237,7 @@ func newMergeTestDMLEvent(commitTs uint64, tableInfo *common.TableInfo, value in
 
 func newMergeTestDMLMessage(event *commonEvent.DMLEvent) *DMLMessage {
 	return NewDMLMessage(event.GetTableID(), event.TableInfo.GetSchemaName(), event.TableInfo.GetTableName(),
-		event.GetCommitTs(), event.RowTypes[0], func() *commonEvent.DMLEvent { return event })
+		event.GetCommitTs(), func() *commonEvent.DMLEvent { return event })
 }
 
 func TestAppendOrMergeDMLEvent(t *testing.T) {
@@ -295,7 +291,7 @@ func TestAppendOrMergeDMLEvent(t *testing.T) {
 		require.NoError(t, group.AppendMessage(attachTestDMLMessageData(firstMessage)))
 		require.NoError(t, group.AppendMessage(attachTestDMLMessageData(secondMessage)))
 
-		messages, err := group.ResolveInto(math.MaxUint64, nil)
+		messages, err := resolveInto(group, math.MaxUint64, nil)
 		require.NoError(t, err)
 		require.Len(t, messages, 2)
 		events := DMLMessagesToEvents(messages)
@@ -386,7 +382,7 @@ func TestEventsGroupSharesRawMessageData(t *testing.T) {
 	require.Equal(t, uint64(0), entries[0].dmlIndex)
 	require.Equal(t, uint64(1), entries[1].dmlIndex)
 
-	messages, err := group.ResolveInto(math.MaxUint64, nil)
+	messages, err := resolveInto(group, math.MaxUint64, nil)
 	require.NoError(t, err)
 	require.Same(t, first, messages[0])
 	require.Same(t, second, messages[1])
@@ -403,17 +399,19 @@ func TestEventsGroupRestoresSharedSpillInputOnce(t *testing.T) {
 	var decoderCount int
 	key := []byte("raw key")
 	value := []byte("raw message")
-	messageData := NewDMLMessageDataWithDecoderFactory(key, value,
-		func(restoredKey, restoredValue []byte) (codeccommon.Decoder, error) {
+	messageData := NewDMLMessageDataWithRestorer(key, value, NewDMLMessageRestorer(
+		func(data []byte) ([]*DMLMessage, error) {
 			decoderCount++
+			restoredKey, restoredValue, err := UnmarshalDMLMessageData(data)
+			require.NoError(t, err)
 			require.Equal(t, key, restoredKey)
 			require.Equal(t, value, restoredValue)
-			return &dmlMessageDecoderStub{messages: []*DMLMessage{
+			return []*DMLMessage{
 				newTestDMLMessage(30),
 				newTestDMLMessage(10),
 				newTestDMLMessage(20),
-			}}, nil
-		})
+			}, nil
+		}))
 
 	group := NewEventsGroup(0, 1)
 	for _, message := range inputMessages {
@@ -421,7 +419,7 @@ func TestEventsGroupRestoresSharedSpillInputOnce(t *testing.T) {
 		require.NoError(t, group.AppendMessage(message))
 	}
 
-	messages, err := group.ResolveInto(math.MaxUint64, nil)
+	messages, err := resolveInto(group, math.MaxUint64, nil)
 	require.NoError(t, err)
 	require.Equal(t, 1, decoderCount)
 	require.Equal(t, []uint64{10, 20, 30}, []uint64{
@@ -566,8 +564,6 @@ func TestEventsGroupPrepareDoesNotReleaseBeforeAck(t *testing.T) {
 func TestEventsGroupSegmentsAndPendingWatermarks(t *testing.T) {
 	config := defaultSpillConfig()
 	config.segmentBytes = 64
-	config.pendingHighBytes = 82
-	config.pendingLowBytes = 41
 	config.messageMetadataBytes = 1
 	store := newSpillStore(config)
 	t.Cleanup(func() { require.NoError(t, store.Cleanup()) })
@@ -585,14 +581,12 @@ func TestEventsGroupSegmentsAndPendingWatermarks(t *testing.T) {
 
 	require.Len(t, store.segments, 2)
 	require.Equal(t, int64(82), store.PendingBytes())
-	require.True(t, store.ShouldDrain())
 
-	messages, hasMore, _, err := group.ResolveIntoBatch(1, nil, ResolveLimit{MaxMessages: 1})
+	messages, hasMore, _, err := resolveIntoBatch(group, 1, nil, ResolveLimit{MaxMessages: 1})
 	require.NoError(t, err)
 	require.False(t, hasMore)
 	require.Len(t, messages, 1)
 	require.Equal(t, int64(41), store.PendingBytes())
-	require.False(t, store.ShouldDrain())
 	require.Len(t, store.segments, 1)
 	_, err = os.Stat(firstPath)
 	require.True(t, os.IsNotExist(err))
@@ -642,7 +636,7 @@ func TestEventsGroupAllowsOversizeSegment(t *testing.T) {
 	require.Nil(t, store.activeSegment)
 	require.Greater(t, store.PendingBytes(), config.segmentBytes)
 
-	messages, hasMore, _, err := group.ResolveIntoBatch(
+	messages, hasMore, _, err := resolveIntoBatch(group, 
 		math.MaxUint64, nil, ResolveLimit{MaxBytes: 1, MaxMessages: 1})
 	require.NoError(t, err)
 	require.False(t, hasMore)
@@ -665,7 +659,7 @@ func TestEventsGroupRestoreErrorDoesNotReleasePendingData(t *testing.T) {
 	require.NoError(t, group.AppendMessage(message))
 	pendingBytes := store.PendingBytes()
 
-	_, _, _, err := group.ResolveIntoBatch(math.MaxUint64, nil, store.ResolveLimit())
+	_, _, _, err := resolveIntoBatch(group, math.MaxUint64, nil, store.ResolveLimit())
 	require.ErrorIs(t, err, wantErr)
 	require.Equal(t, int64(1), group.pendingCount)
 	require.Equal(t, pendingBytes, store.PendingBytes())
@@ -679,7 +673,7 @@ func TestEventsGroupResolveIntoBatchBounds(t *testing.T) {
 		require.NoError(t, group.AppendMessage(attachTestDMLMessageData(newTestDMLMessage(commitTs))))
 	}
 
-	messages, hasMore, _, err := group.ResolveIntoBatch(
+	messages, hasMore, _, err := resolveIntoBatch(group, 
 		math.MaxUint64, nil, ResolveLimit{MaxMessages: 2})
 	require.NoError(t, err)
 	require.True(t, hasMore)
@@ -688,7 +682,7 @@ func TestEventsGroupResolveIntoBatchBounds(t *testing.T) {
 		messages[0].GetCommitTs(), messages[1].GetCommitTs(), messages[2].GetCommitTs(),
 	})
 
-	messages, hasMore, _, err = group.ResolveIntoBatch(
+	messages, hasMore, _, err = resolveIntoBatch(group, 
 		math.MaxUint64, nil, ResolveLimit{MaxBytes: 1})
 	require.NoError(t, err)
 	require.False(t, hasMore)
@@ -696,29 +690,10 @@ func TestEventsGroupResolveIntoBatchBounds(t *testing.T) {
 	require.Equal(t, uint64(3), messages[0].GetCommitTs())
 }
 
-func TestSpillStoreAllowsPendingAboveHighWatermark(t *testing.T) {
-	config := defaultSpillConfig()
-	config.pendingHighBytes = 10
-	config.pendingLowBytes = 5
-	store := newSpillStore(config)
-
-	store.addPending(11)
-	require.True(t, store.ShouldDrain())
-	store.addPending(100)
-	require.Equal(t, int64(111), store.PendingBytes())
-	require.True(t, store.ShouldDrain())
-
-	store.releasePending(106)
-	require.Equal(t, int64(5), store.PendingBytes())
-	require.False(t, store.ShouldDrain())
-}
-
 func TestSpillStoreDefaults(t *testing.T) {
 	store := NewSpillStore()
 	t.Cleanup(func() { require.NoError(t, store.Cleanup()) })
 	require.Equal(t, int64(128*1024*1024), store.config.segmentBytes)
-	require.Equal(t, int64(1024*1024*1024), store.config.pendingHighBytes)
-	require.Equal(t, int64(512*1024*1024), store.config.pendingLowBytes)
 	require.Equal(t, ResolveLimit{MaxBytes: 64 * 1024 * 1024, MaxMessages: 10000}, store.ResolveLimit())
 	require.Equal(t, int64(100000), store.config.indexCleanupMessages)
 	require.Equal(t, 0.90, store.config.diskUsageLimit)
@@ -764,28 +739,6 @@ func TestEventsGroupTracksResolvedAndAppliedFrontiers(t *testing.T) {
 	require.Equal(t, int64(1), store.Stats().AppliedEventCount)
 	require.NoError(t, group.Cleanup())
 	require.NoError(t, store.Cleanup())
-}
-
-func TestEventsGroupRestoresPersistedSourcePosition(t *testing.T) {
-	group := NewEventsGroup(3, 1)
-	message := newTestDMLMessage(10)
-	messageData := NewDMLMessageDataWithRestorer(nil, nil, NewDMLMessageRestorer(
-		func([]byte) ([]*DMLMessage, error) {
-			return []*DMLMessage{message}, nil
-		}))
-	messageData.SourcePosition = 42
-	messageData.AttachDMLMessage(message)
-	var restoredPosition int64
-	group.SetPostRestore(func(message *DMLMessage, position int64) *DMLMessage {
-		restoredPosition = position
-		return message
-	})
-
-	require.NoError(t, group.AppendMessage(message))
-	messages, err := group.ResolveInto(math.MaxUint64, nil)
-	require.NoError(t, err)
-	require.Len(t, messages, 1)
-	require.Equal(t, int64(42), restoredPosition)
 }
 
 func TestSpillStoreRestoreCacheHasByteAndEntryBounds(t *testing.T) {
@@ -834,7 +787,7 @@ func TestEventsGroupKeepsPerEventMetadataOnDisk(t *testing.T) {
 	require.Len(t, group.segmentRefs, 1)
 	require.Len(t, group.restorerRefs, 1)
 
-	resolved, hasMore, _, err := group.ResolveIntoBatch(1536, nil, ResolveLimit{})
+	resolved, hasMore, _, err := resolveIntoBatch(group, 1536, nil, ResolveLimit{})
 	require.NoError(t, err)
 	require.False(t, hasMore)
 	require.Len(t, resolved, 1536)
@@ -864,7 +817,7 @@ func TestEventsGroupResolveIntoAppendsAndCleansResolvedSpillRecords(t *testing.T
 	spillPath := group.store.activeSegment.file.Path()
 
 	var dst []*DMLMessage
-	dst, err := group.ResolveInto(2, dst)
+	dst, err := resolveInto(group, 2, dst)
 	require.NoError(t, err)
 
 	require.Len(t, dst, 2)
@@ -877,7 +830,7 @@ func TestEventsGroupResolveIntoAppendsAndCleansResolvedSpillRecords(t *testing.T
 	require.Equal(t, m3.GetCommitTs(), entries[0].commitTs)
 	require.FileExists(t, spillPath)
 
-	_, err = group.ResolveInto(math.MaxUint64, nil)
+	_, err = resolveInto(group, math.MaxUint64, nil)
 	require.NoError(t, err)
 	require.Nil(t, group.store.activeSegment)
 	require.Empty(t, group.store.segments)
@@ -895,7 +848,7 @@ func TestEventsGroupResolveIntoNoopWhenNothingResolved(t *testing.T) {
 	require.NoError(t, group.AppendMessage(attachTestDMLMessageData(m2)))
 
 	dst := make([]*DMLMessage, 0, 1)
-	dst, err := group.ResolveInto(5, dst)
+	dst, err := resolveInto(group, 5, dst)
 	require.NoError(t, err)
 
 	require.Len(t, dst, 0)
@@ -916,7 +869,7 @@ func TestEventsGroupResolveIntoClearsAllWhenFullyResolved(t *testing.T) {
 
 	spillPath := group.store.activeSegment.file.Path()
 	var dst []*DMLMessage
-	dst, err := group.ResolveInto(100, dst)
+	dst, err := resolveInto(group, 100, dst)
 	require.NoError(t, err)
 
 	require.Len(t, dst, 2)
@@ -940,7 +893,7 @@ func TestEventsGroupResolveIntoSortsOutOfOrderResolvedMessages(t *testing.T) {
 	require.NoError(t, group.AppendMessage(attachTestDMLMessageData(m3)))
 
 	var dst []*DMLMessage
-	dst, err := group.ResolveInto(25, dst)
+	dst, err := resolveInto(group, 25, dst)
 	require.NoError(t, err)
 
 	require.Len(t, dst, 2)
@@ -962,7 +915,7 @@ func TestEventsGroupResolveIntoKeepsSameCommitTsStable(t *testing.T) {
 	require.NoError(t, group.AppendMessage(attachTestDMLMessageData(m3)))
 
 	var dst []*DMLMessage
-	dst, err := group.ResolveInto(20, dst)
+	dst, err := resolveInto(group, 20, dst)
 	require.NoError(t, err)
 
 	require.Len(t, dst, 3)
@@ -981,7 +934,7 @@ func TestEventsGroupGetAllMessagesSortsOutOfOrderMessages(t *testing.T) {
 	require.NoError(t, group.AppendMessage(attachTestDMLMessageData(m2)))
 	require.NoError(t, group.AppendMessage(attachTestDMLMessageData(m3)))
 
-	messages, err := group.ResolveInto(math.MaxUint64, nil)
+	messages, err := resolveInto(group, math.MaxUint64, nil)
 	require.NoError(t, err)
 
 	require.Len(t, messages, 3)
@@ -1017,7 +970,7 @@ func TestEventsGroupRestoresSpilledEventRowsAndTableInfo(t *testing.T) {
 	message := NewDMLMessageFromEvent(event)
 	require.NoError(t, group.AppendMessage(attachTestDMLMessageData(message)))
 
-	messages, err := group.ResolveInto(math.MaxUint64, nil)
+	messages, err := resolveInto(group, math.MaxUint64, nil)
 	require.NoError(t, err)
 	require.Len(t, messages, 1)
 	restored := messages[0].ToDMLEvent()
@@ -1056,7 +1009,7 @@ func TestEventsGroupRestoresRowsFromSharedChunk(t *testing.T) {
 		require.NoError(t, group.AppendMessage(attachTestDMLMessageData(message)))
 	}
 
-	messages, err := group.ResolveInto(math.MaxUint64, nil)
+	messages, err := resolveInto(group, math.MaxUint64, nil)
 	require.NoError(t, err)
 	require.Len(t, messages, 2)
 	require.Zero(t, messages[0].ToDMLEvent().PreviousTotalOffset)
@@ -1096,7 +1049,7 @@ func TestEventsGroupRestoresCompactUpdateRows(t *testing.T) {
 	group := NewEventsGroup(0, 1)
 	message := NewDMLMessageFromEvent(event)
 	require.NoError(t, group.AppendMessage(attachTestDMLMessageData(message)))
-	messages, err := group.ResolveInto(math.MaxUint64, nil)
+	messages, err := resolveInto(group, math.MaxUint64, nil)
 	require.NoError(t, err)
 	require.Len(t, messages, 1)
 
@@ -1169,7 +1122,7 @@ func BenchmarkEventsGroupResolveInto(b *testing.B) {
 				}
 				b.StartTimer()
 				var err error
-				dst, err = group.ResolveInto(benchmark.resolveTs, dst[:0])
+				dst, err = resolveInto(group, benchmark.resolveTs, dst[:0])
 				b.StopTimer()
 				if err != nil {
 					b.Fatal(err)

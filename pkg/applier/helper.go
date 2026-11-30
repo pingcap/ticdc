@@ -153,14 +153,8 @@ var redoDMLMessageRestorer = message.NewDMLMessageRestorer(func(data []byte) ([]
 })
 
 func newRedoDMLMessage(row *commonEvent.RedoDMLEvent) *message.DMLMessage {
-	rowType := commonType.RowTypeInsert
-	if row.IsDelete() {
-		rowType = commonType.RowTypeDelete
-	} else if row.IsUpdate() {
-		rowType = commonType.RowTypeUpdate
-	}
 	return message.NewDMLMessage(row.Row.Table.TableID, row.Row.Table.Schema,
-		row.Row.Table.Table, row.Row.CommitTs, rowType, func() *commonEvent.DMLEvent {
+		row.Row.Table.Table, row.Row.CommitTs, func() *commonEvent.DMLEvent {
 			event := row.ToDMLEvent()
 			if source := row.Row.SourceTable; source != nil &&
 				(source.Schema != row.Row.Table.Schema || source.Table != row.Row.Table.Table) {
