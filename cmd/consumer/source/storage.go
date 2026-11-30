@@ -32,8 +32,10 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/credentials/stscreds"
 	"github.com/aws/aws-sdk-go-v2/feature/s3/manager"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/sts"
 	"github.com/pingcap/log"
 	"github.com/pingcap/ticdc/downstreamadapter/sink/helper"
 	"github.com/pingcap/ticdc/pkg/cloudstorage"
@@ -698,10 +700,14 @@ func newS3Client(ctx context.Context, uri *url.URL) *s3.Client {
 	cfgOpts := []func(*awsconfig.LoadOptions) error{
 		awsconfig.WithRegion(cmp.Or(region, defaultS3Region)),
 	}
+	profile := s3Backend.GetProfile()
+	if profile != "" {
+		cfgOpts = append(cfgOpts, awsconfig.WithSharedConfigProfile(profile))
+	}
 	accessKey := s3Backend.GetAccessKey()
 	secretKey := s3Backend.GetSecretAccessKey()
 	sessionToken := s3Backend.GetSessionToken()
-	if cmp.Or(accessKey, secretKey, sessionToken) != "" {
+	if profile == "" && cmp.Or(accessKey, secretKey, sessionToken) != "" {
 		cfgOpts = append(cfgOpts, awsconfig.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(
 			accessKey,
 			secretKey,
@@ -712,6 +718,18 @@ func newS3Client(ctx context.Context, uri *url.URL) *s3.Client {
 	cfg, err := awsconfig.LoadDefaultConfig(ctx, cfgOpts...)
 	if err != nil {
 		log.Panic("storage client initialization failed", zap.Error(err))
+	}
+
+	if roleARN := s3Backend.GetRoleArn(); roleARN != "" {
+		// Create STS client before overriding cfg.Credentials with the assumed-role provider.
+		stsClient := sts.NewFromConfig(cfg)
+		var assumeOpts []func(*stscreds.AssumeRoleOptions)
+		if externalID := s3Backend.GetExternalId(); externalID != "" {
+			assumeOpts = append(assumeOpts, func(o *stscreds.AssumeRoleOptions) {
+				o.ExternalID = aws.String(externalID)
+			})
+		}
+		cfg.Credentials = aws.NewCredentialsCache(stscreds.NewAssumeRoleProvider(stsClient, roleARN, assumeOpts...))
 	}
 
 	var options []func(*s3.Options)
@@ -736,7 +754,11 @@ func newS3Client(ctx context.Context, uri *url.URL) *s3.Client {
 	}
 
 	bucket := cmp.Or(s3Backend.GetBucket(), uri.Host)
-	detected, err := manager.GetBucketRegion(ctx, client, bucket)
+	detected, err := manager.GetBucketRegion(ctx, client, bucket, func(o *s3.Options) {
+		if cred := client.Options().Credentials; cred != nil {
+			o.Credentials = cred
+		}
+	})
 	if err != nil {
 		log.Panic("detect storage bucket region failed", zap.String("bucket", bucket), zap.Error(err))
 	}
