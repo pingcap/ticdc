@@ -26,9 +26,81 @@ import (
 	"github.com/pingcap/ticdc/pkg/common"
 	"github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/integrity"
+	"github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
+	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/stretchr/testify/require"
 )
+
+func newTestTableInfo(id int64, name string, colNames ...string) *common.TableInfo {
+	cols := make([]*model.ColumnInfo, 0, len(colNames))
+	for i, colName := range colNames {
+		ft := types.NewFieldType(mysql.TypeLong)
+		if i == 0 {
+			ft.AddFlag(mysql.PriKeyFlag | mysql.NotNullFlag)
+		}
+		cols = append(cols, &model.ColumnInfo{
+			ID:        int64(i + 1),
+			Name:      ast.NewCIStr(colName),
+			Offset:    i,
+			FieldType: *ft,
+			State:     model.StatePublic,
+			Version:   model.CurrLatestColumnInfoVersion,
+		})
+	}
+	return common.WrapTableInfo("test", &model.TableInfo{
+		ID:         id,
+		Name:       ast.NewCIStr(name),
+		Charset:    "utf8mb4",
+		Collate:    "utf8mb4_bin",
+		PKIsHandle: true,
+		Columns:    cols,
+		State:      model.StatePublic,
+	})
+}
+
+func newInsertDML(info *common.TableInfo, commitTs uint64, vals ...int64) *event.DMLEvent {
+	chk := chunk.NewChunkWithCapacity(info.GetFieldSlice(), 1)
+	for i, val := range vals {
+		chk.AppendInt64(i, val)
+	}
+	dml := event.NewDMLEvent(common.DispatcherID{}, info.TableName.TableID, commitTs-10, commitTs, info)
+	if commitTs < 10 {
+		dml.StartTs = commitTs
+	}
+	dml.Rows = chk
+	dml.RowTypes = []common.RowType{common.RowTypeInsert}
+	dml.Length = 1
+	return dml
+}
+
+func newUpdateDML(info *common.TableInfo, commitTs uint64, preVals, vals []int64) *event.DMLEvent {
+	chk := chunk.NewChunkWithCapacity(info.GetFieldSlice(), 2)
+	for i, val := range preVals {
+		chk.AppendInt64(i, val)
+	}
+	for i, val := range vals {
+		chk.AppendInt64(i, val)
+	}
+	dml := event.NewDMLEvent(common.DispatcherID{}, info.TableName.TableID, commitTs-10, commitTs, info)
+	dml.Rows = chk
+	dml.RowTypes = []common.RowType{common.RowTypeUpdate, common.RowTypeUpdate}
+	dml.Length = 1
+	return dml
+}
+
+func newTestAlterDDL(info *common.TableInfo, finishedTs uint64, query string) *event.DDLEvent {
+	return &event.DDLEvent{
+		FinishedTs: finishedTs,
+		Type:       byte(model.ActionAddColumn),
+		SchemaName: info.GetSchemaName(),
+		TableName:  info.GetTableName(),
+		Query:      query,
+		TableInfo:  info,
+	}
+}
 
 func TestWriterAdvanceCheckpointNotifiesTarget(t *testing.T) {
 	ctrl := gomock.NewController(t)
@@ -55,19 +127,11 @@ func TestWriterAdvanceCheckpointNotifiesTarget(t *testing.T) {
 }
 
 func TestWriterReplayDedupAcrossCheckpointAndOutOfOrder(t *testing.T) {
-	helper := event.NewEventTestHelper(t)
-	defer helper.Close()
-
-	_ = helper.DDL2Event("create table test.t(id int primary key, v int)")
-	dml200 := helper.DML2Event("test", "t", "insert into test.t values (1, 10)")
-	dml200.CommitTs = 200
-	helper.ExecuteDeleteDml("test", "t", "delete from test.t where id = 1")
-	dml200Replay := helper.DML2Event("test", "t", "insert into test.t values (1, 10)")
-	dml200Replay.CommitTs = 200
-	dml150 := helper.DML2Event("test", "t", "insert into test.t values (2, 20)")
-	dml150.CommitTs = 150
-	dml100Replay := helper.DML2Event("test", "t", "insert into test.t values (3, 30)")
-	dml100Replay.CommitTs = 100
+	tInfo := newTestTableInfo(1, "t", "id", "v")
+	dml200 := newInsertDML(tInfo, 200, 1, 10)
+	dml200Replay := newInsertDML(tInfo, 200, 1, 10)
+	dml150 := newInsertDML(tInfo, 150, 2, 20)
+	dml100Replay := newInsertDML(tInfo, 100, 3, 30)
 
 	var replayed200Flushed, replayed100Flushed bool
 	dml200Replay.AddPostFlushFunc(func() { replayed200Flushed = true })
@@ -119,14 +183,10 @@ func TestWriterReplayDedupAcrossCheckpointAndOutOfOrder(t *testing.T) {
 }
 
 func TestWriterFlushOrdersDMLBeforeDDLAndRetainsDDLWrites(t *testing.T) {
-	helper := event.NewEventTestHelper(t)
-	defer helper.Close()
-
-	_ = helper.DDL2Event("create table test.t(id int primary key, v int)")
-	dml100 := helper.DML2Event("test", "t", "insert into test.t values (1, 10)")
-	dml100.CommitTs = 100
-	ddlEvent := helper.DDL2Event("alter table test.t add column c int")
-	ddlEvent.FinishedTs = 150
+	tInfo := newTestTableInfo(1, "t", "id", "v")
+	dml100 := newInsertDML(tInfo, 100, 1, 10)
+	tAfterInfo := newTestTableInfo(1, "t", "id", "v", "c")
+	ddlEvent := newTestAlterDDL(tAfterInfo, 150, "alter table test.t add column c int")
 
 	ctrl := gomock.NewController(t)
 	target := mock.NewMockSink(ctrl)
@@ -158,21 +218,11 @@ func TestWriterFlushOrdersDMLBeforeDDLAndRetainsDDLWrites(t *testing.T) {
 }
 
 func TestWriterFilterRowsPartialMultiRowWithUpdate(t *testing.T) {
-	helper := event.NewEventTestHelper(t)
-	defer helper.Close()
-
-	_ = helper.DDL2Event("create table test.t(id int primary key, v int)")
-	ins1Seen := helper.DML2Event("test", "t", "insert into test.t values (1, 10)")
-	ins1Seen.CommitTs = 200
-
-	helper.ExecuteDeleteDml("test", "t", "delete from test.t where id = 1")
-	ins1Dup := helper.DML2Event("test", "t", "insert into test.t values (1, 10)")
-	upd2, _ := helper.DML2UpdateEvent(
-		"test", "t",
-		"insert into test.t values (2, 20)",
-		"update test.t set v = 21 where id = 2",
-	)
-	ins3 := helper.DML2Event("test", "t", "insert into test.t values (3, 30)")
+	tInfo := newTestTableInfo(1, "t", "id", "v")
+	ins1Seen := newInsertDML(tInfo, 200, 1, 10)
+	ins1Dup := newInsertDML(tInfo, 200, 1, 10)
+	upd2 := newUpdateDML(tInfo, 200, []int64{2, 20}, []int64{2, 21})
+	ins3 := newInsertDML(tInfo, 200, 3, 30)
 
 	batch := event.NewDMLEvent(ins1Dup.DispatcherID, ins1Dup.PhysicalTableID, 190, 200, ins1Dup.TableInfo)
 	batch.Rows = chunk.NewChunkWithCapacity(ins1Dup.TableInfo.GetFieldSlice(), 4)
@@ -243,46 +293,29 @@ func TestWriterFilterRowsPartialMultiRowWithUpdate(t *testing.T) {
 }
 
 func TestWriterAddDMLMergesSameTableCommitTsAndSetsDispatcherID(t *testing.T) {
-	helper := event.NewEventTestHelper(t)
-	defer helper.Close()
+	t1Info := newTestTableInfo(1, "t1", "id", "v")
+	t2Info := newTestTableInfo(2, "t2", "id", "v")
 
-	_ = helper.DDL2Event("create table test.t1(id int primary key, v int)")
-	_ = helper.DDL2Event("create table test.t2(id int primary key, v int)")
-
-	ins1 := helper.DML2Event("test", "t1", "insert into test.t1 values (1, 10)")
-	ins1.DispatcherID = common.DispatcherID{}
-	ins1.CommitTs = 300
+	ins1 := newInsertDML(t1Info, 300, 1, 10)
 	ins1.RowKeys = [][]byte{[]byte("t1-k1")}
 	ins1.Checksum = []*integrity.Checksum{{Current: 11}}
 	ins1.ApproximateSize = 16
 
-	upd1, _ := helper.DML2UpdateEvent(
-		"test", "t1",
-		"insert into test.t1 values (2, 20)",
-		"update test.t1 set v = 21 where id = 2",
-	)
-	upd1.DispatcherID = common.DispatcherID{}
-	upd1.CommitTs = 300
+	upd1 := newUpdateDML(t1Info, 300, []int64{2, 20}, []int64{2, 21})
 	upd1.RowKeys = [][]byte{[]byte("t1-u2-pre"), []byte("t1-u2-post")}
 	upd1.Checksum = []*integrity.Checksum{{Previous: 20, Current: 21}}
 	upd1.ApproximateSize = 32
 
-	t2Ins := helper.DML2Event("test", "t2", "insert into test.t2 values (1, 100)")
-	t2Ins.DispatcherID = common.DispatcherID{}
-	t2Ins.CommitTs = 300
+	t2Ins := newInsertDML(t2Info, 300, 1, 100)
 	t2Ins.RowKeys = [][]byte{[]byte("t2-k1")}
 	t2Ins.ApproximateSize = 20
 
-	t1Second := helper.DML2Event("test", "t1", "insert into test.t1 values (3, 30)")
-	t1Second.DispatcherID = common.DispatcherID{}
-	t1Second.CommitTs = 300
+	t1Second := newInsertDML(t1Info, 300, 3, 30)
 	t1Second.RowKeys = [][]byte{[]byte("t1-k3")}
 	t1Second.Checksum = []*integrity.Checksum{{Current: 33}}
 	t1Second.ApproximateSize = 18
 
-	t2Second := helper.DML2Event("test", "t2", "insert into test.t2 values (2, 200)")
-	t2Second.DispatcherID = common.DispatcherID{}
-	t2Second.CommitTs = 300
+	t2Second := newInsertDML(t2Info, 300, 2, 200)
 	t2Second.RowKeys = nil
 	t2Second.ApproximateSize = 22
 
@@ -354,16 +387,10 @@ func TestWriterAddDMLMergesSameTableCommitTsAndSetsDispatcherID(t *testing.T) {
 }
 
 func TestWriterAddDMLMergeBoundaries(t *testing.T) {
-	helper := event.NewEventTestHelper(t)
-	defer helper.Close()
-
-	_ = helper.DDL2Event("create table test.t(id int primary key, v int)")
-	row0A := helper.DML2Event("test", "t", "insert into test.t values (1, 10)")
-	row0A.DispatcherID = common.DispatcherID{}
-	row0A.CommitTs = 0
-	row0B := helper.DML2Event("test", "t", "insert into test.t values (2, 20)")
-	row0B.DispatcherID = common.DispatcherID{}
-	row0B.CommitTs = 0
+	tInfo := newTestTableInfo(1, "t", "id", "v")
+	tV2Info := newTestTableInfo(1, "t", "id", "v", "extra")
+	row0A := newInsertDML(tInfo, 0, 1, 10)
+	row0B := newInsertDML(tInfo, 0, 2, 20)
 
 	w := &Writer{
 		mutations: make(map[mutationKey]bool),
@@ -377,15 +404,9 @@ func TestWriterAddDMLMergeBoundaries(t *testing.T) {
 	w.pendingDML = nil
 
 	// Different CommitTs or older CommitTs arriving after newer CommitTs must not merge across it.
-	ts100A := helper.DML2Event("test", "t", "insert into test.t values (3, 30)")
-	ts100A.DispatcherID = common.DispatcherID{}
-	ts100A.CommitTs = 100
-	ts200 := helper.DML2Event("test", "t", "insert into test.t values (4, 40)")
-	ts200.DispatcherID = common.DispatcherID{}
-	ts200.CommitTs = 200
-	ts100B := helper.DML2Event("test", "t", "insert into test.t values (5, 50)")
-	ts100B.DispatcherID = common.DispatcherID{}
-	ts100B.CommitTs = 100
+	ts100A := newInsertDML(tInfo, 100, 3, 30)
+	ts200 := newInsertDML(tInfo, 200, 4, 40)
+	ts100B := newInsertDML(tInfo, 100, 5, 50)
 	w.AddDML(ts100A)
 	w.AddDML(ts200)
 	w.AddDML(ts100B)
@@ -393,14 +414,8 @@ func TestWriterAddDMLMergeBoundaries(t *testing.T) {
 	w.pendingDML = nil
 
 	// Schema mismatch at the same CommitTs must not merge.
-	oldSchema := helper.DML2Event("test", "t", "insert into test.t values (6, 60)")
-	oldSchema.DispatcherID = common.DispatcherID{}
-	oldSchema.CommitTs = 300
-	ddl := helper.DDL2Event("alter table test.t add column extra int default 0")
-	newSchema := helper.DML2Event("test", "t", "insert into test.t values (7, 70, 1)")
-	newSchema.DispatcherID = common.DispatcherID{}
-	newSchema.CommitTs = 300
-	newSchema.TableInfo = ddl.TableInfo
+	oldSchema := newInsertDML(tInfo, 300, 6, 60)
+	newSchema := newInsertDML(tV2Info, 300, 7, 70, 1)
 	w.AddDML(oldSchema)
 	w.AddDML(newSchema)
 	require.Len(t, w.pendingDML, 2)
@@ -408,7 +423,7 @@ func TestWriterAddDMLMergeBoundaries(t *testing.T) {
 
 	// A merged CommitTs event exceeding 1024 rows is preserved as one pending event.
 	const mergedRows = 1029
-	base := helper.DML2Event("test", "t", "insert into test.t values (8, 80, 1)")
+	base := newInsertDML(tV2Info, 400, 8, 80, 1)
 	for range mergedRows {
 		dml := event.NewDMLEvent(common.DispatcherID{}, base.PhysicalTableID, base.StartTs, 400, base.TableInfo)
 		dml.Rows = chunk.NewChunkWithCapacity(base.TableInfo.GetFieldSlice(), 1)
@@ -437,14 +452,9 @@ func TestWriterAddDMLMergeBoundaries(t *testing.T) {
 }
 
 func TestWriterAsyncCheckpointTracksMinInFlightAndSignalsDone(t *testing.T) {
-	helper := event.NewEventTestHelper(t)
-	defer helper.Close()
-
-	_ = helper.DDL2Event("create table test.t(id int primary key, v int)")
-	dml100 := helper.DML2Event("test", "t", "insert into test.t values (1, 10)")
-	dml100.CommitTs = 100
-	dml200 := helper.DML2Event("test", "t", "insert into test.t values (2, 20)")
-	dml200.CommitTs = 200
+	tInfo := newTestTableInfo(1, "t", "id", "v")
+	dml100 := newInsertDML(tInfo, 100, 1, 10)
+	dml200 := newInsertDML(tInfo, 200, 2, 20)
 
 	ctrl := gomock.NewController(t)
 	target := mock.NewMockSink(ctrl)
@@ -494,14 +504,10 @@ func TestWriterAsyncCheckpointTracksMinInFlightAndSignalsDone(t *testing.T) {
 }
 
 func TestWriterAsyncWriteDDLWaitsForInFlightDML(t *testing.T) {
-	helper := event.NewEventTestHelper(t)
-	defer helper.Close()
-
-	_ = helper.DDL2Event("create table test.t(id int primary key, v int)")
-	dml100 := helper.DML2Event("test", "t", "insert into test.t values (1, 10)")
-	dml100.CommitTs = 100
-	ddlEvent := helper.DDL2Event("alter table test.t add column c int")
-	ddlEvent.FinishedTs = 150
+	tInfo := newTestTableInfo(1, "t", "id", "v")
+	dml100 := newInsertDML(tInfo, 100, 1, 10)
+	tAfterInfo := newTestTableInfo(1, "t", "id", "v", "c")
+	ddlEvent := newTestAlterDDL(tAfterInfo, 150, "alter table test.t add column c int")
 
 	var dmlFlushed atomic.Bool
 	dml100.AddPostFlushFunc(func() { dmlFlushed.Store(true) })
@@ -542,19 +548,12 @@ func TestWriterAsyncWriteDDLWaitsForInFlightDML(t *testing.T) {
 }
 
 func TestWriterAsyncSameTableSchemaBarrier(t *testing.T) {
-	helper := event.NewEventTestHelper(t)
-	defer helper.Close()
-
-	_ = helper.DDL2Event("create table test.t1(id int primary key, v int)")
-	_ = helper.DDL2Event("create table test.t2(id int primary key, v int)")
-	t1V1 := helper.DML2Event("test", "t1", "insert into test.t1 values (1, 10)")
-	t1V1.CommitTs = 100
-	t2A := helper.DML2Event("test", "t2", "insert into test.t2 values (1, 10)")
-	t2A.CommitTs = 100
-	alterT1 := helper.DDL2Event("alter table test.t1 add column c int")
-	t1V2 := helper.DML2Event("test", "t1", "insert into test.t1 values (2, 20, 30)")
-	t1V2.CommitTs = 200
-	t1V2.TableInfo = alterT1.TableInfo
+	t1V1Info := newTestTableInfo(1, "t1", "id", "v")
+	t2Info := newTestTableInfo(2, "t2", "id", "v")
+	t1V2Info := newTestTableInfo(1, "t1", "id", "v", "c")
+	t1V1 := newInsertDML(t1V1Info, 100, 1, 10)
+	t2A := newInsertDML(t2Info, 100, 1, 10)
+	t1V2 := newInsertDML(t1V2Info, 200, 2, 20, 30)
 
 	var t1V1Flushed, t2AFlushed atomic.Bool
 	t1V1.AddPostFlushFunc(func() { t1V1Flushed.Store(true) })
@@ -612,15 +611,10 @@ func TestWriterAsyncSameTableSchemaBarrier(t *testing.T) {
 }
 
 func TestWriterAsyncBackpressureAndOversizedProgress(t *testing.T) {
-	helper := event.NewEventTestHelper(t)
-	defer helper.Close()
-
-	_ = helper.DDL2Event("create table test.t(id int primary key, v int)")
-	dml1 := helper.DML2Event("test", "t", "insert into test.t values (1, 10)")
-	dml1.CommitTs = 100
+	tInfo := newTestTableInfo(1, "t", "id", "v")
+	dml1 := newInsertDML(tInfo, 100, 1, 10)
 	dml1.ApproximateSize = 150
-	dml2 := helper.DML2Event("test", "t", "insert into test.t values (2, 20)")
-	dml2.CommitTs = 200
+	dml2 := newInsertDML(tInfo, 200, 2, 20)
 	dml2.ApproximateSize = 50
 
 	var dml1Flushed atomic.Bool

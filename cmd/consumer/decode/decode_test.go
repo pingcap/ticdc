@@ -27,9 +27,11 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/golang/mock/gomock"
 	"github.com/jarcoal/httpmock"
 	"github.com/pingcap/ticdc/cmd/consumer/ddl"
 	"github.com/pingcap/ticdc/cmd/consumer/source"
+	sourcemock "github.com/pingcap/ticdc/cmd/consumer/source/mock"
 	"github.com/pingcap/ticdc/downstreamadapter/sink/columnselector"
 	"github.com/pingcap/ticdc/pkg/cloudstorage"
 	commonType "github.com/pingcap/ticdc/pkg/common"
@@ -40,8 +42,53 @@ import (
 	"github.com/pingcap/ticdc/pkg/sink/codec/debezium"
 	"github.com/pingcap/ticdc/pkg/sink/codec/schemamanager"
 	"github.com/pingcap/ticdc/pkg/sink/codec/simple"
+	"github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
+	"github.com/pingcap/tidb/pkg/types"
+	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/stretchr/testify/require"
 )
+
+func newTestTableInfo(id int64, name string, updateTS uint64, colNames ...string) *commonType.TableInfo {
+	cols := make([]*model.ColumnInfo, 0, len(colNames))
+	for i, colName := range colNames {
+		ft := types.NewFieldType(mysql.TypeLong)
+		if i == 0 {
+			ft.AddFlag(mysql.PriKeyFlag | mysql.NotNullFlag)
+		}
+		cols = append(cols, &model.ColumnInfo{
+			ID:        int64(i + 1),
+			Name:      ast.NewCIStr(colName),
+			Offset:    i,
+			FieldType: *ft,
+			State:     model.StatePublic,
+			Version:   model.CurrLatestColumnInfoVersion,
+		})
+	}
+	return commonType.WrapTableInfo("test", &model.TableInfo{
+		ID:         id,
+		Name:       ast.NewCIStr(name),
+		Charset:    "utf8mb4",
+		Collate:    "utf8mb4_bin",
+		PKIsHandle: true,
+		UpdateTS:   updateTS,
+		Columns:    cols,
+		State:      model.StatePublic,
+	})
+}
+
+func newInsertDML(info *commonType.TableInfo, commitTs uint64, vals ...int64) *event.DMLEvent {
+	chk := chunk.NewChunkWithCapacity(info.GetFieldSlice(), 1)
+	for i, val := range vals {
+		chk.AppendInt64(i, val)
+	}
+	dml := event.NewDMLEvent(commonType.DispatcherID{}, info.TableName.TableID, commitTs-10, commitTs, info)
+	dml.Rows = chk
+	dml.RowTypes = []commonType.RowType{commonType.RowTypeInsert}
+	dml.Length = 1
+	return dml
+}
 
 func waitReady(t *testing.T, f *Future, runDone chan error) {
 	t.Helper()
@@ -102,13 +149,21 @@ func TestDecodeStorageCanalJSONSharesAlignedTableInfo(t *testing.T) {
 }
 
 func TestDecodeGroupBroadcastDDLDedupBootstrapAndStaleSkip(t *testing.T) {
-	helper := event.NewEventTestHelper(t)
-	defer helper.Close()
-
-	ddlEvent := helper.DDL2Event("create table test.t1(id int primary key, v int)")
-	dmlEvent := helper.DML2Event("test", "t1", "insert into test.t1 values (1, 10)")
-	bootDDL := helper.DDL2Event("create table test.t2(id int primary key)")
-	bootDDL.TableInfo.UpdateTS = 150
+	t1Info := newTestTableInfo(1, "t1", 50, "id", "v")
+	ddlEvent := &event.DDLEvent{
+		FinishedTs: 100,
+		Type:       byte(model.ActionCreateTable),
+		SchemaName: "test",
+		TableName:  "t1",
+		Query:      "create table test.t1(id int primary key, v int)",
+		TableInfo:  t1Info,
+		BlockedTables: &event.InfluencedTables{
+			InfluenceType: event.InfluenceTypeNormal,
+			TableIDs:      []int64{t1Info.TableName.TableID},
+		},
+	}
+	dmlEvent := newInsertDML(t1Info, 200, 1, 10)
+	t2Info := newTestTableInfo(2, "t2", 150, "id")
 
 	cfg := common.NewConfig(config.ProtocolSimple)
 	enc, err := simple.NewEncoder(cfg, nil)
@@ -116,21 +171,9 @@ func TestDecodeGroupBroadcastDDLDedupBootstrapAndStaleSkip(t *testing.T) {
 
 	ddlMsg, err := enc.EncodeDDLEvent(ddlEvent)
 	require.NoError(t, err)
-	bootMsg, err := enc.EncodeDDLEvent(codec.NewBootstrapDDLEvent(bootDDL.TableInfo))
+	bootMsg, err := enc.EncodeDDLEvent(codec.NewBootstrapDDLEvent(t2Info))
 	require.NoError(t, err)
-
-	row, ok := dmlEvent.GetNextRow()
-	require.True(t, ok)
-	dmlEvent.TableInfo.UpdateTS = 50
-	require.NoError(t, enc.AppendRowChangedEvent(t.Context(), "topic", &event.RowEvent{
-		TableInfo:      dmlEvent.TableInfo,
-		CommitTs:       200,
-		Event:          row,
-		ColumnSelector: columnselector.NewDefaultColumnSelector(),
-		Callback:       func() {},
-	}))
-	dmlMsgs := enc.Build()
-	require.Len(t, dmlMsgs, 1)
+	dmlVal := encodeSimpleRow(t, enc, dmlEvent, 200)
 
 	schemas := common.NewTableInfoProvider()
 	newSimple := func() common.EventDecoder {
@@ -170,7 +213,7 @@ func TestDecodeGroupBroadcastDDLDedupBootstrapAndStaleSkip(t *testing.T) {
 
 	// Replayed DML with CommitTs <= ReleasedWatermark is skipped without emitting Pending.
 	schemas.ReleaseBefore(200)
-	fStale := &Future{Payload: &source.Payload{Partition: 0, Value: dmlMsgs[0].Value}}
+	fStale := &Future{Payload: &source.Payload{Partition: 0, Value: dmlVal}}
 	require.NoError(t, group.decodeInput(t.Context(), dec0, fStale))
 	require.Empty(t, fStale.Events)
 	require.Empty(t, fStale.Pending)
@@ -372,17 +415,6 @@ func TestDecodeGroupDebeziumAvroSharesSchemaManager(t *testing.T) {
 	require.Equal(t, int32(len(schemas)), lookupHits.Load())
 }
 
-type checkValidator struct {
-	mu     sync.Mutex
-	checks map[uint64][2]int64
-}
-
-func (v *checkValidator) CheckDML(dml *event.DMLEvent, partition int32, offset int64) {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	v.checks[dml.CommitTs] = [2]int64{int64(partition), offset}
-}
-
 func encodeSimpleRow(t *testing.T, enc common.EventEncoder, dml *event.DMLEvent, commitTs uint64) []byte {
 	t.Helper()
 	row, ok := dml.GetNextRow()
@@ -400,20 +432,23 @@ func encodeSimpleRow(t *testing.T, enc common.EventEncoder, dml *event.DMLEvent,
 }
 
 func TestDecodeGroupSimplePendingAndDecodePending(t *testing.T) {
-	helper := event.NewEventTestHelper(t)
-	defer helper.Close()
-
-	preDDL := helper.DDL2Event("create table test.t1(id int primary key, v int)")
-	preDML := helper.DML2Event("test", "t1", "insert into test.t1 values (1, 10)")
-	alterDDL := helper.DDL2Event("alter table test.t1 add column c int")
-	postDML := helper.DML2Event("test", "t1", "insert into test.t1 values (2, 20, 30)")
-
-	preDDL.TableInfo.UpdateTS = 100
-	preDML.TableInfo.UpdateTS = 100
-	alterDDL.FinishedTs = 200
-	alterDDL.TableInfo.UpdateTS = 200
-	alterDDL.MultipleTableInfos = []*commonType.TableInfo{alterDDL.TableInfo, preDDL.TableInfo}
-	postDML.TableInfo.UpdateTS = 200
+	preInfo := newTestTableInfo(1, "t1", 100, "id", "v")
+	postInfo := newTestTableInfo(1, "t1", 200, "id", "v", "c")
+	preDML := newInsertDML(preInfo, 100, 1, 10)
+	postDML := newInsertDML(postInfo, 200, 2, 20, 30)
+	alterDDL := &event.DDLEvent{
+		FinishedTs:         200,
+		Type:               byte(model.ActionAddColumn),
+		SchemaName:         "test",
+		TableName:          "t1",
+		Query:              "alter table test.t1 add column c int",
+		TableInfo:          postInfo,
+		MultipleTableInfos: []*commonType.TableInfo{postInfo, preInfo},
+		BlockedTables: &event.InfluencedTables{
+			InfluenceType: event.InfluenceTypeNormal,
+			TableIDs:      []int64{postInfo.TableName.TableID},
+		},
+	}
 
 	cfg := common.NewConfig(config.ProtocolSimple)
 	enc, err := simple.NewEncoder(cfg, nil)
@@ -427,7 +462,12 @@ func TestDecodeGroupSimplePendingAndDecodePending(t *testing.T) {
 
 	upstreamURI, err := url.Parse("kafka://127.0.0.1:9092/topic")
 	require.NoError(t, err)
-	validator := &checkValidator{checks: make(map[uint64][2]int64)}
+	ctrl := gomock.NewController(t)
+	validator := sourcemock.NewMockValidator(ctrl)
+	gomock.InOrder(
+		validator.EXPECT().CheckDML(gomock.Any(), int32(0), int64(10)).Times(1),
+		validator.EXPECT().CheckDML(gomock.Any(), int32(1), int64(20)).Times(1),
+	)
 	group := NewGroup(t.Context(), Options{
 		CodecConfig:   cfg,
 		ReplicaConfig: config.GetDefaultReplicaConfig(),
@@ -498,10 +538,6 @@ func TestDecodeGroupSimplePendingAndDecodePending(t *testing.T) {
 	dml210.PostFlush()
 	require.Equal(t, uint64(180), dml180.CommitTs)
 	require.Equal(t, uint64(210), dml210.CommitTs)
-	validator.mu.Lock()
-	require.Equal(t, [2]int64{0, 10}, validator.checks[180])
-	require.Equal(t, [2]int64{1, 20}, validator.checks[210])
-	validator.mu.Unlock()
 
 	// Duplicate ALTER drops the DDL while retaining commit-ts as Marker.
 	require.NoError(t, group.Add(t.Context(), []*source.Payload{

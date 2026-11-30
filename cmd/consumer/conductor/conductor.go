@@ -167,7 +167,7 @@ func (c *Conductor) run(ctx context.Context, tasks <-chan *decode.Future, w *wri
 			}
 			inBytes += future.Bytes
 
-			marker := c.acceptFuture(future)
+			marker := c.accept(future)
 
 			if err := c.flush(ctx, w); err != nil {
 				if ctx.Err() == nil {
@@ -248,19 +248,13 @@ func (c *Conductor) logProgress(w *writer.Writer, inBytes int64, lastLogTime *ti
 	log.Info("consumer progress", fields...)
 }
 
-func (c *Conductor) acceptFuture(future *decode.Future) uint64 {
-	marker := max(future.Marker, c.acceptBatch(future.Events, future.Payload))
+func (c *Conductor) accept(future *decode.Future) uint64 {
+	marker := future.Marker
+	for _, e := range future.Events {
+		marker = max(marker, c.acceptEvent(e, future.Payload))
+	}
 	marker = max(marker, c.acceptPending(future.Pending, future.Payload))
 	c.releaseSchemas()
-	return marker
-}
-
-func (c *Conductor) acceptBatch(events []event.Event, payload *source.Payload) uint64 {
-	var marker uint64
-	for _, e := range events {
-		marker = max(marker, c.accept(e, payload))
-	}
-
 	return marker
 }
 
@@ -331,7 +325,7 @@ func (c *Conductor) recomputeMinWaiting() {
 	c.minWaitingTs = minTs
 }
 
-func (c *Conductor) accept(e event.Event, payload *source.Payload) uint64 {
+func (c *Conductor) acceptEvent(e event.Event, payload *source.Payload) uint64 {
 	switch e := e.(type) {
 	case *event.DMLEvent:
 		c.queueDML(e)
