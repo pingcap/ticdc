@@ -110,9 +110,9 @@ type State struct {
 // Config controls the independent snapshot pipeline. Quotas are in bytes.
 type Config struct {
 	ApplyWorkers int `toml:"apply-workers" json:"apply-workers,omitempty"`
-	// WriteMemoryQuota bounds mounted rows awaiting sink ACKs across all apply
-	// workers. Default: 256 MiB. Chunk buffers and sink overhead are additional.
-	WriteMemoryQuota int64 `toml:"write-memory-quota" json:"write-memory-quota,omitempty"`
+	// WriteMemoryQuotaPerWorker bounds mounted rows awaiting sink ACKs in each
+	// apply worker. Default: 128 MiB. Chunk buffers and sink overhead are additional.
+	WriteMemoryQuotaPerWorker int64 `toml:"write-memory-quota-per-worker" json:"write-memory-quota-per-worker,omitempty"`
 	// ReadMemoryQuotaPerProcess bounds SST file contents cached in memory, not process RSS.
 	ReadMemoryQuotaPerProcess int64 `toml:"read-memory-quota-per-process" json:"read-memory-quota-per-process,omitempty"`
 	ExportWorkers             int   `toml:"export-workers" json:"export-workers,omitempty"`
@@ -123,7 +123,7 @@ type Config struct {
 }
 
 // ApplyConcurrency and InflightLimit bound capture-side work independently of
-// CSE export workers. The byte budget covers mounted data awaiting ACK;
+// CSE export workers. Each worker owns a byte budget for mounted data awaiting ACK;
 // each worker additionally owns at most one bounded input chunk and batch.
 func (c *Config) ApplyConcurrency() int {
 	if c == nil || c.ApplyWorkers == 0 {
@@ -133,10 +133,10 @@ func (c *Config) ApplyConcurrency() int {
 }
 
 func (c *Config) InflightLimit() int64 {
-	if c == nil || c.WriteMemoryQuota == 0 {
-		return 256 << 20
+	if c == nil || c.WriteMemoryQuotaPerWorker == 0 {
+		return 128 << 20
 	}
-	return c.WriteMemoryQuota
+	return c.WriteMemoryQuotaPerWorker
 }
 
 func (c *Config) ReadLimit() int64 {
@@ -174,7 +174,7 @@ func (c *Config) ValidateRuntime() error {
 		return Invalid("apply-workers must be between 1 and 32")
 	}
 	if c.InflightLimit() < 32<<20 || c.InflightLimit() > 1<<30 {
-		return Invalid("write-memory-quota must be between 32 MiB and 1 GiB")
+		return Invalid("write-memory-quota-per-worker must be between 32 MiB and 1 GiB")
 	}
 	return nil
 }

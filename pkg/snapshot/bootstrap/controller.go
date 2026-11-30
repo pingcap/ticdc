@@ -16,7 +16,6 @@ import (
 	"github.com/pingcap/ticdc/pkg/snapshot/exporter"
 	"github.com/pingcap/ticdc/pkg/snapshot/protocol"
 	"github.com/pingcap/ticdc/pkg/snapshot/store"
-	"golang.org/x/sync/errgroup"
 )
 
 type Controller struct {
@@ -184,79 +183,50 @@ func (c Controller) Run(ctx context.Context) (result error) {
 			return err
 		}
 	}
-	complete := false
-	for {
-		all, err := tasks.List()
-		if err != nil {
-			return err
-		}
-		applied := 0
-		var ready []store.Task
-		for _, task := range all {
-			if task.State == "APPLIED" {
-				applied++
-			} else if task.State == "READY" {
-				ready = append(ready, task)
-			}
-		}
-		c.Statistics.Set("ready_ranges", float64(len(ready)))
-		c.Statistics.Set("committed_ranges", float64(applied))
-		if err = c.applyReady(ctx, tasks, spec, state.PlanRef, ready); err != nil {
-			return err
-		}
-		applied += len(ready)
-		state.Applied = applied
-		c.Statistics.Set("committed_ranges", float64(applied))
-		if err = save(); err != nil {
-			return err
-		}
-		if complete && applied == len(plan.Ranges) {
-			break
-		}
+	err = c.applyRanges(ctx, tasks, spec, state.PlanRef, func() (bool, error) {
 		page, err := local.List(spec.JobID, state.Cursor, 64)
 		if err != nil {
-			return err
+			return false, err
 		}
 		for _, ref := range page.Exports {
 			var ex protocol.Export
 			if err = protocol.Read(ref, &ex); err != nil {
-				return err
+				return false, err
 			}
 			found := false
 			for _, r := range plan.Ranges {
 				if r.RangeID == ex.Range.RangeID {
 					found = true
 					if err = protocol.ValidateExport(spec, state.PlanRef, r, ex); err != nil {
-						return err
+						return false, err
 					}
 					break
 				}
 			}
 			if !found {
-				return protocol.Invalid("exporter returned unknown range")
+				return false, protocol.Invalid("exporter returned unknown range")
 			}
 			if err = tasks.Ready(ex.Range.RangeID, ref); err != nil {
-				return err
+				return false, err
 			}
 		}
 		// Task pages are durable before advancing the runtime cursor.
 		state.Cursor = page.Cursor
-		complete = page.Complete
 		if err = save(); err != nil {
-			return err
+			return false, err
 		}
-		if len(page.Exports) == 0 {
-			if job, err = local.Status(spec.JobID); err != nil {
-				return err
-			}
-			if job.Phase == "FAILED" || job.Phase == "CANCELED" {
-				return protocol.Invalid("source job failed: %s", job.Error)
-			}
-			if err = wait(); err != nil {
-				return err
-			}
+		if job, err = local.Status(spec.JobID); err != nil {
+			return false, err
 		}
+		if job.Phase == "FAILED" || job.Phase == "CANCELED" {
+			return false, protocol.Invalid("source job failed: %s", job.Error)
+		}
+		return page.Complete, nil
+	}, func(applied int) error { state.Applied = applied; return save() })
+	if err != nil {
+		return err
 	}
+
 	state.Phase = "DRAINING"
 	if err = save(); err != nil {
 		return err
@@ -278,78 +248,115 @@ func (c Controller) Run(ctx context.Context) (result error) {
 	return save()
 }
 
-// All workers are joined before Run can abort the sink or release writer.lock.
-// Task page writes stay serialized; data application is bounded and concurrent.
-func (c Controller) applyReady(
-	ctx context.Context,
-	tasks store.Tasks,
-	spec protocol.Spec,
-	ref protocol.ObjectRef,
-	ready []store.Task,
+// applyRanges continuously feeds a fixed pool as exports arrive. Only this
+// goroutine mutates task pages; receiving completions never waits for a full wave.
+// All workers are joined before Run can abort outputs or release writer.lock.
+func (c Controller) applyRanges(ctx context.Context, tasks store.Tasks, spec protocol.Spec,
+	ref protocol.ObjectRef, poll func() (bool, error), progress func(int) error,
 ) error {
-	if len(ready) == 0 {
-		return nil
+	ctx, cancel := context.WithCancel(ctx)
+	var workers sync.WaitGroup
+	defer func() { cancel(); workers.Wait() }()
+	type receipt struct {
+		task   store.Task
+		export protocol.Export
+		rows   uint64
+		err    error
 	}
-	group, ctx := errgroup.WithContext(ctx)
-	jobs := make(chan store.Task)
-	var taskMu sync.Mutex
-	group.Go(func() error {
-		defer close(jobs)
-		for _, task := range ready {
-			select {
-			case jobs <- task:
-			case <-ctx.Done():
-				return protocol.Wrap(ctx.Err())
-			}
-		}
-		return nil
-	})
-	for i := 0; i < min(c.Config.ApplyConcurrency(), len(ready)); i++ {
-		group.Go(func() error {
-			for task := range jobs {
-				if err := ctx.Err(); err != nil {
-					return protocol.Wrap(err)
-				}
-				taskMu.Lock()
-				assigned, err := tasks.Assign(task.Range.RangeID)
-				taskMu.Unlock()
-				if err != nil {
-					return err
-				}
-				var ex protocol.Export
-				if err = protocol.Read(assigned.Export, &ex); err != nil {
-					return err
-				}
-				if err = protocol.ValidateExport(spec, ref, task.Range, ex); err != nil {
-					return err
-				}
-				rows, err := c.Capture.ApplySnapshot(ctx, c.ID, c.Epoch, spec, ref, ex)
-				if err != nil {
-					return err
-				}
-				if err = ctx.Err(); err != nil {
-					return protocol.Wrap(err)
-				}
-				taskMu.Lock()
-				err = tasks.Commit(task.Range.RangeID, assigned.Lease, rows)
-				if err == nil {
-					c.Statistics.Add("committed_ranges", 1)
-					c.Statistics.Add("ready_ranges", -1)
-				}
-				taskMu.Unlock()
-				if err != nil {
-					return err
-				}
-				{
-					if err = removeExportChunks(c.artifactDir(), spec.JobID, ex); err != nil {
-						return err
+	jobs := make(chan store.Task, c.Config.ApplyConcurrency())
+	results := make(chan receipt, c.Config.ApplyConcurrency())
+	for i := 0; i < c.Config.ApplyConcurrency(); i++ {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case task := <-jobs:
+					result := receipt{task: task}
+					if result.err = protocol.Read(task.Export, &result.export); result.err == nil {
+						result.err = protocol.ValidateExport(spec, ref, task.Range, result.export)
+					}
+					if result.err == nil {
+						result.rows, result.err = c.Capture.ApplySnapshot(ctx, c.ID, c.Epoch, spec, ref, result.export)
+					}
+					select {
+					case results <- result:
+					case <-ctx.Done():
+						return
+					}
+					if result.err != nil {
+						return
 					}
 				}
 			}
-			return nil
-		})
+		}()
 	}
-	return group.Wait()
+	ticker := time.NewTicker(200 * time.Millisecond)
+	defer ticker.Stop()
+	complete, err := poll()
+	if err != nil {
+		return err
+	}
+	active := 0
+	for {
+		all, err := tasks.List()
+		if err != nil {
+			return err
+		}
+		applied, ready := 0, 0
+		for _, task := range all {
+			switch task.State {
+			case "APPLIED":
+				applied++
+			case "READY":
+				ready++
+				if active < c.Config.ApplyConcurrency() {
+					assigned, err := tasks.Assign(task.Range.RangeID)
+					if err != nil {
+						return err
+					}
+					jobs <- assigned // Capacity is at least the number of outstanding assignments.
+					active++
+					ready--
+				}
+			}
+		}
+		c.Statistics.Set("ready_ranges", float64(ready))
+		c.Statistics.Set("committed_ranges", float64(applied))
+		if err = progress(applied); err != nil {
+			return err
+		}
+		if complete && applied == len(all) && active == 0 {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return protocol.Wrap(ctx.Err())
+		case result := <-results:
+			active--
+			if result.err != nil {
+				return result.err
+			}
+			if err = ctx.Err(); err != nil {
+				return protocol.Wrap(err)
+			}
+			if err = tasks.Commit(result.task.Range.RangeID, result.task.Lease, result.rows); err != nil {
+				return err
+			}
+			if err = removeExportChunks(c.artifactDir(), spec.JobID, result.export); err != nil {
+				return err
+			}
+		case <-ticker.C:
+			if !complete {
+				complete, err = poll()
+				if err != nil {
+					return err
+				}
+			}
+		}
+	}
 }
 
 func (c Controller) artifactDir() string { return c.ArtifactDir }

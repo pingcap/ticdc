@@ -2,6 +2,7 @@
 package metrics
 
 import (
+	"strconv"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -50,7 +51,7 @@ var (
 		Namespace: "ticdc",
 		Subsystem: "snapshot",
 		Name:      "operation_duration_seconds",
-		Help:      "CSE command, shared write-budget acquisition, and batch enqueue-to-ACK duration.",
+		Help:      "CSE command, worker write-budget acquisition, and batch enqueue-to-ACK duration.",
 		Buckets:   prometheus.ExponentialBuckets(0.001, 4, 11),
 	}, snapshotLabels)
 	snapshotErrors = prometheus.NewCounterVec(prometheus.CounterOpts{
@@ -73,8 +74,36 @@ var (
 	}, []string{GetKeyspaceLabel(), "changefeed", "kind"})
 )
 
+var snapshotWorkerInflight = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+	Namespace: "ticdc", Subsystem: "snapshot", Name: "worker_inflight_bytes",
+	Help: "Mounted data awaiting ACKs in each apply worker; excludes chunk and client overhead.",
+}, []string{GetKeyspaceLabel(), "changefeed", "worker"})
+
+var snapshotWorkerBytes = prometheus.NewCounterVec(prometheus.CounterOpts{
+	Namespace: "ticdc", Subsystem: "snapshot", Name: "worker_acknowledged_bytes_total",
+	Help: "Logical KV bytes acknowledged by each apply worker, including replayed writes.",
+}, []string{GetKeyspaceLabel(), "changefeed", "worker"})
+
+func (s *SnapshotStatistics) ResetWorker(worker int) {
+	if s != nil {
+		snapshotWorkerInflight.WithLabelValues(s.keyspace, s.changefeed, strconv.Itoa(worker)).Set(0)
+	}
+}
+
+func (s *SnapshotStatistics) WorkerInflight(worker int, delta float64) {
+	if s != nil {
+		snapshotWorkerInflight.WithLabelValues(s.keyspace, s.changefeed, strconv.Itoa(worker)).Add(delta)
+	}
+}
+
+func (s *SnapshotStatistics) WorkerOutput(worker int, bytes uint64) {
+	if s != nil {
+		snapshotWorkerBytes.WithLabelValues(s.keyspace, s.changefeed, strconv.Itoa(worker)).Add(float64(bytes))
+	}
+}
+
 func initSnapshotMetrics(r *prometheus.Registry) {
-	r.MustRegister(
+	r.MustRegister(snapshotWorkerInflight, snapshotWorkerBytes,
 		snapshotBytes,
 		snapshotRows,
 		snapshotStarted,

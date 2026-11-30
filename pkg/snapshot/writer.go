@@ -16,6 +16,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/snapshot/bootstrap"
 	"github.com/pingcap/ticdc/pkg/snapshot/protocol"
 	"github.com/pingcap/tidb/pkg/util/chunk"
+	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/semaphore"
 )
 
@@ -29,8 +30,6 @@ const (
 type snapshotRuntime struct {
 	spec   protocol.Spec
 	tables map[int64]*common.TableInfo
-	budget *semaphore.Weighted
-	limit  int64
 }
 
 // The immutable schema bundle is shared by all range workers of this capture.
@@ -73,7 +72,7 @@ func (e *Writer) getSnapshotRuntime(spec protocol.Spec) (*snapshotRuntime, error
 		}
 		tables[s.TableID] = table
 	}
-	r := &snapshotRuntime{spec: spec, tables: tables, limit: cfg.InflightLimit(), budget: semaphore.NewWeighted(cfg.InflightLimit())}
+	r := &snapshotRuntime{spec: spec, tables: tables}
 	e.snapshotRuntime = r
 	return r, nil
 }
@@ -116,16 +115,36 @@ func (a *snapshotAcks) wait(ctx context.Context) error {
 	return nil
 }
 
-// ApplySnapshot mounts bounded batches into this execution attempt's independent sink.
-// Workers share a byte budget released by broker ACKs. Only range completion
-// drains all its callbacks; ordinary submission keeps the sink pipeline fed.
-func (e *Writer) ApplySnapshot(
-	ctx context.Context,
-	_ common.ChangeFeedID,
-	epoch uint64,
-	spec protocol.Spec,
-	ref protocol.ObjectRef,
-	ex protocol.Export,
+// ApplySnapshot leases one long-lived worker for the entire range, including ACKs.
+func (e *Writer) ApplySnapshot(ctx context.Context, _ common.ChangeFeedID, epoch uint64,
+	spec protocol.Spec, ref protocol.ObjectRef, ex protocol.Export,
+) (uint64, error) {
+	select {
+	case <-ctx.Done():
+		return 0, protocol.Wrap(ctx.Err())
+	case <-e.ctx.Done():
+		return 0, protocol.Wrap(e.ctx.Err())
+	case worker := <-e.idle:
+		defer func() { e.idle <- worker }()
+		rows, err := worker.apply(ctx, e, epoch, spec, ref, ex)
+		if err != nil {
+			e.cancel()
+		}
+		return rows, err
+	}
+}
+
+// Each worker retains its mounter, output and private ACK budget across ranges.
+type applyWorker struct {
+	id      int
+	output  snapshotOutput
+	budget  *semaphore.Weighted
+	limit   int64
+	mounter commonEvent.Mounter
+}
+
+func (w *applyWorker) apply(ctx context.Context, e *Writer, epoch uint64,
+	spec protocol.Spec, ref protocol.ObjectRef, ex protocol.Export,
 ) (uint64, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -168,7 +187,7 @@ func (e *Writer) ApplySnapshot(
 	if table == nil {
 		return 0, protocol.Invalid("missing frozen table schema")
 	}
-	mounter := commonEvent.NewMounter(time.UTC, &integrity.Config{})
+	mounter := w.mounter
 	acks := newSnapshotAcks()
 	dispatcherID := common.NewDispatcherID()
 	var rows uint64
@@ -178,28 +197,33 @@ func (e *Writer) ApplySnapshot(
 			return nil
 		}
 		charge := batch.ApproximateSize + int64(batch.Length)*snapshotRowOverhead
-		if charge > runtime.limit {
+		if charge > w.limit {
 			return protocol.Invalid("snapshot batch exceeds in-flight byte budget")
 		}
 		waitStarted := time.Now()
-		if err := runtime.budget.Acquire(ctx, charge); err != nil {
+		if err := w.budget.Acquire(ctx, charge); err != nil {
 			return protocol.Wrap(err)
 		}
 		e.statistics.Observe("write_budget_wait", time.Since(waitStarted))
 		if err := authorized(); err != nil {
-			runtime.budget.Release(charge)
+			w.budget.Release(charge)
 			return err
 		}
 		batchBytes, batchRows := uint64(batch.ApproximateSize), uint64(batch.Length)
 		submittedAt := time.Now()
 		e.statistics.Add("inflight_bytes", float64(charge))
+		e.statistics.WorkerInflight(w.id, float64(charge))
 		batch.AddPostFlushFunc(acks.add(func() {
-			runtime.budget.Release(charge)
+			w.budget.Release(charge)
 			e.statistics.Add("inflight_bytes", -float64(charge))
+			e.statistics.WorkerInflight(w.id, -float64(charge))
 			e.statistics.Output("apply", batchBytes, batchRows)
+			e.statistics.WorkerOutput(w.id, batchBytes)
 			e.statistics.Observe("sink_ack", time.Since(submittedAt))
 		}))
-		e.writeSink.AddDMLEvent(batch)
+		if err := w.output.Write(ctx, batch); err != nil {
+			return err
+		}
 		batch = nil
 		return nil
 	}
@@ -279,14 +303,34 @@ func (e *Writer) DrainSnapshot(ctx context.Context, _ common.ChangeFeedID, epoch
 	default:
 	}
 	e.Close()
+	return e.sinkErr
+}
+
+// snapshotOutput has only the operations used by the snapshot data path.
+type snapshotOutput interface {
+	Write(context.Context, *commonEvent.DMLEvent) error
+	Run(context.Context) error
+	Close()
+}
+
+// storageOutput preserves one backend's file/index ownership across all workers.
+type storageOutput struct{ sink.Sink }
+
+func (s storageOutput) Write(ctx context.Context, event *commonEvent.DMLEvent) error {
+	if err := ctx.Err(); err != nil {
+		return protocol.Wrap(err)
+	}
+	s.AddDMLEvent(event)
 	return nil
 }
 
-// Writer owns exactly one snapshot sink. All workers share its write budget.
+// Writer owns a fixed worker pool and all output lifetimes for one execution.
 type Writer struct {
 	ctx             context.Context
 	cancel          context.CancelFunc
-	writeSink       sink.Sink
+	outputs         []snapshotOutput
+	cleanup         func()
+	idle            chan *applyWorker
 	sinkStopped     chan struct{}
 	sinkErr         error
 	epoch           uint64
@@ -299,25 +343,60 @@ type Writer struct {
 	statistics      *metrics.SnapshotStatistics
 }
 
-func NewWriter(ctx context.Context, sk sink.Sink, cfg *protocol.Config, epoch uint64, statistics ...*metrics.SnapshotStatistics) *Writer {
+func newWriter(
+	ctx context.Context, outputs []snapshotOutput, cfg *protocol.Config, epoch uint64, stats *metrics.SnapshotStatistics,
+) *Writer {
 	ctx, cancel := context.WithCancel(ctx)
-	w := &Writer{ctx: ctx, cancel: cancel, writeSink: sk, config: cfg, epoch: epoch, sinkStopped: make(chan struct{})}
-	if len(statistics) > 0 {
-		w.statistics = statistics[0]
+	w := &Writer{
+		ctx: ctx, cancel: cancel, outputs: outputs, config: cfg, epoch: epoch,
+		sinkStopped: make(chan struct{}),
+		idle:        make(chan *applyWorker, cfg.ApplyConcurrency()), statistics: stats,
 	}
-	go func() {
-		w.sinkErr = sk.Run(ctx)
-		if ctx.Err() != nil {
-			w.sinkErr = nil
-		} else if w.sinkErr == nil {
-			w.sinkErr = protocol.Invalid("snapshot sink stopped unexpectedly")
+	for i := 0; i < cfg.ApplyConcurrency(); i++ {
+		stats.ResetWorker(i)
+		w.idle <- &applyWorker{
+			id: i, output: outputs[i%len(outputs)], limit: cfg.InflightLimit(),
+			budget:  semaphore.NewWeighted(cfg.InflightLimit()),
+			mounter: commonEvent.NewMounter(time.UTC, &integrity.Config{}),
 		}
-		close(w.sinkStopped)
-	}()
+	}
+	group, runCtx := errgroup.WithContext(ctx)
+	for _, output := range outputs {
+		group.Go(func() error {
+			err := output.Run(runCtx)
+			if runCtx.Err() != nil {
+				return nil
+			}
+			if err == nil {
+				return protocol.Invalid("snapshot output stopped unexpectedly")
+			}
+			return err
+		})
+	}
+	go func() { w.sinkErr = group.Wait(); close(w.sinkStopped) }()
 	return w
 }
 
+// NewWriter uses one shared storage backend while each worker owns its quota.
+func NewWriter(ctx context.Context, sk sink.Sink, cfg *protocol.Config, epoch uint64, statistics ...*metrics.SnapshotStatistics) *Writer {
+	var stats *metrics.SnapshotStatistics
+	if len(statistics) > 0 {
+		stats = statistics[0]
+	}
+	return newWriter(ctx, []snapshotOutput{storageOutput{sk}}, cfg, epoch, stats)
+}
+
 func (w *Writer) Close() {
-	w.closeOnce.Do(func() { w.writePathClosed.Store(true); w.cancel(); <-w.sinkStopped; w.writeSink.Close() })
+	w.closeOnce.Do(func() {
+		w.writePathClosed.Store(true)
+		w.cancel()
+		<-w.sinkStopped
+		for _, output := range w.outputs {
+			output.Close()
+		}
+		if w.cleanup != nil {
+			w.cleanup()
+		}
+	})
 }
 func (w *Writer) AbortSnapshot(common.ChangeFeedID) { w.Close() }

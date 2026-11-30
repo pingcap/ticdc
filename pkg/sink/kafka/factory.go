@@ -30,6 +30,23 @@ func NewFactory(ctx context.Context, o *options, changefeedID common.ChangeFeedI
 	return newFranzFactory(ctx, o, changefeedID, stats)
 }
 
+// NewSnapshotFactory creates an independent factory/client with worker-scoped
+// metrics. It never aliases the normal sink's client or metric lifecycle.
+func NewSnapshotFactory(ctx context.Context, o *options, id common.ChangeFeedID, worker string) (Factory, error) {
+	copyOptions := *o
+	copyOptions.snapshotWorker = worker
+	return NewFactory(ctx, &copyOptions, id, nil)
+}
+
+// CloseSnapshotProducer joins asynchronous client shutdown before the snapshot
+// can commit. Normal sinks retain their nonblocking Close behavior.
+func CloseSnapshotProducer(producer AsyncProducer) {
+	producer.Close()
+	if p, ok := producer.(*saramaAsyncProducer); ok && p.closeDone != nil {
+		<-p.closeDone
+	}
+}
+
 // Factory creates Kafka components for one changefeed.
 type Factory interface {
 	// Close releases factory-owned resources after all components are closed.

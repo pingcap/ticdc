@@ -38,8 +38,6 @@ func TestApplyReadyBoundedReceiptsAndCancellation(t *testing.T) {
 				require.NoError(t, err)
 				require.NoError(t, tasks.Ready(r.RangeID, export))
 			}
-			ready, err := tasks.List()
-			require.NoError(t, err)
 			capture := NewMockCapture(gomock.NewController(t))
 			started := make(chan struct{}, 6)
 			release := make(chan struct{})
@@ -70,7 +68,9 @@ func TestApplyReadyBoundedReceiptsAndCancellation(t *testing.T) {
 			}).AnyTimes()
 			c := Controller{Epoch: 1, Config: &protocol.Config{ApplyWorkers: 2}, Capture: capture}
 			done := make(chan error, 1)
-			go func() { done <- c.applyReady(ctx, tasks, spec, ref, ready) }()
+			go func() {
+				done <- c.applyRanges(ctx, tasks, spec, ref, func() (bool, error) { return true, nil }, func(int) error { return nil })
+			}()
 			for i := 0; i < 2; i++ {
 				select {
 				case <-started:
@@ -159,4 +159,71 @@ plan={k:s[k] for k in ('protocol_version','job_id','snapshot_id','snapshot_ts')}
 		return SchemaBundle{}, nil, nil
 	}
 	require.NoError(t, c.Run(ctx))
+}
+
+func TestApplyRangesDiscoversWorkWhileAnotherRangeWaitsForAck(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	objects := store.Local{Root: t.TempDir()}
+	spec := protocol.Spec{ProtocolVersion: 1, JobID: "pipeline", SnapshotID: "s", SnapshotTS: 42}
+	plan := protocol.Plan{ProtocolVersion: 1, JobID: spec.JobID, SnapshotID: "s", SnapshotTS: 42}
+	for i := 0; i < 3; i++ {
+		plan.Ranges = append(plan.Ranges, protocol.Span{RangeID: fmt.Sprint(i), TableID: int64(i + 1), Start: []byte("a"), End: []byte("z")})
+	}
+	ref, err := objects.Put("plan", plan)
+	require.NoError(t, err)
+	tasks := store.Tasks{Objects: objects, Job: spec.JobID, Digest: ref.Digest, Epoch: 1, Plan: plan}
+	require.NoError(t, tasks.Init())
+	exports := make([]protocol.ObjectRef, 3)
+	for i, span := range plan.Ranges {
+		exports[i], err = objects.Put("export-"+span.RangeID, protocol.Export{ProtocolVersion: 1, JobID: spec.JobID, SnapshotID: "s", SnapshotTS: 42, PlanDigest: ref.Digest, Range: span, AttemptID: "a"})
+		require.NoError(t, err)
+		if i < 2 {
+			require.NoError(t, tasks.Ready(span.RangeID, exports[i]))
+		}
+	}
+	releaseSlow := make(chan struct{})
+	fastDone, lateStarted := make(chan struct{}), make(chan struct{})
+	capture := NewMockCapture(gomock.NewController(t))
+	capture.EXPECT().ApplySnapshot(gomock.Any(), gomock.Any(), uint64(1), spec, ref, gomock.Any()).DoAndReturn(func(ctx context.Context, _ common.ChangeFeedID, _ uint64, _ protocol.Spec, _ protocol.ObjectRef, ex protocol.Export) (uint64, error) {
+		switch ex.Range.RangeID {
+		case "0":
+			select {
+			case <-releaseSlow:
+			case <-ctx.Done():
+				return 0, ctx.Err()
+			}
+		case "1":
+			close(fastDone)
+		case "2":
+			close(lateStarted)
+		}
+		return 0, nil
+	}).Times(3)
+	c := Controller{Epoch: 1, Config: &protocol.Config{ApplyWorkers: 2}, Capture: capture}
+	done := make(chan error, 1)
+	go func() {
+		done <- c.applyRanges(ctx, tasks, spec, ref, func() (bool, error) {
+			select {
+			case <-fastDone:
+				return true, tasks.Ready("2", exports[2])
+			default:
+				return false, nil
+			}
+		}, func(int) error { return nil })
+	}()
+	select {
+	case <-lateStarted:
+	case <-ctx.Done():
+		t.Fatal("new export was blocked behind the slow range")
+	}
+	require.Eventually(t, func() bool {
+		all, err := tasks.List()
+		if err != nil {
+			return false
+		}
+		return all[0].State == "APPLYING" && all[2].State == "APPLIED"
+	}, time.Second, time.Millisecond)
+	close(releaseSlow)
+	require.NoError(t, <-done)
 }

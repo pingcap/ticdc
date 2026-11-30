@@ -31,6 +31,7 @@ import (
 type metricsHook struct {
 	keyspace   string
 	changefeed string
+	worker     string
 
 	brokers sync.Map
 
@@ -57,6 +58,22 @@ func newMetricsHook(changefeedID common.ChangeFeedID) *metricsHook {
 	}
 }
 
+func newSnapshotMetricsHook(id common.ChangeFeedID, worker string) *metricsHook {
+	return &metricsHook{
+		keyspace: id.Keyspace(), changefeed: id.Name(), worker: worker,
+		recordsPerBatch:  snapshotRecordsPerBatch.WithLabelValues(id.Keyspace(), id.Name(), worker),
+		compressionRatio: snapshotCompressionRatio.WithLabelValues(id.Keyspace(), id.Name(), worker),
+	}
+}
+
+func cleanupFactoryMetrics(id common.ChangeFeedID, worker string) {
+	if worker == "" {
+		cleanupMetrics(id)
+		return
+	}
+	cleanSnapshotProducerMetrics(id, worker)
+}
+
 func (h *metricsHook) OnBrokerThrottle(meta kgo.BrokerMetadata, throttleInterval time.Duration, _ bool) {
 	if meta.NodeID < 0 {
 		return
@@ -73,12 +90,25 @@ func (h *metricsHook) broker(nodeID int32) *brokerMetrics {
 	}
 
 	brokerID := strconv.Itoa(int(nodeID))
-	metrics := &brokerMetrics{
-		outgoingBytesTotal: outgoingBytesTotal.WithLabelValues(h.keyspace, h.changefeed, brokerID),
-		requestsTotal:      requestsTotal.WithLabelValues(h.keyspace, h.changefeed, brokerID),
-		requestsInFlight:   requestsInFlightGauge.WithLabelValues(h.keyspace, h.changefeed, brokerID),
-		requestDuration:    requestDuration.WithLabelValues(h.keyspace, h.changefeed, brokerID),
-		throttleTime:       throttleTime.WithLabelValues(h.keyspace, h.changefeed, brokerID),
+	var metrics *brokerMetrics
+	if h.worker == "" {
+		metrics = &brokerMetrics{
+			outgoingBytesTotal: outgoingBytesTotal.WithLabelValues(h.keyspace, h.changefeed, brokerID),
+			requestsTotal:      requestsTotal.WithLabelValues(h.keyspace, h.changefeed, brokerID),
+			requestsInFlight:   requestsInFlightGauge.WithLabelValues(h.keyspace, h.changefeed, brokerID),
+			requestDuration:    requestDuration.WithLabelValues(h.keyspace, h.changefeed, brokerID),
+			throttleTime:       throttleTime.WithLabelValues(h.keyspace, h.changefeed, brokerID),
+		}
+	}
+	if h.worker != "" {
+		labels := []string{h.keyspace, h.changefeed, h.worker, brokerID}
+		metrics = &brokerMetrics{
+			outgoingBytesTotal: snapshotOutgoingBytes.WithLabelValues(labels...),
+			requestsTotal:      snapshotRequests.WithLabelValues(labels...),
+			requestsInFlight:   snapshotRequestsInFlight.WithLabelValues(labels...),
+			requestDuration:    snapshotRequestDuration.WithLabelValues(labels...),
+			throttleTime:       snapshotThrottleTime.WithLabelValues(labels...),
+		}
 	}
 
 	actual, _ := h.brokers.LoadOrStore(nodeID, metrics)

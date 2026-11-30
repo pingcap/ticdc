@@ -159,6 +159,8 @@ type urlConfig struct {
 
 // options stores Kafka sink configurations
 type options struct {
+	// snapshotWorker scopes metrics for an independently owned snapshot client.
+	snapshotWorker  string
 	Client          string
 	Topic           string
 	BrokerEndpoints []string

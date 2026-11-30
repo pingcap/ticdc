@@ -16,12 +16,14 @@ import (
 	"github.com/pingcap/ticdc/downstreamadapter/sink/mock"
 	"github.com/pingcap/ticdc/pkg/common"
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
+	"github.com/pingcap/ticdc/pkg/integrity"
 	"github.com/pingcap/ticdc/pkg/metrics"
 	"github.com/pingcap/ticdc/pkg/snapshot/bootstrap"
 	"github.com/pingcap/ticdc/pkg/snapshot/protocol"
 	"github.com/pingcap/ticdc/pkg/snapshot/store"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/semaphore"
 )
 
 func TestSnapshotBatchAcksBudgetAndFence(t *testing.T) {
@@ -73,7 +75,9 @@ func TestSnapshotBatchAcksBudgetAndFence(t *testing.T) {
 	sk.EXPECT().AddDMLEvent(gomock.Any()).Do(func(ev *commonEvent.DMLEvent) { submitted <- ev }).AnyTimes()
 	metricFeed := fmt.Sprintf("snapshot-ack-%d", time.Now().UnixNano())
 	statistics := metrics.NewSnapshotStatistics("test", metricFeed)
-	manager := &Writer{statistics: statistics, epoch: 7, ctx: context.Background(), writeSink: sk, sinkStopped: make(chan struct{})}
+	manager := &Writer{statistics: statistics, epoch: 7, ctx: context.Background(), cancel: func() {}, idle: make(chan *applyWorker, 1), sinkStopped: make(chan struct{})}
+	worker := &applyWorker{output: storageOutput{sk}, limit: 128 << 20, budget: semaphore.NewWeighted(128 << 20), mounter: commonEvent.NewMounter(time.UTC, &integrity.Config{})}
+	manager.idle <- worker
 	run := func(ctx context.Context) <-chan error {
 		done := make(chan error, 1)
 		go func() {
@@ -114,8 +118,8 @@ func TestSnapshotBatchAcksBudgetAndFence(t *testing.T) {
 	require.Equal(t, float64(size), snapshotMetricValue(t, "bytes_total", metricFeed, "apply"))
 	runtime, err := manager.getSnapshotRuntime(spec)
 	require.NoError(t, err)
-	require.True(t, runtime.budget.TryAcquire(runtime.limit))
-	runtime.budget.Release(runtime.limit)
+	require.True(t, worker.budget.TryAcquire(worker.limit))
+	worker.budget.Release(worker.limit)
 	require.NoError(t, os.Remove(schemaRef.URI))
 	cached, err := manager.getSnapshotRuntime(spec)
 	require.NoError(t, err)
@@ -126,12 +130,12 @@ func TestSnapshotBatchAcksBudgetAndFence(t *testing.T) {
 	require.ErrorContains(t, err, "identity changed")
 
 	// Backpressure can be canceled before submission, without leaking a waiter.
-	require.NoError(t, runtime.budget.Acquire(context.Background(), runtime.limit))
+	require.NoError(t, worker.budget.Acquire(context.Background(), worker.limit))
 	ctx, cancel := context.WithCancel(context.Background())
 	done = run(ctx)
 	cancel()
 	require.Error(t, <-done)
-	runtime.budget.Release(runtime.limit)
+	worker.budget.Release(worker.limit)
 	select {
 	case <-submitted:
 		t.Fatal("submitted without budget")
@@ -229,4 +233,46 @@ func snapshotMetricValue(t *testing.T, name, changefeed, stage string) float64 {
 		}
 	}
 	return 0
+}
+
+func TestWriterWorkerBudgetsAreIndependentAndOutputsJoined(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	first, second := NewMocksnapshotOutput(ctrl), NewMocksnapshotOutput(ctrl)
+	runStarted := make(chan struct{}, 2)
+	failure := protocol.Invalid("worker producer failed")
+	fail := make(chan struct{})
+	first.EXPECT().Run(gomock.Any()).DoAndReturn(func(ctx context.Context) error {
+		runStarted <- struct{}{}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-fail:
+			return failure
+		}
+	})
+	second.EXPECT().Run(gomock.Any()).DoAndReturn(func(ctx context.Context) error { runStarted <- struct{}{}; <-ctx.Done(); return ctx.Err() })
+	first.EXPECT().Close().Times(1)
+	second.EXPECT().Close().Times(1)
+	w := newWriter(t.Context(), []snapshotOutput{first, second}, &protocol.Config{ApplyWorkers: 2}, 7, nil)
+	<-runStarted
+	<-runStarted
+	a, b := <-w.idle, <-w.idle
+	require.NotSame(t, a.output, b.output)
+	require.EqualValues(t, 128<<20, a.limit)
+	require.NoError(t, a.budget.Acquire(t.Context(), a.limit))
+	require.True(t, b.budget.TryAcquire(b.limit), "one saturated worker must not block another")
+	b.budget.Release(b.limit)
+	a.budget.Release(a.limit)
+	w.idle <- a
+	w.idle <- b
+	require.Same(t, a, (<-w.idle))
+	close(fail)
+	select {
+	case <-w.sinkStopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("failed output did not cancel and join its sibling")
+	}
+	require.ErrorIs(t, w.sinkErr, failure)
+	w.Close()
+	w.Close()
 }

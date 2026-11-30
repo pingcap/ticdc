@@ -4,6 +4,7 @@ package snapshot
 import (
 	"context"
 	"encoding/json"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sync"
@@ -331,19 +332,33 @@ func (s *Service) execute(ctx context.Context, req request) error {
 	if err != nil {
 		return protocol.Wrap(err)
 	}
-	sk, err := sink.New(ctx, cfg, cfg.ChangefeedID, req.Keyspace)
-	if err != nil {
-		return err
-	}
-	if gate, ok := appcontext.TryGetService[*writelease.Gate](appcontext.CaptureWriteGate); ok {
-		sk.SetWriteGate(gate)
-	}
 	statistics := metrics.NewSnapshotStatistics(cfg.ChangefeedID.Keyspace(), cfg.ChangefeedID.Name())
 	statistics.Start("overall")
 	statistics.Set("inflight_bytes", 0)
-	statistics.Set("write_memory_quota_bytes", float64(cfg.Snapshot.InflightLimit()))
+	statistics.Set("write_memory_quota_per_worker_bytes", float64(cfg.Snapshot.InflightLimit()))
+	statistics.Set("write_memory_quota_bytes", float64(cfg.Snapshot.InflightLimit())*float64(cfg.Snapshot.ApplyConcurrency()))
 	statistics.Set("disk_quota_bytes", float64(cfg.Snapshot.DiskLimit()))
-	writer := NewWriter(ctx, sk, cfg.Snapshot, cfg.Epoch, statistics)
+	uri, err := url.Parse(cfg.SinkURI)
+	if err != nil {
+		return protocol.Invalid("invalid snapshot sink URI")
+	}
+	gate, _ := appcontext.TryGetService[*writelease.Gate](appcontext.CaptureWriteGate)
+	var writer *Writer
+	scheme := config.GetScheme(uri)
+	if scheme == config.KafkaScheme || scheme == config.KafkaSSLScheme {
+		writer, err = newKafkaWriter(ctx, cfg, uri, gate, statistics)
+	} else {
+		var sk sink.Sink
+		sk, err = sink.New(ctx, cfg, cfg.ChangefeedID, req.Keyspace)
+		if err == nil {
+			sk.SetWriteGate(gate)
+			writer = NewWriter(ctx, sk, cfg.Snapshot, cfg.Epoch, statistics)
+		}
+	}
+	if err != nil {
+		statistics.Error("overall")
+		return err
+	}
 	defer writer.Close()
 	go func() {
 		select {

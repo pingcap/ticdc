@@ -105,9 +105,16 @@ func TestRuntimeLimits(t *testing.T) {
 	var defaults *Config
 	require.NoError(t, defaults.ValidateRuntime())
 	require.Equal(t, 4, defaults.ApplyConcurrency())
-	require.EqualValues(t, 256<<20, defaults.InflightLimit())
-	for _, c := range []Config{{ApplyWorkers: -1}, {ApplyWorkers: 33}, {WriteMemoryQuota: 1}, {WriteMemoryQuota: (1 << 30) + 1}} {
+	require.EqualValues(t, 128<<20, defaults.InflightLimit())
+	var configured Config
+	require.NoError(t, json.Unmarshal([]byte(`{"apply-workers":8,"write-memory-quota-per-worker":268435456}`), &configured))
+	require.EqualValues(t, 256<<20, configured.InflightLimit())
+	encoded, err := json.Marshal(configured)
+	require.NoError(t, err)
+	require.Contains(t, string(encoded), `"write-memory-quota-per-worker":268435456`)
+	require.NotContains(t, string(encoded), `"write-memory-quota":`)
+	for _, c := range []Config{{ApplyWorkers: -1}, {ApplyWorkers: 33}, {WriteMemoryQuotaPerWorker: 1}, {WriteMemoryQuotaPerWorker: (1 << 30) + 1}} {
 		require.Error(t, c.ValidateRuntime())
 	}
-	require.NoError(t, (&Config{ApplyWorkers: 16, WriteMemoryQuota: 32 << 20}).ValidateRuntime())
+	require.NoError(t, (&Config{ApplyWorkers: 16, WriteMemoryQuotaPerWorker: 32 << 20}).ValidateRuntime())
 }

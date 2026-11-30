@@ -27,7 +27,7 @@ read-memory-quota-per-process = 536870912
 apply-workers = 4
 # Mounted rows awaiting sink ACKs; shared by all apply workers (default 256 MiB).
 # Input chunks and the sink's internal buffers are additional memory.
-write-memory-quota = 268435456
+write-memory-quota-per-worker = 134217728 # 128 MiB per apply worker
 # Entire per-changefeed snapshot directory, including partial export attempts.
 # Default is decimal 200 GB. Export admission pauses near the quota; a range
 # exceeding it is interrupted and must be retried with a sufficient quota.
@@ -36,6 +36,11 @@ disk-quota = 200000000000
 
 Disk usage checks are sampled and may briefly overshoot the quota; this is not
 a filesystem hard quota.
+
+Each apply worker keeps its own Kafka producer/client and encoder across ranges.
+The default write quota is 128 MiB per worker; four workers allow 512 MiB of
+mounted data awaiting ACKs in total. Cloud storage shares one file/index backend
+while retaining independent worker quotas.
 
 All byte quotas are integers. Snapshot files live under
 `<data-dir>/snapshot/<changefeed-id>/`, alongside the sorter's parent directory.
@@ -71,7 +76,7 @@ row values, ordering and duplicate row keys without requiring extra Kafka fields
 ## Monitoring
 
 The TiCDC dashboard includes a Snapshot row with export and sink-ACK throughput,
-active workers, range progress, shared write-memory usage, sampled artifact disk
+active workers, range progress, per-worker write-memory usage, sampled artifact disk
 usage, retry/failure counts, and stage and operation durations. Both throughput
 series use logical KV key+value bytes. Apply counters advance on PostFlush, not
 when a batch is enqueued, and count replayed writes again. Export and apply run
