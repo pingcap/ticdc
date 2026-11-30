@@ -636,7 +636,7 @@ func TestEventsGroupAllowsOversizeSegment(t *testing.T) {
 	require.Nil(t, store.activeSegment)
 	require.Greater(t, store.PendingBytes(), config.segmentBytes)
 
-	messages, hasMore, _, err := resolveIntoBatch(group, 
+	messages, hasMore, _, err := resolveIntoBatch(group,
 		math.MaxUint64, nil, ResolveLimit{MaxBytes: 1, MaxMessages: 1})
 	require.NoError(t, err)
 	require.False(t, hasMore)
@@ -673,7 +673,7 @@ func TestEventsGroupResolveIntoBatchBounds(t *testing.T) {
 		require.NoError(t, group.AppendMessage(attachTestDMLMessageData(newTestDMLMessage(commitTs))))
 	}
 
-	messages, hasMore, _, err := resolveIntoBatch(group, 
+	messages, hasMore, _, err := resolveIntoBatch(group,
 		math.MaxUint64, nil, ResolveLimit{MaxMessages: 2})
 	require.NoError(t, err)
 	require.True(t, hasMore)
@@ -682,7 +682,7 @@ func TestEventsGroupResolveIntoBatchBounds(t *testing.T) {
 		messages[0].GetCommitTs(), messages[1].GetCommitTs(), messages[2].GetCommitTs(),
 	})
 
-	messages, hasMore, _, err = resolveIntoBatch(group, 
+	messages, hasMore, _, err = resolveIntoBatch(group,
 		math.MaxUint64, nil, ResolveLimit{MaxBytes: 1})
 	require.NoError(t, err)
 	require.False(t, hasMore)

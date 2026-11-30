@@ -25,6 +25,12 @@ import (
 	timodel "github.com/pingcap/tidb/pkg/meta/model"
 )
 
+// accessKey identifies a table by its original name, so T and t stay distinct.
+type accessKey struct {
+	schema string
+	table  string
+}
+
 // TableInfoProvider keeps the TableInfo of every table version. Decoders may
 // share one provider: a decoder that lags behind still reads the version its
 // message asks for, and versions are released once the watermark passes them.

@@ -26,9 +26,9 @@ import (
 // message after it has been spilled. One input can be attached to multiple
 // DMLMessages; Attach assigns each message its ordinal in that input.
 type DMLMessageData struct {
-	ID             uint64
-	Key            []byte
-	Value          []byte
+	ID       uint64
+	Key      []byte
+	Value    []byte
 	Restorer *DMLMessageRestorer
 
 	nextDMLIndex uint64
