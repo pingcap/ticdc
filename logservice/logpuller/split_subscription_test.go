@@ -43,8 +43,9 @@ func TestSpanSplitPlan(t *testing.T) {
 		t.Run(fmt.Sprint(test.regions), func(t *testing.T) {
 			original := heartbeatpb.TableSpan{KeyspaceID: 9, TableID: 10, StartKey: []byte("b"), EndKey: []byte("y")}
 			plan := spanSplitPlan{
-				span: original, startKey: original.StartKey,
-				config: config.PullerSplitConfig{RegionThreshold: 5, RegionCountPerSpan: 2},
+				originalSpan: original,
+				startKey:     original.StartKey,
+				config:       config.PullerSplitConfig{RegionThreshold: 5, RegionCountPerSpan: 2},
 			}
 			for i := 0; i < test.regions; i++ {
 				end := []byte{byte('c' + i)}

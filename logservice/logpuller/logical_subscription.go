@@ -75,9 +75,9 @@ func (s *logicalSubscription) initialize(ctx context.Context, client *subscripti
 		return err
 	}
 	plan := spanSplitPlan{
-		span:     s.span.span,
-		config:   client.splitConfig,
-		startKey: s.span.span.StartKey,
+		originalSpan: s.span.span,
+		config:       client.splitConfig,
+		startKey:     s.span.span.StartKey,
 	}
 	spans := []heartbeatpb.TableSpan{s.span.span}
 	if client.splitConfig.EnableSpanSplit {

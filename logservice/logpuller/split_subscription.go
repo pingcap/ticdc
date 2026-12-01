@@ -31,11 +31,11 @@ import (
 // The plan retains key boundaries so its memory use grows with the number of
 // candidate spans, without retaining metadata for every Region.
 type spanSplitPlan struct {
-	span        heartbeatpb.TableSpan
-	config      config.PullerSplitConfig
-	regionCount int
-	startKey    []byte
-	spans       []heartbeatpb.TableSpan
+	originalSpan heartbeatpb.TableSpan
+	config       config.PullerSplitConfig
+	regionCount  int
+	startKey     []byte
+	spans        []heartbeatpb.TableSpan
 }
 
 // addRegion visits the next Region in key order. The last Region may extend
@@ -46,18 +46,21 @@ func (p *spanSplitPlan) addRegion(region *metapb.Region) {
 		return
 	}
 	endKey := region.EndKey
-	if common.EndCompare(endKey, p.span.EndKey) > 0 {
-		endKey = p.span.EndKey
+	if common.EndCompare(endKey, p.originalSpan.EndKey) > 0 {
+		endKey = p.originalSpan.EndKey
 	}
 	p.appendSpan(endKey)
 }
 
 func (p *spanSplitPlan) appendSpan(endKey []byte) {
-	span := p.span
 	// Copy keys so the completed plan owns its boundaries independently of the
 	// Region metadata returned by the cache.
-	span.StartKey = bytes.Clone(p.startKey)
-	span.EndKey = bytes.Clone(endKey)
+	span := heartbeatpb.TableSpan{
+		TableID:    p.originalSpan.TableID,
+		KeyspaceID: p.originalSpan.KeyspaceID,
+		StartKey:   bytes.Clone(p.startKey),
+		EndKey:     bytes.Clone(endKey),
+	}
 	p.spans = append(p.spans, span)
 	p.startKey = span.EndKey
 }
@@ -66,10 +69,10 @@ func (p *spanSplitPlan) appendSpan(endKey []byte) {
 // the split decision and includes any trailing group smaller than the target.
 func (p *spanSplitPlan) finish() []heartbeatpb.TableSpan {
 	if p.regionCount <= p.config.RegionThreshold {
-		return []heartbeatpb.TableSpan{p.span}
+		return []heartbeatpb.TableSpan{p.originalSpan}
 	}
-	if !bytes.Equal(p.startKey, p.span.EndKey) {
-		p.appendSpan(p.span.EndKey)
+	if !bytes.Equal(p.startKey, p.originalSpan.EndKey) {
+		p.appendSpan(p.originalSpan.EndKey)
 	}
 	return p.spans
 }
