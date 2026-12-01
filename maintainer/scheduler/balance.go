@@ -53,6 +53,7 @@ type balanceScheduler struct {
 	drainState *DrainState
 
 	drainBalanceBlockedUntil time.Time
+	nextBalanceCheck         time.Time
 	trafficBalance           *TrafficBalanceState
 }
 
@@ -89,9 +90,13 @@ func (s *balanceScheduler) Execute() time.Time {
 	now := time.Now()
 	nextCheckTime := now.Add(s.checkBalanceInterval)
 	if s.spanController.NodeLoadTracker() != nil && s.checkBalanceInterval > 0 {
+		if now.Before(s.nextBalanceCheck) {
+			return s.nextBalanceCheck
+		}
 		// Independent maintainers should not repeatedly act on the same sample
 		// at the same time after bootstrap or a cluster-wide workload change.
 		nextCheckTime = nextCheckTime.Add(time.Duration(s.random.Int63n(int64(s.checkBalanceInterval/2) + 1)))
+		s.nextBalanceCheck = nextCheckTime
 	}
 	failpoint.Inject("StopBalanceScheduler", func() {
 		failpoint.Return(nextCheckTime)
@@ -171,7 +176,6 @@ func (s *balanceScheduler) schedulerDefaultGroup(
 		// Project only this maintainer's accepted moves. Other maintainers keep
 		// using the coordinator snapshot until the next node sample arrives.
 		if overloaded && s.balanceTraffic(nodes, replicas, loadView, now) {
-			s.trafficBalance.pending = s.operatorController
 			return 1
 		}
 	}
@@ -208,7 +212,8 @@ func (s *balanceScheduler) balanceTraffic(
 	loads *resourceLoadView,
 	now time.Time,
 ) bool {
-	minGapReductions := [...]float64{0.2, 0.1, 0.01}
+	const minAbsoluteReduction = 1 << 20 // 1 MiB/s of projected gap reduction.
+	minGapReductions := [...]float64{0.2, 0.1, 0.01, 0}
 	var candidates [len(minGapReductions)]struct {
 		replica *replica.SpanReplication
 		target  node.ID
@@ -229,9 +234,12 @@ func (s *balanceScheduler) balanceTraffic(
 			if id == source || !loads.sinkUnderloaded(id) {
 				continue
 			}
-			improvement := loads.trafficMoveImprovement(source, id, rate)
+			improvement, reduction := loads.trafficMoveImprovement(source, id, rate)
 			for i, minimum := range minGapReductions {
 				if improvement < minimum {
+					continue
+				}
+				if minimum == 0 && reduction < minAbsoluteReduction {
 					continue
 				}
 				candidate := &candidates[i]
@@ -245,7 +253,12 @@ func (s *balanceScheduler) balanceTraffic(
 	}
 	for _, candidate := range candidates {
 		if candidate.count > 0 {
-			return s.doMove(candidate.replica, candidate.target)
+			op := s.operatorController.NewMoveOperator(candidate.replica, candidate.replica.GetNodeID(), candidate.target)
+			if !s.operatorController.AddOperator(op) {
+				return false
+			}
+			s.trafficBalance.pending = op
+			return true
 		}
 	}
 	return false

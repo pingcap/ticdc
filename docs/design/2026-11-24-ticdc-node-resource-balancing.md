@@ -272,7 +272,7 @@ discards that node's observation state.
 | Complete dispatcher traffic period | 10 s | Shared dispatcher reporting timescale. |
 | Dispatcher traffic freshness | 20 s | Allows the next complete heartbeat to refresh a live dispatcher. |
 | Configured balance interval `T` | 15 s by default | Existing `check-balance-interval`. |
-| Requested balance wakeup | `T + U(0, T/2)` | Staggers independent Maintainers. |
+| Enforced balance deadline | `T + U(0, T/2)` | Stored by each resource-aware balance scheduler; early checker calls preserve it. |
 | Post-traffic-move observation | `max(T, 30 s)` | Shared by normal and redo modes. |
 
 The Coordinator publishes only dimensions supported by every member of `P`.
@@ -303,10 +303,13 @@ prior smoothed value to damp it. Dispatcher traffic uses an independent report
 window, which need not align with node sampling.
 
 The checker controller executes its checker schedulers together and uses the
-earliest requested wakeup. Another checker can cause an earlier invocation.
-Jitter is therefore a scheduling request, not a hard execution-rate limit.
-The in-flight check and post-move observation deadline pace later migrations;
-they do not prevent the first burst-triggered move.
+earliest requested wakeup. A split checker can cause an earlier invocation,
+but each resource-aware balance scheduler stores its own randomized deadline.
+An early invocation returns that same deadline without running balance work or
+redrawing the delay. The first invocation can run immediately; subsequent
+checks honor the stored deadline. This spaces checks without requiring
+sustained overload before an initial burst-triggered move. The in-flight check
+and post-move observation deadline separately pace later migrations.
 
 ## 5. Local scheduling decisions
 
@@ -330,11 +333,16 @@ split-checking work remains independent of that fast path.
 ### Traffic-initiated moves
 
 Let `L[n,r]` be the node rate and `A[r]` the average across eligible nodes. A
-node is sink-overloaded when:
+node is sink-overloaded when both conditions hold:
 
 ```text
+L[source, sink] > 1 byte/s
 L[source, sink] > 1.2 * A[sink]
 ```
+
+The absolute noise floor prevents a decayed sink residual from triggering a
+dispatcher scan when counts are already balanced. Small rates remain visible
+in observations; they do not by themselves initiate traffic balancing.
 
 The Maintainer examines its own default-group dispatchers and candidate
 destinations once. For a working dispatcher with a fresh rate `q > 1` on an
@@ -371,7 +379,8 @@ For each admissible dispatcher/target pair, calculate its fractional projected
 gap reduction:
 
 - `gap = L[source,sink] - L[target,sink]`
-- `improvement = (gap - abs(gap - 2*q)) / gap`
+- `reduction = gap - abs(gap - 2*q)`
+- `improvement = reduction / gap`
 
 Choose candidates in descending preference tiers:
 
@@ -380,24 +389,32 @@ Choose candidates in descending preference tiers:
 | First | 20% | At least one pair meets 20%. |
 | Second | 10% | No pair meets 20%, but at least one meets 10%. |
 | Third | 1% | Neither stricter tier has a candidate, but at least one pair meets 1%. |
+| Absolute fallback | At least 1 MiB/s absolute gap reduction | No percentage tier has a candidate. |
 
 Each pair is assigned to its strictest matching tier. During one scan,
 reservoir sampling retains one uniformly random pair per tier. After scanning,
 the Maintainer selects the strictest nonempty tier and attempts operator
-admission for its sampled pair. Only three candidates are stored; relaxing the
+admission for its sampled pair. Only four candidates are stored; relaxing the
 threshold does not rescan dispatchers or destinations. Every tier retains all
 resource constraints, including the absolute EventStore noise floor.
 
 For a 100 MB/s gap, tasks with rates 40 MB/s, 6 MB/s, and 2 MB/s reduce the
 projected gap by 80%, 12%, and 4%, respectively. They belong to the first,
 second, and third tiers. If all three are present, the first tier wins; 2 MB/s
-can be selected when neither stricter tier has a candidate. A 2 B/s task is
-below every tier and cannot consume a traffic move or observation window.
+can be selected when neither stricter tier has a candidate.
 
-If every pair is below 1%, no traffic move is admitted. Failed operator
-admission also starts no traffic cooldown. A successful admission records the
-operator controller in shared pacing state and ends the traffic round; there
-is no Coordinator approval request.
+The absolute fallback avoids a fixed percentage cutoff blocking substantial
+work on a large source. For example, A can have 256 dispatchers at 1 MiB/s each
+while B has 256 idle dispatchers. Moving one task reduces the gap by 2 MiB/s,
+only 0.78125% of the initial 256 MiB/s gap. Equal counts provide no count-balancing
+fallback, but this pair meets the 1 MiB/s absolute reduction threshold. A 2 B/s
+task against a 100 MB/s gap meets neither the percentage tiers nor this floor,
+so it still cannot consume a traffic move or observation window.
+
+If no pair meets any percentage tier or the absolute fallback, no traffic move
+is admitted. Failed operator admission also starts no traffic cooldown. A
+successful admission records the specific move operator in shared pacing state
+and ends the traffic round; there is no Coordinator approval request.
 
 ### Count balancing and projection
 
@@ -449,10 +466,12 @@ the real changes.
 
 `NewScheduleController` creates one `TrafficBalanceState` for both normal and
 redo balance schedulers. If either admits a traffic move, both default-group
-move paths wait while the initiating operator controller still has operators.
-The first eligible check after that controller becomes empty starts the shared
-`max(T, 30 s)` observation window. A slow migration cannot consume this window
-before its new placement is observable.
+move paths wait for that specific operator to reach a terminal state. The
+operator's synchronized `IsFinished` check is independent of unrelated work
+in its controller. The first eligible check that observes completion starts
+the shared `max(T, 30 s)` observation window, even if operator cleanup or other
+operations remain pending. A slow migration cannot consume this window before
+it finishes. Each mode still retains its own stable-controller checks.
 
 The one-move limit applies to traffic-initiated moves. Count balancing retains
 its configured batch behavior, and count moves do not start a traffic cooldown.
@@ -576,7 +595,7 @@ distribution volume across all nodes per reporting round. Local checks copy
 This avoids central dispatcher-level planning but does not remove the cost of
 broadcasting a cluster-wide view or scanning an imbalanced large changefeed.
 Tiered traffic selection evaluates up to `D * N` pairs for `D` local dispatchers,
-with `O(R)` resource checks and at most three tier comparisons per pair. It
+with `O(R)` resource checks and at most four tier comparisons per pair. It
 performs one full candidate scan, rather than exiting on the first admitted
 pair, and uses constant extra candidate state instead of rescanning per tier.
 

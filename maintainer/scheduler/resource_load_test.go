@@ -79,8 +79,19 @@ func TestResourceLoadTrafficMoveImprovement(t *testing.T) {
 	}{
 		{0, 0}, {0.5, 0.01}, {2, 0.04}, {5, 0.1}, {10, 0.2}, {40, 0.8}, {89, 0.22}, {90, 0},
 	} {
-		require.InDelta(t, tc.improvement, v.trafficMoveImprovement("source", "target", tc.rate), 1e-12, "dispatcher rate: %g", tc.rate)
+		improvement, reduction := v.trafficMoveImprovement("source", "target", tc.rate)
+		require.InDelta(t, tc.improvement, improvement, 1e-12, "dispatcher rate: %g", tc.rate)
+		require.InDelta(t, tc.improvement*100, reduction, 1e-12)
 	}
 	require.True(t, v.canMove("source", "target", 2), "count moves retain the original pairwise guard")
 	require.True(t, v.canMove("source", "target", 0), "idle count moves have zero sink cost")
+}
+
+func TestSinkOverloadIgnoresNoise(t *testing.T) {
+	nodes := map[node.ID]*node.Info{"source": {ID: "source"}, "target": {ID: "target"}}
+	for _, rate := range []float64{0, 1e-7, 0.5, 1, 2} {
+		loads := map[node.ID]resource.Load{"source": {resource.Sink: rate}, "target": {resource.Sink: 0}}
+		v := newResourceLoadView(loads, nodes)
+		require.Equal(t, rate > 1, v.sinkOverloaded("source"), "sink rate: %g bytes/s", rate)
+	}
 }

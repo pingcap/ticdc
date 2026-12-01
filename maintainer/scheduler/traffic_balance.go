@@ -17,13 +17,14 @@ import (
 	"time"
 
 	"github.com/pingcap/ticdc/heartbeatpb"
-	"github.com/pingcap/ticdc/maintainer/operator"
+	"github.com/pingcap/ticdc/pkg/common"
+	"github.com/pingcap/ticdc/pkg/scheduler/operator"
 )
 
 // TrafficBalanceState limits traffic migrations across one maintainer's normal
 // and redo schedulers. Both run in the schedule controller's checker goroutine.
 type TrafficBalanceState struct {
-	pending             *operator.Controller
+	pending             operator.Operator[common.DispatcherID, *heartbeatpb.TableSpanStatus]
 	notBefore           time.Time
 	observationInterval time.Duration
 }
@@ -36,11 +37,11 @@ func NewTrafficBalanceState(checkInterval time.Duration) *TrafficBalanceState {
 
 func (s *TrafficBalanceState) ready(now time.Time) bool {
 	if s.pending != nil {
-		if s.pending.OperatorSize() > 0 {
+		if !s.pending.IsFinished() {
 			return false
 		}
 		// Either mode may observe completion. Start the shared window only
-		// after the owner finishes, so a slow move cannot consume its cooldown.
+		// after this move finishes, independently of unrelated operators.
 		// Three report windows also let node smoothing reflect the new placement.
 		s.pending = nil
 		s.notBefore = now.Add(s.observationInterval)

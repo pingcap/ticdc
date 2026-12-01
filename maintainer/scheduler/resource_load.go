@@ -47,7 +47,8 @@ func newResourceLoadView(loads map[node.ID]resource.Load, nodes map[node.ID]*nod
 }
 
 func (v *resourceLoadView) sinkOverloaded(id node.ID) bool {
-	return v.loads[id][resource.Sink] > v.average[resource.Sink]*resourceOverloadRatio
+	rate := v.loads[id][resource.Sink]
+	return rate > resourceRateNoiseFloor && rate > v.average[resource.Sink]*resourceOverloadRatio
 }
 
 func (v *resourceLoadView) sinkUnderloaded(id node.ID) bool {
@@ -80,15 +81,16 @@ func (v *resourceLoadView) canMove(source, target node.ID, sinkRate float64) boo
 	return true
 }
 
-func (v *resourceLoadView) trafficMoveImprovement(source, target node.ID, sinkRate float64) float64 {
+func (v *resourceLoadView) trafficMoveImprovement(source, target node.ID, sinkRate float64) (float64, float64) {
 	if !v.canMove(source, target, sinkRate) {
-		return 0
+		return 0, 0
 	}
 	gap := v.loads[source][resource.Sink] - v.loads[target][resource.Sink]
 	if gap <= 0 {
-		return 0
+		return 0, 0
 	}
-	return (gap - math.Abs(gap-2*sinkRate)) / gap
+	reduction := gap - math.Abs(gap-2*sinkRate)
+	return reduction / gap, reduction
 }
 
 func (v *resourceLoadView) project(source, target node.ID, sinkRate float64) {
