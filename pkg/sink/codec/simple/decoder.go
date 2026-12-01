@@ -14,7 +14,6 @@
 package simple
 
 import (
-	"container/list"
 	"context"
 	"database/sql"
 	"encoding/base64"
@@ -40,8 +39,6 @@ import (
 	"go.uber.org/zap"
 )
 
-var tableIDAllocator = common.NewTableIDAllocator()
-
 // Decoder implement the Decoder interface
 type Decoder struct {
 	config *common.Config
@@ -53,25 +50,17 @@ type Decoder struct {
 
 	value []byte
 	msg   *message
-	memo  TableInfoProvider
-
-	// cachedMessages is used to store the messages which does not have received corresponding table info yet.
-	cachedMessages *list.List
-	// CachedDMLMessages are messages just released from the cachedMessages.
-	CachedDMLMessages []*common.DMLMessage
+	memo  *common.TableInfoProvider
 }
 
-// NewDecoder returns a new Decoder
+// NewDecoder returns a simple decoder, reusing storage when provided.
 func NewDecoder(
-	ctx context.Context, config *common.Config, db *sql.DB,
-) (common.Decoder, error) {
-	var (
-		externalStorage storeapi.Storage
-		err             error
-	)
-	if config.LargeMessageHandle.EnableClaimCheck() {
+	ctx context.Context, config *common.Config, db *sql.DB, storage storeapi.Storage,
+) (common.EventDecoder, error) {
+	var err error
+	if storage == nil && config.LargeMessageHandle.EnableClaimCheck() {
 		storageURI := config.LargeMessageHandle.ClaimCheckStorageURI
-		externalStorage, err = util.GetExternalStorageWithDefaultTimeout(ctx, storageURI)
+		storage, err = util.GetExternalStorageWithDefaultTimeout(ctx, storageURI)
 		if err != nil {
 			return nil, errors.WrapError(errors.ErrKafkaInvalidConfig, err)
 		}
@@ -83,17 +72,20 @@ func NewDecoder(
 	}
 
 	m, err := newMarshaller(config)
-	tableIDAllocator.Clean()
 	return &Decoder{
 		config:     config,
 		marshaller: m,
 
-		storage:      externalStorage,
+		storage:      storage,
 		upstreamTiDB: db,
 
-		memo:           newMemoryTableInfoProvider(),
-		cachedMessages: list.New(),
+		memo: common.NewTableInfoProvider(),
 	}, errors.Trace(err)
+}
+
+// ShareTableInfo reads table info through the cache shared by all partitions.
+func (d *Decoder) ShareTableInfo(cache *common.TableInfoProvider) {
+	d.memo = cache
 }
 
 // AddKeyValue add the received key and values to the Decoder,
@@ -147,8 +139,8 @@ func (d *Decoder) NextResolvedEvent() uint64 {
 	return ts
 }
 
-// NextDMLMessage returns the next dml message if exists
-func (d *Decoder) NextDMLMessage() *common.DMLMessage {
+// NextDMLEvent returns the next dml event if exists
+func (d *Decoder) NextDMLEvent() *commonEvent.DMLEvent {
 	if d.msg == nil || (d.msg.Data == nil && d.msg.Old == nil) {
 		log.Panic("invalid data for the DML event", zap.String("message", util.RedactAny(d.msg)))
 	}
@@ -156,39 +148,17 @@ func (d *Decoder) NextDMLMessage() *common.DMLMessage {
 	msg := d.msg
 	d.msg = nil
 
-	tableInfo := d.memo.Read(msg.Schema, msg.Table, msg.SchemaVersion)
-	if tableInfo == nil {
-		log.Debug("table info not found for the message, "+
-			"the consumer should cache this message temporarily, and update the tableInfo after it's received",
-			zap.String("schema", msg.Schema),
-			zap.String("table", msg.Table),
-			zap.Uint64("version", msg.SchemaVersion))
-		d.cachedMessages.PushBack(msg)
+	if released := d.memo.ReleasedWatermark(); released != 0 && msg.CommitTs <= released {
 		return nil
 	}
 
-	return d.newDMLMessage(msg, tableInfo)
-}
-
-func (d *Decoder) newDMLMessage(msg *message, tableInfo *commonType.TableInfo) *common.DMLMessage {
-	tableIDAllocator.AddBlockTableID(msg.Schema, msg.Table, msg.TableID)
-	return common.NewDMLMessage(msg.TableID, msg.Schema, msg.Table, msg.CommitTs, rowTypeFromMessageType(msg.Type), func() *commonEvent.DMLEvent {
-		return d.assembleDMLEvent(msg, tableInfo)
-	})
-}
-
-func rowTypeFromMessageType(tp MessageType) commonType.RowType {
-	switch tp {
-	case DMLTypeInsert:
-		return commonType.RowTypeInsert
-	case DMLTypeUpdate:
-		return commonType.RowTypeUpdate
-	case DMLTypeDelete:
-		return commonType.RowTypeDelete
-	default:
-		log.Panic("unknown row type for the DML message", zap.Any("type", tp))
+	tableInfo := d.memo.Read(msg.Schema, msg.Table, msg.SchemaVersion)
+	if tableInfo == nil {
+		return nil
 	}
-	return commonType.RowTypeInsert
+
+	d.memo.AddBlockTableID(msg.Schema, msg.Table, msg.TableID)
+	return d.assembleDMLEvent(msg, tableInfo)
 }
 
 func (d *Decoder) assembleDMLEvent(msg *message, tableInfo *commonType.TableInfo) *commonEvent.DMLEvent {
@@ -301,94 +271,50 @@ func (d *Decoder) NextDDLEvent() *commonEvent.DDLEvent {
 	ddl := d.buildDDLEvent(d.msg)
 	d.msg = nil
 
-	d.memo.Write(ddl.TableInfo)
-	d.memo.Write(ddl.MultipleTableInfos[1])
-
-	for ele := d.cachedMessages.Front(); ele != nil; {
-		msg := ele.Value.(*message)
-		next := ele.Next()
-		tableInfo := d.memo.Read(msg.Schema, msg.Table, msg.SchemaVersion)
-		if tableInfo != nil {
-			d.CachedDMLMessages = append(d.CachedDMLMessages, d.newDMLMessage(msg, tableInfo))
-			d.cachedMessages.Remove(ele)
-		}
-		ele = next
+	d.memo.AddBlockTableID(ddl.SchemaName, ddl.TableName, ddl.TableInfo.TableName.TableID)
+	if ddl.Query != "" {
+		ddl.BlockedTables = common.GetBlockedTables(d.memo, ddl)
 	}
+
+	var effectiveTs uint64
+	if !ddl.IsBootstrap {
+		effectiveTs = ddl.FinishedTs
+	}
+	d.memo.WriteTableInfo(ddl.TableInfo, effectiveTs)
+	d.memo.WriteTableInfo(ddl.MultipleTableInfos[1], 0)
 	return ddl
 }
 
-// GetCachedMessages returns the cached messages.
-func (d *Decoder) GetCachedMessages() []*common.DMLMessage {
-	result := d.CachedDMLMessages
-	d.CachedDMLMessages = nil
-	return result
+// PendingMessage holds a parsed Simple DML message awaiting its table schema.
+type PendingMessage struct {
+	Schema        string
+	Table         string
+	SchemaVersion uint64
+	CommitTs      uint64
+	msg           *message
 }
 
-// GetTableIDs identifies every table and partition whose events belong to the logical table.
-func (d *Decoder) GetTableIDs(schema, table string) []int64 {
-	return tableIDAllocator.GetBlockedTables(schema, table)
-}
-
-// TableInfoProvider is used to store and read table info
-// It works like a schema cache when consuming simple protocol messages
-// It will store multiple versions of table info for a table
-// The table info which has the exact (schema, table, version) will be returned when reading
-type TableInfoProvider interface {
-	Write(info *commonType.TableInfo)
-	Read(schema, table string, version uint64) *commonType.TableInfo
-}
-
-type memoryTableInfoProvider struct {
-	memo map[tableSchemaKey]*commonType.TableInfo
-}
-
-func newMemoryTableInfoProvider() *memoryTableInfoProvider {
-	return &memoryTableInfoProvider{
-		memo: make(map[tableSchemaKey]*commonType.TableInfo),
+// TakePendingDML detaches the current DML message so the caller can decode it
+// once the matching TableInfo becomes available.
+func (d *Decoder) TakePendingDML() *PendingMessage {
+	if d.msg == nil || (d.msg.Data == nil && d.msg.Old == nil) {
+		log.Panic("invalid data for the DML event", zap.String("message", util.RedactAny(d.msg)))
+	}
+	msg := d.msg
+	d.msg = nil
+	return &PendingMessage{
+		Schema:        msg.Schema,
+		Table:         msg.Table,
+		SchemaVersion: msg.SchemaVersion,
+		CommitTs:      msg.CommitTs,
+		msg:           msg,
 	}
 }
 
-func (m *memoryTableInfoProvider) Write(info *commonType.TableInfo) {
-	if info == nil || info.TableName.Schema == "" || info.TableName.Table == "" {
-		return
-	}
-	key := tableSchemaKey{
-		schema:  info.TableName.Schema,
-		table:   info.TableName.Table,
-		version: info.GetUpdateTS(),
-	}
-
-	_, ok := m.memo[key]
-	if ok {
-		log.Debug("table info not stored, since it already exists",
-			zap.String("schema", info.TableName.Schema),
-			zap.String("table", info.TableName.Table),
-			zap.Uint64("version", info.GetUpdateTS()))
-		return
-	}
-
-	m.memo[key] = info
-	log.Info("table info stored",
-		zap.String("schema", info.TableName.Schema),
-		zap.String("table", info.TableName.Table),
-		zap.Uint64("version", info.GetUpdateTS()))
-}
-
-// Read returns the table info with the exact (schema, table, version)
-// Note: It's a blocking call, it will wait until the table info is stored
-func (m *memoryTableInfoProvider) Read(schema, table string, version uint64) *commonType.TableInfo {
-	key := tableSchemaKey{
-		schema:  schema,
-		table:   table,
-		version: version,
-	}
-	return m.memo[key]
-}
-
-type tableSchemaKey struct {
-	schema  string
-	table   string
-	version uint64
+// DecodeDMLWithInfo assembles a pending DML message directly from tableInfo.
+func (d *Decoder) DecodeDMLWithInfo(pending *PendingMessage, tableInfo *commonType.TableInfo) *commonEvent.DMLEvent {
+	d.memo.AddBlockTableID(pending.msg.Schema, pending.msg.Table, pending.msg.TableID)
+	return d.assembleDMLEvent(pending.msg, tableInfo)
 }
 
 // newTiColumnInfo uses columnSchema and IndexSchema to construct a tidb column info.
@@ -526,11 +452,11 @@ func (d *Decoder) buildDDLEvent(msg *message) *commonEvent.DDLEvent {
 	result := new(commonEvent.DDLEvent)
 	result.Query = msg.SQL
 	result.TableInfo = tableInfo
+	result.IsBootstrap = msg.Type == MessageTypeBootstrap
 
 	result.FinishedTs = msg.CommitTs
 	result.SchemaName = tableInfo.TableName.Schema
 	result.TableName = tableInfo.TableName.Table
-	tableIDAllocator.AddBlockTableID(result.SchemaName, result.TableName, tableInfo.TableName.TableID)
 
 	if preTableInfo != nil {
 		result.ExtraSchemaName = preTableInfo.GetSchemaName()
@@ -544,7 +470,6 @@ func (d *Decoder) buildDDLEvent(msg *message) *commonEvent.DDLEvent {
 
 	actionType := common.GetDDLActionType(result.Query)
 	result.Type = byte(actionType)
-	result.BlockedTables = common.GetBlockedTables(tableIDAllocator, result)
 	return result
 }
 

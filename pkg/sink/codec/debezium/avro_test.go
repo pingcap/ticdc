@@ -47,8 +47,7 @@ func newAvroBatchEncoderForTest(
 func TestDebeziumAvroDecoderSchemaCacheIsBounded(t *testing.T) {
 	cfg := common.NewConfig(config.ProtocolDebeziumAvro)
 	cfg.AvroConfluentSchemaRegistry = "http://127.0.0.1:8081"
-	decoder, err := NewAvroDecoder(t.Context(), cfg, 0, nil)
-	require.NoError(t, err)
+	decoder := NewAvroDecoderWithSchemaManager(t.Context(), cfg, nil, nil)
 	avroDecoder := decoder.(*avroDecoder)
 	schema := &registeredDebeziumAvroSchema{}
 
@@ -265,7 +264,7 @@ func TestDebeziumConfluentAvroDecodeRowEvent(t *testing.T) {
 	messages := encoder.Build()
 	require.Len(t, messages, 1)
 
-	decoder, err := NewAvroDecoder(ctx, cfg, 0, nil)
+	decoder, err := NewAvroDecoder(ctx, cfg, nil)
 	require.NoError(t, err)
 	decoder.AddKeyValue(messages[0].Key, messages[0].Value)
 
@@ -273,7 +272,7 @@ func TestDebeziumConfluentAvroDecodeRowEvent(t *testing.T) {
 	require.True(t, hasNext)
 	require.Equal(t, common.MessageTypeRow, messageType)
 
-	decoded := decoder.NextDMLMessage().ToDMLEvent()
+	decoded := decoder.NextDMLEvent()
 	require.Equal(t, commitTs, decoded.CommitTs)
 	require.Equal(t, "test", decoded.TableInfo.GetSchemaName())
 	require.Equal(t, "foo", decoded.TableInfo.GetTableName())
@@ -336,7 +335,7 @@ func TestDebeziumConfluentAvroDecodeAccountDMLEvents(t *testing.T) {
 	messages := encoder.Build()
 	require.Len(t, messages, 3)
 	for idx, message := range messages {
-		decoder, err := NewAvroDecoder(ctx, cfg, 0, nil)
+		decoder, err := NewAvroDecoder(ctx, cfg, nil)
 		require.NoError(t, err)
 		decoder.AddKeyValue(message.Key, message.Value)
 
@@ -344,7 +343,7 @@ func TestDebeziumConfluentAvroDecodeAccountDMLEvents(t *testing.T) {
 		require.True(t, hasNext)
 		require.Equal(t, common.MessageTypeRow, messageType)
 
-		decoded := decoder.NextDMLMessage().ToDMLEvent()
+		decoded := decoder.NextDMLEvent()
 		require.Equal(t, "test", decoded.TableInfo.GetSchemaName())
 		require.Equal(t, "tp_account", decoded.TableInfo.GetTableName())
 
@@ -596,7 +595,7 @@ func TestDebeziumConfluentAvroEncodeDDLEvent(t *testing.T) {
 	require.Equal(t, byte(0), message.Key[0])
 	require.Equal(t, byte(0), message.Value[0])
 
-	decoder, err := NewAvroDecoder(ctx, cfg, 0, nil)
+	decoder, err := NewAvroDecoder(ctx, cfg, nil)
 	require.NoError(t, err)
 	decoder.AddKeyValue(message.Key, message.Value)
 
@@ -634,7 +633,7 @@ func TestDebeziumConfluentAvroEncodeCheckpointEvent(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, message)
 
-	decoder, err := NewAvroDecoder(ctx, cfg, 0, nil)
+	decoder, err := NewAvroDecoder(ctx, cfg, nil)
 	require.NoError(t, err)
 	decoder.AddKeyValue(message.Key, message.Value)
 

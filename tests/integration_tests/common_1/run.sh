@@ -112,9 +112,9 @@ EOF
 	fi
 
 	case $SINK_TYPE in
-	kafka) run_kafka_consumer $WORK_DIR $SINK_URI ;;
-	storage) run_storage_consumer $WORK_DIR $SINK_URI "" "" ;;
-	pulsar) run_pulsar_consumer --upstream-uri $SINK_URI --config $WORK_DIR/pulsar_test.toml --ca "${WORK_DIR}/ca.cert.pem" --auth-tls-private-key-path "${WORK_DIR}/broker_client.key-pk8.pem" --auth-tls-certificate-path="${WORK_DIR}/broker_client.cert.pem" ;;
+	kafka) run_consumer $WORK_DIR $SINK_URI ;;
+	storage) run_consumer $WORK_DIR $SINK_URI "" "" ;;
+	pulsar) run_consumer "$WORK_DIR" $SINK_URI $WORK_DIR/pulsar_test.toml ;;
 	esac
 
 	test_recover_schema
@@ -132,6 +132,15 @@ EOF
 	check_cdc_server_guard --workdir "$WORK_DIR" --logsuffix "-recover-schema"
 	check_cdc_server_guard --workdir "$WORK_DIR"
 	check_sync_diff $WORK_DIR $CUR/conf/diff_config.toml
+
+	# Check the downstream JSON numeric types explicitly.
+	run_sql "SELECT JSON_TYPE(JSON_EXTRACT(t_json, '$.whole_number')) AS whole_number_type,
+		JSON_TYPE(JSON_EXTRACT(t_json, '$.fractional_number')) AS fractional_number_type
+		FROM common_1.cdc_multi_data_type WHERE JSON_CONTAINS_PATH(t_json, 'one', '$.whole_number');" \
+		"${DOWN_TIDB_HOST}" "${DOWN_TIDB_PORT}"
+	check_contains "whole_number_type: DOUBLE"
+	check_contains "fractional_number_type: DOUBLE"
+
 	check_cdc_server_guard --workdir "$WORK_DIR" --logsuffix "-recover-schema"
 	check_cdc_server_guard --workdir "$WORK_DIR"
 

@@ -14,7 +14,6 @@
 package simple
 
 import (
-	"container/list"
 	"encoding/binary"
 	"hash/crc32"
 	"testing"
@@ -104,10 +103,10 @@ func TestChecksumFailureStopsDecode(t *testing.T) {
 				Type: DMLTypeUpdate, Data: map[string]any{"id": int64(1)},
 				Old: map[string]any{"id": int64(1)}, Checksum: &value,
 			}
-			decoder := &Decoder{config: common.NewConfig(config.ProtocolSimple)}
+			decoder := &Decoder{config: common.NewConfig(config.ProtocolSimple), memo: common.NewTableInfoProvider()}
 			decoder.config.EnableRowChecksum = true
 			require.PanicsWithValue(t, "consumer detect checksum corrupted", func() {
-				decoder.newDMLMessage(msg, ddl.TableInfo).ToDMLEvent()
+				decoder.assembleDMLEvent(msg, ddl.TableInfo)
 			})
 		})
 	}
@@ -122,13 +121,10 @@ func TestCachedDMLReturnsMessage(t *testing.T) {
 		schemaVersion   = uint64(100)
 		commitTs        = uint64(90)
 	)
-	tableIDAllocator.Clean()
-	t.Cleanup(tableIDAllocator.Clean)
 
 	decoder := &Decoder{
-		config:         common.NewConfig(config.ProtocolSimple),
-		memo:           newMemoryTableInfoProvider(),
-		cachedMessages: list.New(),
+		config: common.NewConfig(config.ProtocolSimple),
+		memo:   common.NewTableInfoProvider(),
 	}
 	decoder.msg = &message{
 		Version:       defaultVersion,
@@ -141,8 +137,8 @@ func TestCachedDMLReturnsMessage(t *testing.T) {
 		Data:          map[string]any{"id": int64(1)},
 	}
 
-	require.Nil(t, decoder.NextDMLMessage())
-	require.Equal(t, 1, decoder.cachedMessages.Len())
+	pending := decoder.TakePendingDML()
+	require.NotNil(t, pending)
 
 	decoder.msg = &message{
 		Version:  defaultVersion,
@@ -169,32 +165,19 @@ func TestCachedDMLReturnsMessage(t *testing.T) {
 	ddl := decoder.NextDDLEvent()
 	require.NotNil(t, ddl)
 
-	cachedMessages := decoder.GetCachedMessages()
-	require.Len(t, cachedMessages, 1)
-	require.Zero(t, decoder.cachedMessages.Len())
-
-	dmlMessage := cachedMessages[0]
-	require.Equal(t, physicalTableID, dmlMessage.TableID)
-	require.Equal(t, schema, dmlMessage.Schema)
-	require.Equal(t, table, dmlMessage.Table)
-	require.Equal(t, commitTs, dmlMessage.GetCommitTs())
-	require.Equal(t, commonType.RowTypeInsert, dmlMessage.RowType)
-	require.ElementsMatch(t, []int64{logicalTableID, physicalTableID}, decoder.GetTableIDs(schema, table))
-
-	decoder.msg = &message{
-		Version:  defaultVersion,
-		Type:     MessageTypeWatermark,
-		CommitTs: commitTs + 1,
-	}
-	dmlEvent := dmlMessage.ToDMLEvent()
-	require.NotNil(t, dmlEvent)
-	require.Equal(t, physicalTableID, dmlEvent.GetTableID())
-	require.Equal(t, commitTs, dmlEvent.GetCommitTs())
+	tableInfo := decoder.memo.Read(pending.Schema, pending.Table, pending.SchemaVersion)
+	require.NotNil(t, tableInfo)
+	dmlEvent := decoder.DecodeDMLWithInfo(pending, tableInfo)
+	require.Equal(t, physicalTableID, dmlEvent.PhysicalTableID)
 	require.Equal(t, schema, dmlEvent.TableInfo.GetSchemaName())
 	require.Equal(t, table, dmlEvent.TableInfo.GetTableName())
-	require.NotNil(t, decoder.msg)
-	require.Equal(t, MessageTypeWatermark, decoder.msg.Type)
-	require.Equal(t, commitTs+1, decoder.msg.CommitTs)
+	require.Equal(t, commitTs, dmlEvent.CommitTs)
+	require.Equal(t, []commonType.RowType{commonType.RowTypeInsert}, dmlEvent.RowTypes)
+	require.ElementsMatch(t, []int64{logicalTableID, physicalTableID}, decoder.memo.GetBlockedTables(schema, table))
+
+	require.Equal(t, physicalTableID, dmlEvent.GetTableID())
+	require.Equal(t, schema, dmlEvent.TableInfo.GetSchemaName())
+	require.Equal(t, table, dmlEvent.TableInfo.GetTableName())
 }
 
 // TestDecodedTableInfoLocatesRowByPrimaryKey checks the table info this decoder
