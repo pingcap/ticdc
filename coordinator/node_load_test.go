@@ -39,12 +39,19 @@ func TestNodeLoadHeartbeatSnapshot(t *testing.T) {
 	require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_UNSUPPORTED, report("a", 1, 100).NodeLoadStatus)
 	require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE, report("b", 1, 1000).NodeLoadStatus)
 	now = now.Add(time.Second)
-	report("a", 2, 200)
+	earlierResponse := report("a", 2, 200)
 	response := report("b", 2, 1200)
+	// Responses reflect observations when they are built, not one broadcast
+	// version: b had no valid rate when a received its earlier response.
+	require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE, earlierResponse.NodeLoadStatus)
 	require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE, response.NodeLoadStatus)
 	require.Equal(t, []*heartbeatpb.NodeLoad{
 		resource.Load{resource.Sink: 100}.ToNodeLoad("a"), resource.Load{resource.Sink: 200}.ToNodeLoad("b"),
 	}, response.NodeLoads)
+	// The destination does not affect the load view if observations are unchanged.
+	sameSnapshot := requireWriteLeaseResponse(t, c.newGrant("a", 1, 2))
+	require.Equal(t, response.NodeLoadStatus, sameSnapshot.NodeLoadStatus)
+	require.Equal(t, response.NodeLoads, sameSnapshot.NodeLoads)
 
 	// A new a sample does not turn b's unchanged cumulative counter into zero.
 	now = now.Add(2 * time.Second)
