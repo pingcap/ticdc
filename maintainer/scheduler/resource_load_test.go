@@ -40,3 +40,47 @@ func TestResourceLoadMoveProjection(t *testing.T) {
 	v.loads["target"][resource.EventStoreRead] = 1000
 	require.False(t, v.canMove("source", "target", 0))
 }
+
+func TestResourceLoadRejectsMissingEndpoints(t *testing.T) {
+	loads := map[node.ID]resource.Load{"source": {resource.Sink: 300}, "target": {resource.Sink: 0}}
+	nodes := map[node.ID]*node.Info{"source": {ID: "source"}, "target": {ID: "target"}}
+	v := newResourceLoadView(loads, nodes)
+	v.loads["nil"] = nil
+	for _, missing := range []node.ID{"missing", "nil"} {
+		for _, rate := range []float64{0, 100} {
+			require.False(t, v.canMove(missing, "target", rate))
+			require.False(t, v.canMove("source", missing, rate))
+		}
+	}
+}
+
+func TestResourceLoadIgnoresEventStoreNoise(t *testing.T) {
+	for _, kind := range []resource.Type{resource.EventStoreWrite, resource.EventStoreRead, resource.Type(100)} {
+		t.Run(kind.String(), func(t *testing.T) {
+			for _, rate := range []float64{1e-7, 0.5, 1, 2} {
+				loads := map[node.ID]resource.Load{
+					"source": {resource.Sink: 0, kind: 0}, "target": {resource.Sink: 0, kind: rate},
+				}
+				nodes := map[node.ID]*node.Info{"source": {ID: "source"}, "target": {ID: "target"}}
+				v := newResourceLoadView(loads, nodes)
+				require.Equal(t, rate <= 1, v.canMove("source", "target", 0), "target rate: %g bytes/s", rate)
+			}
+		})
+	}
+}
+
+func TestResourceLoadTrafficMoveImprovement(t *testing.T) {
+	loads := map[node.ID]resource.Load{"source": {resource.Sink: 100}, "target": {resource.Sink: 0}}
+	nodes := map[node.ID]*node.Info{"source": {ID: "source"}, "target": {ID: "target"}}
+	v := newResourceLoadView(loads, nodes)
+	for _, tc := range []struct {
+		rate        float64
+		improvement float64
+	}{
+		{0, 0}, {0.5, 0.01}, {2, 0.04}, {5, 0.1}, {10, 0.2}, {40, 0.8}, {89, 0.22}, {90, 0},
+	} {
+		require.InDelta(t, tc.improvement, v.trafficMoveImprovement("source", "target", tc.rate), 1e-12, "dispatcher rate: %g", tc.rate)
+	}
+	require.True(t, v.canMove("source", "target", 2), "count moves retain the original pairwise guard")
+	require.True(t, v.canMove("source", "target", 0), "idle count moves have zero sink cost")
+}

@@ -208,9 +208,14 @@ func (s *balanceScheduler) balanceTraffic(
 	loads *resourceLoadView,
 	now time.Time,
 ) bool {
-	// Randomize both dispatcher and destination choice so independent
-	// maintainers can spread their moves across eligible idle nodes.
-	s.random.Shuffle(len(replicas), func(i, j int) { replicas[i], replicas[j] = replicas[j], replicas[i] })
+	minGapReductions := [...]float64{0.2, 0.1, 0.01}
+	var candidates [len(minGapReductions)]struct {
+		replica *replica.SpanReplication
+		target  node.ID
+		count   int
+	}
+	// Keep one random pair per tier in a single scan, so relaxing the benefit
+	// threshold does not rescan dispatchers or bypass resource constraints.
 	for _, r := range replicas {
 		source := r.GetNodeID()
 		if _, alive := nodes[source]; !alive || !r.IsWorking() || !loads.sinkOverloaded(source) {
@@ -220,19 +225,27 @@ func (s *balanceScheduler) balanceTraffic(
 		if rate <= 1 {
 			continue
 		}
-		var target node.ID
-		candidates := 0
 		for id := range nodes {
-			if id == source || !loads.sinkUnderloaded(id) || !loads.canMove(source, id, rate) {
+			if id == source || !loads.sinkUnderloaded(id) {
 				continue
 			}
-			candidates++
-			if s.random.Intn(candidates) == 0 {
-				target = id
+			improvement := loads.trafficMoveImprovement(source, id, rate)
+			for i, minimum := range minGapReductions {
+				if improvement < minimum {
+					continue
+				}
+				candidate := &candidates[i]
+				candidate.count++
+				if s.random.Intn(candidate.count) == 0 {
+					candidate.replica, candidate.target = r, id
+				}
+				break // Assign each pair to its strictest matching tier.
 			}
 		}
-		if candidates > 0 && s.doMove(r, target) {
-			return true
+	}
+	for _, candidate := range candidates {
+		if candidate.count > 0 {
+			return s.doMove(candidate.replica, candidate.target)
 		}
 	}
 	return false

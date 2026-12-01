@@ -16,12 +16,16 @@ package scheduler
 
 import (
 	"maps"
+	"math"
 
 	"github.com/pingcap/ticdc/pkg/node"
 	"github.com/pingcap/ticdc/pkg/scheduler/resource"
 )
 
-const resourceOverloadRatio = 1.2
+const (
+	resourceOverloadRatio  = 1.2
+	resourceRateNoiseFloor = 1 // bytes/s
+)
 
 // resourceLoadView owns this round's projections. Moving a dispatcher relocates
 // its sink work. EventStore subscriptions can be shared or remote, so their
@@ -51,7 +55,13 @@ func (v *resourceLoadView) sinkUnderloaded(id node.ID) bool {
 }
 
 func (v *resourceLoadView) canMove(source, target node.ID, sinkRate float64) bool {
-	if sinkRate > 0 && !improvesNodeLoad(v.loads[source][resource.Sink], v.loads[target][resource.Sink], sinkRate) {
+	sourceLoad, targetLoad := v.loads[source], v.loads[target]
+	// Membership can change before replicas on a departed source are removed.
+	// Reject missing endpoints before operator admission and projection.
+	if sourceLoad == nil || targetLoad == nil {
+		return false
+	}
+	if sinkRate > 0 && !improvesNodeLoad(sourceLoad[resource.Sink], targetLoad[resource.Sink], sinkRate) {
 		return false
 	}
 	for kind, average := range v.average {
@@ -61,11 +71,24 @@ func (v *resourceLoadView) canMove(source, target node.ID, sinkRate float64) boo
 		// A sink-idle node can still be busy serving EventStore reads/writes
 		// for other captures. Do not choose it when this would move work toward
 		// a node with greater, already overloaded pressure on another resource.
-		if v.loads[target][kind] > average*resourceOverloadRatio && v.loads[target][kind] > v.loads[source][kind] {
+		// EWMA decay can retain a positive fraction of a byte indefinitely.
+		if targetLoad[kind] > resourceRateNoiseFloor &&
+			targetLoad[kind] > average*resourceOverloadRatio && targetLoad[kind] > sourceLoad[kind] {
 			return false
 		}
 	}
 	return true
+}
+
+func (v *resourceLoadView) trafficMoveImprovement(source, target node.ID, sinkRate float64) float64 {
+	if !v.canMove(source, target, sinkRate) {
+		return 0
+	}
+	gap := v.loads[source][resource.Sink] - v.loads[target][resource.Sink]
+	if gap <= 0 {
+		return 0
+	}
+	return (gap - math.Abs(gap-2*sinkRate)) / gap
 }
 
 func (v *resourceLoadView) project(source, target node.ID, sinkRate float64) {
