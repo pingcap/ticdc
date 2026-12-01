@@ -18,7 +18,7 @@ import (
 	"net/http"
 	"os"
 
-	"github.com/go-oauth2/oauth2/v4/errors"
+	oauth2errors "github.com/go-oauth2/oauth2/v4/errors"
 	"github.com/go-oauth2/oauth2/v4/generates"
 	"github.com/go-oauth2/oauth2/v4/manage"
 	"github.com/go-oauth2/oauth2/v4/models"
@@ -26,7 +26,7 @@ import (
 	"github.com/go-oauth2/oauth2/v4/store"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/pingcap/log"
-	cerror "github.com/pingcap/ticdc/pkg/errors"
+	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/spf13/cobra"
 	"go.uber.org/zap"
 )
@@ -105,11 +105,11 @@ func main() {
 		PreRunE: func(_ *cobra.Command, _ []string) error {
 			switch {
 			case serverConfig.tokenSignSecret == "":
-				return cerror.ErrInvalidServerOption.GenWithStack("token-secret must not be empty")
+				return errors.ErrInvalidServerOption.GenWithStack("token-secret must not be empty")
 			case serverConfig.clientID == "":
-				return cerror.ErrInvalidServerOption.GenWithStack("client-id must not be empty")
+				return errors.ErrInvalidServerOption.GenWithStack("client-id must not be empty")
 			case serverConfig.clientSecret == "":
-				return cerror.ErrInvalidServerOption.GenWithStack("client-secret must not be empty")
+				return errors.ErrInvalidServerOption.GenWithStack("client-secret must not be empty")
 			}
 			return nil
 		},
@@ -150,11 +150,11 @@ func run(_ *cobra.Command, _ []string) {
 	srv := server.NewDefaultServer(manager)
 	srv.SetAllowGetAccessRequest(true)
 	srv.SetClientInfoHandler(server.ClientFormHandler)
-	srv.SetInternalErrorHandler(func(err error) (re *errors.Response) {
+	srv.SetInternalErrorHandler(func(err error) (re *oauth2errors.Response) {
 		log.Error("Internal Error:", zap.Error(err))
 		return
 	})
-	srv.SetResponseErrorHandler(func(re *errors.Response) {
+	srv.SetResponseErrorHandler(func(re *oauth2errors.Response) {
 		log.Error("Response Error:", zap.Error(re.Error))
 	})
 	http.Handle("/authorize", logMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
