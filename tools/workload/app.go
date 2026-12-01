@@ -84,6 +84,7 @@ const (
 	bankUpdate        = "bank_update"
 	dc                = "dc"
 	wideTableWithJSON = "wide_table_with_json"
+	wideRowChurn      = "wide_row_churn"
 )
 
 // stmtCacheKey is used as the key for statement cache
@@ -110,7 +111,9 @@ func (app *WorkloadApp) Initialize() error {
 	app.DBManager = dbManager
 
 	// create workload
-	app.Workload = app.createWorkload()
+	if app.Config.WorkloadType != wideRowChurn {
+		app.Workload = app.createWorkload()
+	}
 
 	return nil
 }
@@ -154,6 +157,10 @@ func (app *WorkloadApp) createWorkload() schema.Workload {
 
 // Execute executes the workload
 func (app *WorkloadApp) Execute() error {
+	if app.Config.WorkloadType == wideRowChurn {
+		return app.runWideRowChurn()
+	}
+
 	wg := &sync.WaitGroup{}
 	err := app.executeWorkload(wg)
 	if err != nil {
@@ -450,7 +457,9 @@ func (app *WorkloadApp) executeWithValues(conn *sql.Conn, sqlStr string, n int, 
 
 // StartMetricsReporting starts reporting metrics
 func (app *WorkloadApp) StartMetricsReporting() {
-	go app.reportMetrics()
+	if app.Config.WorkloadType != wideRowChurn {
+		go app.reportMetrics()
+	}
 }
 
 func getSQLPreview(sql string) string {

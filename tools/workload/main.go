@@ -17,6 +17,7 @@ import (
 	"log"
 	"net/http"
 	_ "net/http/pprof"
+	"os"
 
 	_ "github.com/go-sql-driver/mysql"
 	plog "github.com/pingcap/log"
@@ -49,5 +50,8 @@ func main() {
 	// execute workload
 	if err := app.Execute(); err != nil {
 		plog.Error("Error executing workload", zap.Error(err))
+		if config.WorkloadType == wideRowChurn {
+			os.Exit(1)
+		}
 	}
 }

@@ -195,6 +195,48 @@ Generate writes for `wide_table_with_json_primary` and `wide_table_with_json_sec
     -percentage-for-delete 0.05
 ```
 
+### 8. Wide Row Churn Workload
+
+`wide_row_churn` runs against `node_2425` using the original table's clustered
+BIGINT primary key, binary columns and unique secondary index. Use a dedicated
+TiDB test database.
+
+```bash
+cd tools/workload
+go build -mod=readonly -o ./bin/workload .
+
+./bin/workload -workload-type wide_row_churn -action prepare \
+    -database-host 127.0.0.1 -database-port 4000 -database-db-name node_bench \
+    -thread 128 -batch-size 128 -total-row-count 1000000 -pre-split-regions 128
+
+./bin/workload -workload-type wide_row_churn -action write \
+    -database-host 127.0.0.1 -database-port 4000 -database-db-name node_bench \
+    -thread 256
+```
+
+- Create `node_bench` before starting. Prepare uses `-thread` concurrent loaders
+  and inserts exactly `-total-row-count` rows into an empty table, including the
+  final partial batch. Re-run with the same count and `-skip-create-table` to fill
+  in missing seed rows after interruption. The example seed size is for a smoke
+  test. Increase it for longer runs and larger TiKV keyspaces.
+- `-pre-split-regions` optionally pre-splits and scatters both the record and
+  unique-index ranges before loading. Use `SHOW TABLE node_2425 REGIONS` to inspect
+  the distribution. Both prepare and write spread inserts over the nonnegative
+  BIGINT range. [TiDB Region splitting](https://docs.pingcap.com/tidb/stable/sql-statement-split-region/)
+- Write uses one autocommit statement per operation and runs until interrupted.
+  The statement weights are 260 single-row inserts, 19 primary-key `IN` deletes,
+  13 point updates of `events`, and 13 point updates of `hidden` and `events`.
+  Delete batches average 13 rows and can reach 100. At 20,000 inserted rows per
+  second, the mix targets roughly 19,000 deletes and 2,000 updates per second.
+- Each worker samples live primary keys with bounded range reads, then uses those
+  keys for deletes and updates. A seeded table keeps the hit rate high, including
+  when restarting write. Worker memory for sampling is independent of table size.
+- `-row-size` defaults to 3,600 bytes of synthetic binary values, mostly in
+  `aux_data` and `events`. Use the same value in prepare and write. Write
+  concurrency is controlled by `-thread`. Each worker uses one TiDB connection
+  and up to seven prepared statements. The progress log reports affected rows by
+  operation, completed delete statements, sample queries, and errors.
+
 ## Notes
 
 - Ensure the database is properly configured and has the necessary permissions.

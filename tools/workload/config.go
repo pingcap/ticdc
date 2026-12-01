@@ -63,6 +63,8 @@ type WorkloadConfig struct {
 	UpdateLargeColumnSize int
 	// For sysbench workload
 	RangeNum int
+	// For the wide_row_churn workload
+	PreSplitRegions int
 
 	// Partition related
 	Partitioned bool
@@ -140,7 +142,7 @@ func (c *WorkloadConfig) ParseFlags() error {
 	flag.Float64Var(&c.PercentageForDelete, "percentage-for-delete", c.PercentageForDelete, "percentage for delete: [0, 1.0]")
 	flag.BoolVar(&c.SkipCreateTable, "skip-create-table", c.SkipCreateTable, "do not create tables")
 	flag.StringVar(&c.Action, "action", c.Action, "action of the workload: [prepare, insert, update, delete, write, ddl, cleanup]")
-	flag.StringVar(&c.WorkloadType, "workload-type", c.WorkloadType, "workload type: [bank, sysbench, large_row, shop_item, uuu, bank2, bank3, bank_update, crawler, dc, wide_table_with_json]")
+	flag.StringVar(&c.WorkloadType, "workload-type", c.WorkloadType, "workload type: [bank, sysbench, large_row, shop_item, uuu, bank2, bank3, bank_update, crawler, dc, wide_table_with_json, wide_row_churn]")
 	flag.StringVar(&c.DBHost, "database-host", c.DBHost, "database host")
 	flag.StringVar(&c.DBUser, "database-user", c.DBUser, "database user")
 	flag.StringVar(&c.DBPassword, "database-password", c.DBPassword, "database password")
@@ -160,6 +162,8 @@ func (c *WorkloadConfig) ParseFlags() error {
 	flag.IntVar(&c.UpdateLargeColumnSize, "update-large-column-size", c.UpdateLargeColumnSize, "the size of the large column to update")
 	// For sysbench workload
 	flag.IntVar(&c.RangeNum, "range-num", c.RangeNum, "the number of ranges for sysbench workload")
+	// For the wide_row_churn workload
+	flag.IntVar(&c.PreSplitRegions, "pre-split-regions", 0, "pre-split node_2425 record and index Regions during prepare")
 	// Partition related
 	flag.BoolVar(&c.Partitioned, "partitioned", c.Partitioned, "whether to create tables as partitioned tables when the workload supports it")
 	flag.BoolVar(&c.Partitioned, "bank3-partitioned", c.Partitioned, "deprecated: use -partitioned")
@@ -188,6 +192,17 @@ func (c *WorkloadConfig) ParseFlags() error {
 	// - only-ddl: force action=ddl.
 	if c.OnlyDDL {
 		c.Action = "ddl"
+	}
+
+	if c.WorkloadType == wideRowChurn {
+		rowSize := churnDefaultRowSize
+		flag.Visit(func(f *flag.Flag) {
+			if f.Name == "row-size" {
+				rowSize = c.RowSize
+			}
+		})
+		c.RowSize = rowSize
+		return c.validateWideRowChurn()
 	}
 
 	dDLConfigPath := strings.TrimSpace(c.DDLConfigPath)

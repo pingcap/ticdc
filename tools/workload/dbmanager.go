@@ -115,11 +115,19 @@ func (m *DBManager) createDBConnection(dbName string) (*sql.DB, error) {
 	plog.Info("create db connection", zap.String("dbName", dbName))
 	dsn := fmt.Sprintf("%s:%s@tcp(%s:%d)/%s?charset=utf8mb4&parseTime=True&loc=Local&maxAllowedPacket=1073741824&multiStatements=true",
 		m.Config.DBUser, m.Config.DBPassword, m.Config.DBHost, m.Config.DBPort, dbName)
+	if m.Config.WorkloadType == wideRowChurn {
+		dsn += "&autocommit=true"
+	}
 	return sql.Open("mysql", dsn)
 }
 
 // configureDBConnection configures a database connection
 func (m *DBManager) configureDBConnection(db *sql.DB) {
+	if m.Config.WorkloadType == wideRowChurn {
+		db.SetMaxOpenConns(m.Config.Thread)
+		db.SetMaxIdleConns(m.Config.Thread)
+		return
+	}
 	db.SetMaxIdleConns(512)
 	db.SetMaxOpenConns(512)
 	db.SetConnMaxLifetime(time.Minute)
