@@ -16,6 +16,7 @@ package main
 
 import (
 	"context"
+	"net/url"
 	"strings"
 
 	"github.com/google/uuid"
@@ -38,8 +39,12 @@ type consumer struct {
 }
 
 func newConsumer(ctx context.Context, options *options) *consumer {
+	logLevel := strings.TrimSpace(options.logLevel)
+	if logLevel == "" {
+		logLevel = "info"
+	}
 	if err := logger.InitLogger(&logger.Config{
-		Level: "info",
+		Level: logLevel,
 		File:  options.logFile,
 	}); err != nil {
 		log.Panic("consumer logger initialization failed", zap.Error(err))
@@ -48,8 +53,12 @@ func newConsumer(ctx context.Context, options *options) *consumer {
 	version.LogVersionInfo("consumer")
 
 	upstreamURI := parseRequiredURI(options.upstreamURI)
+	applyLegacyFlags(upstreamURI, options)
 	sourceType := source.TypeOf(upstreamURI)
 	consumerID := options.consumerID
+	if strings.TrimSpace(consumerID) == "" {
+		consumerID = options.consumerGroupID
+	}
 	if strings.TrimSpace(consumerID) == "" {
 		consumerID = "consumer_" + uuid.NewString()
 	}
@@ -121,5 +130,21 @@ func (c *consumer) readSource(ctx context.Context) error {
 		if err := c.decoder.Add(ctx, payloads); err != nil {
 			return err
 		}
+	}
+}
+
+func applyLegacyFlags(upstreamURI *url.URL, opts *options) {
+	query := upstreamURI.Query()
+	changed := false
+	if opts.schemaRegistryURI != "" && query.Get("schema-registry") == "" {
+		query.Set("schema-registry", opts.schemaRegistryURI)
+		changed = true
+	}
+	if opts.upstreamTiDBDSN != "" && query.Get("upstream-tidb-dsn") == "" {
+		query.Set("upstream-tidb-dsn", opts.upstreamTiDBDSN)
+		changed = true
+	}
+	if changed {
+		upstreamURI.RawQuery = query.Encode()
 	}
 }

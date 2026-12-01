@@ -20,6 +20,7 @@ import (
 	_ "net/http/pprof" //nolint:gosec // pprof is served on 127.0.0.1 only and gated by --enable-profiling.
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
@@ -32,12 +33,16 @@ import (
 const profileAddress = "127.0.0.1:6060"
 
 type options struct {
-	upstreamURI     string
-	downstreamURI   string
-	configFile      string
-	consumerID      string
-	logFile         string
-	enableProfiling bool
+	upstreamURI       string
+	downstreamURI     string
+	configFile        string
+	consumerID        string
+	logFile           string
+	logLevel          string
+	consumerGroupID   string
+	schemaRegistryURI string
+	upstreamTiDBDSN   string
+	enableProfiling   bool
 }
 
 func main() {
@@ -96,8 +101,48 @@ func newCommand() *cobra.Command {
 	flags.StringVar(&options.configFile, "config", "", "consumer configuration file")
 	flags.StringVar(&options.consumerID, "consumer-id", "",
 		"Kafka group ID or Pulsar subscription name (random if omitted)")
-	flags.StringVar(&options.logFile, "log-file", "cdc_consumer.log", "log file path")
+	flags.StringVar(&options.logFile, "log-file", defaultLogFileName(), "log file path")
 	flags.BoolVar(&options.enableProfiling, "enable-profiling", false, "enable pprof on "+profileAddress)
 
+	// Legacy CLI flags kept hidden so copied legacy consumer names work on older branches.
+	var ignored string
+	flags.StringVar(&options.logLevel, "log-level", "info", "log level")
+	flags.StringVar(&options.consumerGroupID, "consumer-group-id", "", "legacy alias for --consumer-id")
+	flags.StringVar(&options.schemaRegistryURI, "schema-registry-uri", "", "legacy schema registry URI")
+	flags.StringVar(&options.upstreamTiDBDSN, "upstream-tidb-dsn", "", "legacy upstream TiDB DSN")
+	legacyStringFlags := []string{
+		"log-level",
+		"consumer-group-id",
+		"schema-registry-uri",
+		"upstream-tidb-dsn",
+		"tz",
+		"ca",
+		"cert",
+		"key",
+		"flush-interval",
+		"file-index-width",
+		"oauth2-private-key",
+		"oauth2-issuer-url",
+		"oauth2-client-id",
+		"oauth2-scope",
+		"oauth2-audience",
+		"auth-tls-certificate-path",
+		"auth-tls-private-key-path",
+	}
+	for _, name := range legacyStringFlags[4:] {
+		flags.StringVar(&ignored, name, "", "legacy compatibility flag (ignored)")
+	}
+	for _, name := range legacyStringFlags {
+		_ = flags.MarkHidden(name)
+	}
+
 	return command
+}
+
+func defaultLogFileName() string {
+	base := filepath.Base(os.Args[0])
+	if base == "" || base == "." || base == string(filepath.Separator) {
+		return "cdc_consumer.log"
+	}
+	return base + ".log"
 }
