@@ -911,6 +911,9 @@ func (e *DispatcherManager) aggregateDispatcherHeartbeats(needCompleteStatus boo
 			}
 		})
 		message.RedoWatermark.Seq = redoSeq
+		if redoSeq != e.redoDispatcherMap.GetSeq() {
+			message.RedoWatermark = getStatusWatermark(&e.latestRedoWatermark, e.redoDispatcherMap, 0)
+		}
 		e.latestRedoWatermark.Set(message.RedoWatermark)
 	}
 
@@ -929,6 +932,11 @@ func (e *DispatcherManager) aggregateDispatcherHeartbeats(needCompleteStatus boo
 	})
 
 	message.Watermark.Seq = seq
+	// A full scan can observe Working after capturing an older generation.
+	// Cover those statuses before they can release scheduling constraints.
+	if seq != e.dispatcherMap.GetSeq() {
+		message.Watermark = getStatusWatermark(&e.latestWatermark, e.dispatcherMap, 0)
+	}
 	e.latestWatermark.Set(message.Watermark)
 
 	// if the event dispatcher manager is closing, we don't to remove the stopped dispatchers.

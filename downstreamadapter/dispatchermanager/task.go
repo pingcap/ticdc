@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/pingcap/failpoint"
 	"github.com/pingcap/log"
 	"github.com/pingcap/ticdc/downstreamadapter/dispatcher"
 	"github.com/pingcap/ticdc/downstreamadapter/eventcollector"
@@ -226,7 +227,9 @@ func abortMerge[T dispatcher.Dispatcher](t *MergeCheckTask, dispatcherMap *Dispa
 		}
 	}
 
-	removeDispatcher(t.manager, t.mergedDispatcher.GetId(), dispatcherMap, sinkType)
+	if !t.mergedDispatcher.GetTryRemoving() && !t.mergedDispatcher.GetRemovingStatus() {
+		removeDispatcher(t.manager, t.mergedDispatcher.GetId(), dispatcherMap, sinkType)
+	}
 	t.manager.RemoveMergeOperator(t.mergedDispatcher.GetId())
 }
 
@@ -300,11 +303,26 @@ func doMerge[T dispatcher.Dispatcher](t *MergeCheckTask, dispatcherMap *Dispatch
 
 	t.mergedDispatcher.SetCurrentPDTs(t.manager.pdClock.CurrentTS())
 	t.mergedDispatcher.SetComponentStatus(heartbeatpb.ComponentState_Initializing)
+	failpoint.Inject("beforeActivateMergedDispatcher", func() {
+		failpoint.Call("github.com/pingcap/ticdc/downstreamadapter/dispatchermanager/beforeActivateMergedDispatcher", t.mergedDispatcher)
+	})
+	t.manager.writePathMu.Lock()
+	if t.manager.writePathClosed.Load() {
+		t.manager.writePathMu.Unlock()
+		t.Cancel()
+		return
+	}
+	if needAbort, reason := shouldAbortMerge(t, dispatcherMap); needAbort {
+		t.manager.writePathMu.Unlock()
+		abortMerge(t, dispatcherMap, sinkType, reason)
+		return
+	}
 	// Invalidate scans that skipped this dispatcher while it was Preparing or
 	// MergeReady before the source dispatchers can disappear from the map.
-	seq := dispatcherMap.Set(t.mergedDispatcher.GetId(), t.mergedDispatcher.(T))
+	seq := dispatcherMap.AdvanceSeq()
 	t.mergedDispatcher.SetSeq(seq)
 	appcontext.GetService[*eventcollector.EventCollector](appcontext.EventCollector).CommitAddDispatcher(t.mergedDispatcher, startTs)
+	t.manager.writePathMu.Unlock()
 	log.Info("merge dispatcher commit",
 		zap.Stringer("changefeedID", t.manager.changefeedID),
 		zap.Stringer("dispatcherID", t.mergedDispatcher.GetId()),

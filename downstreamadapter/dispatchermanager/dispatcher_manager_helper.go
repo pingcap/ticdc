@@ -269,9 +269,16 @@ func removeDispatcher[T dispatcher.Dispatcher](e *DispatcherManager,
 	changefeedID := e.changefeedID
 	statusesChan := e.sharedInfo.GetStatusesChan()
 
+	// Publish removal intent under the same lock used by merge activation.
+	e.writePathMu.Lock()
 	dispatcherItem, ok := dispatcherMap.Get(id)
+	alreadyRemoving := ok && dispatcherItem.GetTryRemoving()
+	if ok && !alreadyRemoving {
+		dispatcherItem.SetTryRemoving()
+	}
+	e.writePathMu.Unlock()
 	if ok {
-		if dispatcherItem.GetTryRemoving() {
+		if alreadyRemoving {
 			log.Info("dispatcher is already in removing state, skip repeated remove request",
 				zap.Stringer("changefeedID", changefeedID),
 				zap.Stringer("dispatcherID", id))
@@ -294,8 +301,6 @@ func removeDispatcher[T dispatcher.Dispatcher](e *DispatcherManager,
 		}
 
 		e.submitRemoveDispatcherTask(dispatcherItem)
-
-		dispatcherItem.SetTryRemoving()
 
 		log.Info("submitted async remove task",
 			zap.Stringer("changefeedID", changefeedID),

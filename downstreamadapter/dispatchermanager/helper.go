@@ -33,7 +33,7 @@ import (
 
 type DispatcherMap[T dispatcher.Dispatcher] struct {
 	m sync.Map
-	// sequence number is increasing when dispatcher is added.
+	// sequence number is increasing when a dispatcher is added or activated.
 	//
 	// Seq is a generation marker for heartbeat reordering/deduplication only. It is NOT correlated with
 	// checkpointTs/resolvedTs progress: a larger Seq does not imply a larger checkpointTs.
@@ -97,12 +97,18 @@ func (d *DispatcherMap[T]) Delete(id common.DispatcherID) {
 
 func (d *DispatcherMap[T]) Set(id common.DispatcherID, dispatcher T) uint64 {
 	d.m.Store(id, dispatcher)
-	d.seq.Add(1)
-	return d.seq.Load()
+	return d.AdvanceSeq()
+}
+
+func (d *DispatcherMap[T]) AdvanceSeq() uint64 {
+	return d.seq.Add(1)
 }
 
 func (d *DispatcherMap[T]) ForEach(fn func(id common.DispatcherID, dispatcher T)) uint64 {
 	seq := d.seq.Load()
+	failpoint.Inject("afterReadDispatcherMapSeq", func() {
+		failpoint.Call("github.com/pingcap/ticdc/downstreamadapter/dispatchermanager/afterReadDispatcherMapSeq", d)
+	})
 	d.m.Range(func(key, value interface{}) bool {
 		fn(key.(common.DispatcherID), value.(T))
 		return true
