@@ -114,6 +114,24 @@ func TypeOf(uri *url.URL) Kind {
 	return ""
 }
 
+// TLSOptions carries transport TLS paths from CLI flags.
+type TLSOptions struct {
+	CA   string
+	Cert string
+	Key  string
+}
+
+// PulsarAuthOptions carries Pulsar mTLS and OAuth2 settings from CLI flags.
+type PulsarAuthOptions struct {
+	TLSCertificatePath string
+	TLSPrivateKeyPath  string
+	OAuth2PrivateKey   string
+	OAuth2IssuerURL    string
+	OAuth2ClientID     string
+	OAuth2Scope        string
+	OAuth2Audience     string
+}
+
 // Options configures a source reader.
 type Options struct {
 	UpstreamURI   *url.URL
@@ -121,6 +139,8 @@ type Options struct {
 	ReplicaConfig *config.ReplicaConfig
 	CodecConfig   *common.Config
 	FlushInterval time.Duration
+	TLS           TLSOptions
+	PulsarAuth    PulsarAuthOptions
 }
 
 // Open builds the reader for the upstream URI.

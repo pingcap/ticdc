@@ -74,7 +74,7 @@ func newKafkaReader(ctx context.Context, opts Options) *kafkaReader {
 		kgo.BrokerMaxReadBytes(brokerMaxReadBytes),
 	}
 
-	if tlsConfig := kafkaTLSConfig(upstreamURI); tlsConfig != nil {
+	if tlsConfig := kafkaTLSConfig(upstreamURI, opts.TLS); tlsConfig != nil {
 		kafkaOptions = append(kafkaOptions, kgo.DialTLSConfig(tlsConfig))
 	}
 
@@ -148,9 +148,11 @@ func (c *kafkaReader) Close() {
 	c.client.Close()
 }
 
-func kafkaTLSConfig(upstreamURI *url.URL) *tls.Config {
+func kafkaTLSConfig(upstreamURI *url.URL, tlsOpts TLSOptions) *tls.Config {
 	query := upstreamURI.Query()
-	ca, cert, key := query.Get("ca"), query.Get("cert"), query.Get("key")
+	ca := cmp.Or(query.Get("ca"), tlsOpts.CA)
+	cert := cmp.Or(query.Get("cert"), tlsOpts.Cert)
+	key := cmp.Or(query.Get("key"), tlsOpts.Key)
 	if upstreamURI.Scheme != config.KafkaSSLScheme && cmp.Or(ca, cert, key) == "" {
 		return nil
 	}

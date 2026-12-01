@@ -15,9 +15,10 @@
 package main
 
 import (
+	"cmp"
 	"context"
-	"net/url"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/pingcap/log"
@@ -41,10 +42,7 @@ type consumer struct {
 }
 
 func newConsumer(ctx context.Context, options *options) *consumer {
-	logLevel := strings.TrimSpace(options.logLevel)
-	if logLevel == "" {
-		logLevel = "info"
-	}
+	logLevel := cmp.Or(strings.TrimSpace(options.logLevel), "info")
 	if err := logger.InitLogger(&logger.Config{
 		Level: logLevel,
 		File:  options.logFile,
@@ -54,28 +52,11 @@ func newConsumer(ctx context.Context, options *options) *consumer {
 
 	version.LogVersionInfo("consumer")
 
-	timezone := strings.TrimSpace(options.timezone)
-	if timezone == "" {
-		timezone = "System"
-	}
-	tz, err := util.GetTimezone(timezone)
-	if err != nil {
-		log.Panic("consumer timezone parsing failed", zap.String("tz", timezone), zap.Error(err))
-	}
-	serverCfg := config.GetGlobalServerConfig().Clone()
-	serverCfg.TZ = timezone
-	config.StoreGlobalServerConfig(serverCfg)
+	tz := resolveTimezone(options.timezone)
 
 	upstreamURI := parseRequiredURI(options.upstreamURI)
-	applyUpstreamURIOptions(upstreamURI, options)
 	sourceType := source.TypeOf(upstreamURI)
-	consumerID := options.consumerID
-	if strings.TrimSpace(consumerID) == "" {
-		consumerID = options.consumerGroupID
-	}
-	if strings.TrimSpace(consumerID) == "" {
-		consumerID = "consumer_" + uuid.NewString()
-	}
+	consumerID := resolveConsumerID(options)
 
 	replicaConfig := loadReplicaConfig(options.configFile, upstreamURI, options)
 	codecConfig := newCodecConfig(upstreamURI, replicaConfig, options.schemaRegistryURI)
@@ -88,6 +69,20 @@ func newConsumer(ctx context.Context, options *options) *consumer {
 		ReplicaConfig: replicaConfig,
 		CodecConfig:   codecConfig,
 		FlushInterval: options.flushInterval,
+		TLS: source.TLSOptions{
+			CA:   options.ca,
+			Cert: options.cert,
+			Key:  options.key,
+		},
+		PulsarAuth: source.PulsarAuthOptions{
+			TLSCertificatePath: options.authTLSCertificatePath,
+			TLSPrivateKeyPath:  options.authTLSPrivateKeyPath,
+			OAuth2PrivateKey:   options.oauth2PrivateKey,
+			OAuth2IssuerURL:    options.oauth2IssuerURL,
+			OAuth2ClientID:     options.oauth2ClientID,
+			OAuth2Scope:        options.oauth2Scope,
+			OAuth2Audience:     options.oauth2Audience,
+		},
 	})
 
 	var validator source.Validator
@@ -150,35 +145,21 @@ func (c *consumer) readSource(ctx context.Context) error {
 	}
 }
 
-func applyUpstreamURIOptions(upstreamURI *url.URL, opts *options) {
-	uriParams := []struct {
-		key   string
-		value string
-	}{
-		// Kafka and Pulsar TLS transport credentials.
-		{"ca", opts.ca},
-		{"cert", opts.cert},
-		{"key", opts.key},
+func resolveTimezone(raw string) *time.Location {
+	timezone := cmp.Or(strings.TrimSpace(raw), "System")
+	tz, err := util.GetTimezone(timezone)
+	if err != nil {
+		log.Panic("consumer timezone parsing failed", zap.String("tz", timezone), zap.Error(err))
+	}
+	serverCfg := config.GetGlobalServerConfig().Clone()
+	serverCfg.TZ = timezone
+	config.StoreGlobalServerConfig(serverCfg)
+	return tz
+}
 
-		// Pulsar mTLS and OAuth2 client authentication.
-		{"auth-tls-certificate-path", opts.authTLSCertificatePath},
-		{"auth-tls-private-key-path", opts.authTLSPrivateKeyPath},
-		{"oauth2-private-key", opts.oauth2PrivateKey},
-		{"oauth2-issuer-url", opts.oauth2IssuerURL},
-		{"oauth2-client-id", opts.oauth2ClientID},
-		{"oauth2-scope", opts.oauth2Scope},
-		{"oauth2-audience", opts.oauth2Audience},
+func resolveConsumerID(opts *options) string {
+	if id := cmp.Or(strings.TrimSpace(opts.consumerID), strings.TrimSpace(opts.consumerGroupID)); id != "" {
+		return id
 	}
-
-	query := upstreamURI.Query()
-	changed := false
-	for _, param := range uriParams {
-		if param.value != "" && query.Get(param.key) == "" {
-			query.Set(param.key, param.value)
-			changed = true
-		}
-	}
-	if changed {
-		upstreamURI.RawQuery = query.Encode()
-	}
+	return "consumer_" + uuid.NewString()
 }

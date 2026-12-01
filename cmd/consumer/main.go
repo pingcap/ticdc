@@ -24,7 +24,6 @@ import (
 	"time"
 
 	"github.com/pingcap/log"
-	"github.com/pingcap/ticdc/pkg/config"
 	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/spf13/cobra"
 	"go.uber.org/zap"
@@ -63,9 +62,8 @@ type options struct {
 	oauth2Audience         string
 
 	// Storage options for cloud storage scan cadence and DML file naming.
-	flushInterval     time.Duration
-	fileIndexWidth    int
-	fileIndexWidthSet bool
+	flushInterval  time.Duration
+	fileIndexWidth int
 }
 
 func main() {
@@ -98,7 +96,6 @@ func newCommand() *cobra.Command {
 		Args:          cobra.NoArgs,
 		RunE: func(command *cobra.Command, _ []string) error {
 			ctx := command.Context()
-			options.fileIndexWidthSet = command.Flags().Changed("file-index-width")
 			if options.enableProfiling {
 				server := &http.Server{
 					Addr:              profileAddress,
@@ -158,8 +155,8 @@ func newCommand() *cobra.Command {
 
 	// Storage options (scan interval and DML file index formatting).
 	flags.DurationVar(&options.flushInterval, "flush-interval", 2*time.Second, "storage scan interval")
-	flags.IntVar(&options.fileIndexWidth, "file-index-width",
-		config.DefaultFileIndexWidth, "storage file index width")
+	flags.IntVar(&options.fileIndexWidth, "file-index-width", 0,
+		"storage file index width (uses config or default if unset)")
 
 	return command
 }
