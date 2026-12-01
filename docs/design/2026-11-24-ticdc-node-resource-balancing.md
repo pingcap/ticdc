@@ -43,33 +43,29 @@ optimizer or a bounded convergence time.
 
 ## 2. Ownership and data flow
 
-```mermaid
-flowchart LR
-    subgraph Capture[Each capture]
-        ES[EventStore reads and writes] --> Counters[Component counters: 16 shards each]
-        Sink[Successful sink flushes] --> Counters
-        Counters --> Stats[NodeStats: cached node totals]
-        Stats --> Manager[Maintainer Manager]
-        Manager --> Tracker[Shared immutable node view]
-        Tracker --> Maintainers[Maintainers for local changefeeds]
-        Details[Per-dispatcher complete heartbeats] --> Maintainers
-        Maintainers --> Operators[Local operator controllers]
-    end
-    Manager -->|NodeHeartbeat: cumulative counters| Coordinator
-    Coordinator -->|NodeHeartbeatResponse: node rates| Manager
-    Operators -->|Move owned dispatcher| Placement[Dispatcher placement]
-```
+Resource producers update component counters locally. `NodeStats` aggregates
+these counters and computes one cached rate sample for the capture. The
+Maintainer Manager reports that sample to the Coordinator, then shares the
+returned node view with all local Maintainers.
 
-The next resource samples and dispatcher heartbeats reflect the new placement.
-The arrows represent logical responsibilities; the Coordinator itself also
-runs on a capture.
+| Message | Sender → receiver | Scheduling content |
+| --- | --- | --- |
+| `NodeHeartbeat` | Capture's Maintainer Manager → Coordinator | Cached node resource rates and sample sequence; cumulative counters remain for compatibility. |
+| `NodeHeartbeatResponse` | Coordinator → each capture's Maintainer Manager | Smoothed rates for all published nodes and the view's availability status. |
+| `HeartBeatRequest` | DispatcherManager through HeartbeatCollector → the owning Maintainer | Per-dispatcher placement, status, and recent sink traffic. |
+| `ScheduleDispatcherRequest` | Maintainer's operator controller → source or target DispatcherManager through HeartbeatCollector | Remove the source dispatcher, then create it at the target using the existing operator lifecycle. |
+
+The next node samples and dispatcher heartbeats reflect the new placement.
+The Coordinator also runs on a capture and follows the same reporting path.
+Node reports contain no dispatcher inventory, and move commands contain no
+Coordinator approval token.
 
 | Owner | State and responsibility |
 | --- | --- |
 | Resource producers | Component-owned cumulative counters; writers select a shard once and update it at the measurement boundary. |
-| `NodeStats` | One capture-owned registry, integer aggregation baselines, node totals, and a cached sample; retains retired components' contributions. |
-| Maintainer Manager | Reports cached node totals even when no changefeed Maintainer is hosted locally; validates Coordinator responses. |
-| Coordinator | Stores counter baselines and smoothed rates by capture, then publishes node totals and availability. |
+| `NodeStats` | One capture-owned registry, integer aggregation baselines, node totals, and cached window rates; retains retired components' contributions. |
+| Maintainer Manager | Reports cached node rates even when no changefeed Maintainer is hosted locally; validates Coordinator responses. |
+| Coordinator | Smooths reported rates by capture and publishes the shared view; retains counter differencing for legacy reports. |
 | `NodeLoadTracker` | Shares one immutable view among local Maintainers and their normal/redo span controllers. |
 | Maintainer | Owns its changefeed's dispatcher details and temporary migration projections. |
 | Operator controller | Admits and executes moves using the existing operator lifecycle. |
@@ -114,8 +110,12 @@ there are no exported package-global byte counters.
 | `RESOURCE_EVENT_STORE_WRITE` | Successful `writeEvents` batch commit | Encoded Pebble batch bytes, including batch framing. |
 | `RESOURCE_EVENT_STORE_READ` | Iterator visits before decryption and decompression | Stored encoded key and value bytes, including records subsequently filtered by a shared subscription's span. |
 
-EventStore reads include cache hits and repeated scans. These are logical
-access counters, not physical device IO, WAL, or compaction measurements. Sink
+EventStore reads include cache hits and repeated scans. In a remote-read
+scenario, read load belongs to the supplying capture while sink load belongs
+to the consuming capture. Tracking only writes would miss read pressure on a
+supplier; tracking only reads would miss write pressure before consumption.
+These are logical access counters, not physical device IO, WAL, or compaction
+measurements. Sink
 event-size accounting is also distinct from downstream protocol or socket
 bytes. Existing Prometheus byte metrics can have different accounting
 boundaries and should not be substituted without checking their definitions.
@@ -157,13 +157,19 @@ floating-point rates, preserving small increments in large cumulative values.
 
 `NodeStats.Snapshot(now)` performs a full collection on the first call, after
 cache invalidation, or when at least one second has elapsed since the last
-collection. Other calls reuse the cached totals and construct independent
-protobuf objects. There is
-no separate sampling goroutine and no promise of refresh at each wall-clock
-second: aggregation is driven by heartbeat requests. Registering an already
-known resource or retiring a component does not force a full collection. Adding
-a previously unknown resource dimension invalidates the cache so that the next
-snapshot includes a complete vector.
+collection. A valid sampling interval is between one and five seconds. The
+node subtracts the previous sampled totals and divides by the actual local
+interval to produce rates. The first collection, an invalidated cache, or an
+interval over five seconds establishes a new baseline without a valid rate.
+
+Other calls reuse the cached rates and construct independent protobuf objects.
+A valid new rate sample increments `sample_seq`; repeated sends retain the
+same sequence. A baseline uses zero on the wire. There is no separate sampling
+goroutine or promise of refresh at each wall-clock second: aggregation is
+driven by heartbeat requests. Registering an already known resource or retiring
+a component does not force a full collection. Adding a previously unknown
+resource dimension invalidates the cache so that the next snapshot includes a
+complete vector.
 
 The component owner must stop its writers and flush iterator remainders before
 calling `Counter.Close`. Retirement collects that component's final delta and
@@ -197,69 +203,110 @@ The existing dispatcher contract distinguishes:
 
 ### Wire representation
 
-`heartbeatpb/heartbeat.proto` defines a repeated `ResourceUsage` vector within
-`NodeLoad`. Requests carry `total_bytes`; responses carry smoothed
-`bytes_per_second` and a node ID. Legacy scalar fields remain populated:
+`NodeLoad` contains a repeated `ResourceUsage` vector. Requests carry raw
+window rates; responses carry Coordinator-smoothed rates. Both use the
+existing `bytes_per_second` fields. `sample_seq` is the only additional field
+needed to distinguish cached rate samples from legacy counter reports.
 
-| Field | Purpose |
-| --- | --- |
-| `NodeLoad.flushed_event_bytes` | Sink cumulative counter for older readers. |
-| `NodeLoad.bytes_per_second` | Sink rate for older readers. |
-| `NodeLoad.resources` | Typed resource counters or rates for the current reader. |
-| `NodeHeartbeatResponse.node_load_status` | Distinguishes unsupported, incomplete, and usable views. |
+| Field | Capture report | Coordinator response |
+| --- | --- | --- |
+| `NodeLoad.node_id` | Sender identity comes from the message envelope. | Capture identified by this entry. |
+| `NodeLoad.resources[].resource` | `RESOURCE_SINK = 1`, `RESOURCE_EVENT_STORE_WRITE = 2`, `RESOURCE_EVENT_STORE_READ = 3`. | Resource dimensions supported by every published capture. |
+| `NodeLoad.resources[].bytes_per_second` | Raw rate: interval byte delta divided by local elapsed seconds. | EWMA-smoothed rate in bytes/s. |
+| `NodeLoad.resources[].total_bytes` | Cumulative bytes for legacy Coordinators. | Unset. |
+| `NodeLoad.flushed_event_bytes` | Legacy scalar, equal to cumulative sink bytes. | Unset. |
+| `NodeLoad.bytes_per_second` | Raw sink rate, matching the sink vector entry. | Smoothed sink rate for scalar readers. |
+| `NodeLoad.sample_seq` | Nonzero sample ID; unchanged for repeated cached sends. Zero selects cumulative reporting or an initial baseline. | Unset. |
+| `NodeHeartbeatResponse.node_load_status` | Not applicable. | Distinguishes unsupported, incomplete, and usable views. |
 
-No dispatcher inventory is included in the node resource vector. The transport
-reuses capture heartbeats and their existing identity, epoch, sequence, and
-Coordinator-version checks; it does not add a migration-approval protocol.
+The report carries no window duration or absolute sample timestamp. Nodes use
+their local elapsed time to calculate rates; the Coordinator uses receipt
+intervals between new samples to choose smoothing weights. The existing
+heartbeat request sequence changes for each send, while `sample_seq` changes
+only for a valid new accounting sample. They serve different purposes.
+
+The transport retains its existing node identity, process epoch, heartbeat
+sequence, Coordinator-version, and write-lease checks. Resource reporting is
+advisory and adds no per-migration request or approval protocol.
 
 ## 4. Sampling, smoothing, and freshness
 
-There are three calculation stages: `NodeStats` aggregates local integer
-counters, Coordinator derives node rates and smoothing, and each Maintainer
-computes resource averages and migration constraints. The resource package
-does not run the balancing policy or compute node rates.
+There are three calculation stages:
 
-For cumulative counter `C[n,r]`, the Coordinator derives the instantaneous rate
-for resource `r` on node `n` from two accepted observations:
+1. `NodeStats` aggregates local integer counters and calculates window rates.
+2. The Coordinator applies EWMA independently to each node and resource, then
+   publishes the common resource view.
+3. Each Maintainer computes resource averages and evaluates local migrations.
 
-```text
-instantaneous_rate = (current_counter - previous_counter) / elapsed_seconds
-weight             = 1 - exp(-elapsed_seconds / 10 seconds)
-smoothed_rate      = previous_rate + weight * (instantaneous_rate - previous_rate)
-```
+Let `C[n,k]` be cumulative bytes for resource `k` on node `n`. A node computes:
 
-The first usable interval initializes the rate directly. Later intervals apply
-the time-weighted EWMA independently to each resource. Matching the ten-second
-dispatcher reporting timescale reduces misleading differences caused by
-asynchronous flushes and workload steps.
+- Raw rate: `r = (current C - previous C) / local elapsed seconds`.
+
+For a newly accepted rate sample, the Coordinator computes:
+
+- Weight: `alpha = 1 - exp(-receipt interval / 10 seconds)`.
+- Smoothed rate: `L = previous L + alpha * (r - previous L)`.
+
+The first valid rate initializes `L` directly. Later samples update it using
+the time between accepted new samples, independently of how often cached
+heartbeats arrive. Local sampling intervals determine the reported rate;
+heartbeat arrival jitter affects the smoothing weight, not that rate's unit.
+Repeated or reordered `sample_seq` values neither update EWMA nor refresh
+sample freshness. A sequence gap alone does not reset EWMA or reconstruct
+missing historical windows.
+
+A receipt gap over five seconds, an invalid sample, a resource-set change, or
+a switch between rate and cumulative reporting breaks smoothing continuity.
+The next valid rate initializes the smoother. Legacy reports with
+`sample_seq = 0` retain Coordinator-side counter differencing and require a
+fresh cumulative baseline after a reset or reporting-mode change. Node removal
+discards that node's observation state.
 
 | Timing | Current value | Role |
 | --- | --- | --- |
 | Capture heartbeat cadence | 500 ms | Existing heartbeat throttle; execution and transport can delay actual arrival. |
-| Full local component aggregation | At least 1 s between collections | Heartbeat-driven cache refresh for a stable resource set; extra sends reuse totals. |
-| Minimum accepted counter interval | 1 s | Extra witness/drain heartbeats do not replace a useful rate window with tiny deltas. |
-| Coordinator node-sample freshness | 5 s | Reject stale baselines and cluster views. |
+| Full local component aggregation | At least 1 s between collections | Heartbeat-driven refresh; extra sends reuse cached rates and sample ID. |
+| Maximum local rate window | 5 s | Longer sampling gaps establish a new baseline. |
+| Coordinator node-sample freshness | 5 s | A stale node makes the published view incomplete. |
 | Local node-view freshness | 5 s | A Maintainer stops resource-aware balancing when responses stop arriving. |
-| Complete dispatcher traffic period | 10 s | Shared `DispatcherTrafficSampleInterval` constant. |
+| Complete dispatcher traffic period | 10 s | Shared dispatcher reporting timescale. |
 | Dispatcher traffic freshness | 20 s | Allows the next complete heartbeat to refresh a live dispatcher. |
 | Configured balance interval `T` | 15 s by default | Existing `check-balance-interval`. |
 | Requested balance wakeup | `T + U(0, T/2)` | Staggers independent Maintainers. |
 | Post-traffic-move observation | `max(T, 30 s)` | Shared by normal and redo modes. |
 
+The Coordinator publishes only dimensions supported by every member of `P`.
+Missing metrics are unsupported, not observed zeros. The local tracker also
+rejects malformed rates, duplicate nodes/resources, missing eligible nodes,
+inconsistent vectors, and stale views.
+
+### Burst response
+
+At one new sample per second, `alpha` is about 9.52%. The ten-second constant
+is a response timescale: after ten seconds of sustained change, EWMA traverses
+about 63% of the difference. It is not a ten-second qualification period.
+
+Starting from a stable 10 MB/s, compare a five-second burst at 100 MB/s followed
+by 10 MB/s with a sustained rate of 100 MB/s:
+
+| Time | Five-second burst: smoothed MB/s | Sustained load: smoothed MB/s |
+| --- | ---: | ---: |
+| Before the change | 10.0 | 10.0 |
+| 5 s | 45.4 | 45.4 |
+| 15 s | 23.0 | 79.9 |
+| 25 s | 14.8 | 92.6 |
+
+Smoothing attenuates short bursts but does not guarantee they are ignored.
+There is no pre-move sustained-overload check. A burst or its decaying residual
+can still satisfy the migration conditions, and the first valid rate has no
+prior smoothed value to damp it. Dispatcher traffic uses an independent report
+window, which need not align with node sampling.
+
 The checker controller executes its checker schedulers together and uses the
-earliest requested wakeup. Another checker can therefore cause an earlier
-invocation. Jitter is a scheduling request, not a hard execution-rate limit;
-the in-flight check and observation deadline enforce migration pacing.
-
-A counter decrease, resource-set change, or stale baseline invalidates the
-sample and requires a new baseline before rates become available. Out-of-order
-or replayed heartbeat sequences cannot replace a newer observation. Node
-removal discards the baseline, and a new process must establish its own sample.
-
-The Coordinator publishes only resource dimensions supported by every member
-of `P`. Missing metrics are unsupported, not observed zeros. The local tracker
-also rejects malformed rates, duplicate nodes/resources, missing eligible
-nodes, inconsistent vectors, and stale views.
+earliest requested wakeup. Another checker can cause an earlier invocation.
+Jitter is therefore a scheduling request, not a hard execution-rate limit.
+The in-flight check and post-move observation deadline pace later migrations;
+they do not prevent the first burst-triggered move.
 
 ## 5. Local scheduling decisions
 
@@ -376,13 +423,40 @@ globally serialized by this state. Split-group balancing is also separate;
 default-group split checks run before the shared move-state check. The existing `balance-move-batch-size`
 defaults to 1,024 and covers split and move work for a default-group invocation.
 
+### Decision example
+
+A changefeed has three whole-table dispatchers on each of A, B, and C. A's sink
+load was 10 MB/s, then its next five one-second samples each report 100 MB/s.
+With one new report received per second, its smoothed load becomes
+`10 * exp(-5/10) + 100 * (1 - exp(-5/10)) = 45.4 MB/s`.
+Assume the following fresh view and no active operation or observation delay:
+
+| Node | Dispatcher count | Sink MB/s | EventStore write MB/s | EventStore read MB/s |
+| --- | ---: | ---: | ---: | ---: |
+| A | 3 | 45.4 | 50 | 60 |
+| B | 3 | 20 | 160 | 40 |
+| C | 3 | 10 | 30 | 10 |
+
+All resource columns are smoothed rates. The sink mean is about 25.1 MB/s,
+so A exceeds the 30.2 MB/s source threshold. For an A dispatcher with `q = 20`,
+both B and C pass the sink pairwise guard. B fails the write constraint because
+160 exceeds both `1.2 * 80 = 96` and A's 50. C remains eligible, so the Maintainer
+can create A → C without Coordinator approval.
+
+Successful execution produces counts `2 / 3 / 4`. Subsequent samples, rather
+than an immediate edit to the shared view, report the actual resource effect.
+If no traffic move were admitted in the original `3 / 3 / 3` placement, there
+would be no count deficit to fill. After traffic subsides, a later count move
+is possible only after pacing permits it and the per-move resource guards pass;
+the policy does not specifically restore the old placement.
+
 ## 6. Concurrency and failure boundaries
 
 | State | Access discipline |
 | --- | --- |
 | Component shard counters | Atomic increments and loads; iterator accumulation stays in its scan goroutine. |
 | `NodeStats` registry, collection baselines, totals, and cache | Protected by a node mutex; wire snapshots own their protobuf objects. Retirement requires writers to have stopped first. |
-| Coordinator baselines and rates | Owned by its single event-handling goroutine. |
+| Coordinator samples, legacy baselines, and smoothed rates | Owned by its single event-handling goroutine. |
 | Local node resource view | `Replace` constructs fresh maps and publishes them with status/timestamp under `RWMutex`; returned snapshots are immutable by contract. |
 | Migration projection | Clones both the node map and each resource map before updates. |
 | Dispatcher node binding and retained traffic | Protected by `nodeIDMutex`; status pointers are published atomically. |
@@ -409,11 +483,15 @@ placement improves total load.
 ## 7. Compatibility and extension
 
 Resource information is advisory and does not change the existing write-lease
-protocol version. Keep its legacy scalar fields and protobuf field numbers.
+protocol version. Keep legacy scalar fields and existing protobuf field
+numbers. A new capture reports window rates with nonzero `sample_seq` while
+also populating cumulative compatibility counters. An old Coordinator ignores
+`sample_seq` and derives rates from those counters.
 
 | Peer combination | Behavior |
 | --- | --- |
-| New peers | Exchange resource vectors and use all common dimensions. |
+| New peers | Exchange window-rate samples, deduplicate by `sample_seq`, and use all common dimensions. |
+| Cumulative-vector capture with a new Coordinator | Derive rates from cumulative counters when `sample_seq = 0`. |
 | Sink-only capture with a new Coordinator | Accept its scalar counter and distribute the common sink dimension. |
 | Capture without node-load reporting | The cluster resource view is unsupported; count balancing remains available. |
 | New capture with a sink-only Coordinator | Read scalar sink rates; EventStore dimensions remain unsupported. |
@@ -434,11 +512,13 @@ To add another cumulative traffic resource:
 3. Instrument a defined measurement boundary, checking buffer ownership and
    failure semantics before choosing when to increment a recorder. Retire the
    component counter only after its writers stop.
-4. Reuse generic Coordinator rate sampling and common-dimension publication.
+4. Reuse node window-rate calculation, Coordinator smoothing, and
+   common-dimension publication.
 5. Verify destination screening, resets, stale data, mixed peers, and resource
    ownership with focused tests.
 
-The current wire sampling semantics describe cumulative bytes and byte rates.
+The current sampling contract describes byte deltas converted to rates,
+with cumulative bytes retained for compatibility.
 CPU, memory, capacities, or gauges need an explicit sampling/normalization
 contract before being added. A resource that should actively initiate moves
 also needs a cost model for the work being moved; registering a new counter
@@ -460,122 +540,31 @@ broadcasting a cluster-wide view or scanning an imbalanced large changefeed.
 
 ## 8. Validation and observed results
 
-### Committed regression coverage
+The validation contracts follow the ownership boundaries described above:
 
-Source and test paths below refer to the implementation snapshot in this
-document. The following existing tests cover the main contracts:
-
-| Contract | Test location / example |
+| Contract | Coverage |
 | --- | --- |
-| Capture isolation, cache cadence, retirement, precision, and concurrent collection | `pkg/scheduler/resource/stats_test.go`: `TestNodeStatsLifecycleAndSampling`, `TestNodeStatsIntegerPrecision`, `TestNodeStatsConcurrentCollection` |
-| Normal/redo dispatchers share the component sink counter without consuming individual samples | `downstreamadapter/dispatcher/table_progress_test.go`: `TestDispatcherModesShareComponentResourceCounter`, `TestResourceCountersPreserveDispatcherSamples` |
-| Iterator batching and final remainder accounting | `logservice/eventstore/event_store_test.go`: `TestEventStoreReadLoadBatchAndClose`, `TestEventStoreCompressionAndIterDecodeBufferReuse` |
-| Nine whole tables with initially concentrated hotspots | `maintainer/scheduler/balance_test.go`: `TestBalanceSchedulerBalancesWholeTableTraffic` |
-| Other changefeeds affect node totals | `TestBalanceSchedulerUsesNodeTotalsAcrossChangefeeds` |
-| Busy EventStore destinations are screened | `TestBalanceSchedulerAvoidsBusyEventStoreTargets` |
-| Rejected empty node does not hide another target | `TestCountBalanceSkipsRejectedEmptyNode`; `pkg/scheduler/scheduler_test.go` |
-| Large batch bytes survive Pebble ownership transfer | `logservice/eventstore/event_store_test.go`: `TestEventStoreLargeBatchWriteLoad` |
-| Normal and redo share pacing | `maintainer/scheduler_test.go`: `TestScheduleControllerSharesTrafficMoveLimit` |
-| Observation starts after completion | `TestTrafficBalanceObservationStartsAfterCompletion` |
-| Counter windows, mixed versions, and reset | `coordinator/node_load_test.go` |
-| Snapshot ownership and dispatcher sample expiry | `maintainer/replica/node_load_test.go`; `maintainer/scheduler/resource_load_test.go` |
-| Legacy scalars and future resource dimensions | `pkg/scheduler/resource/load_test.go` |
+| Node collection | Capture isolation, one-second caching, actual sampling intervals, stale-window baselines, retirement, precision, and concurrent updates. |
+| Rate reporting | Serialization, valid and invalid rate vectors, sample deduplication, sequence gaps, idle decay, and smoothing reset. |
+| Mixed versions | Legacy cumulative vectors and scalar counters, modern rates, common-dimension publication, and reporting-mode transitions. |
+| Migration decisions | Whole-table hotspots, other changefeeds' node load, busy EventStore targets, alternative count-balancing candidates, and accepted-move projection. |
+| Pacing and concurrency | Shared normal/redo state, observation after operation completion, immutable snapshots, and dispatcher binding changes. |
 
-For a focused run on a checkout containing the implementation, the repository
-test target enables failpoints and uses race detection plus `intest`:
+The window-rate implementation passed 160 focused tests and 589 tests across
+the scheduling and producer packages with race detection, `intest`, and
+failpoints; these runs overlap in the resource package. Protobuf regeneration
+and a main-binary build also completed. These are implementation validation
+results, not checks rerun for this documentation edit.
 
-```bash
-make unit_test_pkg PKG='./pkg/scheduler/... ./coordinator/... ./maintainer/... ./downstreamadapter/dispatcher ./downstreamadapter/dispatchermanager ./logservice/eventstore ./server'
-```
-
-See [the validation guide](../agents/validation.md) for the repository test
-commands. The recorded totals below describe particular runs, not a fixed
-expected test count for this command.
-
-### Collection validation and microbenchmarks
-
-The final collection simplification was checked with
-`make unit_test_pkg PKG='./pkg/scheduler/resource ./downstreamadapter/dispatcher' P=2`:
-82 tests passed with race detection, `intest`, and failpoints; incremental lint
-reported zero issues. The Go source tree of that validated working copy matches
-`d92790ab6`; the run preceded the commit. Earlier collection-refactor runs
-covered the broader component set, EventStore regression cases, and a
-successful `make cdc` build.
-These are recorded implementation runs; this documentation update did not
-rerun them or a live replication workload.
-
-A recorded collection microbenchmark on Linux/amd64, Intel Xeon Gold 6240,
-used `GOMAXPROCS=8`, a 300 ms benchmark duration, and three repetitions:
-
-| Operation | Recorded range |
-| --- | --- |
-| Shared atomic update, comparison baseline | 18.8-21.9 ns/op |
-| Component-shard update | 0.98-0.99 ns/op |
-| Cached node snapshot | 147-179 ns/op |
-| Full collection of 1,000 component counters | 193-203 microseconds/collection |
-
-These measurements were collected during the refactor, before its final
-simplification, and have not been repeated at the documented commit. They
-measure synthetic accounting cost and parallel throughput, not end-to-end CDC
-performance or a guarantee for other CPUs and writer counts. Reproduce with:
-
-```bash
-GOMAXPROCS=8 go test ./pkg/scheduler/resource -run '^$' \
-  -bench 'Benchmark(ResourceRecord|NodeStatsSnapshot)$' \
-  -benchmem -benchtime=300ms -count=3
-```
-
-### Historical real-chain and protocol validation
-
-A real-chain run of the multi-resource implementation at `8a71717eb` used one
-PD, one TiKV, one TiDB, three independent TiCDC processes, and MySQL 8.0.46 on
-one physical host. It retained default scheduling settings, disabled table
-splitting, used a non-failpoint runtime, and did not manually migrate tables.
-
-The workload had nine tables with 4,096 rows each and 1 KiB payloads, using
-50-row UPDATE transactions. After natural count balance, three tables on one
-capture became hot. The offered per-table rate was 1,000 row updates/s for
-180 seconds, then 3,000 for another 420 seconds.
-
-| Observation | Recorded result |
-| --- | --- |
-| Committed row updates | 4,310,450 over 600 seconds |
-| Hot placement reached `1 / 1 / 1` | About 62 seconds |
-| Dispatcher counts returned to `3 / 3 / 3` | About 112 seconds |
-| Observed migrations | Two hot-table moves and two cold-table moves |
-| Hot returns to the original node | Zero during this run |
-| Final correctness | All nine tables matched by full ordered-row SHA-256 and additional count/sequence checks. |
-
-The later review corrections in `09c351f60` were checked with regression tests.
-A subsequent validation of that snapshot passed 857 tests with race detection,
-`intest`, and failpoints. That count includes two additional concurrency probes
-in an isolated copy, not extra tests committed to the repository. The probes
-covered concurrent snapshot publication/private projections and concurrent
-dispatcher binding/traffic updates.
-
-Twenty-seven protocol assertions used regenerated codecs from `9d8506167`
-(sink-only load reporting), `b7e1a7058` (before node-load fields), and
-`09c351f60`. They checked both request/response directions, scalar compatibility,
-lease/witness metadata, missing load fields, and unknown resource dimensions.
-The namespace was changed only to load historical and current codecs in the
-same test process.
-
-The ten-minute real-chain run predates those review corrections and was not
-repeated on `09c351f60`. The runs establish the stated scheduling and correctness
-cases; they do not establish multi-host capacity, live mixed-version rolling
-upgrade safety, fault recovery, or convergence under arbitrary concurrent load.
-The real-chain run also predates `NodeStats`; no equivalent live run was
-recorded for the component-shard implementation described here.
-
-Useful additional acceptance scenarios are two changefeeds with one indivisible
-hot table each initially colocated, independently busy EventStore nodes, and
-node/Coordinator churn while snapshots are stale. Record actual placement and
-committed source work, stop writers, drain replication, and compare complete
-rows rather than relying only on metric slopes or final dispatcher counts.
+The earlier whole-table real-chain workload predates the current collection
+and wire-rate implementation. It demonstrates the original hotspot scenario,
+but does not validate this implementation under live mixed-version upgrades,
+node churn, or arbitrary concurrent load. Those remain separate acceptance
+scenarios, not guarantees of the algorithm.
 
 ## 9. Source navigation
 
-Inspect these paths at `d92790ab6` using `git show <revision>:<path>`:
+The implementation is organized along the following ownership boundaries:
 
 | Area | Source |
 | --- | --- |
