@@ -336,20 +336,26 @@ node is sink-overloaded when:
 L[source, sink] > 1.2 * A[sink]
 ```
 
-The Maintainer shuffles its own default-group dispatchers. For a working
-dispatcher with a fresh rate `q > 1` on an overloaded source, a target must:
+The Maintainer examines its own default-group dispatchers and candidate
+destinations once. For a working dispatcher with a fresh rate `q > 1` on an
+overloaded source, a target must:
 
 1. Be an eligible node other than the source.
 2. Have sink traffic below `A[sink]`.
 3. Satisfy `0 < q < 0.9 * (L[source,sink] - L[target,sink])`.
 4. Pass every other available resource constraint.
 
-For each non-sink resource `r`, reject the target if both conditions hold:
+For each non-sink byte-rate resource `r`, reject the target if all conditions hold:
 
 ```text
+L[target,r] > 1 byte/s
 L[target,r] > 1.2 * A[r]
 L[target,r] > L[source,r]
 ```
+
+The absolute floor prevents a decaying EWMA residual from indefinitely blocking
+moves when all current work has stopped. Rates remain unchanged in the shared
+view; the floor applies only to destination screening.
 
 This prevents a sink-idle node from appearing attractive while already serving
 more EventStore traffic than the source. It still permits moving toward a node
@@ -361,17 +367,45 @@ can move from a 3,000-unit source to an idle target. A sole 1,000-unit hot
 dispatcher cannot move from a 1,000-unit source to an idle target merely to
 exchange which node is busy.
 
-Targets are chosen uniformly among eligible candidates using reservoir
-sampling. The Maintainer admits at most one traffic-initiated move, records
-its operator controller in shared pacing state, and ends that traffic round.
-It does not wait for Coordinator approval.
+For each admissible dispatcher/target pair, calculate its fractional projected
+gap reduction:
+
+- `gap = L[source,sink] - L[target,sink]`
+- `improvement = (gap - abs(gap - 2*q)) / gap`
+
+Choose candidates in descending preference tiers:
+
+| Tier | Minimum projected gap reduction | Used when |
+| --- | --- | --- |
+| First | 20% | At least one pair meets 20%. |
+| Second | 10% | No pair meets 20%, but at least one meets 10%. |
+| Third | 1% | Neither stricter tier has a candidate, but at least one pair meets 1%. |
+
+Each pair is assigned to its strictest matching tier. During one scan,
+reservoir sampling retains one uniformly random pair per tier. After scanning,
+the Maintainer selects the strictest nonempty tier and attempts operator
+admission for its sampled pair. Only three candidates are stored; relaxing the
+threshold does not rescan dispatchers or destinations. Every tier retains all
+resource constraints, including the absolute EventStore noise floor.
+
+For a 100 MB/s gap, tasks with rates 40 MB/s, 6 MB/s, and 2 MB/s reduce the
+projected gap by 80%, 12%, and 4%, respectively. They belong to the first,
+second, and third tiers. If all three are present, the first tier wins; 2 MB/s
+can be selected when neither stricter tier has a candidate. A 2 B/s task is
+below every tier and cannot consume a traffic move or observation window.
+
+If every pair is below 1%, no traffic move is admitted. Failed operator
+admission also starts no traffic cooldown. A successful admission records the
+operator controller in shared pacing state and ends the traffic round; there
+is no Coordinator approval request.
 
 ### Count balancing and projection
 
 If no traffic move is admitted, count balancing can fill count-underloaded
 nodes toward the floor of the average dispatcher count, within the remaining
-batch budget. With a usable resource view, each attempted move follows these
-guards:
+batch budget. With a usable resource view, both endpoints must have resource
+records in the local view; replicas left on a departed capture are rejected
+before operator admission. Each attempted move also follows these guards:
 
 1. Reject a missing traffic sample (`TrafficRate == 0`). Convert the complete
    idle sentinel (`TrafficRate == 1`) into projected cost `q = 0`.
@@ -383,15 +417,19 @@ guards:
 4. Admit the operator before applying any projection.
 
 Count moves do not require a source above `1.2 * A[sink]` or a target below
-`A[sink]`. Those are traffic-initiated selection conditions. Resource-aware
+`A[sink]`. The improvement tiers apply only to traffic-initiated moves;
+count moves retain the original pairwise improvement guard. Resource-aware
 count moves still require a count deficit at the target and a surplus at the
 source; legacy unsupported-view count moves retain their existing behavior.
 
 A rejected pair does not end the round. The search checks other destinations,
 dispatchers, and sources. It ends when no pair is accepted or the move budget
-is exhausted. The candidate scans are finite; after each success, counts and
-candidate lists advance. The search has no fixed wall-clock budget and can
-still be expensive for a large imbalanced changefeed with many rejected pairs.
+is exhausted. Each source keeps its task cursor across successful moves and
+heap updates. A task rejected by every destination is deferred until the next
+balance invocation, so it incurs at most one attempt per destination in this
+round. Every attempted move still runs the admission callback against current
+projections. The search has no fixed wall-clock budget; a full scan can still
+be expensive for a large imbalanced changefeed with many rejected pairs.
 
 Before admission, the callback captures the origin node ID. The same origin is
 used for `canMove` and the accepted move's projection, even if operator status
@@ -537,6 +575,10 @@ distribution volume across all nodes per reporting round. Local checks copy
 `O(N * R)` resource state, while dispatcher scans remain local to a changefeed.
 This avoids central dispatcher-level planning but does not remove the cost of
 broadcasting a cluster-wide view or scanning an imbalanced large changefeed.
+Tiered traffic selection evaluates up to `D * N` pairs for `D` local dispatchers,
+with `O(R)` resource checks and at most three tier comparisons per pair. It
+performs one full candidate scan, rather than exiting on the first admitted
+pair, and uses constant extra candidate state instead of rescanning per tier.
 
 ## 8. Validation and observed results
 
