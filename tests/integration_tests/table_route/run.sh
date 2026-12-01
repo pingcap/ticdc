@@ -605,14 +605,14 @@ function run_kafka() {
 		else
 			cdc_cli_changefeed create -c "table-route-${topic_case}" --sink-uri="$sink_uri" --config="$changefeed_config"
 		fi
-		local consumer_uri="$sink_uri"
+		local consumer_args=()
 		if [ "$schema_registry" != "" ]; then
-			consumer_uri="${consumer_uri}&schema-registry=$(printf '%s' "$schema_registry" | jq -sRr @uri)"
+			consumer_args+=(--schema-registry-uri "$schema_registry")
 		fi
 		if [[ "$protocol_case" == simple_* ]]; then
-			consumer_uri="${consumer_uri}&upstream-tidb-dsn=$(printf '%s' "root@tcp(${UP_TIDB_HOST}:${UP_TIDB_PORT})/?" | jq -sRr @uri)"
+			consumer_args+=(--upstream-tidb-dsn "root@tcp(${UP_TIDB_HOST}:${UP_TIDB_PORT})/?")
 		fi
-		run_consumer "$work_dir" "$consumer_uri" "$changefeed_config" "_$protocol_case"
+		run_consumer "$work_dir" "$sink_uri" "$changefeed_config" "_$protocol_case" "${consumer_args[@]}"
 	done
 
 	run_sql_file "$CUR/data/test.sql" "$UP_TIDB_HOST" "$UP_TIDB_PORT"

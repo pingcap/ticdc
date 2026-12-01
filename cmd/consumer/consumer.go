@@ -67,7 +67,7 @@ func newConsumer(ctx context.Context, options *options) *consumer {
 	config.StoreGlobalServerConfig(serverCfg)
 
 	upstreamURI := parseRequiredURI(options.upstreamURI)
-	applyLegacyFlags(upstreamURI, options)
+	applyUpstreamURIOptions(upstreamURI, options)
 	sourceType := source.TypeOf(upstreamURI)
 	consumerID := options.consumerID
 	if strings.TrimSpace(consumerID) == "" {
@@ -78,7 +78,7 @@ func newConsumer(ctx context.Context, options *options) *consumer {
 	}
 
 	replicaConfig := loadReplicaConfig(options.configFile, upstreamURI, options)
-	codecConfig := newCodecConfig(upstreamURI, replicaConfig)
+	codecConfig := newCodecConfig(upstreamURI, replicaConfig, options.schemaRegistryURI)
 	codecConfig.TimeZone = tz
 	logConsumerConfig(sourceType, consumerID, upstreamURI, options.downstreamURI, replicaConfig, codecConfig)
 
@@ -96,10 +96,11 @@ func newConsumer(ctx context.Context, options *options) *consumer {
 	}
 
 	decoder := decode.NewGroup(ctx, decode.Options{
-		CodecConfig:   codecConfig,
-		ReplicaConfig: replicaConfig,
-		UpstreamURI:   upstreamURI,
-		Validator:     validator,
+		CodecConfig:     codecConfig,
+		ReplicaConfig:   replicaConfig,
+		UpstreamURI:     upstreamURI,
+		UpstreamTiDBDSN: options.upstreamTiDBDSN,
+		Validator:       validator,
 	})
 
 	c := &consumer{
@@ -149,16 +150,17 @@ func (c *consumer) readSource(ctx context.Context) error {
 	}
 }
 
-func applyLegacyFlags(upstreamURI *url.URL, opts *options) {
-	legacyParams := []struct {
+func applyUpstreamURIOptions(upstreamURI *url.URL, opts *options) {
+	uriParams := []struct {
 		key   string
 		value string
 	}{
-		{"schema-registry", opts.schemaRegistryURI},
-		{"upstream-tidb-dsn", opts.upstreamTiDBDSN},
+		// Kafka and Pulsar TLS transport credentials.
 		{"ca", opts.ca},
 		{"cert", opts.cert},
 		{"key", opts.key},
+
+		// Pulsar mTLS and OAuth2 client authentication.
 		{"auth-tls-certificate-path", opts.authTLSCertificatePath},
 		{"auth-tls-private-key-path", opts.authTLSPrivateKeyPath},
 		{"oauth2-private-key", opts.oauth2PrivateKey},
@@ -170,7 +172,7 @@ func applyLegacyFlags(upstreamURI *url.URL, opts *options) {
 
 	query := upstreamURI.Query()
 	changed := false
-	for _, param := range legacyParams {
+	for _, param := range uriParams {
 		if param.value != "" && query.Get(param.key) == "" {
 			query.Set(param.key, param.value)
 			changed = true

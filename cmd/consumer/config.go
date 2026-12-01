@@ -123,7 +123,7 @@ func loadReplicaConfig(configFile string, upstreamURI *url.URL, opts *options) *
 
 // newCodecConfig builds the decoder config. loadReplicaConfig has already
 // applied the sink URI parameters, including protocol, to replicaConfig.Sink.
-func newCodecConfig(upstreamURI *url.URL, replicaConfig *config.ReplicaConfig) *common.Config {
+func newCodecConfig(upstreamURI *url.URL, replicaConfig *config.ReplicaConfig, schemaRegistryURI string) *common.Config {
 	protocol, err := config.ParseSinkProtocolFromString(util.GetOrZero(replicaConfig.Sink.Protocol))
 	if err != nil {
 		log.Panic("consumer protocol is invalid", zap.Error(err))
@@ -131,6 +131,9 @@ func newCodecConfig(upstreamURI *url.URL, replicaConfig *config.ReplicaConfig) *
 	codecConfig := common.NewConfig(protocol)
 	if err := codecConfig.Apply(upstreamURI, replicaConfig.Sink); err != nil {
 		log.Panic("consumer codec configuration is invalid", zap.Error(err))
+	}
+	if schemaRegistryURI != "" {
+		codecConfig.AvroConfluentSchemaRegistry = schemaRegistryURI
 	}
 
 	if replicaConfig.Integrity != nil {
