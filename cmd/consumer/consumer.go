@@ -25,7 +25,9 @@ import (
 	"github.com/pingcap/ticdc/cmd/consumer/decode"
 	"github.com/pingcap/ticdc/cmd/consumer/source"
 	"github.com/pingcap/ticdc/cmd/consumer/writer"
+	"github.com/pingcap/ticdc/pkg/config"
 	"github.com/pingcap/ticdc/pkg/logger"
+	"github.com/pingcap/ticdc/pkg/util"
 	"github.com/pingcap/ticdc/pkg/version"
 	"go.uber.org/zap"
 	"golang.org/x/sync/errgroup"
@@ -52,6 +54,18 @@ func newConsumer(ctx context.Context, options *options) *consumer {
 
 	version.LogVersionInfo("consumer")
 
+	timezone := strings.TrimSpace(options.timezone)
+	if timezone == "" {
+		timezone = "System"
+	}
+	tz, err := util.GetTimezone(timezone)
+	if err != nil {
+		log.Panic("consumer timezone parsing failed", zap.String("tz", timezone), zap.Error(err))
+	}
+	serverCfg := config.GetGlobalServerConfig().Clone()
+	serverCfg.TZ = timezone
+	config.StoreGlobalServerConfig(serverCfg)
+
 	upstreamURI := parseRequiredURI(options.upstreamURI)
 	applyLegacyFlags(upstreamURI, options)
 	sourceType := source.TypeOf(upstreamURI)
@@ -63,8 +77,9 @@ func newConsumer(ctx context.Context, options *options) *consumer {
 		consumerID = "consumer_" + uuid.NewString()
 	}
 
-	replicaConfig := loadReplicaConfig(options.configFile, upstreamURI)
+	replicaConfig := loadReplicaConfig(options.configFile, upstreamURI, options)
 	codecConfig := newCodecConfig(upstreamURI, replicaConfig)
+	codecConfig.TimeZone = tz
 	logConsumerConfig(sourceType, consumerID, upstreamURI, options.downstreamURI, replicaConfig, codecConfig)
 
 	reader := source.Open(ctx, source.Options{
@@ -72,6 +87,7 @@ func newConsumer(ctx context.Context, options *options) *consumer {
 		ConsumerID:    consumerID,
 		ReplicaConfig: replicaConfig,
 		CodecConfig:   codecConfig,
+		FlushInterval: options.flushInterval,
 	})
 
 	var validator source.Validator
@@ -134,15 +150,31 @@ func (c *consumer) readSource(ctx context.Context) error {
 }
 
 func applyLegacyFlags(upstreamURI *url.URL, opts *options) {
+	legacyParams := []struct {
+		key   string
+		value string
+	}{
+		{"schema-registry", opts.schemaRegistryURI},
+		{"upstream-tidb-dsn", opts.upstreamTiDBDSN},
+		{"ca", opts.ca},
+		{"cert", opts.cert},
+		{"key", opts.key},
+		{"auth-tls-certificate-path", opts.authTLSCertificatePath},
+		{"auth-tls-private-key-path", opts.authTLSPrivateKeyPath},
+		{"oauth2-private-key", opts.oauth2PrivateKey},
+		{"oauth2-issuer-url", opts.oauth2IssuerURL},
+		{"oauth2-client-id", opts.oauth2ClientID},
+		{"oauth2-scope", opts.oauth2Scope},
+		{"oauth2-audience", opts.oauth2Audience},
+	}
+
 	query := upstreamURI.Query()
 	changed := false
-	if opts.schemaRegistryURI != "" && query.Get("schema-registry") == "" {
-		query.Set("schema-registry", opts.schemaRegistryURI)
-		changed = true
-	}
-	if opts.upstreamTiDBDSN != "" && query.Get("upstream-tidb-dsn") == "" {
-		query.Set("upstream-tidb-dsn", opts.upstreamTiDBDSN)
-		changed = true
+	for _, param := range legacyParams {
+		if param.value != "" && query.Get(param.key) == "" {
+			query.Set(param.key, param.value)
+			changed = true
+		}
 	}
 	if changed {
 		upstreamURI.RawQuery = query.Encode()

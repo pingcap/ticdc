@@ -98,7 +98,7 @@ func logConsumerConfig(
 	log.Info("consumer configuration", fields...)
 }
 
-func loadReplicaConfig(configFile string, upstreamURI *url.URL) *config.ReplicaConfig {
+func loadReplicaConfig(configFile string, upstreamURI *url.URL, opts *options) *config.ReplicaConfig {
 	replicaConfig := config.GetDefaultReplicaConfig()
 	if configFile != "" {
 		if err := cmdutil.StrictDecodeFile(configFile, "consumer", replicaConfig); err != nil {
@@ -108,6 +108,10 @@ func loadReplicaConfig(configFile string, upstreamURI *url.URL) *config.ReplicaC
 		if _, err := filter.VerifyTableRules(replicaConfig.Filter); err != nil {
 			log.Panic("consumer filter rules are invalid", zap.Error(err))
 		}
+	}
+
+	if opts.fileIndexWidthSet {
+		replicaConfig.Sink.FileIndexWidth = util.AddressOf(opts.fileIndexWidth)
 	}
 
 	if err := replicaConfig.ValidateAndAdjust(upstreamURI); err != nil {

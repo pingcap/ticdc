@@ -21,6 +21,7 @@ package source
 import (
 	"context"
 	"net/url"
+	"time"
 
 	"github.com/pingcap/log"
 	"github.com/pingcap/ticdc/pkg/cloudstorage"
@@ -119,6 +120,7 @@ type Options struct {
 	ConsumerID    string
 	ReplicaConfig *config.ReplicaConfig
 	CodecConfig   *common.Config
+	FlushInterval time.Duration
 }
 
 // Open builds the reader for the upstream URI.

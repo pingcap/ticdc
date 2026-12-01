@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/pingcap/log"
+	"github.com/pingcap/ticdc/pkg/config"
 	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/spf13/cobra"
 	"go.uber.org/zap"
@@ -32,16 +33,30 @@ import (
 const profileAddress = "127.0.0.1:6060"
 
 type options struct {
-	upstreamURI       string
-	downstreamURI     string
-	configFile        string
-	consumerID        string
-	logFile           string
-	logLevel          string
-	consumerGroupID   string
-	schemaRegistryURI string
-	upstreamTiDBDSN   string
-	enableProfiling   bool
+	upstreamURI            string
+	downstreamURI          string
+	configFile             string
+	consumerID             string
+	logFile                string
+	logLevel               string
+	consumerGroupID        string
+	schemaRegistryURI      string
+	upstreamTiDBDSN        string
+	timezone               string
+	ca                     string
+	cert                   string
+	key                    string
+	authTLSCertificatePath string
+	authTLSPrivateKeyPath  string
+	oauth2PrivateKey       string
+	oauth2IssuerURL        string
+	oauth2ClientID         string
+	oauth2Scope            string
+	oauth2Audience         string
+	flushInterval          time.Duration
+	fileIndexWidth         int
+	fileIndexWidthSet      bool
+	enableProfiling        bool
 }
 
 func main() {
@@ -74,6 +89,7 @@ func newCommand() *cobra.Command {
 		Args:          cobra.NoArgs,
 		RunE: func(command *cobra.Command, _ []string) error {
 			ctx := command.Context()
+			options.fileIndexWidthSet = command.Flags().Changed("file-index-width")
 			if options.enableProfiling {
 				server := &http.Server{
 					Addr:              profileAddress,
@@ -101,39 +117,27 @@ func newCommand() *cobra.Command {
 	flags.StringVar(&options.consumerID, "consumer-id", "",
 		"Kafka group ID or Pulsar subscription name (random if omitted)")
 	flags.StringVar(&options.logFile, "log-file", "cdc_consumer.log", "log file path")
-	flags.BoolVar(&options.enableProfiling, "enable-profiling", false, "enable pprof on "+profileAddress)
-
-	// Legacy CLI flags kept hidden so copied legacy consumer names work on older branches.
-	var ignored string
 	flags.StringVar(&options.logLevel, "log-level", "info", "log level")
+	flags.BoolVar(&options.enableProfiling, "enable-profiling", false, "enable pprof on "+profileAddress)
 	flags.StringVar(&options.consumerGroupID, "consumer-group-id", "", "legacy alias for --consumer-id")
-	flags.StringVar(&options.schemaRegistryURI, "schema-registry-uri", "", "legacy schema registry URI")
-	flags.StringVar(&options.upstreamTiDBDSN, "upstream-tidb-dsn", "", "legacy upstream TiDB DSN")
-	legacyStringFlags := []string{
-		"log-level",
-		"consumer-group-id",
-		"schema-registry-uri",
-		"upstream-tidb-dsn",
-		"tz",
-		"ca",
-		"cert",
-		"key",
-		"flush-interval",
-		"file-index-width",
-		"oauth2-private-key",
-		"oauth2-issuer-url",
-		"oauth2-client-id",
-		"oauth2-scope",
-		"oauth2-audience",
-		"auth-tls-certificate-path",
-		"auth-tls-private-key-path",
-	}
-	for _, name := range legacyStringFlags[4:] {
-		flags.StringVar(&ignored, name, "", "legacy compatibility flag (ignored)")
-	}
-	for _, name := range legacyStringFlags {
-		_ = flags.MarkHidden(name)
-	}
+	flags.StringVar(&options.schemaRegistryURI, "schema-registry-uri", "", "Avro schema registry URI")
+	flags.StringVar(&options.upstreamTiDBDSN, "upstream-tidb-dsn", "", "upstream TiDB DSN")
+	flags.StringVar(&options.timezone, "tz", "System", "consumer time zone")
+	flags.StringVar(&options.ca, "ca", "", "CA certificate path for Kafka/Pulsar TLS")
+	flags.StringVar(&options.cert, "cert", "", "client certificate path for Kafka/Pulsar TLS")
+	flags.StringVar(&options.key, "key", "", "client private key path for Kafka/Pulsar TLS")
+	flags.StringVar(&options.authTLSCertificatePath, "auth-tls-certificate-path", "",
+		"Pulsar mTLS authentication certificate path")
+	flags.StringVar(&options.authTLSPrivateKeyPath, "auth-tls-private-key-path", "",
+		"Pulsar mTLS authentication private key path")
+	flags.StringVar(&options.oauth2PrivateKey, "oauth2-private-key", "", "Pulsar OAuth2 private key path")
+	flags.StringVar(&options.oauth2IssuerURL, "oauth2-issuer-url", "", "Pulsar OAuth2 issuer URL")
+	flags.StringVar(&options.oauth2ClientID, "oauth2-client-id", "", "Pulsar OAuth2 client ID")
+	flags.StringVar(&options.oauth2Scope, "oauth2-scope", "", "Pulsar OAuth2 scope")
+	flags.StringVar(&options.oauth2Audience, "oauth2-audience", "", "Pulsar OAuth2 audience")
+	flags.DurationVar(&options.flushInterval, "flush-interval", 2*time.Second, "storage scan interval")
+	flags.IntVar(&options.fileIndexWidth, "file-index-width",
+		config.DefaultFileIndexWidth, "storage file index width")
 
 	return command
 }
