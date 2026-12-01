@@ -18,6 +18,7 @@ import (
 	"math"
 	"time"
 
+	"github.com/pingcap/failpoint"
 	"github.com/pingcap/log"
 	"github.com/pingcap/ticdc/downstreamadapter/dispatcher"
 	"github.com/pingcap/ticdc/downstreamadapter/eventcollector"
@@ -221,15 +222,19 @@ func (e *DispatcherManager) newRedoDispatchers(infos map[common.DispatcherID]dis
 			rd.Remove()
 			return newWritePathClosedError()
 		}
+		// Register progress and its generation before event delivery can report Working.
+		redoSeq := e.redoDispatcherMap.Set(rd.GetId(), rd)
+		rd.SetSeq(redoSeq)
 		if rd.IsTableTriggerDispatcher() {
 			e.SetTableTriggerRedoDispatcher(rd)
 		} else {
 			e.redoSchemaIDToDispatchers.Set(schemaIds[idx], id)
+			failpoint.Inject("beforeRegisterDispatcher", func() {
+				failpoint.Call("github.com/pingcap/ticdc/downstreamadapter/dispatchermanager/beforeRegisterDispatcher", rd)
+			})
 			appcontext.GetService[*eventcollector.EventCollector](appcontext.EventCollector).AddDispatcher(rd, e.redoQuota)
 		}
 
-		redoSeq := e.redoDispatcherMap.Set(rd.GetId(), rd)
-		rd.SetSeq(redoSeq)
 		e.writePathMu.Unlock()
 
 		if rd.IsTableTriggerDispatcher() {
