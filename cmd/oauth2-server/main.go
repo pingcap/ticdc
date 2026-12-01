@@ -26,6 +26,7 @@ import (
 	"github.com/go-oauth2/oauth2/v4/store"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/pingcap/log"
+	cerror "github.com/pingcap/ticdc/pkg/errors"
 	"github.com/spf13/cobra"
 	"go.uber.org/zap"
 )
@@ -101,6 +102,17 @@ func main() {
 	cmd := &cobra.Command{
 		Use: "oauth2 server",
 		Run: run,
+		PreRunE: func(_ *cobra.Command, _ []string) error {
+			switch {
+			case serverConfig.tokenSignSecret == "":
+				return cerror.ErrInvalidServerOption.GenWithStack("token-secret must not be empty")
+			case serverConfig.clientID == "":
+				return cerror.ErrInvalidServerOption.GenWithStack("client-id must not be empty")
+			case serverConfig.clientSecret == "":
+				return cerror.ErrInvalidServerOption.GenWithStack("client-secret must not be empty")
+			}
+			return nil
+		},
 	}
 	// Flags for the root command
 	cmd.Flags().StringVar(&serverConfig.tokenSignSecret, "token-secret",
