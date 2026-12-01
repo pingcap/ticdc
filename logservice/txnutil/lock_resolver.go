@@ -83,20 +83,49 @@ func physicalLockKey(info *kvrpcpb.LockInfo) []byte {
 	return info.GetKey()
 }
 
+type lockGroupKey struct {
+	txnID   uint64
+	primary string
+}
+
+type resolvedLockGroups struct {
+	// foldable groups ordinary non-pessimistic, non-shared-member prewrite
+	// locks with TTL > 0 and !IsTxnFile by (TxnID, Primary). Probing one
+	// representative avoids O(N) CheckTxnStatus RPCs for live transactions
+	// while still batch-resolving expired ones via client-go's resolved cache.
+	foldable map[lockGroupKey][]*txnkv.Lock
+	// unfolded keeps shared lock members, pessimistic locks, TTL == 0 locks,
+	// and txn-file locks grouped by TxnID so client-go sees every lock with
+	// its original protocol semantics.
+	unfolded map[uint64][]*txnkv.Lock
+}
+
+func isFoldableLock(lock *txnkv.Lock, sharedMember bool) bool {
+	return !sharedMember && !lock.IsPessimistic() && lock.TTL > 0 && !lock.IsTxnFile
+}
+
 // ResolveLocks returns a single TTL for its entire batch. Keep each
 // transaction's locks together so a live transaction cannot mask the outcome
 // for another one, and client-go can still batch its secondary-key rollbacks.
-func locksToResolve(infos []*kvrpcpb.LockInfo, dataOnly bool) map[uint64][]*txnkv.Lock {
-	byTxn := make(map[uint64][]*txnkv.Lock)
-	add := func(info *kvrpcpb.LockInfo) {
-		id := info.GetLockVersion()
-		byTxn[id] = append(byTxn[id], txnkv.NewLock(info))
+func locksToResolve(infos []*kvrpcpb.LockInfo, dataOnly bool) resolvedLockGroups {
+	groups := resolvedLockGroups{
+		foldable: make(map[lockGroupKey][]*txnkv.Lock),
+		unfolded: make(map[uint64][]*txnkv.Lock),
+	}
+	add := func(info *kvrpcpb.LockInfo, sharedMember bool) {
+		lock := txnkv.NewLock(info)
+		if isFoldableLock(lock, sharedMember) {
+			key := lockGroupKey{txnID: lock.TxnID, primary: string(lock.Primary)}
+			groups.foldable[key] = append(groups.foldable[key], lock)
+			return
+		}
+		groups.unfolded[lock.TxnID] = append(groups.unfolded[lock.TxnID], lock)
 	}
 	for _, info := range infos {
 		if members := info.GetSharedLockInfos(); len(members) > 0 {
 			if !dataOnly {
 				for _, member := range members {
-					add(member)
+					add(member, true)
 				}
 			}
 			continue
@@ -109,9 +138,9 @@ func locksToResolve(infos []*kvrpcpb.LockInfo, dataOnly bool) map[uint64][]*txnk
 				continue
 			}
 		}
-		add(info)
+		add(info, false)
 	}
-	return byTxn
+	return groups
 }
 
 func (r *resolver) resolve(ctx context.Context, keyspaceID uint32, regionID, maxVersion uint64, key []byte, dataOnly bool) (_ []byte, err error) {
@@ -175,23 +204,58 @@ func (r *resolver) resolve(ctx context.Context, keyspaceID uint32, regionID, max
 		}
 
 		resolveStart := time.Now()
-		byTxn := locksToResolve(infos, dataOnly)
-		for _, locks := range byTxn {
+		groups := locksToResolve(infos, dataOnly)
+		recordLocks := func(locks []*txnkv.Lock) {
 			totalLockCount += len(locks)
 			for _, lock := range locks[:min(len(locks), 5-len(sampleLocks))] {
 				sampleLocks = append(sampleLocks, fmt.Sprintf("key: %s, primary: %s, txnID: %d, ttl: %d",
 					util.RedactKey(lock.Key), util.RedactKey(lock.Primary), lock.TxnID, lock.TTL))
 			}
+		}
+		hasLiveLock := false
+		for _, locks := range groups.unfolded {
+			recordLocks(locks)
 			ttl, err := kvStorage.GetLockResolver().ResolveLocks(bo, 0, locks)
 			if err != nil {
 				return nil, errors.WrapError(errors.ErrUnexpected, err, "resolve scanned locks")
 			}
 			if ttl == 0 {
 				metricResolveLockResolvedCounter.Add(float64(len(locks)))
+			} else {
+				hasLiveLock = true
 			}
 		}
-		if len(byTxn) > 0 {
+		for _, group := range groups.foldable {
+			recordLocks(group)
+			ttl, err := kvStorage.GetLockResolver().ResolveLocks(bo, 0, group[:1])
+			if err != nil {
+				return nil, errors.WrapError(errors.ErrUnexpected, err, "resolve scanned locks")
+			}
+			if ttl > 0 {
+				hasLiveLock = true
+				continue
+			}
+			metricResolveLockResolvedCounter.Add(1)
+			if len(group) > 1 {
+				remTTL, err := kvStorage.GetLockResolver().ResolveLocks(bo, 0, group[1:])
+				if err != nil {
+					return nil, errors.WrapError(errors.ErrUnexpected, err, "resolve scanned locks")
+				}
+				if remTTL == 0 {
+					metricResolveLockResolvedCounter.Add(float64(len(group) - 1))
+				} else {
+					hasLiveLock = true
+				}
+			}
+		}
+		if len(groups.unfolded) > 0 || len(groups.foldable) > 0 {
 			metricResolveLockOperationDuration.Observe(time.Since(resolveStart).Seconds())
+		}
+		// Stop pagination once a live lock is encountered on this page: it
+		// already blocks progress on this region, so scanning further pages
+		// would only amplify RPCs against the same live workload.
+		if hasLiveLock {
+			return nil, nil
 		}
 		if nextKey == nil || dataOnly {
 			return nextKey, nil

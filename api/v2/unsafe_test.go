@@ -30,6 +30,7 @@ import (
 	"github.com/pingcap/kvproto/pkg/kvrpcpb"
 	appcontext "github.com/pingcap/ticdc/pkg/common/context"
 	"github.com/pingcap/ticdc/pkg/keyspace"
+	tidbkv "github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/testutils"
@@ -148,4 +149,42 @@ func TestUnsafeResolveLockCleansUpLockOnlyTransactions(t *testing.T) {
 	require.Equal(t, http.StatusOK, w.Code)
 	require.Equal(t, map[uint64]string{30: "s", 40: "s"}, rolledBack)
 	require.Empty(t, scan())
+}
+
+func TestUnsafeResolveLockPropagatesRequestContext(t *testing.T) {
+	var regionID uint64
+	store, err := mockstore.NewMockStore(
+		mockstore.WithClusterInspector(func(c testutils.Cluster) { _, _, regionID = mockstore.BootstrapWithSingleStore(c) }),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+
+	meta := &keyspacepb.KeyspaceMeta{Name: "test"}
+	manager := keyspace.NewMockManager(gomock.NewController(t))
+	manager.EXPECT().GetKeyspaceByID(gomock.Any(), meta.GetId()).DoAndReturn(
+		func(ctx context.Context, _ uint32) (*keyspacepb.KeyspaceMeta, error) {
+			require.ErrorIs(t, ctx.Err(), context.Canceled)
+			return meta, nil
+		},
+	)
+	manager.EXPECT().GetStorage(gomock.Any(), meta.Name).DoAndReturn(
+		func(ctx context.Context, _ string) (tidbkv.Storage, error) {
+			require.ErrorIs(t, ctx.Err(), context.Canceled)
+			return store, nil
+		},
+	)
+	previous, _ := appcontext.TryGetService[keyspace.Manager](appcontext.KeyspaceManager)
+	defer appcontext.SetService(appcontext.KeyspaceManager, previous)
+	appcontext.SetService[keyspace.Manager](appcontext.KeyspaceManager, manager)
+
+	reqCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	w := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(w)
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/api/v2/unsafe/resolve_lock",
+		strings.NewReader(fmt.Sprintf(`{"region_id":%d,"ts":100}`, regionID))).WithContext(reqCtx)
+	new(OpenAPIV2).ResolveLock(ctx)
+	require.Len(t, ctx.Errors, 1)
+	require.ErrorIs(t, ctx.Errors[0].Err, context.Canceled)
 }

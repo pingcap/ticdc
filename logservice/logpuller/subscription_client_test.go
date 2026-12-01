@@ -214,11 +214,12 @@ func (c *pagedLockClient) SendRequest(ctx context.Context, addr string, req *tik
 			return bytes.Compare(lock.Key, key)
 		})
 		page.Locks = page.Locks[i:min(i+int(scan.Limit), len(page.Locks))]
-		// MockTiKV also omits TTL, which means forced rollback to client-go.
+		// MockTiKV also omits LockTtl and LockType on ScanLock.
 		for _, lock := range page.Locks {
 			lock.LockTtl = 1
 			if lock.LockVersion == c.liveTS {
 				lock.LockTtl = 60000
+				lock.LockType = kvrpcpb.Op_Lock
 			}
 		}
 	}
@@ -257,12 +258,15 @@ func TestRepairYieldsLivePagesToOtherRegions(t *testing.T) {
 		}))
 		require.Empty(t, resp.Resp.(*kvrpcpb.PrewriteResponse).Errors)
 	}
-	var live []*kvrpcpb.Mutation
+	// Place 2,048 live non-data locks ahead of the expired Op_Put lock in
+	// regions[0] so ResolveDataLocks scans across multiple pages while yielding
+	// between turns to regions[1].
+	var nonData []*kvrpcpb.Mutation
 	for i := range 2048 {
-		live = append(live, &kvrpcpb.Mutation{Key: []byte(fmt.Sprintf("a%04d", i)), Op: kvrpcpb.Op_Put, Value: []byte("v")})
+		nonData = append(nonData, &kvrpcpb.Mutation{Key: []byte(fmt.Sprintf("a%04d", i)), Op: kvrpcpb.Op_Lock})
 	}
 	rpc.liveTS = liveTS
-	prewrite(regions[0], liveTS, 60000, live)
+	prewrite(regions[0], liveTS, 60000, nonData)
 	prewrite(regions[0], 10, 1, []*kvrpcpb.Mutation{{Key: []byte("b"), Op: kvrpcpb.Op_Put, Value: []byte("v")}})
 	prewrite(regions[1], 20, 1, []*kvrpcpb.Mutation{{Key: []byte("n"), Op: kvrpcpb.Op_Put, Value: []byte("v")}})
 
@@ -294,8 +298,8 @@ func TestRepairYieldsLivePagesToOtherRegions(t *testing.T) {
 		return testutil.ToFloat64(metricResolveLockSuccessCounter) == success+2
 	}, 5*time.Second, 10*time.Millisecond)
 	require.Equal(t, []string{"", "m", "a1023\x00", "a2047\x00"}, rpc.starts)
-	// Both expired primaries are gone and all live data locks remain.
-	want := []int{len(live), 0}
+	// Both expired primaries are gone and all non-data locks remain.
+	want := []int{len(nonData), 0}
 	for i, region := range regions {
 		resp := send(region, tikvrpc.NewRequest(tikvrpc.CmdScanLock, &kvrpcpb.ScanLockRequest{MaxVersion: liveTS, Limit: 3000}))
 		require.Len(t, resp.Resp.(*kvrpcpb.ScanLockResponse).Locks, want[i])

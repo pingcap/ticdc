@@ -14,7 +14,11 @@
 package txnutil
 
 import (
+	"bytes"
 	"context"
+	"fmt"
+	"math"
+	"slices"
 	"testing"
 	"time"
 
@@ -26,6 +30,7 @@ import (
 	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
+	"github.com/tikv/client-go/v2/oracle"
 	"github.com/tikv/client-go/v2/testutils"
 	"github.com/tikv/client-go/v2/tikv"
 	"github.com/tikv/client-go/v2/tikvrpc"
@@ -127,12 +132,367 @@ func TestProgressRepairScansPastSharedMetadata(t *testing.T) {
 
 func TestProgressRepairSelectsOnlyDataLocks(t *testing.T) {
 	infos := []*kvrpcpb.LockInfo{
-		{LockType: kvrpcpb.Op_PessimisticLock}, {LockType: kvrpcpb.Op_SharedPessimisticLock},
-		{LockType: kvrpcpb.Op_Lock}, {LockType: kvrpcpb.Op_SharedLock},
-		{LockType: kvrpcpb.Op_Put}, {LockType: kvrpcpb.Op_Del},
+		{LockType: kvrpcpb.Op_PessimisticLock, LockTtl: 10},
+		{LockType: kvrpcpb.Op_SharedPessimisticLock, LockTtl: 10},
+		{LockType: kvrpcpb.Op_Lock, LockTtl: 10},
+		{LockType: kvrpcpb.Op_SharedLock, LockTtl: 10},
+		{LockType: kvrpcpb.Op_Put, PrimaryLock: []byte("p"), LockTtl: 10},
+		{LockType: kvrpcpb.Op_Del, PrimaryLock: []byte("p"), LockTtl: 0},
 	}
-	locks := locksToResolve(infos, true)[0]
-	require.Len(t, locks, 2)
-	require.Equal(t, kvrpcpb.Op_Put, locks[0].LockType)
-	require.Equal(t, kvrpcpb.Op_Del, locks[1].LockType)
+	groups := locksToResolve(infos, true)
+	require.Len(t, groups.foldable, 1)
+	require.Len(t, groups.foldable[lockGroupKey{txnID: 0, primary: "p"}], 1)
+	require.Equal(t, kvrpcpb.Op_Put, groups.foldable[lockGroupKey{txnID: 0, primary: "p"}][0].LockType)
+	require.Len(t, groups.unfolded, 1)
+	require.Len(t, groups.unfolded[0], 1)
+	require.Equal(t, kvrpcpb.Op_Del, groups.unfolded[0][0].LockType)
+}
+
+func TestLocksToResolveConservativeIsolation(t *testing.T) {
+	infos := []*kvrpcpb.LockInfo{
+		// Same TxnID, different Primary -> separate foldable groups.
+		{Key: []byte("k1"), PrimaryLock: []byte("p1"), LockVersion: 100, LockType: kvrpcpb.Op_Put, LockTtl: 5000},
+		{Key: []byte("k2"), PrimaryLock: []byte("p1"), LockVersion: 100, LockType: kvrpcpb.Op_Del, LockTtl: 5000},
+		{Key: []byte("k3"), PrimaryLock: []byte("p2"), LockVersion: 100, LockType: kvrpcpb.Op_Put, LockTtl: 5000},
+		// TTL == 0 -> unfolded.
+		{Key: []byte("k4"), PrimaryLock: []byte("p1"), LockVersion: 100, LockType: kvrpcpb.Op_Put, LockTtl: 0},
+		// IsTxnFile == true -> unfolded.
+		{Key: []byte("k5"), PrimaryLock: []byte("p1"), LockVersion: 100, LockType: kvrpcpb.Op_Put, LockTtl: 5000, IsTxnFile: true},
+		// Pessimistic locks -> unfolded (in full Resolve).
+		{Key: []byte("k6"), PrimaryLock: []byte("p6"), LockVersion: 200, LockType: kvrpcpb.Op_PessimisticLock, LockTtl: 5000},
+		{Key: []byte("k7"), PrimaryLock: []byte("p7"), LockVersion: 201, LockType: kvrpcpb.Op_SharedPessimisticLock, LockTtl: 5000},
+		// Ordinary Op_Lock (non-shared-member) -> foldable in full Resolve, skipped in dataOnly.
+		{Key: []byte("k8"), PrimaryLock: []byte("p8"), LockVersion: 300, LockType: kvrpcpb.Op_Lock, LockTtl: 5000},
+		// Shared lock members -> unfolded in full Resolve, skipped in dataOnly.
+		{
+			Key:      []byte("s"),
+			LockType: kvrpcpb.Op_SharedLock,
+			SharedLockInfos: []*kvrpcpb.LockInfo{
+				{Key: []byte("s"), PrimaryLock: []byte("ps1"), LockVersion: 400, LockType: kvrpcpb.Op_Lock, LockTtl: 5000},
+				{Key: []byte("s"), PrimaryLock: []byte("ps2"), LockVersion: 401, LockType: kvrpcpb.Op_PessimisticLock, LockTtl: 5000},
+			},
+		},
+	}
+
+	full := locksToResolve(infos, false)
+	require.Len(t, full.foldable, 3)
+	require.Len(t, full.foldable[lockGroupKey{txnID: 100, primary: "p1"}], 2)
+	require.Len(t, full.foldable[lockGroupKey{txnID: 100, primary: "p2"}], 1)
+	require.Len(t, full.foldable[lockGroupKey{txnID: 300, primary: "p8"}], 1)
+
+	require.Len(t, full.unfolded[100], 2) // TTL==0 and IsTxnFile
+	require.Len(t, full.unfolded[200], 1) // Op_PessimisticLock
+	require.Len(t, full.unfolded[201], 1) // Op_SharedPessimisticLock
+	require.Len(t, full.unfolded[400], 1) // SharedLockInfos member (Op_Lock)
+	require.Len(t, full.unfolded[401], 1) // SharedLockInfos member (Op_PessimisticLock)
+
+	dataOnly := locksToResolve(infos, true)
+	require.Len(t, dataOnly.foldable, 2)
+	require.Len(t, dataOnly.foldable[lockGroupKey{txnID: 100, primary: "p1"}], 2)
+	require.Len(t, dataOnly.foldable[lockGroupKey{txnID: 100, primary: "p2"}], 1)
+	require.Len(t, dataOnly.unfolded, 1)
+	require.Len(t, dataOnly.unfolded[100], 2) // TTL==0 and IsTxnFile
+}
+
+// countingPagedLockClient paginates MockTiKV ScanLock responses at Limit and
+// records ScanLock and CheckTxnStatus RPCs sent by client-go's LockResolver.
+type countingPagedLockClient struct {
+	tikv.Client
+	liveTS    map[uint64]bool
+	scanCount int
+	checkReqs []*kvrpcpb.CheckTxnStatusRequest
+}
+
+func (c *countingPagedLockClient) SendRequest(ctx context.Context, addr string, req *tikvrpc.Request, timeout time.Duration) (*tikvrpc.Response, error) {
+	if req.Type == tikvrpc.CmdCheckTxnStatus {
+		c.checkReqs = append(c.checkReqs, req.CheckTxnStatus())
+	}
+	resp, err := c.Client.SendRequest(ctx, addr, req, timeout)
+	if err == nil && req.Type == tikvrpc.CmdScanLock {
+		c.scanCount++
+		scan := req.ScanLock()
+		page := resp.Resp.(*kvrpcpb.ScanLockResponse)
+		i, _ := slices.BinarySearchFunc(page.Locks, scan.StartKey, func(lock *kvrpcpb.LockInfo, key []byte) int {
+			return bytes.Compare(lock.Key, key)
+		})
+		end := len(page.Locks)
+		if scan.Limit > 0 {
+			end = min(i+int(scan.Limit), end)
+		}
+		page.Locks = page.Locks[i:end]
+		for _, lock := range page.Locks {
+			lock.LockTtl = 1
+			if c.liveTS[lock.LockVersion] {
+				lock.LockTtl = 60000
+			}
+		}
+	}
+	return resp, err
+}
+
+func setupMockLockResolverStore(t *testing.T, rpc *countingPagedLockClient) (tikv.Storage, uint64) {
+	t.Helper()
+	var regionID uint64
+	store, err := mockstore.NewMockStore(
+		mockstore.WithStoreType(mockstore.MockTiKV),
+		mockstore.WithClusterInspector(func(c testutils.Cluster) { _, _, regionID = mockstore.BootstrapWithSingleStore(c) }),
+		mockstore.WithClientHijacker(func(c tikv.Client) tikv.Client {
+			rpc.Client = c
+			return rpc
+		}),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+
+	manager := keyspace.NewMockManager(gomock.NewController(t))
+	manager.EXPECT().GetKeyspaceByID(gomock.Any(), uint32(1)).Return(&keyspacepb.KeyspaceMeta{Name: "test"}, nil).AnyTimes()
+	manager.EXPECT().GetStorage(gomock.Any(), "test").Return(store, nil).AnyTimes()
+	previous, _ := appcontext.TryGetService[keyspace.Manager](appcontext.KeyspaceManager)
+	t.Cleanup(func() { appcontext.SetService(appcontext.KeyspaceManager, previous) })
+	appcontext.SetService[keyspace.Manager](appcontext.KeyspaceManager, manager)
+	return store.(tikv.Storage), regionID
+}
+
+func prewriteMockLocks(t *testing.T, s tikv.Storage, regionID, ts, ttl uint64, mutations []*kvrpcpb.Mutation) {
+	t.Helper()
+	bo := tikv.NewGcResolveLockMaxBackoffer(context.Background())
+	loc, err := s.GetRegionCache().LocateRegionByID(bo, regionID)
+	require.NoError(t, err)
+	resp, err := s.SendReq(bo, tikvrpc.NewRequest(tikvrpc.CmdPrewrite, &kvrpcpb.PrewriteRequest{
+		Mutations: mutations, PrimaryLock: mutations[0].Key, StartVersion: ts, LockTtl: ttl,
+	}), loc.Region, tikv.ReadTimeoutMedium)
+	require.NoError(t, err)
+	require.Empty(t, resp.Resp.(*kvrpcpb.PrewriteResponse).Errors)
+}
+
+func scanAllMockLocks(t *testing.T, s tikv.Storage, regionID, maxVersion uint64) []*kvrpcpb.LockInfo {
+	t.Helper()
+	bo := tikv.NewGcResolveLockMaxBackoffer(context.Background())
+	loc, err := s.GetRegionCache().LocateRegionByID(bo, regionID)
+	require.NoError(t, err)
+	resp, err := s.SendReq(bo, tikvrpc.NewRequest(tikvrpc.CmdScanLock, &kvrpcpb.ScanLockRequest{
+		MaxVersion: maxVersion, Limit: 0,
+	}), loc.Region, tikv.ReadTimeoutMedium)
+	require.NoError(t, err)
+	return resp.Resp.(*kvrpcpb.ScanLockResponse).GetLocks()
+}
+
+func TestResolveLiveBulkTxnProbesOnceAndStopsAtFirstPage(t *testing.T) {
+	rpc := &countingPagedLockClient{liveTS: make(map[uint64]bool)}
+	s, regionID := setupMockLockResolverStore(t, rpc)
+	ctx := context.Background()
+
+	liveTS, err := s.CurrentTimestamp(oracle.GlobalTxnScope)
+	require.NoError(t, err)
+	rpc.liveTS[liveTS] = true
+
+	mutations := make([]*kvrpcpb.Mutation, 0, 2048)
+	for i := range 2048 {
+		mutations = append(mutations, &kvrpcpb.Mutation{
+			Key:   []byte(fmt.Sprintf("a%04d", i)),
+			Op:    kvrpcpb.Op_Put,
+			Value: []byte("v"),
+		})
+	}
+	prewriteMockLocks(t, s, regionID, liveTS, 60000, mutations)
+
+	resolvedBefore := testutil.ToFloat64(metricResolveLockResolvedCounter)
+	next, err := NewDataLockResolver().ResolveDataLocks(ctx, 1, regionID, liveTS, nil)
+	require.NoError(t, err)
+	require.Nil(t, next)
+	require.Equal(t, 1, rpc.scanCount)
+	require.Len(t, rpc.checkReqs, 1)
+	require.Equal(t, liveTS, rpc.checkReqs[0].LockTs)
+	require.Equal(t, resolvedBefore, testutil.ToFloat64(metricResolveLockResolvedCounter))
+
+	rpc.scanCount = 0
+	rpc.checkReqs = nil
+	err = NewLockerResolver().Resolve(ctx, 1, regionID, liveTS)
+	require.NoError(t, err)
+	require.Equal(t, 1, rpc.scanCount)
+	require.Len(t, rpc.checkReqs, 1)
+	require.Equal(t, liveTS, rpc.checkReqs[0].LockTs)
+	require.Equal(t, resolvedBefore, testutil.ToFloat64(metricResolveLockResolvedCounter))
+
+	require.Len(t, scanAllMockLocks(t, s, regionID, liveTS), 2048)
+}
+
+func TestResolveExpiredBulkTxnProbesOnceAndResolvesBatch(t *testing.T) {
+	rpc := &countingPagedLockClient{liveTS: make(map[uint64]bool)}
+	s, regionID := setupMockLockResolverStore(t, rpc)
+	ctx := context.Background()
+
+	const expiredCount = 128
+	mutations := make([]*kvrpcpb.Mutation, 0, expiredCount)
+	for i := range expiredCount {
+		mutations = append(mutations, &kvrpcpb.Mutation{
+			Key:   []byte(fmt.Sprintf("e%04d", i)),
+			Op:    kvrpcpb.Op_Put,
+			Value: []byte("v"),
+		})
+	}
+	prewriteMockLocks(t, s, regionID, 10, 1, mutations)
+
+	resolvedBefore := testutil.ToFloat64(metricResolveLockResolvedCounter)
+	next, err := NewDataLockResolver().ResolveDataLocks(ctx, 1, regionID, 100, nil)
+	require.NoError(t, err)
+	require.Nil(t, next)
+	require.Equal(t, 1, rpc.scanCount)
+	// Representative probe caches the rolled-back status; remaining locks reuse
+	// client-go's resolved cache without issuing extra CheckTxnStatus RPCs.
+	require.Len(t, rpc.checkReqs, 1)
+	require.Equal(t, uint64(10), rpc.checkReqs[0].LockTs)
+	require.Equal(t, resolvedBefore+expiredCount, testutil.ToFloat64(metricResolveLockResolvedCounter))
+	require.Empty(t, scanAllMockLocks(t, s, regionID, 100))
+}
+
+func TestResolveSamePageMixedLiveAndExpiredTxns(t *testing.T) {
+	for _, fullResolve := range []bool{false, true} {
+		name := "dataOnly"
+		if fullResolve {
+			name = "fullResolve"
+		}
+		t.Run(name, func(t *testing.T) {
+			rpc := &countingPagedLockClient{liveTS: make(map[uint64]bool)}
+			s, regionID := setupMockLockResolverStore(t, rpc)
+			ctx := context.Background()
+
+			liveTS, err := s.CurrentTimestamp(oracle.GlobalTxnScope)
+			require.NoError(t, err)
+			rpc.liveTS[liveTS] = true
+
+			// Page 1: 1,022 live locks + 2 expired locks = 1,024 locks (full page).
+			live := make([]*kvrpcpb.Mutation, 0, scanLockLimit-2)
+			for i := range scanLockLimit - 2 {
+				live = append(live, &kvrpcpb.Mutation{
+					Key:   []byte(fmt.Sprintf("a%04d", i)),
+					Op:    kvrpcpb.Op_Put,
+					Value: []byte("v"),
+				})
+			}
+			prewriteMockLocks(t, s, regionID, liveTS, 60000, live)
+			prewriteMockLocks(t, s, regionID, 10, 1, []*kvrpcpb.Mutation{
+				{Key: []byte("b0"), Op: kvrpcpb.Op_Put, Value: []byte("v")},
+				{Key: []byte("b1"), Op: kvrpcpb.Op_Put, Value: []byte("v")},
+			})
+			// Page 2: another expired lock that must not be scanned once page 1 hits a live lock.
+			prewriteMockLocks(t, s, regionID, 20, 1, []*kvrpcpb.Mutation{
+				{Key: []byte("c0"), Op: kvrpcpb.Op_Put, Value: []byte("v")},
+			})
+
+			resolvedBefore := testutil.ToFloat64(metricResolveLockResolvedCounter)
+			if fullResolve {
+				err = NewLockerResolver().Resolve(ctx, 1, regionID, liveTS)
+				require.NoError(t, err)
+			} else {
+				var next []byte
+				next, err = NewDataLockResolver().ResolveDataLocks(ctx, 1, regionID, liveTS, nil)
+				require.NoError(t, err)
+				require.Nil(t, next)
+			}
+
+			require.Equal(t, 1, rpc.scanCount)
+			require.Len(t, rpc.checkReqs, 2)
+			checkedTxns := map[uint64]int{}
+			for _, req := range rpc.checkReqs {
+				checkedTxns[req.LockTs]++
+			}
+			require.Equal(t, map[uint64]int{liveTS: 1, 10: 1}, checkedTxns)
+			require.Equal(t, resolvedBefore+2, testutil.ToFloat64(metricResolveLockResolvedCounter))
+
+			remaining := scanAllMockLocks(t, s, regionID, liveTS)
+			require.Len(t, remaining, len(live)+1)
+			for _, lock := range remaining {
+				require.NotEqual(t, uint64(10), lock.LockVersion)
+			}
+		})
+	}
+}
+
+func TestResolveDoesNotFoldDistinctPrimariesOrZeroTTL(t *testing.T) {
+	ctx := context.Background()
+	var regionID uint64
+	var checkReqs []*kvrpcpb.CheckTxnStatusRequest
+	var scanLocks []*kvrpcpb.LockInfo
+
+	store, err := mockstore.NewMockStore(
+		mockstore.WithStoreType(mockstore.MockTiKV),
+		mockstore.WithClusterInspector(func(c testutils.Cluster) { _, _, regionID = mockstore.BootstrapWithSingleStore(c) }),
+		mockstore.WithClientHijacker(func(c tikv.Client) tikv.Client {
+			return &hijackCheckClient{
+				Client: c,
+				onScan: func(*kvrpcpb.ScanLockRequest) []*kvrpcpb.LockInfo { return scanLocks },
+				onCheck: func(req *kvrpcpb.CheckTxnStatusRequest) {
+					checkReqs = append(checkReqs, req)
+				},
+			}
+		}),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	s := store.(tikv.Storage)
+
+	liveTS, err := s.CurrentTimestamp(oracle.GlobalTxnScope)
+	require.NoError(t, err)
+	// Prewrite two live primaries under the same liveTS so CheckTxnStatus sees live locks.
+	prewriteMockLocks(t, s, regionID, liveTS, 60000, []*kvrpcpb.Mutation{
+		{Key: []byte("p1"), Op: kvrpcpb.Op_Put, Value: []byte("v")},
+	})
+	prewriteMockLocks(t, s, regionID, liveTS, 60000, []*kvrpcpb.Mutation{
+		{Key: []byte("p2"), Op: kvrpcpb.Op_Put, Value: []byte("v")},
+	})
+
+	manager := keyspace.NewMockManager(gomock.NewController(t))
+	manager.EXPECT().GetKeyspaceByID(gomock.Any(), uint32(1)).Return(&keyspacepb.KeyspaceMeta{Name: "test"}, nil).AnyTimes()
+	manager.EXPECT().GetStorage(gomock.Any(), "test").Return(store, nil).AnyTimes()
+	previous, _ := appcontext.TryGetService[keyspace.Manager](appcontext.KeyspaceManager)
+	t.Cleanup(func() { appcontext.SetService(appcontext.KeyspaceManager, previous) })
+	appcontext.SetService[keyspace.Manager](appcontext.KeyspaceManager, manager)
+
+	// Two locks sharing TxnID but with distinct primaries must not be folded.
+	scanLocks = []*kvrpcpb.LockInfo{
+		{Key: []byte("k1"), PrimaryLock: []byte("p1"), LockVersion: liveTS, LockType: kvrpcpb.Op_Put, LockTtl: 60000},
+		{Key: []byte("k2"), PrimaryLock: []byte("p2"), LockVersion: liveTS, LockType: kvrpcpb.Op_Put, LockTtl: 60000},
+	}
+	_, err = NewDataLockResolver().ResolveDataLocks(ctx, 1, regionID, liveTS, nil)
+	require.NoError(t, err)
+	require.Len(t, checkReqs, 2)
+	primaries := map[string]bool{}
+	for _, req := range checkReqs {
+		primaries[string(req.PrimaryKey)] = true
+	}
+	require.Equal(t, map[string]bool{"p1": true, "p2": true}, primaries)
+
+	// A TTL == 0 lock must remain unfolded and trigger forced rollback (CurrentTs == MaxUint64)
+	// even when paired with a TTL > 0 lock of the same (TxnID, Primary).
+	checkReqs = nil
+	scanLocks = []*kvrpcpb.LockInfo{
+		{Key: []byte("k1"), PrimaryLock: []byte("p1"), LockVersion: liveTS, LockType: kvrpcpb.Op_Put, LockTtl: 60000},
+		{Key: []byte("p1"), PrimaryLock: []byte("p1"), LockVersion: liveTS, LockType: kvrpcpb.Op_Put, LockTtl: 0},
+	}
+	_, err = NewDataLockResolver().ResolveDataLocks(ctx, 1, regionID, liveTS, nil)
+	require.NoError(t, err)
+	foundForceRollback := false
+	for _, req := range checkReqs {
+		if req.CurrentTs == math.MaxUint64 {
+			foundForceRollback = true
+		}
+	}
+	require.True(t, foundForceRollback, "expected TTL == 0 lock to issue forced CheckTxnStatus with MaxUint64")
+}
+
+type hijackCheckClient struct {
+	tikv.Client
+	onScan  func(*kvrpcpb.ScanLockRequest) []*kvrpcpb.LockInfo
+	onCheck func(*kvrpcpb.CheckTxnStatusRequest)
+}
+
+func (c *hijackCheckClient) SendRequest(ctx context.Context, addr string, req *tikvrpc.Request, timeout time.Duration) (*tikvrpc.Response, error) {
+	switch req.Type {
+	case tikvrpc.CmdScanLock:
+		return &tikvrpc.Response{Resp: &kvrpcpb.ScanLockResponse{Locks: c.onScan(req.ScanLock())}}, nil
+	case tikvrpc.CmdCheckTxnStatus:
+		c.onCheck(req.CheckTxnStatus())
+	}
+	return c.Client.SendRequest(ctx, addr, req, timeout)
 }
