@@ -292,6 +292,10 @@ func doMerge[T dispatcher.Dispatcher](t *MergeCheckTask, dispatcherMap *Dispatch
 
 	t.mergedDispatcher.SetCurrentPDTs(t.manager.pdClock.CurrentTS())
 	t.mergedDispatcher.SetComponentStatus(heartbeatpb.ComponentState_Initializing)
+	// Invalidate scans that skipped this dispatcher while it was Preparing or
+	// MergeReady before the source dispatchers can disappear from the map.
+	seq := dispatcherMap.Set(t.mergedDispatcher.GetId(), t.mergedDispatcher.(T))
+	t.mergedDispatcher.SetSeq(seq)
 	appcontext.GetService[*eventcollector.EventCollector](appcontext.EventCollector).CommitAddDispatcher(t.mergedDispatcher, startTs)
 	log.Info("merge dispatcher commit",
 		zap.Stringer("changefeedID", t.manager.changefeedID),

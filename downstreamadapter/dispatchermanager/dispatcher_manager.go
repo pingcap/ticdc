@@ -659,6 +659,9 @@ func (e *DispatcherManager) newEventDispatchers(infos map[common.DispatcherID]di
 			d.Remove()
 			return newWritePathClosedError()
 		}
+		// Register progress and its generation before event delivery can report Working.
+		seq := e.dispatcherMap.Set(id, d)
+		d.SetSeq(seq)
 		if d.IsTableTriggerDispatcher() {
 			if util.GetOrZero(e.config.SinkConfig.SendAllBootstrapAtStart) {
 				d.BootstrapState = dispatcher.BootstrapNotStarted
@@ -669,11 +672,12 @@ func (e *DispatcherManager) newEventDispatchers(infos map[common.DispatcherID]di
 			// we don't register table trigger event dispatcher in event collector, when created.
 			// Table trigger event dispatcher is a special dispatcher,
 			// it need to wait get the initial table schema store from the maintainer, then will register to event collector to receive events.
+			failpoint.Inject("beforeRegisterDispatcher", func() {
+				failpoint.Call("github.com/pingcap/ticdc/downstreamadapter/dispatchermanager/beforeRegisterDispatcher", d)
+			})
 			appcontext.GetService[*eventcollector.EventCollector](appcontext.EventCollector).AddDispatcher(d, e.sinkQuota)
 		}
 
-		seq := e.dispatcherMap.Set(id, d)
-		d.SetSeq(seq)
 		e.writePathMu.Unlock()
 
 		if d.IsTableTriggerDispatcher() {
@@ -835,47 +839,16 @@ func (e *DispatcherManager) collectComponentStatusWhenChanged(ctx context.Contex
 	defer delay.Stop()
 	for {
 		statusMessage := make([]*heartbeatpb.TableSpanStatus, 0)
-		// why we need compare with latest watermark? for not backward the watermark?
-		watermark := e.latestWatermark.Get()
-		newWatermark := &heartbeatpb.Watermark{
-			CheckpointTs: watermark.CheckpointTs,
-			ResolvedTs:   watermark.ResolvedTs,
-			Seq:          watermark.Seq,
-		}
-		redoWatermark := e.latestRedoWatermark.Get()
-		newRedoWatermark := &heartbeatpb.Watermark{
-			CheckpointTs: redoWatermark.CheckpointTs,
-			ResolvedTs:   redoWatermark.ResolvedTs,
-			Seq:          redoWatermark.Seq,
-		}
+		var seq, redoSeq uint64
 		select {
 		case <-ctx.Done():
 			return
 		case tableSpanStatus := <-e.sharedInfo.GetStatusesChan():
 			statusMessage = append(statusMessage, tableSpanStatus.TableSpanStatus)
 			if common.IsDefaultMode(tableSpanStatus.Mode) {
-				// Note: tableSpanStatus.Seq is the seq assigned when that dispatcher was created.
-				// status messages can arrive out-of-order and Seq has no ordering relationship with
-				// per-dispatcher checkpoint/resolved ts.
-				//
-				// - Keep Watermark.Seq monotonic to avoid maintainer dropping the watermark as stale
-				//   while still applying status updates (statuses are handled regardless of watermark Seq).
-				// - Still update CheckpointTs with min() regardless of Seq ordering; the periodic
-				//   aggregateDispatcherHeartbeats() is responsible for advancing the watermark.
-				if newWatermark.Seq < tableSpanStatus.Seq {
-					newWatermark.Seq = tableSpanStatus.Seq
-				}
-				if tableSpanStatus.CheckpointTs != 0 && tableSpanStatus.CheckpointTs < newWatermark.CheckpointTs {
-					newWatermark.CheckpointTs = tableSpanStatus.CheckpointTs
-				}
+				seq = tableSpanStatus.Seq
 			} else {
-				// Same rule applies to redo watermark.
-				if newRedoWatermark.Seq < tableSpanStatus.Seq {
-					newRedoWatermark.Seq = tableSpanStatus.Seq
-				}
-				if tableSpanStatus.CheckpointTs != 0 && tableSpanStatus.CheckpointTs < newRedoWatermark.CheckpointTs {
-					newRedoWatermark.CheckpointTs = tableSpanStatus.CheckpointTs
-				}
+				redoSeq = tableSpanStatus.Seq
 			}
 			delay.Reset(10 * time.Millisecond)
 		loop:
@@ -884,19 +857,9 @@ func (e *DispatcherManager) collectComponentStatusWhenChanged(ctx context.Contex
 				case tableSpanStatus := <-e.sharedInfo.GetStatusesChan():
 					statusMessage = append(statusMessage, tableSpanStatus.TableSpanStatus)
 					if common.IsDefaultMode(tableSpanStatus.Mode) {
-						if newWatermark.Seq < tableSpanStatus.Seq {
-							newWatermark.Seq = tableSpanStatus.Seq
-						}
-						if tableSpanStatus.CheckpointTs != 0 && tableSpanStatus.CheckpointTs < newWatermark.CheckpointTs {
-							newWatermark.CheckpointTs = tableSpanStatus.CheckpointTs
-						}
+						seq = max(seq, tableSpanStatus.Seq)
 					} else {
-						if newRedoWatermark.Seq < tableSpanStatus.Seq {
-							newRedoWatermark.Seq = tableSpanStatus.Seq
-						}
-						if tableSpanStatus.CheckpointTs != 0 && tableSpanStatus.CheckpointTs < newRedoWatermark.CheckpointTs {
-							newRedoWatermark.CheckpointTs = tableSpanStatus.CheckpointTs
-						}
+						redoSeq = max(redoSeq, tableSpanStatus.Seq)
 					}
 				case <-delay.C:
 					break loop
@@ -905,8 +868,10 @@ func (e *DispatcherManager) collectComponentStatusWhenChanged(ctx context.Contex
 			var message heartbeatpb.HeartBeatRequest
 			message.ChangefeedID = e.changefeedID.ToPB()
 			message.Statuses = statusMessage
-			message.Watermark = newWatermark
-			message.RedoWatermark = newRedoWatermark
+			// Read the aggregate after collecting statuses. Its generation must cover
+			// all new dispatchers before their Working statuses can finish operators.
+			message.Watermark = getStatusWatermark(&e.latestWatermark, e.dispatcherMap, seq)
+			message.RedoWatermark = getStatusWatermark(&e.latestRedoWatermark, e.redoDispatcherMap, redoSeq)
 			e.heartbeatRequestQueue.Enqueue(&HeartBeatRequestWithTargetID{TargetID: e.GetMaintainerID(), Request: &message})
 		}
 	}
