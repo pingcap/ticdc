@@ -377,13 +377,13 @@ func (d *Group) decodeInput(ctx context.Context, dec common.EventDecoder, future
 				continue
 			}
 
-			msg := dec.NextDMLMessage()
-			if msg == nil {
+			dml := dec.NextDMLEvent()
+			if dml == nil {
 				log.Panic("consumer DML decoding failed",
 					zap.Int32("partition", payload.Partition),
 					zap.Int64("offset", payload.Offset))
 			}
-			d.addRow(future, msg.ToDMLEvent())
+			d.addRow(future, dml)
 		case common.MessageTypeDDL:
 			ddlEvent := dec.NextDDLEvent()
 			if ddlEvent.IsBootstrap || ddlEvent.Query == "" {
@@ -472,14 +472,7 @@ func (d *Group) decodeStorage(ctx context.Context, future *Future) error {
 			continue
 		}
 
-		msg := decoder.NextDMLMessage()
-		if msg == nil {
-			log.Panic("consumer DML decoding failed",
-				zap.String("schema", schema.Schema),
-				zap.String("table", schema.Table),
-				zap.Uint64("tableVersion", schema.TableVersion))
-		}
-		dml := msg.ToDMLEvent()
+		dml := decoder.NextDMLEvent()
 		if dml == nil {
 			log.Panic("consumer DML decoding failed",
 				zap.String("schema", schema.Schema),
