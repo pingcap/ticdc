@@ -560,8 +560,8 @@ enum ResourceType {
     RESOURCE_EVENT_STORE_READ = 3;
 }
 
-// Each resource is sampled independently. Requests carry cumulative byte
-// counters; coordinator responses carry smoothed bytes per second.
+// Requests carry window byte rates; coordinator responses carry smoothed
+// bytes per second. Cumulative counters remain for legacy coordinators.
 message ResourceUsage {
     ResourceType resource = 1;
     uint64 total_bytes = 2;
@@ -575,6 +575,9 @@ message NodeLoad {
     uint64 flushed_event_bytes = 2;
     double bytes_per_second = 3;
     repeated ResourceUsage resources = 4;
+    // Nonzero identifies a cached rate sample; repeated heartbeats must not
+    // apply the same sample more than once. Zero selects legacy counters.
+    uint64 sample_seq = 5;
 }
 
 enum NodeLoadStatus {

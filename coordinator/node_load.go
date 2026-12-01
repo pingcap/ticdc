@@ -22,7 +22,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/scheduler/resource"
 )
 
-const nodeLoadStaleThreshold = 5 * time.Second
+const nodeLoadStaleThreshold = resource.SampleStaleThreshold
 
 type nodeLoadState struct {
 	supported bool
@@ -30,6 +30,7 @@ type nodeLoadState struct {
 	rates     resource.Load
 	available bool
 	updatedAt time.Time
+	sampleSeq uint64
 }
 
 func (s *nodeLoadState) observe(load *heartbeatpb.NodeLoad, now time.Time) {
@@ -40,6 +41,15 @@ func (s *nodeLoadState) observe(load *heartbeatpb.NodeLoad, now time.Time) {
 	s.supported = true
 	if !s.updatedAt.IsZero() && !now.After(s.updatedAt) {
 		return
+	}
+	if load.SampleSeq != 0 {
+		s.observeRates(load, now)
+		return
+	}
+	if s.sampleSeq != 0 {
+		// Switching back to legacy reporting needs a cumulative baseline.
+		s.sampleSeq = 0
+		s.bytes = nil
 	}
 	counters, valid := resource.Counters(load)
 	continuous := valid && len(counters) == len(s.bytes)
@@ -74,6 +84,41 @@ func (s *nodeLoadState) observe(load *heartbeatpb.NodeLoad, now time.Time) {
 	s.available = available
 	s.bytes = counters
 	s.updatedAt = now
+}
+
+func (s *nodeLoadState) observeRates(load *heartbeatpb.NodeLoad, now time.Time) {
+	if load.SampleSeq <= s.sampleSeq {
+		// Forced heartbeats reuse the same cached sample. Replays must neither
+		// smooth it again nor keep an old sample fresh.
+		return
+	}
+	rates, valid := resource.Rates(load)
+	elapsed := now.Sub(s.updatedAt)
+	continuous := s.available && s.sampleSeq != 0 &&
+		elapsed <= nodeLoadStaleThreshold && len(rates) == len(s.rates)
+	for kind := range rates {
+		if _, exists := s.rates[kind]; !exists {
+			continuous = false
+		}
+	}
+	s.sampleSeq = load.SampleSeq
+	s.bytes = nil
+	s.updatedAt = now
+	s.available = valid
+	if !valid {
+		s.rates = nil
+		return
+	}
+	if !continuous {
+		s.rates = rates
+		return
+	}
+	// Nodes calculate raw rates from local sampling windows. Smooth new samples
+	// using their receipt interval; sequence gaps do not change the rate's unit.
+	weight := -math.Expm1(-elapsed.Seconds() / heartbeatpb.DispatcherTrafficSampleInterval.Seconds())
+	for kind, rate := range rates {
+		s.rates[kind] += weight * (rate - s.rates[kind])
+	}
 }
 
 // nodeLoadSnapshot only distributes observations. Maintainers independently

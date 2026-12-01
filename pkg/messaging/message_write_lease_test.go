@@ -92,7 +92,16 @@ func TestNodeHeartbeatResponseIOTypeRoundTrip(t *testing.T) {
 
 	heartbeat := &heartbeatpb.NodeHeartbeat{
 		NodeEpoch: 11,
-		NodeLoad:  &heartbeatpb.NodeLoad{FlushedEventBytes: 12345},
+		NodeLoad: &heartbeatpb.NodeLoad{
+			FlushedEventBytes: 12345,
+			SampleSeq:         7,
+			BytesPerSecond:    100,
+			Resources: []*heartbeatpb.ResourceUsage{
+				{Resource: heartbeatpb.ResourceType_RESOURCE_SINK, TotalBytes: 12345, BytesPerSecond: 100},
+				{Resource: heartbeatpb.ResourceType_RESOURCE_EVENT_STORE_WRITE, TotalBytes: 23456, BytesPerSecond: 200},
+				{Resource: heartbeatpb.ResourceType_RESOURCE_EVENT_STORE_READ, TotalBytes: 34567, BytesPerSecond: 300},
+			},
+		},
 	}
 	data, err = heartbeat.Marshal()
 	require.NoError(t, err)
