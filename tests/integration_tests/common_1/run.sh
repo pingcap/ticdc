@@ -129,6 +129,19 @@ EOF
 	check_table_exists common_1.finish_mark ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT}
 	check_cdc_server_guard --workdir "$WORK_DIR"
 	check_sync_diff $WORK_DIR $CUR/conf/diff_config.toml
+<<<<<<< HEAD
+=======
+
+	# Check the downstream JSON numeric types explicitly.
+	run_sql "SELECT JSON_TYPE(JSON_EXTRACT(t_json, '$.whole_number')) AS whole_number_type,
+		JSON_TYPE(JSON_EXTRACT(t_json, '$.fractional_number')) AS fractional_number_type
+		FROM common_1.cdc_multi_data_type WHERE JSON_CONTAINS_PATH(t_json, 'one', '$.whole_number');" \
+		"${DOWN_TIDB_HOST}" "${DOWN_TIDB_PORT}"
+	check_contains "whole_number_type: DOUBLE"
+	check_contains "fractional_number_type: DOUBLE"
+
+	check_cdc_server_guard --workdir "$WORK_DIR" --logsuffix "-recover-schema"
+>>>>>>> 83f6d0dd1 (tests: cover JSON DOUBLE type preservation during replication (#7025))
 	check_cdc_server_guard --workdir "$WORK_DIR"
 
 	stop_cdc_server_guards
