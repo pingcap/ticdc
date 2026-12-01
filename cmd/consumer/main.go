@@ -20,7 +20,6 @@ import (
 	_ "net/http/pprof" //nolint:gosec // pprof is served on 127.0.0.1 only and gated by --enable-profiling.
 	"os"
 	"os/signal"
-	"path/filepath"
 	"syscall"
 	"time"
 
@@ -101,7 +100,7 @@ func newCommand() *cobra.Command {
 	flags.StringVar(&options.configFile, "config", "", "consumer configuration file")
 	flags.StringVar(&options.consumerID, "consumer-id", "",
 		"Kafka group ID or Pulsar subscription name (random if omitted)")
-	flags.StringVar(&options.logFile, "log-file", defaultLogFileName(), "log file path")
+	flags.StringVar(&options.logFile, "log-file", "cdc_consumer.log", "log file path")
 	flags.BoolVar(&options.enableProfiling, "enable-profiling", false, "enable pprof on "+profileAddress)
 
 	// Legacy CLI flags kept hidden so copied legacy consumer names work on older branches.
@@ -137,12 +136,4 @@ func newCommand() *cobra.Command {
 	}
 
 	return command
-}
-
-func defaultLogFileName() string {
-	base := filepath.Base(os.Args[0])
-	if base == "" || base == "." || base == string(filepath.Separator) {
-		return "cdc_consumer.log"
-	}
-	return base + ".log"
 }
