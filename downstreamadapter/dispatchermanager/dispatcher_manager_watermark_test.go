@@ -15,6 +15,7 @@ package dispatchermanager
 
 import (
 	"testing"
+	"time"
 
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/ticdc/downstreamadapter/dispatcher"
@@ -208,6 +209,156 @@ func TestMergeActivationDoesNotResurrectRemovedDispatcher(t *testing.T) {
 					require.NotEqual(t, mergedID, common.NewDispatcherIDFromPB(status.ID), "removed target must not report Stopped again")
 				}
 				require.Empty(t, manager.sharedInfo.GetStatusesChan(), "abort must not emit another Stopped for an already removed target")
+			})
+		}
+	}
+}
+
+func TestRemovedPreparingDispatcherReportsStopped(t *testing.T) {
+	for _, mode := range []int64{common.DefaultMode, common.RedoMode} {
+		for _, state := range []heartbeatpb.ComponentState{heartbeatpb.ComponentState_Preparing, heartbeatpb.ComponentState_MergeReady} {
+			for _, complete := range []bool{false, true} {
+				kind := "incremental"
+				if complete {
+					kind = "complete"
+				}
+				t.Run(common.StringMode(mode)+"/"+state.String()+"/"+kind, func(t *testing.T) {
+					manager := newWatermarkTestManager(t, mode)
+					span := common.TableIDToComparableSpan(1, 1)
+					addWatermarkTestDispatcher(manager, mode, &span, 500)
+					pendingSpan := common.TableIDToComparableSpan(1, 2)
+					target := addWatermarkTestDispatcher(manager, mode, &pendingSpan, 1)
+					target.SetComponentStatus(state)
+					target.SetTryRemoving()
+					target.Remove()
+
+					request := manager.aggregateDispatcherHeartbeats(complete)
+					stoppedCount := 0
+					for _, status := range request.Statuses {
+						if common.NewDispatcherIDFromPB(status.ID) == target.GetId() {
+							require.Equal(t, heartbeatpb.ComponentState_Stopped, status.ComponentStatus)
+							require.Equal(t, mode, status.Mode)
+							stoppedCount++
+						}
+					}
+					require.Equal(t, 1, stoppedCount, "an early removal must finish before merge activation")
+					watermark := request.Watermark
+					if common.IsRedoMode(mode) {
+						_, exists := manager.redoDispatcherMap.Get(target.GetId())
+						require.False(t, exists)
+						watermark = request.RedoWatermark
+					} else {
+						_, exists := manager.dispatcherMap.Get(target.GetId())
+						require.False(t, exists)
+					}
+					require.Equal(t, uint64(500), watermark.CheckpointTs, "provisional progress must not constrain the aggregate")
+					require.Equal(t, uint64(500), watermark.ResolvedTs)
+					for _, status := range manager.aggregateDispatcherHeartbeats(complete).Statuses {
+						require.NotEqual(t, target.GetId(), common.NewDispatcherIDFromPB(status.ID))
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestAbortMergeDoesNotRestoreRemovedSource(t *testing.T) {
+	for _, mode := range []int64{common.DefaultMode, common.RedoMode} {
+		for _, fenced := range []bool{false, true} {
+			phase := "removal"
+			if fenced {
+				phase = "fenced"
+			}
+			t.Run(common.StringMode(mode)+"/"+phase, func(t *testing.T) {
+				manager := newWatermarkTestManager(t, mode)
+				span := common.TableIDToComparableSpan(1, 1)
+				middle := append(append([]byte(nil), span.StartKey...), 0x80)
+				left, right := span, span
+				left.EndKey, right.StartKey = middle, middle
+				source1 := addWatermarkTestDispatcher(manager, mode, &left, 300)
+				source2 := addWatermarkTestDispatcher(manager, mode, &right, 200)
+				ids := []common.DispatcherID{source1.GetId(), source2.GetId()}
+				mergedID := common.NewDispatcherID()
+				var task *MergeCheckTask
+				if common.IsRedoMode(mode) {
+					task = manager.mergeRedoDispatcher(ids, mergedID)
+				} else {
+					task = manager.mergeEventDispatcher(ids, mergedID)
+				}
+				require.NotNil(t, task)
+				t.Cleanup(task.Cancel)
+				target := task.mergedDispatcher
+				// The target is already being removed; rollback only needs to restore sources.
+				target.SetTryRemoving()
+				ec := appcontext.GetService[*eventcollector.EventCollector](appcontext.EventCollector)
+				t.Cleanup(func() {
+					for _, d := range []dispatcher.Dispatcher{source1, source2, target} {
+						if ec.HasDispatcher(d.GetId()) {
+							ec.RemoveDispatcher(d)
+						}
+						if !d.GetRemovingStatus() {
+							d.Remove()
+						}
+					}
+				})
+
+				injected := false
+				removed := make(chan struct{})
+				const point = "github.com/pingcap/ticdc/downstreamadapter/dispatchermanager/beforeRestoreMergeSource"
+				require.NoError(t, failpoint.EnableCall(point, func(d dispatcher.Dispatcher) {
+					if d.GetId() != source1.GetId() {
+						return
+					}
+					injected = true
+					locked := !manager.writePathMu.TryLock()
+					if !locked {
+						manager.writePathMu.Unlock()
+					}
+					go func() {
+						defer close(removed)
+						if common.IsRedoMode(mode) {
+							removeDispatcher(manager, d.GetId(), manager.redoDispatcherMap, manager.redoSink.SinkType())
+						} else {
+							removeDispatcher(manager, d.GetId(), manager.dispatcherMap, manager.sink.SinkType())
+						}
+					}()
+					// Without the lifecycle lock, complete removal in the gap between
+					// the source check and AddDispatcher. With the lock held, removal
+					// must run after restoration and detach the source last.
+					if !locked {
+						select {
+						case <-removed:
+						case <-time.After(5 * time.Second):
+							t.Fatal("removal did not complete during the unlocked rollback gap")
+						}
+					}
+				}))
+				t.Cleanup(func() { require.NoError(t, failpoint.Disable(point)) })
+				manager.writePathMu.Lock()
+				manager.writePathClosed.Store(fenced)
+				manager.writePathMu.Unlock()
+				if common.IsRedoMode(mode) {
+					abortMerge(task, manager.redoDispatcherMap, manager.redoSink.SinkType(), "test_removal")
+				} else {
+					abortMerge(task, manager.dispatcherMap, manager.sink.SinkType(), "test_removal")
+				}
+				if fenced {
+					require.False(t, ec.HasDispatcher(source1.GetId()), "fenced write paths must not register sources")
+					require.False(t, ec.HasDispatcher(source2.GetId()))
+					return
+				}
+				if !injected {
+					t.Skip("requires failpoint instrumentation")
+				}
+				select {
+				case <-removed:
+				case <-time.After(5 * time.Second):
+					t.Fatal("removal did not finish after rollback")
+				}
+				require.True(t, source1.GetTryRemoving())
+				require.False(t, ec.HasDispatcher(source1.GetId()), "rollback must not register a source after its removal")
+				require.True(t, ec.HasDispatcher(source2.GetId()), "the healthy source must still resume")
+				require.Equal(t, heartbeatpb.ComponentState_Working, source2.GetComponentStatus())
 			})
 		}
 	}

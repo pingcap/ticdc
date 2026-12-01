@@ -61,26 +61,32 @@ func getStatusWatermark[T dispatcher.Dispatcher](cached *Watermark, dispatchers 
 
 func getDispatcherStatus(id common.DispatcherID, dispatcherItem dispatcher.Dispatcher, needCompleteStatus bool) (*heartbeatpb.TableSpanStatus, *cleanMap, *heartbeatpb.Watermark) {
 	heartBeatInfo := &dispatcher.HeartBeatInfo{}
-	// the merged dispatcher in preparing state, don't need to join the calculation of the heartbeat
-	// the dispatcher still not know the startTs of it, and the dispatchers to be merged are still in the calculation of the checkpointTs
-	if dispatcherItem.GetComponentStatus() == heartbeatpb.ComponentState_Preparing || dispatcherItem.GetComponentStatus() == heartbeatpb.ComponentState_MergeReady {
-		return nil, nil, nil
-	}
 	dispatcherItem.GetHeartBeatInfo(heartBeatInfo)
+	provisional := heartBeatInfo.ComponentStatus == heartbeatpb.ComponentState_Preparing || heartBeatInfo.ComponentStatus == heartbeatpb.ComponentState_MergeReady
 	// If the dispatcher is in removing state, we need to check if it's closed successfully.
 	// If it's closed successfully, we could clean it up.
 	// TODO: we need to consider how to deal with the checkpointTs of the removed dispatcher if the message will be discarded.
 	if heartBeatInfo.IsRemoving {
 		watermark, ok := dispatcherItem.TryClose()
 		if ok {
+			nodeWatermark := &watermark
+			if provisional {
+				// An unactivated merge target has no final startTs. Its removal
+				// must still complete without contributing provisional progress.
+				nodeWatermark = nil
+			}
 			// If the dispatcher is removed successfully, we need to add the tableSpan into message whether needCompleteStatus is true or not.
 			return &heartbeatpb.TableSpanStatus{
 				ID:              id.ToPB(),
 				ComponentStatus: heartbeatpb.ComponentState_Stopped,
 				CheckpointTs:    watermark.CheckpointTs,
 				Mode:            dispatcherItem.GetMode(),
-			}, &cleanMap{dispatcherItem.GetId(), dispatcherItem.GetSchemaID(), dispatcherItem.GetMode()}, &watermark
+			}, &cleanMap{dispatcherItem.GetId(), dispatcherItem.GetSchemaID(), dispatcherItem.GetMode()}, nodeWatermark
 		}
+	}
+	// The source dispatchers still constrain progress until the merge target is active.
+	if provisional {
+		return nil, nil, nil
 	}
 	if needCompleteStatus {
 		if dispatcherItem.GetComponentStatus() == heartbeatpb.ComponentState_Initializing {

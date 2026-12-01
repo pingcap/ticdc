@@ -201,23 +201,31 @@ func abortMerge[T dispatcher.Dispatcher](t *MergeCheckTask, dispatcherMap *Dispa
 		memoryQuota = t.manager.redoQuota
 	}
 
-	for _, id := range t.dispatcherIDs {
-		dispatcherItem, ok := dispatcherMap.Get(id)
-		if !ok {
-			continue
-		}
-		if dispatcherItem.GetTryRemoving() || dispatcherItem.GetRemovingStatus() {
-			continue
-		}
-		if dispatcherItem.GetComponentStatus() == heartbeatpb.ComponentState_WaitingMerge {
-			dispatcherItem.SetComponentStatus(heartbeatpb.ComponentState_Working)
-		}
-		// Merge closes and detaches source dispatchers from event collector. If merge aborts,
-		// re-register the dispatchers so they can resume receiving events.
-		if !eventCollector.HasDispatcher(id) {
-			eventCollector.AddDispatcher(dispatcherItem, memoryQuota)
+	// Serialize the source recheck and registration with removal and write-path fencing.
+	t.manager.writePathMu.Lock()
+	if !t.manager.writePathClosed.Load() {
+		for _, id := range t.dispatcherIDs {
+			dispatcherItem, ok := dispatcherMap.Get(id)
+			if !ok {
+				continue
+			}
+			if dispatcherItem.GetTryRemoving() || dispatcherItem.GetRemovingStatus() {
+				continue
+			}
+			if dispatcherItem.GetComponentStatus() == heartbeatpb.ComponentState_WaitingMerge {
+				dispatcherItem.SetComponentStatus(heartbeatpb.ComponentState_Working)
+			}
+			// Merge closes and detaches source dispatchers from event collector. If merge aborts,
+			// re-register the dispatchers so they can resume receiving events.
+			failpoint.Inject("beforeRestoreMergeSource", func() {
+				failpoint.Call("github.com/pingcap/ticdc/downstreamadapter/dispatchermanager/beforeRestoreMergeSource", dispatcherItem)
+			})
+			if !eventCollector.HasDispatcher(id) {
+				eventCollector.AddDispatcher(dispatcherItem, memoryQuota)
+			}
 		}
 	}
+	t.manager.writePathMu.Unlock()
 
 	if !t.mergedDispatcher.GetTryRemoving() && !t.mergedDispatcher.GetRemovingStatus() {
 		removeDispatcher(t.manager, t.mergedDispatcher.GetId(), dispatcherMap, sinkType)
