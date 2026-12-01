@@ -87,9 +87,12 @@ active drain and its existing cooldown before these decisions run.
 
 Local exclusion does not remove a capture from `P`. A member without supported
 load reporting can therefore downgrade the published view even if it would
-not be a local target. An unobserved member makes support unconfirmed and
-selects `LOAD_UNSUPPORTED`; once all members report support, an unusable or
-stale sample selects `LOAD_INCOMPLETE`.
+not be a local target. Without a confirmed unsupported peer, an unobserved
+member selects `LOAD_INCOMPLETE` until its first report arrives.
+`LOAD_UNSUPPORTED` requires a confirmed legacy protocol capability or an
+accepted heartbeat without node-load reporting.
+Once all members report support, an unusable or stale sample also selects
+`LOAD_INCOMPLETE`.
 
 Node observations are asynchronously collected. A published cluster view is not
 an atomic measurement of all nodes at one instant. Local projections are not
@@ -322,7 +325,7 @@ group budget. Migration selection then requires at least two eligible nodes.
 
 | Shared-view status | Default-group balancing behavior |
 | --- | --- |
-| `LOAD_AVAILABLE` | Use resource-aware traffic balancing, then guarded count balancing. |
+| `LOAD_AVAILABLE` | Fill count deficits with resource-checked batches; try one traffic move only if no count move is admitted. |
 | `LOAD_INCOMPLETE` | Wait for a complete, fresh view; do not infer that unobserved nodes are idle. |
 | `LOAD_UNSUPPORTED` | Retain legacy count balancing without resource guards. |
 
@@ -331,6 +334,9 @@ group move path returns before retrieving and scanning every dispatcher. Other
 split-checking work remains independent of that fast path.
 
 ### Traffic-initiated moves
+
+This path runs only when counts have no deficit or count balancing cannot
+admit a move under the resource and operator constraints.
 
 Let `L[n,r]` be the node rate and `A[r]` the average across eligible nodes. A
 node is sink-overloaded when both conditions hold:
@@ -418,9 +424,12 @@ and ends the traffic round; there is no Coordinator approval request.
 
 ### Count balancing and projection
 
-If no traffic move is admitted, count balancing can fill count-underloaded
-nodes toward the floor of the average dispatcher count, within the remaining
-batch budget. With a usable resource view, both endpoints must have resource
+When a count deficit exists, count balancing runs first. It fills
+count-underloaded nodes toward the floor of the average dispatcher count,
+within the remaining batch budget. Any accepted count move ends this
+invocation after the batch completes, without starting traffic pacing. If no
+count move is admitted, the Maintainer can try one traffic-initiated move.
+With a usable resource view, both endpoints must have resource
 records in the local view; replicas left on a departed capture are rejected
 before operator admission. Each attempted move also follows these guards:
 
@@ -438,6 +447,13 @@ Count moves do not require a source above `1.2 * A[sink]` or a target below
 count moves retain the original pairwise improvement guard. Resource-aware
 count moves still require a count deficit at the target and a surplus at the
 source; legacy unsupported-view count moves retain their existing behavior.
+
+For example, A has 1,024 dispatchers at 1 MiB/s each and B is empty. With a
+batch budget of at least 512 and fresh matching resource reports, count
+balancing admits 512 moves and projects sink traffic from `1,024 / 0` to
+`512 / 512` MiB/s. Each move passes the resource checks against the updated
+projection. A smaller budget limits the batch accordingly. This expansion
+does not enter the single-traffic-move observation window.
 
 A rejected pair does not end the round. The search checks other destinations,
 dispatchers, and sources. It ends when no pair is accepted or the move budget
@@ -550,7 +566,8 @@ also populating cumulative compatibility counters. An old Coordinator ignores
 | New peers | Exchange window-rate samples, deduplicate by `sample_seq`, and use all common dimensions. |
 | Cumulative-vector capture with a new Coordinator | Derive rates from cumulative counters when `sample_seq = 0`. |
 | Sink-only capture with a new Coordinator | Accept its scalar counter and distribute the common sink dimension. |
-| Capture without node-load reporting | The cluster resource view is unsupported; count balancing remains available. |
+| Newly discovered capture before its first report | Select `LOAD_INCOMPLETE` and wait; unknown capability does not enable unguarded count balancing. |
+| Confirmed legacy capture or accepted heartbeat without node-load reporting | The cluster resource view is unsupported; count balancing remains available. |
 | New capture with a sink-only Coordinator | Read scalar sink rates; EventStore dimensions remain unsupported. |
 | Coordinator without load response fields | Protobuf defaults select `LOAD_UNSUPPORTED`; retain count balancing. |
 | Coordinator without the supported heartbeat/write-lease protocol | Bootstrap explicitly selects the unsupported resource path instead of waiting forever for responses. |

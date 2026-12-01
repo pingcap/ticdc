@@ -36,7 +36,7 @@ func TestNodeLoadHeartbeatSnapshot(t *testing.T) {
 		require.Len(t, messages, 1)
 		return requireWriteLeaseResponse(t, messages[0])
 	}
-	require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_UNSUPPORTED, report("a", 1, 100).NodeLoadStatus)
+	require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE, report("a", 1, 100).NodeLoadStatus)
 	require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE, report("b", 1, 1000).NodeLoadStatus)
 	now = now.Add(time.Second)
 	earlierResponse := report("a", 2, 200)
@@ -78,7 +78,7 @@ func TestNodeLoadHeartbeatSnapshot(t *testing.T) {
 
 	c.updateClusterMode([]node.ID{"a", "b", "new"})
 	_, status := c.nodeLoadSnapshot()
-	require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_UNSUPPORTED, status)
+	require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE, status)
 	c.removeNode("new")
 	_, status = c.nodeLoadSnapshot()
 	require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE, status)
@@ -86,6 +86,51 @@ func TestNodeLoadHeartbeatSnapshot(t *testing.T) {
 	c.removeNode("b")
 	c.updateClusterMode([]node.ID{"a", "b"})
 	require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE, report("b", 1, 5).NodeLoadStatus)
+}
+
+func TestNodeLoadJoiningNodeWaitsForFirstReport(t *testing.T) {
+	now := time.Unix(100, 0)
+	c := newCaptureWriteLeaseController(10, "coordinator")
+	c.now = func() time.Time { return now }
+	enableP2PForNodes(c, "existing")
+	hb := newWriteLeaseHeartbeat(1, 1)
+	hb.NodeLoad = rateNodeLoad(1, 100, 200, 300)
+	c.handleHeartbeat("existing", hb, nil)
+	c.updateClusterMode([]node.ID{"existing", "joining"})
+	_, status := c.nodeLoadSnapshot()
+	require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE, status, "an unknown node must not enable unguarded count balancing")
+
+	c.observeNodeCapability("joining", heartbeatpb.CurrentWriteLeaseProtocolVersion)
+	_, status = c.nodeLoadSnapshot()
+	require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE, status, "bootstrap capability does not provide a load sample")
+	hb = newWriteLeaseHeartbeat(1, 1)
+	hb.NodeLoad = &heartbeatpb.NodeLoad{}
+	c.handleHeartbeat("joining", hb, nil)
+	_, status = c.nodeLoadSnapshot()
+	require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE, status)
+	now = now.Add(time.Second)
+	hb = newWriteLeaseHeartbeat(1, 2)
+	hb.NodeLoad = rateNodeLoad(1, 0, 0, 0)
+	c.handleHeartbeat("joining", hb, nil)
+	_, status = c.nodeLoadSnapshot()
+	require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE, status)
+}
+
+func TestNodeLoadConfirmedLegacyStillAllowsCountFallback(t *testing.T) {
+	c := newCaptureWriteLeaseController(10, "coordinator")
+	c.observeNodeCapability("legacy", heartbeatpb.LegacyWriteLeaseProtocolVersion)
+	for _, ids := range [][]node.ID{{"unknown", "legacy"}, {"legacy", "unknown"}} {
+		c.updateClusterMode(ids)
+		_, status := c.nodeLoadSnapshot()
+		require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_UNSUPPORTED, status, "a confirmed legacy peer keeps compatibility fallback")
+	}
+	c.removeNode("legacy")
+	c.updateClusterMode([]node.ID{"legacy"})
+	_, status := c.nodeLoadSnapshot()
+	require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE, status, "rejoining IDs must not inherit legacy capability")
+	c.handleHeartbeat("legacy", newWriteLeaseHeartbeat(1, 1), nil)
+	_, status = c.nodeLoadSnapshot()
+	require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_UNSUPPORTED, status, "an explicit heartbeat without node load confirms lack of support")
 }
 
 func TestNodeLoadKeepsSamplingWindowAcrossForcedHeartbeats(t *testing.T) {

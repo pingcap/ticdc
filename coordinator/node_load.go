@@ -127,10 +127,21 @@ func (c *captureWriteLeaseController) nodeLoadSnapshot() ([]*heartbeatpb.NodeLoa
 	if len(c.activeNodes) == 0 {
 		return nil, heartbeatpb.NodeLoadStatus_LOAD_UNSUPPORTED
 	}
+	incomplete := false
 	for _, id := range c.activeNodes {
-		if state := c.nodes[id]; state == nil || !state.load.supported {
+		if capable, known := c.p2pCapableNodes[id]; known && !capable {
 			return nil, heartbeatpb.NodeLoadStatus_LOAD_UNSUPPORTED
 		}
+		if state := c.nodes[id]; state == nil {
+			incomplete = true
+		} else if !state.load.supported {
+			return nil, heartbeatpb.NodeLoadStatus_LOAD_UNSUPPORTED
+		}
+	}
+	// A first report may still be in flight. Only confirmed unsupported peers
+	// select the compatibility path without resource guards.
+	if incomplete {
+		return nil, heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE
 	}
 	now := c.now()
 	ids := slices.Clone(c.activeNodes)

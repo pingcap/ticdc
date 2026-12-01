@@ -172,38 +172,39 @@ func (s *balanceScheduler) schedulerDefaultGroup(
 		return 0
 	}
 	replicas := s.spanController.GetReplicatingByGroup(group)
-	if status == heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE {
-		// Project only this maintainer's accepted moves. Other maintainers keep
-		// using the coordinator snapshot until the next node sample arrives.
-		if overloaded && s.balanceTraffic(nodes, replicas, loadView, now) {
-			return 1
+	if moveSize > 0 {
+		// Fill count deficits in batches before applying single-move traffic pacing.
+		moved := pkgScheduler.Balance(maxSize, s.random, nodes, replicas, func(r *replica.SpanReplication, target node.ID) bool {
+			if status == heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE {
+				source := r.GetNodeID()
+				rate := r.TrafficRate(now)
+				if rate == 0 {
+					return false
+				}
+				if rate == 1 {
+					rate = 0 // The idle sentinel contributes no actual traffic.
+				}
+				if !loadView.canMove(source, target, rate) {
+					return false
+				}
+				if !s.doMove(r, target) {
+					return false
+				}
+				// Project only this maintainer's accepted moves. Other maintainers
+				// keep using the snapshot until the next node sample arrives.
+				loadView.project(source, target, rate)
+				return true
+			}
+			return s.doMove(r, target)
+		})
+		if moved > 0 {
+			return moved
 		}
 	}
-	// fast path, check the balance status
-	if moveSize <= 0 {
-		return 0
+	if overloaded && s.balanceTraffic(nodes, replicas, loadView, now) {
+		return 1
 	}
-	return pkgScheduler.Balance(maxSize, s.random, nodes, replicas, func(r *replica.SpanReplication, target node.ID) bool {
-		if status == heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE {
-			source := r.GetNodeID()
-			rate := r.TrafficRate(now)
-			if rate == 0 {
-				return false
-			}
-			if rate == 1 {
-				rate = 0 // The idle sentinel contributes no actual traffic.
-			}
-			if !loadView.canMove(source, target, rate) {
-				return false
-			}
-			if !s.doMove(r, target) {
-				return false
-			}
-			loadView.project(source, target, rate)
-			return true
-		}
-		return s.doMove(r, target)
-	})
+	return 0
 }
 
 func (s *balanceScheduler) balanceTraffic(

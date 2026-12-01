@@ -560,6 +560,62 @@ func TestTrafficBalanceMovesBelowOnePercent(t *testing.T) {
 	require.Equal(t, 1, oc.OperatorSize(), "a 2 MiB/s gap reduction must remain eligible despite balanced counts")
 }
 
+func TestCountBalanceUsesResourceCheckedBatchBeforeTraffic(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		budget     int
+		targetRate float64
+		moves      int
+	}{
+		{"batchBudget", 16, 0, 16},
+		{"countDeficit", 1024, 0, 512},
+		{"resourceLimit", 1024, 512 * (1 << 20), 256},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfID, nm, oc, sc, ds, self := newDrainSchedulerTestHarness(t)
+			nm.GetAliveNodes()[self] = &node.Info{ID: self}
+			nm.GetAliveNodes()["target"] = &node.Info{ID: "target"}
+			for i := range 1024 {
+				r := addReplicatingSpan(t, cfID, sc, int64(i+1), self)
+				r.UpdateStatus(&heartbeatpb.TableSpanStatus{CheckpointTs: 1, ComponentStatus: heartbeatpb.ComponentState_Working, EventSizePerSecond: 1 << 20})
+			}
+			tracker := replica.NewNodeLoadTracker()
+			tracker.Replace([]*heartbeatpb.NodeLoad{
+				{NodeId: self.String(), BytesPerSecond: 1024 * (1 << 20)}, {NodeId: "target", BytesPerSecond: tc.targetRate},
+			}, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE)
+			sc.SetNodeLoadTracker(tracker)
+			s := NewBalanceScheduler(cfID, nil, oc, sc, time.Second, common.DefaultMode, ds, tc.budget, nil)
+			s.Execute()
+			require.Equal(t, tc.moves, oc.OperatorSize(), "count moves must respect both the batch budget and projected resource load")
+			require.Nil(t, s.trafficBalance.pending, "count moves must not start traffic pacing")
+			require.True(t, s.trafficBalance.notBefore.IsZero())
+		})
+	}
+}
+
+func TestTrafficBalanceRunsWhenCountMovesCannotProgress(t *testing.T) {
+	cfID, nm, oc, sc, ds, self := newDrainSchedulerTestHarness(t)
+	for _, id := range []node.ID{self, "count-source", "target"} {
+		nm.GetAliveNodes()[id] = &node.Info{ID: id}
+	}
+	hot := addReplicatingSpan(t, cfID, sc, 1, self)
+	hot.UpdateStatus(&heartbeatpb.TableSpanStatus{CheckpointTs: 1, ComponentStatus: heartbeatpb.ComponentState_Working, EventSizePerSecond: 100})
+	// The only count-surplus source has unknown traffic, so its moves are rejected.
+	for i := range 5 {
+		addReplicatingSpan(t, cfID, sc, int64(i+2), "count-source")
+	}
+	tracker := replica.NewNodeLoadTracker()
+	tracker.Replace([]*heartbeatpb.NodeLoad{
+		{NodeId: self.String(), BytesPerSecond: 300}, {NodeId: "count-source"}, {NodeId: "target"},
+	}, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE)
+	sc.SetNodeLoadTracker(tracker)
+	s := NewBalanceScheduler(cfID, nil, oc, sc, time.Second, common.DefaultMode, ds, 5, nil)
+	s.Execute()
+	require.Equal(t, 1, oc.OperatorSize())
+	require.Equal(t, hot.ID, oc.GetAllOperators()[0].ID())
+	require.Same(t, oc.GetAllOperators()[0], s.trafficBalance.pending)
+}
+
 func TestTrafficBalanceAbsoluteFallback(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
@@ -608,6 +664,11 @@ func TestTrafficBalanceIgnoresUnrelatedOperators(t *testing.T) {
 		r := addReplicatingSpan(t, cfID, sc, int64(i+1), self)
 		r.UpdateStatus(&heartbeatpb.TableSpanStatus{CheckpointTs: 1, ComponentStatus: heartbeatpb.ComponentState_Working, EventSizePerSecond: 100})
 		replicas = append(replicas, r)
+	}
+	// Balanced counts keep this scenario on the traffic-initiated move path.
+	for i := range 2 {
+		r := addReplicatingSpan(t, cfID, sc, int64(i+3), "target")
+		r.UpdateStatus(&heartbeatpb.TableSpanStatus{CheckpointTs: 1, ComponentStatus: heartbeatpb.ComponentState_Working, EventSizePerSecond: 1})
 	}
 	tracker := replica.NewNodeLoadTracker()
 	tracker.Replace([]*heartbeatpb.NodeLoad{{NodeId: self.String(), BytesPerSecond: 400}, {NodeId: "target"}}, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE)

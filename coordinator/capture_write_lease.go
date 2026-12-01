@@ -55,7 +55,7 @@ type captureWriteLeaseController struct {
 
 	nodes            map[node.ID]*captureLeaseNodeState
 	activeNodes      []node.ID
-	p2pCapableNodes  map[node.ID]struct{}
+	p2pCapableNodes  map[node.ID]bool // Absent means capability has not been reported.
 	p2pLeaseEnabled  bool
 	pendingWitness   *pendingWitnessChallenge
 	nextWitnessIndex int
@@ -68,25 +68,21 @@ func newCaptureWriteLeaseController(version int64, selfNodeID node.ID) *captureW
 		now:                time.Now,
 		nonce:              rand.Read,
 		nodes:              make(map[node.ID]*captureLeaseNodeState),
-		p2pCapableNodes:    make(map[node.ID]struct{}),
+		p2pCapableNodes:    make(map[node.ID]bool),
 	}
 }
 
 func (c *captureWriteLeaseController) observeNodeCapability(id node.ID, version uint32) {
-	if version == heartbeatpb.CurrentWriteLeaseProtocolVersion {
-		c.p2pCapableNodes[id] = struct{}{}
-	} else {
-		delete(c.p2pCapableNodes, id)
-	}
+	c.p2pCapableNodes[id] = version == heartbeatpb.CurrentWriteLeaseProtocolVersion
 }
 
 // updateClusterMode enables P2P only when every active capture has reported
-// support for the current protocol. A missing capability is treated as legacy.
+// support for the current protocol. Missing or incompatible capabilities disable P2P.
 func (c *captureWriteLeaseController) updateClusterMode(activeNodes []node.ID) {
 	c.activeNodes = slices.Clone(activeNodes)
 	p2pEnabled := len(activeNodes) > 0
 	for _, id := range activeNodes {
-		if _, ok := c.p2pCapableNodes[id]; !ok {
+		if !c.p2pCapableNodes[id] {
 			p2pEnabled = false
 			break
 		}
