@@ -310,7 +310,6 @@ func doMerge[T dispatcher.Dispatcher](t *MergeCheckTask, dispatcherMap *Dispatch
 	t.mergedDispatcher.SetSkipDMLAsStartTs(skipDMLAsStartTs)
 
 	t.mergedDispatcher.SetCurrentPDTs(t.manager.pdClock.CurrentTS())
-	t.mergedDispatcher.SetComponentStatus(heartbeatpb.ComponentState_Initializing)
 	failpoint.Inject("beforeActivateMergedDispatcher", func() {
 		failpoint.Call("github.com/pingcap/ticdc/downstreamadapter/dispatchermanager/beforeActivateMergedDispatcher", t.mergedDispatcher)
 	})
@@ -327,6 +326,7 @@ func doMerge[T dispatcher.Dispatcher](t *MergeCheckTask, dispatcherMap *Dispatch
 	}
 	// Invalidate scans that skipped this dispatcher while it was Preparing or
 	// MergeReady before the source dispatchers can disappear from the map.
+	t.mergedDispatcher.SetComponentStatus(heartbeatpb.ComponentState_Initializing)
 	seq := dispatcherMap.AdvanceSeq()
 	t.mergedDispatcher.SetSeq(seq)
 	appcontext.GetService[*eventcollector.EventCollector](appcontext.EventCollector).CommitAddDispatcher(t.mergedDispatcher, startTs)

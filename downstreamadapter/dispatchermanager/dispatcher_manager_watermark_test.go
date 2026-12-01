@@ -363,3 +363,84 @@ func TestAbortMergeDoesNotRestoreRemovedSource(t *testing.T) {
 		}
 	}
 }
+
+func TestMergeAbortBeforeCommitKeepsTargetMergeReady(t *testing.T) {
+	for _, mode := range []int64{common.DefaultMode, common.RedoMode} {
+		for _, reason := range []string{"sourceMissing", "sourceRemoving", "fenced"} {
+			t.Run(common.StringMode(mode)+"/"+reason, func(t *testing.T) {
+				manager := newWatermarkTestManager(t, mode)
+				span := common.TableIDToComparableSpan(1, 1)
+				middle := append(append([]byte(nil), span.StartKey...), 0x80)
+				left, right := span, span
+				left.EndKey, right.StartKey = middle, middle
+				source1 := addWatermarkTestDispatcher(manager, mode, &left, 300)
+				source2 := addWatermarkTestDispatcher(manager, mode, &right, 200)
+				ids := []common.DispatcherID{source1.GetId(), source2.GetId()}
+				mergedID := common.NewDispatcherID()
+				var task *MergeCheckTask
+				getSeq := manager.dispatcherMap.GetSeq
+				if common.IsRedoMode(mode) {
+					task = manager.mergeRedoDispatcher(ids, mergedID)
+					getSeq = manager.redoDispatcherMap.GetSeq
+				} else {
+					task = manager.mergeEventDispatcher(ids, mergedID)
+				}
+				require.NotNil(t, task)
+				task.Cancel()
+				target := task.mergedDispatcher
+				target.SetComponentStatus(heartbeatpb.ComponentState_MergeReady)
+				generation := getSeq()
+				ec := appcontext.GetService[*eventcollector.EventCollector](appcontext.EventCollector)
+				t.Cleanup(func() {
+					for _, d := range []dispatcher.Dispatcher{source1, source2, target} {
+						if ec.HasDispatcher(d.GetId()) {
+							ec.RemoveDispatcher(d)
+						}
+						if !d.GetRemovingStatus() {
+							d.Remove()
+						}
+					}
+				})
+				injected := false
+				var beforeCheck heartbeatpb.ComponentState
+				const point = "github.com/pingcap/ticdc/downstreamadapter/dispatchermanager/beforeActivateMergedDispatcher"
+				require.NoError(t, failpoint.EnableCall(point, func(d dispatcher.Dispatcher) {
+					require.Equal(t, mergedID, d.GetId())
+					beforeCheck = d.GetComponentStatus()
+					manager.writePathMu.Lock()
+					if reason == "fenced" {
+						manager.writePathClosed.Store(true)
+					} else {
+						source1.SetTryRemoving()
+					}
+					manager.writePathMu.Unlock()
+					if reason == "sourceMissing" {
+						source1.Remove()
+						manager.aggregateDispatcherHeartbeats(false)
+					}
+					injected = true
+				}))
+				t.Cleanup(func() { require.NoError(t, failpoint.Disable(point)) })
+				if common.IsRedoMode(mode) {
+					doMerge(task, manager.redoDispatcherMap)
+				} else {
+					doMerge(task, manager.dispatcherMap)
+				}
+				if !injected {
+					t.Skip("requires failpoint instrumentation")
+				}
+				require.Equal(t,
+					[]heartbeatpb.ComponentState{heartbeatpb.ComponentState_MergeReady, heartbeatpb.ComponentState_MergeReady},
+					[]heartbeatpb.ComponentState{beforeCheck, target.GetComponentStatus()},
+					"bootstrap must never observe a committed target when final activation checks abort")
+				require.Equal(t, generation, getSeq())
+				if reason != "fenced" {
+					require.True(t, target.GetTryRemoving())
+					require.Equal(t, heartbeatpb.ComponentState_Working, source2.GetComponentStatus())
+					require.True(t, ec.HasDispatcher(source2.GetId()))
+					require.False(t, ec.HasDispatcher(source1.GetId()))
+				}
+			})
+		}
+	}
+}
