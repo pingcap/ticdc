@@ -15,6 +15,7 @@
 package main
 
 import (
+	"cmp"
 	"net/url"
 	"strings"
 
@@ -113,12 +114,36 @@ func loadReplicaConfig(configFile string, upstreamURI *url.URL, opts *options) *
 	if opts.fileIndexWidth > 0 {
 		replicaConfig.Sink.FileIndexWidth = util.AddressOf(opts.fileIndexWidth)
 	}
+	mergePulsarOAuth2(replicaConfig, upstreamURI, opts)
 
 	if err := replicaConfig.ValidateAndAdjust(upstreamURI); err != nil {
 		log.Panic("consumer configuration is invalid", zap.Error(err))
 	}
 
 	return replicaConfig
+}
+
+func mergePulsarOAuth2(replicaConfig *config.ReplicaConfig, upstreamURI *url.URL, opts *options) {
+	if !config.IsPulsarScheme(upstreamURI.Scheme) {
+		return
+	}
+	if cmp.Or(opts.oauth2IssuerURL, opts.oauth2ClientID, opts.oauth2PrivateKey, opts.oauth2Audience, opts.oauth2Scope) == "" {
+		return
+	}
+
+	if replicaConfig.Sink.PulsarConfig == nil {
+		replicaConfig.Sink.PulsarConfig = &config.PulsarConfig{}
+	}
+	var oauth2 config.OAuth2
+	if replicaConfig.Sink.PulsarConfig.OAuth2 != nil {
+		oauth2 = *replicaConfig.Sink.PulsarConfig.OAuth2
+	}
+	oauth2.OAuth2IssuerURL = cmp.Or(opts.oauth2IssuerURL, oauth2.OAuth2IssuerURL)
+	oauth2.OAuth2PrivateKey = cmp.Or(opts.oauth2PrivateKey, oauth2.OAuth2PrivateKey)
+	oauth2.OAuth2ClientID = cmp.Or(opts.oauth2ClientID, oauth2.OAuth2ClientID)
+	oauth2.OAuth2Scope = cmp.Or(opts.oauth2Scope, oauth2.OAuth2Scope)
+	oauth2.OAuth2Audience = cmp.Or(opts.oauth2Audience, oauth2.OAuth2Audience)
+	replicaConfig.Sink.PulsarConfig.OAuth2 = &oauth2
 }
 
 // newCodecConfig builds the decoder config. loadReplicaConfig has already
