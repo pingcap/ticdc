@@ -1,0 +1,192 @@
+// Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package schemastore
+
+import (
+	"context"
+	"testing"
+
+	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
+	"github.com/pingcap/ticdc/pkg/config"
+	"github.com/pingcap/ticdc/pkg/filter"
+	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/meta"
+	"github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/store/mockstore"
+	"github.com/stretchr/testify/require"
+)
+
+func TestPitrCatalogReconcileScopeAndReplay(t *testing.T) {
+	ctx := context.Background()
+	source, err := mockstore.NewMockStore()
+	require.NoError(t, err)
+	defer source.Close()
+	parts := newEligibleTableInfoForTest(104, "parts")
+	parts.Partition = &model.PartitionInfo{Enable: true, Definitions: []model.PartitionDefinition{{ID: 1041}, {ID: 1042}}}
+	initial := []mockDBInfo{
+		{dbInfo: &model.DBInfo{ID: 100, Name: ast.NewCIStr("a")}, tables: []*model.TableInfo{
+			newEligibleTableInfoForTest(101, "same_name"), newEligibleTableInfoForTest(102, "gone"), newEligibleTableInfoForTest(103, "stable"), parts,
+		}},
+		{dbInfo: &model.DBInfo{ID: 200, Name: ast.NewCIStr("b")}, tables: []*model.TableInfo{newEligibleTableInfoForTest(201, "moved"), newEligibleTableInfoForTest(202, "old")}},
+		{dbInfo: &model.DBInfo{ID: 300, Name: ast.NewCIStr("outside")}, tables: []*model.TableInfo{newEligibleTableInfoForTest(301, "keep")}},
+	}
+	txn, err := source.Begin()
+	require.NoError(t, err)
+	m := meta.NewMutator(txn)
+	for _, db := range initial {
+		require.NoError(t, m.CreateDatabase(db.dbInfo))
+		for _, info := range db.tables {
+			require.NoError(t, m.CreateTableOrView(db.dbInfo.ID, info))
+		}
+	}
+	require.NoError(t, txn.Commit(ctx))
+	txn, err = source.Begin()
+	require.NoError(t, err)
+	m = meta.NewMutator(txn)
+	require.NoError(t, m.DropTableOrView(100, 101))
+	require.NoError(t, m.DropTableOrView(100, 102))
+	require.NoError(t, m.CreateTableOrView(100, newEligibleTableInfoForTest(111, "same_name")))
+	replacement := parts.Clone()
+	replacement.Partition = &model.PartitionInfo{Enable: true, Definitions: []model.PartitionDefinition{{ID: 1042}, {ID: 1043}}}
+	require.NoError(t, m.UpdateTable(100, replacement))
+	require.NoError(t, m.DropDatabase(200))
+	require.NoError(t, m.CreateTableOrView(100, newEligibleTableInfoForTest(201, "renamed")))
+	require.NoError(t, txn.Commit(ctx))
+	version, err := source.CurrentVersion(kv.GlobalTxnScope)
+	require.NoError(t, err)
+	cases := []struct {
+		name          string
+		schema, table int64
+		dropped       []int64
+	}{
+		{"one_table", 100, 111, []int64{101}},
+		{"one_database", 100, 0, []int64{101, 102, 1041}},
+		{"global", 0, 0, []int64{101, 102, 1041, 202}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := t.TempDir()
+			p := newPersistentStorageForTest(path, initial)
+			p.kvStorage = source
+			// Exercise both a live registered version store and disk reconstruction.
+			require.NoError(t, p.registerTable(101, 0))
+			raw, err := p.reloadCatalog(ctx, version.Ver, 10, tc.schema, tc.table)
+			require.NoError(t, err)
+			event, ok, err := buildDDLEventForCatalog(raw, nil, 0)
+			require.NoError(t, err)
+			require.True(t, ok)
+			require.ElementsMatch(t, tc.dropped, event.NeedDroppedTables.TableIDs)
+			require.Contains(t, event.BlockedTables.TableIDs, int64(0))
+			retiring, ok, err := buildDDLEventForCatalog(raw, nil, 101)
+			require.NoError(t, err)
+			require.True(t, ok)
+			require.Equal(t, event.NeedDroppedTables, retiring.NeedDroppedTables)
+			require.Equal(t, event.NeedAddedTables, retiring.NeedAddedTables)
+			if tc.table == 0 {
+				require.Equal(t, int64(100), p.tableMap[201].SchemaID)
+				if p.databaseMap[200] != nil {
+					require.NotContains(t, p.databaseMap[200].Tables, int64(201))
+				}
+				require.Contains(t, p.partitionMap[104], int64(1043))
+				require.NotContains(t, p.partitionMap[104], int64(1041))
+				require.Contains(t, event.UpdatedSchemas, commonEvent.SchemaIDChange{TableID: 201, OldSchemaID: 200, NewSchemaID: 100})
+			} else {
+				require.Contains(t, p.tableMap, int64(102))
+				require.Contains(t, p.partitionMap[104], int64(1041))
+			}
+			if tc.schema == 0 {
+				require.NotContains(t, p.databaseMap, int64(200))
+			} else {
+				require.Contains(t, p.databaseMap, int64(200))
+			}
+			require.Contains(t, p.tableMap, int64(301))
+			for _, id := range tc.dropped {
+				_, err = p.getTableInfoAtTs(id, version.Ver-1)
+				require.NoError(t, err)
+				_, err = p.getTableInfoAtTs(id, version.Ver)
+				require.IsType(t, &TableDeletedError{}, err)
+			}
+			// A CF excluding old names must not wait for nonexistent dispatchers.
+			fc := config.NewDefaultFilterConfig()
+			fc.Rules = []string{"absent.*"}
+			f, err := filter.NewFilter(fc, "", false, false)
+			require.NoError(t, err)
+			ignored, _, err := buildDDLEventForCatalog(raw, f, 0)
+			require.NoError(t, err)
+			require.Nil(t, ignored.BlockedTables)
+			require.Empty(t, ignored.NeedAddedTables)
+			require.NoError(t, p.unregisterTable(101))
+			require.NoError(t, p.close())
+			p = loadPersistentStorageFromPathForTest(path, version.Ver+1)
+			defer p.close()
+			require.NotContains(t, p.tableMap, int64(101))
+			require.Contains(t, p.tableMap, int64(111))
+			require.Contains(t, p.tableMap, int64(301))
+			for _, id := range tc.dropped {
+				_, err = p.getTableInfoAtTs(id, version.Ver-1)
+				require.NoError(t, err)
+				_, err = p.getTableInfoAtTs(id, version.Ver)
+				require.IsType(t, &TableDeletedError{}, err)
+			}
+		})
+	}
+}
+
+func TestPitrCatalogRemovalRespectsEligibilityAndFilter(t *testing.T) {
+	prior := newEligibleTableInfoForTest(21, "key_lost")
+	withoutKey := prior.Clone()
+	withoutKey.PKIsHandle = false
+	withoutKey.Indices = nil
+	moved := newEligibleTableInfoForTest(20, "moved")
+	raw := &PersistedDDLEvent{
+		Type: byte(model.ActionRefreshMeta), CatalogAdmission: true, StartTs: 100, FinishedTs: 100,
+		CatalogBefore: []SchemaCatalog{{SchemaID: 1, SchemaName: "a", Tables: []*model.TableInfo{moved, prior}}},
+		Catalog: []SchemaCatalog{
+			{SchemaID: 1, SchemaName: "a", Tables: []*model.TableInfo{withoutKey}},
+			{SchemaID: 2, SchemaName: "b", Tables: []*model.TableInfo{moved}},
+		},
+	}
+	for _, tc := range []struct {
+		name  string
+		rules []string
+		force bool
+		drop  []int64
+		move  bool
+	}{
+		{"all", []string{"*.*"}, false, []int64{21}, true},
+		{"source_schema_only", []string{"a.*"}, false, []int64{20, 21}, false},
+		{"destination_only", []string{"b.*"}, false, nil, false},
+		{"forced", []string{"*.*"}, true, nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := config.NewDefaultFilterConfig()
+			cfg.Rules = tc.rules
+			f, err := filter.NewFilter(cfg, "", false, tc.force)
+			require.NoError(t, err)
+			event, ok, err := buildDDLEventForCatalog(raw, f, 0)
+			require.NoError(t, err)
+			require.True(t, ok)
+			if len(tc.drop) == 0 {
+				require.Nil(t, event.NeedDroppedTables)
+				require.Nil(t, event.BlockedTables)
+			} else {
+				require.ElementsMatch(t, tc.drop, event.NeedDroppedTables.TableIDs)
+			}
+			// Schema updates only concern IDs already included before the refresh.
+			require.Equal(t, tc.move, len(event.UpdatedSchemas) > 0)
+		})
+	}
+}

@@ -17,6 +17,7 @@ import (
 	"context"
 	"math"
 	"sync"
+	"time"
 
 	"github.com/pingcap/log"
 	"github.com/pingcap/ticdc/heartbeatpb"
@@ -55,6 +56,7 @@ type ddlJobFetcher struct {
 
 	keyspaceID uint32
 
+	restoreRegistry      *model.TableInfo
 	ddlTableInfo         *event.DDLTableInfo
 	onceInitDDLTableInfo sync.Once
 }
@@ -86,13 +88,52 @@ func (p *ddlJobFetcher) run(startTs uint64) error {
 	if err != nil {
 		return err
 	}
-	for _, span := range spans {
+	refreshSpans, err := schemaRefreshSpans(p.keyspaceID)
+	if err != nil {
+		return err
+	}
+	spans = append(spans, refreshSpans...)
+	// CDC can be started alongside an unbootstrapped TiDB. Discovering an
+	// empty mysql catalog once would permanently omit the registry stream.
+	if p.kvStorage != nil {
+		for {
+			current, err := p.kvStorage.CurrentVersion(kv.GlobalTxnScope)
+			if err != nil {
+				return errors.WrapError(errors.ErrMetaListDatabases, err)
+			}
+			bootstrapVersion, err := getSnapshotMeta(p.kvStorage, current.Ver).GetBootstrapVersion()
+			if err != nil {
+				return errors.WrapError(errors.ErrMetaListDatabases, err)
+			}
+			if bootstrapVersion > 0 {
+				break
+			}
+			select {
+			case <-p.ctx.Done():
+				return p.ctx.Err()
+			case <-time.After(200 * time.Millisecond):
+			}
+		}
+	}
+	registrySpan, err := p.initRestoreRegistry(startTs)
+	if err != nil {
+		return err
+	}
+	if registrySpan != nil {
+		spans = append(spans, *registrySpan)
+	}
+	subIDs := make([]logpuller.SubscriptionID, len(spans))
+	for i := range spans {
 		subID := p.subClient.AllocSubscriptionID()
+		subIDs[i] = subID
 		item := &resolvedTsItem{
 			resolvedTs: 0,
 		}
 		p.resolvedTsTracker.resolvedTsItemMap[subID] = item
 		p.resolvedTsTracker.resolvedTsHeap.AddOrUpdate(item)
+	}
+	for i, span := range spans {
+		subID := subIDs[i]
 		advanceSubSpanResolvedTs := func(ts uint64) {
 			p.tryAdvanceResolvedTs(subID, ts)
 		}
@@ -150,6 +191,9 @@ func (p *ddlJobFetcher) tryAdvanceResolvedTs(subID logpuller.SubscriptionID, new
 
 func (p *ddlJobFetcher) input(kvs []common.RawKVEntry, _ func()) bool {
 	for _, entry := range kvs {
+		if p.schemaRefreshEntry(&entry) || p.restoreRegistryEntry(&entry) {
+			continue
+		}
 		job, err := p.unmarshalDDL(&entry)
 		if err != nil {
 			log.Fatal("unmarshal ddl failed", zap.Any("entry", entry), zap.Error(err))
@@ -181,7 +225,13 @@ func (p *ddlJobFetcher) unmarshalDDL(rawKV *common.RawKVEntry) (*model.Job, erro
 		})
 	}
 
-	return event.ParseDDLJob(rawKV, p.ddlTableInfo)
+	job, err := event.ParseDDLJob(rawKV, p.ddlTableInfo)
+	// RefreshMeta is consumed at its SchemaDiff commit, which can precede the
+	// Done job and does not depend on BinlogInfo.SchemaVersion being populated.
+	if job != nil && job.Type == model.ActionRefreshMeta {
+		return nil, err
+	}
+	return job, err
 }
 
 // getSnapshotMeta returns tidb meta information

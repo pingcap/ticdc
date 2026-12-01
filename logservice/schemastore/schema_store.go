@@ -33,6 +33,8 @@ import (
 	"github.com/pingcap/ticdc/pkg/ordering"
 	"github.com/pingcap/ticdc/pkg/pdutil"
 	"github.com/pingcap/ticdc/pkg/txnutil/gc"
+	"github.com/pingcap/tidb/pkg/meta/model"
+	drivererror "github.com/pingcap/tidb/pkg/store/driver/error"
 	"github.com/tikv/client-go/v2/oracle"
 	pd "github.com/tikv/pd/client"
 	"go.uber.org/zap"
@@ -108,6 +110,11 @@ type keyspaceSchemaStore struct {
 	finishedDDLTs uint64
 	// max schemaVersion of all applied ddl events
 	schemaVersion int64
+
+	restoreMu          sync.RWMutex
+	restoreTasks       map[int64]*restoreTask
+	restoreControlErr  error
+	restoreScopeErrors []restoreScopeError
 }
 
 func (s *keyspaceSchemaStore) acquire() bool {
@@ -171,7 +178,12 @@ func (s *keyspaceSchemaStore) tryUpdateResolvedTs() {
 	}
 	resolvedEvents := s.unsortedCache.fetchSortedDDLEventBeforeTS(pendingTs)
 	for idx, event := range resolvedEvents {
-		if event.Job.BinlogInfo.SchemaVersion == 0 /* means the ddl is ignored in upstream */ {
+		if event.Registry != nil && event.Err == nil {
+			s.applyRestoreRegistry(event.Registry)
+			continue
+		}
+		// SchemaVersion zero means the DDL was ignored upstream, except for refresh control events.
+		if event.Err == nil && event.Job.BinlogInfo.SchemaVersion == 0 && event.Job.Type != model.ActionRefreshMeta {
 			log.Info("skip ddl job with empty SchemaVersion",
 				zap.Any("type", event.Job.Type),
 				zap.String("job", event.Job.Query),
@@ -182,7 +194,7 @@ func (s *keyspaceSchemaStore) tryUpdateResolvedTs() {
 				zap.Uint64("storeFinishedDDLTS", s.finishedDDLTs))
 			continue
 		}
-		if event.Job.BinlogInfo.FinishedTS <= s.finishedDDLTs {
+		if event.Err == nil && event.Job.BinlogInfo.FinishedTS <= s.finishedDDLTs {
 			log.Info("skip already applied ddl job",
 				zap.Any("type", event.Job.Type),
 				zap.String("job", event.Job.Query),
@@ -205,8 +217,32 @@ func (s *keyspaceSchemaStore) tryUpdateResolvedTs() {
 			zap.Any("storeSchemaVersion", s.schemaVersion),
 			zap.Uint64("storeFinishedDDLTS", s.finishedDDLTs))
 
-		err := s.dataStorage.handleDDLJob(event.Job)
+		err := event.Err
 		if err != nil {
+			// Report malformed control entries through the changefeed error path.
+			s.restoreMu.Lock()
+			s.restoreControlErr = errors.WrapChangefeedUnretryableErr(err)
+			s.restoreMu.Unlock()
+		} else if event.Job.Type == model.ActionRefreshMeta {
+			var catalog *PersistedDDLEvent
+			catalog, err = s.dataStorage.reloadCatalog(
+				s.ctx, event.CommitTs, event.Job.BinlogInfo.SchemaVersion, event.Job.SchemaID, event.Job.TableID)
+			if err == nil {
+				s.markRestoreRefreshed(catalog)
+			}
+		} else {
+			err = s.recoverMissingDDLMetadata(event.Job)
+			if err == nil {
+				err = s.dataStorage.handleDDLJobWithRestore(event.Job, s.isRestoreSnapshotDDL(event.Job))
+			}
+		}
+		if err != nil {
+			if errors.Is(err, errors.ErrChangefeedUnretryable) || errors.Is(err, errors.ErrSnapshotSchemaNotFound) ||
+				errors.Is(err, errors.ErrSchemaStorageTableMiss) || drivererror.ErrTxnAbortedByGC.Equal(errors.Cause(err)) {
+				s.restoreMu.Lock()
+				s.restoreControlErr = errors.WrapChangefeedUnretryableErr(err)
+				s.restoreMu.Unlock()
+			}
 			// Keep failed and later events for retry. They are removed from cache when fetched.
 			for _, pendingEvent := range resolvedEvents[idx:] {
 				s.unsortedCache.addDDLEvent(pendingEvent)
@@ -271,7 +307,7 @@ func (s *keyspaceSchemaStore) writeDDLEvent(ddlEvent DDLJobWithCommitTs) {
 		}
 	}
 
-	if !filter.IsSysSchema(ddlEvent.Job.SchemaName) {
+	if ddlEvent.Registry != nil || ddlEvent.Err != nil || !filter.IsSysSchema(ddlEvent.Job.SchemaName) {
 		s.unsortedCache.addDDLEvent(ddlEvent)
 	}
 }
@@ -479,6 +515,25 @@ func (s *schemaStore) RegisterTable(ctx context.Context, keyspaceMeta common.Key
 
 	if err := store.waitResolvedTs(ctx, tableID, startTs, 5*time.Second); err != nil {
 		return err
+	}
+	if store.dataStorage.isCatalogAdmissionAt(tableID, startTs) {
+		var safePoint uint64
+		if kerneltype.IsClassic() {
+			// Zero reads PD's monotonic GC safepoint without advancing it.
+			safePoint, err = s.pdCli.UpdateGCSafePoint(ctx, 0)
+		} else {
+			state, gcErr := s.pdCli.GetGCStatesClient(keyspaceMeta.ID).GetGCState(ctx)
+			err = gcErr
+			safePoint = state.TxnSafePoint
+		}
+		if err != nil {
+			return errors.WrapError(errors.ErrPDEtcdAPIError, err)
+		}
+		if startTs < safePoint {
+			err = errors.ErrSnapshotLostByGC.GenWithStackByArgs(startTs, safePoint)
+			store.failRestoreForTable(tableID, err)
+			return err
+		}
 	}
 	schemaStoreResolvedRegisterTableGauge.Inc()
 	log.Info("register table",

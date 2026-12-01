@@ -45,7 +45,7 @@ func TestDDLJobFetcherSubscribesWithHighPriority(t *testing.T) {
 
 	require.NoError(t, fetcher.run(1))
 	require.Equal(t,
-		[]logpuller.ScanPriorityLevel{logpuller.ScanPriorityHigh},
+		[]logpuller.ScanPriorityLevel{logpuller.ScanPriorityHigh, logpuller.ScanPriorityHigh, logpuller.ScanPriorityHigh},
 		subClient.subscriptionPriorities())
 }
 
