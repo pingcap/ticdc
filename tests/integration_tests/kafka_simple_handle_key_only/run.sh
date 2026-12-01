@@ -40,7 +40,7 @@ function run() {
 	SINK_URI="kafka://127.0.0.1:9092/$TOPIC_NAME?protocol=simple&max-message-bytes=700"
 	cdc_cli_changefeed update -c ${changefeed_id} --sink-uri="$SINK_URI" --config="$CUR/conf/changefeed.toml" --no-confirm
 	cdc_cli_changefeed resume -c ${changefeed_id}
-	run_consumer "$WORK_DIR" "${SINK_URI}&upstream-tidb-dsn=$(printf '%s' "root@tcp(${UP_TIDB_HOST}:${UP_TIDB_PORT})/?" | jq -sRr @uri)" "$CUR/conf/changefeed.toml"
+	run_consumer "$WORK_DIR" "$SINK_URI" "$CUR/conf/changefeed.toml" "" --upstream-tidb-dsn "root@tcp(${UP_TIDB_HOST}:${UP_TIDB_PORT})/?"
 
 	run_sql_file $CUR/data/data.sql ${UP_TIDB_HOST} ${UP_TIDB_PORT}
 

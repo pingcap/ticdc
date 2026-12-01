@@ -32,7 +32,7 @@ function run() {
 	sleep 5 # wait for changefeed to start
 	# determine the sink uri and run corresponding consumer
 	# currently only kafka and pulsar are supported
-	run_consumer "$WORK_DIR" "${SINK_URI}&upstream-tidb-dsn=$(printf '%s' "root@tcp(${UP_TIDB_HOST}:${UP_TIDB_PORT})/?" | jq -sRr @uri)" "$CUR/conf/changefeed.toml"
+	run_consumer "$WORK_DIR" "$SINK_URI" "$CUR/conf/changefeed.toml" "" --upstream-tidb-dsn "root@tcp(${UP_TIDB_HOST}:${UP_TIDB_PORT})/?"
 	run_sql_file $CUR/data/data.sql ${UP_TIDB_HOST} ${UP_TIDB_PORT}
 
 	# sync_diff can't check non-exist table, so we check expected tables are created in downstream first

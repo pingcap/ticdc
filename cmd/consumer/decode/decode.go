@@ -100,10 +100,11 @@ type Group struct {
 
 // Options configures a decode group.
 type Options struct {
-	CodecConfig   *common.Config
-	ReplicaConfig *config.ReplicaConfig
-	UpstreamURI   *url.URL
-	Validator     source.Validator
+	CodecConfig     *common.Config
+	ReplicaConfig   *config.ReplicaConfig
+	UpstreamURI     *url.URL
+	UpstreamTiDBDSN string
+	Validator       source.Validator
 }
 
 // NewGroup builds a decode group with concurrency decoupled from source partitions.
@@ -147,7 +148,7 @@ func NewGroup(ctx context.Context, opts Options) *Group {
 		return group
 	}
 
-	upstreamDB := newUpstreamDB(ctx, opts.UpstreamURI)
+	upstreamDB := newUpstreamDB(ctx, opts.UpstreamTiDBDSN)
 	group.upstreamDB = upstreamDB
 
 	if codecConfig.LargeMessageHandle.EnableClaimCheck() {
@@ -486,8 +487,7 @@ func (d *Group) decodeStorage(ctx context.Context, future *Future) error {
 	}
 }
 
-func newUpstreamDB(ctx context.Context, upstreamURI *url.URL) *sql.DB {
-	dsn := upstreamURI.Query().Get("upstream-tidb-dsn")
+func newUpstreamDB(ctx context.Context, dsn string) *sql.DB {
 	if dsn == "" {
 		return nil
 	}

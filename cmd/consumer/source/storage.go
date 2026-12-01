@@ -106,6 +106,7 @@ type storageReader struct {
 	// dispatchedFiles counts DML files read since the last completed scan was reported.
 	dispatchedFiles uint64
 	scanDuration    time.Duration
+	scanInterval    time.Duration
 	// Listing a directory needs a client that returns common prefixes.
 	bucket     string
 	bucketPath string
@@ -122,11 +123,17 @@ func newStorageReader(ctx context.Context, opts Options) *storageReader {
 		log.Panic("storage client initialization failed", zap.Error(err))
 	}
 
+	scanInterval := opts.FlushInterval
+	if scanInterval <= 0 {
+		scanInterval = storageScanInterval
+	}
+
 	reader := &storageReader{
 		storage:        storage,
 		dateSeparator:  util.GetOrZero(replicaConfig.Sink.DateSeparator),
 		fileExtension:  helper.GetFileExtension(opts.CodecConfig.Protocol),
 		fileIndexWidth: util.GetOrZero(replicaConfig.Sink.FileIndexWidth),
+		scanInterval:   scanInterval,
 		schemas:        make(map[cloudstorage.SchemaPathKey]*cloudstorage.SchemaFile),
 		pathTableKeys:  make(map[string]string),
 		fileIndices:    make(map[cloudstorage.DMLPathKey]map[cloudstorage.FileIndexKey]uint64),
@@ -499,7 +506,7 @@ func (c *storageReader) Read(ctx context.Context) ([]*Payload, error) {
 				select {
 				case <-ctx.Done():
 					return nil, context.Cause(ctx)
-				case <-time.After(storageScanInterval):
+				case <-time.After(c.scanInterval):
 				}
 			}
 
