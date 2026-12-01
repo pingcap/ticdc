@@ -16,6 +16,7 @@ package main
 import (
 	"fmt"
 	"net/http"
+	"os"
 
 	"github.com/go-oauth2/oauth2/v4/errors"
 	"github.com/go-oauth2/oauth2/v4/generates"
@@ -111,7 +112,8 @@ func main() {
 	_ = cmd.MarkFlagRequired("client-id")
 	_ = cmd.MarkFlagRequired("client-secret")
 	if err := cmd.Execute(); err != nil {
-		fmt.Println(err)
+		cmd.PrintErrln(err)
+		os.Exit(1)
 	}
 }
 
