@@ -203,7 +203,7 @@ func TestBalanceSchedulerBalancesWholeTableTraffic(t *testing.T) {
 		for _, id := range nodes {
 			reports = append(reports, &heartbeatpb.NodeLoad{NodeId: id.String(), BytesPerSecond: loads[id]})
 		}
-		tracker.Replace(reports, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE, time.Now())
+		tracker.Replace(reports, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE)
 		// Advance the observation window without sleeping in the unit test.
 		s.trafficBalance.pending = nil
 		s.trafficBalance.notBefore = time.Time{}
@@ -251,15 +251,14 @@ func TestBalanceSchedulerBalancesWholeTableTraffic(t *testing.T) {
 }
 
 func TestBalanceSchedulerRequiresReliableNodeLoad(t *testing.T) {
+	// Tracker expiry is covered at the exact time boundary by TestNodeLoadTracker.
 	for _, tc := range []struct {
 		name   string
 		status heartbeatpb.NodeLoadStatus
-		age    time.Duration
 		moves  bool
 	}{
-		{"incomplete", heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE, 0, false},
-		{"stale", heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE, replica.NodeLoadStaleThreshold + time.Second, false},
-		{"legacy count balance", heartbeatpb.NodeLoadStatus_LOAD_UNSUPPORTED, 0, true},
+		{"incomplete", heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE, false},
+		{"legacy count balance", heartbeatpb.NodeLoadStatus_LOAD_UNSUPPORTED, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfID, nm, oc, sc, ds, self := newDrainSchedulerTestHarness(t)
@@ -269,7 +268,7 @@ func TestBalanceSchedulerRequiresReliableNodeLoad(t *testing.T) {
 				addReplicatingSpan(t, cfID, sc, int64(i), self)
 			}
 			tracker := replica.NewNodeLoadTracker()
-			tracker.Replace([]*heartbeatpb.NodeLoad{{NodeId: self.String(), BytesPerSecond: 300}, {NodeId: "dest"}}, tc.status, time.Now().Add(-tc.age))
+			tracker.Replace([]*heartbeatpb.NodeLoad{{NodeId: self.String(), BytesPerSecond: 300}, {NodeId: "dest"}}, tc.status)
 			sc.SetNodeLoadTracker(tracker)
 			s := NewBalanceScheduler(cfID, nil, oc, sc, time.Second, common.DefaultMode, ds, 2, nil)
 			s.Execute()
@@ -290,7 +289,7 @@ func TestBalanceSchedulerUsesNodeTotalsAcrossChangefeeds(t *testing.T) {
 		r.UpdateStatus(&heartbeatpb.TableSpanStatus{CheckpointTs: 1, ComponentStatus: heartbeatpb.ComponentState_Working, EventSizePerSecond: 100})
 	}
 	tracker := replica.NewNodeLoadTracker()
-	tracker.Replace([]*heartbeatpb.NodeLoad{{NodeId: self.String(), BytesPerSecond: 1500}, {NodeId: "busy", BytesPerSecond: 2000}, {NodeId: "idle", BytesPerSecond: 100}}, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE, time.Now())
+	tracker.Replace([]*heartbeatpb.NodeLoad{{NodeId: self.String(), BytesPerSecond: 1500}, {NodeId: "busy", BytesPerSecond: 2000}, {NodeId: "idle", BytesPerSecond: 100}}, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE)
 	sc.SetNodeLoadTracker(tracker)
 	s := NewBalanceScheduler(cfID, nil, oc, sc, time.Second, common.DefaultMode, ds, 5, nil)
 	s.Execute()
@@ -311,7 +310,7 @@ func TestBalanceSchedulerDoesNotMoveAnIndivisibleHotTable(t *testing.T) {
 	r = addReplicatingSpan(t, cfID, sc, 2, "dest")
 	r.UpdateStatus(&heartbeatpb.TableSpanStatus{CheckpointTs: 1, ComponentStatus: heartbeatpb.ComponentState_Working, EventSizePerSecond: 1})
 	tracker := replica.NewNodeLoadTracker()
-	tracker.Replace([]*heartbeatpb.NodeLoad{{NodeId: self.String(), BytesPerSecond: 100}, {NodeId: "dest"}}, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE, time.Now())
+	tracker.Replace([]*heartbeatpb.NodeLoad{{NodeId: self.String(), BytesPerSecond: 100}, {NodeId: "dest"}}, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE)
 	sc.SetNodeLoadTracker(tracker)
 	s := NewBalanceScheduler(cfID, nil, oc, sc, time.Second, common.DefaultMode, ds, 5, nil)
 	s.Execute()
@@ -336,7 +335,7 @@ func TestBalanceSchedulerAvoidsBusyEventStoreTargets(t *testing.T) {
 				resource.Load{resource.Sink: 1000, kind: 100}.ToNodeLoad(self.String()),
 				resource.Load{resource.Sink: 0, kind: 2000}.ToNodeLoad("busy-store"),
 				resource.Load{resource.Sink: 0, kind: 0}.ToNodeLoad("idle"),
-			}, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE, time.Now())
+			}, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE)
 			sc.SetNodeLoadTracker(tracker)
 			s := NewBalanceScheduler(cfID, nil, oc, sc, time.Second, common.DefaultMode, ds, 5, nil)
 			s.Execute()
@@ -363,7 +362,7 @@ func TestCountBalanceSkipsRejectedEmptyNode(t *testing.T) {
 		resource.Load{resource.Sink: 0, resource.EventStoreWrite: 0}.ToNodeLoad(self.String()),
 		resource.Load{resource.Sink: 0, resource.EventStoreWrite: 2000}.ToNodeLoad("busy"),
 		resource.Load{resource.Sink: 0, resource.EventStoreWrite: 0}.ToNodeLoad("eligible"),
-	}, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE, time.Now())
+	}, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE)
 	sc.SetNodeLoadTracker(tracker)
 	s := NewBalanceScheduler(cfID, nil, oc, sc, time.Second, common.DefaultMode, ds, 5, nil)
 	s.Execute()

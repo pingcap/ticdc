@@ -14,6 +14,7 @@
 package scheduler
 
 import (
+	"fmt"
 	"math/rand"
 	"testing"
 
@@ -127,6 +128,92 @@ func TestBalanceTriesOtherTasksAndSources(t *testing.T) {
 			require.Equal(t, 1, moved)
 		})
 	}
+}
+
+func TestBalanceDoesNotRescanRejectedTasks(t *testing.T) {
+	for _, blockedSource := range []bool{true, false} {
+		t.Run(fmt.Sprintf("blockedSource=%t", blockedSource), func(t *testing.T) {
+			nodes := map[node.ID]*node.Info{
+				"source": {ID: "source"}, "target1": {ID: "target1"}, "target2": {ID: "target2"},
+			}
+			var replicating []*testReplication
+			movable := make(map[testReplicationID]bool)
+			for i := range 1000 {
+				id := testReplicationID(fmt.Sprintf("task-%d", i))
+				replicating = append(replicating, &testReplication{id: id, nodeID: "source"})
+				movable[id] = blockedSource || i%2 == 0
+			}
+			if blockedSource {
+				nodes["blocked"] = &node.Info{ID: "blocked"}
+				for i := range 1001 {
+					replicating = append(replicating, &testReplication{
+						id: testReplicationID(fmt.Sprintf("blocked-%d", i)), nodeID: "blocked",
+					})
+				}
+			}
+			type pair struct {
+				task   testReplicationID
+				target node.ID
+			}
+			rejected := make(map[pair]bool)
+			accepted := make(map[testReplicationID]bool)
+			calls := 0
+			moved := Balance(64, rand.New(rand.NewSource(1)), nodes, replicating,
+				func(r *testReplication, target node.ID) bool {
+					calls++
+					if !movable[r.id] {
+						p := pair{r.id, target}
+						require.False(t, rejected[p], "accepted moves must not restart rejected scans")
+						rejected[p] = true
+						return false
+					}
+					require.False(t, accepted[r.id], "each task can move only once per round")
+					accepted[r.id] = true
+					r.SetNodeID(target)
+					return true
+				})
+			require.Equal(t, 64, moved)
+			require.NotEmpty(t, rejected)
+			require.LessOrEqual(t, calls, len(replicating)*2, "each task tries at most two destinations")
+
+			// A rejection only defers a pair for this invocation. Fresh load or
+			// admission state can make the same pair eligible in the next round.
+			moved = Balance(1, rand.New(rand.NewSource(2)), nodes, replicating,
+				func(r *testReplication, target node.ID) bool {
+					return rejected[pair{r.id, target}]
+				})
+			require.Equal(t, 1, moved)
+		})
+	}
+}
+
+func BenchmarkBalanceRejectedCandidates(b *testing.B) {
+	nodes := map[node.ID]*node.Info{
+		"blocked": {ID: "blocked"}, "source": {ID: "source"},
+		"target1": {ID: "target1"}, "target2": {ID: "target2"},
+	}
+	var replicating []*testReplication
+	for _, source := range []node.ID{"blocked", "source"} {
+		for range 100_000 {
+			replicating = append(replicating, &testReplication{nodeID: source})
+		}
+	}
+	rejected := 0
+	b.ResetTimer()
+	for range b.N {
+		moved := Balance(1024, rand.New(rand.NewSource(1)), nodes, replicating,
+			func(r *testReplication, target node.ID) bool {
+				if r.GetNodeID() == "blocked" {
+					rejected++
+					return false
+				}
+				return true
+			})
+		if moved != 1024 {
+			b.Fatalf("moved %d tasks, want 1024", moved)
+		}
+	}
+	b.ReportMetric(float64(rejected)/float64(b.N), "rejections/op")
 }
 
 func TestCheckBalanceStatus(t *testing.T) {

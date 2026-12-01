@@ -191,7 +191,7 @@ func (m *Manager) onNodeHeartbeatResponse(msg *messaging.TargetMessage) {
 		m.writeGate.SetP2PRequired(true)
 	}
 	captureLeaseResponseCounter.WithLabelValues("accepted").Inc()
-	m.nodeLoads.Replace(response.NodeLoads, response.NodeLoadStatus, time.Now())
+	m.nodeLoads.Replace(response.NodeLoads, response.NodeLoadStatus)
 	m.node.lastAppliedLeaseSeq = requestSeq
 	for seq := range m.node.writeLeaseRequestSentAt {
 		if seq <= requestSeq {

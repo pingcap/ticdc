@@ -41,7 +41,7 @@ func NewNodeLoadTracker() *NodeLoadTracker {
 	return &NodeLoadTracker{status: heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE}
 }
 
-func (t *NodeLoadTracker) Replace(loads []*heartbeatpb.NodeLoad, status heartbeatpb.NodeLoadStatus, now time.Time) {
+func (t *NodeLoadTracker) Replace(loads []*heartbeatpb.NodeLoad, status heartbeatpb.NodeLoadStatus) {
 	if t == nil {
 		return
 	}
@@ -69,7 +69,7 @@ func (t *NodeLoadTracker) Replace(loads []*heartbeatpb.NodeLoad, status heartbea
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.rates, t.status, t.updatedAt = rates, status, now
+	t.rates, t.status, t.updatedAt = rates, status, time.Now()
 }
 
 // Snapshot returns immutable rates. Callers must copy them before projecting

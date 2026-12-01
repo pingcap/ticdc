@@ -41,7 +41,7 @@ func TestScheduleControllerSharesTrafficMoveLimit(t *testing.T) {
 			nm.GetAliveNodes()[self] = &node.Info{ID: self}
 			nm.GetAliveNodes()["target"] = &node.Info{ID: "target"}
 			tracker := replica.NewNodeLoadTracker()
-			tracker.Replace([]*heartbeatpb.NodeLoad{{NodeId: self.String(), BytesPerSecond: 400}, {NodeId: "target"}}, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE, time.Now())
+			tracker.Replace([]*heartbeatpb.NodeLoad{{NodeId: self.String(), BytesPerSecond: 400}, {NodeId: "target"}}, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE)
 			controllers := []*span.Controller{c.spanController, c.redoSpanController}
 			operators := []*operator.Controller{c.operatorController, c.redoOperatorController}
 			for i, sc := range controllers {
