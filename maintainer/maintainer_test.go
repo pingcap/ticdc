@@ -339,57 +339,42 @@ func TestMaintainerCheckpointTsMessageEpochFence(t *testing.T) {
 		info:         &config.ChangeFeedInfo{Epoch: 2},
 	}
 
-	// Stale non-zero epoch must be dropped without forwarding.
-	staleMsg := messaging.NewSingleTargetMessage(
-		node.ID("self"),
-		messaging.MaintainerManagerTopic,
-		&heartbeatpb.CheckpointTsMessage{
-			ChangefeedID:    cfID.ToPB(),
-			CheckpointTs:    50,
-			MaintainerEpoch: 1,
-		},
-	)
-	staleMsg.From = node.ID("stale-coordinator")
-	m.onMessage(staleMsg)
-	require.Empty(t, mockMC.GetMessageChannel())
+	cases := []struct {
+		name         string
+		from         node.ID
+		epoch        uint64
+		checkpointTs uint64
+		wantForward  bool
+	}{
+		{name: "stale non-zero epoch", from: "stale-coordinator", epoch: 1, checkpointTs: 50},
+		{name: "epoch zero compat", from: "coordinator", epoch: 0, checkpointTs: 100, wantForward: true},
+		{name: "matching epoch", from: "coordinator", epoch: 2, checkpointTs: 200, wantForward: true},
+	}
 
-	// Epoch 0 remains compatible during rolling upgrades and is stamped with the maintainer epoch on forward.
-	compatMsg := messaging.NewSingleTargetMessage(
-		node.ID("self"),
-		messaging.MaintainerManagerTopic,
-		&heartbeatpb.CheckpointTsMessage{
-			ChangefeedID:    cfID.ToPB(),
-			CheckpointTs:    100,
-			MaintainerEpoch: 0,
-		},
-	)
-	compatMsg.From = node.ID("coordinator")
-	m.onMessage(compatMsg)
-	forwarded := <-mockMC.GetMessageChannel()
-	require.Equal(t, node.ID("self"), forwarded.To)
-	require.Equal(t, messaging.HeartbeatCollectorTopic, forwarded.Topic)
-	forwardedPB := forwarded.Message[0].(*heartbeatpb.CheckpointTsMessage)
-	require.Equal(t, uint64(100), forwardedPB.CheckpointTs)
-	require.Equal(t, uint64(2), forwardedPB.MaintainerEpoch)
+	for _, tc := range cases {
+		msg := messaging.NewSingleTargetMessage(
+			node.ID("self"),
+			messaging.MaintainerManagerTopic,
+			&heartbeatpb.CheckpointTsMessage{
+				ChangefeedID:    cfID.ToPB(),
+				CheckpointTs:    tc.checkpointTs,
+				MaintainerEpoch: tc.epoch,
+			},
+		)
+		msg.From = tc.from
+		m.onMessage(msg)
 
-	// Matching epoch is forwarded with the current maintainer epoch.
-	currentMsg := messaging.NewSingleTargetMessage(
-		node.ID("self"),
-		messaging.MaintainerManagerTopic,
-		&heartbeatpb.CheckpointTsMessage{
-			ChangefeedID:    cfID.ToPB(),
-			CheckpointTs:    200,
-			MaintainerEpoch: 2,
-		},
-	)
-	currentMsg.From = node.ID("coordinator")
-	m.onMessage(currentMsg)
-	forwarded = <-mockMC.GetMessageChannel()
-	require.Equal(t, node.ID("self"), forwarded.To)
-	require.Equal(t, messaging.HeartbeatCollectorTopic, forwarded.Topic)
-	forwardedPB = forwarded.Message[0].(*heartbeatpb.CheckpointTsMessage)
-	require.Equal(t, uint64(200), forwardedPB.CheckpointTs)
-	require.Equal(t, uint64(2), forwardedPB.MaintainerEpoch)
+		if !tc.wantForward {
+			require.Empty(t, mockMC.GetMessageChannel(), tc.name)
+			continue
+		}
+		forwarded := <-mockMC.GetMessageChannel()
+		require.Equal(t, node.ID("self"), forwarded.To, tc.name)
+		require.Equal(t, messaging.HeartbeatCollectorTopic, forwarded.Topic, tc.name)
+		forwardedPB := forwarded.Message[0].(*heartbeatpb.CheckpointTsMessage)
+		require.Equal(t, tc.checkpointTs, forwardedPB.CheckpointTs, tc.name)
+		require.Equal(t, uint64(2), forwardedPB.MaintainerEpoch, tc.name)
+	}
 	require.Empty(t, mockMC.GetMessageChannel())
 }
 

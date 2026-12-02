@@ -618,6 +618,7 @@ func (h *CheckpointTsMessageHandler) Handle(dispatcherManager *DispatcherManager
 	}
 	checkpointTsMessage := messages[0]
 	dispatcherManager.MaintainerFenceMu.Lock()
+	defer dispatcherManager.MaintainerFenceMu.Unlock()
 	if !isMaintainerControlMessageAllowed(
 		dispatcherManager,
 		"drop stale checkpoint ts message",
@@ -626,14 +627,9 @@ func (h *CheckpointTsMessageHandler) Handle(dispatcherManager *DispatcherManager
 		checkpointTsMessage.From,
 		checkpointTsMessage.MaintainerEpoch,
 	) {
-		dispatcherManager.MaintainerFenceMu.Unlock()
 		return false
 	}
-	hasTableTrigger := dispatcherManager.GetTableTriggerEventDispatcher() != nil
-	dispatcherManager.MaintainerFenceMu.Unlock()
-	if hasTableTrigger {
-		dispatcherManager.addCheckpointTs(checkpointTsMessage.CheckpointTs)
-	}
+	dispatcherManager.addCheckpointTs(checkpointTsMessage.CheckpointTs)
 	return false
 }
 

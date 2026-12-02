@@ -150,31 +150,27 @@ func (m *Manager) recvMessages(ctx context.Context, msg *messaging.TargetMessage
 		messaging.TypeSetDispatcherDrainTargetRequest,
 		messaging.TypeNodeHeartbeatResponse,
 		messaging.TypeCheckpointTsMessage:
+		var (
+			cfID                *heartbeatpb.ChangefeedID
+			requireChangefeedID bool
+		)
 		switch msg.Type {
 		case messaging.TypeAddMaintainerRequest:
-			if msg.Message[0].(*heartbeatpb.AddMaintainerRequest).Id == nil {
-				log.Warn("ignore invalid maintainer message",
-					zap.Stringer("from", msg.From),
-					zap.String("type", msg.Type.String()),
-					zap.String("reason", "missing changefeed ID"))
-				return nil
-			}
+			cfID = msg.Message[0].(*heartbeatpb.AddMaintainerRequest).Id
+			requireChangefeedID = true
 		case messaging.TypeRemoveMaintainerRequest:
-			if msg.Message[0].(*heartbeatpb.RemoveMaintainerRequest).Id == nil {
-				log.Warn("ignore invalid maintainer message",
-					zap.Stringer("from", msg.From),
-					zap.String("type", msg.Type.String()),
-					zap.String("reason", "missing changefeed ID"))
-				return nil
-			}
+			cfID = msg.Message[0].(*heartbeatpb.RemoveMaintainerRequest).Id
+			requireChangefeedID = true
 		case messaging.TypeCheckpointTsMessage:
-			if msg.Message[0].(*heartbeatpb.CheckpointTsMessage).ChangefeedID == nil {
-				log.Warn("ignore invalid maintainer message",
-					zap.Stringer("from", msg.From),
-					zap.String("type", msg.Type.String()),
-					zap.String("reason", "missing changefeed ID"))
-				return nil
-			}
+			cfID = msg.Message[0].(*heartbeatpb.CheckpointTsMessage).ChangefeedID
+			requireChangefeedID = true
+		}
+		if requireChangefeedID && cfID == nil {
+			log.Warn("ignore invalid maintainer message",
+				zap.Stringer("from", msg.From),
+				zap.String("type", msg.Type.String()),
+				zap.String("reason", "missing changefeed ID"))
+			return nil
 		}
 		select {
 		case <-ctx.Done():
