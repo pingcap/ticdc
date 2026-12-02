@@ -17,7 +17,6 @@ import (
 	"context"
 	"math"
 	"sync"
-	"time"
 
 	"github.com/pingcap/log"
 	"github.com/pingcap/ticdc/heartbeatpb"
@@ -56,7 +55,6 @@ type ddlJobFetcher struct {
 
 	keyspaceID uint32
 
-	restoreRegistry      *model.TableInfo
 	ddlTableInfo         *event.DDLTableInfo
 	onceInitDDLTableInfo sync.Once
 }
@@ -93,35 +91,6 @@ func (p *ddlJobFetcher) run(startTs uint64) error {
 		return err
 	}
 	spans = append(spans, refreshSpans...)
-	// CDC can be started alongside an unbootstrapped TiDB. Discovering an
-	// empty mysql catalog once would permanently omit the registry stream.
-	if p.kvStorage != nil {
-		for {
-			current, err := p.kvStorage.CurrentVersion(kv.GlobalTxnScope)
-			if err != nil {
-				return errors.WrapError(errors.ErrMetaListDatabases, err)
-			}
-			bootstrapVersion, err := getSnapshotMeta(p.kvStorage, current.Ver).GetBootstrapVersion()
-			if err != nil {
-				return errors.WrapError(errors.ErrMetaListDatabases, err)
-			}
-			if bootstrapVersion > 0 {
-				break
-			}
-			select {
-			case <-p.ctx.Done():
-				return p.ctx.Err()
-			case <-time.After(200 * time.Millisecond):
-			}
-		}
-	}
-	registrySpan, err := p.initRestoreRegistry(startTs)
-	if err != nil {
-		return err
-	}
-	if registrySpan != nil {
-		spans = append(spans, *registrySpan)
-	}
 	subIDs := make([]logpuller.SubscriptionID, len(spans))
 	for i := range spans {
 		subID := p.subClient.AllocSubscriptionID()
@@ -191,7 +160,7 @@ func (p *ddlJobFetcher) tryAdvanceResolvedTs(subID logpuller.SubscriptionID, new
 
 func (p *ddlJobFetcher) input(kvs []common.RawKVEntry, _ func()) bool {
 	for _, entry := range kvs {
-		if p.schemaRefreshEntry(&entry) || p.restoreRegistryEntry(&entry) {
+		if p.schemaRefreshEntry(&entry) {
 			continue
 		}
 		job, err := p.unmarshalDDL(&entry)

@@ -24,7 +24,6 @@ import (
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/log"
 	"github.com/pingcap/ticdc/heartbeatpb"
-	"github.com/pingcap/ticdc/logservice/schemastore"
 	"github.com/pingcap/ticdc/maintainer/replica"
 	"github.com/pingcap/ticdc/pkg/bootstrap"
 	"github.com/pingcap/ticdc/pkg/common"
@@ -792,24 +791,6 @@ func (m *Maintainer) calculateNewCheckpointTs() (*heartbeatpb.Watermark, bool) {
 
 	if !updateCheckpointTs {
 		return nil, false
-	}
-
-	// Restore control is read independently of table progress: only the committed
-	// checkpoint is capped, so ordinary DML and DDL continue to reach the sink.
-	if provider, ok := appcontext.TryGetService[schemastore.RestoreProgressProvider](appcontext.SchemaStore); ok {
-		limit, _, err := provider.RestoreCheckpoint(m.controller.keyspaceMeta, m.info.Config.Filter.Rules,
-			util.GetOrZero(m.info.Config.CaseSensitive))
-		if err != nil {
-			m.handleError(err)
-			return nil, false
-		}
-		// A restarted schema store may still be replaying control events older
-		// than the committed checkpoint. Wait for it; never roll progress back.
-		// Restored table admission separately rejects checkpointTs > R.
-		if limit < m.getWatermark().CheckpointTs {
-			return nil, false
-		}
-		newWatermark.CheckpointTs = min(newWatermark.CheckpointTs, limit)
 	}
 
 	newWatermark.UpdateMin(heartbeatpb.Watermark{CheckpointTs: minCheckpointTsForBarrier, ResolvedTs: minCheckpointTsForBarrier})

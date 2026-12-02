@@ -79,11 +79,13 @@ func (p *ddlJobFetcher) schemaRefreshEntry(entry *common.RawKVEntry) bool {
 		})
 		return true
 	}
-	if !diff.RegenerateSchemaMap && diff.Type != model.ActionRefreshMeta {
+	globalRefresh := diff.Type == model.ActionNone && diff.RegenerateSchemaMap &&
+		diff.SchemaID == -1 && diff.TableID == -1
+	if !globalRefresh && diff.Type != model.ActionRefreshMeta {
 		return true
 	}
 	schemaID, tableID := diff.SchemaID, diff.TableID
-	if diff.RegenerateSchemaMap {
+	if globalRefresh {
 		schemaID, tableID = 0, 0
 	}
 	p.cacheDDLEvent(DDLJobWithCommitTs{Job: &model.Job{

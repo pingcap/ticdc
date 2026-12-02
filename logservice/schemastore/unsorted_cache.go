@@ -35,12 +35,6 @@ func ddlEventLess(a, b DDLJobWithCommitTs) bool {
 	if a.Job.BinlogInfo.SchemaVersion != b.Job.BinlogInfo.SchemaVersion {
 		return a.Job.BinlogInfo.SchemaVersion < b.Job.BinlogInfo.SchemaVersion
 	}
-	if (a.Registry != nil) != (b.Registry != nil) {
-		return a.Registry != nil
-	}
-	if a.Registry != nil {
-		return a.Registry.ID < b.Registry.ID
-	}
 	if (a.Err != nil) != (b.Err != nil) {
 		return a.Err != nil
 	}

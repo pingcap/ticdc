@@ -31,31 +31,38 @@ import (
 
 func TestPitrMetaSignalCommitBoundary(t *testing.T) {
 	for _, tc := range []struct {
-		name                string
-		hasDiff, regenerate bool
-		duplicates          int
-		want                int
+		name                        string
+		hasDiff, regenerate, global bool
+		action                      model.ActionType
+		duplicates, want            int
 	}{
-		{"allocation before schema diff", false, false, 1, 0},
-		{"ordinary schema diff", true, false, 1, 0},
-		{"explicit rebuild marker", true, true, 1, 1},
-		{"duplicate marker delivery", true, true, 2, 1},
+		{name: "allocation before schema diff", duplicates: 1},
+		{name: "ordinary schema diff", hasDiff: true, action: model.ActionAddColumn, duplicates: 1},
+		{name: "explicit rebuild marker", hasDiff: true, regenerate: true, global: true, duplicates: 1, want: 1},
+		{name: "duplicate marker delivery", hasDiff: true, regenerate: true, global: true, duplicates: 2, want: 1},
+		{name: "flashback public diff", hasDiff: true, regenerate: true, global: true, action: model.ActionFlashbackCluster, duplicates: 1},
+		{name: "unrecognized rebuild", hasDiff: true, regenerate: true, duplicates: 1},
+		{name: "scoped refresh without registry", hasDiff: true, action: model.ActionRefreshMeta, duplicates: 1, want: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store, err := mockstore.NewMockStore()
 			require.NoError(t, err)
 			defer store.Close()
+			diff := model.SchemaDiff{Version: 12345, Type: tc.action, RegenerateSchemaMap: tc.regenerate}
+			if tc.global {
+				diff.SchemaID = -1
+				diff.TableID = -1
+			}
 			if tc.hasDiff {
 				txn, err := store.Begin()
 				require.NoError(t, err)
-				require.NoError(t, meta.NewMutator(txn).SetSchemaDiff(&model.SchemaDiff{Version: 12345, RegenerateSchemaMap: tc.regenerate}))
+				require.NoError(t, meta.NewMutator(txn).SetSchemaDiff(&diff))
 				require.NoError(t, txn.Commit(context.Background()))
 			}
 			version, err := store.CurrentVersion(kv.GlobalTxnScope)
 			require.NoError(t, err)
 			cache := newDDLCache()
 			p := &ddlJobFetcher{kvStorage: store, cacheDDLEvent: cache.addDDLEvent}
-			diff := model.SchemaDiff{Version: 12345, RegenerateSchemaMap: tc.regenerate}
 			value, err := json.Marshal(diff)
 			require.NoError(t, err)
 			key := schemaVersionKey()

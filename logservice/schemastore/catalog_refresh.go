@@ -16,12 +16,15 @@ package schemastore
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"slices"
 
 	"github.com/pingcap/ticdc/pkg/common"
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/filter"
+	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
 )
 
@@ -48,37 +51,14 @@ func (p *persistentStorage) reloadCatalogWithAdmission(
 	}
 	p.mu.RUnlock()
 	reader := getSnapshotMeta(p.kvStorage, ts)
-	dbs, err := reader.ListDatabases()
+	catalogs, foundSchema, foundTable, err := readCatalogScope(ctx, reader, schemaID, tableID)
 	if err != nil {
-		return nil, errors.WrapError(errors.ErrMetaListDatabases, err)
+		return nil, err
 	}
 	raw := &PersistedDDLEvent{
 		CatalogAdmission: admit, Type: byte(model.ActionRefreshMeta), FinishedTs: ts, StartTs: ts, SchemaVersion: version,
 	}
-	foundSchema, foundTable := schemaID <= 0, tableID <= 0
-	for _, db := range dbs {
-		if filter.IsSysSchema(db.Name.O) || (schemaID > 0 && db.ID != schemaID) {
-			continue
-		}
-		foundSchema = true
-		tables, err := reader.ListTables(ctx, db.ID)
-		if err != nil {
-			return nil, errors.WrapError(errors.ErrMetaListDatabases, err)
-		}
-		catalog := SchemaCatalog{SchemaID: db.ID, SchemaName: db.Name.O}
-		for _, info := range tables {
-			if tableID > 0 && info.ID != tableID {
-				continue
-			}
-			foundTable = true
-			// Sequences do not have a row subscription.
-			if info.IsSequence() {
-				continue
-			}
-			catalog.Tables = append(catalog.Tables, info)
-		}
-		raw.Catalog = append(raw.Catalog, catalog)
-	}
+	raw.Catalog = catalogs
 	if !foundSchema {
 		if !admit {
 			return nil, errors.ErrSnapshotSchemaNotFound.GenWithStackByArgs(schemaID)
@@ -91,6 +71,34 @@ func (p *persistentStorage) reloadCatalogWithAdmission(
 	}
 	// RefreshMeta also represents deletion. A preceding database refresh may
 	// already have removed this ID; repeated explicit deletions are harmless.
+	fingerprints := make(map[int64][32]byte)
+	if admit {
+		for _, db := range raw.Catalog {
+			for _, info := range db.Tables {
+				value, err := json.Marshal(struct {
+					SchemaID   int64
+					SchemaName string
+					Table      *model.TableInfo
+				}{db.SchemaID, db.SchemaName, info})
+				if err != nil {
+					return nil, errors.WrapError(errors.ErrMarshalFailed, err)
+				}
+				fingerprints[info.ID] = sha256.Sum256(value)
+			}
+		}
+		if tableID > 0 && len(fingerprints) == 1 {
+			p.mu.RLock()
+			previous, covered := p.catalogFingerprints[tableID]
+			current := p.tableMap[tableID]
+			unchanged := covered && current != nil && current.SchemaID == schemaID && previous == fingerprints[tableID]
+			p.mu.RUnlock()
+			if unchanged {
+				// The preceding catalog event already owns admission and history.
+				// Do not emit another add-table event or change its start boundary.
+				return nil, nil
+			}
+		}
+	}
 	if admit {
 		if err := p.captureCatalogBefore(raw, schemaID, tableID); err != nil {
 			return nil, err
@@ -143,7 +151,75 @@ func (p *persistentStorage) reloadCatalogWithAdmission(
 		event:       raw,
 		databaseMap: p.databaseMap, tableMap: p.tableMap, partitionMap: p.partitionMap,
 	})
+	if !admit {
+		clear(p.catalogFingerprints)
+	} else {
+		if p.catalogFingerprints == nil {
+			p.catalogFingerprints = make(map[int64][32]byte)
+		}
+		for _, db := range raw.CatalogBefore {
+			for _, info := range db.Tables {
+				delete(p.catalogFingerprints, info.ID)
+			}
+		}
+		for id, fingerprint := range fingerprints {
+			p.catalogFingerprints[id] = fingerprint
+		}
+	}
 	return raw, nil
+}
+
+// readCatalogScope performs point reads when the refresh names an object.
+func readCatalogScope(ctx context.Context, reader meta.Reader, schemaID, tableID int64) ([]SchemaCatalog, bool, bool, error) {
+	var dbs []*model.DBInfo
+	if schemaID > 0 {
+		db, err := reader.GetDatabase(schemaID)
+		if err != nil {
+			return nil, false, false, errors.WrapError(errors.ErrMetaOpFailed, err)
+		}
+		if db != nil {
+			dbs = append(dbs, db)
+		}
+	} else {
+		var err error
+		dbs, err = reader.ListDatabases()
+		if err != nil {
+			return nil, false, false, errors.WrapError(errors.ErrMetaOpFailed, err)
+		}
+	}
+	foundSchema, foundTable := schemaID <= 0, tableID <= 0
+	var catalogs []SchemaCatalog
+	for _, db := range dbs {
+		if filter.IsSysSchema(db.Name.O) {
+			continue
+		}
+		foundSchema = true
+		var tables []*model.TableInfo
+		if tableID > 0 {
+			info, err := reader.GetTable(db.ID, tableID)
+			if err != nil {
+				return nil, false, false, errors.WrapError(errors.ErrMetaOpFailed, err)
+			}
+			if info != nil {
+				tables = append(tables, info)
+			}
+		} else {
+			var err error
+			tables, err = reader.ListTables(ctx, db.ID)
+			if err != nil {
+				return nil, false, false, errors.WrapError(errors.ErrMetaOpFailed, err)
+			}
+		}
+		catalog := SchemaCatalog{SchemaID: db.ID, SchemaName: db.Name.O}
+		for _, info := range tables {
+			foundTable = true
+			if !info.IsSequence() {
+				catalog.Tables = append(catalog.Tables, info)
+			}
+		}
+		catalogs = append(catalogs, catalog)
+	}
+	return catalogs, foundSchema, foundTable, nil
 }
 
 func updateDDLHistoryForCatalog(args updateDDLHistoryFuncArgs) []uint64 {

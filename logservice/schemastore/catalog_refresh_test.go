@@ -19,8 +19,10 @@ import (
 	"testing"
 
 	"github.com/pingcap/ticdc/pkg/common"
+	"github.com/pingcap/ticdc/pkg/config"
 	"github.com/pingcap/ticdc/pkg/config/kerneltype"
 	"github.com/pingcap/ticdc/pkg/errors"
+	"github.com/pingcap/ticdc/pkg/filter"
 	"github.com/pingcap/ticdc/pkg/txnutil/gc"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
@@ -165,7 +167,6 @@ func TestPitrRegisterChecksUpstreamGC(t *testing.T) {
 	p.tableTriggerDDLHistory = updateDDLHistoryForCatalog(updateDDLHistoryFuncArgs{ddlEvent: raw, tablesDDLHistory: p.tablesDDLHistory})
 	updateSchemaMetadataForCatalog(updateSchemaMetadataFuncArgs{event: raw, databaseMap: p.databaseMap, tableMap: p.tableMap, partitionMap: p.partitionMap})
 	local := &keyspaceSchemaStore{ctx: ctx, dataStorage: p}
-	local.applyRestoreRegistry(&restoreRegistryEvent{ID: 1, CommitTs: 90, Rules: []string{"db.*"}, Status: "running"})
 	local.resolvedTs.Store(1000)
 	pdClient := &gc.MockPDClient{}
 	store := &schemaStore{pdCli: pdClient, keyspaceSchemaStoreMap: map[uint32]*keyspaceSchemaStore{0: local}}
@@ -173,10 +174,18 @@ func TestPitrRegisterChecksUpstreamGC(t *testing.T) {
 	err := store.RegisterTable(ctx, common.DefaultKeyspace, 20, 100)
 	require.True(t, errors.ErrSnapshotLostByGC.Equal(errors.Cause(err)))
 	require.Empty(t, p.tableRegisteredCount)
-	_, _, checkpointErr := store.RestoreCheckpoint(common.DefaultKeyspace, []string{"db.*"}, false)
-	require.True(t, errors.ErrSnapshotLostByGC.Equal(errors.Cause(checkpointErr)))
-	_, _, checkpointErr = store.RestoreCheckpoint(common.DefaultKeyspace, []string{"unrelated.*"}, false)
-	require.NoError(t, checkpointErr)
+	affected, err := filter.NewFilter(&config.FilterConfig{Rules: []string{"db.*"}}, "", false, false)
+	require.NoError(t, err)
+	events, end, err := store.FetchTableTriggerDDLEvents(common.DefaultKeyspace, common.NewDispatcherID(), affected, nil, 100, 100)
+	require.NoError(t, err)
+	require.Equal(t, uint64(100), end)
+	require.Len(t, events, 1)
+	require.Contains(t, events[0].Err, "GC")
+	unrelated, err := filter.NewFilter(&config.FilterConfig{Rules: []string{"unrelated.*"}}, "", false, false)
+	require.NoError(t, err)
+	require.Nil(t, local.schemaErrorForFilter(unrelated))
+	// The GC loss above is terminal. The following checks model a fresh attempt.
+	local.schemaErrors = nil
 	pdClient.UpdateGCSafePointFunc = func(context.Context, uint64) (uint64, error) {
 		return 99, errors.ErrPDEtcdAPIError.GenWithStackByArgs()
 	}

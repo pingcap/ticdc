@@ -81,6 +81,9 @@ type persistentStorage struct {
 	upperBoundChanged bool
 
 	tableMap map[int64]*BasicTableInfo
+	// Fingerprints cover only successfully applied catalog snapshots. Ordinary
+	// DDL invalidates them; they are a disposable optimization, not history.
+	catalogFingerprints map[int64][32]byte
 
 	partitionMap map[int64]BasicPartitionInfo
 
@@ -791,6 +794,7 @@ func (p *persistentStorage) handleDDLJobWithRestore(job *model.Job, snapshotDDL 
 		p.mu.Unlock()
 		return nil
 	}
+	clear(p.catalogFingerprints)
 
 	// ALTER TABLE t2 ADD FULLTEXT INDEX (b) WITH PARSER standard;
 	// TODO: remove this after ADD FULLTEXT INDEX has a dedicated action type in tidb repo
