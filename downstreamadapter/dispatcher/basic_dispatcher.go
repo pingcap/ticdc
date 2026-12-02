@@ -280,6 +280,9 @@ func NewBasicDispatcher(
 	if dispatcher.IsTableTriggerDispatcher() {
 		dispatcher.addTableCheckpointBlocker = newCheckpointBlocker()
 	}
+	if sharedInfo != nil {
+		dispatcher.tableProgress.sinkLoad = sharedInfo.SinkLoad.Recorder()
+	}
 	dispatcher.resolvedTs.Store(startTs)
 
 	return dispatcher
