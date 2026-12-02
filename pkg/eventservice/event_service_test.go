@@ -970,6 +970,29 @@ func TestMsgToDispatcherInfoRejectsMalformedRequests(t *testing.T) {
 	require.Equal(t, []DispatcherInfo{validRemove, validRegister}, infos)
 }
 
+func TestEmitSyncPointEventNonPositiveIntervalDoesNotLoop(t *testing.T) {
+	info := newMockDispatcherInfo(t, 100, common.NewDispatcherID(), 1, eventpb.ActionType_ACTION_TYPE_REGISTER)
+	cfStatus := newChangefeedStatusForTest(t, info)
+	stat := newDispatcherStat(info, 1, 1, nil, cfStatus)
+
+	ch := make(chan *wrapEvent, 4)
+	broker := &eventBroker{
+		messageCh: []chan *wrapEvent{ch},
+	}
+
+	stat.enableSyncPoint = true
+	stat.nextSyncPoint.Store(10)
+	stat.syncPointInterval = 0
+	require.False(t, broker.hasSyncPointEventsBeforeTs(1000, stat))
+	broker.emitSyncPointEventIfNeeded(1000, stat, node.ID("peer"))
+	require.Empty(t, ch)
+
+	stat.syncPointInterval = -time.Second
+	require.False(t, broker.hasSyncPointEventsBeforeTs(1000, stat))
+	broker.emitSyncPointEventIfNeeded(1000, stat, node.ID("peer"))
+	require.Empty(t, ch)
+}
+
 func newChangefeedStatusForTest(t testing.TB, info DispatcherInfo) *changefeedStatus {
 	t.Helper()
 

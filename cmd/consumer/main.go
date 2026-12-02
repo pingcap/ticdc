@@ -32,12 +32,38 @@ import (
 const profileAddress = "127.0.0.1:6060"
 
 type options struct {
+	// Common options shared across Kafka, Pulsar, and Storage sources.
 	upstreamURI     string
 	downstreamURI   string
 	configFile      string
 	consumerID      string
 	logFile         string
+	logLevel        string
+	timezone        string
 	enableProfiling bool
+
+	// Kafka options for consumer group, Avro/Debezium schema lookup, and upstream row lookup.
+	consumerGroupID   string
+	schemaRegistryURI string
+	upstreamTiDBDSN   string
+
+	// Transport TLS options shared by Kafka and Pulsar sources.
+	ca   string
+	cert string
+	key  string
+
+	// Pulsar authentication options for mTLS and OAuth2 connections.
+	authTLSCertificatePath string
+	authTLSPrivateKeyPath  string
+	oauth2PrivateKey       string
+	oauth2IssuerURL        string
+	oauth2ClientID         string
+	oauth2Scope            string
+	oauth2Audience         string
+
+	// Storage options for cloud storage scan cadence and DML file naming.
+	flushInterval  time.Duration
+	fileIndexWidth int
 }
 
 func main() {
@@ -91,13 +117,46 @@ func newCommand() *cobra.Command {
 	})
 
 	flags := command.Flags()
+
+	// Common options (Kafka, Pulsar, and Storage).
 	flags.StringVar(&options.upstreamURI, "upstream-uri", "", "Kafka, Pulsar, or Storage source URI")
 	flags.StringVar(&options.downstreamURI, "downstream-uri", "", "downstream sink URI")
 	flags.StringVar(&options.configFile, "config", "", "consumer configuration file")
 	flags.StringVar(&options.consumerID, "consumer-id", "",
 		"Kafka group ID or Pulsar subscription name (random if omitted)")
 	flags.StringVar(&options.logFile, "log-file", "cdc_consumer.log", "log file path")
+	flags.StringVar(&options.logLevel, "log-level", "info", "log level")
+	flags.StringVar(&options.timezone, "tz", "System", "consumer time zone")
 	flags.BoolVar(&options.enableProfiling, "enable-profiling", false, "enable pprof on "+profileAddress)
+
+	// Kafka options (consumer group, Avro schema registry, and handle-key-only / claim-check upstream lookup).
+	flags.StringVar(&options.consumerGroupID, "consumer-group-id", "",
+		"Kafka consumer group ID (alias for --consumer-id)")
+	flags.StringVar(&options.schemaRegistryURI, "schema-registry-uri", "",
+		"Kafka Avro/Debezium-Avro schema registry URI")
+	flags.StringVar(&options.upstreamTiDBDSN, "upstream-tidb-dsn", "",
+		"upstream TiDB DSN for Kafka handle-key-only, simple, and claim-check lookup")
+
+	// Kafka and Pulsar TLS transport options.
+	flags.StringVar(&options.ca, "ca", "", "CA certificate path for Kafka/Pulsar TLS")
+	flags.StringVar(&options.cert, "cert", "", "client certificate path for Kafka/Pulsar TLS")
+	flags.StringVar(&options.key, "key", "", "client private key path for Kafka/Pulsar TLS")
+
+	// Pulsar authentication options (mTLS and OAuth2).
+	flags.StringVar(&options.authTLSCertificatePath, "auth-tls-certificate-path", "",
+		"Pulsar mTLS authentication certificate path")
+	flags.StringVar(&options.authTLSPrivateKeyPath, "auth-tls-private-key-path", "",
+		"Pulsar mTLS authentication private key path")
+	flags.StringVar(&options.oauth2PrivateKey, "oauth2-private-key", "", "Pulsar OAuth2 private key path")
+	flags.StringVar(&options.oauth2IssuerURL, "oauth2-issuer-url", "", "Pulsar OAuth2 issuer URL")
+	flags.StringVar(&options.oauth2ClientID, "oauth2-client-id", "", "Pulsar OAuth2 client ID")
+	flags.StringVar(&options.oauth2Scope, "oauth2-scope", "", "Pulsar OAuth2 scope")
+	flags.StringVar(&options.oauth2Audience, "oauth2-audience", "", "Pulsar OAuth2 audience")
+
+	// Storage options (scan interval and DML file index formatting).
+	flags.DurationVar(&options.flushInterval, "flush-interval", 2*time.Second, "storage scan interval")
+	flags.IntVar(&options.fileIndexWidth, "file-index-width", 0,
+		"storage file index width (uses config or default if unset)")
 
 	return command
 }

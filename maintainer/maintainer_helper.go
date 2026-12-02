@@ -18,7 +18,6 @@ import (
 
 	"github.com/pingcap/ticdc/heartbeatpb"
 	"github.com/pingcap/ticdc/maintainer/replica"
-	"github.com/pingcap/ticdc/pkg/common"
 	"github.com/pingcap/ticdc/pkg/node"
 )
 
@@ -56,10 +55,14 @@ func (c *WatermarkCaptureMap) Delete(nodeID node.ID) {
 
 // GetDispatcherCount returns the number of dispatchers.
 func (m *Maintainer) GetDispatcherCount(mode int64) int {
-	if common.IsRedoMode(mode) {
-		return len(m.controller.redoSpanController.GetAllTasks())
+	if m.controller == nil {
+		return 0
 	}
-	return len(m.controller.spanController.GetAllTasks())
+	sc := m.controller.getSpanController(mode)
+	if sc == nil {
+		return 0
+	}
+	return len(sc.GetAllTasks())
 }
 
 // MoveTable moves a table to a specific node.
@@ -74,10 +77,14 @@ func (m *Maintainer) MoveSplitTable(tableId int64, targetNode node.ID, mode int6
 
 // GetTables returns all tables.
 func (m *Maintainer) GetTables(mode int64) []*replica.SpanReplication {
-	if common.IsRedoMode(mode) {
-		return m.controller.redoSpanController.GetAllTasks()
+	if m.controller == nil {
+		return nil
 	}
-	return m.controller.spanController.GetAllTasks()
+	sc := m.controller.getSpanController(mode)
+	if sc == nil {
+		return nil
+	}
+	return sc.GetAllTasks()
 }
 
 // SplitTableByRegionCount split table based on region count

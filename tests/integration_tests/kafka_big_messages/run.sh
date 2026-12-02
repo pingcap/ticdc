@@ -125,16 +125,19 @@ function run_protocol_case() {
 	else
 		cdc_cli_changefeed create --start-ts="$start_ts" --sink-uri="$sink_uri" -c "$changefeed_id"
 	fi
-	local consumer_uri="$sink_uri"
+	local consumer_args=(
+		--upstream-uri "$sink_uri"
+		--consumer-id "${changefeed_id}-$$"
+		--downstream-uri "mysql://root@${DOWN_TIDB_HOST}:${DOWN_TIDB_PORT}/?enable-ddl-ts=false"
+		--log-file "$work_dir/cdc_consumer.log"
+	)
 	if [ "$schema_registry_uri" != "" ]; then
-		consumer_uri="${consumer_uri}&schema-registry=$(printf '%s' "$schema_registry_uri" | jq -sRr @uri)"
+		consumer_args+=(--schema-registry-uri "$schema_registry_uri")
 	fi
 	if [[ "$protocol_case" == simple_* ]]; then
-		consumer_uri="${consumer_uri}&upstream-tidb-dsn=$(printf '%s' "root@tcp(${UP_TIDB_HOST}:${UP_TIDB_PORT})/?" | jq -sRr @uri)"
+		consumer_args+=(--upstream-tidb-dsn "root@tcp(${UP_TIDB_HOST}:${UP_TIDB_PORT})/?")
 	fi
-	cdc_consumer --upstream-uri "$consumer_uri" --consumer-id "${changefeed_id}-$$" \
-		--downstream-uri "mysql://root@${DOWN_TIDB_HOST}:${DOWN_TIDB_PORT}/?enable-ddl-ts=false" \
-		--log-file "$work_dir/cdc_consumer.log" >>"$work_dir/cdc_consumer_stdout.log" 2>&1 &
+	cdc_consumer "${consumer_args[@]}" >>"$work_dir/cdc_consumer_stdout.log" 2>&1 &
 	consumer_pid=$!
 	wait_changefeed_state "$pd_addr" "$changefeed_id" "normal" "null"
 

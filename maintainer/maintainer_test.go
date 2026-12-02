@@ -1041,3 +1041,19 @@ func TestUpdateMetricsSyncPoint(t *testing.T) {
 	require.False(t, maintainerSyncPointTsGauge.DeleteLabelValues(cfID.Keyspace(), cfID.Name()))
 	require.False(t, maintainerSyncPointTsLagGauge.DeleteLabelValues(cfID.Keyspace(), cfID.Name()))
 }
+
+func TestMaintainerGetDispatcherCountAndTablesWithNilRedoController(t *testing.T) {
+	t.Parallel()
+
+	m := &Maintainer{
+		controller: &Controller{},
+	}
+	require.Equal(t, 0, m.GetDispatcherCount(common.RedoMode))
+	require.Nil(t, m.GetTables(common.RedoMode))
+	require.Equal(t, 0, m.GetDispatcherCount(common.DefaultMode))
+	require.Nil(t, m.GetTables(common.DefaultMode))
+
+	mNil := &Maintainer{}
+	require.Equal(t, 0, mNil.GetDispatcherCount(common.RedoMode))
+	require.Nil(t, mNil.GetTables(common.RedoMode))
+}

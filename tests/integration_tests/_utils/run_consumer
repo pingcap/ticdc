@@ -1,12 +1,13 @@
 #!/bin/bash
 
-# Parameters: work directory, upstream URI, optional config, optional log suffix.
+# Parameters: work directory, upstream URI, optional config, optional log suffix, extra consumer flags.
 set -eu
 
 workdir=$1
 upstream_uri=$2
 consumer_config=${3:-}
 log_suffix=${4:-}
+shift 4 2>/dev/null || shift $#
 consumer_id="${TEST_NAME:-consumer}-$$"
 case "$upstream_uri" in
 pulsar*) consumer_id=pulsar-test-subscription ;;
@@ -20,6 +21,9 @@ args=(
 )
 if [ -n "$consumer_config" ]; then
 	args+=(--config "$consumer_config")
+fi
+if [ "$#" -gt 0 ]; then
+	args+=("$@")
 fi
 
 echo "[$(date)] <<<<<< START consumer in ${TEST_NAME:-consumer} case >>>>>>"
