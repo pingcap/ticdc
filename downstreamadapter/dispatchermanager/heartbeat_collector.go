@@ -275,7 +275,7 @@ func (c *HeartBeatCollector) RecvMessages(_ context.Context, msg *messaging.Targ
 		checkpointTsMessage := msg.Message[0].(*heartbeatpb.CheckpointTsMessage)
 		c.checkpointTsMessageDynamicStream.Push(
 			common.NewChangefeedGIDFromPB(checkpointTsMessage.ChangefeedID),
-			NewCheckpointTsMessage(checkpointTsMessage))
+			NewCheckpointTsMessage(msg.From, checkpointTsMessage))
 	case messaging.TypeRedoResolvedTsForwardMessage:
 		redoMessage := msg.Message[0].(*heartbeatpb.RedoResolvedTsForwardMessage)
 		c.redoResolvedTsForwardMessageDynamicStream.Push(
