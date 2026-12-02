@@ -24,7 +24,9 @@ import (
 	"github.com/pingcap/ticdc/downstreamadapter/sink/redo"
 	"github.com/pingcap/ticdc/heartbeatpb"
 	"github.com/pingcap/ticdc/pkg/common"
+	"github.com/pingcap/ticdc/pkg/messaging"
 	"github.com/pingcap/ticdc/pkg/node"
+	"github.com/pingcap/ticdc/utils/dynstream"
 	"github.com/stretchr/testify/require"
 )
 
@@ -449,4 +451,42 @@ func TestDispatcherManagerIsRedoReadyRequiresPublication(t *testing.T) {
 	dm.redoReady.Store(true)
 
 	require.True(t, dm.IsRedoReady())
+}
+
+func TestUnknownScheduleActionIgnored(t *testing.T) {
+	t.Parallel()
+
+	changefeedID := common.NewChangeFeedIDWithName("test-changefeed", "test-namespace")
+	dispatcherID := common.NewDispatcherID()
+	unknownReq := &heartbeatpb.ScheduleDispatcherRequest{
+		ChangefeedID: changefeedID.ToPB(),
+		Config: &heartbeatpb.DispatcherConfig{
+			DispatcherID: dispatcherID.ToPB(),
+			Mode:         common.DefaultMode,
+		},
+		ScheduleAction: heartbeatpb.ScheduleAction(99),
+	}
+
+	collector := &HeartBeatCollector{}
+	targetMsg := messaging.NewSingleTargetMessage(
+		node.ID("target"),
+		messaging.HeartbeatCollectorTopic,
+		unknownReq,
+	)
+	targetMsg.From = node.ID("maintainer")
+	require.NoError(t, collector.RecvMessages(context.Background(), targetMsg))
+
+	dm := &DispatcherManager{
+		changefeedID:  changefeedID,
+		dispatcherMap: newDispatcherMap[*dispatcher.EventDispatcher](),
+	}
+	req := NewSchedulerDispatcherRequest("maintainer", unknownReq)
+
+	_, ok := preCheckForSchedulerHandler(req, dm)
+	require.False(t, ok)
+
+	handler := &SchedulerDispatcherRequestHandler{}
+	require.Equal(t, dynstream.DefaultEventType, handler.GetType(req))
+	require.False(t, handler.Handle(dm, req))
+	require.Equal(t, 0, dm.dispatcherMap.Len())
 }

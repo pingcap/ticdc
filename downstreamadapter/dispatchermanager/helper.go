@@ -239,7 +239,7 @@ func (h *SchedulerDispatcherRequestHandler) Handle(dispatcherManager *Dispatcher
 			// The remove operator will be deleted after the dispatcher is removed from dispatcherMap.
 			handleScheduleRemove(dispatcherManager, req, dispatcherID)
 		default:
-			log.Panic("unknown schedule action", zap.Int("action", int(req.ScheduleAction)))
+			log.Warn("ignore unknown schedule action", zap.Int32("action", int32(req.ScheduleAction)))
 		}
 	}
 
@@ -263,9 +263,17 @@ func (h *SchedulerDispatcherRequestHandler) Handle(dispatcherManager *Dispatcher
 // Note: Remove requests are allowed to proceed even if the dispatcher doesn't exist (we still want to emit a
 // terminal status to the maintainer), but we must be careful not to store such requests (see handleScheduleRemove),
 // otherwise the operator entry would never be cleaned up.
+func isValidScheduleAction(action heartbeatpb.ScheduleAction) bool {
+	return action == heartbeatpb.ScheduleAction_Create || action == heartbeatpb.ScheduleAction_Remove
+}
+
 func preCheckForSchedulerHandler(req SchedulerDispatcherRequest, dispatcherManager *DispatcherManager) (common.DispatcherID, bool) {
 	if req.ScheduleDispatcherRequest == nil {
 		log.Warn("scheduleDispatcherRequest is nil, skip")
+		return common.DispatcherID{}, false
+	}
+	if !isValidScheduleAction(req.ScheduleAction) {
+		log.Warn("ignore unknown schedule action", zap.Int32("action", int32(req.ScheduleAction)))
 		return common.DispatcherID{}, false
 	}
 	if req.Config == nil {
@@ -464,7 +472,7 @@ func (h *SchedulerDispatcherRequestHandler) GetType(event SchedulerDispatcherReq
 	case heartbeatpb.ScheduleAction_Remove:
 		return dynstream.EventType{DataGroup: 2, Property: dynstream.NonBatchable}
 	default:
-		log.Panic("unknown schedule action", zap.Int("action", int(event.ScheduleAction)))
+		log.Warn("ignore unknown schedule action", zap.Int32("action", int32(event.ScheduleAction)))
 	}
 	return dynstream.DefaultEventType
 }

@@ -338,3 +338,23 @@ func TestReplicaConfig_AllowSameCluster(t *testing.T) {
 	info := &ChangeFeedInfo{Config: cfg}
 	require.True(t, info.ToChangefeedConfig().AllowSameCluster)
 }
+
+func TestReplicaConfigSyncPointIntervalValidation(t *testing.T) {
+	sinkURI, err := url.Parse("mysql://127.0.0.1:3306")
+	require.NoError(t, err)
+
+	cfg := GetDefaultReplicaConfig()
+	cfg.EnableSyncPoint = util.AddressOf(true)
+	cfg.SyncPointInterval = nil
+	require.NoError(t, cfg.ValidateAndAdjust(sinkURI))
+	require.NotNil(t, cfg.SyncPointInterval)
+	require.Equal(t, *defaultReplicaConfig.SyncPointInterval, *cfg.SyncPointInterval)
+
+	for _, d := range []time.Duration{0, -time.Second, 10 * time.Second} {
+		cfg.SyncPointInterval = util.AddressOf(d)
+		require.ErrorIs(t, cfg.ValidateAndAdjust(sinkURI), errors.ErrInvalidReplicaConfig)
+	}
+
+	cfg.SyncPointInterval = util.AddressOf(30 * time.Second)
+	require.NoError(t, cfg.ValidateAndAdjust(sinkURI))
+}
