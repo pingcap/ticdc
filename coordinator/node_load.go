@@ -14,6 +14,7 @@
 package coordinator
 
 import (
+	"maps"
 	"math"
 	"slices"
 	"time"
@@ -118,10 +119,7 @@ func (s *nodeLoadState) observeRates(load *heartbeatpb.NodeLoad, now time.Time) 
 		return
 	}
 	if !continuous {
-		s.rates = make(resource.Load, len(rates))
-		for kind, rate := range rates {
-			s.rates[kind] = rate
-		}
+		s.rates = maps.Clone(rates)
 		return
 	}
 	// Nodes calculate raw rates from local sampling windows. Smooth new samples
