@@ -327,6 +327,72 @@ func TestMaintainerCloseResponseIgnoredBeforeRemoving(t *testing.T) {
 	require.False(t, m.removing.Load())
 }
 
+func TestMaintainerCheckpointTsMessageEpochFence(t *testing.T) {
+	t.Parallel()
+
+	mockMC := messaging.NewMockMessageCenter()
+	cfID := common.NewChangeFeedIDWithName("test", common.DefaultKeyspaceName)
+	m := &Maintainer{
+		changefeedID: cfID,
+		selfNode:     &node.Info{ID: "self"},
+		mc:           mockMC,
+		info:         &config.ChangeFeedInfo{Epoch: 2},
+	}
+
+	// Stale non-zero epoch must be dropped without forwarding.
+	staleMsg := messaging.NewSingleTargetMessage(
+		node.ID("self"),
+		messaging.MaintainerManagerTopic,
+		&heartbeatpb.CheckpointTsMessage{
+			ChangefeedID:    cfID.ToPB(),
+			CheckpointTs:    50,
+			MaintainerEpoch: 1,
+		},
+	)
+	staleMsg.From = node.ID("stale-coordinator")
+	m.onMessage(staleMsg)
+	require.Empty(t, mockMC.GetMessageChannel())
+
+	// Epoch 0 remains compatible during rolling upgrades and is stamped with the maintainer epoch on forward.
+	compatMsg := messaging.NewSingleTargetMessage(
+		node.ID("self"),
+		messaging.MaintainerManagerTopic,
+		&heartbeatpb.CheckpointTsMessage{
+			ChangefeedID:    cfID.ToPB(),
+			CheckpointTs:    100,
+			MaintainerEpoch: 0,
+		},
+	)
+	compatMsg.From = node.ID("coordinator")
+	m.onMessage(compatMsg)
+	forwarded := <-mockMC.GetMessageChannel()
+	require.Equal(t, node.ID("self"), forwarded.To)
+	require.Equal(t, messaging.HeartbeatCollectorTopic, forwarded.Topic)
+	forwardedPB := forwarded.Message[0].(*heartbeatpb.CheckpointTsMessage)
+	require.Equal(t, uint64(100), forwardedPB.CheckpointTs)
+	require.Equal(t, uint64(2), forwardedPB.MaintainerEpoch)
+
+	// Matching epoch is forwarded with the current maintainer epoch.
+	currentMsg := messaging.NewSingleTargetMessage(
+		node.ID("self"),
+		messaging.MaintainerManagerTopic,
+		&heartbeatpb.CheckpointTsMessage{
+			ChangefeedID:    cfID.ToPB(),
+			CheckpointTs:    200,
+			MaintainerEpoch: 2,
+		},
+	)
+	currentMsg.From = node.ID("coordinator")
+	m.onMessage(currentMsg)
+	forwarded = <-mockMC.GetMessageChannel()
+	require.Equal(t, node.ID("self"), forwarded.To)
+	require.Equal(t, messaging.HeartbeatCollectorTopic, forwarded.Topic)
+	forwardedPB = forwarded.Message[0].(*heartbeatpb.CheckpointTsMessage)
+	require.Equal(t, uint64(200), forwardedPB.CheckpointTs)
+	require.Equal(t, uint64(2), forwardedPB.MaintainerEpoch)
+	require.Empty(t, mockMC.GetMessageChannel())
+}
+
 func TestMaintainerSchedule(t *testing.T) {
 	// This test exercises a single-node maintainer lifecycle:
 	// 1) Bootstrap a changefeed via the dispatcher manager mock.

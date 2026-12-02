@@ -889,3 +889,24 @@ func (m *mockEtcdClient) GetOwnerRevision(_ context.Context, captureID config.Ca
 	}
 	return 1, nil
 }
+
+func TestManagerRecvMessagesIgnoresCheckpointTsFromInvalidCoordinator(t *testing.T) {
+	t.Parallel()
+
+	cfID := common.NewChangeFeedIDWithName("test", common.DefaultKeyspaceName)
+	manager := &Manager{
+		coordinatorID: node.ID("coordinator-1"),
+	}
+	msg := messaging.NewSingleTargetMessage(
+		node.ID("self"),
+		messaging.MaintainerManagerTopic,
+		&heartbeatpb.CheckpointTsMessage{
+			ChangefeedID:    cfID.ToPB(),
+			CheckpointTs:    100,
+			MaintainerEpoch: 2,
+		},
+	)
+	msg.From = node.ID("stale-coordinator")
+
+	require.NoError(t, manager.recvMessages(context.Background(), msg))
+}

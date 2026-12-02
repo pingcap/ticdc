@@ -595,11 +595,14 @@ func newCheckpointTsMessageDynamicStream() dynstream.DynamicStream[int, common.G
 }
 
 type CheckpointTsMessage struct {
+	From node.ID
 	*heartbeatpb.CheckpointTsMessage
 }
 
-func NewCheckpointTsMessage(msg *heartbeatpb.CheckpointTsMessage) CheckpointTsMessage {
-	return CheckpointTsMessage{msg}
+// NewCheckpointTsMessage carries the sender node with persisted checkpoint
+// updates so stale maintainers cannot advance downstream sink watermarks.
+func NewCheckpointTsMessage(from node.ID, msg *heartbeatpb.CheckpointTsMessage) CheckpointTsMessage {
+	return CheckpointTsMessage{From: from, CheckpointTsMessage: msg}
 }
 
 type CheckpointTsMessageHandler struct{}
@@ -613,8 +616,22 @@ func (h *CheckpointTsMessageHandler) Handle(dispatcherManager *DispatcherManager
 		// TODO: Support batch
 		panic("invalid message count")
 	}
-	if dispatcherManager.GetTableTriggerEventDispatcher() != nil {
-		checkpointTsMessage := messages[0]
+	checkpointTsMessage := messages[0]
+	dispatcherManager.MaintainerFenceMu.Lock()
+	if !isMaintainerControlMessageAllowed(
+		dispatcherManager,
+		"drop stale checkpoint ts message",
+		"requestMaintainerEpoch",
+		checkpointTsMessage.ChangefeedID,
+		checkpointTsMessage.From,
+		checkpointTsMessage.MaintainerEpoch,
+	) {
+		dispatcherManager.MaintainerFenceMu.Unlock()
+		return false
+	}
+	hasTableTrigger := dispatcherManager.GetTableTriggerEventDispatcher() != nil
+	dispatcherManager.MaintainerFenceMu.Unlock()
+	if hasTableTrigger {
 		dispatcherManager.addCheckpointTs(checkpointTsMessage.CheckpointTs)
 	}
 	return false

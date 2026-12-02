@@ -703,7 +703,7 @@ func TestCheckpointTsMessageHandlerSkipsWriteAfterLocalFence(t *testing.T) {
 		close(handlerStarted)
 		<-proceed
 		handler := &CheckpointTsMessageHandler{}
-		handler.Handle(manager, NewCheckpointTsMessage(&heartbeatpb.CheckpointTsMessage{
+		handler.Handle(manager, NewCheckpointTsMessage(manager.GetMaintainerID(), &heartbeatpb.CheckpointTsMessage{
 			ChangefeedID: manager.changefeedID.ToPB(),
 			CheckpointTs: 100,
 		}))

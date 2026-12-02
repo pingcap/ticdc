@@ -224,6 +224,13 @@ func (m *Manager) recvMessages(ctx context.Context, msg *messaging.TargetMessage
 				zap.String("reason", "missing changefeed ID"))
 			return nil
 		}
+		if m.coordinatorID != msg.From {
+			log.Warn("ignore checkpoint ts message from invalid coordinator",
+				zap.Stringer("changefeedID", common.NewChangefeedIDFromPB(req.ChangefeedID)),
+				zap.Stringer("coordinatorID", m.coordinatorID),
+				zap.Stringer("from", msg.From))
+			return nil
+		}
 		return m.dispatcherMaintainerMessage(ctx, common.NewChangefeedIDFromPB(req.ChangefeedID), msg)
 	case messaging.TypeRedoResolvedTsProgressMessage:
 		req := msg.Message[0].(*heartbeatpb.RedoResolvedTsProgressMessage)

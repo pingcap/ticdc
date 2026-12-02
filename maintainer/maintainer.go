@@ -558,6 +558,14 @@ func (m *Maintainer) onMessage(msg *messaging.TargetMessage) {
 		m.onRemoveMaintainer(req.Cascade, req.Removed)
 	case messaging.TypeCheckpointTsMessage:
 		req := msg.Message[0].(*heartbeatpb.CheckpointTsMessage)
+		if !common.MaintainerEpochMatches(req.MaintainerEpoch, m.currentMaintainerEpoch()) {
+			log.Warn("drop stale checkpoint ts message",
+				zap.Stringer("changefeedID", m.changefeedID),
+				zap.Stringer("from", msg.From),
+				zap.Uint64("requestMaintainerEpoch", req.MaintainerEpoch),
+				zap.Uint64("currentMaintainerEpoch", m.currentMaintainerEpoch()))
+			return
+		}
 		m.onCheckpointTsPersisted(req)
 	case messaging.TypeRedoResolvedTsProgressMessage:
 		req := msg.Message[0].(*heartbeatpb.RedoResolvedTsProgressMessage)
@@ -602,7 +610,11 @@ func (m *Maintainer) onRemoveMaintainer(cascade, changefeedRemoved bool) {
 // the watermark information to downstream sinks.
 func (m *Maintainer) onCheckpointTsPersisted(msg *heartbeatpb.CheckpointTsMessage) {
 	m.sendMessages([]*messaging.TargetMessage{
-		messaging.NewSingleTargetMessage(m.selfNode.ID, messaging.HeartbeatCollectorTopic, msg),
+		messaging.NewSingleTargetMessage(m.selfNode.ID, messaging.HeartbeatCollectorTopic, &heartbeatpb.CheckpointTsMessage{
+			ChangefeedID:    msg.ChangefeedID,
+			CheckpointTs:    msg.CheckpointTs,
+			MaintainerEpoch: m.currentMaintainerEpoch(),
+		}),
 	})
 }
 
