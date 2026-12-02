@@ -356,7 +356,7 @@ func (m *Manager) handleMessage(ctx context.Context, msg *messaging.TargetMessag
 		}
 	case messaging.TypeCheckpointTsMessage:
 		req := msg.Message[0].(*heartbeatpb.CheckpointTsMessage)
-		if m.coordinatorID.IsEmpty() || m.coordinatorID != msg.From {
+		if m.coordinatorID != msg.From {
 			log.Warn("ignore checkpoint ts message from invalid coordinator",
 				zap.Stringer("changefeedID", common.NewChangefeedIDFromPB(req.ChangefeedID)),
 				zap.Stringer("coordinatorID", m.coordinatorID),

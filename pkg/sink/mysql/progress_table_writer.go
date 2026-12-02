@@ -80,12 +80,7 @@ func (w *ProgressTableWriter) SetTableSchemaStore(store *event.TableSchemaStore)
 }
 
 // Flush writes checkpoint info for all tracked tables.
-func (w *ProgressTableWriter) Flush(checkpoint uint64) error {
-	return w.FlushWithContext(w.ctx, checkpoint)
-}
-
-// FlushWithContext writes checkpoint info for all tracked tables using ctx.
-func (w *ProgressTableWriter) FlushWithContext(ctx context.Context, checkpoint uint64) error {
+func (w *ProgressTableWriter) Flush(ctx context.Context, checkpoint uint64) error {
 	tableSchemaStore := w.tableSchemaStore.Load()
 	if tableSchemaStore == nil || checkpoint == 0 {
 		return nil

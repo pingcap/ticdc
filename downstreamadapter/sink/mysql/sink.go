@@ -453,7 +453,7 @@ func (s *Sink) WriteBlockEvent(event commonEvent.BlockEvent) error {
 // new changefeed-level checkpoint. It records the latest checkpoint non-blockingly so
 // active-active progress table flushes run on the sink background loop.
 func (s *Sink) AddCheckpointTs(ts uint64) {
-	if !s.enableActiveActive || s.progressTableWriter == nil || s.checkpointTsNotifyCh == nil {
+	if s.progressTableWriter == nil {
 		return
 	}
 	s.latestCheckpointTs.Store(ts)
@@ -476,7 +476,7 @@ func (s *Sink) runProgressTableWriter(ctx context.Context) {
 			if s.writeGate != nil && !s.writeGate.IsWritable() {
 				continue
 			}
-			if err := s.progressTableWriter.FlushWithContext(ctx, ts); err != nil {
+			if err := s.progressTableWriter.Flush(ctx, ts); err != nil {
 				if ctx.Err() != nil {
 					return
 				}

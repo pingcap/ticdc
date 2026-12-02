@@ -477,10 +477,11 @@ func TestCheckpointTsMessageHandlerMaintainerEpochFence(t *testing.T) {
 	strictDM.meta.maintainerID = "current-maintainer"
 	strictDM.meta.maintainerEpoch = 2
 
-	require.False(t, handler.Handle(strictDM, newMsg("old-maintainer", 100, 1)))
-	require.False(t, handler.Handle(strictDM, newMsg("other-maintainer", 120, 2)))
-	require.False(t, handler.Handle(strictDM, newMsg("current-maintainer", 150, 0)))
-	require.False(t, handler.Handle(strictDM, newMsg("current-maintainer", 200, 2)))
+	// Handle always returns false; the AddCheckpointTs expectations assert the drops.
+	handler.Handle(strictDM, newMsg("old-maintainer", 100, 1))
+	handler.Handle(strictDM, newMsg("other-maintainer", 120, 2))
+	handler.Handle(strictDM, newMsg("current-maintainer", 150, 0))
+	handler.Handle(strictDM, newMsg("current-maintainer", 200, 2))
 
 	compatSink := mock.NewMockSink(ctrl)
 	compatSink.EXPECT().AddCheckpointTs(uint64(250)).Times(1)
@@ -491,6 +492,6 @@ func TestCheckpointTsMessageHandlerMaintainerEpochFence(t *testing.T) {
 	}
 	compatDM.meta.maintainerID = "compat-maintainer"
 
-	require.False(t, handler.Handle(compatDM, newMsg("other-maintainer", 100, 0)))
-	require.False(t, handler.Handle(compatDM, newMsg("compat-maintainer", 250, 0)))
+	handler.Handle(compatDM, newMsg("other-maintainer", 100, 0))
+	handler.Handle(compatDM, newMsg("compat-maintainer", 250, 0))
 }

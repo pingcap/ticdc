@@ -355,7 +355,7 @@ func (p *managerMaintainerSet) handleRemoveMaintainer(msg *messaging.TargetMessa
 		p.registryMu.Lock()
 		maintainer, ok = p.registry.Load(changefeedID)
 		if !ok {
-			maintainer = NewMaintainerForRemove(
+			removeMaintainer := NewMaintainerForRemove(
 				changefeedID,
 				p.conf,
 				p.nodeInfo,
@@ -363,7 +363,9 @@ func (p *managerMaintainerSet) handleRemoveMaintainer(msg *messaging.TargetMessa
 				req.KeyspaceId,
 				req.MaintainerEpoch,
 			)
-			p.registry.Store(changefeedID, maintainer)
+			removeMaintainer.coordinatorID = &p.coordinatorID
+			maintainer = removeMaintainer
+			p.registry.Store(changefeedID, removeMaintainer)
 		}
 		p.registryMu.Unlock()
 	}

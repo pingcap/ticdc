@@ -208,8 +208,12 @@ func NewMaintainer(cfID common.ChangeFeedID,
 		Name: keyspaceName,
 	}
 	m := &Maintainer{
-		changefeedID:       cfID,
-		selfNode:           selfNode,
+		changefeedID: cfID,
+		selfNode:     selfNode,
+		// The owning managerMaintainerSet replaces this with its own shared
+		// coordinatorID; the default keeps the field non-nil for maintainers
+		// created outside a set.
+		coordinatorID:      atomic.NewString(""),
 		eventCh:            chann.NewAutoDrainChann[*Event](),
 		checkpointUpdateCh: make(chan struct{}, 1),
 		startCheckpointTs:  checkpointTs,
@@ -559,15 +563,12 @@ func (m *Maintainer) onMessage(msg *messaging.TargetMessage) {
 		m.onRemoveMaintainer(req.Cascade, req.Removed)
 	case messaging.TypeCheckpointTsMessage:
 		req := msg.Message[0].(*heartbeatpb.CheckpointTsMessage)
-		if m.coordinatorID != nil {
-			currentCoordinator := node.ID(m.coordinatorID.Load())
-			if !currentCoordinator.IsEmpty() && currentCoordinator != msg.From {
-				log.Warn("drop checkpoint ts message from stale coordinator",
-					zap.Stringer("changefeedID", m.changefeedID),
-					zap.Stringer("from", msg.From),
-					zap.Stringer("coordinatorID", currentCoordinator))
-				return
-			}
+		if coordinatorID := node.ID(m.coordinatorID.Load()); coordinatorID != msg.From {
+			log.Warn("drop checkpoint ts message from stale coordinator",
+				zap.Stringer("changefeedID", m.changefeedID),
+				zap.Stringer("from", msg.From),
+				zap.Stringer("coordinatorID", coordinatorID))
+			return
 		}
 		if !common.MaintainerEpochMatches(req.MaintainerEpoch, m.currentMaintainerEpoch()) {
 			log.Warn("drop stale checkpoint ts message",

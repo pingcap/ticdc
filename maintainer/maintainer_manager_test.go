@@ -44,6 +44,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/pdutil"
 	"github.com/pingcap/ticdc/pkg/writelease"
 	"github.com/pingcap/ticdc/server/watcher"
+	"github.com/pingcap/ticdc/utils/chann"
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -891,33 +892,6 @@ func (m *mockEtcdClient) GetOwnerRevision(_ context.Context, captureID config.Ca
 	return 1, nil
 }
 
-func TestManagerRoutesAndFiltersCheckpointTsByCoordinator(t *testing.T) {
-	t.Parallel()
-
-	cfID := common.NewChangeFeedIDWithName("test", common.DefaultKeyspaceName)
-	manager := &Manager{
-		coordinatorID: node.ID("coordinator-1"),
-		msgCh:         make(chan *messaging.TargetMessage, 1),
-	}
-	msg := messaging.NewSingleTargetMessage(
-		node.ID("self"),
-		messaging.MaintainerManagerTopic,
-		&heartbeatpb.CheckpointTsMessage{
-			ChangefeedID:    cfID.ToPB(),
-			CheckpointTs:    100,
-			MaintainerEpoch: 2,
-		},
-	)
-	msg.From = node.ID("stale-coordinator")
-
-	require.NoError(t, manager.recvMessages(context.Background(), msg))
-	queued := <-manager.msgCh
-	require.Same(t, msg, queued)
-
-	// maintainers is nil, so dropping before dispatcherMaintainerMessage proves coordinator fencing ran on Run's path.
-	manager.handleMessage(context.Background(), queued)
-}
-
 func TestManagerBootstrapUpdatesMaintainerCoordinatorFence(t *testing.T) {
 	t.Parallel()
 
@@ -928,6 +902,7 @@ func TestManagerBootstrapUpdatesMaintainerCoordinatorFence(t *testing.T) {
 		mc:            mockMC,
 		nodeInfo:      &node.Info{ID: "self"},
 		coordinatorID: node.ID("coordinator-1"),
+		msgCh:         make(chan *messaging.TargetMessage, 1),
 		node:          newManagerNodeState(&nodeLiveness),
 		maintainers:   &managerMaintainerSet{},
 		writeGate:     writelease.NewGate(),
@@ -989,4 +964,19 @@ func TestManagerBootstrapUpdatesMaintainerCoordinatorFence(t *testing.T) {
 	require.Equal(t, uint64(200), forwardedPB.CheckpointTs)
 	require.Equal(t, uint64(2), forwardedPB.MaintainerEpoch)
 	require.Empty(t, mockMC.GetMessageChannel())
+
+	// The Run loop path applies the same fence: recvMessages enqueues, then
+	// handleMessage drops stale senders before dispatch.
+	local := &Maintainer{eventCh: chann.NewAutoDrainChann[*Event]()}
+	manager.maintainers.registry.Store(cfID, local)
+	for _, msg := range []*messaging.TargetMessage{queuedOldMsg, currentMsg} {
+		require.NoError(t, manager.recvMessages(context.Background(), msg))
+		manager.handleMessage(context.Background(), <-manager.msgCh)
+	}
+	select {
+	case event := <-local.eventCh.Out():
+		require.Equal(t, currentMsg, event.message)
+	case <-time.After(time.Second):
+		require.FailNow(t, "checkpoint ts message was not dispatched")
+	}
 }
