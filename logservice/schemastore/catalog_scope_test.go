@@ -1,0 +1,159 @@
+// Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package schemastore
+
+import (
+	"context"
+	"fmt"
+	"testing"
+
+	"github.com/pingcap/ticdc/pkg/common"
+	"github.com/pingcap/ticdc/pkg/config"
+	"github.com/pingcap/ticdc/pkg/errors"
+	"github.com/pingcap/ticdc/pkg/filter"
+	"github.com/pingcap/ticdc/pkg/pdutil"
+	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/meta"
+	"github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/store/mockstore"
+	"github.com/stretchr/testify/require"
+)
+
+type countedCatalogReader struct {
+	meta.Reader
+	databaseReads, databaseScans, tableReads, tableScans int
+}
+
+func (r *countedCatalogReader) GetDatabase(id int64) (*model.DBInfo, error) {
+	r.databaseReads++
+	return r.Reader.GetDatabase(id)
+}
+
+func (r *countedCatalogReader) ListDatabases() ([]*model.DBInfo, error) {
+	r.databaseScans++
+	return r.Reader.ListDatabases()
+}
+
+func (r *countedCatalogReader) GetTable(dbID, tableID int64) (*model.TableInfo, error) {
+	r.tableReads++
+	return r.Reader.GetTable(dbID, tableID)
+}
+
+func (r *countedCatalogReader) ListTables(ctx context.Context, id int64) ([]*model.TableInfo, error) {
+	r.tableScans++
+	return r.Reader.ListTables(ctx, id)
+}
+
+func TestPitrCatalogPointReadsAndCoveredRefresh(t *testing.T) {
+	ctx := context.Background()
+	store, err := mockstore.NewMockStore()
+	require.NoError(t, err)
+	defer store.Close()
+	txn, err := store.Begin()
+	require.NoError(t, err)
+	m := meta.NewMutator(txn)
+	require.NoError(t, m.CreateDatabase(&model.DBInfo{ID: 100, Name: ast.NewCIStr("shop")}))
+	for id := int64(101); id < 201; id++ {
+		require.NoError(t, m.CreateTableOrView(100, newEligibleTableInfoForTest(id, fmt.Sprintf("t%d", id))))
+	}
+	require.NoError(t, txn.Commit(ctx))
+	v, err := store.CurrentVersion(kv.GlobalTxnScope)
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name                                 string
+		dbID, tableID                        int64
+		dbReads, dbScans, tblReads, tblScans int
+	}{
+		{"table", 100, 101, 1, 0, 1, 0}, {"database", 100, 0, 1, 0, 0, 1}, {"global", 0, 0, 0, 1, 0, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reader := &countedCatalogReader{Reader: getSnapshotMeta(store, v.Ver)}
+			_, foundDB, foundTable, err := readCatalogScope(ctx, reader, tc.dbID, tc.tableID)
+			require.NoError(t, err)
+			require.True(t, foundDB)
+			require.True(t, foundTable)
+			require.Equal(t, []int{tc.dbReads, tc.dbScans, tc.tblReads, tc.tblScans}, []int{reader.databaseReads, reader.databaseScans, reader.tableReads, reader.tableScans})
+		})
+	}
+	p := newPersistentStorageForTest(t.TempDir(), nil)
+	defer p.close()
+	p.kvStorage = store
+	dbEvent, err := p.reloadCatalog(ctx, v.Ver, 1, 100, 0)
+	require.NoError(t, err)
+	require.Len(t, dbEvent.Catalog[0].NewTableIDs, 100)
+	for id := int64(101); id < 201; id++ {
+		duplicate, err := p.reloadCatalog(ctx, v.Ver+uint64(id), 2, 100, id)
+		require.NoError(t, err)
+		require.Nil(t, duplicate)
+	}
+	require.Equal(t, []uint64{v.Ver}, p.tableTriggerDDLHistory)
+	// A later real KV change is not swallowed by an earlier database refresh.
+	txn, err = store.Begin()
+	require.NoError(t, err)
+	info := newEligibleTableInfoForTest(101, "renamed")
+	require.NoError(t, meta.NewMutator(txn).UpdateTable(100, info))
+	require.NoError(t, txn.Commit(ctx))
+	changed, err := store.CurrentVersion(kv.GlobalTxnScope)
+	require.NoError(t, err)
+	updated, err := p.reloadCatalog(ctx, changed.Ver, 3, 100, 101)
+	require.NoError(t, err)
+	require.NotNil(t, updated)
+	require.Equal(t, "renamed", p.tableMap[101].Name)
+	// Ordinary DDL invalidates the optimization even for another object.
+	require.NoError(t, p.handleDDLJob(buildCreateSchemaJobForTest(200, "another", changed.Ver+1)))
+	require.Empty(t, p.catalogFingerprints)
+	afterDDL, err := p.reloadCatalog(ctx, changed.Ver+2, 4, 100, 101)
+	require.NoError(t, err)
+	require.NotNil(t, afterDDL)
+}
+
+func TestPitrRefreshFailureReportsWithoutRegistry(t *testing.T) {
+	p := newPersistentStorageForTest(t.TempDir(), nil)
+	defer p.close()
+	local := &keyspaceSchemaStore{ctx: context.Background(), pdClock: pdutil.NewClock4Test(), dataStorage: p, unsortedCache: newDDLCache()}
+	local.resolvedTs.Store(90)
+	local.pendingResolvedTs.Store(120)
+	local.unsortedCache.addDDLEvent(DDLJobWithCommitTs{
+		Job: &model.Job{BinlogInfo: &model.HistoryInfo{FinishedTS: 100}}, CommitTs: 100,
+		Err: errors.ErrUnmarshalFailed.GenWithStackByArgs(),
+	})
+	local.tryUpdateResolvedTs()
+	require.Equal(t, uint64(90), local.resolvedTs.Load())
+	s := &schemaStore{keyspaceSchemaStoreMap: map[uint32]*keyspaceSchemaStore{0: local}}
+	events, end, err := s.FetchTableTriggerDDLEvents(common.DefaultKeyspace, common.NewDispatcherID(), nil, nil, 90, 100)
+	require.NoError(t, err)
+	require.Equal(t, uint64(90), end)
+	require.Len(t, events, 1)
+	require.NotEmpty(t, events[0].Err)
+	require.Error(t, local.waitResolvedTs(context.Background(), 0, 100, 0, nil))
+	local.recordSchemaError(100, 0, 0, errors.ErrUnmarshalFailed.GenWithStackByArgs())
+	require.Len(t, local.schemaErrors, 1)
+	// A known table's terminal admission failure only stops feeds selecting it.
+	local.schemaErrors = nil
+	p.databaseMap[1] = &BasicDatabaseInfo{Name: "shop", Tables: map[int64]bool{2: true}}
+	p.tableMap[2] = &BasicTableInfo{SchemaID: 1, Name: "t"}
+	local.recordSchemaError(101, 1, 2, errors.ErrSnapshotLostByGC.GenWithStackByArgs(100, 101))
+	excluded, err := filter.NewFilter(&config.FilterConfig{Rules: []string{"other.*"}}, "", false, false)
+	require.NoError(t, err)
+	require.Nil(t, local.schemaErrorForFilter(excluded))
+	local.schemaErrors = nil
+	local.recordSchemaError(102, 1, 0, errors.ErrSnapshotSchemaNotFound.GenWithStackByArgs(1))
+	require.Error(t, local.waitResolvedTs(context.Background(), 2, 102, 0, nil))
+	// Catalog enumeration must also observe a failure recorded while waiting.
+	included, err := filter.NewFilter(&config.FilterConfig{Rules: []string{"shop.*"}}, "", false, false)
+	require.NoError(t, err)
+	require.Error(t, local.waitResolvedTs(context.Background(), 0, 102, 0, included))
+}

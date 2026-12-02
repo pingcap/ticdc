@@ -81,6 +81,9 @@ type persistentStorage struct {
 	upperBoundChanged bool
 
 	tableMap map[int64]*BasicTableInfo
+	// Fingerprints cover only successfully applied catalog snapshots. Ordinary
+	// DDL invalidates them; they are a disposable optimization, not history.
+	catalogFingerprints map[int64][32]byte
 
 	partitionMap map[int64]BasicPartitionInfo
 
@@ -781,12 +784,17 @@ func isAddFullTextIndexDDL(job *model.Job) bool {
 }
 
 func (p *persistentStorage) handleDDLJob(job *model.Job) error {
+	return p.handleDDLJobWithRestore(job, false)
+}
+
+func (p *persistentStorage) handleDDLJobWithRestore(job *model.Job, snapshotDDL bool) error {
 	p.mu.Lock()
 
 	if shouldSkipDDL(job, p.tableMap) {
 		p.mu.Unlock()
 		return nil
 	}
+	clear(p.catalogFingerprints)
 
 	// ALTER TABLE t2 ADD FULLTEXT INDEX (b) WITH PARSER standard;
 	// TODO: remove this after ADD FULLTEXT INDEX has a dedicated action type in tidb repo
@@ -827,6 +835,8 @@ func (p *persistentStorage) handleDDLJob(job *model.Job) error {
 	}
 
 	p.mu.Unlock()
+
+	ddlEvent.RestoreSnapshotDDL = snapshotDDL
 
 	// Bind view dependencies to the catalog at this DDL's commit, before storing
 	// the SQL. Current in-memory metadata omits newly created views, and replay
@@ -989,6 +999,9 @@ func getDDLHandler(rawEvent *PersistedDDLEvent) *persistStorageDDLHandler {
 // and eligibility-changing DDLs. Table trigger callers use common.DDLSpanTableID.
 func buildDDLEvent(rawEvent *PersistedDDLEvent, tableFilter filter.Filter, txnOrderMatcher *ordering.TxnOrderMatcher, tableID int64) (commonEvent.DDLEvent, bool, error) {
 	ddl, ok, err := getDDLHandler(rawEvent).buildDDLEventFunc(rawEvent, tableFilter, tableID)
+	if rawEvent.RestoreSnapshotDDL {
+		ddl.NotSync = true
+	}
 	if err == nil && ok {
 		if validationErr := applyTxnOrderDDLPolicy(rawEvent, tableFilter, txnOrderMatcher, ddl.NeedAddedTables); validationErr != nil {
 			// Deliver permanent validation failures through the dispatcher error path.
@@ -1042,6 +1055,13 @@ func applyTxnOrderDDLPolicy(rawEvent *PersistedDDLEvent, tableFilter filter.Filt
 		}
 		if err := verify(schema, info); err != nil {
 			return err
+		}
+	}
+	for _, catalog := range rawEvent.Catalog {
+		for _, info := range catalog.Tables {
+			if err := verify(catalog.SchemaName, info); err != nil {
+				return err
+			}
 		}
 	}
 	for i := range addedTables {

@@ -346,6 +346,7 @@ func (be *BarrierEvent) scheduleBlockEvent() {
 			SchemaID:  add.SchemaID,
 			TableID:   add.TableID,
 			Splitable: add.Splitable,
+			Restored:  add.Restored,
 		}, be.commitTs)
 	}
 

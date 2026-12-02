@@ -172,6 +172,10 @@ func NewController(changefeedID common.ChangeFeedID,
 
 func (c *Controller) SetErrorReporter(reportError func(error)) {
 	c.reportError = reportError
+	c.spanController.SetErrorReporter(reportError)
+	if c.redoSpanController != nil {
+		c.redoSpanController.SetErrorReporter(reportError)
+	}
 	if c.routeAdmin != nil {
 		c.routeAdmin.SetErrorReporter(reportError)
 	}

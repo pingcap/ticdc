@@ -107,6 +107,29 @@ type PersistedDDLEvent struct {
 	// TableLostReplicationKey records loss of the last usable replication key.
 	// ExtraTableInfo holds the pre-DDL schema for filtering the removal event.
 	TableLostReplicationKey bool `msg:"table_lost_replication_key"`
+
+	// Catalog is an internal metadata refresh, never downstream SQL. All databases
+	// from one refresh transaction share a record because DDL keys are commit-ts.
+	Catalog []SchemaCatalog `msg:"catalog"`
+	// CatalogBefore retains the prior membership of the refreshed scope. It
+	// drives ordered dispatcher removal without discarding pre-refresh history.
+	CatalogBefore         []SchemaCatalog `msg:"catalog_before"`
+	CatalogDroppedSchemas []int64         `msg:"catalog_dropped_schemas"`
+	// Historical metadata repair must not admit tables at a guessed timestamp.
+	CatalogAdmission bool `msg:"catalog_admission"`
+	// The downstream already contains the final PiTR baseline. Replaying an
+	// intermediate snapshot CREATE can resurrect objects deleted in its logs.
+	RestoreSnapshotDDL bool `msg:"restore_snapshot_ddl"`
+}
+
+type SchemaCatalog struct {
+	SchemaID    int64              `msg:"schema_id"`
+	SchemaName  string             `msg:"schema_name"`
+	Tables      []*model.TableInfo `msg:"-"`
+	TableValues [][]byte           `msg:"tables"`
+	// NewTableIDs is fixed before publishing the event, so replay and duplicate
+	// delivery make the same admission decision as the original application.
+	NewTableIDs []int64 `msg:"new_table_ids"`
 }
 
 // queryForFilter keeps classic filtering semantics for rewritten special DDLs
@@ -164,6 +187,7 @@ func (info BasicPartitionInfo) RemovePartitionIDs(ids ...int64) {
 
 //msgp:ignore DDLJobWithCommitTs
 type DDLJobWithCommitTs struct {
+	Err error
 	Job *model.Job
 	// the commitTs of the rawKVEntry which contains the DDL job, which euqals to Job.BinlogInfo.FinishedTS
 	CommitTs uint64

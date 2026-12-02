@@ -136,6 +136,14 @@ type persistStorageDDLHandler struct {
 }
 
 var allDDLHandlers = map[model.ActionType]*persistStorageDDLHandler{
+	model.ActionRefreshMeta: {
+		updateDDLHistoryFunc:     updateDDLHistoryForCatalog,
+		updateFullTableInfoFunc:  updateFullTableInfoForCatalog,
+		updateSchemaMetadataFunc: updateSchemaMetadataForCatalog,
+		iterateEventTablesFunc:   iterateEventTablesForCatalog,
+		extractTableInfoFunc:     extractTableInfoForCatalog,
+		buildDDLEventFunc:        buildDDLEventForCatalog,
+	},
 	model.ActionCreateSchema: {
 		buildPersistedDDLEventFunc: buildPersistedDDLEventForSchemaDDL,
 		updateDDLHistoryFunc:       updateDDLHistoryForTableTriggerOnlyDDL,

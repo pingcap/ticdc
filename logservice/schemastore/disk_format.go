@@ -591,6 +591,19 @@ func unmarshalPersistedDDLEvent(value []byte) PersistedDDLEvent {
 		}
 	}
 	ddlEvent.MultipleTableInfosValue = nil
+	for _, catalogs := range [][]SchemaCatalog{ddlEvent.Catalog, ddlEvent.CatalogBefore} {
+		for i := range catalogs {
+			catalog := &catalogs[i]
+			for _, value := range catalog.TableValues {
+				var info model.TableInfo
+				if err := json.Unmarshal(value, &info); err != nil {
+					log.Fatal("unmarshal catalog table info failed", zap.Error(err))
+				}
+				catalog.Tables = append(catalog.Tables, &info)
+			}
+			catalog.TableValues = nil
+		}
+	}
 	return ddlEvent
 }
 
@@ -651,6 +664,18 @@ func writePersistedDDLEventWithEncryption(db *pebble.DB, ddlEvent *PersistedDDLE
 			ddlEvent.MultipleTableInfosValue[i], err = json.Marshal(ddlEvent.MultipleTableInfos[i])
 			if err != nil {
 				return err
+			}
+		}
+	}
+	for _, catalogs := range [][]SchemaCatalog{ddlEvent.Catalog, ddlEvent.CatalogBefore} {
+		for i := range catalogs {
+			catalog := &catalogs[i]
+			catalog.TableValues = make([][]byte, len(catalog.Tables))
+			for j, info := range catalog.Tables {
+				catalog.TableValues[j], err = json.Marshal(info)
+				if err != nil {
+					return errors.WrapError(errors.ErrMarshalFailed, err)
+				}
 			}
 		}
 	}

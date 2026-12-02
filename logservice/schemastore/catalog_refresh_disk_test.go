@@ -1,0 +1,85 @@
+// Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package schemastore
+
+import (
+	"testing"
+
+	"github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/stretchr/testify/require"
+)
+
+// Runtime and direct disk replay must retain existing table membership.
+func TestPitrCatalogDiskReplay(t *testing.T) {
+	path := t.TempDir()
+	dbInfo := &model.DBInfo{ID: 100, Name: ast.NewCIStr("pitr_exp")}
+	p := newPersistentStorageForTest(path, []mockDBInfo{{
+		dbInfo: dbInfo, tables: []*model.TableInfo{newEligibleTableInfoForTest(200, "live")},
+	}})
+	partitioned := newEligibleTableInfoForTest(500, "partitioned")
+	partitioned.Partition = &model.PartitionInfo{Enable: true, Definitions: []model.PartitionDefinition{
+		{ID: 501, Name: ast.NewCIStr("p0")}, {ID: 502, Name: ast.NewCIStr("p1")},
+	}}
+	raw := PersistedDDLEvent{
+		CatalogAdmission: true, Type: byte(model.ActionRefreshMeta),
+		Catalog: []SchemaCatalog{
+			{SchemaID: 100, SchemaName: "pitr_exp", Tables: []*model.TableInfo{newEligibleTableInfoForTest(300, "late")}, NewTableIDs: []int64{300}},
+			{SchemaID: 101, SchemaName: "another_db", Tables: []*model.TableInfo{newEligibleTableInfoForTest(400, "other"), partitioned}, NewTableIDs: []int64{400, 500}},
+		},
+		FinishedTs: 1000, StartTs: 1000, SchemaVersion: 10132,
+	}
+	require.NoError(t, writePersistedDDLEventWithEncryption(p.db, &raw, nil, 0))
+	h := allDDLHandlers[model.ActionRefreshMeta]
+	p.tableTriggerDDLHistory = h.updateDDLHistoryFunc(updateDDLHistoryFuncArgs{
+		ddlEvent:         &raw,
+		tablesDDLHistory: p.tablesDDLHistory, tableTriggerDDLHistory: p.tableTriggerDDLHistory,
+	})
+	h.updateSchemaMetadataFunc(updateSchemaMetadataFuncArgs{
+		event: &raw, databaseMap: p.databaseMap,
+		tableMap: p.tableMap, partitionMap: p.partitionMap,
+	})
+	require.Equal(t, map[int64]bool{200: true, 300: true}, p.databaseMap[100].Tables)
+	require.NoError(t, p.close())
+
+	p = loadPersistentStorageFromPathForTest(path, 1001)
+	t.Cleanup(func() { require.NoError(t, p.close()) })
+	require.Contains(t, p.tableMap, int64(200))
+	require.Contains(t, p.tableMap, int64(300))
+	require.Equal(t, map[int64]bool{200: true, 300: true}, p.databaseMap[100].Tables)
+	require.Equal(t, map[int64]bool{400: true, 500: true}, p.databaseMap[101].Tables)
+	require.Contains(t, p.partitionMap[500], int64(501))
+	require.Contains(t, p.partitionMap[500], int64(502))
+	for _, id := range []int64{501, 502} {
+		info, err := p.getTableInfoAtTs(id, 1000)
+		require.NoError(t, err)
+		require.Equal(t, "partitioned", info.GetTableName())
+		require.Contains(t, p.tablesDDLHistory[id], uint64(1000))
+	}
+	info, err := p.getTableInfoAtTs(300, 1000)
+	require.NoError(t, err)
+	require.Equal(t, "late", info.GetTableName())
+	info, err = p.getTableInfoAtTs(400, 1000)
+	require.NoError(t, err)
+	require.Equal(t, "other", info.GetTableName())
+	ddl, ok, err := buildDDLEventForCatalog(&raw, nil, 0)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.True(t, ddl.NotSync)
+	require.True(t, ddl.NeedAddedTables[0].Restored)
+	_, err = ddl.Marshal()
+	require.NoError(t, err)
+	require.Len(t, ddl.NeedAddedTables, 4)
+}
