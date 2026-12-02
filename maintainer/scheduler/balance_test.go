@@ -26,6 +26,43 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestTrafficBalanceRequiresLatestNodeWindow(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		smoothedSource float64
+		currentSource  float64
+		target         float64
+		dispatcherRate float32
+		moves          int
+	}{
+		{"endedBurst", 49.4, 20, 25, 20, 0},
+		{"currentHotspot", 49.4, 100, 25, 20, 1},
+		{"steadyDispatcherAfterBurst", 42.04, 10, 20, 5, 0},
+	} {
+		cfID, nm, oc, sc, ds, self := newDrainSchedulerTestHarness(t)
+		nm.GetAliveNodes()[self] = &node.Info{ID: self}
+		nm.GetAliveNodes()["target"] = &node.Info{ID: "target"}
+		for i, id := range []node.ID{self, "target"} {
+			r := addReplicatingSpan(t, cfID, sc, int64(i+1), id)
+			rate := tc.dispatcherRate * (1 << 20)
+			if id == "target" {
+				rate = float32(tc.target) * (1 << 20)
+			}
+			r.UpdateStatus(&heartbeatpb.TableSpanStatus{CheckpointTs: 1, ComponentStatus: heartbeatpb.ComponentState_Working, EventSizePerSecond: rate})
+		}
+		source := resource.Load{resource.Sink: tc.smoothedSource * (1 << 20)}.ToNodeLoad(self.String())
+		source.LatestResources = resource.Load{resource.Sink: tc.currentSource * (1 << 20)}.ToNodeLoad("").Resources
+		target := resource.Load{resource.Sink: tc.target * (1 << 20)}.ToNodeLoad("target")
+		target.LatestResources = target.Resources
+		tracker := replica.NewNodeLoadTracker()
+		tracker.Replace([]*heartbeatpb.NodeLoad{source, target}, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE)
+		sc.SetNodeLoadTracker(tracker)
+		s := NewBalanceScheduler(cfID, nil, oc, sc, time.Second, common.DefaultMode, ds, 5, nil)
+		s.Execute()
+		require.Equal(t, tc.moves, oc.OperatorSize(), tc.name)
+	}
+}
+
 const testDefaultBalanceMoveBatchSize = 1024
 
 func TestBalanceSchedulerUsesCheckBalanceInterval(t *testing.T) {
@@ -445,7 +482,7 @@ func TestTrafficBalanceSkipsTinyMoves(t *testing.T) {
 			}
 			loads := newResourceLoadView(map[node.ID]resource.Load{
 				self: {resource.Sink: 100_000_000}, "target": {resource.Sink: 0},
-			}, nm.GetAliveNodes())
+			}, nil, nm.GetAliveNodes())
 			s := NewBalanceScheduler(cfID, nil, oc, sc, time.Second, common.DefaultMode, ds, 5, nil)
 			s.random = rand.New(rand.NewSource(1))
 			require.Equal(t, withHot, s.balanceTraffic(nm.GetAliveNodes(), replicas, loads, time.Now()))
@@ -489,7 +526,7 @@ func TestTrafficBalanceSelectsStrictestNonemptyTier(t *testing.T) {
 				loads := newResourceLoadView(map[node.ID]resource.Load{
 					self:     {resource.Sink: 100_000_000, resource.EventStoreRead: 0},
 					"target": {resource.Sink: 0, resource.EventStoreRead: tc.targetRead},
-				}, nm.GetAliveNodes())
+				}, nil, nm.GetAliveNodes())
 				var expected common.DispatcherID
 				if tc.selected >= 0 {
 					expected = replicas[tc.selected].ID
@@ -523,7 +560,7 @@ func TestTrafficBalanceRandomizesWithinTier(t *testing.T) {
 			}
 			loads := newResourceLoadView(map[node.ID]resource.Load{
 				self: {resource.Sink: 100_000_000}, "target": {resource.Sink: 0},
-			}, nm.GetAliveNodes())
+			}, nil, nm.GetAliveNodes())
 			s := NewBalanceScheduler(cfID, nil, oc, sc, time.Second, common.DefaultMode, ds, 5, nil)
 			s.random = rand.New(rand.NewSource(seed))
 			require.True(t, s.balanceTraffic(nm.GetAliveNodes(), replicas, loads, time.Now()))
@@ -641,7 +678,7 @@ func TestTrafficBalanceAbsoluteFallback(t *testing.T) {
 			loads := newResourceLoadView(map[node.ID]resource.Load{
 				self:     {resource.Sink: 256 * (1 << 20), resource.EventStoreRead: 0},
 				"target": {resource.Sink: 0, resource.EventStoreRead: tc.targetRead},
-			}, nm.GetAliveNodes())
+			}, nil, nm.GetAliveNodes())
 			s := NewBalanceScheduler(cfID, nil, oc, sc, time.Second, common.DefaultMode, ds, 5, nil)
 			require.Equal(t, tc.selected >= 0, s.balanceTraffic(nm.GetAliveNodes(), replicas, loads, time.Now()))
 			if tc.selected >= 0 {

@@ -81,6 +81,14 @@ func Rates(load *heartbeatpb.NodeLoad) (Load, bool) {
 	return rates, hasSink
 }
 
+// LatestRates accepts the smoothed-only response from older coordinators.
+func LatestRates(load *heartbeatpb.NodeLoad) (Load, bool) {
+	if load == nil || len(load.LatestResources) == 0 {
+		return Rates(load)
+	}
+	return Rates(&heartbeatpb.NodeLoad{Resources: load.LatestResources})
+}
+
 func validRate(rate float64) bool {
 	return rate >= 0 && !math.IsNaN(rate) && !math.IsInf(rate, 0)
 }

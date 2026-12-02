@@ -151,7 +151,7 @@ func (s *balanceScheduler) schedulerDefaultGroup(
 		return 0
 	}
 	group := pkgreplica.DefaultGroupID
-	loads, status := s.spanController.NodeLoadTracker().Snapshot(nodes, now)
+	loads, latest, status := s.spanController.NodeLoadTracker().Snapshot(nodes, now)
 	if status == heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE {
 		return 0
 	}
@@ -159,7 +159,7 @@ func (s *balanceScheduler) schedulerDefaultGroup(
 	var loadView *resourceLoadView
 	overloaded := false
 	if status == heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE {
-		loadView = newResourceLoadView(loads, nodes)
+		loadView = newResourceLoadView(loads, latest, nodes)
 		for id := range nodes {
 			if loadView.sinkOverloaded(id) {
 				overloaded = true
@@ -174,7 +174,7 @@ func (s *balanceScheduler) schedulerDefaultGroup(
 	replicas := s.spanController.GetReplicatingByGroup(group)
 	if moveSize > 0 {
 		// Fill count deficits in batches before applying single-move traffic pacing.
-		moved := pkgScheduler.Balance(maxSize, s.random, nodes, replicas, func(r *replica.SpanReplication, target node.ID) bool {
+		moved := pkgScheduler.Balance(maxSize, s.random, nodes, replicas, true, func(r *replica.SpanReplication, target node.ID) bool {
 			if status == heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE {
 				source := r.GetNodeID()
 				rate := r.TrafficRate(now)

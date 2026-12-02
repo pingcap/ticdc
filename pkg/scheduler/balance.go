@@ -55,11 +55,13 @@ func CheckBalanceStatus(nodeTaskSize map[node.ID]int, allNodes map[node.ID]*node
 }
 
 // Balance balances the running task by task size per node
+// retryRejected is for destination-specific admission checks. Callers whose
+// failures may involve a backend must stop rather than retry other pairs.
 func Balance[T replica.ReplicationID, R replica.Replication[T]](
 	// id string,
 	batchSize int, random *rand.Rand,
 	activeNodes map[node.ID]*node.Info,
-	replicating []R, move func(R, node.ID) bool,
+	replicating []R, retryRejected bool, move func(R, node.ID) bool,
 ) (movedSize int) {
 	nodeTasks := make(map[node.ID][]R)
 	for _, task := range replicating {
@@ -129,8 +131,13 @@ func Balance[T replica.ReplicationID, R replica.Replication[T]](
 			for i := nextTask[source.Node]; i < len(source.Tasks); i++ {
 				task := source.Tasks[i]
 				for _, dest := range minPriorityQueue.h.All() {
-					if dest.Load < lowerLimitPerCapture && move(task, dest.Node) {
-						return source, dest, i
+					if dest.Load < lowerLimitPerCapture {
+						if move(task, dest.Node) {
+							return source, dest, i
+						}
+						if !retryRejected {
+							return nil, nil, -1
+						}
 					}
 				}
 				nextTask[source.Node] = i + 1

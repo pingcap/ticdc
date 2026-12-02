@@ -99,6 +99,12 @@ an atomic measurement of all nodes at one instant. Local projections are not
 reservations and are not published back to the Coordinator. Other Maintainers
 continue using observations until the next accepted sample.
 
+Write-lease grants reuse an immutable published vector while observations are
+unchanged. A new accepted sample, membership change, or capability change
+invalidates it. Its deadline is the earliest sample expiry in the vector;
+cached heartbeats cannot extend that deadline. Rebuilding a vector never
+mutates one already attached to an earlier response.
+
 ## 3. Resource model and measurement
 
 `pkg/scheduler/resource.Load` maps `ResourceType` to a nonnegative rate. Each
@@ -207,15 +213,17 @@ The existing dispatcher contract distinguishes:
 ### Wire representation
 
 `NodeLoad` contains a repeated `ResourceUsage` vector. Requests carry raw
-window rates; responses carry Coordinator-smoothed rates. Both use the
-existing `bytes_per_second` fields. `sample_seq` is the only additional field
-needed to distinguish cached rate samples from legacy counter reports.
+window rates; responses carry both Coordinator-smoothed rates and the latest
+unsmoothed window. `sample_seq` distinguishes cached rate samples from legacy
+counter reports; `latest_resources` preserves the current window alongside
+the smoothed resource vector.
 
 | Field | Capture report | Coordinator response |
 | --- | --- | --- |
 | `NodeLoad.node_id` | Sender identity comes from the message envelope. | Capture identified by this entry. |
 | `NodeLoad.resources[].resource` | `RESOURCE_SINK = 1`, `RESOURCE_EVENT_STORE_WRITE = 2`, `RESOURCE_EVENT_STORE_READ = 3`. | Resource dimensions supported by every published capture. |
 | `NodeLoad.resources[].bytes_per_second` | Raw rate: interval byte delta divided by local elapsed seconds. | EWMA-smoothed rate in bytes/s. |
+| `NodeLoad.latest_resources[]` | Unset. | Latest unsmoothed rates, using the same resource dimensions as `resources`. |
 | `NodeLoad.resources[].total_bytes` | Cumulative bytes for legacy Coordinators. | Unset. |
 | `NodeLoad.flushed_event_bytes` | Legacy scalar, equal to cumulative sink bytes. | Unset. |
 | `NodeLoad.bytes_per_second` | Raw sink rate, matching the sink vector entry. | Smoothed sink rate for scalar readers. |
@@ -301,9 +309,15 @@ by 10 MB/s with a sustained rate of 100 MB/s:
 
 Smoothing attenuates short bursts but does not guarantee they are ignored.
 There is no pre-move sustained-overload check. A burst or its decaying residual
-can still satisfy the migration conditions, and the first valid rate has no
-prior smoothed value to damp it. Dispatcher traffic uses an independent report
-window, which need not align with node sampling.
+can still satisfy the migration conditions when the latest node window also
+permits an improving move. The first valid rate has no prior smoothed value
+to damp it. Dispatcher traffic uses an independent report window, which need
+not align with node sampling.
+
+For example, A drops from 100 to 20 MiB/s while B remains at 25 MiB/s. After
+ten seconds, A's EWMA is about 49.4 MiB/s. Moving A's 20 MiB/s dispatcher looks
+beneficial to EWMA alone, but would change the latest loads from `20 / 25` to
+`0 / 45`. The latest-window check rejects it.
 
 The checker controller executes its checker schedulers together and uses the
 earliest requested wakeup. A split checker can cause an earlier invocation,
@@ -358,6 +372,11 @@ overloaded source, a target must:
 2. Have sink traffic below `A[sink]`.
 3. Satisfy `0 < q < 0.9 * (L[source,sink] - L[target,sink])`.
 4. Pass every other available resource constraint.
+
+The pairwise sink condition must hold for both the smoothed rates and the
+latest node windows. This prevents a historical hotspot from moving current
+work toward a node that is already busier. It remains an estimate based on
+asynchronous reports, rather than a guarantee about future traffic.
 
 For each non-sink byte-rate resource `r`, reject the target if all conditions hold:
 
@@ -437,7 +456,8 @@ before operator admission. Each attempted move also follows these guards:
    idle sentinel (`TrafficRate == 1`) into projected cost `q = 0`.
 2. For positive cost, require the same pairwise sink improvement:
    `q < 0.9 * (L[source,sink] - L[target,sink])`. A zero-cost idle move skips
-   this strictly positive sink-cost condition.
+   this strictly positive sink-cost condition. Both the smoothed and latest
+   sink views must pass, and accepted moves project into both views.
 3. For every non-sink dimension, apply the destination constraint above,
    including for zero-cost moves.
 4. Admit the operator before applying any projection.
@@ -455,14 +475,18 @@ balancing admits 512 moves and projects sink traffic from `1,024 / 0` to
 projection. A smaller budget limits the batch accordingly. This expansion
 does not enter the single-traffic-move observation window.
 
-A rejected pair does not end the round. The search checks other destinations,
-dispatchers, and sources. It ends when no pair is accepted or the move budget
+A resource-rejected pair does not end the round. The search checks other
+destinations, dispatchers, and sources. It ends when no pair is accepted or the move budget
 is exhausted. Each source keeps its task cursor across successful moves and
 heap updates. A task rejected by every destination is deferred until the next
 balance invocation, so it incurs at most one attempt per destination in this
 round. Every attempted move still runs the admission callback against current
 projections. The search has no fixed wall-clock budget; a full scan can still
 be expensive for a large imbalanced changefeed with many rejected pairs.
+Coordinator changefeed balancing disables rejection retries: a failed operator
+admission, including a PD/etcd epoch-bump failure, ends that round while
+retaining any earlier accepted moves. Trying another destination cannot
+resolve a failed epoch bump.
 
 Before admission, the callback captures the origin node ID. The same origin is
 used for `canMove` and the accepted move's projection, even if operator status
@@ -473,8 +497,8 @@ projected_source_sink = max(0, source_sink - q)
 projected_target_sink = target_sink + q
 ```
 
-Only this Maintainer's temporary sink view changes. EventStore rates are not
-subtracted from the source or added to the target, because subscription sharing
+Only this Maintainer's temporary smoothed and latest sink views change.
+EventStore rates are not subtracted from the source or added to the target, because subscription sharing
 and remote service make that prediction unreliable. Subsequent samples report
 the real changes.
 
@@ -566,6 +590,7 @@ also populating cumulative compatibility counters. An old Coordinator ignores
 | New peers | Exchange window-rate samples, deduplicate by `sample_seq`, and use all common dimensions. |
 | Cumulative-vector capture with a new Coordinator | Derive rates from cumulative counters when `sample_seq = 0`. |
 | Sink-only capture with a new Coordinator | Accept its scalar counter and distribute the common sink dimension. |
+| Coordinator without `latest_resources` | Use its existing smoothed view for compatibility; latest-window agreement requires the new Coordinator. |
 | Newly discovered capture before its first report | Select `LOAD_INCOMPLETE` and wait; unknown capability does not enable unguarded count balancing. |
 | Confirmed legacy capture or accepted heartbeat without node-load reporting | The cluster resource view is unsupported; count balancing remains available. |
 | New capture with a sink-only Coordinator | Read scalar sink rates; EventStore dimensions remain unsupported. |

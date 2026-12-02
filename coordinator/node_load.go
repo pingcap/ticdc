@@ -28,12 +28,15 @@ type nodeLoadState struct {
 	supported bool
 	bytes     map[resource.Type]uint64
 	rates     resource.Load
+	latest    resource.Load
 	available bool
 	updatedAt time.Time
 	sampleSeq uint64
 }
 
-func (s *nodeLoadState) observe(load *heartbeatpb.NodeLoad, now time.Time) {
+func (s *nodeLoadState) observe(load *heartbeatpb.NodeLoad, now time.Time) (changed bool) {
+	updatedAt, supported := s.updatedAt, s.supported
+	defer func() { changed = s.updatedAt != updatedAt || s.supported != supported }()
 	if load == nil {
 		*s = nodeLoadState{}
 		return
@@ -70,8 +73,10 @@ func (s *nodeLoadState) observe(load *heartbeatpb.NodeLoad, now time.Time) {
 		// Match the dispatcher reporting timescale independently for each
 		// resource; asynchronous flushes must not look like a new hotspot.
 		weight := -math.Expm1(-elapsed.Seconds() / heartbeatpb.DispatcherTrafficSampleInterval.Seconds())
+		s.latest = make(resource.Load, len(counters))
 		for kind, value := range counters {
 			rate := float64(value-s.bytes[kind]) / elapsed.Seconds()
+			s.latest[kind] = rate
 			if s.available {
 				s.rates[kind] += weight * (rate - s.rates[kind])
 			} else {
@@ -80,10 +85,12 @@ func (s *nodeLoadState) observe(load *heartbeatpb.NodeLoad, now time.Time) {
 		}
 	} else {
 		s.rates = make(resource.Load, len(counters))
+		s.latest = nil
 	}
 	s.available = available
 	s.bytes = counters
 	s.updatedAt = now
+	return
 }
 
 func (s *nodeLoadState) observeRates(load *heartbeatpb.NodeLoad, now time.Time) {
@@ -93,6 +100,7 @@ func (s *nodeLoadState) observeRates(load *heartbeatpb.NodeLoad, now time.Time) 
 		return
 	}
 	rates, valid := resource.Rates(load)
+	s.latest = rates
 	elapsed := now.Sub(s.updatedAt)
 	continuous := s.available && s.sampleSeq != 0 &&
 		elapsed <= nodeLoadStaleThreshold && len(rates) == len(s.rates)
@@ -110,7 +118,10 @@ func (s *nodeLoadState) observeRates(load *heartbeatpb.NodeLoad, now time.Time) 
 		return
 	}
 	if !continuous {
-		s.rates = rates
+		s.rates = make(resource.Load, len(rates))
+		for kind, rate := range rates {
+			s.rates[kind] = rate
+		}
 		return
 	}
 	// Nodes calculate raw rates from local sampling windows. Smooth new samples
@@ -121,9 +132,11 @@ func (s *nodeLoadState) observeRates(load *heartbeatpb.NodeLoad, now time.Time) 
 	}
 }
 
-// nodeLoadSnapshot only distributes observations. Maintainers independently
+// nodeLoadSnapshot rebuilds the immutable view reused by write-lease grants.
+// It only distributes observations. Maintainers independently
 // decide which of their dispatchers to move, without coordinator approval.
 func (c *captureWriteLeaseController) nodeLoadSnapshot() ([]*heartbeatpb.NodeLoad, heartbeatpb.NodeLoadStatus) {
+	c.cachedNodeLoads = nil
 	if len(c.activeNodes) == 0 {
 		return nil, heartbeatpb.NodeLoadStatus_LOAD_UNSUPPORTED
 	}
@@ -148,10 +161,15 @@ func (c *captureWriteLeaseController) nodeLoadSnapshot() ([]*heartbeatpb.NodeLoa
 	slices.Sort(ids)
 	loads := make([]*heartbeatpb.NodeLoad, 0, len(ids))
 	var commonResources resource.Load
+	var expiresAt time.Time
 	for _, id := range ids {
 		load := &c.nodes[id].load
 		if !load.available || now.Sub(load.updatedAt) > nodeLoadStaleThreshold {
 			return nil, heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE
+		}
+		deadline := load.updatedAt.Add(nodeLoadStaleThreshold)
+		if expiresAt.IsZero() || deadline.Before(expiresAt) {
+			expiresAt = deadline
 		}
 		if commonResources == nil {
 			commonResources = make(resource.Load, len(load.rates))
@@ -169,10 +187,15 @@ func (c *captureWriteLeaseController) nodeLoadSnapshot() ([]*heartbeatpb.NodeLoa
 	// metrics during an upgrade must not make old captures appear idle.
 	for _, id := range ids {
 		rates := make(resource.Load, len(commonResources))
+		latest := make(resource.Load, len(commonResources))
 		for kind := range commonResources {
 			rates[kind] = c.nodes[id].load.rates[kind]
+			latest[kind] = c.nodes[id].load.latest[kind]
 		}
-		loads = append(loads, rates.ToNodeLoad(id.String()))
+		load := rates.ToNodeLoad(id.String())
+		load.LatestResources = latest.ToNodeLoad("").Resources
+		loads = append(loads, load)
 	}
+	c.cachedNodeLoads, c.nodeLoadsExpireAt = loads, expiresAt
 	return loads, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE
 }

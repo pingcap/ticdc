@@ -28,7 +28,7 @@ func TestResourceLoadMoveProjection(t *testing.T) {
 		"target": {resource.Sink: 0, resource.EventStoreWrite: 100, resource.EventStoreRead: 200},
 	}
 	nodes := map[node.ID]*node.Info{"source": {ID: "source"}, "target": {ID: "target"}}
-	v := newResourceLoadView(loads, nodes)
+	v := newResourceLoadView(loads, loads, nodes)
 	require.True(t, v.sinkOverloaded("source"))
 	require.True(t, v.canMove("source", "target", 100))
 	v.project("source", "target", 100)
@@ -41,10 +41,23 @@ func TestResourceLoadMoveProjection(t *testing.T) {
 	require.False(t, v.canMove("source", "target", 0))
 }
 
+func TestResourceLoadProjectsLatestWindow(t *testing.T) {
+	nodes := map[node.ID]*node.Info{"source": {ID: "source"}, "target": {ID: "target"}}
+	smoothed := map[node.ID]resource.Load{"source": {resource.Sink: 100}, "target": {resource.Sink: 0}}
+	latest := map[node.ID]resource.Load{"source": {resource.Sink: 40}, "target": {resource.Sink: 0}}
+	v := newResourceLoadView(smoothed, latest, nodes)
+	require.True(t, v.canMove("source", "target", 20))
+	v.project("source", "target", 20)
+	require.Equal(t, float64(20), v.latest["source"][resource.Sink])
+	require.Equal(t, float64(20), v.latest["target"][resource.Sink])
+	require.Equal(t, float64(40), latest["source"][resource.Sink], "latest observations are immutable too")
+	require.False(t, v.canMove("source", "target", 20), "a second count move would worsen the latest window")
+}
+
 func TestResourceLoadRejectsMissingEndpoints(t *testing.T) {
 	loads := map[node.ID]resource.Load{"source": {resource.Sink: 300}, "target": {resource.Sink: 0}}
 	nodes := map[node.ID]*node.Info{"source": {ID: "source"}, "target": {ID: "target"}}
-	v := newResourceLoadView(loads, nodes)
+	v := newResourceLoadView(loads, loads, nodes)
 	v.loads["nil"] = nil
 	for _, missing := range []node.ID{"missing", "nil"} {
 		for _, rate := range []float64{0, 100} {
@@ -62,7 +75,7 @@ func TestResourceLoadIgnoresEventStoreNoise(t *testing.T) {
 					"source": {resource.Sink: 0, kind: 0}, "target": {resource.Sink: 0, kind: rate},
 				}
 				nodes := map[node.ID]*node.Info{"source": {ID: "source"}, "target": {ID: "target"}}
-				v := newResourceLoadView(loads, nodes)
+				v := newResourceLoadView(loads, loads, nodes)
 				require.Equal(t, rate <= 1, v.canMove("source", "target", 0), "target rate: %g bytes/s", rate)
 			}
 		})
@@ -72,7 +85,7 @@ func TestResourceLoadIgnoresEventStoreNoise(t *testing.T) {
 func TestResourceLoadTrafficMoveImprovement(t *testing.T) {
 	loads := map[node.ID]resource.Load{"source": {resource.Sink: 100}, "target": {resource.Sink: 0}}
 	nodes := map[node.ID]*node.Info{"source": {ID: "source"}, "target": {ID: "target"}}
-	v := newResourceLoadView(loads, nodes)
+	v := newResourceLoadView(loads, loads, nodes)
 	for _, tc := range []struct {
 		rate        float64
 		improvement float64
@@ -91,7 +104,7 @@ func TestSinkOverloadIgnoresNoise(t *testing.T) {
 	nodes := map[node.ID]*node.Info{"source": {ID: "source"}, "target": {ID: "target"}}
 	for _, rate := range []float64{0, 1e-7, 0.5, 1, 2} {
 		loads := map[node.ID]resource.Load{"source": {resource.Sink: rate}, "target": {resource.Sink: 0}}
-		v := newResourceLoadView(loads, nodes)
+		v := newResourceLoadView(loads, loads, nodes)
 		require.Equal(t, rate > 1, v.sinkOverloaded("source"), "sink rate: %g bytes/s", rate)
 	}
 }

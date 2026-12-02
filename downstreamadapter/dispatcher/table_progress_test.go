@@ -214,10 +214,12 @@ func TestResourceCountersPreserveDispatcherSamples(t *testing.T) {
 	second.PostFlush()
 	require.Equal(t, uint64(300), stats.Snapshot(now.Add(resource.SampleInterval)).FlushedEventBytes)
 	// Node-level reads never consume the per-dispatcher traffic samples.
-	a.lastQueryTime = time.Now().Add(-time.Second)
-	b.lastQueryTime = a.lastQueryTime
-	require.InDelta(t, float64(100), a.GetEventSizePerSecond(), 1)
-	require.InDelta(t, float64(200), b.GetEventSizePerSecond(), 1)
+	require.Equal(t, int64(100), a.cumulateEventSize)
+	require.Equal(t, int64(200), b.cumulateEventSize)
+	a.GetEventSizePerSecond()
+	b.GetEventSizePerSecond()
+	require.Zero(t, a.cumulateEventSize)
+	require.Zero(t, b.cumulateEventSize)
 	require.Equal(t, uint64(300), stats.Snapshot(now.Add(resource.SampleInterval)).FlushedEventBytes)
 }
 

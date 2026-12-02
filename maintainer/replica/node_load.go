@@ -33,6 +33,7 @@ const (
 type NodeLoadTracker struct {
 	mu        sync.RWMutex
 	rates     map[node.ID]resource.Load
+	latest    map[node.ID]resource.Load
 	status    heartbeatpb.NodeLoadStatus
 	updatedAt time.Time
 }
@@ -46,6 +47,7 @@ func (t *NodeLoadTracker) Replace(loads []*heartbeatpb.NodeLoad, status heartbea
 		return
 	}
 	rates := make(map[node.ID]resource.Load, len(loads))
+	latest := make(map[node.ID]resource.Load, len(loads))
 	if status == heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE {
 		for _, load := range loads {
 			if load == nil || load.NodeId == "" {
@@ -62,7 +64,19 @@ func (t *NodeLoadTracker) Replace(loads []*heartbeatpb.NodeLoad, status heartbea
 				status = heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE
 				break
 			}
+			current, valid := resource.LatestRates(load)
+			if !valid || len(current) != len(values) {
+				status = heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE
+				break
+			}
+			for kind := range values {
+				if _, exists := current[kind]; !exists {
+					status = heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE
+					break
+				}
+			}
 			rates[id] = values
+			latest[id] = current
 		}
 	} else if status != heartbeatpb.NodeLoadStatus_LOAD_UNSUPPORTED {
 		status = heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE
@@ -70,28 +84,29 @@ func (t *NodeLoadTracker) Replace(loads []*heartbeatpb.NodeLoad, status heartbea
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.rates, t.status, t.updatedAt = rates, status, time.Now()
+	t.latest = latest
 }
 
 // Snapshot returns immutable rates. Callers must copy them before projecting
 // local moves; those projections must not influence other maintainers.
-func (t *NodeLoadTracker) Snapshot(nodes map[node.ID]*node.Info, now time.Time) (map[node.ID]resource.Load, heartbeatpb.NodeLoadStatus) {
+func (t *NodeLoadTracker) Snapshot(nodes map[node.ID]*node.Info, now time.Time) (map[node.ID]resource.Load, map[node.ID]resource.Load, heartbeatpb.NodeLoadStatus) {
 	if t == nil {
-		return nil, heartbeatpb.NodeLoadStatus_LOAD_UNSUPPORTED
+		return nil, nil, heartbeatpb.NodeLoadStatus_LOAD_UNSUPPORTED
 	}
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 	if t.status == heartbeatpb.NodeLoadStatus_LOAD_UNSUPPORTED {
-		return nil, t.status
+		return nil, nil, t.status
 	}
 	if now.Sub(t.updatedAt) > NodeLoadStaleThreshold {
-		return nil, heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE
+		return nil, nil, heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE
 	}
 	if t.status != heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE {
-		return nil, t.status
+		return nil, nil, t.status
 	}
 	for id := range nodes {
 		if _, ok := t.rates[id]; !ok {
-			return nil, heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE
+			return nil, nil, heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE
 		}
 	}
 	// Reject partial vectors instead of silently assigning zero to a missing
@@ -102,13 +117,13 @@ func (t *NodeLoadTracker) Snapshot(nodes map[node.ID]*node.Info, now time.Time) 
 			expected = t.rates[id]
 		}
 		if len(t.rates[id]) != len(expected) {
-			return nil, heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE
+			return nil, nil, heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE
 		}
 		for kind := range expected {
 			if _, ok := t.rates[id][kind]; !ok {
-				return nil, heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE
+				return nil, nil, heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE
 			}
 		}
 	}
-	return t.rates, t.status
+	return t.rates, t.latest, t.status
 }

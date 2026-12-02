@@ -27,13 +27,19 @@ func TestResourceLoadProtocol(t *testing.T) {
 	// Unknown positive resource types remain separate and round-trip so that
 	// the view and screening policy do not need a new branch for each metric.
 	expected := Load{Sink: 100, EventStoreWrite: 300, EventStoreRead: 500, Type(100): 700}
-	encoded, err := expected.ToNodeLoad("node").Marshal()
+	latest := Load{Sink: 20, EventStoreWrite: 30, EventStoreRead: 50, Type(100): 70}
+	load := expected.ToNodeLoad("node")
+	load.LatestResources = latest.ToNodeLoad("").Resources
+	encoded, err := load.Marshal()
 	require.NoError(t, err)
 	decoded := &heartbeatpb.NodeLoad{}
 	require.NoError(t, decoded.Unmarshal(encoded))
 	rates, valid := Rates(decoded)
 	require.True(t, valid)
 	require.Equal(t, expected, rates)
+	current, valid := LatestRates(decoded)
+	require.True(t, valid)
+	require.Equal(t, latest, current)
 	require.Equal(t, float64(100), decoded.BytesPerSecond, "legacy readers still see sink rate")
 
 	stats := NewNodeStats()
