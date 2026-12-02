@@ -62,9 +62,9 @@ const (
 	DefaultFlushWorkerNum = 8
 
 	// DefaultFileMode is the default mode when operation files
-	DefaultFileMode = 0o644
+	DefaultFileMode = 0o600
 	// DefaultDirMode is the default mode when operation dir
-	DefaultDirMode = 0o755
+	DefaultDirMode = 0o700
 
 	// TmpEXT is the file ext of log file before safely wrote to disk
 	TmpEXT = ".tmp"
