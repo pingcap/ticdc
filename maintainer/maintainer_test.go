@@ -333,10 +333,11 @@ func TestMaintainerCheckpointTsMessageEpochFence(t *testing.T) {
 	mockMC := messaging.NewMockMessageCenter()
 	cfID := common.NewChangeFeedIDWithName("test", common.DefaultKeyspaceName)
 	m := &Maintainer{
-		changefeedID: cfID,
-		selfNode:     &node.Info{ID: "self"},
-		mc:           mockMC,
-		info:         &config.ChangeFeedInfo{Epoch: 2},
+		changefeedID:  cfID,
+		selfNode:      &node.Info{ID: "self"},
+		mc:            mockMC,
+		info:          &config.ChangeFeedInfo{Epoch: 2},
+		coordinatorID: atomic.NewString("coordinator"),
 	}
 
 	cases := []struct {
@@ -347,6 +348,7 @@ func TestMaintainerCheckpointTsMessageEpochFence(t *testing.T) {
 		wantForward  bool
 	}{
 		{name: "stale non-zero epoch", from: "stale-coordinator", epoch: 1, checkpointTs: 50},
+		{name: "replaced coordinator with matching epoch", from: "old-coordinator", epoch: 2, checkpointTs: 150},
 		{name: "epoch zero compat", from: "coordinator", epoch: 0, checkpointTs: 100, wantForward: true},
 		{name: "matching epoch", from: "coordinator", epoch: 2, checkpointTs: 200, wantForward: true},
 	}

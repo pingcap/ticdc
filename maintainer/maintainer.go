@@ -72,6 +72,7 @@ type Maintainer struct {
 	eventCh            *chann.DrainableChann[*Event]
 	checkpointUpdateCh chan struct{}
 	managerHeartbeatCh chan<- struct{}
+	coordinatorID      *atomic.String
 	// blockStatusPending keeps the dedupe window local to the maintainer event
 	// queue so duplicate block-status resends do not pile up while an earlier
 	// equivalent event is still pending or being handled.
@@ -558,6 +559,16 @@ func (m *Maintainer) onMessage(msg *messaging.TargetMessage) {
 		m.onRemoveMaintainer(req.Cascade, req.Removed)
 	case messaging.TypeCheckpointTsMessage:
 		req := msg.Message[0].(*heartbeatpb.CheckpointTsMessage)
+		if m.coordinatorID != nil {
+			currentCoordinator := node.ID(m.coordinatorID.Load())
+			if !currentCoordinator.IsEmpty() && currentCoordinator != msg.From {
+				log.Warn("drop checkpoint ts message from stale coordinator",
+					zap.Stringer("changefeedID", m.changefeedID),
+					zap.Stringer("from", msg.From),
+					zap.Stringer("coordinatorID", currentCoordinator))
+				return
+			}
+		}
 		if !common.MaintainerEpochMatches(req.MaintainerEpoch, m.currentMaintainerEpoch()) {
 			log.Warn("drop stale checkpoint ts message",
 				zap.Stringer("changefeedID", m.changefeedID),
