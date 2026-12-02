@@ -38,7 +38,7 @@ func TestCheckpointTsMessageHandlerDeadlock(t *testing.T) {
 		Name:     "test-changefeed",
 	}
 
-	checkpointTsMessage := NewCheckpointTsMessage(&heartbeatpb.CheckpointTsMessage{
+	checkpointTsMessage := NewCheckpointTsMessage("", &heartbeatpb.CheckpointTsMessage{
 		ChangefeedID: changefeedID,
 		CheckpointTs: 12345,
 	})
@@ -451,6 +451,51 @@ func TestDispatcherManagerIsRedoReadyRequiresPublication(t *testing.T) {
 	dm.redoReady.Store(true)
 
 	require.True(t, dm.IsRedoReady())
+}
+
+func TestCheckpointTsMessageHandlerMaintainerEpochFence(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	handler := &CheckpointTsMessageHandler{}
+	changefeedID := common.NewChangeFeedIDWithName("test-changefeed", "test-namespace")
+	newMsg := func(from node.ID, checkpointTs, epoch uint64) CheckpointTsMessage {
+		return NewCheckpointTsMessage(from, &heartbeatpb.CheckpointTsMessage{
+			ChangefeedID:    changefeedID.ToPB(),
+			CheckpointTs:    checkpointTs,
+			MaintainerEpoch: epoch,
+		})
+	}
+
+	strictSink := mock.NewMockSink(ctrl)
+	strictSink.EXPECT().AddCheckpointTs(uint64(200)).Times(1)
+	strictDM := &DispatcherManager{
+		changefeedID:                changefeedID,
+		sink:                        strictSink,
+		tableTriggerEventDispatcher: &dispatcher.EventDispatcher{},
+	}
+	strictDM.meta.maintainerID = "current-maintainer"
+	strictDM.meta.maintainerEpoch = 2
+
+	// Handle always returns false; the AddCheckpointTs expectations assert the drops.
+	handler.Handle(strictDM, newMsg("old-maintainer", 100, 1))
+	handler.Handle(strictDM, newMsg("other-maintainer", 120, 2))
+	handler.Handle(strictDM, newMsg("current-maintainer", 150, 0))
+	handler.Handle(strictDM, newMsg("current-maintainer", 200, 2))
+
+	compatSink := mock.NewMockSink(ctrl)
+	compatSink.EXPECT().AddCheckpointTs(uint64(250)).Times(1)
+	compatDM := &DispatcherManager{
+		changefeedID:                changefeedID,
+		sink:                        compatSink,
+		tableTriggerEventDispatcher: &dispatcher.EventDispatcher{},
+	}
+	compatDM.meta.maintainerID = "compat-maintainer"
+
+	handler.Handle(compatDM, newMsg("other-maintainer", 100, 0))
+	handler.Handle(compatDM, newMsg("compat-maintainer", 250, 0))
 }
 
 func TestUnknownScheduleActionIgnored(t *testing.T) {
