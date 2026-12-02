@@ -890,12 +890,13 @@ func (m *mockEtcdClient) GetOwnerRevision(_ context.Context, captureID config.Ca
 	return 1, nil
 }
 
-func TestManagerRecvMessagesIgnoresCheckpointTsFromInvalidCoordinator(t *testing.T) {
+func TestManagerRoutesAndFiltersCheckpointTsByCoordinator(t *testing.T) {
 	t.Parallel()
 
 	cfID := common.NewChangeFeedIDWithName("test", common.DefaultKeyspaceName)
 	manager := &Manager{
 		coordinatorID: node.ID("coordinator-1"),
+		msgCh:         make(chan *messaging.TargetMessage, 1),
 	}
 	msg := messaging.NewSingleTargetMessage(
 		node.ID("self"),
@@ -909,4 +910,9 @@ func TestManagerRecvMessagesIgnoresCheckpointTsFromInvalidCoordinator(t *testing
 	msg.From = node.ID("stale-coordinator")
 
 	require.NoError(t, manager.recvMessages(context.Background(), msg))
+	queued := <-manager.msgCh
+	require.Same(t, msg, queued)
+
+	// maintainers is nil, so dropping before dispatcherMaintainerMessage proves coordinator fencing ran on Run's path.
+	manager.handleMessage(context.Background(), queued)
 }

@@ -148,7 +148,8 @@ func (m *Manager) recvMessages(ctx context.Context, msg *messaging.TargetMessage
 		messaging.TypeCoordinatorBootstrapRequest,
 		messaging.TypeSetNodeLivenessRequest,
 		messaging.TypeSetDispatcherDrainTargetRequest,
-		messaging.TypeNodeHeartbeatResponse:
+		messaging.TypeNodeHeartbeatResponse,
+		messaging.TypeCheckpointTsMessage:
 		switch msg.Type {
 		case messaging.TypeAddMaintainerRequest:
 			if msg.Message[0].(*heartbeatpb.AddMaintainerRequest).Id == nil {
@@ -160,6 +161,14 @@ func (m *Manager) recvMessages(ctx context.Context, msg *messaging.TargetMessage
 			}
 		case messaging.TypeRemoveMaintainerRequest:
 			if msg.Message[0].(*heartbeatpb.RemoveMaintainerRequest).Id == nil {
+				log.Warn("ignore invalid maintainer message",
+					zap.Stringer("from", msg.From),
+					zap.String("type", msg.Type.String()),
+					zap.String("reason", "missing changefeed ID"))
+				return nil
+			}
+		case messaging.TypeCheckpointTsMessage:
+			if msg.Message[0].(*heartbeatpb.CheckpointTsMessage).ChangefeedID == nil {
 				log.Warn("ignore invalid maintainer message",
 					zap.Stringer("from", msg.From),
 					zap.String("type", msg.Type.String()),
@@ -215,23 +224,6 @@ func (m *Manager) recvMessages(ctx context.Context, msg *messaging.TargetMessage
 			return nil
 		}
 		return m.dispatcherMaintainerMessage(ctx, common.NewChangefeedIDFromPB(req.ChangefeedID), msg)
-	case messaging.TypeCheckpointTsMessage:
-		req := msg.Message[0].(*heartbeatpb.CheckpointTsMessage)
-		if req.ChangefeedID == nil {
-			log.Warn("ignore invalid maintainer message",
-				zap.Stringer("from", msg.From),
-				zap.String("type", msg.Type.String()),
-				zap.String("reason", "missing changefeed ID"))
-			return nil
-		}
-		if m.coordinatorID != msg.From {
-			log.Warn("ignore checkpoint ts message from invalid coordinator",
-				zap.Stringer("changefeedID", common.NewChangefeedIDFromPB(req.ChangefeedID)),
-				zap.Stringer("coordinatorID", m.coordinatorID),
-				zap.Stringer("from", msg.From))
-			return nil
-		}
-		return m.dispatcherMaintainerMessage(ctx, common.NewChangefeedIDFromPB(req.ChangefeedID), msg)
 	case messaging.TypeRedoResolvedTsProgressMessage:
 		req := msg.Message[0].(*heartbeatpb.RedoResolvedTsProgressMessage)
 		if req.ChangefeedID == nil {
@@ -263,7 +255,7 @@ func (m *Manager) Run(ctx context.Context) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		case msg := <-m.msgCh:
-			m.handleMessage(msg)
+			m.handleMessage(ctx, msg)
 		case <-m.heartbeatCh:
 			m.sendHeartbeat()
 		case <-ticker.C:
@@ -347,7 +339,7 @@ func (m *Manager) onCoordinatorBootstrapRequest(msg *messaging.TargetMessage) {
 	m.sendNodeHeartbeat(true)
 }
 
-func (m *Manager) handleMessage(msg *messaging.TargetMessage) {
+func (m *Manager) handleMessage(ctx context.Context, msg *messaging.TargetMessage) {
 	switch msg.Type {
 	case messaging.TypeCoordinatorBootstrapRequest:
 		m.onCoordinatorBootstrapRequest(msg)
@@ -363,6 +355,16 @@ func (m *Manager) handleMessage(msg *messaging.TargetMessage) {
 			}
 			m.sendMessages(response)
 		}
+	case messaging.TypeCheckpointTsMessage:
+		req := msg.Message[0].(*heartbeatpb.CheckpointTsMessage)
+		if m.coordinatorID != msg.From {
+			log.Warn("ignore checkpoint ts message from invalid coordinator",
+				zap.Stringer("changefeedID", common.NewChangefeedIDFromPB(req.ChangefeedID)),
+				zap.Stringer("coordinatorID", m.coordinatorID),
+				zap.Stringer("from", msg.From))
+			return
+		}
+		_ = m.dispatcherMaintainerMessage(ctx, common.NewChangefeedIDFromPB(req.ChangefeedID), msg)
 	case messaging.TypeSetNodeLivenessRequest:
 		m.onSetNodeLivenessRequest(msg)
 	case messaging.TypeSetDispatcherDrainTargetRequest:
