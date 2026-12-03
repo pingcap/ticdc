@@ -22,12 +22,22 @@ import (
 // getStatusWatermark combines the periodic aggregate with progress bounds for
 // newly added/activated dispatchers. Both the generation and its bounds must be
 // read together before Working statuses can release scheduling constraints.
-func getStatusWatermark[T dispatcher.Dispatcher](cached *Watermark, dispatchers *DispatcherMap[T]) *heartbeatpb.Watermark {
+// A nil result rejects a status whose generation was not allocated by this map.
+func getStatusWatermark[T dispatcher.Dispatcher](
+	cached *Watermark, dispatchers *DispatcherMap[T], requiredSeq uint64,
+) *heartbeatpb.Watermark {
 	if dispatchers == nil {
-		return cached.Get()
+		watermark := cached.Get()
+		if requiredSeq > watermark.Seq {
+			return nil
+		}
+		return watermark
 	}
 	dispatchers.watermarkMu.Lock()
 	defer dispatchers.watermarkMu.Unlock()
+	if requiredSeq > dispatchers.seq.Load() {
+		return nil
+	}
 	return dispatchers.mergePendingWatermark(cached.Get())
 }
 
@@ -35,7 +45,7 @@ func getStatusWatermark[T dispatcher.Dispatcher](cached *Watermark, dispatchers 
 func (d *DispatcherMap[T]) mergePendingWatermark(base *heartbeatpb.Watermark) *heartbeatpb.Watermark {
 	watermark := *base
 	watermark.UpdateMin(d.pendingWatermark)
-	watermark.Seq = max(watermark.Seq, d.seq.Load())
+	watermark.Seq = d.seq.Load()
 	return &watermark
 }
 

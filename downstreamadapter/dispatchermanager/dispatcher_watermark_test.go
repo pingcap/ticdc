@@ -15,16 +15,102 @@
 package dispatchermanager
 
 import (
+	"context"
 	"fmt"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/ticdc/downstreamadapter/dispatcher"
 	"github.com/pingcap/ticdc/heartbeatpb"
 	"github.com/pingcap/ticdc/pkg/common"
+	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/stretchr/testify/require"
 )
+
+func TestStatusWatermarkRejectsUncoveredGeneration(t *testing.T) {
+	for _, mode := range []int64{common.DefaultMode, common.RedoMode} {
+		t.Run(common.StringMode(mode), func(t *testing.T) {
+			manager := newWatermarkTestManager(t, mode)
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				manager.collectComponentStatusWhenChanged(ctx)
+			}()
+			defer func() {
+				cancel()
+				<-done
+			}()
+			// No generation has been allocated. A status from a foreign sequence
+			// allocator must be withheld and reported as an invariant violation.
+			manager.sharedInfo.GetStatusesChan() <- dispatcher.TableSpanStatusWithSeq{
+				TableSpanStatus: &heartbeatpb.TableSpanStatus{
+					ID: common.NewDispatcherID().ToPB(), Mode: mode,
+					ComponentStatus: heartbeatpb.ComponentState_Working, CheckpointTs: 100,
+				},
+				Seq: 1,
+			}
+			select {
+			case err := <-manager.sharedInfo.GetErrCh():
+				require.True(t, errors.ErrInternalCheckFailed.Equal(err), "%v", err)
+				require.Contains(t, err.Error(), "watermark generation gap")
+			case <-time.After(time.Second):
+				t.Fatal("uncovered status did not report an error")
+			}
+			<-done
+			require.Empty(t, manager.heartbeatRequestQueue.queue, "an uncovered Working status must not reach the maintainer")
+		})
+	}
+}
+
+func TestRetiredDispatcherWatermarkSurvivesUntilNextScan(t *testing.T) {
+	for _, mode := range []int64{common.DefaultMode, common.RedoMode} {
+		for _, state := range []heartbeatpb.ComponentState{heartbeatpb.ComponentState_Initializing, heartbeatpb.ComponentState_Working} {
+			t.Run(common.StringMode(mode)+"/"+state.String(), func(t *testing.T) {
+				manager := newWatermarkTestManager(t, mode)
+				span := common.TableIDToComparableSpan(1, 1)
+				retired := addWatermarkTestDispatcher(manager, mode, &span, 100)
+				retired.SetComponentStatus(state)
+				addWatermarkTestDispatcher(manager, mode, &span, 500)
+				manager.aggregateDispatcherHeartbeats(false)
+				getWatermark := func() *heartbeatpb.Watermark {
+					return getStatusWatermark(&manager.latestWatermark, manager.dispatcherMap, 0)
+				}
+				if common.IsRedoMode(mode) {
+					getWatermark = func() *heartbeatpb.Watermark {
+						return getStatusWatermark(&manager.latestRedoWatermark, manager.redoDispatcherMap, 0)
+					}
+				}
+				retired.SetStartTs(200)
+				retired.Remove()
+				// Stopping does not delete the manager's entry. The periodic pass
+				// must publish final progress before cleaning up that entry.
+				request := manager.aggregateDispatcherHeartbeats(false)
+				require.Len(t, request.Statuses, 1)
+				require.Equal(t, heartbeatpb.ComponentState_Stopped, request.Statuses[0].ComponentStatus)
+				require.Equal(t, uint64(200), request.Statuses[0].CheckpointTs)
+				final := getWatermark()
+				require.Equal(t, uint64(200), final.CheckpointTs)
+				require.Equal(t, uint64(2), final.Seq)
+				if common.IsRedoMode(mode) {
+					_, exists := manager.redoDispatcherMap.Get(retired.GetId())
+					require.False(t, exists)
+				} else {
+					_, exists := manager.dispatcherMap.Get(retired.GetId())
+					require.False(t, exists)
+				}
+				// No new generation is required to release the final bound: the
+				// next scan confirms absence and leaves only the other dispatcher.
+				require.Empty(t, manager.aggregateDispatcherHeartbeats(false).Statuses)
+				after := getWatermark()
+				require.Equal(t, final.Seq, after.Seq)
+				require.Equal(t, uint64(500), after.CheckpointTs)
+			})
+		}
+	}
+}
 
 func TestStatusWatermarkDoesNotScanAfterScheduling(t *testing.T) {
 	for _, mode := range []int64{common.DefaultMode, common.RedoMode} {
@@ -35,12 +121,12 @@ func TestStatusWatermarkDoesNotScanAfterScheduling(t *testing.T) {
 			manager.aggregateDispatcherHeartbeats(false)
 			var targetMap any = manager.dispatcherMap
 			getWatermark := func() *heartbeatpb.Watermark {
-				return getStatusWatermark(&manager.latestWatermark, manager.dispatcherMap)
+				return getStatusWatermark(&manager.latestWatermark, manager.dispatcherMap, 0)
 			}
 			if common.IsRedoMode(mode) {
 				targetMap = manager.redoDispatcherMap
 				getWatermark = func() *heartbeatpb.Watermark {
-					return getStatusWatermark(&manager.latestRedoWatermark, manager.redoDispatcherMap)
+					return getStatusWatermark(&manager.latestRedoWatermark, manager.redoDispatcherMap, 0)
 				}
 			}
 			scans := 0
@@ -82,7 +168,7 @@ func TestWatermarkScanCoversConcurrentScheduling(t *testing.T) {
 	moved := addWatermarkTestDispatcher(manager, common.DefaultMode, &span, 100)
 	dispatchers.beginWatermarkScan(cached)
 	// Resetting pending bounds at scan start must preserve them in the cache.
-	require.Equal(t, uint64(100), getStatusWatermark(cached, dispatchers).CheckpointTs)
+	require.Equal(t, uint64(100), getStatusWatermark(cached, dispatchers, 0).CheckpointTs)
 	moved.SetStartTs(1000)
 	joined := addWatermarkTestDispatcher(manager, common.DefaultMode, &span, 200)
 	// The unlocked scan can miss the new dispatcher. Publishing it must cover
@@ -92,18 +178,18 @@ func TestWatermarkScanCoversConcurrentScheduling(t *testing.T) {
 	require.Equal(t, &heartbeatpb.Watermark{Seq: 3, CheckpointTs: 200, ResolvedTs: 200, LastSyncedTs: 400}, result)
 
 	removed := addWatermarkTestDispatcher(manager, common.DefaultMode, &span, 50)
-	require.Equal(t, uint64(50), getStatusWatermark(cached, dispatchers).CheckpointTs)
+	require.Equal(t, uint64(50), getStatusWatermark(cached, dispatchers, 0).CheckpointTs)
 	require.Equal(t, uint64(200), result.CheckpointTs)
 	dispatchers.Delete(removed.GetId())
 	// Removed dispatchers may conservatively constrain status heartbeats, but
 	// the next periodic scan must retire their bounds and permit progress.
 	joined.SetStartTs(1000)
 	dispatchers.beginWatermarkScan(cached)
-	require.Equal(t, uint64(50), getStatusWatermark(cached, dispatchers).CheckpointTs)
+	require.Equal(t, uint64(50), getStatusWatermark(cached, dispatchers, 0).CheckpointTs)
 	result = dispatchers.finishWatermarkScan(cached, &heartbeatpb.Watermark{Seq: 4, CheckpointTs: 500, ResolvedTs: 500})
 	require.Equal(t, uint64(4), result.Seq)
 	require.Equal(t, uint64(500), result.CheckpointTs)
-	require.Equal(t, result, getStatusWatermark(cached, dispatchers))
+	require.Equal(t, result, getStatusWatermark(cached, dispatchers, 0))
 }
 
 func TestWatermarkScanCoversMergeActivation(t *testing.T) {
@@ -117,7 +203,7 @@ func TestWatermarkScanCoversMergeActivation(t *testing.T) {
 			manager.schemaIDToDispatchers, false, false, 0, manager.sink, manager.sharedInfo, false, nil)
 		target.SetComponentStatus(state)
 		dispatchers.Set(target.GetId(), target)
-		require.Equal(t, uint64(500), getStatusWatermark(cached, dispatchers).CheckpointTs, "provisional timestamps must be excluded")
+		require.Equal(t, uint64(500), getStatusWatermark(cached, dispatchers, 0).CheckpointTs, "provisional timestamps must be excluded")
 		dispatchers.beginWatermarkScan(cached)
 		seq := dispatchers.GetSeq()
 		// The scan has skipped the provisional target. Activation and source
@@ -181,7 +267,7 @@ func TestWatermarkPublicationDuringConcurrentScheduling(t *testing.T) {
 	}()
 	close(start)
 	for i := 0; i < 1000; i++ {
-		check(getStatusWatermark(&cached, dispatchers))
+		check(getStatusWatermark(&cached, dispatchers, 0))
 	}
 	workers.Wait()
 	select {
@@ -189,7 +275,7 @@ func TestWatermarkPublicationDuringConcurrentScheduling(t *testing.T) {
 		t.Fatalf("watermark does not cover its generation: %v", &watermark)
 	default:
 	}
-	require.Equal(t, uint64(201), getStatusWatermark(&cached, dispatchers).Seq)
+	require.Equal(t, uint64(201), getStatusWatermark(&cached, dispatchers, 0).Seq)
 }
 
 func BenchmarkStatusWatermarkAfterScheduling(b *testing.B) {
@@ -209,7 +295,7 @@ func BenchmarkStatusWatermarkAfterScheduling(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				watermark := getStatusWatermark(&cached, dispatchers)
+				watermark := getStatusWatermark(&cached, dispatchers, seq)
 				if watermark.CheckpointTs != 100 || watermark.Seq != seq {
 					b.Fatal(watermark)
 				}

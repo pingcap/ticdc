@@ -73,6 +73,8 @@ func (d *DispatcherMap[T]) GetSeq() uint64 {
 	return d.seq.Load()
 }
 
+// Delete is used by periodic heartbeat cleanup after publishing final progress.
+// Asynchronous removal must leave the entry visible until that cleanup pass.
 func (d *DispatcherMap[T]) Delete(id common.DispatcherID) {
 	d.m.Delete(id)
 }
@@ -101,7 +103,9 @@ func (d *DispatcherMap[T]) recordDispatcher(dispatcher dispatcher.Dispatcher) ui
 			ResolvedTs:   dispatcher.GetResolvedTs(),
 		})
 	}
-	return d.seq.Add(1)
+	seq := d.seq.Add(1)
+	dispatcher.SetSeq(seq)
+	return seq
 }
 
 func (d *DispatcherMap[T]) ForEach(fn func(id common.DispatcherID, dispatcher T)) uint64 {

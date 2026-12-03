@@ -319,8 +319,7 @@ func doMerge[T dispatcher.Dispatcher](t *MergeCheckTask, dispatcherMap *Dispatch
 	// Publish the final progress bound before the source dispatchers can disappear
 	// from a scan that skipped this target while it was Preparing or MergeReady.
 	t.mergedDispatcher.SetComponentStatus(heartbeatpb.ComponentState_Initializing)
-	seq := dispatcherMap.Activate(t.mergedDispatcher)
-	t.mergedDispatcher.SetSeq(seq)
+	dispatcherMap.Activate(t.mergedDispatcher)
 	appcontext.GetService[*eventcollector.EventCollector](appcontext.EventCollector).CommitAddDispatcher(t.mergedDispatcher, startTs)
 	t.manager.writePathMu.Unlock()
 	log.Info("merge dispatcher commit",

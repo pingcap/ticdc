@@ -15,6 +15,7 @@ package dispatchermanager
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"sync"
 	"sync/atomic"
@@ -137,6 +138,9 @@ type DispatcherManager struct {
 	// heartBeatTask is responsible for collecting the heartbeat info from all the dispatchers
 	// and report to the maintainer periodicity.
 	heartBeatTask *HeartBeatTask
+	// heartbeatMu serializes periodic scans through final-watermark publication
+	// and map cleanup. Retired dispatchers stay covered until the next scan.
+	heartbeatMu sync.Mutex
 
 	// blockStatusRequestQueue is used to store the block status request from all the dispatchers.
 	// heartbeat collector will consume the block status request from the queue and report to the maintainer.
@@ -660,8 +664,7 @@ func (e *DispatcherManager) newEventDispatchers(infos map[common.DispatcherID]di
 			return newWritePathClosedError()
 		}
 		// Register progress and its generation before event delivery can report Working.
-		seq := e.dispatcherMap.Set(id, d)
-		d.SetSeq(seq)
+		e.dispatcherMap.Set(id, d)
 		if d.IsTableTriggerDispatcher() {
 			if util.GetOrZero(e.config.SinkConfig.SendAllBootstrapAtStart) {
 				d.BootstrapState = dispatcher.BootstrapNotStarted
@@ -839,17 +842,28 @@ func (e *DispatcherManager) collectComponentStatusWhenChanged(ctx context.Contex
 	defer delay.Stop()
 	for {
 		statusMessage := make([]*heartbeatpb.TableSpanStatus, 0)
+		var seq, redoSeq uint64
 		select {
 		case <-ctx.Done():
 			return
 		case tableSpanStatus := <-e.sharedInfo.GetStatusesChan():
 			statusMessage = append(statusMessage, tableSpanStatus.TableSpanStatus)
+			if common.IsDefaultMode(tableSpanStatus.Mode) {
+				seq = tableSpanStatus.Seq
+			} else {
+				redoSeq = tableSpanStatus.Seq
+			}
 			delay.Reset(10 * time.Millisecond)
 		loop:
 			for {
 				select {
 				case tableSpanStatus := <-e.sharedInfo.GetStatusesChan():
 					statusMessage = append(statusMessage, tableSpanStatus.TableSpanStatus)
+					if common.IsDefaultMode(tableSpanStatus.Mode) {
+						seq = max(seq, tableSpanStatus.Seq)
+					} else {
+						redoSeq = max(redoSeq, tableSpanStatus.Seq)
+					}
 				case <-delay.C:
 					break loop
 				}
@@ -859,8 +873,13 @@ func (e *DispatcherManager) collectComponentStatusWhenChanged(ctx context.Contex
 			message.Statuses = statusMessage
 			// Read the aggregate after collecting statuses. Its generation must cover
 			// all new dispatchers before their Working statuses can finish operators.
-			message.Watermark = getStatusWatermark(&e.latestWatermark, e.dispatcherMap)
-			message.RedoWatermark = getStatusWatermark(&e.latestRedoWatermark, e.redoDispatcherMap)
+			message.Watermark = getStatusWatermark(&e.latestWatermark, e.dispatcherMap, seq)
+			message.RedoWatermark = getStatusWatermark(&e.latestRedoWatermark, e.redoDispatcherMap, redoSeq)
+			if message.Watermark == nil || message.RedoWatermark == nil {
+				e.handleError(ctx, errors.ErrInternalCheckFailed.GenWithStackByArgs(
+					fmt.Sprintf("dispatcher watermark generation gap: required=%d, redoRequired=%d", seq, redoSeq)))
+				return
+			}
 			e.heartbeatRequestQueue.Enqueue(&HeartBeatRequestWithTargetID{TargetID: e.GetMaintainerID(), Request: &message})
 		}
 	}
@@ -878,6 +897,8 @@ func (e *DispatcherManager) collectComponentStatusWhenChanged(ctx context.Contex
 //
 // Returns a HeartBeatRequest containing the aggregated information.
 func (e *DispatcherManager) aggregateDispatcherHeartbeats(needCompleteStatus bool) *heartbeatpb.HeartBeatRequest {
+	e.heartbeatMu.Lock()
+	defer e.heartbeatMu.Unlock()
 	message := heartbeatpb.HeartBeatRequest{
 		ChangefeedID:    e.changefeedID.ToPB(),
 		CompeleteStatus: needCompleteStatus,
@@ -925,7 +946,9 @@ func (e *DispatcherManager) aggregateDispatcherHeartbeats(needCompleteStatus boo
 	message.Watermark.Seq = seq
 	message.Watermark = e.dispatcherMap.finishWatermarkScan(&e.latestWatermark, message.Watermark)
 
-	// if the event dispatcher manager is closing, we don't to remove the stopped dispatchers.
+	// Publish final watermarks before deleting stopped dispatchers. The serialized
+	// next scan can then exclude them and release their cached progress bounds.
+	// If the event dispatcher manager is closing, keep the stopped dispatchers.
 	if !e.closing.Load() {
 		for _, m := range toCleanMap {
 			dispatcherCount--

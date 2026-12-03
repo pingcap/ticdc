@@ -281,6 +281,11 @@ func (s *bootstrapSchemaStoreForTest) RegisterKeyspace(
 func TestCollectComponentStatusWhenChangedWatermarkSeqNoFallback(t *testing.T) {
 	manager := createTestManager(t)
 
+	// Simulate registry generations already covered by the cached aggregates.
+	manager.dispatcherMap.seq.Store(100)
+	manager.redoDispatcherMap = newDispatcherMap[*dispatcher.RedoDispatcher]()
+	manager.redoDispatcherMap.seq.Store(200)
+
 	manager.latestWatermark.Set(&heartbeatpb.Watermark{
 		CheckpointTs: 1000,
 		ResolvedTs:   1000,
@@ -474,10 +479,10 @@ func TestDispatcherRegisteredBeforeReceivingEvents(t *testing.T) {
 				statusSeq = status.Seq
 				if common.IsRedoMode(mode) {
 					_, registered = manager.redoDispatcherMap.Get(d.GetId())
-					checkpoint = getStatusWatermark(&manager.latestRedoWatermark, manager.redoDispatcherMap).CheckpointTs
+					checkpoint = getStatusWatermark(&manager.latestRedoWatermark, manager.redoDispatcherMap, status.Seq).CheckpointTs
 				} else {
 					_, registered = manager.dispatcherMap.Get(d.GetId())
-					checkpoint = getStatusWatermark(&manager.latestWatermark, manager.dispatcherMap).CheckpointTs
+					checkpoint = getStatusWatermark(&manager.latestWatermark, manager.dispatcherMap, status.Seq).CheckpointTs
 				}
 			}))
 			t.Cleanup(func() {
@@ -1162,7 +1167,7 @@ func TestDoMerge(t *testing.T) {
 		dispatcher1.GetId(),
 		dispatcher2.GetId(),
 	}, mergedID)
-	inFlightWatermark := getStatusWatermark(&manager.latestWatermark, manager.dispatcherMap)
+	inFlightWatermark := getStatusWatermark(&manager.latestWatermark, manager.dispatcherMap, 0)
 	doMerge(task, manager.dispatcherMap)
 
 	// Verify merged dispatcher state
@@ -1183,7 +1188,7 @@ func TestDoMerge(t *testing.T) {
 	resolved := event.NewResolvedEvent(200, mergedID, 0)
 	mergedDispatcherAfter.HandleEvents([]dispatcher.DispatcherEvent{dispatcher.NewDispatcherEvent(nil, resolved)}, func() {})
 	status := <-manager.sharedInfo.GetStatusesChan()
-	watermark := getStatusWatermark(&manager.latestWatermark, manager.dispatcherMap)
+	watermark := getStatusWatermark(&manager.latestWatermark, manager.dispatcherMap, status.Seq)
 	require.Equal(t, uint64(200), watermark.CheckpointTs)
 	require.Greater(t, status.Seq, inFlightWatermark.Seq, "activation must invalidate scans that excluded the merged dispatcher")
 }
