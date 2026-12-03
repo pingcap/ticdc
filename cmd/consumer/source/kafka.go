@@ -36,6 +36,8 @@ import (
 	"go.uber.org/zap"
 )
 
+var _ Pauser = (*kafkaReader)(nil)
+
 // kafkaReader consumes records from a Kafka topic and verifies partition routing.
 type kafkaReader struct {
 	protocol   config.Protocol
@@ -106,6 +108,14 @@ func newKafkaReader(ctx context.Context, opts Options) *kafkaReader {
 
 func (c *kafkaReader) Partitions() int32 {
 	return c.partitions
+}
+
+func (c *kafkaReader) Pause(ids []int32) {
+	c.client.PauseFetchPartitions(map[string][]int32{c.topic: ids})
+}
+
+func (c *kafkaReader) Resume(ids []int32) {
+	c.client.ResumeFetchPartitions(map[string][]int32{c.topic: ids})
 }
 
 func (c *kafkaReader) Read(ctx context.Context) ([]*Payload, error) {

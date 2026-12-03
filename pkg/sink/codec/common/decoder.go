@@ -15,7 +15,18 @@ package common
 
 import (
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
+	"github.com/pingcap/tidb/pkg/types"
+	"github.com/pingcap/tidb/pkg/util/chunk"
 )
+
+// NewRowsChunk allocates a pooled chunk sized to capacity rows and returns its
+// matching destroy callback for DMLEvent.AddPostFlushFunc.
+func NewRowsChunk(fields []*types.FieldType, capacity int) (*chunk.Chunk, func()) {
+	chk := chunk.NewChunkFromPoolWithCapacity(fields, capacity)
+	return chk, func() {
+		chk.Destroy(capacity, fields)
+	}
+}
 
 // Decoder is an abstraction for events decoder.
 type Decoder interface {

@@ -801,6 +801,7 @@ func TestConductorSimpleCrossPartitionWakeupAndPrePostSchema(t *testing.T) {
 	require.NoError(t, c.flush(t.Context(), w))
 	require.NoError(t, w.Drain(t.Context()))
 	require.Equal(t, uint64(250), w.Checkpoint())
+	require.Zero(t, c.bufferedBytes)
 }
 
 func TestConductorDDLWakesAllMultipleTableInfos(t *testing.T) {
@@ -919,4 +920,128 @@ func TestConductorRunAdvancesCheckpointWhenAsyncWriterCompletesIdle(t *testing.T
 	require.ErrorIs(t, <-groupDone, context.Canceled)
 	group.Close()
 	require.Equal(t, uint64(100), w.Checkpoint())
+}
+
+type mockPauserReader struct {
+	*sourcemock.MockReader
+	*sourcemock.MockPauser
+}
+
+func TestConductorPacingSteadyStateAndThresholdHysteresis(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	mr := sourcemock.NewMockReader(ctrl)
+	mr.EXPECT().Partitions().Return(int32(3)).AnyTimes()
+	mp := sourcemock.NewMockPauser(ctrl)
+	gomock.InOrder(
+		mp.EXPECT().Pause([]int32{0}).Times(1),
+		mp.EXPECT().Resume([]int32{0}).Times(1),
+	)
+
+	c := New(mockPauserReader{MockReader: mr, MockPauser: mp}, codecCommon.NewTableInfoProvider(), nil)
+
+	// Below pausePendingBytes: even with watermark skew (including minWatermark == 0), no stream is paused.
+	c.advanceWatermark(100, 0)
+	c.bufferedBytes = pausePendingBytes - 1
+	c.pacer.sync(c.bufferedBytes, c.maxWaitingTs)
+	require.False(t, c.pacer.throttling)
+	require.Zero(t, c.pacer.pausedCount())
+
+	// At pausePendingBytes: ahead stream pauses while lagging streams stay unpaused.
+	c.bufferedBytes = pausePendingBytes
+	c.pacer.sync(c.bufferedBytes, c.maxWaitingTs)
+	require.True(t, c.pacer.throttling)
+	require.True(t, c.pacer.paused[0])
+	require.False(t, c.pacer.paused[1])
+	require.False(t, c.pacer.paused[2])
+	require.Equal(t, 1, c.pacer.pausedCount())
+
+	// Between resumePendingBytes and pausePendingBytes: hysteresis keeps throttling active.
+	c.bufferedBytes = resumePendingBytes + 1
+	c.pacer.sync(c.bufferedBytes, c.maxWaitingTs)
+	require.True(t, c.pacer.throttling)
+	require.True(t, c.pacer.paused[0])
+
+	// At resumePendingBytes: throttling clears and paused stream resumes.
+	c.bufferedBytes = resumePendingBytes
+	c.pacer.sync(c.bufferedBytes, c.maxWaitingTs)
+	require.False(t, c.pacer.throttling)
+	require.False(t, c.pacer.paused[0])
+	require.Zero(t, c.pacer.pausedCount())
+}
+
+func TestConductorPacingResumesWhenMinWatermarkCatchesUp(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	mr := sourcemock.NewMockReader(ctrl)
+	mr.EXPECT().Partitions().Return(int32(2)).AnyTimes()
+	mp := sourcemock.NewMockPauser(ctrl)
+	gomock.InOrder(
+		mp.EXPECT().Pause([]int32{0}).Times(1),
+		mp.EXPECT().Resume([]int32{0}).Times(1),
+	)
+
+	c := New(mockPauserReader{MockReader: mr, MockPauser: mp}, codecCommon.NewTableInfoProvider(), nil)
+	w := startBlackholeWriter(t)
+	defer func() {
+		require.NoError(t, w.Drain(t.Context()))
+	}()
+
+	info := newTestTableInfo(1, "t1", 100, "id", "v")
+	c.acceptEvent(newInsertDML(info, 200, 1, 2), &source.Payload{Partition: 0})
+	require.Greater(t, c.bufferedBytes, int64(0))
+
+	// Simulate high buffered memory while stream 0 leads stream 1 -> stream 0 pauses.
+	c.advanceWatermark(100, 1)
+	c.advanceWatermark(200, 0)
+	c.bufferedBytes = pausePendingBytes
+	c.pacer.sync(c.bufferedBytes, c.maxWaitingTs)
+	require.True(t, c.pacer.paused[0])
+
+	// While still throttling, stream 1 catches up to 200 -> stream 0 resumes immediately.
+	c.advanceWatermark(200, 1)
+	c.pacer.sync(c.bufferedBytes, c.maxWaitingTs)
+	require.False(t, c.pacer.paused[0])
+	require.Zero(t, c.pacer.pausedCount())
+
+	// Flushing buffered DMLs drains all queued bytes back to 0.
+	c.bufferedBytes = dmlMemoryBytes(c.pendingDML[1].rows[0])
+	require.NoError(t, c.flush(t.Context(), w))
+	require.Zero(t, c.bufferedBytes)
+}
+
+func TestConductorPacingResumesBehindMaxWaitingTs(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	mr := sourcemock.NewMockReader(ctrl)
+	mr.EXPECT().Partitions().Return(int32(4)).AnyTimes()
+	mp := sourcemock.NewMockPauser(ctrl)
+	gomock.InOrder(
+		mp.EXPECT().Pause([]int32{0, 1, 2}).Times(1),
+		mp.EXPECT().Resume([]int32{1, 2}).Times(1),
+	)
+
+	c := New(mockPauserReader{MockReader: mr, MockPauser: mp}, codecCommon.NewTableInfoProvider(), nil)
+
+	c.advanceWatermark(10, 3)
+	c.advanceWatermark(100, 2)
+	c.advanceWatermark(300, 1)
+	c.advanceWatermark(400, 0)
+	c.bufferedBytes = pausePendingBytes
+	c.pacer.sync(c.bufferedBytes, c.maxWaitingTs)
+	require.True(t, c.pacer.paused[0])
+	require.True(t, c.pacer.paused[1])
+	require.True(t, c.pacer.paused[2])
+	require.False(t, c.pacer.paused[3])
+
+	// Park two Simple DMLs at CommitTs=200 and CommitTs=300: stream 1 at 300
+	// (== maxWaitingTs) and stream 2 at 100 resume, while stream 0 at 400 stays paused.
+	c.acceptPending([]*simple.PendingMessage{
+		{Schema: "test", Table: "t2", SchemaVersion: 200, CommitTs: 200, Bytes: 512},
+		{Schema: "test", Table: "t3", SchemaVersion: 300, CommitTs: 300, Bytes: 512},
+	}, &source.Payload{Partition: 2, Offset: 1})
+	require.Equal(t, uint64(200), c.minWaitingTs)
+	require.Equal(t, uint64(300), c.maxWaitingTs)
+	c.pacer.sync(c.bufferedBytes, c.maxWaitingTs)
+	require.True(t, c.pacer.paused[0])
+	require.False(t, c.pacer.paused[1])
+	require.False(t, c.pacer.paused[2])
+	require.Equal(t, 1, c.pacer.pausedCount())
 }

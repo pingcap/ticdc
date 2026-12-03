@@ -1704,6 +1704,28 @@ func TestSharedCacheValidatesLayoutAcrossPartitions(t *testing.T) {
 	require.Same(t, evPK.TableInfo, stillPK)
 }
 
+func TestCanalJSONDecoderRowChunkCapacity(t *testing.T) {
+	ctx := t.Context()
+	cfg := common.NewConfig(config.ProtocolCanalJSON)
+	cfg.EnableTiDBExtension = true
+	dec, err := NewDecoder(ctx, cfg, nil, nil)
+	require.NoError(t, err)
+
+	decodeAndCheckCap := func(payload string, wantCap int) {
+		dec.AddKeyValue(nil, []byte(payload))
+		tp, hasNext := dec.HasNext()
+		require.True(t, hasNext)
+		require.Equal(t, common.MessageTypeRow, tp)
+		dml := dec.NextDMLEvent()
+		require.Equal(t, wantCap, dml.Rows.Capacity())
+		dml.PostFlush()
+	}
+
+	decodeAndCheckCap(`{"id":0,"database":"test","table":"t","pkNames":["id"],"isDdl":false,"type":"INSERT","es":1,"ts":1,"sql":"","mysqlType":{"id":"int","v":"varchar(32)"},"data":[{"id":"1","v":"a"}],"old":null,"_tidb":{"commitTs":100}}`, 1)
+	decodeAndCheckCap(`{"id":0,"database":"test","table":"t","pkNames":["id"],"isDdl":false,"type":"UPDATE","es":1,"ts":1,"sql":"","mysqlType":{"id":"int","v":"varchar(32)"},"data":[{"id":"1","v":"b"}],"old":[{"id":"1","v":"a"}],"_tidb":{"commitTs":101}}`, 2)
+	decodeAndCheckCap(`{"id":0,"database":"test","table":"t","pkNames":["id"],"isDdl":false,"type":"DELETE","es":1,"ts":1,"sql":"","mysqlType":{"id":"int","v":"varchar(32)"},"data":[{"id":"1","v":"b"}],"old":null,"_tidb":{"commitTs":102}}`, 1)
+}
+
 func BenchmarkCanalJSONQueryTableInfo50Cols(b *testing.B) {
 	mysqlTypes := make(map[string]string, 50)
 	mysqlTypes["id"] = "int"

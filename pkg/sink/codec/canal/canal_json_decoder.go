@@ -38,7 +38,6 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/types"
 	tiTypes "github.com/pingcap/tidb/pkg/types"
-	"github.com/pingcap/tidb/pkg/util/chunk"
 	canal "github.com/pingcap/tiflow/proto/canal"
 	"go.uber.org/zap"
 	"golang.org/x/text/encoding/charmap"
@@ -326,10 +325,13 @@ func (d *decoder) canalJSONMessage2DMLEvent(
 	result.StartTs = msg.getCommitTs()
 	result.CommitTs = msg.getCommitTs()
 	result.PhysicalTableID = tableInfo.TableName.TableID
-	result.Rows = chunk.NewChunkFromPoolWithCapacity(tableInfo.GetFieldSlice(), chunk.InitialCapacity)
-	result.AddPostFlushFunc(func() {
-		result.Rows.Destroy(chunk.InitialCapacity, tableInfo.GetFieldSlice())
-	})
+	rowCap := 1
+	if msg.eventType() == canal.EventType_UPDATE {
+		rowCap = 2
+	}
+	var release func()
+	result.Rows, release = common.NewRowsChunk(tableInfo.GetFieldSlice(), rowCap)
+	result.AddPostFlushFunc(release)
 	result.Length++
 
 	columns := tableInfo.GetColumns()

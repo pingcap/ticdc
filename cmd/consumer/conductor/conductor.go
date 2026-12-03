@@ -20,7 +20,6 @@ import (
 	"cmp"
 	"container/heap"
 	"context"
-	"math"
 	"slices"
 	"sort"
 	"sync"
@@ -63,6 +62,7 @@ type waitingDML struct {
 	pending   *simple.PendingMessage
 	partition int32
 	offset    int64
+	bytes     int64
 }
 
 const (
@@ -70,6 +70,15 @@ const (
 	roundRows = 1024
 	// roundBytes bounds the encoded bytes handed to the writer in one round.
 	roundBytes = 2 << 20
+	// dmlEventOverheadBytes approximates per-DMLEvent heap metadata beyond
+	// Chunk column buffers on 64-bit (~272B DMLEvent + ~80B Chunk + 8B*cols +
+	// ~56B RowTypes/postFlush closure ≈ 500B at 10 columns).
+	dmlEventOverheadBytes int64 = 512
+	// waitingDMLHeapFactor scales decompressed Simple payload bytes (PendingMessage.Bytes)
+	// to approximate the Go heap footprint of parked PendingMessage maps (map[string]any).
+	waitingDMLHeapFactor int64 = 4
+	// waitingDMLMinBytes is the lower-bound floor for one parked Simple DML.
+	waitingDMLMinBytes int64 = 1024
 	// progressLogInterval controls how often consumer progress and throughput are logged.
 	progressLogInterval = 10 * time.Second
 )
@@ -83,41 +92,39 @@ type Conductor struct {
 
 	schemas  *codecCommon.TableInfoProvider
 	notifier source.SchemaNotifier
+	pacer    *pacer
 	// decoder assembles woken Simple DMLs serially via DecodePending.
 	decoder *decode.Group
 
 	// confirmable wakes the confirm goroutine when positions or checkpoint advance.
 	confirmable chan struct{}
 
-	// partitionWatermarks holds each partition's resolved timestamp; watermark is
-	// their global minimum once every partition has reported.
-	partitionWatermarks []uint64
-	watermark           uint64
-
 	// pendingDML indexes all buffered per-table queues; readyHeap holds only
 	// queues whose head row is not blocked behind pendingDDL (ordered by CommitTs).
-	pendingDML map[int64]*tableQueue
-	readyHeap  tableHeap
-	pendingDDL []*event.DDLEvent
+	pendingDML    map[int64]*tableQueue
+	bufferedBytes int64
+	readyHeap     tableHeap
+	pendingDDL    []*event.DDLEvent
 
 	// waiting parks Simple DMLs whose schema version has not arrived yet,
 	// single-goroutine owned by run.
 	waiting      map[waitingSchemaKey][]waitingDML
 	waitingCount int
 	minWaitingTs uint64
+	maxWaitingTs uint64
 }
 
 // New creates a conductor driven by reader metadata, decoder schema state, and
 // pending-DML assembly.
 func New(reader source.Reader, schemas *codecCommon.TableInfoProvider, decoder *decode.Group) *Conductor {
 	c := &Conductor{
-		schemas:             schemas,
-		decoder:             decoder,
-		confirmable:         make(chan struct{}, 1),
-		positions:           make(map[int32][]sourcePosition),
-		partitionWatermarks: make([]uint64, reader.Partitions()),
-		pendingDML:          make(map[int64]*tableQueue),
-		waiting:             make(map[waitingSchemaKey][]waitingDML),
+		schemas:     schemas,
+		pacer:       newPacer(reader),
+		decoder:     decoder,
+		confirmable: make(chan struct{}, 1),
+		positions:   make(map[int32][]sourcePosition),
+		pendingDML:  make(map[int64]*tableQueue),
+		waiting:     make(map[waitingSchemaKey][]waitingDML),
 	}
 
 	if notifier, ok := reader.(source.SchemaNotifier); ok {
@@ -175,6 +182,7 @@ func (c *Conductor) run(ctx context.Context, tasks <-chan *decode.Future, w *wri
 				}
 				return err
 			}
+			c.pacer.sync(c.bufferedBytes, c.maxWaitingTs)
 
 			c.observeCheckpoint(c.confirmCheckpoint(w.Checkpoint()))
 			c.recordPosition(marker, future.Payload)
@@ -203,12 +211,14 @@ func (c *Conductor) logProgress(w *writer.Writer, inBytes int64, lastLogTime *ti
 		zap.Float64("bytesPerSec", bytesPerSec),
 		zap.Int64("totalRows", outRows),
 		zap.Int64("totalBytes", inBytes),
-		zap.Uint64("watermark", c.watermark),
+		zap.Uint64("watermark", c.pacer.watermark()),
 		zap.Uint64("effectiveWatermark", c.effectiveWatermark()),
 		zap.Uint64("checkpoint", checkpoint),
 		zap.Int("pendingDMLTables", len(c.pendingDML)),
 		zap.Int("pendingDDL", len(c.pendingDDL)),
 		zap.Int("pendingDecode", c.waitingCount),
+		zap.Int64("bufferedBytes", c.bufferedBytes),
+		zap.Int("pausedPartitions", c.pacer.pausedCount()),
 	}
 	if inFlightEvents != 0 {
 		fields = append(fields,
@@ -224,15 +234,7 @@ func (c *Conductor) logProgress(w *writer.Writer, inBytes int64, lastLogTime *ti
 	if c.minWaitingTs != 0 {
 		fields = append(fields, zap.Uint64("minPendingDecode", c.minWaitingTs))
 	}
-	if len(c.partitionWatermarks) > 0 {
-		minPartition := 0
-		minWatermark := c.partitionWatermarks[0]
-		for i, resolved := range c.partitionWatermarks[1:] {
-			if resolved < minWatermark {
-				minPartition = i + 1
-				minWatermark = resolved
-			}
-		}
+	if minPartition, minWatermark, ok := c.pacer.min(); ok {
 		fields = append(fields,
 			zap.Int("minWatermarkPartition", minPartition),
 			zap.Uint64("minPartitionWatermark", minWatermark))
@@ -271,6 +273,7 @@ func (c *Conductor) acceptPending(items []*simple.PendingMessage, payload *sourc
 			continue
 		}
 
+		itemBytes := max(pending.Bytes*waitingDMLHeapFactor, waitingDMLMinBytes)
 		key := waitingSchemaKey{
 			schema:  pending.Schema,
 			table:   pending.Table,
@@ -280,10 +283,17 @@ func (c *Conductor) acceptPending(items []*simple.PendingMessage, payload *sourc
 			pending:   pending,
 			partition: payload.Partition,
 			offset:    payload.Offset,
+			bytes:     itemBytes,
 		})
 		c.waitingCount++
-		if pending.CommitTs != 0 && (c.minWaitingTs == 0 || pending.CommitTs < c.minWaitingTs) {
-			c.minWaitingTs = pending.CommitTs
+		c.bufferedBytes += itemBytes
+		if pending.CommitTs != 0 {
+			if c.minWaitingTs == 0 || pending.CommitTs < c.minWaitingTs {
+				c.minWaitingTs = pending.CommitTs
+			}
+			if pending.CommitTs > c.maxWaitingTs {
+				c.maxWaitingTs = pending.CommitTs
+			}
 		}
 	}
 
@@ -308,21 +318,30 @@ func (c *Conductor) wakeWaiting(info *common.TableInfo) {
 	delete(c.waiting, key)
 	c.waitingCount -= len(items)
 	for _, item := range items {
+		c.bufferedBytes -= item.bytes
 		c.queueDML(c.decoder.DecodePending(item.pending, info, item.partition, item.offset))
 	}
-	c.recomputeMinWaiting()
+	c.recomputeWaitingBounds()
 }
 
-func (c *Conductor) recomputeMinWaiting() {
-	var minTs uint64
+func (c *Conductor) recomputeWaitingBounds() {
+	var minTs, maxTs uint64
 	for _, items := range c.waiting {
 		for _, item := range items {
-			if ts := item.pending.CommitTs; ts != 0 && (minTs == 0 || ts < minTs) {
+			ts := item.pending.CommitTs
+			if ts == 0 {
+				continue
+			}
+			if minTs == 0 || ts < minTs {
 				minTs = ts
+			}
+			if ts > maxTs {
+				maxTs = ts
 			}
 		}
 	}
 	c.minWaitingTs = minTs
+	c.maxWaitingTs = maxTs
 }
 
 func (c *Conductor) acceptEvent(e event.Event, payload *source.Payload) uint64 {
@@ -498,6 +517,7 @@ func (c *Conductor) syncTable(q *tableQueue) {
 
 // queueDML records a decoded row until the writer can accept it.
 func (c *Conductor) queueDML(item *event.DMLEvent) {
+	c.bufferedBytes += dmlMemoryBytes(item)
 	tableID := item.PhysicalTableID
 
 	q := c.pendingDML[tableID]
@@ -576,6 +596,7 @@ func (c *Conductor) nextDML() *event.DMLEvent {
 }
 
 func (c *Conductor) popDML(row *event.DMLEvent) {
+	c.bufferedBytes -= dmlMemoryBytes(row)
 	q := c.pendingDML[row.PhysicalTableID]
 	q.rows[0] = nil
 	q.rows = q.rows[1:]
@@ -683,11 +704,12 @@ func (c *Conductor) flush(ctx context.Context, w *writer.Writer) error {
 }
 
 func (c *Conductor) effectiveWatermark() uint64 {
+	watermark := c.pacer.watermark()
 	if c.minWaitingTs != 0 {
-		return min(c.watermark, c.minWaitingTs-1)
+		return min(watermark, c.minWaitingTs-1)
 	}
 
-	return c.watermark
+	return watermark
 }
 
 func (c *Conductor) releaseSchemas() {
@@ -696,32 +718,14 @@ func (c *Conductor) releaseSchemas() {
 	}
 }
 
-// advanceWatermark records resolved progress. Sources without partitions
-// publish a global watermark; partitioned sources advance only when every
-// partition has been resolved.
+// advanceWatermark records resolved progress.
 func (c *Conductor) advanceWatermark(ts uint64, partition int32) {
-	if len(c.partitionWatermarks) == 0 {
-		c.watermark = max(c.watermark, ts)
-		c.releaseSchemas()
-		return
-	}
-
-	if int(partition) >= len(c.partitionWatermarks) {
-		return
-	}
-
-	c.partitionWatermarks[partition] = max(c.partitionWatermarks[partition], ts)
-
-	watermark := uint64(math.MaxUint64)
-	for _, resolved := range c.partitionWatermarks {
-		if resolved == 0 {
-			return
-		}
-		watermark = min(watermark, resolved)
-	}
-
-	c.watermark = max(c.watermark, watermark)
+	c.pacer.advance(partition, ts)
 	c.releaseSchemas()
+}
+
+func dmlMemoryBytes(item *event.DMLEvent) int64 {
+	return dmlEventOverheadBytes + item.Rows.MemoryUsage()
 }
 
 // source.Payload progress can pass decoded events still awaiting delivery. Publish
