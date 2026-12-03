@@ -62,6 +62,7 @@ type waitingDML struct {
 	pending   *simple.PendingMessage
 	partition int32
 	offset    int64
+	bytes     int64
 }
 
 const (
@@ -69,6 +70,8 @@ const (
 	roundRows = 1024
 	// roundBytes bounds the encoded bytes handed to the writer in one round.
 	roundBytes = 2 << 20
+	// dmlEventOverheadBytes approximates per-event metadata beyond row chunk bytes.
+	dmlEventOverheadBytes int64 = 512
 	// progressLogInterval controls how often consumer progress and throughput are logged.
 	progressLogInterval = 10 * time.Second
 )
@@ -91,14 +94,16 @@ type Conductor struct {
 
 	// pendingDML indexes all buffered per-table queues; readyHeap holds only
 	// queues whose head row is not blocked behind pendingDDL (ordered by CommitTs).
-	pendingDML map[int64]*tableQueue
-	readyHeap  tableHeap
-	pendingDDL []*event.DDLEvent
+	pendingDML      map[int64]*tableQueue
+	pendingDMLBytes int64
+	readyHeap       tableHeap
+	pendingDDL      []*event.DDLEvent
 
 	// waiting parks Simple DMLs whose schema version has not arrived yet,
 	// single-goroutine owned by run.
 	waiting      map[waitingSchemaKey][]waitingDML
 	waitingCount int
+	waitingBytes int64
 	minWaitingTs uint64
 }
 
@@ -206,8 +211,8 @@ func (c *Conductor) logProgress(w *writer.Writer, inBytes int64, lastLogTime *ti
 		zap.Int("pendingDDL", len(c.pendingDDL)),
 		zap.Int("pendingDecode", c.waitingCount),
 	}
-	if c.pacer.pausedCount > 0 {
-		fields = append(fields, zap.Int("pausedPartitions", c.pacer.pausedCount))
+	if paused := c.pacer.pausedCount(); paused > 0 {
+		fields = append(fields, zap.Int("pausedPartitions", paused))
 	}
 	if inFlightEvents != 0 {
 		fields = append(fields,
@@ -244,13 +249,19 @@ func (c *Conductor) accept(future *decode.Future) uint64 {
 	for _, e := range future.Events {
 		marker = max(marker, c.acceptEvent(e, future.Payload))
 	}
-	marker = max(marker, c.acceptPending(future.Pending, future.Payload))
+	marker = max(marker, c.acceptPending(future.Pending, future.Payload, future.Bytes))
 	c.releaseSchemas()
 	return marker
 }
 
-func (c *Conductor) acceptPending(items []*simple.PendingMessage, payload *source.Payload) uint64 {
-	var marker uint64
+func (c *Conductor) acceptPending(items []*simple.PendingMessage, payload *source.Payload, payloadBytes int64) uint64 {
+	var (
+		marker       uint64
+		perItemBytes int64
+	)
+	if len(items) > 0 {
+		perItemBytes = max(payloadBytes/int64(len(items)), dmlEventOverheadBytes)
+	}
 	for _, pending := range items {
 		if released := c.schemas.ReleasedWatermark(); released != 0 && pending.CommitTs <= released {
 			continue
@@ -271,8 +282,10 @@ func (c *Conductor) acceptPending(items []*simple.PendingMessage, payload *sourc
 			pending:   pending,
 			partition: payload.Partition,
 			offset:    payload.Offset,
+			bytes:     perItemBytes,
 		})
 		c.waitingCount++
+		c.waitingBytes += perItemBytes
 		if pending.CommitTs != 0 && (c.minWaitingTs == 0 || pending.CommitTs < c.minWaitingTs) {
 			c.minWaitingTs = pending.CommitTs
 		}
@@ -299,6 +312,7 @@ func (c *Conductor) wakeWaiting(info *common.TableInfo) {
 	delete(c.waiting, key)
 	c.waitingCount -= len(items)
 	for _, item := range items {
+		c.waitingBytes -= item.bytes
 		c.queueDML(c.decoder.DecodePending(item.pending, info, item.partition, item.offset))
 	}
 	c.recomputeMinWaiting()
@@ -489,6 +503,7 @@ func (c *Conductor) syncTable(q *tableQueue) {
 
 // queueDML records a decoded row until the writer can accept it.
 func (c *Conductor) queueDML(item *event.DMLEvent) {
+	c.pendingDMLBytes += dmlMemoryBytes(item)
 	tableID := item.PhysicalTableID
 
 	q := c.pendingDML[tableID]
@@ -567,6 +582,7 @@ func (c *Conductor) nextDML() *event.DMLEvent {
 }
 
 func (c *Conductor) popDML(row *event.DMLEvent) {
+	c.pendingDMLBytes -= dmlMemoryBytes(row)
 	q := c.pendingDML[row.PhysicalTableID]
 	q.rows[0] = nil
 	q.rows = q.rows[1:]
@@ -694,12 +710,12 @@ func (c *Conductor) advanceWatermark(ts uint64, partition int32) {
 	c.releaseSchemas()
 }
 
+func dmlMemoryBytes(item *event.DMLEvent) int64 {
+	return dmlEventOverheadBytes + item.Rows.MemoryUsage()
+}
+
 func (c *Conductor) syncPacing() {
-	var headDDLTs uint64
-	if len(c.pendingDDL) > 0 {
-		headDDLTs = c.pendingDDL[0].GetCommitTs()
-	}
-	c.pacer.sync(headDDLTs, c.minWaitingTs)
+	c.pacer.sync(c.pendingDMLBytes+c.waitingBytes, c.minWaitingTs)
 }
 
 // source.Payload progress can pass decoded events still awaiting delivery. Publish

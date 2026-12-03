@@ -16,39 +16,34 @@ package conductor
 
 import (
 	"math"
-	"slices"
-	"time"
 
 	"github.com/pingcap/ticdc/cmd/consumer/source"
-	"github.com/tikv/client-go/v2/oracle"
 )
 
 const (
-	// pauseWatermarkLead pauses streams that run this far ahead of the slowest stream.
-	pauseWatermarkLead = 5 * time.Second
-	// resumeWatermarkLead resumes paused streams once the slowest stream catches up within this margin.
-	resumeWatermarkLead = 2 * time.Second
+	// pausePendingBytes enables stream pacing once buffered memory in conductor
+	// reaches this threshold, avoiding pause/resume churn during steady-state traffic.
+	pausePendingBytes int64 = 1 << 30
+	// resumePendingBytes disables stream pacing once buffered memory drains to
+	// this threshold (hysteresis to avoid oscillation).
+	resumePendingBytes int64 = 512 << 20
 )
 
-// pacer tracks per-stream resolved watermarks and pauses ahead streams
-// when they run far past the slowest stream or a pending DDL barrier.
+// pacer tracks per-stream resolved watermarks and pauses streams that cannot
+// currently advance delivery when buffered memory exceeds high-water marks.
 type pacer struct {
-	pauser       source.Pauser
-	watermarks   []uint64
-	paused       []bool
-	pausedCount  int
-	global       uint64
-	pauseLeadMs  int64
-	resumeLeadMs int64
+	pauser     source.Pauser
+	watermarks []uint64
+	paused     []bool
+	global     uint64
+	throttling bool
 }
 
 func newPacer(reader source.Reader) *pacer {
 	count := reader.Partitions()
 	p := &pacer{
-		watermarks:   make([]uint64, count),
-		paused:       make([]bool, count),
-		pauseLeadMs:  pauseWatermarkLead.Milliseconds(),
-		resumeLeadMs: resumeWatermarkLead.Milliseconds(),
+		watermarks: make([]uint64, count),
+		paused:     make([]bool, count),
 	}
 	if pauser, ok := reader.(source.Pauser); ok {
 		p.pauser = pauser
@@ -56,15 +51,15 @@ func newPacer(reader source.Reader) *pacer {
 	return p
 }
 
-// advance records resolved progress for one stream and returns the global watermark.
-func (p *pacer) advance(id int32, ts uint64) uint64 {
+// advance records resolved progress for one stream and updates the global watermark.
+func (p *pacer) advance(id int32, ts uint64) {
 	if len(p.watermarks) == 0 {
 		p.global = max(p.global, ts)
-		return p.global
+		return
 	}
 
 	if int(id) >= len(p.watermarks) {
-		return p.global
+		return
 	}
 
 	p.watermarks[id] = max(p.watermarks[id], ts)
@@ -72,13 +67,12 @@ func (p *pacer) advance(id int32, ts uint64) uint64 {
 	minTs := uint64(math.MaxUint64)
 	for _, resolved := range p.watermarks {
 		if resolved == 0 {
-			return p.global
+			return
 		}
 		minTs = min(minTs, resolved)
 	}
 
 	p.global = max(p.global, minTs)
-	return p.global
 }
 
 func (p *pacer) watermark() uint64 {
@@ -100,31 +94,46 @@ func (p *pacer) min() (int, uint64, bool) {
 	return minIdx, minTs, true
 }
 
-// sync pauses ahead streams that lead the slowest stream or have crossed headDDLTs,
-// while never pausing the slowest stream(s) or streams needed to deliver pending schemas.
-func (p *pacer) sync(headDDLTs, minWaitingTs uint64) {
+func (p *pacer) pausedCount() int {
+	count := 0
+	for _, paused := range p.paused {
+		if paused {
+			count++
+		}
+	}
+	return count
+}
+
+// sync pauses streams that cannot currently advance watermark or schema wakeup
+// while throttling is active, and resumes streams needed to advance progress or
+// when buffered memory drains below the low-water mark.
+func (p *pacer) sync(pendingBytes int64, minWaitingTs uint64) {
 	if p.pauser == nil || len(p.watermarks) <= 1 {
 		return
 	}
 
-	minWatermark := slices.Min(p.watermarks)
-	minPhysical := oracle.ExtractPhysical(minWatermark)
+	if !p.throttling {
+		if pendingBytes < pausePendingBytes {
+			return
+		}
+		p.throttling = true
+	} else if pendingBytes <= resumePendingBytes {
+		p.throttling = false
+	}
+
+	_, minWatermark, _ := p.min()
 	var toPause, toResume []int32
 	for id, resolved := range p.watermarks {
-		ahead := resolved > minWatermark && (minWaitingTs == 0 || resolved >= minWaitingTs)
-		behindDDL := headDDLTs != 0 && resolved > headDDLTs
-		leadMs := oracle.ExtractPhysical(resolved) - minPhysical
+		canAdvance := !p.throttling || resolved == minWatermark || (minWaitingTs != 0 && resolved < minWaitingTs)
 		if p.paused[id] {
-			if !ahead || (minWatermark != 0 && !behindDDL && leadMs <= p.resumeLeadMs) {
+			if canAdvance {
 				p.paused[id] = false
-				p.pausedCount--
 				toResume = append(toResume, int32(id))
 			}
 			continue
 		}
-		if ahead && (minWatermark == 0 || behindDDL || leadMs >= p.pauseLeadMs) {
+		if !canAdvance {
 			p.paused[id] = true
-			p.pausedCount++
 			toPause = append(toPause, int32(id))
 		}
 	}
