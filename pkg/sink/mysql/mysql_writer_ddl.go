@@ -16,7 +16,6 @@ package mysql
 import (
 	"context"
 	"database/sql"
-	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -259,12 +258,12 @@ func (w *Writer) execDDL(event *commonEvent.DDLEvent) error {
 					zap.String("ddlQuery", query),
 					zap.Error(rbErr))
 			}
-			return errors.WrapError(errors.ErrMySQLTxnError, errors.WithMessage(err, fmt.Sprintf("Query info: %s; ", event.GetDDLQuery())))
+			return errors.WrapError(errors.ErrMySQLTxnError, err)
 		}
 	}
 
 	if err = tx.Commit(); err != nil {
-		return errors.WrapError(errors.ErrMySQLTxnError, errors.WithMessage(err, fmt.Sprintf("Query info: %s; ", event.GetDDLQuery())))
+		return errors.WrapError(errors.ErrMySQLTxnError, err)
 	}
 
 	logFields := []zap.Field{
@@ -343,13 +342,9 @@ func (w *Writer) execDDLWithMaxRetries(event *commonEvent.DDLEvent) error {
 					zap.String("ddlCreateTime", ddlCreateTime),
 					zap.String("readTimeout", w.getDDLReadTimeout(event)),
 					zap.Error(err))
-				err = w.waitDDLDone(w.ctx, event, ddlCreateTime)
-				if err == nil {
-					return nil
-				}
-			} else {
-				err = errors.WrapError(errors.ErrExecDDLFailed, errors.WithMessage(err, fmt.Sprintf("Execute DDL failed, Query info: %s; ", event.GetDDLQuery())))
+				return w.waitDDLDone(w.ctx, event, ddlCreateTime)
 			}
+			err = errors.WrapError(errors.ErrExecDDLFailed, err, event.GetDDLQuery())
 			if errors.IsRetryableDDLError(err) {
 				log.Warn("execute DDL with error, retry later",
 					zap.String("keyspace", w.ChangefeedID.Keyspace()),
@@ -439,7 +434,7 @@ func (w *Writer) waitDDLDone(ctx context.Context, ddl *commonEvent.DDLEvent, ddl
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			return errors.WrapError(errors.ErrDDLStateNotFound, err, err.Error())
+			return errors.WrapError(errors.ErrDDLStateNotFound, err, "downstream")
 		}
 		switch state {
 		case timodel.JobStateDone, timodel.JobStateSynced:
@@ -503,7 +498,7 @@ func (w *Writer) waitAsyncDDLDone(event *commonEvent.DDLEvent) {
 func (w *Writer) doQueryAsyncDDL(query, schemaName, tableName string, shouldLog bool) (bool, error) {
 	rows, err := w.db.QueryContext(w.ctx, query, schemaName, tableName)
 	if err != nil {
-		return false, errors.WrapError(errors.ErrMySQLTxnError, errors.WithMessage(err, fmt.Sprintf("failed to query ddl jobs table; Query is %s", query)))
+		return false, errors.WrapError(errors.ErrMySQLTxnError, err)
 	}
 	rets, err := export.GetSpecifiedColumnValuesAndClose(rows, "JOB_ID", "JOB_TYPE", "SCHEMA_STATE", "STATE", "QUERY")
 	if err != nil {

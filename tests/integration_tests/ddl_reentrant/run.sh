@@ -45,7 +45,8 @@ function wait_checkpoint_advanced() {
 	local target_ts=$2
 	local max_wait_sec=${3:-300}
 	local poll_interval=2
-	local max_attempts=$((max_wait_sec / poll_interval))
+	local max_attempts=$(((max_wait_sec + poll_interval - 1) / poll_interval))
+	local log_every=$((30 / poll_interval))
 	local i checkpoint
 	for ((i = 0; i < max_attempts; i++)); do
 		checkpoint=$(checkpoint_ts "$changefeed_id")
@@ -53,7 +54,9 @@ function wait_checkpoint_advanced() {
 			echo "changefeed ${changefeed_id} checkpoint ${checkpoint} passed ${target_ts}"
 			return 0
 		fi
-		echo "changefeed ${changefeed_id} checkpoint ${checkpoint} has not passed ${target_ts}"
+		if ((i % log_every == 0)); then
+			echo "changefeed ${changefeed_id} checkpoint ${checkpoint} has not passed ${target_ts}"
+		fi
 		sleep "$poll_interval"
 	done
 	echo "changefeed ${changefeed_id} checkpoint did not pass ${target_ts} within ${max_wait_sec}s"
