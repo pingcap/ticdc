@@ -111,16 +111,10 @@ func (c *kafkaReader) Partitions() int32 {
 }
 
 func (c *kafkaReader) Pause(ids []int32) {
-	if len(ids) == 0 {
-		return
-	}
 	c.client.PauseFetchPartitions(map[string][]int32{c.topic: ids})
 }
 
 func (c *kafkaReader) Resume(ids []int32) {
-	if len(ids) == 0 {
-		return
-	}
 	c.client.ResumeFetchPartitions(map[string][]int32{c.topic: ids})
 }
 

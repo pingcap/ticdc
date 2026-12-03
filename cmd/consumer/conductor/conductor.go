@@ -74,8 +74,8 @@ const (
 	// Chunk column buffers on 64-bit (~272B DMLEvent + ~80B Chunk + 8B*cols +
 	// ~56B RowTypes/postFlush closure ≈ 500B at 10 columns).
 	dmlEventOverheadBytes int64 = 512
-	// waitingDMLHeapFactor scales encoded Simple payload bytes to approximate
-	// the Go heap footprint of parked PendingMessage maps (map[string]any).
+	// waitingDMLHeapFactor scales decompressed Simple payload bytes (PendingMessage.Bytes)
+	// to approximate the Go heap footprint of parked PendingMessage maps (map[string]any).
 	waitingDMLHeapFactor int64 = 4
 	// waitingDMLMinBytes is the lower-bound floor for one parked Simple DML.
 	waitingDMLMinBytes int64 = 1024
@@ -101,17 +101,17 @@ type Conductor struct {
 
 	// pendingDML indexes all buffered per-table queues; readyHeap holds only
 	// queues whose head row is not blocked behind pendingDDL (ordered by CommitTs).
-	pendingDML      map[int64]*tableQueue
-	pendingDMLBytes int64
-	readyHeap       tableHeap
-	pendingDDL      []*event.DDLEvent
+	pendingDML    map[int64]*tableQueue
+	bufferedBytes int64
+	readyHeap     tableHeap
+	pendingDDL    []*event.DDLEvent
 
 	// waiting parks Simple DMLs whose schema version has not arrived yet,
 	// single-goroutine owned by run.
 	waiting      map[waitingSchemaKey][]waitingDML
 	waitingCount int
-	waitingBytes int64
 	minWaitingTs uint64
+	maxWaitingTs uint64
 }
 
 // New creates a conductor driven by reader metadata, decoder schema state, and
@@ -182,7 +182,7 @@ func (c *Conductor) run(ctx context.Context, tasks <-chan *decode.Future, w *wri
 				}
 				return err
 			}
-			c.syncPacing()
+			c.pacer.sync(c.bufferedBytes, c.maxWaitingTs)
 
 			c.observeCheckpoint(c.confirmCheckpoint(w.Checkpoint()))
 			c.recordPosition(marker, future.Payload)
@@ -217,9 +217,8 @@ func (c *Conductor) logProgress(w *writer.Writer, inBytes int64, lastLogTime *ti
 		zap.Int("pendingDMLTables", len(c.pendingDML)),
 		zap.Int("pendingDDL", len(c.pendingDDL)),
 		zap.Int("pendingDecode", c.waitingCount),
-	}
-	if paused := c.pacer.pausedCount(); paused > 0 {
-		fields = append(fields, zap.Int("pausedPartitions", paused))
+		zap.Int64("bufferedBytes", c.bufferedBytes),
+		zap.Int("pausedPartitions", c.pacer.pausedCount()),
 	}
 	if inFlightEvents != 0 {
 		fields = append(fields,
@@ -256,19 +255,13 @@ func (c *Conductor) accept(future *decode.Future) uint64 {
 	for _, e := range future.Events {
 		marker = max(marker, c.acceptEvent(e, future.Payload))
 	}
-	marker = max(marker, c.acceptPending(future.Pending, future.Payload, future.Bytes))
+	marker = max(marker, c.acceptPending(future.Pending, future.Payload))
 	c.releaseSchemas()
 	return marker
 }
 
-func (c *Conductor) acceptPending(items []*simple.PendingMessage, payload *source.Payload, payloadBytes int64) uint64 {
-	var (
-		marker       uint64
-		perItemBytes int64
-	)
-	if len(items) > 0 {
-		perItemBytes = max(payloadBytes/int64(len(items))*waitingDMLHeapFactor, waitingDMLMinBytes)
-	}
+func (c *Conductor) acceptPending(items []*simple.PendingMessage, payload *source.Payload) uint64 {
+	var marker uint64
 	for _, pending := range items {
 		if released := c.schemas.ReleasedWatermark(); released != 0 && pending.CommitTs <= released {
 			continue
@@ -280,6 +273,7 @@ func (c *Conductor) acceptPending(items []*simple.PendingMessage, payload *sourc
 			continue
 		}
 
+		itemBytes := max(pending.Bytes*waitingDMLHeapFactor, waitingDMLMinBytes)
 		key := waitingSchemaKey{
 			schema:  pending.Schema,
 			table:   pending.Table,
@@ -289,12 +283,17 @@ func (c *Conductor) acceptPending(items []*simple.PendingMessage, payload *sourc
 			pending:   pending,
 			partition: payload.Partition,
 			offset:    payload.Offset,
-			bytes:     perItemBytes,
+			bytes:     itemBytes,
 		})
 		c.waitingCount++
-		c.waitingBytes += perItemBytes
-		if pending.CommitTs != 0 && (c.minWaitingTs == 0 || pending.CommitTs < c.minWaitingTs) {
-			c.minWaitingTs = pending.CommitTs
+		c.bufferedBytes += itemBytes
+		if pending.CommitTs != 0 {
+			if c.minWaitingTs == 0 || pending.CommitTs < c.minWaitingTs {
+				c.minWaitingTs = pending.CommitTs
+			}
+			if pending.CommitTs > c.maxWaitingTs {
+				c.maxWaitingTs = pending.CommitTs
+			}
 		}
 	}
 
@@ -319,22 +318,30 @@ func (c *Conductor) wakeWaiting(info *common.TableInfo) {
 	delete(c.waiting, key)
 	c.waitingCount -= len(items)
 	for _, item := range items {
-		c.waitingBytes -= item.bytes
+		c.bufferedBytes -= item.bytes
 		c.queueDML(c.decoder.DecodePending(item.pending, info, item.partition, item.offset))
 	}
-	c.recomputeMinWaiting()
+	c.recomputeWaitingBounds()
 }
 
-func (c *Conductor) recomputeMinWaiting() {
-	var minTs uint64
+func (c *Conductor) recomputeWaitingBounds() {
+	var minTs, maxTs uint64
 	for _, items := range c.waiting {
 		for _, item := range items {
-			if ts := item.pending.CommitTs; ts != 0 && (minTs == 0 || ts < minTs) {
+			ts := item.pending.CommitTs
+			if ts == 0 {
+				continue
+			}
+			if minTs == 0 || ts < minTs {
 				minTs = ts
+			}
+			if ts > maxTs {
+				maxTs = ts
 			}
 		}
 	}
 	c.minWaitingTs = minTs
+	c.maxWaitingTs = maxTs
 }
 
 func (c *Conductor) acceptEvent(e event.Event, payload *source.Payload) uint64 {
@@ -510,7 +517,7 @@ func (c *Conductor) syncTable(q *tableQueue) {
 
 // queueDML records a decoded row until the writer can accept it.
 func (c *Conductor) queueDML(item *event.DMLEvent) {
-	c.pendingDMLBytes += dmlMemoryBytes(item)
+	c.bufferedBytes += dmlMemoryBytes(item)
 	tableID := item.PhysicalTableID
 
 	q := c.pendingDML[tableID]
@@ -589,7 +596,7 @@ func (c *Conductor) nextDML() *event.DMLEvent {
 }
 
 func (c *Conductor) popDML(row *event.DMLEvent) {
-	c.pendingDMLBytes -= dmlMemoryBytes(row)
+	c.bufferedBytes -= dmlMemoryBytes(row)
 	q := c.pendingDML[row.PhysicalTableID]
 	q.rows[0] = nil
 	q.rows = q.rows[1:]
@@ -719,10 +726,6 @@ func (c *Conductor) advanceWatermark(ts uint64, partition int32) {
 
 func dmlMemoryBytes(item *event.DMLEvent) int64 {
 	return dmlEventOverheadBytes + item.Rows.MemoryUsage()
-}
-
-func (c *Conductor) syncPacing() {
-	c.pacer.sync(c.pendingDMLBytes+c.waitingBytes, c.minWaitingTs)
 }
 
 // source.Payload progress can pass decoded events still awaiting delivery. Publish

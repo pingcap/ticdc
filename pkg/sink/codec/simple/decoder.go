@@ -47,9 +47,10 @@ type Decoder struct {
 	upstreamTiDB *sql.DB
 	storage      storeapi.Storage
 
-	value []byte
-	msg   *message
-	memo  *common.TableInfoProvider
+	value      []byte
+	valueBytes int64
+	msg        *message
+	memo       *common.TableInfoProvider
 }
 
 // NewDecoder returns a simple decoder, reusing storage when provided.
@@ -100,6 +101,7 @@ func (d *Decoder) AddKeyValue(_, value []byte) {
 			zap.Error(err))
 	}
 	d.value = value
+	d.valueBytes = int64(len(value))
 }
 
 // HasNext returns whether there is any event need to be consumed
@@ -290,7 +292,9 @@ type PendingMessage struct {
 	Table         string
 	SchemaVersion uint64
 	CommitTs      uint64
-	msg           *message
+	// Bytes records the decompressed payload length before JSON/Avro unmarshaling.
+	Bytes int64
+	msg   *message
 }
 
 // TakePendingDML detaches the current DML message so the caller can decode it
@@ -300,12 +304,15 @@ func (d *Decoder) TakePendingDML() *PendingMessage {
 		log.Panic("invalid data for the DML event", zap.String("message", util.RedactAny(d.msg)))
 	}
 	msg := d.msg
+	valueBytes := d.valueBytes
 	d.msg = nil
+	d.valueBytes = 0
 	return &PendingMessage{
 		Schema:        msg.Schema,
 		Table:         msg.Table,
 		SchemaVersion: msg.SchemaVersion,
 		CommitTs:      msg.CommitTs,
+		Bytes:         valueBytes,
 		msg:           msg,
 	}
 }

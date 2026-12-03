@@ -15,17 +15,16 @@
 package conductor
 
 import (
-	"math"
+	"slices"
 
 	"github.com/pingcap/ticdc/cmd/consumer/source"
 )
 
 const (
-	// pausePendingBytes enables stream pacing once buffered memory in conductor
-	// reaches this threshold, avoiding pause/resume churn during steady-state traffic.
-	pausePendingBytes int64 = 1 << 30
-	// resumePendingBytes disables stream pacing once buffered memory drains to
-	// this threshold (hysteresis to avoid oscillation).
+	// pausePendingBytes and resumePendingBytes form a soft hysteresis band tuned
+	// for multi-GiB consumer pods: Pause stops new broker fetches while already-fetched
+	// batches in franz-go and decode queues finish draining.
+	pausePendingBytes  int64 = 1 << 30
 	resumePendingBytes int64 = 512 << 20
 )
 
@@ -63,16 +62,9 @@ func (p *pacer) advance(id int32, ts uint64) {
 	}
 
 	p.watermarks[id] = max(p.watermarks[id], ts)
-
-	minTs := uint64(math.MaxUint64)
-	for _, resolved := range p.watermarks {
-		if resolved == 0 {
-			return
-		}
-		minTs = min(minTs, resolved)
+	if minTs := slices.Min(p.watermarks); minTs != 0 {
+		p.global = max(p.global, minTs)
 	}
-
-	p.global = max(p.global, minTs)
 }
 
 func (p *pacer) watermark() uint64 {
@@ -105,10 +97,11 @@ func (p *pacer) pausedCount() int {
 }
 
 // sync pauses streams that cannot currently advance watermark or schema wakeup
-// while throttling is active, and resumes streams needed to advance progress or
-// when buffered memory drains below the low-water mark.
-func (p *pacer) sync(pendingBytes int64, minWaitingTs uint64) {
-	if p.pauser == nil || len(p.watermarks) <= 1 {
+// (using maxWaitingTs so streams with resolved <= maxWaitingTs stay active to
+// deliver its DDL) while throttling is active, and resumes streams needed to
+// advance progress or when buffered memory drains below resumePendingBytes.
+func (p *pacer) sync(pendingBytes int64, maxWaitingTs uint64) {
+	if p.pauser == nil {
 		return
 	}
 
@@ -124,17 +117,15 @@ func (p *pacer) sync(pendingBytes int64, minWaitingTs uint64) {
 	_, minWatermark, _ := p.min()
 	var toPause, toResume []int32
 	for id, resolved := range p.watermarks {
-		canAdvance := !p.throttling || resolved == minWatermark || (minWaitingTs != 0 && resolved < minWaitingTs)
-		if p.paused[id] {
-			if canAdvance {
-				p.paused[id] = false
-				toResume = append(toResume, int32(id))
-			}
+		wantPause := p.throttling && resolved > minWatermark && (maxWaitingTs == 0 || resolved > maxWaitingTs)
+		if p.paused[id] == wantPause {
 			continue
 		}
-		if !canAdvance {
-			p.paused[id] = true
+		p.paused[id] = wantPause
+		if wantPause {
 			toPause = append(toPause, int32(id))
+		} else {
+			toResume = append(toResume, int32(id))
 		}
 	}
 
