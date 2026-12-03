@@ -70,8 +70,15 @@ const (
 	roundRows = 1024
 	// roundBytes bounds the encoded bytes handed to the writer in one round.
 	roundBytes = 2 << 20
-	// dmlEventOverheadBytes approximates per-event metadata beyond row chunk bytes.
+	// dmlEventOverheadBytes approximates per-DMLEvent heap metadata beyond
+	// Chunk column buffers on 64-bit (~272B DMLEvent + ~80B Chunk + 8B*cols +
+	// ~56B RowTypes/postFlush closure ≈ 500B at 10 columns).
 	dmlEventOverheadBytes int64 = 512
+	// waitingDMLHeapFactor scales encoded Simple payload bytes to approximate
+	// the Go heap footprint of parked PendingMessage maps (map[string]any).
+	waitingDMLHeapFactor int64 = 4
+	// waitingDMLMinBytes is the lower-bound floor for one parked Simple DML.
+	waitingDMLMinBytes int64 = 1024
 	// progressLogInterval controls how often consumer progress and throughput are logged.
 	progressLogInterval = 10 * time.Second
 )
@@ -260,7 +267,7 @@ func (c *Conductor) acceptPending(items []*simple.PendingMessage, payload *sourc
 		perItemBytes int64
 	)
 	if len(items) > 0 {
-		perItemBytes = max(payloadBytes/int64(len(items)), dmlEventOverheadBytes)
+		perItemBytes = max(payloadBytes/int64(len(items))*waitingDMLHeapFactor, waitingDMLMinBytes)
 	}
 	for _, pending := range items {
 		if released := c.schemas.ReleasedWatermark(); released != 0 && pending.CommitTs <= released {
