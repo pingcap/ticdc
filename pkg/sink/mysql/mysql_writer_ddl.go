@@ -38,7 +38,7 @@ func (w *Writer) execDDL(event *commonEvent.DDLEvent) error {
 		log.Info("dry run DDL",
 			zap.String("keyspace", w.ChangefeedID.Keyspace()),
 			zap.String("changefeedID", w.ChangefeedID.Name()),
-			zap.String("sql", event.GetDDLQuery()))
+			zap.String("ddlQuery", event.GetDDLQuery()))
 		time.Sleep(w.cfg.DryRunDelay)
 		return nil
 	}
@@ -55,7 +55,10 @@ func (w *Writer) execDDL(event *commonEvent.DDLEvent) error {
 			log.Info("skip already executed DDL",
 				zap.String("keyspace", w.ChangefeedID.Keyspace()),
 				zap.String("changefeedID", w.ChangefeedID.Name()),
-				zap.String("sql", event.GetDDLQuery()))
+				zap.Int64("tableID", tableID),
+				zap.Uint64("startTs", event.GetStartTs()),
+				zap.Uint64("commitTs", ddlTs),
+				zap.String("ddlQuery", event.GetDDLQuery()))
 			return nil
 		}
 	}
@@ -203,11 +206,6 @@ func (w *Writer) execDDL(event *commonEvent.DDLEvent) error {
 
 	_, err = tx.ExecContext(ctx, query)
 	if err != nil {
-		log.Error("exec context failed",
-			zap.String("keyspace", w.ChangefeedID.Keyspace()),
-			zap.String("changefeedID", w.ChangefeedID.Name()),
-			zap.String("ddlQuery", query),
-			zap.Error(err))
 		if useSessionTimestamp {
 			if skipResetAfterDDL {
 				log.Warn("skip resetting session timestamp after DDL execution failure due to failpoint",
@@ -225,7 +223,7 @@ func (w *Writer) execDDL(event *commonEvent.DDLEvent) error {
 			log.Error("rollback failed",
 				zap.String("keyspace", w.ChangefeedID.Keyspace()),
 				zap.String("changefeedID", w.ChangefeedID.Name()),
-				zap.String("sql", query),
+				zap.String("ddlQuery", query),
 				zap.Error(rbErr))
 		}
 		return err
@@ -247,7 +245,7 @@ func (w *Writer) execDDL(event *commonEvent.DDLEvent) error {
 				log.Error("rollback failed",
 					zap.String("keyspace", w.ChangefeedID.Keyspace()),
 					zap.String("changefeedID", w.ChangefeedID.Name()),
-					zap.String("sql", query),
+					zap.String("ddlQuery", query),
 					zap.Error(rbErr))
 			}
 			return errors.WrapError(errors.ErrMySQLTxnError, errors.WithMessage(err, fmt.Sprintf("Query info: %s; ", event.GetDDLQuery())))
@@ -474,10 +472,6 @@ func (w *Writer) doQueryAsyncDDL(query string, args ...any) (bool, error) {
 	}
 	rets, err := export.GetSpecifiedColumnValuesAndClose(rows, "JOB_ID", "JOB_TYPE", "SCHEMA_STATE", "STATE", "QUERY")
 	if err != nil {
-		log.Error("check previous asynchronous ddl failed",
-			zap.String("keyspace", w.ChangefeedID.Keyspace()),
-			zap.String("changefeedID", w.ChangefeedID.Name()),
-			zap.Error(err))
 		return false, errors.Trace(err)
 	}
 
@@ -491,7 +485,7 @@ func (w *Writer) doQueryAsyncDDL(query string, args ...any) (bool, error) {
 		zap.String("changefeedID", w.ChangefeedID.Name()),
 		zap.Duration("checkDuration", time.Since(start)),
 		zap.String("runningDDL", runningDDL),
-		zap.String("ddlQuery", query),
+		zap.String("query", query),
 		zap.Any("jobID", jobID),
 		zap.String("jobType", jobType),
 		zap.String("schemaState", schemaState),

@@ -11,7 +11,6 @@ SINK_TYPE=$1
 ddls=("create database ddl_reentrant"
 	"create table ddl_reentrant.t3 (a int primary key, b int) partition by range(a) (partition p0 values less than (1000), partition p1 values less than (2000))"
 	"create table ddl_reentrant.t4 (a int primary key, b int)"
-	"alter table ddl_reentrant.t3 exchange partition p0 with table ddl_reentrant.t4 without validation"
 )
 
 function complete_ddls() {
@@ -79,17 +78,21 @@ function ddl_test() {
 
 	# The checkpoint before the ddl is also where the ddl is replayed from.
 	checkpoint_before=$(checkpoint_ts $changefeedid)
+	if ! [[ "$checkpoint_before" =~ ^[0-9]+$ ]] || [[ "$checkpoint_before" -le 0 ]]; then
+		echo "invalid initial checkpoint_tso: ${checkpoint_before}"
+		exit 1
+	fi
 
 	run_sql "$ddl" ${UP_TIDB_HOST} ${UP_TIDB_PORT}
-	ensure 10 check_checkpoint_advanced $changefeedid $checkpoint_before
+	tso_after=$(run_cdc_cli_tso_query ${UP_PD_HOST_1} ${UP_PD_PORT_1})
+	ensure 30 check_checkpoint_advanced $changefeedid $tso_after
 
 	cdc_cli_changefeed pause --changefeed-id=${changefeedid}
 	cdc_cli_changefeed resume --no-confirm --changefeed-id=${changefeedid} --overwrite-checkpoint-ts=${checkpoint_before}
-	echo "resume changefeed ${changefeedid} from ${checkpoint_before} to replay the ddl"
-	ensure 10 check_ts_forward $changefeedid
-	# Replaying a ddl that is already applied either skips it or fails with an
-	# ignorable error; the changefeed must keep moving in both cases.
-	ensure 50 check_checkpoint_advanced $changefeedid $checkpoint_before
+	echo "resume changefeed ${changefeedid} from ${checkpoint_before} to replay the ddl (target tso ${tso_after})"
+	# ResumeChangefeed synchronously resets checkpoint_tso to checkpoint_before,
+	# so advancing past tso_after proves the replayed DDL was handled without stalling.
+	ensure 50 check_checkpoint_advanced $changefeedid $tso_after
 }
 
 function run() {
@@ -106,10 +109,28 @@ function run() {
 
 	run_cdc_server --workdir $WORK_DIR --binary $CDC_BINARY
 	changefeedid=$(cdc_cli_changefeed create --sink-uri="$SINK_URI" | grep '^ID:' | head -n1 | awk '{print $2}')
+	ensure 10 check_ts_forward $changefeedid
 
 	for ddl in "${ddls[@]}"; do
 		ddl_test "$ddl"
 	done
+
+	check_db_exists ddl_reentrant ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT}
+	check_table_exists ddl_reentrant.t3 ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT}
+	check_table_exists ddl_reentrant.t4 ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT}
+
+	run_sql "insert into ddl_reentrant.t3 values (1, 100)" ${UP_TIDB_HOST} ${UP_TIDB_PORT}
+	seed_tso=$(run_cdc_cli_tso_query ${UP_PD_HOST_1} ${UP_PD_PORT_1})
+	ensure 30 check_checkpoint_advanced $changefeedid $seed_tso
+
+	ddl_test "alter table ddl_reentrant.t3 exchange partition p0 with table ddl_reentrant.t4 without validation"
+
+	# If replay re-executed exchange partition instead of skipping it via ddl_ts_table,
+	# the sentinel row would be swapped back into t3.
+	run_sql "select count(*) as cnt from ddl_reentrant.t3 where a = 1 and b = 100" ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT}
+	check_contains "cnt: 0"
+	run_sql "select count(*) as cnt from ddl_reentrant.t4 where a = 1 and b = 100" ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT}
+	check_contains "cnt: 1"
 
 	cleanup_process $CDC_BINARY
 }
