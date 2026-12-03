@@ -76,9 +76,14 @@ func TestFullHeartbeatWatermarkCoversWorkingDispatchers(t *testing.T) {
 			}
 			cached.Set(&heartbeatpb.Watermark{Seq: 1, CheckpointTs: 500, ResolvedTs: 500})
 			var joined dispatcher.Dispatcher
+			scans := 0
 			const point = "github.com/pingcap/ticdc/downstreamadapter/dispatchermanager/afterReadDispatcherMapSeq"
 			require.NoError(t, failpoint.EnableCall(point, func(observed any) {
-				if observed != targetMap || joined != nil {
+				if observed != targetMap {
+					return
+				}
+				scans++
+				if joined != nil {
 					return
 				}
 				newSpan := common.TableIDToComparableSpan(1, 2)
@@ -104,6 +109,7 @@ func TestFullHeartbeatWatermarkCoversWorkingDispatchers(t *testing.T) {
 			require.Equal(t, uint64(100), watermark.CheckpointTs)
 			require.Equal(t, uint64(2), watermark.Seq, "Working must replace the maintainer's previous (seq=1, checkpoint=500) watermark")
 			require.Equal(t, watermark, cached.Get())
+			require.Equal(t, 1, scans, "a generation change must not trigger another full scan")
 		})
 	}
 }

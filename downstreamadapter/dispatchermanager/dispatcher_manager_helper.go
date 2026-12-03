@@ -17,7 +17,6 @@ import (
 	"math"
 	"time"
 
-	"github.com/pingcap/failpoint"
 	"github.com/pingcap/log"
 	"github.com/pingcap/ticdc/downstreamadapter/dispatcher"
 	"github.com/pingcap/ticdc/downstreamadapter/eventcollector"
@@ -29,40 +28,11 @@ import (
 	"go.uber.org/zap"
 )
 
-// getStatusWatermark reuses a periodic aggregate only if it covers the current
-// dispatcher generation. Raising an older aggregate's Seq would hide unflushed
-// events from dispatchers missing from that aggregate.
-func getStatusWatermark[T dispatcher.Dispatcher](cached *Watermark, dispatchers *DispatcherMap[T], seq uint64) *heartbeatpb.Watermark {
-	if dispatchers != nil {
-		seq = max(seq, dispatchers.GetSeq())
-	}
-	watermark := cached.Get()
-	if watermark.Seq >= seq {
-		return watermark
-	}
-
-	// Only collect progress here; lifecycle cleanup remains with the periodic
-	// heartbeat task, which must not run concurrently with another cleanup pass.
-	watermark = heartbeatpb.NewMaxWatermark()
-	watermark.Seq = dispatchers.ForEach(func(_ common.DispatcherID, d T) {
-		status := d.GetComponentStatus()
-		if status == heartbeatpb.ComponentState_Preparing || status == heartbeatpb.ComponentState_MergeReady {
-			failpoint.Inject("afterSkipMergeDispatcher", func() {
-				failpoint.Call("github.com/pingcap/ticdc/downstreamadapter/dispatchermanager/afterSkipMergeDispatcher", d)
-			})
-			return
-		}
-		var info dispatcher.HeartBeatInfo
-		d.GetHeartBeatInfo(&info)
-		watermark.Update(info.Watermark)
-	})
-	return watermark
-}
-
 func getDispatcherStatus(id common.DispatcherID, dispatcherItem dispatcher.Dispatcher, needCompleteStatus bool) (*heartbeatpb.TableSpanStatus, *cleanMap, *heartbeatpb.Watermark) {
 	heartBeatInfo := &dispatcher.HeartBeatInfo{}
 	dispatcherItem.GetHeartBeatInfo(heartBeatInfo)
-	provisional := heartBeatInfo.ComponentStatus == heartbeatpb.ComponentState_Preparing || heartBeatInfo.ComponentStatus == heartbeatpb.ComponentState_MergeReady
+	provisional := heartBeatInfo.ComponentStatus == heartbeatpb.ComponentState_Preparing ||
+		heartBeatInfo.ComponentStatus == heartbeatpb.ComponentState_MergeReady
 	// If the dispatcher is in removing state, we need to check if it's closed successfully.
 	// If it's closed successfully, we could clean it up.
 	// TODO: we need to consider how to deal with the checkpointTs of the removed dispatcher if the message will be discarded.
