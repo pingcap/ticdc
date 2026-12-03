@@ -53,12 +53,16 @@ func (w *Writer) SendSyncPointEvent(event *commonEvent.SyncPointEvent) error {
 	var secondaryTs string
 	err = row.Scan(&secondaryTs)
 	if err != nil {
-		log.Info("sync table: get tidb_current_ts err",
+		log.Error("get tidb_current_ts for syncpoint failed",
 			zap.String("keyspace", w.ChangefeedID.Keyspace()),
-			zap.String("changefeedID", w.ChangefeedID.Name()))
+			zap.String("changefeedID", w.ChangefeedID.Name()),
+			zap.Error(err))
 		err2 := tx.Rollback()
 		if err2 != nil {
-			log.Error("failed to write syncpoint table", zap.Error(err))
+			log.Warn("rollback syncpoint txn failed",
+				zap.String("keyspace", w.ChangefeedID.Keyspace()),
+				zap.String("changefeedID", w.ChangefeedID.Name()),
+				zap.Error(err2))
 		}
 		return cerror.WrapError(cerror.ErrMySQLTxnError, errors.WithMessage(err, "failed to write syncpoint table; Failed to get tidb_current_ts;"))
 	}
@@ -84,15 +88,19 @@ func (w *Writer) SendSyncPointEvent(event *commonEvent.SyncPointEvent) error {
 
 	_, err = tx.Exec(query)
 	if err != nil {
-		log.Error("failed to write syncpoint table", zap.Error(err))
+		log.Error("write syncpoint table failed",
+			zap.String("keyspace", w.ChangefeedID.Keyspace()),
+			zap.String("changefeedID", w.ChangefeedID.Name()),
+			zap.Error(err))
 		err2 := tx.Rollback()
 		if err2 != nil {
-			log.Error("failed to write syncpoint table", zap.Error(err2))
+			log.Warn("rollback syncpoint txn failed",
+				zap.String("keyspace", w.ChangefeedID.Keyspace()),
+				zap.String("changefeedID", w.ChangefeedID.Name()),
+				zap.Error(err2))
 		}
 		return cerror.WrapError(cerror.ErrMySQLTxnError, errors.WithMessage(err, fmt.Sprintf("failed to write syncpoint table; Exec Failed; Query is %s", query)))
 	}
-
-	log.Info("exec syncpoint ts query", zap.String("query", query))
 
 	// set global tidb_external_ts to secondary ts
 	// TiDB supports tidb_external_ts system variable since v6.4.0.
@@ -101,11 +109,17 @@ func (w *Writer) SendSyncPointEvent(event *commonEvent.SyncPointEvent) error {
 	if err != nil {
 		if cerror.IsSyncPointIgnoreError(err) {
 			// TODO(dongmen): to confirm if we need to log this error.
-			log.Warn("set global external ts failed, ignore this error", zap.Error(err))
+			log.Warn("set global external ts failed, ignore this error",
+				zap.String("keyspace", w.ChangefeedID.Keyspace()),
+				zap.String("changefeedID", w.ChangefeedID.Name()),
+				zap.Error(err))
 		} else {
 			err2 := tx.Rollback()
 			if err2 != nil {
-				log.Error("failed to write syncpoint table", zap.Error(err2))
+				log.Warn("rollback syncpoint txn failed",
+					zap.String("keyspace", w.ChangefeedID.Keyspace()),
+					zap.String("changefeedID", w.ChangefeedID.Name()),
+					zap.Error(err2))
 			}
 			return cerror.WrapError(cerror.ErrMySQLTxnError, errors.WithMessage(err, fmt.Sprintf("failed to write syncpoint table; Exec Failed; Query is %s", query)))
 		}
@@ -131,7 +145,11 @@ func (w *Writer) SendSyncPointEvent(event *commonEvent.SyncPointEvent) error {
 		if err != nil {
 			// It is ok to ignore the error, since it will not affect the correctness of the system,
 			// and no any business logic depends on this behavior, so we just log the error.
-			log.Error("failed to clean syncpoint table", zap.Error(cerror.WrapError(cerror.ErrMySQLTxnError, err)), zap.Any("query", query))
+			log.Error("clean syncpoint table failed",
+				zap.String("keyspace", w.ChangefeedID.Keyspace()),
+				zap.String("changefeedID", w.ChangefeedID.Name()),
+				zap.Error(err),
+				zap.String("query", query))
 		} else {
 			w.lastCleanSyncPointTime = time.Now()
 		}

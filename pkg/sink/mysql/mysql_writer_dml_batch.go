@@ -413,7 +413,11 @@ func (w *Writer) generateBatchSQLInSafeMode(events []*commonEvent.DMLEvent) ([]s
 			hashToKeyMap[hashValue] = keyValue
 		} else {
 			if !compareKeys(hashToKeyMap[hashValue], keyValue) {
-				log.Warn("the key hash is equal, but the keys is not the same; so we don't use batch generate sql, but use the normal generated sql instead")
+				log.Warn("the key hash is equal, but the keys is not the same; so we don't use batch generate sql, but use the normal generated sql instead",
+					zap.String("keyspace", w.ChangefeedID.Keyspace()),
+					zap.String("changefeedID", w.ChangefeedID.Name()),
+					zap.Int("writerID", w.id),
+					zap.Int64("tableID", tableInfo.TableName.TableID))
 				event.Rewind() // reset event
 				// fallback to per-event batch sql
 				sql, args, rowTypes := w.generateBatchSQLsPerEvent(events)

@@ -17,7 +17,6 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
-	"fmt"
 	"strings"
 	"time"
 
@@ -52,7 +51,11 @@ func (w *Writer) execDMLWithMaxRetries(dmls *preparedDMLs) error {
 		start := time.Now()
 		defer func() {
 			if time.Since(start) > w.cfg.SlowQuery {
-				log.Info("Slow Query", zap.Any("sql", dmls.LogWithoutValues()), zap.Any("writerID", w.id))
+				log.Info("slow query",
+					zap.String("keyspace", w.ChangefeedID.Keyspace()),
+					zap.String("changefeedID", w.ChangefeedID.Name()),
+					zap.Int("writerID", w.id),
+					zap.String("sql", dmls.LogWithoutValues()))
 			}
 		}()
 		for {
@@ -84,9 +87,11 @@ func (w *Writer) execDMLWithMaxRetries(dmls *preparedDMLs) error {
 				// use multi stmt way to execute the dmls
 				if err := w.multiStmtExecute(conn, dmls, writeTimeout); err != nil {
 					log.Warn("multiStmtExecute failed, fallback to sequence way",
-						zap.Error(err),
-						zap.Any("sql", dmls.LogWithoutValues()),
-						zap.Int("writerID", w.id))
+						zap.String("keyspace", w.ChangefeedID.Keyspace()),
+						zap.String("changefeedID", w.ChangefeedID.Name()),
+						zap.Int("writerID", w.id),
+						zap.String("sql", dmls.LogWithoutValues()),
+						zap.Error(err))
 					fallbackToSeqWay = true
 					return err
 				}
@@ -126,7 +131,7 @@ func (w *Writer) execDMLWithMaxRetries(dmls *preparedDMLs) error {
 
 		err := tryExec()
 		if err != nil {
-			return errors.Trace(w.logDMLTxnErr(err, time.Now(), w.ChangefeedID, dmls))
+			return w.logDMLTxnErr(err, time.Now(), w.ChangefeedID, dmls)
 		}
 		return nil
 	}, retry.WithBackoffBaseDelay(BackoffBaseDelay.Milliseconds()),
@@ -173,17 +178,24 @@ func (w *Writer) sequenceExecute(
 		}
 
 		if execError != nil {
-			log.Error("ExecContext", zap.Error(execError), zap.Any("dmls", dmls), zap.Int("writerID", w.id))
 			if rbErr := tx.Rollback(); rbErr != nil {
 				if !errors.Is(errors.Cause(rbErr), context.Canceled) {
-					log.Warn("failed to rollback txn", zap.Error(rbErr), zap.Int("writerID", w.id))
+					log.Warn("rollback txn failed",
+						zap.String("keyspace", w.ChangefeedID.Keyspace()),
+						zap.String("changefeedID", w.ChangefeedID.Name()),
+						zap.Int("writerID", w.id),
+						zap.Error(rbErr))
 				}
 			}
 			cancelFunc()
-			return errors.WrapError(errors.ErrMySQLTxnError, errors.WithMessage(execError, fmt.Sprintf("Failed to execute DMLs, query info:%s, args:%v; ", query, util.RedactArgs(args))))
+			return errors.WrapError(errors.ErrMySQLTxnError, execError)
 		}
 		if rowsAffected, err := res.RowsAffected(); err != nil {
-			log.Warn("get rows affected rows failed", zap.Error(err))
+			log.Warn("get rows affected failed",
+				zap.String("keyspace", w.ChangefeedID.Keyspace()),
+				zap.String("changefeedID", w.ChangefeedID.Name()),
+				zap.Int("writerID", w.id),
+				zap.Error(err))
 		} else {
 			w.recordRowsAffected(rowsAffected, dmls.rowTypes[i])
 		}
@@ -233,15 +245,13 @@ func (w *Writer) multiStmtExecute(
 			_, rbErr := execer.ExecContext(rbCtx, "ROLLBACK", nil)
 			rbCancel()
 			if rbErr != nil {
-				log.Info("failed to rollback after multi statement exec error",
+				log.Warn("rollback after multi statement exec error failed",
+					zap.String("keyspace", w.ChangefeedID.Keyspace()),
+					zap.String("changefeedID", w.ChangefeedID.Name()),
 					zap.Int("writerID", w.id),
 					zap.Error(rbErr))
 			}
-			args := make([]any, len(multiStmtArgs))
-			for i, arg := range multiStmtArgs {
-				args[i] = arg.Value
-			}
-			return errors.WrapError(errors.ErrMySQLTxnError, errors.WithMessage(err, fmt.Sprintf("Failed to execute DMLs, query info:%s, args:%v; ", multiStmtSQLWithTxn, util.RedactArgs(args))))
+			return errors.WrapError(errors.ErrMySQLTxnError, err)
 		}
 		var rowsAffected int64
 		for _, affected := range res.(dmysql.Result).AllRowsAffected() {
@@ -280,5 +290,5 @@ func (w *Writer) logDMLTxnErr(
 				zap.Error(err))
 		}
 	}
-	return errors.WithMessage(err, fmt.Sprintf("Failed query info: %s; ", dmls.String()))
+	return err
 }

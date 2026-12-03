@@ -137,15 +137,25 @@ func (w *Writer) SendDDLTsPre(event commonEvent.BlockEvent) error {
 	if len(tableIds) > 0 {
 		err = w.execInsertItemBatches(tx, tableIds, ticdcClusterID, changefeedID, ddlTs, "0", isSyncpoint)
 		if err != nil {
-			log.Error("failed to write ddl ts table", zap.Error(err))
+			log.Error("write DDL ts table failed",
+				zap.String("keyspace", w.ChangefeedID.Keyspace()),
+				zap.String("changefeedID", w.ChangefeedID.Name()),
+				zap.Error(err))
 			err2 := tx.Rollback()
 			if err2 != nil {
-				log.Error("failed to write ddl ts table", zap.Error(err2))
+				log.Warn("rollback DDL ts txn failed",
+					zap.String("keyspace", w.ChangefeedID.Keyspace()),
+					zap.String("changefeedID", w.ChangefeedID.Name()),
+					zap.Error(err2))
 			}
 			return errors.WrapError(errors.ErrMySQLTxnError, errors.WithMessage(err, "failed to write ddl ts table; Exec Failed"))
 		}
 	} else {
-		log.Error("table ids is empty when write ddl ts table, FIX IT", zap.Any("event", event))
+		log.Error("table ids is empty when writing DDL ts table",
+			zap.String("keyspace", w.ChangefeedID.Keyspace()),
+			zap.String("changefeedID", w.ChangefeedID.Name()),
+			zap.Int("eventType", event.GetType()),
+			zap.Uint64("commitTs", event.GetCommitTs()))
 	}
 
 	err = tx.Commit()
@@ -221,25 +231,41 @@ func (w *Writer) SendDDLTs(event commonEvent.BlockEvent) error {
 	if len(tableIds) > 0 {
 		err = w.execInsertItemBatches(tx, tableIds, ticdcClusterID, changefeedID, ddlTs, "1", isSyncpoint)
 		if err != nil {
-			log.Error("failed to write ddl ts table", zap.Error(err))
+			log.Error("write DDL ts table failed",
+				zap.String("keyspace", w.ChangefeedID.Keyspace()),
+				zap.String("changefeedID", w.ChangefeedID.Name()),
+				zap.Error(err))
 			err2 := tx.Rollback()
 			if err2 != nil {
-				log.Error("failed to write ddl ts table", zap.Error(err2))
+				log.Warn("rollback DDL ts txn failed",
+					zap.String("keyspace", w.ChangefeedID.Keyspace()),
+					zap.String("changefeedID", w.ChangefeedID.Name()),
+					zap.Error(err2))
 			}
 			return errors.WrapError(errors.ErrMySQLTxnError, errors.WithMessage(err, "failed to write ddl ts table; Exec Failed"))
 		}
 	} else {
-		log.Error("table ids is empty when write ddl ts table, FIX IT", zap.Any("event", event))
+		log.Error("table ids is empty when writing DDL ts table",
+			zap.String("keyspace", w.ChangefeedID.Keyspace()),
+			zap.String("changefeedID", w.ChangefeedID.Name()),
+			zap.Int("eventType", event.GetType()),
+			zap.Uint64("commitTs", event.GetCommitTs()))
 	}
 
 	if len(dropTableIds) > 0 {
 		queries := dropItemQueries(dropTableIds, ticdcClusterID, changefeedID, w.maxDDLTsBatch)
 		for _, query := range queries {
 			if _, err = tx.Exec(query); err != nil {
-				log.Error("failed to delete ddl ts item ", zap.Error(err))
+				log.Error("delete DDL ts item failed",
+					zap.String("keyspace", w.ChangefeedID.Keyspace()),
+					zap.String("changefeedID", w.ChangefeedID.Name()),
+					zap.Error(err))
 				err2 := tx.Rollback()
 				if err2 != nil {
-					log.Error("failed to delete ddl ts item", zap.Error(err2))
+					log.Warn("rollback DDL ts txn failed",
+						zap.String("keyspace", w.ChangefeedID.Keyspace()),
+						zap.String("changefeedID", w.ChangefeedID.Name()),
+						zap.Error(err2))
 				}
 				return errors.WrapError(errors.ErrMySQLTxnError, errors.WithMessage(err, fmt.Sprintf("failed to delete ddl ts item; Query is %s", query)))
 			}
@@ -381,7 +407,6 @@ func (w *Writer) GetTableRecoveryInfo(tableIDs []int64) ([]int64, []bool, []bool
 	ticdcClusterID := config.GetGlobalServerConfig().ClusterID
 
 	query := selectDDLTsQuery(tableIDs, ticdcClusterID, changefeedID)
-	log.Info("query ddl ts table", zap.String("query", query))
 	rows, err := w.db.QueryContext(w.ctx, query)
 	if err != nil {
 		action, handleErr := w.handleDDLTsTableQueryError(err)
@@ -390,7 +415,7 @@ func (w *Writer) GetTableRecoveryInfo(tableIDs []int64) ([]int64, []bool, []bool
 		}
 		if action == ddlTsTableErrorIgnore {
 			// If this table is not existed, this means the table is first being synced
-			log.Info("ddl ts table is not found",
+			log.Info("DDL ts table is not found",
 				zap.String("keyspace", w.ChangefeedID.Keyspace()),
 				zap.String("changefeedID", w.ChangefeedID.Name()),
 				zap.Error(err))
@@ -551,7 +576,10 @@ func (w *Writer) RemoveDDLTsItem() error {
 	_, err = tx.Exec(query)
 	if err != nil {
 		if rbErr := tx.Rollback(); rbErr != nil {
-			log.Warn("failed to rollback ddl ts cleanup transaction", zap.Error(rbErr))
+			log.Warn("rollback DDL ts cleanup txn failed",
+				zap.String("keyspace", w.ChangefeedID.Keyspace()),
+				zap.String("changefeedID", w.ChangefeedID.Name()),
+				zap.Error(rbErr))
 		}
 		action, handleErr := w.handleDDLTsTableQueryError(err)
 		if handleErr != nil {
@@ -559,7 +587,7 @@ func (w *Writer) RemoveDDLTsItem() error {
 		}
 		if action == ddlTsTableErrorIgnore {
 			// If this table is not existed, this means the changefeed has not table, so we just return nil.
-			log.Info("ddl ts table is not found when RemoveDDLTsItem",
+			log.Info("DDL ts table is not found when removing DDL ts item",
 				zap.String("keyspace", w.ChangefeedID.Keyspace()),
 				zap.String("changefeedID", w.ChangefeedID.Name()),
 				zap.Error(err))
@@ -587,7 +615,10 @@ func (w *Writer) removeDDLTsItemWithQuery(query string) error {
 	if err != nil {
 		err2 := tx.Rollback()
 		if err2 != nil {
-			log.Warn("failed to rollback ddl ts cleanup transaction", zap.Error(err2))
+			log.Warn("rollback DDL ts cleanup txn failed",
+				zap.String("keyspace", w.ChangefeedID.Keyspace()),
+				zap.String("changefeedID", w.ChangefeedID.Name()),
+				zap.Error(err2))
 		}
 		return errors.WrapError(errors.ErrMySQLTxnError, errors.WithMessage(err, fmt.Sprintf("failed to delete ddl ts item; Query is %s", query)))
 	}
@@ -619,7 +650,7 @@ func (w *Writer) handleDDLTsTableQueryError(queryErr error) (ddlTsTableErrorActi
 		return ddlTsTableErrorReport, nil
 	}
 
-	log.Warn("failed to check ddl ts table metadata, create table and retry",
+	log.Warn("check DDL ts table metadata failed, create table and retry",
 		zap.String("keyspace", w.ChangefeedID.Keyspace()),
 		zap.String("changefeedID", w.ChangefeedID.Name()),
 		zap.Error(err),
@@ -703,7 +734,11 @@ func (w *Writer) createTable(dbName string, tableName string, createTableQuery s
 	if err != nil {
 		errRollback := tx.Rollback()
 		if errRollback != nil {
-			log.Error("failed to rollback", zap.Any("tableName", tableName), zap.Error(errRollback))
+			log.Error("rollback failed",
+				zap.String("keyspace", w.ChangefeedID.Keyspace()),
+				zap.String("changefeedID", w.ChangefeedID.Name()),
+				zap.String("tableName", tableName),
+				zap.Error(errRollback))
 		}
 		return errors.WrapError(errors.ErrMySQLTxnError, errors.WithMessage(err, fmt.Sprintf("failed to create %s table;", tableName)))
 	}
@@ -711,7 +746,11 @@ func (w *Writer) createTable(dbName string, tableName string, createTableQuery s
 	if err != nil {
 		errRollback := tx.Rollback()
 		if errRollback != nil {
-			log.Error("failed to rollback", zap.Any("tableName", tableName), zap.Error(errRollback))
+			log.Error("rollback failed",
+				zap.String("keyspace", w.ChangefeedID.Keyspace()),
+				zap.String("changefeedID", w.ChangefeedID.Name()),
+				zap.String("tableName", tableName),
+				zap.Error(errRollback))
 		}
 		return errors.WrapError(errors.ErrMySQLTxnError, errors.WithMessage(err, fmt.Sprintf("create %s table: use %s db fail;", tableName, dbName)))
 	}
@@ -720,7 +759,11 @@ func (w *Writer) createTable(dbName string, tableName string, createTableQuery s
 	if err != nil {
 		errRollback := tx.Rollback()
 		if errRollback != nil {
-			log.Error("failed to rollback", zap.Any("tableName", tableName), zap.Error(errRollback))
+			log.Error("rollback failed",
+				zap.String("keyspace", w.ChangefeedID.Keyspace()),
+				zap.String("changefeedID", w.ChangefeedID.Name()),
+				zap.String("tableName", tableName),
+				zap.Error(errRollback))
 		}
 		return errors.WrapError(errors.ErrMySQLTxnError, errors.WithMessage(err, fmt.Sprintf("create %s table: Exec fail; Query is %s", tableName, createTableQuery)))
 	}

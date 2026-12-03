@@ -93,7 +93,7 @@ func (w *Writer) execDDL(event *commonEvent.DDLEvent) error {
 	// Convert vector type to string type for unsupport database
 	if w.cfg.HasVectorType {
 		if newQuery := formatQuery(event.Query); newQuery != event.Query {
-			log.Info("format ddl query",
+			log.Info("format DDL query",
 				zap.String("keyspace", w.ChangefeedID.Keyspace()),
 				zap.String("changefeedID", w.ChangefeedID.Name()),
 				zap.String("newQuery", newQuery),
@@ -269,7 +269,7 @@ func (w *Writer) execDDL(event *commonEvent.DDLEvent) error {
 		logFields = append(logFields, zap.Float64("sessionTimestamp", ddlTimestamp))
 	}
 
-	log.Info("exec DDL succeeded", logFields...)
+	log.Info("execute DDL succeeded", logFields...)
 
 	return nil
 }
@@ -309,7 +309,7 @@ func (w *Writer) execDDLWithMaxRetries(event *commonEvent.DDLEvent) error {
 				return nil
 			}
 			if w.cfg.IsTiDB && ddlCreateTime != "" && errors.Is(errors.Cause(err), mysql.ErrInvalidConn) {
-				log.Warn("wait the asynchronous ddl to synchronize",
+				log.Warn("wait asynchronous DDL to synchronize",
 					zap.String("keyspace", w.ChangefeedID.Keyspace()),
 					zap.String("changefeedID", w.ChangefeedID.Name()),
 					zap.Int64("tableID", event.GetTableID()),
@@ -382,7 +382,7 @@ func (w *Writer) waitDDLDone(ctx context.Context, ddl *commonEvent.DDLEvent, ddl
 			return ctx.Err()
 		case <-ticker.C:
 		case <-ticker1.C:
-			log.Info("ddl is still running downstream, it blocks other DDL or DML events",
+			log.Info("DDL is still running downstream, it blocks other DDL or DML events",
 				zap.String("keyspace", w.ChangefeedID.Keyspace()),
 				zap.String("changefeedID", w.ChangefeedID.Name()),
 				zap.Int64("tableID", ddl.GetTableID()),
@@ -401,7 +401,7 @@ func (w *Writer) waitDDLDone(ctx context.Context, ddl *commonEvent.DDLEvent, ddl
 		}
 		switch state {
 		case timodel.JobStateDone, timodel.JobStateSynced:
-			log.Info("ddl replicate success",
+			log.Info("DDL replicate succeeded",
 				zap.String("keyspace", w.ChangefeedID.Keyspace()),
 				zap.String("changefeedID", w.ChangefeedID.Name()),
 				zap.Int64("tableID", ddl.GetTableID()),
@@ -416,7 +416,7 @@ func (w *Writer) waitDDLDone(ctx context.Context, ddl *commonEvent.DDLEvent, ddl
 			switch ddl.GetDDLType() {
 			// returned immediately if not block dml
 			case timodel.ActionAddIndex:
-				log.Info("ddl is running downstream",
+				log.Info("DDL is running downstream",
 					zap.String("keyspace", w.ChangefeedID.Keyspace()),
 					zap.String("changefeedID", w.ChangefeedID.Name()),
 					zap.Int64("tableID", ddl.GetTableID()),
@@ -455,7 +455,7 @@ func (w *Writer) waitAsyncDDLDone(event *commonEvent.DDLEvent) {
 		// if the ddl is still running, we should wait for it.
 		err := w.checkAndWaitAsyncDDLDoneDownstream(blockedTable.SchemaName, blockedTable.TableName)
 		if err != nil {
-			log.Error("check previous asynchronous ddl failed",
+			log.Error("check previous asynchronous DDL failed",
 				zap.String("keyspace", w.ChangefeedID.Keyspace()),
 				zap.String("changefeedID", w.ChangefeedID.Name()),
 				zap.Error(err))
@@ -480,7 +480,7 @@ func (w *Writer) doQueryAsyncDDL(query string, args ...any) (bool, error) {
 	}
 	ret := rets[0]
 	jobID, jobType, schemaState, state, runningDDL := ret[0], ret[1], ret[2], ret[3], ret[4]
-	log.Info("async ddl is still running",
+	log.Info("async DDL is still running",
 		zap.String("keyspace", w.ChangefeedID.Keyspace()),
 		zap.String("changefeedID", w.ChangefeedID.Name()),
 		zap.Duration("checkDuration", time.Since(start)),
