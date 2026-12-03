@@ -324,10 +324,10 @@ func doMerge[T dispatcher.Dispatcher](t *MergeCheckTask, dispatcherMap *Dispatch
 		abortMerge(t, dispatcherMap, sinkType, reason)
 		return
 	}
-	// Invalidate scans that skipped this dispatcher while it was Preparing or
-	// MergeReady before the source dispatchers can disappear from the map.
+	// Publish the final progress bound before the source dispatchers can disappear
+	// from a scan that skipped this target while it was Preparing or MergeReady.
 	t.mergedDispatcher.SetComponentStatus(heartbeatpb.ComponentState_Initializing)
-	seq := dispatcherMap.AdvanceSeq()
+	seq := dispatcherMap.Activate(t.mergedDispatcher)
 	t.mergedDispatcher.SetSeq(seq)
 	appcontext.GetService[*eventcollector.EventCollector](appcontext.EventCollector).CommitAddDispatcher(t.mergedDispatcher, startTs)
 	t.manager.writePathMu.Unlock()

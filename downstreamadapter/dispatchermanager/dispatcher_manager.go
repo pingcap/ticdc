@@ -836,28 +836,17 @@ func (e *DispatcherManager) collectComponentStatusWhenChanged(ctx context.Contex
 	defer delay.Stop()
 	for {
 		statusMessage := make([]*heartbeatpb.TableSpanStatus, 0)
-		var seq, redoSeq uint64
 		select {
 		case <-ctx.Done():
 			return
 		case tableSpanStatus := <-e.sharedInfo.GetStatusesChan():
 			statusMessage = append(statusMessage, tableSpanStatus.TableSpanStatus)
-			if common.IsDefaultMode(tableSpanStatus.Mode) {
-				seq = tableSpanStatus.Seq
-			} else {
-				redoSeq = tableSpanStatus.Seq
-			}
 			delay.Reset(10 * time.Millisecond)
 		loop:
 			for {
 				select {
 				case tableSpanStatus := <-e.sharedInfo.GetStatusesChan():
 					statusMessage = append(statusMessage, tableSpanStatus.TableSpanStatus)
-					if common.IsDefaultMode(tableSpanStatus.Mode) {
-						seq = max(seq, tableSpanStatus.Seq)
-					} else {
-						redoSeq = max(redoSeq, tableSpanStatus.Seq)
-					}
 				case <-delay.C:
 					break loop
 				}
@@ -867,8 +856,8 @@ func (e *DispatcherManager) collectComponentStatusWhenChanged(ctx context.Contex
 			message.Statuses = statusMessage
 			// Read the aggregate after collecting statuses. Its generation must cover
 			// all new dispatchers before their Working statuses can finish operators.
-			message.Watermark = getStatusWatermark(&e.latestWatermark, e.dispatcherMap, seq)
-			message.RedoWatermark = getStatusWatermark(&e.latestRedoWatermark, e.redoDispatcherMap, redoSeq)
+			message.Watermark = getStatusWatermark(&e.latestWatermark, e.dispatcherMap)
+			message.RedoWatermark = getStatusWatermark(&e.latestRedoWatermark, e.redoDispatcherMap)
 			e.heartbeatRequestQueue.Enqueue(&HeartBeatRequestWithTargetID{TargetID: e.GetMaintainerID(), Request: &message})
 		}
 	}
@@ -897,6 +886,7 @@ func (e *DispatcherManager) aggregateDispatcherHeartbeats(needCompleteStatus boo
 	dispatcherCount := 0
 
 	if e.IsRedoReady() {
+		e.redoDispatcherMap.beginWatermarkScan(&e.latestRedoWatermark)
 		redoSeq := e.redoDispatcherMap.ForEach(func(id common.DispatcherID, dispatcherItem *dispatcher.RedoDispatcher) {
 			dispatcherCount++
 			status, cleanMap, watermark := getDispatcherStatus(id, dispatcherItem, needCompleteStatus)
@@ -911,12 +901,10 @@ func (e *DispatcherManager) aggregateDispatcherHeartbeats(needCompleteStatus boo
 			}
 		})
 		message.RedoWatermark.Seq = redoSeq
-		if redoSeq != e.redoDispatcherMap.GetSeq() {
-			message.RedoWatermark = getStatusWatermark(&e.latestRedoWatermark, e.redoDispatcherMap, 0)
-		}
-		e.latestRedoWatermark.Set(message.RedoWatermark)
+		message.RedoWatermark = e.redoDispatcherMap.finishWatermarkScan(&e.latestRedoWatermark, message.RedoWatermark)
 	}
 
+	e.dispatcherMap.beginWatermarkScan(&e.latestWatermark)
 	seq := e.dispatcherMap.ForEach(func(id common.DispatcherID, dispatcherItem *dispatcher.EventDispatcher) {
 		dispatcherCount++
 		status, cleanMap, watermark := getDispatcherStatus(id, dispatcherItem, needCompleteStatus)
@@ -932,12 +920,7 @@ func (e *DispatcherManager) aggregateDispatcherHeartbeats(needCompleteStatus boo
 	})
 
 	message.Watermark.Seq = seq
-	// A full scan can observe Working after capturing an older generation.
-	// Cover those statuses before they can release scheduling constraints.
-	if seq != e.dispatcherMap.GetSeq() {
-		message.Watermark = getStatusWatermark(&e.latestWatermark, e.dispatcherMap, 0)
-	}
-	e.latestWatermark.Set(message.Watermark)
+	message.Watermark = e.dispatcherMap.finishWatermarkScan(&e.latestWatermark, message.Watermark)
 
 	// if the event dispatcher manager is closing, we don't to remove the stopped dispatchers.
 	if !e.closing.Load() {
