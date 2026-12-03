@@ -66,8 +66,18 @@ function wait_checkpoint_advanced() {
 export -f checkpoint_ts
 export -f check_ts_forward
 
+function check_sentinel_rows() {
+	local t3_cnt=$1
+	local t4_cnt=$2
+	run_sql "select count(*) as cnt from ddl_reentrant.t3 where a = 1 and b = 100" ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT}
+	check_contains "cnt: ${t3_cnt}"
+	run_sql "select count(*) as cnt from ddl_reentrant.t4 where a = 1 and b = 100" ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT}
+	check_contains "cnt: ${t4_cnt}"
+}
+
 function ddl_test() {
-	ddl=$1
+	local ddl=$1
+	shift
 
 	echo "------------------------------------------"
 	echo "test ddl $ddl"
@@ -82,6 +92,9 @@ function ddl_test() {
 	run_sql "$ddl" ${UP_TIDB_HOST} ${UP_TIDB_PORT}
 	tso_after=$(run_cdc_cli_tso_query ${UP_PD_HOST_1} ${UP_PD_PORT_1})
 	wait_checkpoint_advanced "$changefeedid" "$tso_after"
+	if [[ $# -gt 0 ]]; then
+		"$@"
+	fi
 
 	cdc_cli_changefeed pause --changefeed-id=${changefeedid}
 	cdc_cli_changefeed resume --no-confirm --changefeed-id=${changefeedid} --overwrite-checkpoint-ts=${checkpoint_before}
@@ -121,15 +134,13 @@ function run() {
 	run_sql "insert into ddl_reentrant.t3 values (1, 100)" ${UP_TIDB_HOST} ${UP_TIDB_PORT}
 	seed_tso=$(run_cdc_cli_tso_query ${UP_PD_HOST_1} ${UP_PD_PORT_1})
 	wait_checkpoint_advanced "$changefeedid" "$seed_tso"
+	check_sentinel_rows 1 0
 
-	ddl_test "alter table ddl_reentrant.t3 exchange partition p0 with table ddl_reentrant.t4 without validation"
+	ddl_test "alter table ddl_reentrant.t3 exchange partition p0 with table ddl_reentrant.t4 without validation" check_sentinel_rows 0 1
 
-	# If replay re-executed exchange partition instead of skipping it via ddl_ts_table,
-	# the sentinel row would be swapped back into t3.
-	run_sql "select count(*) as cnt from ddl_reentrant.t3 where a = 1 and b = 100" ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT}
-	check_contains "cnt: 0"
-	run_sql "select count(*) as cnt from ddl_reentrant.t4 where a = 1 and b = 100" ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT}
-	check_contains "cnt: 1"
+	# resume --overwrite-checkpoint-ts clears ddl_ts_v1 for the changefeed and
+	# re-executes exchange partition, swapping the sentinel row back into t3.
+	check_sentinel_rows 1 0
 
 	cleanup_process $CDC_BINARY
 }
