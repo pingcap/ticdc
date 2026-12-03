@@ -86,6 +86,13 @@ type SchemaNotifier interface {
 	MarkProcessed(tables []event.SchemaTableName, timestamp uint64)
 }
 
+// Pauser is implemented by sources that can pause and resume reading
+// individual input streams to bound conductor memory.
+type Pauser interface {
+	Pause(ids []int32)
+	Resume(ids []int32)
+}
+
 // Kind identifies the upstream transport.
 type Kind string
 

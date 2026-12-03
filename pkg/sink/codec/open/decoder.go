@@ -558,9 +558,13 @@ func (b *decoder) assembleDMLEvent(key *messageKey, value *messageRow) *commonEv
 	result.CommitTs = key.Ts
 	result.Length++
 
-	chk := chunk.NewChunkFromPoolWithCapacity(tableInfo.GetFieldSlice(), chunk.InitialCapacity)
+	rowCap := 1
+	if len(value.Delete) == 0 && len(value.Update) != 0 && len(value.PreColumns) != 0 {
+		rowCap = 2
+	}
+	chk := chunk.NewChunkFromPoolWithCapacity(tableInfo.GetFieldSlice(), rowCap)
 	result.AddPostFlushFunc(func() {
-		chk.Destroy(chunk.InitialCapacity, tableInfo.GetFieldSlice())
+		chk.Destroy(rowCap, tableInfo.GetFieldSlice())
 	})
 	columns := tableInfo.GetColumns()
 	if len(value.Delete) != 0 {

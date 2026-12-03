@@ -335,9 +335,13 @@ func assembleEvent(
 	event.StartTs = uint64(commitTs)
 	event.CommitTs = uint64(commitTs)
 	event.PhysicalTableID = event.TableInfo.TableName.TableID
-	event.Rows = chunk.NewChunkFromPoolWithCapacity(event.TableInfo.GetFieldSlice(), chunk.InitialCapacity)
+	rowCap := 1
+	if !isDelete && (hasBefore || updateWithoutBefore) {
+		rowCap = 2
+	}
+	event.Rows = chunk.NewChunkFromPoolWithCapacity(event.TableInfo.GetFieldSlice(), rowCap)
 	event.AddPostFlushFunc(func() {
-		event.Rows.Destroy(chunk.InitialCapacity, event.TableInfo.GetFieldSlice())
+		event.Rows.Destroy(rowCap, event.TableInfo.GetFieldSlice())
 	})
 	event.Length++
 	if isDelete {

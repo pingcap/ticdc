@@ -329,9 +329,13 @@ func csvMsg2RowChangedEvent(csvConfig *common.Config, csvMsg *csvMessage, tableI
 		}
 	}
 
-	chk := chunk.NewChunkFromPoolWithCapacity(tableInfo.GetFieldSlice(), chunk.InitialCapacity)
+	rowCap := 1
+	if deleteData != nil {
+		rowCap = 2
+	}
+	chk := chunk.NewChunkFromPoolWithCapacity(tableInfo.GetFieldSlice(), rowCap)
 	e.AddPostFlushFunc(func() {
-		chk.Destroy(chunk.InitialCapacity, tableInfo.GetFieldSlice())
+		chk.Destroy(rowCap, tableInfo.GetFieldSlice())
 	})
 	if deleteData != nil {
 		// Handle-key changes are split upstream. Keep the keyed delete and

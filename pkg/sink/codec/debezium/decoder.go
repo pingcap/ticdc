@@ -192,8 +192,14 @@ func (d *decoder) assembleDMLEventFromPayload(
 		// message does not stop production consumption.
 		startTs = commitTs
 	}
+	before, ok1 := valuePayload["before"].(map[string]any)
+	after, ok2 := valuePayload["after"].(map[string]any)
+	rowCap := 1
+	if ok1 && ok2 {
+		rowCap = 2
+	}
 	event := &commonEvent.DMLEvent{
-		Rows:            chunk.NewChunkFromPoolWithCapacity(tableInfo.GetFieldSlice(), chunk.InitialCapacity),
+		Rows:            chunk.NewChunkFromPoolWithCapacity(tableInfo.GetFieldSlice(), rowCap),
 		StartTs:         startTs,
 		CommitTs:        commitTs,
 		TableInfo:       tableInfo,
@@ -201,19 +207,17 @@ func (d *decoder) assembleDMLEventFromPayload(
 		Length:          1,
 	}
 	event.AddPostFlushFunc(func() {
-		event.Rows.Destroy(chunk.InitialCapacity, tableInfo.GetFieldSlice())
+		event.Rows.Destroy(rowCap, tableInfo.GetFieldSlice())
 	})
 	columns := tableInfo.GetColumns()
 	binaryHandlingMode := d.config.DebeziumBinaryHandlingMode
 	if d.config.Protocol == config.ProtocolDebeziumAvro {
 		binaryHandlingMode = common.BinaryHandlingModeBase64
 	}
-	before, ok1 := valuePayload["before"].(map[string]any)
 	if ok1 {
 		data := assembleColumnData(before, columns, d.config.TimeZone, binaryHandlingMode)
 		common.AppendRow2Chunk(data, columns, event.Rows)
 	}
-	after, ok2 := valuePayload["after"].(map[string]any)
 	if ok2 {
 		data := assembleColumnData(after, columns, d.config.TimeZone, binaryHandlingMode)
 		common.AppendRow2Chunk(data, columns, event.Rows)

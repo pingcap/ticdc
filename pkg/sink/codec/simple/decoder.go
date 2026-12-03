@@ -543,9 +543,13 @@ func buildDMLEvent(msg *message, tableInfo *commonType.TableInfo, enableRowCheck
 		Length:          1,
 	}
 
-	chk := chunk.NewChunkFromPoolWithCapacity(tableInfo.GetFieldSlice(), chunk.InitialCapacity)
+	rowCap := 1
+	if msg.Type == DMLTypeUpdate {
+		rowCap = 2
+	}
+	chk := chunk.NewChunkFromPoolWithCapacity(tableInfo.GetFieldSlice(), rowCap)
 	result.AddPostFlushFunc(func() {
-		chk.Destroy(chunk.InitialCapacity, tableInfo.GetFieldSlice())
+		chk.Destroy(rowCap, tableInfo.GetFieldSlice())
 	})
 	columns := tableInfo.GetColumns()
 	switch msg.Type {

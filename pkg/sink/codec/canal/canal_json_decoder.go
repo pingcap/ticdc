@@ -326,9 +326,13 @@ func (d *decoder) canalJSONMessage2DMLEvent(
 	result.StartTs = msg.getCommitTs()
 	result.CommitTs = msg.getCommitTs()
 	result.PhysicalTableID = tableInfo.TableName.TableID
-	result.Rows = chunk.NewChunkFromPoolWithCapacity(tableInfo.GetFieldSlice(), chunk.InitialCapacity)
+	rowCap := 1
+	if msg.eventType() == canal.EventType_UPDATE {
+		rowCap = 2
+	}
+	result.Rows = chunk.NewChunkFromPoolWithCapacity(tableInfo.GetFieldSlice(), rowCap)
 	result.AddPostFlushFunc(func() {
-		result.Rows.Destroy(chunk.InitialCapacity, tableInfo.GetFieldSlice())
+		result.Rows.Destroy(rowCap, tableInfo.GetFieldSlice())
 	})
 	result.Length++
 

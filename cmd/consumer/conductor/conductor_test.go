@@ -472,8 +472,8 @@ func TestConductorEffectiveWatermarkPendingDecode(t *testing.T) {
 	q := c.pendingDML[t1Info.TableName.TableID]
 	require.NotNil(t, q)
 	require.Len(t, q.rows, 2)
-	require.Equal(t, uint64(200), q.rows[0].CommitTs)
-	q.rows[0].AddPostFlushFunc(record("t1:dml@200"))
+	require.Equal(t, uint64(200), q.rows[0].row.CommitTs)
+	q.rows[0].row.AddPostFlushFunc(record("t1:dml@200"))
 
 	require.NoError(t, c.flush(t.Context(), w))
 	require.NoError(t, w.Drain(t.Context()))
@@ -919,4 +919,138 @@ func TestConductorRunAdvancesCheckpointWhenAsyncWriterCompletesIdle(t *testing.T
 	require.ErrorIs(t, <-groupDone, context.Canceled)
 	group.Close()
 	require.Equal(t, uint64(100), w.Checkpoint())
+}
+
+type mockPauserReader struct {
+	*sourcemock.MockReader
+	*sourcemock.MockPauser
+}
+
+func newTestPauseDML(tableID int64, info *common.TableInfo, commitTs uint64) *event.DMLEvent {
+	dml := newInsertDML(info, commitTs, 1, 2)
+	dml.PhysicalTableID = tableID
+	return dml
+}
+
+func TestConductorPartitionPacingAndResumeOnDrain(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	mr := sourcemock.NewMockReader(ctrl)
+	mr.EXPECT().Partitions().Return(int32(3)).AnyTimes()
+	mp := sourcemock.NewMockPauser(ctrl)
+	gomock.InOrder(
+		mp.EXPECT().Pause([]int32{0}).Times(1),
+		mp.EXPECT().Resume([]int32{0}).Times(1),
+	)
+
+	c := New(mockPauserReader{MockReader: mr, MockPauser: mp}, codecCommon.NewTableInfoProvider(), nil)
+	c.partitionPauseBytes = 2000
+	c.partitionResumeBytes = 1000
+	w := startBlackholeWriter(t)
+	defer func() {
+		require.NoError(t, w.Drain(t.Context()))
+	}()
+
+	info := newTestTableInfo(1, "t1", 100, "id", "v")
+	// Queue a DDL at 150 so DMLs at 200 on partition 0 stay buffered behind it.
+	ddl := newTestAlterDDL(info, 150, "ALTER TABLE test.t1 ADD COLUMN c INT")
+	c.acceptEvent(ddl, &source.Payload{Partition: 0})
+
+	// Partition 2 is the lagging partition (resolved == 0 == minWatermark): high buffered bytes must NOT pause it.
+	for range 5 {
+		c.acceptEvent(newTestPauseDML(1, info, 110), &source.Payload{Partition: 2})
+	}
+	c.advanceWatermark(100, 1)
+	c.syncPartitionPacing()
+	require.False(t, c.pausedPartitions[2])
+	require.False(t, c.pausedPartitions[1])
+
+	// Partition 0 exceeds partitionPauseBytes and leads minWatermark (partition 2 at 0) -> pauses partition 0.
+	c.advanceWatermark(250, 0)
+	for range 5 {
+		c.acceptEvent(newTestPauseDML(1, info, 200), &source.Payload{Partition: 0})
+	}
+	require.GreaterOrEqual(t, c.partitionPendingBytes[0], c.partitionPauseBytes)
+	c.syncPartitionPacing()
+	require.True(t, c.pausedPartitions[0])
+	require.False(t, c.pausedPartitions[1])
+	require.False(t, c.pausedPartitions[2])
+	require.Equal(t, 1, c.pausedCount)
+
+	// Lagging partition catches up past 200 and buffered events flush -> partition 0 drains and resumes.
+	c.advanceWatermark(220, 1)
+	c.advanceWatermark(220, 2)
+	require.NoError(t, c.flush(t.Context(), w))
+	c.syncPartitionPacing()
+	require.LessOrEqual(t, c.partitionPendingBytes[0], c.partitionResumeBytes)
+	require.False(t, c.pausedPartitions[0])
+	require.Zero(t, c.pausedCount)
+}
+
+func TestConductorPartitionResumesWhenMinWatermarkCatchesUp(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	mr := sourcemock.NewMockReader(ctrl)
+	mr.EXPECT().Partitions().Return(int32(2)).AnyTimes()
+	mp := sourcemock.NewMockPauser(ctrl)
+	gomock.InOrder(
+		mp.EXPECT().Pause([]int32{0}).Times(1),
+		mp.EXPECT().Resume([]int32{0}).Times(1),
+	)
+
+	c := New(mockPauserReader{MockReader: mr, MockPauser: mp}, codecCommon.NewTableInfoProvider(), nil)
+	c.partitionPauseBytes = 2000
+	c.partitionResumeBytes = 1000
+
+	info := newTestTableInfo(1, "t1", 100, "id", "v")
+	c.advanceWatermark(100, 1)
+	c.advanceWatermark(200, 0)
+	for range 5 {
+		c.acceptEvent(newTestPauseDML(1, info, 200), &source.Payload{Partition: 0})
+	}
+	c.syncPartitionPacing()
+	require.True(t, c.pausedPartitions[0])
+
+	// Partition 1 catches up to 200 without draining partition 0; minWatermark == 200 forces resume.
+	c.advanceWatermark(200, 1)
+	require.Greater(t, c.partitionPendingBytes[0], c.partitionResumeBytes)
+	c.syncPartitionPacing()
+	require.False(t, c.pausedPartitions[0])
+	require.Zero(t, c.pausedCount)
+}
+
+func TestConductorPartitionResumesBehindMinWaitingTs(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	mr := sourcemock.NewMockReader(ctrl)
+	mr.EXPECT().Partitions().Return(int32(3)).AnyTimes()
+	mp := sourcemock.NewMockPauser(ctrl)
+	gomock.InOrder(
+		mp.EXPECT().Pause([]int32{0}).Times(1),
+		mp.EXPECT().Resume([]int32{0}).Times(1),
+	)
+
+	c := New(mockPauserReader{MockReader: mr, MockPauser: mp}, codecCommon.NewTableInfoProvider(), nil)
+	c.partitionPauseBytes = 2000
+	c.partitionResumeBytes = 1000
+
+	info := newTestTableInfo(1, "t1", 100, "id", "v")
+	c.advanceWatermark(10, 2)
+	c.advanceWatermark(100, 1)
+	c.advanceWatermark(150, 0)
+	for range 5 {
+		c.acceptEvent(newTestPauseDML(1, info, 140), &source.Payload{Partition: 0})
+	}
+	c.syncPartitionPacing()
+	require.True(t, c.pausedPartitions[0])
+
+	// A Simple DML waiting for schema at CommitTs=200 arrives on partition 1;
+	// partition 0 is only at 150 (< 200) and may hold that schema DDL, so it resumes.
+	c.acceptPending([]*simple.PendingMessage{{
+		Schema:        "test",
+		Table:         "t2",
+		SchemaVersion: 200,
+		CommitTs:      200,
+	}}, &source.Payload{Partition: 1, Offset: 1}, 512)
+	require.Equal(t, uint64(200), c.minWaitingTs)
+	c.syncPartitionPacing()
+	require.False(t, c.pausedPartitions[0])
+	require.Zero(t, c.pausedCount)
 }
