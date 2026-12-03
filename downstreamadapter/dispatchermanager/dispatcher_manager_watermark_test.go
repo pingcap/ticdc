@@ -50,12 +50,12 @@ func addWatermarkTestDispatcher(manager *DispatcherManager, mode int64, span *he
 	if common.IsRedoMode(mode) {
 		rd := dispatcher.NewRedoDispatcher(id, span, startTs, 0, manager.redoSchemaIDToDispatchers,
 			false, false, 0, 0, manager.sink, manager.sharedInfo)
-		rd.SetSeq(manager.redoDispatcherMap.Set(id, rd))
+		manager.redoDispatcherMap.Set(id, rd)
 		d = rd
 	} else {
 		ed := dispatcher.NewEventDispatcher(id, span, startTs, 0, manager.schemaIDToDispatchers,
 			false, false, 0, manager.sink, manager.sharedInfo, false, nil)
-		ed.SetSeq(manager.dispatcherMap.Set(id, ed))
+		manager.dispatcherMap.Set(id, ed)
 		d = ed
 	}
 	d.SetComponentStatus(heartbeatpb.ComponentState_Working)

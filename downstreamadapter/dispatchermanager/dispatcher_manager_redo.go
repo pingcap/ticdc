@@ -223,8 +223,7 @@ func (e *DispatcherManager) newRedoDispatchers(infos map[common.DispatcherID]dis
 			return newWritePathClosedError()
 		}
 		// Register progress and its generation before event delivery can report Working.
-		redoSeq := e.redoDispatcherMap.Set(rd.GetId(), rd)
-		rd.SetSeq(redoSeq)
+		e.redoDispatcherMap.Set(rd.GetId(), rd)
 		if rd.IsTableTriggerDispatcher() {
 			e.SetTableTriggerRedoDispatcher(rd)
 		} else {

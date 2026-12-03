@@ -212,8 +212,7 @@ func registerMergeDispatcher[T dispatcher.Dispatcher](changefeedID common.Change
 	memQuota uint64,
 ) {
 	mergedDispatcher.SetComponentStatus(heartbeatpb.ComponentState_Preparing)
-	seq := dispatcherMap.Set(mergedDispatcherID, mergedDispatcher)
-	mergedDispatcher.SetSeq(seq)
+	dispatcherMap.Set(mergedDispatcherID, mergedDispatcher)
 	schemaIDToDispatchers.Set(mergedDispatcher.GetSchemaID(), mergedDispatcherID)
 	metricDispatcherCount.Inc()
 
