@@ -26,7 +26,6 @@ import (
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/collate"
-	"go.uber.org/zap"
 )
 
 var conflictCollators map[string]collate.Collator
@@ -111,7 +110,6 @@ func genRowKeys(row commonEvent.RowChange, tableInfo *common.TableInfo, dispatch
 	if len(keys) == 0 {
 		// use dispatcherID as key if no key generated (no PK/UK),
 		// no concurrence for rows in the same dispatcher.
-		log.Debug("use dispatcherID as the key", zap.Any("dispatcherID", dispatcherID))
 		tableKey := make([]byte, 8)
 		binary.BigEndian.PutUint64(tableKey, uint64(dispatcherID.GetLow()))
 		keys = [][]byte{tableKey}

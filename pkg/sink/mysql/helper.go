@@ -399,7 +399,13 @@ func CreateMysqlDBConn(dsnStr string) (*sql.DB, error) {
 	if err != nil {
 		// close db to recycle resources
 		if closeErr := db.Close(); closeErr != nil {
-			log.Warn("close db failed", zap.Error(err))
+			addr := ""
+			if parsedDSN, parseErr := dmysql.ParseDSN(dsnStr); parseErr == nil {
+				addr = parsedDSN.Addr
+			}
+			log.Warn("close mysql connection pool failed",
+				zap.String("addr", addr),
+				zap.Error(closeErr))
 		}
 		return nil, errors.ErrMySQLConnectionError.Wrap(err).GenWithStack("fail to open MySQL connection")
 	}
@@ -445,8 +451,6 @@ func shouldFormatVectorType(cfg *Config) bool {
 func getCheckRunningAddIndexSQL(cfg *Config) string {
 	ver := semver.New(defaultRunningAddIndexNewSQLVersion)
 	if cfg.ServerInfo.ServerVersion.LessThan(*ver) {
-		log.Info("it will check running AddIndex SQL with old version",
-			zap.String("version", cfg.ServerInfo.ServerVersion.String()))
 		return checkRunningAddIndexSQLForOldVersion
 	}
 	return checkRunningAddIndexSQL
@@ -501,22 +505,25 @@ func queryMaxAllowedPacket(ctx context.Context, db *sql.DB) (int64, error) {
 	return maxAllowedPacket.Int64, nil
 }
 
-func getDDLCreateTime(ctx context.Context, db *sql.DB) string {
+func getDDLCreateTime(ctx context.Context, db *sql.DB) (string, error) {
 	ddlCreateTime := "" // default when scan failed
 	row, err := db.QueryContext(ctx, "BEGIN; SET @ticdc_ts := TIDB_PARSE_TSO(@@tidb_current_ts); ROLLBACK; SELECT @ticdc_ts; SET @ticdc_ts=NULL;")
 	if err != nil {
-		return ddlCreateTime
-	}
-	for row.Next() {
-		err = row.Scan(&ddlCreateTime)
-		if err != nil {
-			log.Warn("getting ddlCreateTime failed", zap.Error(err))
-		}
+		return "", err
 	}
 	//nolint:sqlclosecheck
-	_ = row.Close()
-	_ = row.Err()
-	return ddlCreateTime
+	defer func() {
+		_ = row.Close()
+	}()
+	for row.Next() {
+		if err := row.Scan(&ddlCreateTime); err != nil {
+			return "", err
+		}
+	}
+	if err := row.Err(); err != nil {
+		return "", err
+	}
+	return ddlCreateTime, nil
 }
 
 // getDDLStateFromTiDB retrieves the ddl job status of the ddl query from downstream tidb based on the ddl query and the approximate ddl create time.
@@ -531,7 +538,6 @@ func getDDLStateFromTiDB(ctx context.Context, db *sql.DB, ddl string, createTime
 		}
 		jobsResults, err = export.GetSpecifiedColumnValuesAndClose(jobsRows, "QUERY", "STATE", "JOB_ID", "JOB_TYPE", "SCHEMA_STATE")
 		if err != nil {
-			log.Warn("get jobs results failed", zap.Error(err))
 			return err
 		}
 		return nil

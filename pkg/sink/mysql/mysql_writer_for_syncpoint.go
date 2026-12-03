@@ -49,6 +49,7 @@ func (w *Writer) SendSyncPointEvent(event *commonEvent.SyncPointEvent) error {
 	if err != nil {
 		return cerror.WrapError(cerror.ErrMySQLTxnError, errors.WithMessage(err, "sync table: begin Tx fail;"))
 	}
+	commitTs := event.GetCommitTs()
 	row := tx.QueryRow("select @@tidb_current_ts")
 	var secondaryTs string
 	err = row.Scan(&secondaryTs)
@@ -56,18 +57,18 @@ func (w *Writer) SendSyncPointEvent(event *commonEvent.SyncPointEvent) error {
 		log.Error("get tidb_current_ts for syncpoint failed",
 			zap.String("keyspace", w.ChangefeedID.Keyspace()),
 			zap.String("changefeedID", w.ChangefeedID.Name()),
+			zap.Uint64("commitTs", commitTs),
 			zap.Error(err))
 		err2 := tx.Rollback()
 		if err2 != nil {
 			log.Warn("rollback syncpoint txn failed",
 				zap.String("keyspace", w.ChangefeedID.Keyspace()),
 				zap.String("changefeedID", w.ChangefeedID.Name()),
+				zap.Uint64("commitTs", commitTs),
 				zap.Error(err2))
 		}
 		return cerror.WrapError(cerror.ErrMySQLTxnError, errors.WithMessage(err, "failed to write syncpoint table; Failed to get tidb_current_ts;"))
 	}
-
-	commitTs := event.GetCommitTs()
 
 	// insert ts map
 	var builder strings.Builder
@@ -91,12 +92,15 @@ func (w *Writer) SendSyncPointEvent(event *commonEvent.SyncPointEvent) error {
 		log.Error("write syncpoint table failed",
 			zap.String("keyspace", w.ChangefeedID.Keyspace()),
 			zap.String("changefeedID", w.ChangefeedID.Name()),
+			zap.Uint64("commitTs", commitTs),
+			zap.String("secondaryTs", secondaryTs),
 			zap.Error(err))
 		err2 := tx.Rollback()
 		if err2 != nil {
 			log.Warn("rollback syncpoint txn failed",
 				zap.String("keyspace", w.ChangefeedID.Keyspace()),
 				zap.String("changefeedID", w.ChangefeedID.Name()),
+				zap.Uint64("commitTs", commitTs),
 				zap.Error(err2))
 		}
 		return cerror.WrapError(cerror.ErrMySQLTxnError, errors.WithMessage(err, fmt.Sprintf("failed to write syncpoint table; Exec Failed; Query is %s", query)))
@@ -112,6 +116,8 @@ func (w *Writer) SendSyncPointEvent(event *commonEvent.SyncPointEvent) error {
 			log.Warn("set global external ts failed, ignore this error",
 				zap.String("keyspace", w.ChangefeedID.Keyspace()),
 				zap.String("changefeedID", w.ChangefeedID.Name()),
+				zap.Uint64("commitTs", commitTs),
+				zap.String("secondaryTs", secondaryTs),
 				zap.Error(err))
 		} else {
 			err2 := tx.Rollback()
@@ -119,6 +125,7 @@ func (w *Writer) SendSyncPointEvent(event *commonEvent.SyncPointEvent) error {
 				log.Warn("rollback syncpoint txn failed",
 					zap.String("keyspace", w.ChangefeedID.Keyspace()),
 					zap.String("changefeedID", w.ChangefeedID.Name()),
+					zap.Uint64("commitTs", commitTs),
 					zap.Error(err2))
 			}
 			return cerror.WrapError(cerror.ErrMySQLTxnError, errors.WithMessage(err, fmt.Sprintf("failed to write syncpoint table; Exec Failed; Query is %s", query)))
@@ -148,6 +155,7 @@ func (w *Writer) SendSyncPointEvent(event *commonEvent.SyncPointEvent) error {
 			log.Error("clean syncpoint table failed",
 				zap.String("keyspace", w.ChangefeedID.Keyspace()),
 				zap.String("changefeedID", w.ChangefeedID.Name()),
+				zap.Uint64("commitTs", commitTs),
 				zap.Error(err),
 				zap.String("query", query))
 		} else {

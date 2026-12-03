@@ -308,19 +308,19 @@ func (c *Config) Apply(
 	}
 
 	query := sinkURI.Query()
-	if err = getWorkerCount(query, &c.WorkerCount, &c.workerCountSpecified); err != nil {
+	if err = getWorkerCount(changefeedID, query, &c.WorkerCount, &c.workerCountSpecified); err != nil {
 		return err
 	}
-	if err = getMaxTxnRow(query, &c.MaxTxnRow); err != nil {
+	if err = getMaxTxnRow(changefeedID, query, &c.MaxTxnRow); err != nil {
 		return err
 	}
-	if err = getMaxMultiUpdateRowCount(query, &c.MaxMultiUpdateRowCount); err != nil {
+	if err = getMaxMultiUpdateRowCount(changefeedID, query, &c.MaxMultiUpdateRowCount); err != nil {
 		return err
 	}
-	if err = getMaxMultiUpdateRowSize(query, &c.MaxMultiUpdateRowSize); err != nil {
+	if err = getMaxMultiUpdateRowSize(changefeedID, query, &c.MaxMultiUpdateRowSize); err != nil {
 		return err
 	}
-	if err = getTiDBTxnMode(query, &c.TidbTxnMode, &c.tidbTxnModeSpecified); err != nil {
+	if err = getTiDBTxnMode(changefeedID, query, &c.TidbTxnMode, &c.tidbTxnModeSpecified); err != nil {
 		return err
 	}
 	if err = c.getSSLCA(query, changefeedID, &c.TLS); err != nil {
@@ -585,7 +585,9 @@ func configureControlDBConn(db *sql.DB) {
 	})
 }
 
-func getWorkerCount(values url.Values, workerCount *int, workerCountSpecified *bool) error {
+func getWorkerCount(
+	changefeedID common.ChangeFeedID, values url.Values, workerCount *int, workerCountSpecified *bool,
+) error {
 	s := values.Get("worker-count")
 	if len(s) == 0 {
 		return nil
@@ -601,6 +603,8 @@ func getWorkerCount(values url.Values, workerCount *int, workerCountSpecified *b
 	}
 	if c > maxWorkerCount {
 		log.Warn("worker-count too large",
+			zap.String("keyspace", changefeedID.Keyspace()),
+			zap.String("changefeedID", changefeedID.Name()),
 			zap.Int("original", c), zap.Int("override", maxWorkerCount))
 		c = maxWorkerCount
 	}
@@ -610,7 +614,7 @@ func getWorkerCount(values url.Values, workerCount *int, workerCountSpecified *b
 	return nil
 }
 
-func getMaxTxnRow(values url.Values, maxTxnRow *int) error {
+func getMaxTxnRow(changefeedID common.ChangeFeedID, values url.Values, maxTxnRow *int) error {
 	s := values.Get("max-txn-row")
 	if len(s) == 0 {
 		return nil
@@ -626,6 +630,8 @@ func getMaxTxnRow(values url.Values, maxTxnRow *int) error {
 	}
 	if c > maxMaxTxnRow {
 		log.Warn("max-txn-row too large",
+			zap.String("keyspace", changefeedID.Keyspace()),
+			zap.String("changefeedID", changefeedID.Name()),
 			zap.Int("original", c), zap.Int("override", maxMaxTxnRow))
 		c = maxMaxTxnRow
 	}
@@ -633,7 +639,9 @@ func getMaxTxnRow(values url.Values, maxTxnRow *int) error {
 	return nil
 }
 
-func getMaxMultiUpdateRowCount(values url.Values, maxMultiUpdateRow *int) error {
+func getMaxMultiUpdateRowCount(
+	changefeedID common.ChangeFeedID, values url.Values, maxMultiUpdateRow *int,
+) error {
 	s := values.Get("max-multi-update-row")
 	if len(s) == 0 {
 		return nil
@@ -649,6 +657,8 @@ func getMaxMultiUpdateRowCount(values url.Values, maxMultiUpdateRow *int) error 
 	}
 	if c > maxMaxMultiUpdateRowCount {
 		log.Warn("max-multi-update-row too large",
+			zap.String("keyspace", changefeedID.Keyspace()),
+			zap.String("changefeedID", changefeedID.Name()),
 			zap.Int("original", c), zap.Int("override", maxMaxMultiUpdateRowCount))
 		c = maxMaxMultiUpdateRowCount
 	}
@@ -656,7 +666,9 @@ func getMaxMultiUpdateRowCount(values url.Values, maxMultiUpdateRow *int) error 
 	return nil
 }
 
-func getMaxMultiUpdateRowSize(values url.Values, maxMultiUpdateRowSize *int) error {
+func getMaxMultiUpdateRowSize(
+	changefeedID common.ChangeFeedID, values url.Values, maxMultiUpdateRowSize *int,
+) error {
 	s := values.Get("max-multi-update-row-size")
 	if len(s) == 0 {
 		return nil
@@ -673,6 +685,8 @@ func getMaxMultiUpdateRowSize(values url.Values, maxMultiUpdateRowSize *int) err
 	}
 	if c > maxMaxMultiUpdateRowSize {
 		log.Warn("max-multi-update-row-size too large",
+			zap.String("keyspace", changefeedID.Keyspace()),
+			zap.String("changefeedID", changefeedID.Name()),
 			zap.Int("original", c), zap.Int("override", maxMaxMultiUpdateRowSize))
 		c = maxMaxMultiUpdateRowSize
 	}
@@ -680,7 +694,9 @@ func getMaxMultiUpdateRowSize(values url.Values, maxMultiUpdateRowSize *int) err
 	return nil
 }
 
-func getTiDBTxnMode(values url.Values, mode *string, modeSpecified *bool) error {
+func getTiDBTxnMode(
+	changefeedID common.ChangeFeedID, values url.Values, mode *string, modeSpecified *bool,
+) error {
 	s := values.Get("tidb-txn-mode")
 	if len(s) == 0 {
 		return nil
@@ -690,6 +706,8 @@ func getTiDBTxnMode(values url.Values, mode *string, modeSpecified *bool) error 
 		*mode = s
 	} else {
 		log.Warn("invalid tidb-txn-mode, should be pessimistic or optimistic",
+			zap.String("keyspace", changefeedID.Keyspace()),
+			zap.String("changefeedID", changefeedID.Name()),
 			zap.String("default", defaultTiDBTxnMode))
 	}
 	return nil

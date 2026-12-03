@@ -140,6 +140,8 @@ func (w *Writer) SendDDLTsPre(event commonEvent.BlockEvent) error {
 			log.Error("write DDL ts table failed",
 				zap.String("keyspace", w.ChangefeedID.Keyspace()),
 				zap.String("changefeedID", w.ChangefeedID.Name()),
+				zap.Uint64("commitTs", event.GetCommitTs()),
+				zap.Int("tableCount", len(tableIds)),
 				zap.Error(err))
 			err2 := tx.Rollback()
 			if err2 != nil {
@@ -151,11 +153,16 @@ func (w *Writer) SendDDLTsPre(event commonEvent.BlockEvent) error {
 			return errors.WrapError(errors.ErrMySQLTxnError, errors.WithMessage(err, "failed to write ddl ts table; Exec Failed"))
 		}
 	} else {
-		log.Error("table ids is empty when writing DDL ts table",
+		ddlQuery := ""
+		if ddl, ok := event.(*commonEvent.DDLEvent); ok {
+			ddlQuery = ddl.GetDDLQuery()
+		}
+		log.Warn("table ids is empty when writing DDL ts table",
 			zap.String("keyspace", w.ChangefeedID.Keyspace()),
 			zap.String("changefeedID", w.ChangefeedID.Name()),
 			zap.Int("eventType", event.GetType()),
-			zap.Uint64("commitTs", event.GetCommitTs()))
+			zap.Uint64("commitTs", event.GetCommitTs()),
+			zap.String("ddlQuery", ddlQuery))
 	}
 
 	err = tx.Commit()
@@ -234,6 +241,8 @@ func (w *Writer) SendDDLTs(event commonEvent.BlockEvent) error {
 			log.Error("write DDL ts table failed",
 				zap.String("keyspace", w.ChangefeedID.Keyspace()),
 				zap.String("changefeedID", w.ChangefeedID.Name()),
+				zap.Uint64("commitTs", event.GetCommitTs()),
+				zap.Int("tableCount", len(tableIds)),
 				zap.Error(err))
 			err2 := tx.Rollback()
 			if err2 != nil {
@@ -245,11 +254,16 @@ func (w *Writer) SendDDLTs(event commonEvent.BlockEvent) error {
 			return errors.WrapError(errors.ErrMySQLTxnError, errors.WithMessage(err, "failed to write ddl ts table; Exec Failed"))
 		}
 	} else {
-		log.Error("table ids is empty when writing DDL ts table",
+		ddlQuery := ""
+		if ddl, ok := event.(*commonEvent.DDLEvent); ok {
+			ddlQuery = ddl.GetDDLQuery()
+		}
+		log.Warn("table ids is empty when writing DDL ts table",
 			zap.String("keyspace", w.ChangefeedID.Keyspace()),
 			zap.String("changefeedID", w.ChangefeedID.Name()),
 			zap.Int("eventType", event.GetType()),
-			zap.Uint64("commitTs", event.GetCommitTs()))
+			zap.Uint64("commitTs", event.GetCommitTs()),
+			zap.String("ddlQuery", ddlQuery))
 	}
 
 	if len(dropTableIds) > 0 {
@@ -259,6 +273,8 @@ func (w *Writer) SendDDLTs(event commonEvent.BlockEvent) error {
 				log.Error("delete DDL ts item failed",
 					zap.String("keyspace", w.ChangefeedID.Keyspace()),
 					zap.String("changefeedID", w.ChangefeedID.Name()),
+					zap.Uint64("commitTs", event.GetCommitTs()),
+					zap.Int("dropTableCount", len(dropTableIds)),
 					zap.Error(err))
 				err2 := tx.Rollback()
 				if err2 != nil {

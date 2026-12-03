@@ -92,7 +92,16 @@ func (w *Writer) execDDL(event *commonEvent.DDLEvent) error {
 	}
 	// Convert vector type to string type for unsupport database
 	if w.cfg.HasVectorType {
-		if newQuery := formatQuery(event.Query); newQuery != event.Query {
+		newQuery, err := formatQuery(event.Query)
+		if err != nil {
+			log.Error("format DDL query failed",
+				zap.String("keyspace", w.ChangefeedID.Keyspace()),
+				zap.String("changefeedID", w.ChangefeedID.Name()),
+				zap.String("ddlQuery", event.Query),
+				zap.Error(err))
+			return err
+		}
+		if newQuery != event.Query {
 			log.Info("format DDL query",
 				zap.String("keyspace", w.ChangefeedID.Keyspace()),
 				zap.String("changefeedID", w.ChangefeedID.Name()),
@@ -144,9 +153,10 @@ func (w *Writer) execDDL(event *commonEvent.DDLEvent) error {
 		_, err = tx.ExecContext(ctx, "USE "+common.QuoteName(event.GetTargetSchemaName())+";")
 		if err != nil {
 			if rbErr := tx.Rollback(); rbErr != nil {
-				log.Error("rollback failed",
+				log.Error("rollback DDL txn failed",
 					zap.String("keyspace", w.ChangefeedID.Keyspace()),
 					zap.String("changefeedID", w.ChangefeedID.Name()),
+					zap.String("ddlQuery", query),
 					zap.Error(rbErr))
 			}
 			return err
@@ -158,12 +168,13 @@ func (w *Writer) execDDL(event *commonEvent.DDLEvent) error {
 		log.Error("reset session timestamp failed before DDL execution",
 			zap.String("keyspace", w.ChangefeedID.Keyspace()),
 			zap.String("changefeedID", w.ChangefeedID.Name()),
-			zap.String("ddlQuery", event.GetDDLQuery()),
+			zap.String("ddlQuery", query),
 			zap.Error(err))
 		if rbErr := tx.Rollback(); rbErr != nil {
-			log.Error("rollback failed",
+			log.Error("rollback DDL txn failed",
 				zap.String("keyspace", w.ChangefeedID.Keyspace()),
 				zap.String("changefeedID", w.ChangefeedID.Name()),
+				zap.String("ddlQuery", query),
 				zap.Error(rbErr))
 		}
 		return err
@@ -183,7 +194,7 @@ func (w *Writer) execDDL(event *commonEvent.DDLEvent) error {
 		log.Warn("skip setting session timestamp due to failpoint",
 			zap.String("keyspace", w.ChangefeedID.Keyspace()),
 			zap.String("changefeedID", w.ChangefeedID.Name()),
-			zap.String("ddlQuery", event.GetDDLQuery()))
+			zap.String("ddlQuery", query))
 	}
 	if useSessionTimestamp && !skipSetTimestamp {
 		// set the session timestamp to match upstream DDL execution time
@@ -192,12 +203,13 @@ func (w *Writer) execDDL(event *commonEvent.DDLEvent) error {
 				zap.String("keyspace", w.ChangefeedID.Keyspace()),
 				zap.String("changefeedID", w.ChangefeedID.Name()),
 				zap.Float64("timestamp", ddlTimestamp),
-				zap.String("ddlQuery", event.GetDDLQuery()),
+				zap.String("ddlQuery", query),
 				zap.Error(err))
 			if rbErr := tx.Rollback(); rbErr != nil {
-				log.Error("rollback failed",
+				log.Error("rollback DDL txn failed",
 					zap.String("keyspace", w.ChangefeedID.Keyspace()),
 					zap.String("changefeedID", w.ChangefeedID.Name()),
+					zap.String("ddlQuery", query),
 					zap.Error(rbErr))
 			}
 			return err
@@ -216,11 +228,12 @@ func (w *Writer) execDDL(event *commonEvent.DDLEvent) error {
 				log.Warn("reset session timestamp failed after DDL execution failure",
 					zap.String("keyspace", w.ChangefeedID.Keyspace()),
 					zap.String("changefeedID", w.ChangefeedID.Name()),
+					zap.String("ddlQuery", query),
 					zap.Error(tsErr))
 			}
 		}
 		if rbErr := tx.Rollback(); rbErr != nil {
-			log.Error("rollback failed",
+			log.Error("rollback DDL txn failed",
 				zap.String("keyspace", w.ChangefeedID.Keyspace()),
 				zap.String("changefeedID", w.ChangefeedID.Name()),
 				zap.String("ddlQuery", query),
@@ -240,9 +253,10 @@ func (w *Writer) execDDL(event *commonEvent.DDLEvent) error {
 			log.Error("reset session timestamp failed after DDL execution",
 				zap.String("keyspace", w.ChangefeedID.Keyspace()),
 				zap.String("changefeedID", w.ChangefeedID.Name()),
+				zap.String("ddlQuery", query),
 				zap.Error(err))
 			if rbErr := tx.Rollback(); rbErr != nil {
-				log.Error("rollback failed",
+				log.Error("rollback DDL txn failed",
 					zap.String("keyspace", w.ChangefeedID.Keyspace()),
 					zap.String("changefeedID", w.ChangefeedID.Name()),
 					zap.String("ddlQuery", query),
@@ -290,7 +304,16 @@ func (w *Writer) execDDLWithMaxRetries(event *commonEvent.DDLEvent) error {
 		return nil
 	}
 
-	ddlCreateTime := getDDLCreateTime(w.ctx, w.db)
+	ddlCreateTime, err := getDDLCreateTime(w.ctx, w.db)
+	if err != nil {
+		log.Warn("get DDL create time failed, async DDL wait disabled for this DDL",
+			zap.String("keyspace", w.ChangefeedID.Keyspace()),
+			zap.String("changefeedID", w.ChangefeedID.Name()),
+			zap.Int64("tableID", event.GetTableID()),
+			zap.Uint64("commitTs", event.GetCommitTs()),
+			zap.String("ddlQuery", event.GetDDLQuery()),
+			zap.Error(err))
+	}
 	return retry.Do(w.ctx, func() error {
 		err := w.statistics.RecordDDLExecution(event.GetDDLType().String(), func() error {
 			return w.execDDL(event)
@@ -394,10 +417,19 @@ func (w *Writer) waitDDLDone(ctx context.Context, ddl *commonEvent.DDLEvent, ddl
 
 		state, err := getDDLStateFromTiDB(ctx, w.db, query, ddlCreateTime)
 		if err != nil {
-			log.Error("error when getting DDL state from TiDB",
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			log.Error("get DDL state from TiDB failed",
 				zap.String("keyspace", w.ChangefeedID.Keyspace()),
 				zap.String("changefeedID", w.ChangefeedID.Name()),
+				zap.Int64("tableID", ddl.GetTableID()),
+				zap.Uint64("startTs", ddl.GetStartTs()),
+				zap.Uint64("commitTs", ddl.GetCommitTs()),
+				zap.String("ddlQuery", query),
+				zap.String("ddlCreateTime", ddlCreateTime),
 				zap.Error(err))
+			return errors.WrapError(errors.ErrDDLStateNotFound, err, state.String())
 		}
 		switch state {
 		case timodel.JobStateDone, timodel.JobStateSynced:
@@ -458,15 +490,17 @@ func (w *Writer) waitAsyncDDLDone(event *commonEvent.DDLEvent) {
 			log.Error("check previous asynchronous DDL failed",
 				zap.String("keyspace", w.ChangefeedID.Keyspace()),
 				zap.String("changefeedID", w.ChangefeedID.Name()),
+				zap.String("schemaName", blockedTable.SchemaName),
+				zap.String("tableName", blockedTable.TableName),
+				zap.String("ddlQuery", event.GetDDLQuery()),
 				zap.Error(err))
 		}
 	}
 }
 
 // true means the async ddl is still running, false means the async ddl is done.
-func (w *Writer) doQueryAsyncDDL(query string, args ...any) (bool, error) {
-	start := time.Now()
-	rows, err := w.db.QueryContext(w.ctx, query, args...)
+func (w *Writer) doQueryAsyncDDL(query, schemaName, tableName string, shouldLog bool) (bool, error) {
+	rows, err := w.db.QueryContext(w.ctx, query, schemaName, tableName)
 	if err != nil {
 		return false, errors.WrapError(errors.ErrMySQLTxnError, errors.WithMessage(err, fmt.Sprintf("failed to query ddl jobs table; Query is %s", query)))
 	}
@@ -478,18 +512,20 @@ func (w *Writer) doQueryAsyncDDL(query string, args ...any) (bool, error) {
 	if len(rets) == 0 {
 		return false, nil
 	}
-	ret := rets[0]
-	jobID, jobType, schemaState, state, runningDDL := ret[0], ret[1], ret[2], ret[3], ret[4]
-	log.Info("async DDL is still running",
-		zap.String("keyspace", w.ChangefeedID.Keyspace()),
-		zap.String("changefeedID", w.ChangefeedID.Name()),
-		zap.Duration("checkDuration", time.Since(start)),
-		zap.String("runningDDL", runningDDL),
-		zap.String("query", query),
-		zap.Any("jobID", jobID),
-		zap.String("jobType", jobType),
-		zap.String("schemaState", schemaState),
-		zap.String("state", state))
+	if shouldLog {
+		ret := rets[0]
+		jobID, jobType, schemaState, state, runningDDL := ret[0], ret[1], ret[2], ret[3], ret[4]
+		log.Info("async DDL is still running",
+			zap.String("keyspace", w.ChangefeedID.Keyspace()),
+			zap.String("changefeedID", w.ChangefeedID.Name()),
+			zap.String("schemaName", schemaName),
+			zap.String("tableName", tableName),
+			zap.String("jobID", jobID),
+			zap.String("jobType", jobType),
+			zap.String("schemaState", schemaState),
+			zap.String("state", state),
+			zap.String("ddlQuery", runningDDL))
+	}
 
 	return true, nil
 }
@@ -498,7 +534,7 @@ func (w *Writer) doQueryAsyncDDL(query string, args ...any) (bool, error) {
 // if the ddl is still running, we should wait for it.
 func (w *Writer) checkAndWaitAsyncDDLDoneDownstream(schemaName, tableName string) error {
 	checkSQL := getCheckRunningAddIndexSQL(w.cfg)
-	running, err := w.doQueryAsyncDDL(checkSQL, schemaName, tableName)
+	running, err := w.doQueryAsyncDDL(checkSQL, schemaName, tableName, true)
 	if err != nil {
 		return err
 	}
@@ -506,6 +542,7 @@ func (w *Writer) checkAndWaitAsyncDDLDoneDownstream(schemaName, tableName string
 		return nil
 	}
 
+	lastLogTime := time.Now()
 	ticker := time.NewTicker(w.ddlPollInterval)
 	defer ticker.Stop()
 
@@ -514,12 +551,16 @@ func (w *Writer) checkAndWaitAsyncDDLDoneDownstream(schemaName, tableName string
 		case <-w.ctx.Done():
 			return nil
 		case <-ticker.C:
-			running, err = w.doQueryAsyncDDL(checkSQL, schemaName, tableName)
+			shouldLog := time.Since(lastLogTime) >= 10*time.Minute
+			running, err = w.doQueryAsyncDDL(checkSQL, schemaName, tableName, shouldLog)
 			if err != nil {
 				return err
 			}
 			if !running {
 				return nil
+			}
+			if shouldLog {
+				lastLogTime = time.Now()
 			}
 		}
 	}

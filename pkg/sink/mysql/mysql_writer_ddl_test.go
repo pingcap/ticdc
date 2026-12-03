@@ -373,3 +373,13 @@ func TestSkipExecutedExchangePartitionDDL(t *testing.T) {
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
 }
+
+func TestFormatQuery(t *testing.T) {
+	rewritten, err := formatQuery("CREATE TABLE t (id INT PRIMARY KEY, v VECTOR(3) COMMENT 'vec')")
+	require.NoError(t, err)
+	require.Contains(t, rewritten, "LONGTEXT")
+	require.NotContains(t, rewritten, "VECTOR")
+
+	_, err = formatQuery("CREATE TABLE (invalid")
+	require.Error(t, err)
+}

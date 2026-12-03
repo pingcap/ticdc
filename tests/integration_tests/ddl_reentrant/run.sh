@@ -13,21 +13,6 @@ ddls=("create database ddl_reentrant"
 	"create table ddl_reentrant.t4 (a int primary key, b int)"
 )
 
-function complete_ddls() {
-	# DDLs that are supported since 5.0
-	# ddls+=("alter table ddl_reentrant.t2 add column c1 int, add column c2 int, add column c3 int")
-	# ddls+=("alter table ddl_reentrant.t2 drop column c1, drop column c2, drop column c3")
-	# ddls+=("rename table ddl_reentrant.t2 to ddl_reentrant.tt2, ddl_reentrant.t3 to ddl_reentrant.tt3")
-	# ddls+=("rename table ddl_reentrant.tt2 to ddl_reentrant.t2, ddl_reentrant.tt3 to ddl_reentrant.t3")
-
-	# ddls+=("alter table ddl_reentrant.t2 drop primary key")
-	# ddls+=("alter table ddl_reentrant.t2 add primary key pk(id)")
-	# ddls+=("drop table ddl_reentrant.t2")
-	# ddls+=("recover table ddl_reentrant.t2")
-	# ddls+=("drop database ddl_reentrant")
-	true
-}
-
 changefeedid=""
 # this test contains `recover table`, which requires super privilege, so we
 # can't use the normal user
@@ -60,15 +45,29 @@ function check_checkpoint_advanced() {
 	checkpoint=$(checkpoint_ts $changefeedid)
 	if [[ "$checkpoint" =~ ^[0-9]+$ ]] && [[ "$checkpoint" -gt "$2" ]]; then
 		echo "changefeed ${changefeedid} checkpoint ${checkpoint} passed $2"
-		return
+		return 0
 	fi
 	echo "changefeed ${changefeedid} checkpoint ${checkpoint} has not passed $2"
-	exit 1
+	return 1
+}
+
+function wait_checkpoint_advanced() {
+	local changefeed_id=$1
+	local target_ts=$2
+	local max_wait_sec=${3:-60}
+	local i
+	for ((i = 0; i < max_wait_sec; i++)); do
+		if check_checkpoint_advanced "$changefeed_id" "$target_ts"; then
+			return 0
+		fi
+		sleep 1
+	done
+	echo "changefeed ${changefeed_id} checkpoint did not pass ${target_ts} within ${max_wait_sec}s"
+	return 1
 }
 
 export -f checkpoint_ts
 export -f check_ts_forward
-export -f check_checkpoint_advanced
 
 function ddl_test() {
 	ddl=$1
@@ -85,14 +84,14 @@ function ddl_test() {
 
 	run_sql "$ddl" ${UP_TIDB_HOST} ${UP_TIDB_PORT}
 	tso_after=$(run_cdc_cli_tso_query ${UP_PD_HOST_1} ${UP_PD_PORT_1})
-	ensure 30 check_checkpoint_advanced $changefeedid $tso_after
+	wait_checkpoint_advanced "$changefeedid" "$tso_after" 60
 
 	cdc_cli_changefeed pause --changefeed-id=${changefeedid}
 	cdc_cli_changefeed resume --no-confirm --changefeed-id=${changefeedid} --overwrite-checkpoint-ts=${checkpoint_before}
 	echo "resume changefeed ${changefeedid} from ${checkpoint_before} to replay the ddl (target tso ${tso_after})"
 	# ResumeChangefeed synchronously resets checkpoint_tso to checkpoint_before,
 	# so advancing past tso_after proves the replayed DDL was handled without stalling.
-	ensure 50 check_checkpoint_advanced $changefeedid $tso_after
+	wait_checkpoint_advanced "$changefeedid" "$tso_after" 120
 }
 
 function run() {
@@ -105,8 +104,6 @@ function run() {
 
 	start_tidb_cluster --workdir $WORK_DIR --tidb-config $CUR/conf/tidb_config.toml
 
-	complete_ddls
-
 	run_cdc_server --workdir $WORK_DIR --binary $CDC_BINARY
 	changefeedid=$(cdc_cli_changefeed create --sink-uri="$SINK_URI" | grep '^ID:' | head -n1 | awk '{print $2}')
 	ensure 10 check_ts_forward $changefeedid
@@ -118,10 +115,15 @@ function run() {
 	check_db_exists ddl_reentrant ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT}
 	check_table_exists ddl_reentrant.t3 ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT}
 	check_table_exists ddl_reentrant.t4 ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT}
+	run_sql "show create table ddl_reentrant.t3" ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT}
+	check_contains 'PARTITION `p0` VALUES LESS THAN (1000)'
+	check_contains 'PARTITION `p1` VALUES LESS THAN (2000)'
+	run_sql "show create table ddl_reentrant.t4" ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT}
+	check_contains 'PRIMARY KEY (`a`)'
 
 	run_sql "insert into ddl_reentrant.t3 values (1, 100)" ${UP_TIDB_HOST} ${UP_TIDB_PORT}
 	seed_tso=$(run_cdc_cli_tso_query ${UP_PD_HOST_1} ${UP_PD_PORT_1})
-	ensure 30 check_checkpoint_advanced $changefeedid $seed_tso
+	wait_checkpoint_advanced "$changefeedid" "$seed_tso" 60
 
 	ddl_test "alter table ddl_reentrant.t3 exchange partition p0 with table ddl_reentrant.t4 without validation"
 
