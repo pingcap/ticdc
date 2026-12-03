@@ -37,7 +37,6 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	ptypes "github.com/pingcap/tidb/pkg/parser/types"
 	"github.com/pingcap/tidb/pkg/types"
-	"github.com/pingcap/tidb/pkg/util/chunk"
 	"go.uber.org/zap"
 )
 
@@ -198,17 +197,16 @@ func (d *decoder) assembleDMLEventFromPayload(
 	if ok1 && ok2 {
 		rowCap = 2
 	}
+	rows, release := common.NewRowsChunk(tableInfo.GetFieldSlice(), rowCap)
 	event := &commonEvent.DMLEvent{
-		Rows:            chunk.NewChunkFromPoolWithCapacity(tableInfo.GetFieldSlice(), rowCap),
+		Rows:            rows,
 		StartTs:         startTs,
 		CommitTs:        commitTs,
 		TableInfo:       tableInfo,
 		PhysicalTableID: tableInfo.TableName.TableID,
 		Length:          1,
 	}
-	event.AddPostFlushFunc(func() {
-		event.Rows.Destroy(rowCap, tableInfo.GetFieldSlice())
-	})
+	event.AddPostFlushFunc(release)
 	columns := tableInfo.GetColumns()
 	binaryHandlingMode := d.config.DebeziumBinaryHandlingMode
 	if d.config.Protocol == config.ProtocolDebeziumAvro {

@@ -37,7 +37,6 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/types"
-	"github.com/pingcap/tidb/pkg/util/chunk"
 	"go.uber.org/zap"
 )
 
@@ -339,10 +338,9 @@ func assembleEvent(
 	if !isDelete && (hasBefore || updateWithoutBefore) {
 		rowCap = 2
 	}
-	event.Rows = chunk.NewChunkFromPoolWithCapacity(event.TableInfo.GetFieldSlice(), rowCap)
-	event.AddPostFlushFunc(func() {
-		event.Rows.Destroy(rowCap, event.TableInfo.GetFieldSlice())
-	})
+	var release func()
+	event.Rows, release = common.NewRowsChunk(event.TableInfo.GetFieldSlice(), rowCap)
+	event.AddPostFlushFunc(release)
 	event.Length++
 	if isDelete {
 		if hasValue {

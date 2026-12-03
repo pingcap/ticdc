@@ -37,7 +37,6 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/types"
 	tiTypes "github.com/pingcap/tidb/pkg/types"
-	"github.com/pingcap/tidb/pkg/util/chunk"
 	"go.uber.org/zap"
 )
 
@@ -562,10 +561,8 @@ func (b *decoder) assembleDMLEvent(key *messageKey, value *messageRow) *commonEv
 	if len(value.Delete) == 0 && len(value.Update) != 0 && len(value.PreColumns) != 0 {
 		rowCap = 2
 	}
-	chk := chunk.NewChunkFromPoolWithCapacity(tableInfo.GetFieldSlice(), rowCap)
-	result.AddPostFlushFunc(func() {
-		chk.Destroy(rowCap, tableInfo.GetFieldSlice())
-	})
+	chk, release := common.NewRowsChunk(tableInfo.GetFieldSlice(), rowCap)
+	result.AddPostFlushFunc(release)
 	columns := tableInfo.GetColumns()
 	if len(value.Delete) != 0 {
 		data := collectAllColumnsValue(value.Delete, columns)
