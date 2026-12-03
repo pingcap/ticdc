@@ -203,16 +203,16 @@ func newMySQLSinkWithDBs(
 	if enableActiveActive && cfg.IsTiDB && cfg.ActiveActiveSyncStatsInterval > 0 {
 		supported, err := mysql.CheckActiveActiveSyncStatsSupported(ctx, dmlDB)
 		if err != nil {
-			log.Info("failed to check tidb_cdc_active_active_sync_stats support, disable metric collection",
+			log.Warn("check tidb_cdc_active_active_sync_stats support failed, disable metric collection",
 				zap.String("keyspace", changefeedID.Keyspace()),
-				zap.Stringer("changefeed", changefeedID),
+				zap.String("changefeedID", changefeedID.Name()),
 				zap.Error(err))
 		} else if supported {
 			activeActiveSyncStatsCollector = mysql.NewActiveActiveSyncStatsCollector(changefeedID)
 		} else {
 			log.Info("downstream does not support tidb_cdc_active_active_sync_stats, disable metric collection",
 				zap.String("keyspace", changefeedID.Keyspace()),
-				zap.Stringer("changefeed", changefeedID))
+				zap.String("changefeedID", changefeedID.Name()))
 		}
 	}
 
@@ -438,7 +438,7 @@ func (s *Sink) WriteBlockEvent(event commonEvent.BlockEvent) error {
 	default:
 		log.Panic("mysql sink meet unknown event type",
 			zap.String("keyspace", s.changefeedID.Keyspace()),
-			zap.String("changefeed", s.changefeedID.Name()),
+			zap.String("changefeedID", s.changefeedID.Name()),
 			zap.String("eventType", commonEvent.TypeToString(event.GetType())))
 	}
 	if err != nil {
@@ -480,8 +480,9 @@ func (s *Sink) runProgressTableWriter(ctx context.Context) {
 				if ctx.Err() != nil {
 					return
 				}
-				log.Warn("failed to update active active progress table",
-					zap.String("changefeed", s.changefeedID.DisplayName.String()),
+				log.Warn("update active active progress table failed",
+					zap.String("keyspace", s.changefeedID.Keyspace()),
+					zap.String("changefeedID", s.changefeedID.Name()),
 					zap.Error(err))
 			}
 		}
@@ -574,8 +575,9 @@ func (s *Sink) Close() {
 
 func (s *Sink) closeDBPool(role string, db *sql.DB) {
 	if err := db.Close(); err != nil {
-		log.Warn("failed to close mysql sink db pool",
-			zap.String("changefeed", s.changefeedID.String()),
+		log.Warn("close mysql sink db pool failed",
+			zap.String("keyspace", s.changefeedID.Keyspace()),
+			zap.String("changefeedID", s.changefeedID.Name()),
 			zap.String("dbRole", role),
 			zap.Error(err))
 	}
@@ -601,8 +603,10 @@ func (s *Sink) CleanupRemovedChangefeed() error {
 	}
 	defer func() {
 		if closeErr := db.Close(); closeErr != nil {
-			log.Warn("close mysql cleanup db meet error",
-				zap.Any("changefeed", s.changefeedID.String()), zap.Error(closeErr))
+			log.Warn("close mysql cleanup db failed",
+				zap.String("keyspace", s.changefeedID.Keyspace()),
+				zap.String("changefeedID", s.changefeedID.Name()),
+				zap.Error(closeErr))
 		}
 	}()
 

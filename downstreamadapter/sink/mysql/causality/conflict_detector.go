@@ -70,8 +70,12 @@ func New(
 	for i := 0; i < opt.Count; i++ {
 		ret.resolvedTxnCaches[i] = newTxnCache(opt)
 	}
-	log.Info("conflict detector initialized", zap.Int("cacheCount", opt.Count),
-		zap.Int("cacheSize", opt.Size), zap.String("BlockStrategy", string(opt.BlockStrategy)))
+	log.Info("conflict detector initialized",
+		zap.String("keyspace", changefeedID.Keyspace()),
+		zap.String("changefeedID", changefeedID.Name()),
+		zap.Int("cacheCount", opt.Count),
+		zap.Int("cacheSize", opt.Size),
+		zap.String("blockStrategy", string(opt.BlockStrategy)))
 	return ret
 }
 
@@ -89,7 +93,6 @@ func (d *ConflictDetector) Run(ctx context.Context) error {
 			if notifyCallback, ok := d.notifiedNodes.Get(); ok {
 				notifyCallback()
 			} else {
-				log.Info("notifiedNodes is closed, return")
 				return nil
 			}
 		}

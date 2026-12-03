@@ -399,7 +399,13 @@ func CreateMysqlDBConn(dsnStr string) (*sql.DB, error) {
 	if err != nil {
 		// close db to recycle resources
 		if closeErr := db.Close(); closeErr != nil {
-			log.Warn("close db failed", zap.Error(err))
+			addr := ""
+			if parsedDSN, parseErr := dmysql.ParseDSN(dsnStr); parseErr == nil {
+				addr = parsedDSN.Addr
+			}
+			log.Warn("close mysql connection pool failed",
+				zap.String("addr", addr),
+				zap.Error(closeErr))
 		}
 		return nil, errors.ErrMySQLConnectionError.Wrap(err).GenWithStack("fail to open MySQL connection")
 	}
@@ -421,7 +427,7 @@ func needSwitchDB(event *commonEvent.DDLEvent) bool {
 func getTiDBVersion(db *sql.DB) version.ServerInfo {
 	versionInfo, err := export.SelectVersion(db)
 	if err != nil {
-		log.Warn("fail to get version", zap.Error(err))
+		log.Warn("get version failed", zap.Error(err))
 		return version.ParseServerInfo("")
 	}
 	return version.ParseServerInfo(versionInfo)
@@ -430,13 +436,11 @@ func getTiDBVersion(db *sql.DB) version.ServerInfo {
 // shouldFormatVectorType return true if vector type should be converted to longtext.
 func shouldFormatVectorType(cfg *Config) bool {
 	if !cfg.HasVectorType {
-		log.Warn("please set `has-vector-type` to be true if a column is vector type when the downstream is not TiDB or TiDB version less than specify version",
-			zap.Any("hasVectorType", cfg.HasVectorType), zap.Any("supportVectorVersion", defaultSupportVectorVersion))
 		return false
 	}
 	ver := semver.New(defaultSupportVectorVersion)
 	if !cfg.IsTiDB || cfg.ServerInfo.ServerVersion.LessThan(*ver) {
-		log.Error("downstream unsupport vector type. it will be converted to longtext",
+		log.Info("downstream does not support vector type, converting to longtext",
 			zap.String("version", cfg.ServerInfo.ServerVersion.String()), zap.String("supportVectorVersion", defaultSupportVectorVersion), zap.Bool("isTiDB", cfg.IsTiDB))
 		return true
 	}
@@ -447,8 +451,6 @@ func shouldFormatVectorType(cfg *Config) bool {
 func getCheckRunningAddIndexSQL(cfg *Config) string {
 	ver := semver.New(defaultRunningAddIndexNewSQLVersion)
 	if cfg.ServerInfo.ServerVersion.LessThan(*ver) {
-		log.Info("it will check running AddIndex SQL with old version",
-			zap.String("version", cfg.ServerInfo.ServerVersion.String()))
 		return checkRunningAddIndexSQLForOldVersion
 	}
 	return checkRunningAddIndexSQL
@@ -503,22 +505,25 @@ func queryMaxAllowedPacket(ctx context.Context, db *sql.DB) (int64, error) {
 	return maxAllowedPacket.Int64, nil
 }
 
-func getDDLCreateTime(ctx context.Context, db *sql.DB) string {
+func getDDLCreateTime(ctx context.Context, db *sql.DB) (string, error) {
 	ddlCreateTime := "" // default when scan failed
 	row, err := db.QueryContext(ctx, "BEGIN; SET @ticdc_ts := TIDB_PARSE_TSO(@@tidb_current_ts); ROLLBACK; SELECT @ticdc_ts; SET @ticdc_ts=NULL;")
 	if err != nil {
-		return ddlCreateTime
-	}
-	for row.Next() {
-		err = row.Scan(&ddlCreateTime)
-		if err != nil {
-			log.Warn("getting ddlCreateTime failed", zap.Error(err))
-		}
+		return "", err
 	}
 	//nolint:sqlclosecheck
-	_ = row.Close()
-	_ = row.Err()
-	return ddlCreateTime
+	defer func() {
+		_ = row.Close()
+	}()
+	for row.Next() {
+		if err := row.Scan(&ddlCreateTime); err != nil {
+			return "", err
+		}
+	}
+	if err := row.Err(); err != nil {
+		return "", err
+	}
+	return ddlCreateTime, nil
 }
 
 // getDDLStateFromTiDB retrieves the ddl job status of the ddl query from downstream tidb based on the ddl query and the approximate ddl create time.
@@ -533,7 +538,6 @@ func getDDLStateFromTiDB(ctx context.Context, db *sql.DB, ddl string, createTime
 		}
 		jobsResults, err = export.GetSpecifiedColumnValuesAndClose(jobsRows, "QUERY", "STATE", "JOB_ID", "JOB_TYPE", "SCHEMA_STATE")
 		if err != nil {
-			log.Warn("get jobs results failed", zap.Error(err))
 			return err
 		}
 		return nil
@@ -545,17 +549,7 @@ func getDDLStateFromTiDB(ctx context.Context, db *sql.DB, ddl string, createTime
 	}
 
 	if len(jobsResults) > 0 {
-		result := jobsResults[0]
-		state, jobID, jobType, schemaState := result[1], result[2], result[3], result[4]
-		log.Debug("Find ddl state in downstream",
-			zap.String("jobID", jobID),
-			zap.String("jobType", jobType),
-			zap.String("schemaState", schemaState),
-			zap.String("ddl", ddl),
-			zap.String("state", state),
-			zap.Any("jobsResults", jobsResults),
-		)
-		return timodel.StrToJobState(state), nil
+		return timodel.StrToJobState(jobsResults[0][1]), nil
 	}
 	return timodel.JobStateNone, nil
 }
@@ -648,17 +642,12 @@ func ddlSessionTimestampFromOriginDefault(event *commonEvent.DDLEvent, timezone 
 		}
 		ts, err := parseOriginDefaultTimestamp(valStr, col, timezone)
 		if err != nil {
-			log.Warn("Failed to parse OriginDefaultValue for DDL timestamp",
+			log.Warn("parse OriginDefaultValue for DDL timestamp failed",
 				zap.String("column", col.Name.O),
 				zap.String("originDefault", valStr),
 				zap.Error(err))
 			continue
 		}
-		log.Info("Using OriginDefaultValue for DDL timestamp",
-			zap.String("column", col.Name.O),
-			zap.String("originDefault", valStr),
-			zap.Float64("timestamp", ts),
-			zap.String("timezone", timezone))
 		return ts, true
 	}
 

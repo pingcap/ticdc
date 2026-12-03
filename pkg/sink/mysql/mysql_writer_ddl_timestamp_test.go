@@ -19,6 +19,7 @@ import (
 
 	"github.com/DATA-DOG/go-sqlmock"
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
+	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/stretchr/testify/require"
 )
 
@@ -102,5 +103,35 @@ func TestExecDDL_DoesNotSetTimestampWhenNoCurrentTimestampDefault(t *testing.T) 
 
 	err := writer.execDDL(ddlEvent)
 	require.NoError(t, err)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestExecDDLResetTimestampOnError(t *testing.T) {
+	writer, db, mock := newTestMysqlWriter(t)
+	defer db.Close()
+	writer.cfg.Timezone = "\"UTC\""
+
+	helper := commonEvent.NewEventTestHelperWithTimeZone(t, time.UTC)
+	defer helper.Close()
+
+	helper.Tk().MustExec("use test")
+	helper.Tk().MustExec("set time_zone = 'UTC'")
+	helper.Tk().MustExec("set @@timestamp = 1720000000.123456")
+	helper.DDL2Event("create table t (id int primary key)")
+
+	ddlEvent := helper.DDL2Event("alter table t add column updatetime datetime(6) default current_timestamp(6)")
+	ddlTimestamp, ok := ddlSessionTimestampForTest(ddlEvent, writer.cfg.Timezone)
+	require.True(t, ok)
+
+	mock.ExpectBegin()
+	mock.ExpectExec("USE `test`;").WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectExec("SET TIMESTAMP = DEFAULT").WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectExec("SET TIMESTAMP = " + ddlTimestamp).WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectExec(ddlEvent.GetDDLQuery()).WillReturnError(errors.New("exec failed"))
+	mock.ExpectExec("SET TIMESTAMP = DEFAULT").WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectRollback()
+
+	err := writer.execDDL(ddlEvent)
+	require.ErrorContains(t, err, "exec failed")
 	require.NoError(t, mock.ExpectationsWereMet())
 }

@@ -513,8 +513,6 @@ func TestMysqlSinkBatchCreateTablesAcknowledgement(t *testing.T) {
 			})
 
 			for i, query := range queries {
-				mock.ExpectQuery("BEGIN; SET @ticdc_ts := TIDB_PARSE_TSO(@@tidb_current_ts); ROLLBACK; SELECT @ticdc_ts; SET @ticdc_ts=NULL;").
-					WillReturnRows(sqlmock.NewRows([]string{"@ticdc_ts"}))
 				mock.ExpectBegin()
 				mock.ExpectExec("USE `test`;").WillReturnResult(sqlmock.NewResult(0, 0))
 				mock.ExpectExec("SET TIMESTAMP = DEFAULT").WillReturnResult(sqlmock.NewResult(0, 0))
