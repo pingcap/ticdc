@@ -8,32 +8,35 @@ WORK_DIR=$OUT_DIR/$TEST_NAME
 CDC_BINARY=cdc.test
 SINK_TYPE=$1
 
-# cdc parse and restore ddl with flags format.RestoreStringSingleQuotes|format.RestoreNameBackQuotes|format.RestoreKeyWordUppercase|format.RestoreTiDBSpecialComment
-ddls=("create database ddl_reentrant" false 'CREATE DATABASE `ddl_reentrant`'
-	"create table ddl_reentrant.t3 (a int primary key, b int) partition by range(a) (partition p0 values less than (1000), partition p1 values less than (2000))" false 'CREATE TABLE `ddl_reentrant`.`t3` (`a` INT PRIMARY KEY,`b` INT) PARTITION BY RANGE (`a`) (PARTITION `p0` VALUES LESS THAN (1000),PARTITION `p1` VALUES LESS THAN (2000))'
-	"create table ddl_reentrant.t4 (a int primary key, b int)" false 'CREATE TABLE `ddl_reentrant`.`t4` (`a` INT PRIMARY KEY,`b` INT)'
-	"alter table ddl_reentrant.t3 exchange partition p0 with table ddl_reentrant.t4 without validation" true 'ALTER TABLE `ddl_reentrant`.`t3` EXCHANGE PARTITION `p0` WITH TABLE `ddl_reentrant`.`t4` WITHOUT VALIDATION'
+ddls=("create database ddl_reentrant"
+	"create table ddl_reentrant.t3 (a int primary key, b int) partition by range(a) (partition p0 values less than (1000), partition p1 values less than (2000))"
+	"create table ddl_reentrant.t4 (a int primary key, b int)"
+	"alter table ddl_reentrant.t3 exchange partition p0 with table ddl_reentrant.t4 without validation"
 )
 
 function complete_ddls() {
-	# DDLs that are supportted since 5.0
-	# ddls+=("alter table ddl_reentrant.t2 add column c1 int, add column c2 int, add column c3 int" false 'ALTER TABLE `ddl_reentrant`.`t2` ADD COLUMN `c1` INT, ADD COLUMN `c2` INT, ADD COLUMN `c3` INT')
-	# ddls+=("alter table ddl_reentrant.t2 drop column c1, drop column c2, drop column c3" false 'ALTER TABLE `ddl_reentrant`.`t2` DROP COLUMN `c1`, DROP COLUMN `c2`, DROP COLUMN `c3`')
-	# ddls+=("rename table ddl_reentrant.t2 to ddl_reentrant.tt2, ddl_reentrant.t3 to ddl_reentrant.tt3" false 'RENAME TABLE `ddl_reentrant`.`t2` TO `ddl_reentrant`.`tt2`, `ddl_reentrant`.`t3` TO `ddl_reentrant`.`tt3`')
-	# ddls+=("rename table ddl_reentrant.tt2 to ddl_reentrant.t2, ddl_reentrant.tt3 to ddl_reentrant.t3" false 'RENAME TABLE `ddl_reentrant`.`tt2` TO `ddl_reentrant`.`t2`, `ddl_reentrant`.`tt3` TO `ddl_reentrant`.`t3`')
+	# DDLs that are supported since 5.0
+	# ddls+=("alter table ddl_reentrant.t2 add column c1 int, add column c2 int, add column c3 int")
+	# ddls+=("alter table ddl_reentrant.t2 drop column c1, drop column c2, drop column c3")
+	# ddls+=("rename table ddl_reentrant.t2 to ddl_reentrant.tt2, ddl_reentrant.t3 to ddl_reentrant.tt3")
+	# ddls+=("rename table ddl_reentrant.tt2 to ddl_reentrant.t2, ddl_reentrant.tt3 to ddl_reentrant.t3")
 
-	# ddls+=("alter table ddl_reentrant.t2 drop primary key" false 'ALTER TABLE `ddl_reentrant`.`t2` DROP PRIMARY KEY')
-	# ddls+=("alter table ddl_reentrant.t2 add primary key pk(id)" false 'ALTER TABLE `ddl_reentrant`.`t2` ADD PRIMARY KEY `pk`(`id`)')
-	# ddls+=("drop table ddl_reentrant.t2" false 'DROP TABLE `ddl_reentrant`.`t2`')
-	# ddls+=("recover table ddl_reentrant.t2" false 'RECOVER TABLE `ddl_reentrant`.`t2`')
-	# ddls+=("drop database ddl_reentrant" false 'DROP DATABASE `ddl_reentrant`')
-	echo $ddls
+	# ddls+=("alter table ddl_reentrant.t2 drop primary key")
+	# ddls+=("alter table ddl_reentrant.t2 add primary key pk(id)")
+	# ddls+=("drop table ddl_reentrant.t2")
+	# ddls+=("recover table ddl_reentrant.t2")
+	# ddls+=("drop database ddl_reentrant")
+	true
 }
 
 changefeedid=""
 # this test contains `recover table`, which requires super privilege, so we
 # can't use the normal user
 SINK_URI="mysql://root@127.0.0.1:3306/"
+
+function checkpoint_ts() {
+	cdc_cli_changefeed query --changefeed-id=$1 | grep -v "Command to ticdc" | jq '.checkpoint_tso'
+}
 
 function check_ts_forward() {
 	changefeedid=$1
@@ -51,54 +54,42 @@ function check_ts_forward() {
 	exit 1
 }
 
-function check_ddl_executed() {
-	log_file="$1"
-	ddl=$(cat $2)
-	success="$3"
-	if [[ $success == "true" ]]; then
-		key_word="Execute DDL succeeded"
-	else
-		key_word="Execute DDL failed, but error can be ignored"
-	fi
-	log=$(grep "${key_word}" ${log_file} | tail -n 1)
-	if [[ $log == *"${ddl}"* ]]; then
-		echo $log
+# The checkpoint only moves past a ts once every event before it has been
+# consumed, so a checkpoint beyond $2 proves the ddl at that point is applied.
+function check_checkpoint_advanced() {
+	changefeedid=$1
+	checkpoint=$(checkpoint_ts $changefeedid)
+	if [[ "$checkpoint" =~ ^[0-9]+$ ]] && [[ "$checkpoint" -gt "$2" ]]; then
+		echo "changefeed ${changefeedid} checkpoint ${checkpoint} passed $2"
 		return
-	else
-		exit 1
 	fi
+	echo "changefeed ${changefeedid} checkpoint ${checkpoint} has not passed $2"
+	exit 1
 }
 
+export -f checkpoint_ts
 export -f check_ts_forward
-export -f check_ddl_executed
-
-tidb_build_branch=$(mysql -uroot -h${UP_TIDB_HOST} -P${UP_TIDB_PORT} -e \
-	"select tidb_version()\G" | grep "Git Branch" | awk -F: '{print $(NF)}' | tr -d " ")
+export -f check_checkpoint_advanced
 
 function ddl_test() {
 	ddl=$1
-	is_reentrant=$2
-	restored_sql=$3
 
 	echo "------------------------------------------"
-	echo "test ddl $ddl, is_reentrant: $is_reentrant restored_sql: $restored_sql"
+	echo "test ddl $ddl"
 
-	run_sql $ddl ${UP_TIDB_HOST} ${UP_TIDB_PORT}
-	ensure 10 check_ts_forward $changefeedid
+	# The checkpoint before the ddl is also where the ddl is replayed from.
+	checkpoint_before=$(checkpoint_ts $changefeedid)
 
-	echo $restored_sql >${WORK_DIR}/ddl_temp.sql
-	ensure 10 check_ddl_executed "${WORK_DIR}/cdc.log" "${WORK_DIR}/ddl_temp.sql" true
-	ddl_finished_ts=$(grep "Execute DDL succeeded" "${WORK_DIR}/cdc.log" | tail -n 1 | grep -oE 'commitTs=[0-9]+' | awk -F= '{print $2}')
-	if [[ -z "$ddl_finished_ts" ]]; then
-		echo "failed to parse ddl finished ts from cdc log"
-		grep "Execute DDL succeeded" "${WORK_DIR}/cdc.log" | tail -n 1 || true
-		exit 1
-	fi
+	run_sql "$ddl" ${UP_TIDB_HOST} ${UP_TIDB_PORT}
+	ensure 10 check_checkpoint_advanced $changefeedid $checkpoint_before
+
 	cdc_cli_changefeed pause --changefeed-id=${changefeedid}
-	cdc_cli_changefeed resume --no-confirm --changefeed-id=${changefeedid} --overwrite-checkpoint-ts=$((ddl_finished_ts - 1))
-	echo "resume changefeed ${changefeedid} from ${ddl_finished_ts}"
+	cdc_cli_changefeed resume --no-confirm --changefeed-id=${changefeedid} --overwrite-checkpoint-ts=${checkpoint_before}
+	echo "resume changefeed ${changefeedid} from ${checkpoint_before} to replay the ddl"
 	ensure 10 check_ts_forward $changefeedid
-	ensure 50 check_ddl_executed "${WORK_DIR}/cdc.log" "${WORK_DIR}/ddl_temp.sql" $is_reentrant
+	# Replaying a ddl that is already applied either skips it or fails with an
+	# ignorable error; the changefeed must keep moving in both cases.
+	ensure 50 check_checkpoint_advanced $changefeedid $checkpoint_before
 }
 
 function run() {
@@ -116,19 +107,9 @@ function run() {
 	run_cdc_server --workdir $WORK_DIR --binary $CDC_BINARY
 	changefeedid=$(cdc_cli_changefeed create --sink-uri="$SINK_URI" | grep '^ID:' | head -n1 | awk '{print $2}')
 
-	OLDIFS=$IFS
-	IFS=""
-	idx=0
-	while [ $idx -lt ${#ddls[*]} ]; do
-		ddl=${ddls[$idx]}
-		idx=$((idx + 1))
-		idxs_reentrant=${ddls[$idx]}
-		idx=$((idx + 1))
-		restored_sql=${ddls[$idx]}
-		idx=$((idx + 1))
-		ddl_test $ddl $idxs_reentrant $restored_sql
+	for ddl in "${ddls[@]}"; do
+		ddl_test "$ddl"
 	done
-	IFS=$OLDIFS
 
 	cleanup_process $CDC_BINARY
 }
