@@ -157,7 +157,7 @@ func (w *Writer) SendSyncPointEvent(event *commonEvent.SyncPointEvent) error {
 				zap.String("changefeedID", w.ChangefeedID.Name()),
 				zap.Uint64("commitTs", commitTs),
 				zap.Error(err),
-				zap.String("query", query))
+				zap.String("sql", query))
 		} else {
 			w.lastCleanSyncPointTime = time.Now()
 		}

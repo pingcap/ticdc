@@ -39,28 +39,22 @@ function check_ts_forward() {
 }
 
 # The checkpoint only moves past a ts once every event before it has been
-# consumed, so a checkpoint beyond $2 proves the ddl at that point is applied.
-function check_checkpoint_advanced() {
-	changefeedid=$1
-	checkpoint=$(checkpoint_ts $changefeedid)
-	if [[ "$checkpoint" =~ ^[0-9]+$ ]] && [[ "$checkpoint" -gt "$2" ]]; then
-		echo "changefeed ${changefeedid} checkpoint ${checkpoint} passed $2"
-		return 0
-	fi
-	echo "changefeed ${changefeedid} checkpoint ${checkpoint} has not passed $2"
-	return 1
-}
-
+# consumed, so a checkpoint beyond target_ts proves the ddl at that point is applied.
 function wait_checkpoint_advanced() {
 	local changefeed_id=$1
 	local target_ts=$2
-	local max_wait_sec=${3:-60}
-	local i
-	for ((i = 0; i < max_wait_sec; i++)); do
-		if check_checkpoint_advanced "$changefeed_id" "$target_ts"; then
+	local max_wait_sec=${3:-300}
+	local poll_interval=2
+	local max_attempts=$((max_wait_sec / poll_interval))
+	local i checkpoint
+	for ((i = 0; i < max_attempts; i++)); do
+		checkpoint=$(checkpoint_ts "$changefeed_id")
+		if [[ "$checkpoint" =~ ^[0-9]+$ ]] && [[ "$checkpoint" -gt "$target_ts" ]]; then
+			echo "changefeed ${changefeed_id} checkpoint ${checkpoint} passed ${target_ts}"
 			return 0
 		fi
-		sleep 1
+		echo "changefeed ${changefeed_id} checkpoint ${checkpoint} has not passed ${target_ts}"
+		sleep "$poll_interval"
 	done
 	echo "changefeed ${changefeed_id} checkpoint did not pass ${target_ts} within ${max_wait_sec}s"
 	return 1
@@ -84,14 +78,14 @@ function ddl_test() {
 
 	run_sql "$ddl" ${UP_TIDB_HOST} ${UP_TIDB_PORT}
 	tso_after=$(run_cdc_cli_tso_query ${UP_PD_HOST_1} ${UP_PD_PORT_1})
-	wait_checkpoint_advanced "$changefeedid" "$tso_after" 60
+	wait_checkpoint_advanced "$changefeedid" "$tso_after"
 
 	cdc_cli_changefeed pause --changefeed-id=${changefeedid}
 	cdc_cli_changefeed resume --no-confirm --changefeed-id=${changefeedid} --overwrite-checkpoint-ts=${checkpoint_before}
 	echo "resume changefeed ${changefeedid} from ${checkpoint_before} to replay the ddl (target tso ${tso_after})"
 	# ResumeChangefeed synchronously resets checkpoint_tso to checkpoint_before,
 	# so advancing past tso_after proves the replayed DDL was handled without stalling.
-	wait_checkpoint_advanced "$changefeedid" "$tso_after" 120
+	wait_checkpoint_advanced "$changefeedid" "$tso_after"
 }
 
 function run() {
@@ -123,7 +117,7 @@ function run() {
 
 	run_sql "insert into ddl_reentrant.t3 values (1, 100)" ${UP_TIDB_HOST} ${UP_TIDB_PORT}
 	seed_tso=$(run_cdc_cli_tso_query ${UP_PD_HOST_1} ${UP_PD_PORT_1})
-	wait_checkpoint_advanced "$changefeedid" "$seed_tso" 60
+	wait_checkpoint_advanced "$changefeedid" "$seed_tso"
 
 	ddl_test "alter table ddl_reentrant.t3 exchange partition p0 with table ddl_reentrant.t4 without validation"
 

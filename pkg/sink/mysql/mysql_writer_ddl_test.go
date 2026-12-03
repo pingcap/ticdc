@@ -86,8 +86,6 @@ func TestFlushDDLEventCreateTables(t *testing.T) {
 			mock.ExpectCommit()
 
 			for i, queryErrors := range tc.queryErrors {
-				mock.ExpectQuery("BEGIN; SET @ticdc_ts := TIDB_PARSE_TSO(@@tidb_current_ts); ROLLBACK; SELECT @ticdc_ts; SET @ticdc_ts=NULL;").
-					WillReturnRows(sqlmock.NewRows([]string{"@ticdc_ts"}))
 				for _, queryError := range queryErrors {
 					mock.ExpectBegin()
 					mock.ExpectExec("USE `test`;").WillReturnResult(sqlmock.NewResult(0, 0))
@@ -127,8 +125,6 @@ func TestFlushDDLEventCreateTables(t *testing.T) {
 			mock.ExpectExec(fmt.Sprintf(ddlTsQuery, 0, 0, 0, 0)).WillReturnResult(sqlmock.NewResult(1, 4))
 			mock.ExpectCommit()
 			for i, query := range queries {
-				mock.ExpectQuery("BEGIN; SET @ticdc_ts := TIDB_PARSE_TSO(@@tidb_current_ts); ROLLBACK; SELECT @ticdc_ts; SET @ticdc_ts=NULL;").
-					WillReturnRows(sqlmock.NewRows([]string{"@ticdc_ts"}))
 				mock.ExpectBegin()
 				mock.ExpectExec("USE `test`;").WillReturnResult(sqlmock.NewResult(0, 0))
 				mock.ExpectExec("SET TIMESTAMP = DEFAULT").WillReturnResult(sqlmock.NewResult(0, 0))
@@ -190,8 +186,6 @@ func TestFlushDDLEventPreservesRenameTables(t *testing.T) {
 		SchemaName: "test",
 		Query:      "RENAME TABLE `t1` TO `t2`, `t3` TO `t4`;",
 	}
-	mock.ExpectQuery("BEGIN; SET @ticdc_ts := TIDB_PARSE_TSO(@@tidb_current_ts); ROLLBACK; SELECT @ticdc_ts; SET @ticdc_ts=NULL;").
-		WillReturnRows(sqlmock.NewRows([]string{"@ticdc_ts"}))
 	mock.ExpectBegin()
 	mock.ExpectExec("USE `test`;").WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectExec("SET TIMESTAMP = DEFAULT").WillReturnResult(sqlmock.NewResult(0, 0))
@@ -213,8 +207,6 @@ func TestExecDDLRebuildsRenameTablesAtomic(t *testing.T) {
 		Query:      "RENAME TABLE `test`.`t1` TO `test`.`t2`;RENAME TABLE `test`.`t3` TO `test`.`t4`;",
 	}
 
-	mock.ExpectQuery("BEGIN; SET @ticdc_ts := TIDB_PARSE_TSO(@@tidb_current_ts); ROLLBACK; SELECT @ticdc_ts; SET @ticdc_ts=NULL;").
-		WillReturnRows(sqlmock.NewRows([]string{"@ticdc_ts"}))
 	mock.ExpectBegin()
 	mock.ExpectExec("USE `test`;").WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectExec("SET TIMESTAMP = DEFAULT").WillReturnResult(sqlmock.NewResult(0, 0))

@@ -272,9 +272,9 @@ func (w *Writer) logDMLTxnErr(
 	dmls *preparedDMLs, attempt int,
 ) error {
 	if isRetryableDMLError(err) {
-		dmlSummary := dmls.String()
-		if attempt > 1 {
-			dmlSummary = dmls.LogWithoutValues()
+		dmlSummary := dmls.LogWithoutValues()
+		if attempt <= 1 || uint64(attempt) >= w.cfg.DMLMaxRetry {
+			dmlSummary = dmls.String()
 		}
 		log.Warn("execute DMLs with error, retry later",
 			zap.String("keyspace", changefeed.Keyspace()),
