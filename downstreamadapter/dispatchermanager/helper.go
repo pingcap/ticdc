@@ -170,6 +170,36 @@ func (w *Watermark) Set(watermark *heartbeatpb.Watermark) {
 	w.Watermark = watermark
 }
 
+type changefeedMessage interface {
+	GetChangefeedID() *heartbeatpb.ChangefeedID
+}
+
+type dispatcherManagerMessageHandler[T changefeedMessage] struct{}
+
+func (dispatcherManagerMessageHandler[T]) Path(event T) common.GID {
+	return common.NewChangefeedGIDFromPB(event.GetChangefeedID())
+}
+
+func (dispatcherManagerMessageHandler[T]) GetSize(_ T) int { return 0 }
+
+func (dispatcherManagerMessageHandler[T]) IsPaused(_ T) bool { return false }
+
+func (dispatcherManagerMessageHandler[T]) GetArea(_ common.GID, _ *DispatcherManager) int {
+	return 0
+}
+
+func (dispatcherManagerMessageHandler[T]) GetMetricLabel(dest *DispatcherManager) string {
+	return dest.changefeedID.String()
+}
+
+func (dispatcherManagerMessageHandler[T]) GetTimestamp(_ T) dynstream.Timestamp { return 0 }
+
+func (dispatcherManagerMessageHandler[T]) GetType(_ T) dynstream.EventType {
+	return dynstream.DefaultEventType
+}
+
+func (dispatcherManagerMessageHandler[T]) OnDrop(_ T) any { return nil }
+
 func newSchedulerDispatcherRequestDynamicStream() dynstream.DynamicStream[int, common.GID, SchedulerDispatcherRequest, *DispatcherManager, *SchedulerDispatcherRequestHandler] {
 	option := dynstream.NewOption()
 	option.BatchCount = 1024
@@ -190,10 +220,8 @@ func NewSchedulerDispatcherRequest(from node.ID, req *heartbeatpb.ScheduleDispat
 	return SchedulerDispatcherRequest{From: from, ScheduleDispatcherRequest: req}
 }
 
-type SchedulerDispatcherRequestHandler struct{}
-
-func (h *SchedulerDispatcherRequestHandler) Path(scheduleDispatcherRequest SchedulerDispatcherRequest) common.GID {
-	return common.NewChangefeedGIDFromPB(scheduleDispatcherRequest.ChangefeedID)
+type SchedulerDispatcherRequestHandler struct {
+	dispatcherManagerMessageHandler[SchedulerDispatcherRequest]
 }
 
 // Handle handles the SchedulerDispatcherRequest events, which are operators from the maintainer to add or remove dispatchers.
@@ -447,23 +475,6 @@ func deleteCreatedOperators[T dispatcher.Dispatcher](
 	}
 }
 
-func (h *SchedulerDispatcherRequestHandler) GetSize(_ SchedulerDispatcherRequest) int { return 0 }
-func (h *SchedulerDispatcherRequestHandler) IsPaused(_ SchedulerDispatcherRequest) bool {
-	return false
-}
-
-func (h *SchedulerDispatcherRequestHandler) GetArea(_ common.GID, _ *DispatcherManager) int {
-	return 0
-}
-
-func (h *SchedulerDispatcherRequestHandler) GetMetricLabel(dest *DispatcherManager) string {
-	return dest.changefeedID.String()
-}
-
-func (h *SchedulerDispatcherRequestHandler) GetTimestamp(_ SchedulerDispatcherRequest) dynstream.Timestamp {
-	return 0
-}
-
 func (h *SchedulerDispatcherRequestHandler) GetType(event SchedulerDispatcherRequest) dynstream.EventType {
 	// we do batch for create dispatcher now.
 	switch event.ScheduleAction {
@@ -475,10 +486,6 @@ func (h *SchedulerDispatcherRequestHandler) GetType(event SchedulerDispatcherReq
 		log.Warn("ignore unknown schedule action", zap.Int32("action", int32(event.ScheduleAction)))
 	}
 	return dynstream.DefaultEventType
-}
-
-func (h *SchedulerDispatcherRequestHandler) OnDrop(event SchedulerDispatcherRequest) interface{} {
-	return nil
 }
 
 func newHeartBeatResponseDynamicStream(dds dynstream.DynamicStream[common.GID, common.DispatcherID, dispatcher.DispatcherStatusWithID, dispatcher.Dispatcher, *dispatcher.DispatcherStatusHandler]) dynstream.DynamicStream[int, common.GID, HeartBeatResponse, *DispatcherManager, *HeartBeatResponseHandler] {
@@ -493,22 +500,13 @@ type HeartBeatResponse struct {
 	*heartbeatpb.HeartBeatResponse
 }
 
-// NewHeartBeatResponse carries the sender node with the heartbeat so stale
-// maintainer responses cannot update dispatcher state.
-func NewHeartBeatResponse(from node.ID, resp *heartbeatpb.HeartBeatResponse) HeartBeatResponse {
-	return HeartBeatResponse{From: from, HeartBeatResponse: resp}
-}
-
 type HeartBeatResponseHandler struct {
+	dispatcherManagerMessageHandler[HeartBeatResponse]
 	dispatcherStatusDynamicStream dynstream.DynamicStream[common.GID, common.DispatcherID, dispatcher.DispatcherStatusWithID, dispatcher.Dispatcher, *dispatcher.DispatcherStatusHandler]
 }
 
 func newHeartBeatResponseHandler(dds dynstream.DynamicStream[common.GID, common.DispatcherID, dispatcher.DispatcherStatusWithID, dispatcher.Dispatcher, *dispatcher.DispatcherStatusHandler]) *HeartBeatResponseHandler {
 	return &HeartBeatResponseHandler{dispatcherStatusDynamicStream: dds}
-}
-
-func (h *HeartBeatResponseHandler) Path(HeartbeatResponse HeartBeatResponse) common.GID {
-	return common.NewChangefeedGIDFromPB(HeartbeatResponse.ChangefeedID)
 }
 
 func (h *HeartBeatResponseHandler) Handle(dispatcherManager *DispatcherManager, resps ...HeartBeatResponse) bool {
@@ -519,7 +517,14 @@ func (h *HeartBeatResponseHandler) Handle(dispatcherManager *DispatcherManager, 
 	heartbeatResponse := resps[0]
 	dispatcherManager.MaintainerFenceMu.Lock()
 	defer dispatcherManager.MaintainerFenceMu.Unlock()
-	if !isHeartBeatResponseAllowed(dispatcherManager, heartbeatResponse) {
+	if !isMaintainerControlMessageAllowed(
+		dispatcherManager,
+		"drop stale heartbeat response",
+		"responseMaintainerEpoch",
+		heartbeatResponse.ChangefeedID,
+		heartbeatResponse.From,
+		heartbeatResponse.MaintainerEpoch,
+	) {
 		return false
 	}
 	dispatcherStatuses := heartbeatResponse.GetDispatcherStatuses()
@@ -559,42 +564,7 @@ func (h *HeartBeatResponseHandler) Handle(dispatcherManager *DispatcherManager, 
 	return false
 }
 
-// isHeartBeatResponseAllowed drops dispatcher heartbeats from stale maintainers
-// before they can update table state or complete scheduler operators.
-func isHeartBeatResponseAllowed(dispatcherManager *DispatcherManager, heartbeatResponse HeartBeatResponse) bool {
-	return isMaintainerControlMessageAllowed(
-		dispatcherManager,
-		"drop stale heartbeat response",
-		"responseMaintainerEpoch",
-		heartbeatResponse.ChangefeedID,
-		heartbeatResponse.From,
-		heartbeatResponse.MaintainerEpoch,
-	)
-}
-
-func (h *HeartBeatResponseHandler) GetSize(event HeartBeatResponse) int   { return 0 }
-func (h *HeartBeatResponseHandler) IsPaused(event HeartBeatResponse) bool { return false }
-func (h *HeartBeatResponseHandler) GetArea(_ common.GID, _ *DispatcherManager) int {
-	return 0
-}
-
-func (h *HeartBeatResponseHandler) GetMetricLabel(dest *DispatcherManager) string {
-	return dest.changefeedID.String()
-}
-
-func (h *HeartBeatResponseHandler) GetTimestamp(event HeartBeatResponse) dynstream.Timestamp {
-	return 0
-}
-
-func (h *HeartBeatResponseHandler) GetType(event HeartBeatResponse) dynstream.EventType {
-	return dynstream.DefaultEventType
-}
-
-func (h *HeartBeatResponseHandler) OnDrop(event HeartBeatResponse) interface{} {
-	return nil
-}
-
-// checkpointTsMessageDynamicStream is responsible for push checkpointTsMessage to the corresponding table trigger event dispatcher.
+// newCheckpointTsMessageDynamicStream is responsible for push checkpointTsMessage to the corresponding table trigger event dispatcher.
 func newCheckpointTsMessageDynamicStream() dynstream.DynamicStream[int, common.GID, CheckpointTsMessage, *DispatcherManager, *CheckpointTsMessageHandler] {
 	ds := dynstream.NewParallelDynamicStream("checkpoint-ts",
 		&CheckpointTsMessageHandler{})
@@ -607,16 +577,8 @@ type CheckpointTsMessage struct {
 	*heartbeatpb.CheckpointTsMessage
 }
 
-// NewCheckpointTsMessage carries the sender node with persisted checkpoint
-// updates so stale maintainers cannot advance downstream sink watermarks.
-func NewCheckpointTsMessage(from node.ID, msg *heartbeatpb.CheckpointTsMessage) CheckpointTsMessage {
-	return CheckpointTsMessage{From: from, CheckpointTsMessage: msg}
-}
-
-type CheckpointTsMessageHandler struct{}
-
-func (h *CheckpointTsMessageHandler) Path(checkpointTsMessage CheckpointTsMessage) common.GID {
-	return common.NewChangefeedGIDFromPB(checkpointTsMessage.ChangefeedID)
+type CheckpointTsMessageHandler struct {
+	dispatcherManagerMessageHandler[CheckpointTsMessage]
 }
 
 func (h *CheckpointTsMessageHandler) Handle(dispatcherManager *DispatcherManager, messages ...CheckpointTsMessage) bool {
@@ -641,28 +603,6 @@ func (h *CheckpointTsMessageHandler) Handle(dispatcherManager *DispatcherManager
 	return false
 }
 
-func (h *CheckpointTsMessageHandler) GetSize(event CheckpointTsMessage) int   { return 0 }
-func (h *CheckpointTsMessageHandler) IsPaused(event CheckpointTsMessage) bool { return false }
-func (h *CheckpointTsMessageHandler) GetArea(_ common.GID, _ *DispatcherManager) int {
-	return 0
-}
-
-func (h *CheckpointTsMessageHandler) GetMetricLabel(dest *DispatcherManager) string {
-	return dest.changefeedID.String()
-}
-
-func (h *CheckpointTsMessageHandler) GetTimestamp(event CheckpointTsMessage) dynstream.Timestamp {
-	return 0
-}
-
-func (h *CheckpointTsMessageHandler) GetType(event CheckpointTsMessage) dynstream.EventType {
-	return dynstream.DefaultEventType
-}
-
-func (h *CheckpointTsMessageHandler) OnDrop(event CheckpointTsMessage) interface{} {
-	return nil
-}
-
 // RedoResolvedTsForwardMessageDynamicStream is responsible for push RedoResolvedTsForwardMessage to the corresponding table trigger event dispatcher.
 func newRedoResolvedTsForwardMessageDynamicStream() dynstream.DynamicStream[int, common.GID, RedoResolvedTsForwardMessage, *DispatcherManager, *RedoResolvedTsForwardMessageHandler] {
 	ds := dynstream.NewParallelDynamicStream("redo-resolved-ts",
@@ -676,16 +616,8 @@ type RedoResolvedTsForwardMessage struct {
 	*heartbeatpb.RedoResolvedTsForwardMessage
 }
 
-// NewRedoResolvedTsForwardMessage carries the sender node with redo
-// resolved-ts updates so stale maintainers cannot unblock redo dispatchers.
-func NewRedoResolvedTsForwardMessage(from node.ID, msg *heartbeatpb.RedoResolvedTsForwardMessage) RedoResolvedTsForwardMessage {
-	return RedoResolvedTsForwardMessage{From: from, RedoResolvedTsForwardMessage: msg}
-}
-
-type RedoResolvedTsForwardMessageHandler struct{}
-
-func (h *RedoResolvedTsForwardMessageHandler) Path(RedoResolvedTsForwardMessage RedoResolvedTsForwardMessage) common.GID {
-	return common.NewChangefeedGIDFromPB(RedoResolvedTsForwardMessage.ChangefeedID)
+type RedoResolvedTsForwardMessageHandler struct {
+	dispatcherManagerMessageHandler[RedoResolvedTsForwardMessage]
 }
 
 func (h *RedoResolvedTsForwardMessageHandler) Handle(dispatcherManager *DispatcherManager, messages ...RedoResolvedTsForwardMessage) bool {
@@ -695,7 +627,14 @@ func (h *RedoResolvedTsForwardMessageHandler) Handle(dispatcherManager *Dispatch
 	}
 	msg := messages[0]
 	dispatcherManager.MaintainerFenceMu.Lock()
-	if !isRedoResolvedTsForwardMessageAllowed(dispatcherManager, msg) {
+	if !isMaintainerControlMessageAllowed(
+		dispatcherManager,
+		"drop stale redo resolved ts forward message",
+		"requestMaintainerEpoch",
+		msg.ChangefeedID,
+		msg.From,
+		msg.MaintainerEpoch,
+	) {
 		dispatcherManager.MaintainerFenceMu.Unlock()
 		return false
 	}
@@ -711,47 +650,6 @@ func (h *RedoResolvedTsForwardMessageHandler) Handle(dispatcherManager *Dispatch
 	return false
 }
 
-// isRedoResolvedTsForwardMessageAllowed drops redo resolved-ts updates from
-// stale maintainers before they can unblock cached events.
-func isRedoResolvedTsForwardMessageAllowed(dispatcherManager *DispatcherManager, msg RedoResolvedTsForwardMessage) bool {
-	return isMaintainerControlMessageAllowed(
-		dispatcherManager,
-		"drop stale redo resolved ts forward message",
-		"requestMaintainerEpoch",
-		msg.ChangefeedID,
-		msg.From,
-		msg.MaintainerEpoch,
-	)
-}
-
-func (h *RedoResolvedTsForwardMessageHandler) GetSize(event RedoResolvedTsForwardMessage) int {
-	return 0
-}
-
-func (h *RedoResolvedTsForwardMessageHandler) IsPaused(event RedoResolvedTsForwardMessage) bool {
-	return false
-}
-
-func (h *RedoResolvedTsForwardMessageHandler) GetArea(_ common.GID, _ *DispatcherManager) int {
-	return 0
-}
-
-func (h *RedoResolvedTsForwardMessageHandler) GetMetricLabel(dest *DispatcherManager) string {
-	return dest.changefeedID.String()
-}
-
-func (h *RedoResolvedTsForwardMessageHandler) GetTimestamp(event RedoResolvedTsForwardMessage) dynstream.Timestamp {
-	return 0
-}
-
-func (h *RedoResolvedTsForwardMessageHandler) GetType(event RedoResolvedTsForwardMessage) dynstream.EventType {
-	return dynstream.DefaultEventType
-}
-
-func (h *RedoResolvedTsForwardMessageHandler) OnDrop(event RedoResolvedTsForwardMessage) interface{} {
-	return nil
-}
-
 // newRedoMetaMessageDynamicStream is responsible for push RedoMetaMessage to the corresponding table trigger dispatcher.
 func newRedoMetaMessageDynamicStream() dynstream.DynamicStream[int, common.GID, RedoMetaMessage, *DispatcherManager, *RedoMetaMessageHandler] {
 	ds := dynstream.NewParallelDynamicStream("redo-meta",
@@ -765,16 +663,8 @@ type RedoMetaMessage struct {
 	*heartbeatpb.RedoMetaMessage
 }
 
-// NewRedoMetaMessage carries the sender node with redo meta updates so redo
-// metadata cannot be advanced by stale maintainers after ownership changes.
-func NewRedoMetaMessage(from node.ID, msg *heartbeatpb.RedoMetaMessage) RedoMetaMessage {
-	return RedoMetaMessage{From: from, RedoMetaMessage: msg}
-}
-
-type RedoMetaMessageHandler struct{}
-
-func (h *RedoMetaMessageHandler) Path(redoMetaMessage RedoMetaMessage) common.GID {
-	return common.NewChangefeedGIDFromPB(redoMetaMessage.ChangefeedID)
+type RedoMetaMessageHandler struct {
+	dispatcherManagerMessageHandler[RedoMetaMessage]
 }
 
 func (h *RedoMetaMessageHandler) Handle(dispatcherManager *DispatcherManager, messages ...RedoMetaMessage) bool {
@@ -785,26 +675,20 @@ func (h *RedoMetaMessageHandler) Handle(dispatcherManager *DispatcherManager, me
 	msg := messages[0]
 	dispatcherManager.MaintainerFenceMu.Lock()
 	defer dispatcherManager.MaintainerFenceMu.Unlock()
-	if !isRedoMetaMessageAllowed(dispatcherManager, msg) {
-		return false
-	}
-	if dispatcherManager.GetTableTriggerRedoDispatcher() != nil {
-		dispatcherManager.UpdateRedoMeta(msg.CheckpointTs, msg.ResolvedTs)
-	}
-	return false
-}
-
-// isRedoMetaMessageAllowed drops redo meta updates from stale maintainers
-// before they can advance redo recovery boundaries.
-func isRedoMetaMessageAllowed(dispatcherManager *DispatcherManager, msg RedoMetaMessage) bool {
-	return isMaintainerControlMessageAllowed(
+	if !isMaintainerControlMessageAllowed(
 		dispatcherManager,
 		"drop stale redo meta message",
 		"requestMaintainerEpoch",
 		msg.ChangefeedID,
 		msg.From,
 		msg.MaintainerEpoch,
-	)
+	) {
+		return false
+	}
+	if dispatcherManager.GetTableTriggerRedoDispatcher() != nil {
+		dispatcherManager.UpdateRedoMeta(msg.CheckpointTs, msg.ResolvedTs)
+	}
+	return false
 }
 
 func isMaintainerControlMessageAllowed(
@@ -820,19 +704,6 @@ func isMaintainerControlMessageAllowed(
 	if admission.allowed {
 		return true
 	}
-	logStaleMaintainerControlMessage(logMessage, epochField, changefeedID, from, maintainerEpoch, admission, extraFields...)
-	return false
-}
-
-func logStaleMaintainerControlMessage(
-	logMessage string,
-	epochField string,
-	changefeedID *heartbeatpb.ChangefeedID,
-	from node.ID,
-	maintainerEpoch uint64,
-	admission maintainerRequestAdmission,
-	extraFields ...zap.Field,
-) {
 	fields := make([]zap.Field, 0, 5+len(extraFields))
 	fields = append(fields,
 		zap.String("changefeedID", changefeedID.String()),
@@ -843,28 +714,7 @@ func logStaleMaintainerControlMessage(
 	)
 	fields = append(fields, extraFields...)
 	log.Warn(logMessage, fields...)
-}
-
-func (h *RedoMetaMessageHandler) GetSize(event RedoMetaMessage) int   { return 0 }
-func (h *RedoMetaMessageHandler) IsPaused(event RedoMetaMessage) bool { return false }
-func (h *RedoMetaMessageHandler) GetArea(_ common.GID, _ *DispatcherManager) int {
-	return 0
-}
-
-func (h *RedoMetaMessageHandler) GetMetricLabel(dest *DispatcherManager) string {
-	return dest.changefeedID.String()
-}
-
-func (h *RedoMetaMessageHandler) GetTimestamp(event RedoMetaMessage) dynstream.Timestamp {
-	return 0
-}
-
-func (h *RedoMetaMessageHandler) GetType(event RedoMetaMessage) dynstream.EventType {
-	return dynstream.DefaultEventType
-}
-
-func (h *RedoMetaMessageHandler) OnDrop(event RedoMetaMessage) interface{} {
-	return nil
+	return false
 }
 
 func newMergeDispatcherRequestDynamicStream() dynstream.DynamicStream[int, common.GID, MergeDispatcherRequest, *DispatcherManager, *MergeDispatcherRequestHandler] {
@@ -879,16 +729,8 @@ type MergeDispatcherRequest struct {
 	*heartbeatpb.MergeDispatcherRequest
 }
 
-// NewMergeDispatcherRequest carries the sender node together with the request
-// so the handler can apply the dispatcher-manager maintainer fence.
-func NewMergeDispatcherRequest(from node.ID, req *heartbeatpb.MergeDispatcherRequest) MergeDispatcherRequest {
-	return MergeDispatcherRequest{From: from, MergeDispatcherRequest: req}
-}
-
-type MergeDispatcherRequestHandler struct{}
-
-func (h *MergeDispatcherRequestHandler) Path(mergeDispatcherRequest MergeDispatcherRequest) common.GID {
-	return common.NewChangefeedGIDFromPB(mergeDispatcherRequest.ChangefeedID)
+type MergeDispatcherRequestHandler struct {
+	dispatcherManagerMessageHandler[MergeDispatcherRequest]
 }
 
 func (h *MergeDispatcherRequestHandler) Handle(dispatcherManager *DispatcherManager, reqs ...MergeDispatcherRequest) bool {
@@ -923,26 +765,4 @@ func (h *MergeDispatcherRequestHandler) Handle(dispatcherManager *DispatcherMana
 		dispatcherManager.MaybeCleanupMergeOperator(mergeDispatcherRequest.MergeDispatcherRequest)
 	}
 	return false
-}
-
-func (h *MergeDispatcherRequestHandler) GetSize(event MergeDispatcherRequest) int   { return 0 }
-func (h *MergeDispatcherRequestHandler) IsPaused(event MergeDispatcherRequest) bool { return false }
-func (h *MergeDispatcherRequestHandler) GetArea(_ common.GID, _ *DispatcherManager) int {
-	return 0
-}
-
-func (h *MergeDispatcherRequestHandler) GetMetricLabel(dest *DispatcherManager) string {
-	return dest.changefeedID.String()
-}
-
-func (h *MergeDispatcherRequestHandler) GetTimestamp(event MergeDispatcherRequest) dynstream.Timestamp {
-	return 0
-}
-
-func (h *MergeDispatcherRequestHandler) GetType(event MergeDispatcherRequest) dynstream.EventType {
-	return dynstream.DefaultEventType
-}
-
-func (h *MergeDispatcherRequestHandler) OnDrop(event MergeDispatcherRequest) interface{} {
-	return nil
 }

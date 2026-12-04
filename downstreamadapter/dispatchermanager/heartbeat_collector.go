@@ -253,73 +253,87 @@ func (c *HeartBeatCollector) sendBlockStatusMessages(ctx context.Context) error 
 	}
 }
 
+type changefeedMessagePusher[T any] interface {
+	Push(path common.GID, event T)
+}
+
+func pushChangefeedMessage[T changefeedMessage](
+	ds changefeedMessagePusher[T],
+	from node.ID,
+	warnMsg string,
+	event T,
+) bool {
+	changefeedID := event.GetChangefeedID()
+	if changefeedID == nil {
+		log.Warn(warnMsg, zap.Stringer("from", from))
+		return false
+	}
+	ds.Push(common.NewChangefeedGIDFromPB(changefeedID), event)
+	return true
+}
+
 func (c *HeartBeatCollector) RecvMessages(_ context.Context, msg *messaging.TargetMessage) error {
 	switch msg.Type {
 	case messaging.TypeHeartBeatResponse:
 		// TODO: Change a more appropriate name for HeartBeatResponse. It should be BlockStatusResponse or something else.
 		heartbeatResponse := msg.Message[0].(*heartbeatpb.HeartBeatResponse)
-		if heartbeatResponse.ChangefeedID == nil {
-			log.Warn("ignore heartbeat response without changefeed ID", zap.Stringer("from", msg.From))
-			return nil
-		}
-		c.heartBeatResponseDynamicStream.Push(
-			common.NewChangefeedGIDFromPB(heartbeatResponse.ChangefeedID),
-			NewHeartBeatResponse(msg.From, heartbeatResponse))
+		pushChangefeedMessage(
+			c.heartBeatResponseDynamicStream,
+			msg.From,
+			"ignore heartbeat response without changefeed ID",
+			HeartBeatResponse{From: msg.From, HeartBeatResponse: heartbeatResponse},
+		)
 	case messaging.TypeScheduleDispatcherRequest:
 		schedulerDispatcherRequest := msg.Message[0].(*heartbeatpb.ScheduleDispatcherRequest)
-		if schedulerDispatcherRequest.ChangefeedID == nil {
-			log.Warn("ignore schedule dispatcher request without changefeed ID", zap.Stringer("from", msg.From))
-			return nil
-		}
-		if !isValidScheduleAction(schedulerDispatcherRequest.ScheduleAction) {
+		if schedulerDispatcherRequest.ChangefeedID != nil && !isValidScheduleAction(schedulerDispatcherRequest.ScheduleAction) {
 			log.Warn("ignore schedule dispatcher request with unknown action",
 				zap.Stringer("from", msg.From),
 				zap.Int32("action", int32(schedulerDispatcherRequest.ScheduleAction)))
 			return nil
 		}
-		c.schedulerDispatcherRequestDynamicStream.Push(
-			common.NewChangefeedGIDFromPB(schedulerDispatcherRequest.ChangefeedID),
-			NewSchedulerDispatcherRequest(msg.From, schedulerDispatcherRequest))
-		// TODO: check metrics
-		handleDispatcherRequsetCounter.WithLabelValues("default", schedulerDispatcherRequest.ChangefeedID.Name, "receive").Inc()
+		if pushChangefeedMessage(
+			c.schedulerDispatcherRequestDynamicStream,
+			msg.From,
+			"ignore schedule dispatcher request without changefeed ID",
+			NewSchedulerDispatcherRequest(msg.From, schedulerDispatcherRequest),
+		) {
+			// TODO: check metrics
+			handleDispatcherRequsetCounter.WithLabelValues("default", schedulerDispatcherRequest.ChangefeedID.Name, "receive").Inc()
+		}
 	case messaging.TypeCheckpointTsMessage:
 		checkpointTsMessage := msg.Message[0].(*heartbeatpb.CheckpointTsMessage)
-		if checkpointTsMessage.ChangefeedID == nil {
-			log.Warn("ignore checkpoint ts message without changefeed ID", zap.Stringer("from", msg.From))
-			return nil
-		}
-		c.checkpointTsMessageDynamicStream.Push(
-			common.NewChangefeedGIDFromPB(checkpointTsMessage.ChangefeedID),
-			NewCheckpointTsMessage(msg.From, checkpointTsMessage))
+		pushChangefeedMessage(
+			c.checkpointTsMessageDynamicStream,
+			msg.From,
+			"ignore checkpoint ts message without changefeed ID",
+			CheckpointTsMessage{From: msg.From, CheckpointTsMessage: checkpointTsMessage},
+		)
 	case messaging.TypeRedoResolvedTsForwardMessage:
 		redoMessage := msg.Message[0].(*heartbeatpb.RedoResolvedTsForwardMessage)
-		if redoMessage.ChangefeedID == nil {
-			log.Warn("ignore redo resolved ts forward message without changefeed ID", zap.Stringer("from", msg.From))
-			return nil
-		}
-		c.redoResolvedTsForwardMessageDynamicStream.Push(
-			common.NewChangefeedGIDFromPB(redoMessage.ChangefeedID),
-			NewRedoResolvedTsForwardMessage(msg.From, redoMessage))
+		pushChangefeedMessage(
+			c.redoResolvedTsForwardMessageDynamicStream,
+			msg.From,
+			"ignore redo resolved ts forward message without changefeed ID",
+			RedoResolvedTsForwardMessage{From: msg.From, RedoResolvedTsForwardMessage: redoMessage},
+		)
 	case messaging.TypeRedoMetaMessage:
 		redoMessage := msg.Message[0].(*heartbeatpb.RedoMetaMessage)
-		if redoMessage.ChangefeedID == nil {
-			log.Warn("ignore redo meta message without changefeed ID", zap.Stringer("from", msg.From))
-			return nil
-		}
-		c.redoMetaMessageDynamicStream.Push(
-			common.NewChangefeedGIDFromPB(redoMessage.ChangefeedID),
-			NewRedoMetaMessage(msg.From, redoMessage))
+		pushChangefeedMessage(
+			c.redoMetaMessageDynamicStream,
+			msg.From,
+			"ignore redo meta message without changefeed ID",
+			RedoMetaMessage{From: msg.From, RedoMetaMessage: redoMessage},
+		)
 	case messaging.TypeMergeDispatcherRequest:
 		mergeDispatcherRequest := msg.Message[0].(*heartbeatpb.MergeDispatcherRequest)
-		if mergeDispatcherRequest.ChangefeedID == nil {
-			log.Warn("ignore merge dispatcher request without changefeed ID", zap.Stringer("from", msg.From))
-			return nil
-		}
 		// The handler owns journaling because it first applies the maintainer fence.
 		// Tracking here would let stale requests leak into bootstrap recovery.
-		c.mergeDispatcherRequestDynamicStream.Push(
-			common.NewChangefeedGIDFromPB(mergeDispatcherRequest.ChangefeedID),
-			NewMergeDispatcherRequest(msg.From, mergeDispatcherRequest))
+		pushChangefeedMessage(
+			c.mergeDispatcherRequestDynamicStream,
+			msg.From,
+			"ignore merge dispatcher request without changefeed ID",
+			MergeDispatcherRequest{From: msg.From, MergeDispatcherRequest: mergeDispatcherRequest},
+		)
 	default:
 		log.Warn("unknown message type, ignore it",
 			zap.String("type", msg.Type.String()))
