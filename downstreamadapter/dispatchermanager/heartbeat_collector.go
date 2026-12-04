@@ -257,7 +257,7 @@ type changefeedMessagePusher[T any] interface {
 	Push(path common.GID, event T)
 }
 
-func pushChangefeedMessage[T changefeedMessage](
+func pushChangefeedMessage[T messaging.ChangefeedMessage](
 	ds changefeedMessagePusher[T],
 	from node.ID,
 	msgType messaging.IOType,

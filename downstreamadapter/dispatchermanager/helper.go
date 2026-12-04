@@ -25,6 +25,7 @@ import (
 	"github.com/pingcap/ticdc/heartbeatpb"
 	"github.com/pingcap/ticdc/pkg/common"
 	"github.com/pingcap/ticdc/pkg/config"
+	"github.com/pingcap/ticdc/pkg/messaging"
 	"github.com/pingcap/ticdc/pkg/node"
 	"github.com/pingcap/ticdc/pkg/util"
 	"github.com/pingcap/ticdc/utils/dynstream"
@@ -170,11 +171,7 @@ func (w *Watermark) Set(watermark *heartbeatpb.Watermark) {
 	w.Watermark = watermark
 }
 
-type changefeedMessage interface {
-	GetChangefeedID() *heartbeatpb.ChangefeedID
-}
-
-type dispatcherManagerMessageHandler[T changefeedMessage] struct{}
+type dispatcherManagerMessageHandler[T messaging.ChangefeedMessage] struct{}
 
 func (dispatcherManagerMessageHandler[T]) Path(event T) common.GID {
 	return common.NewChangefeedGIDFromPB(event.GetChangefeedID())

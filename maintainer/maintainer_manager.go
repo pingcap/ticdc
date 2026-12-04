@@ -184,7 +184,7 @@ func (m *Manager) recvMessages(ctx context.Context, msg *messaging.TargetMessage
 		messaging.TypeHeartBeatRequest,
 		messaging.TypeBlockStatusRequest,
 		messaging.TypeRedoResolvedTsProgressMessage:
-		cfID := msg.Message[0].(interface{ GetChangefeedID() *heartbeatpb.ChangefeedID }).GetChangefeedID()
+		cfID := msg.Message[0].(messaging.ChangefeedMessage).GetChangefeedID()
 		if cfID == nil {
 			log.Warn("ignore invalid maintainer message",
 				zap.Stringer("from", msg.From),
