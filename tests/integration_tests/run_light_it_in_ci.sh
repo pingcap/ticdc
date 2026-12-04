@@ -36,7 +36,7 @@ mysql_groups=(
 	# G01
 	'common_1 large_txn large_txn_split foreign_key changefeed_pause_resume fail_over_ddl_B'
 	# G02
-	'new_ci_collation safe_mode savepoint fail_over_ddl_C unsplittable_tables'
+	'new_ci_collation safe_mode savepoint fail_over_ddl_C unsplittable_tables puller_span_split'
 	# G03
 	'capture_suicide_while_balance_table capture_local_fence_on_session_done kv_client_stream_reconnect ddl_default_current_timestamp fail_over_ddl_D'
 	# G04
