@@ -45,6 +45,7 @@ func encodeRowChangedEvent(
 
 	keyWriter.WriteObject(func() {
 		keyWriter.WriteUint64Field("ts", e.CommitTs)
+
 		keyWriter.WriteStringField("scm", e.TableInfo.GetTargetSchemaName())
 		keyWriter.WriteStringField("tbl", e.TableInfo.GetTargetTableName())
 		keyWriter.WriteIntField("t", int(common.MessageTypeRow))
