@@ -713,16 +713,13 @@ func isMaintainerControlMessageAllowed(
 	if admission.allowed {
 		return true
 	}
-	fields := make([]zap.Field, 0, 5+len(extraFields))
-	fields = append(fields,
+	log.Warn("drop message from stale maintainer", append([]zap.Field{
 		zap.String("changefeedID", changefeedID.String()),
 		zap.String("from", from.String()),
 		zap.Uint64("maintainerEpoch", maintainerEpoch),
 		zap.Uint64("currentMaintainerEpoch", admission.currentEpoch),
 		zap.String("currentMaintainer", admission.currentMaintainer.String()),
-	)
-	fields = append(fields, extraFields...)
-	log.Warn("drop message from stale maintainer", fields...)
+	}, extraFields...)...)
 	return false
 }
 

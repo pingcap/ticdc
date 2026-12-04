@@ -698,13 +698,10 @@ func TestCheckpointTsMessageHandlerSkipsWriteAfterLocalFence(t *testing.T) {
 
 	manager.LocalFence()
 	handler := &CheckpointTsMessageHandler{}
-	handler.Handle(manager, CheckpointTsMessage{
-		From: manager.GetMaintainerID(),
-		CheckpointTsMessage: &heartbeatpb.CheckpointTsMessage{
-			ChangefeedID: manager.changefeedID.ToPB(),
-			CheckpointTs: 100,
-		},
-	})
+	handler.Handle(manager, NewCheckpointTsMessage(manager.GetMaintainerID(), &heartbeatpb.CheckpointTsMessage{
+		ChangefeedID: manager.changefeedID.ToPB(),
+		CheckpointTs: 100,
+	}))
 }
 
 func TestLocalFenceWithRedoEnabledBeforeRedoSinkInitialized(t *testing.T) {

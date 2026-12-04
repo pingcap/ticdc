@@ -253,25 +253,14 @@ func (c *HeartBeatCollector) sendBlockStatusMessages(ctx context.Context) error 
 	}
 }
 
-type changefeedMessagePusher[T any] interface {
-	Push(path common.GID, event T)
-}
-
-func pushChangefeedMessage[T messaging.ChangefeedMessage](
-	ds changefeedMessagePusher[T],
-	from node.ID,
-	msgType messaging.IOType,
-	event T,
-) bool {
-	changefeedID := event.GetChangefeedID()
+func changefeedPath(from node.ID, msgType messaging.IOType, changefeedID *heartbeatpb.ChangefeedID) (common.GID, bool) {
 	if changefeedID == nil {
 		log.Warn("ignore message without changefeed ID",
 			zap.Stringer("from", from),
 			zap.String("type", msgType.String()))
-		return false
+		return common.GID{}, false
 	}
-	ds.Push(common.NewChangefeedGIDFromPB(changefeedID), event)
-	return true
+	return common.NewChangefeedGIDFromPB(changefeedID), true
 }
 
 func (c *HeartBeatCollector) RecvMessages(_ context.Context, msg *messaging.TargetMessage) error {
@@ -279,12 +268,9 @@ func (c *HeartBeatCollector) RecvMessages(_ context.Context, msg *messaging.Targ
 	case messaging.TypeHeartBeatResponse:
 		// TODO: Change a more appropriate name for HeartBeatResponse. It should be BlockStatusResponse or something else.
 		heartbeatResponse := msg.Message[0].(*heartbeatpb.HeartBeatResponse)
-		pushChangefeedMessage(
-			c.heartBeatResponseDynamicStream,
-			msg.From,
-			msg.Type,
-			NewHeartBeatResponse(msg.From, heartbeatResponse),
-		)
+		if path, ok := changefeedPath(msg.From, msg.Type, heartbeatResponse.ChangefeedID); ok {
+			c.heartBeatResponseDynamicStream.Push(path, NewHeartBeatResponse(msg.From, heartbeatResponse))
+		}
 	case messaging.TypeScheduleDispatcherRequest:
 		schedulerDispatcherRequest := msg.Message[0].(*heartbeatpb.ScheduleDispatcherRequest)
 		if schedulerDispatcherRequest.ChangefeedID != nil && !isValidScheduleAction(schedulerDispatcherRequest.ScheduleAction) {
@@ -293,49 +279,33 @@ func (c *HeartBeatCollector) RecvMessages(_ context.Context, msg *messaging.Targ
 				zap.Int32("action", int32(schedulerDispatcherRequest.ScheduleAction)))
 			return nil
 		}
-		if pushChangefeedMessage(
-			c.schedulerDispatcherRequestDynamicStream,
-			msg.From,
-			msg.Type,
-			NewSchedulerDispatcherRequest(msg.From, schedulerDispatcherRequest),
-		) {
+		if path, ok := changefeedPath(msg.From, msg.Type, schedulerDispatcherRequest.ChangefeedID); ok {
+			c.schedulerDispatcherRequestDynamicStream.Push(path, NewSchedulerDispatcherRequest(msg.From, schedulerDispatcherRequest))
 			// TODO: check metrics
 			handleDispatcherRequsetCounter.WithLabelValues("default", schedulerDispatcherRequest.ChangefeedID.Name, "receive").Inc()
 		}
 	case messaging.TypeCheckpointTsMessage:
 		checkpointTsMessage := msg.Message[0].(*heartbeatpb.CheckpointTsMessage)
-		pushChangefeedMessage(
-			c.checkpointTsMessageDynamicStream,
-			msg.From,
-			msg.Type,
-			NewCheckpointTsMessage(msg.From, checkpointTsMessage),
-		)
+		if path, ok := changefeedPath(msg.From, msg.Type, checkpointTsMessage.ChangefeedID); ok {
+			c.checkpointTsMessageDynamicStream.Push(path, NewCheckpointTsMessage(msg.From, checkpointTsMessage))
+		}
 	case messaging.TypeRedoResolvedTsForwardMessage:
 		redoMessage := msg.Message[0].(*heartbeatpb.RedoResolvedTsForwardMessage)
-		pushChangefeedMessage(
-			c.redoResolvedTsForwardMessageDynamicStream,
-			msg.From,
-			msg.Type,
-			NewRedoResolvedTsForwardMessage(msg.From, redoMessage),
-		)
+		if path, ok := changefeedPath(msg.From, msg.Type, redoMessage.ChangefeedID); ok {
+			c.redoResolvedTsForwardMessageDynamicStream.Push(path, NewRedoResolvedTsForwardMessage(msg.From, redoMessage))
+		}
 	case messaging.TypeRedoMetaMessage:
 		redoMessage := msg.Message[0].(*heartbeatpb.RedoMetaMessage)
-		pushChangefeedMessage(
-			c.redoMetaMessageDynamicStream,
-			msg.From,
-			msg.Type,
-			NewRedoMetaMessage(msg.From, redoMessage),
-		)
+		if path, ok := changefeedPath(msg.From, msg.Type, redoMessage.ChangefeedID); ok {
+			c.redoMetaMessageDynamicStream.Push(path, NewRedoMetaMessage(msg.From, redoMessage))
+		}
 	case messaging.TypeMergeDispatcherRequest:
 		mergeDispatcherRequest := msg.Message[0].(*heartbeatpb.MergeDispatcherRequest)
 		// The handler owns journaling because it first applies the maintainer fence.
 		// Tracking here would let stale requests leak into bootstrap recovery.
-		pushChangefeedMessage(
-			c.mergeDispatcherRequestDynamicStream,
-			msg.From,
-			msg.Type,
-			NewMergeDispatcherRequest(msg.From, mergeDispatcherRequest),
-		)
+		if path, ok := changefeedPath(msg.From, msg.Type, mergeDispatcherRequest.ChangefeedID); ok {
+			c.mergeDispatcherRequestDynamicStream.Push(path, NewMergeDispatcherRequest(msg.From, mergeDispatcherRequest))
+		}
 	default:
 		log.Warn("unknown message type, ignore it",
 			zap.String("type", msg.Type.String()))
