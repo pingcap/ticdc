@@ -149,9 +149,14 @@ func (s *Sink) WriteBlockEvent(event commonEvent.BlockEvent) error {
 			s.metricCollector.observeDDLWrite(time.Since(start))
 		}
 		log.Info("redo sink send DDL event",
-			zap.String("keyspace", s.changefeedID.Keyspace()), zap.String("changefeed", s.changefeedID.Name()),
-			zap.String("query", e.GetDDLQuery()), zap.Uint64("startTs", event.GetStartTs()), zap.Uint64("commitTs", event.GetCommitTs()),
-			zap.String("schema", e.GetSchemaName()), zap.String("table", e.GetTableName()), zap.Int64("tableID", e.GetTableID()))
+			zap.String("keyspace", s.changefeedID.Keyspace()),
+			zap.String("changefeed", s.changefeedID.Name()),
+			zap.Int64("tableID", e.GetTableID()),
+			zap.Uint64("startTs", event.GetStartTs()),
+			zap.Uint64("commitTs", event.GetCommitTs()),
+			zap.String("query", e.GetDDLQuery()),
+			zap.String("schema", e.GetSchemaName()),
+			zap.String("table", e.GetTableName()))
 	}
 	return nil
 }

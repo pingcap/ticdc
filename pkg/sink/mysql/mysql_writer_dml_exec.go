@@ -284,7 +284,7 @@ func (w *Writer) logDMLTxnErr(
 			zap.Int("count", dmls.rowCount),
 			zap.String("dmls", dmlSummary),
 			zap.Int("writerID", w.id),
-			zap.Error(err))
+			zap.Error(util.RedactError(err)))
 	} else {
 		if !w.checkIsDuplicateEntryError(err) {
 			log.Error("execute DMLs with error, can not retry",
@@ -295,7 +295,7 @@ func (w *Writer) logDMLTxnErr(
 				zap.Int("count", dmls.rowCount),
 				zap.String("dmls", dmls.String()),
 				zap.Int("writerID", w.id),
-				zap.Error(err))
+				zap.Error(util.RedactError(err)))
 		}
 	}
 	return err

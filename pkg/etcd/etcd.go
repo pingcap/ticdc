@@ -492,7 +492,9 @@ func (c *CDCEtcdClientImpl) saveChangefeedAndUpstreamInfo(
 		}
 		if len(jobResp.Kvs) == 0 {
 			// Note that status may not exist, so we don't check it here.
-			log.Debug("job status not exists", zap.Stringer("changefeed", changeFeedID))
+			log.Debug("job status not exists",
+				zap.String("keyspace", changeFeedID.Keyspace),
+				zap.String("changefeed", changeFeedID.Name))
 		} else {
 			jobModRevision = jobResp.Kvs[0].ModRevision
 		}

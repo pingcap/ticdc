@@ -210,7 +210,7 @@ func (s *sink) AddDMLEvent(event *commonEvent.DMLEvent) {
 		log.Warn("ignore dml event because sink is not normal",
 			zap.String("keyspace", s.changefeedID.Keyspace()),
 			zap.String("changefeed", s.changefeedID.Name()),
-			zap.String("dispatcherID", event.GetDispatcherID().String()))
+			zap.String("dispatcher", event.GetDispatcherID().String()))
 		return
 	}
 	s.dmlWriters.addDMLEvent(event)
@@ -237,7 +237,7 @@ func (s *sink) WriteBlockEvent(event commonEvent.BlockEvent) error {
 		err = s.writeDDLEvent(e)
 	default:
 		log.Error("cloudstorage sink doesn't support this type of block event",
-			zap.String("namespace", s.changefeedID.Keyspace()),
+			zap.String("keyspace", s.changefeedID.Keyspace()),
 			zap.String("changefeed", s.changefeedID.Name()),
 			zap.String("eventType", commonEvent.TypeToString(event.GetType())))
 		return errors.ErrInvalidEventType.GenWithStackByArgs(commonEvent.TypeToString(event.GetType()))

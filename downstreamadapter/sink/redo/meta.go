@@ -173,17 +173,17 @@ func (m *RedoMeta) Run(ctx context.Context) error {
 func (m *RedoMeta) UpdateMeta(checkpointTs, resolvedTs common.Ts) {
 	if ok := m.metaResolvedTs.checkAndSetUnflushed(resolvedTs); !ok {
 		log.Warn("update redo meta with a regressed resolved ts, ignore",
-			zap.Uint64("currResolvedTs", m.metaResolvedTs.getFlushed()),
-			zap.Uint64("recvResolvedTs", resolvedTs),
 			zap.String("keyspace", m.changeFeedID.Keyspace()),
-			zap.String("changefeed", m.changeFeedID.Name()))
+			zap.String("changefeed", m.changeFeedID.Name()),
+			zap.Uint64("currResolvedTs", m.metaResolvedTs.getFlushed()),
+			zap.Uint64("recvResolvedTs", resolvedTs))
 	}
 	if ok := m.metaCheckpointTs.checkAndSetUnflushed(checkpointTs); !ok {
 		log.Warn("update redo meta with a regressed checkpoint ts, ignore",
-			zap.Uint64("currCheckpointTs", m.metaCheckpointTs.getFlushed()),
-			zap.Uint64("recvCheckpointTs", checkpointTs),
 			zap.String("keyspace", m.changeFeedID.Keyspace()),
-			zap.String("changefeed", m.changeFeedID.Name()))
+			zap.String("changefeed", m.changeFeedID.Name()),
+			zap.Uint64("currCheckpointTs", m.metaCheckpointTs.getFlushed()),
+			zap.Uint64("recvCheckpointTs", checkpointTs))
 	}
 }
 
@@ -212,7 +212,8 @@ func (m *RedoMeta) initMeta(ctx context.Context) error {
 		log.Info("redo: meta manager walk dir",
 			zap.String("keyspace", m.changeFeedID.Keyspace()),
 			zap.String("changefeed", m.changeFeedID.Name()),
-			zap.String("path", path), zap.Int64("size", size))
+			zap.String("path", path),
+			zap.Int64("size", size))
 		// TODO: use prefix to accelerate traverse operation
 		if !strings.HasSuffix(path, redo.MetaEXT) {
 			return nil
@@ -224,7 +225,8 @@ func (m *RedoMeta) initMeta(ctx context.Context) error {
 			log.Warn("redo: read meta file failed",
 				zap.String("keyspace", m.changeFeedID.Keyspace()),
 				zap.String("changefeed", m.changeFeedID.Name()),
-				zap.String("path", path), zap.Error(err))
+				zap.String("path", path),
+				zap.Error(err))
 			if !util.IsNotExistInExtStorage(err) {
 				return err
 			}
@@ -236,7 +238,8 @@ func (m *RedoMeta) initMeta(ctx context.Context) error {
 			log.Error("redo: unmarshal meta data failed",
 				zap.String("keyspace", m.changeFeedID.Keyspace()),
 				zap.String("changefeed", m.changeFeedID.Name()),
-				zap.Error(err), zap.ByteString("data", data))
+				zap.Error(err),
+				zap.ByteString("data", data))
 			return err
 		}
 		metas = append(metas, &meta)
@@ -327,14 +330,16 @@ func (m *RedoMeta) shouldRemoved(path string, checkPointTs uint64) bool {
 		log.Error("parse file name failed",
 			zap.String("keyspace", m.changeFeedID.Keyspace()),
 			zap.String("changefeed", m.changeFeedID.Name()),
-			zap.String("path", path), zap.Error(err))
+			zap.String("path", path),
+			zap.Error(err))
 		return false
 	}
 	if fileType != redo.RedoDDLLogFileType && fileType != redo.RedoRowLogFileType {
 		log.Panic("unknown file type",
 			zap.String("keyspace", m.changeFeedID.Keyspace()),
 			zap.String("changefeed", m.changeFeedID.Name()),
-			zap.String("path", path), zap.Any("fileType", fileType))
+			zap.String("path", path),
+			zap.Any("fileType", fileType))
 	}
 
 	// if commitTs == checkPointTs, the DDL may be executed in the owner,
@@ -543,7 +548,8 @@ func (m *RedoMeta) bgGC(egCtx context.Context) error {
 			if err != nil {
 				log.Warn("redo meta log GC fail",
 					zap.String("keyspace", m.changeFeedID.Keyspace()),
-					zap.String("changefeed", m.changeFeedID.Name()), zap.Error(err))
+					zap.String("changefeed", m.changeFeedID.Name()),
+					zap.Error(err))
 				return errors.Trace(err)
 			}
 		}

@@ -139,8 +139,7 @@ func (m *kafkaTopicManager) tryUpdatePartitionsAndLogging(topic string, partitio
 	if ok {
 		if oldPartitions.(int32) != partitions {
 			m.topics.Store(topic, partitions)
-			log.Info(
-				"kafka topic partition count changed",
+			log.Info("kafka topic partition count changed",
 				zap.String("keyspace", m.changefeedID.Keyspace()),
 				zap.String("changefeed", m.changefeedID.Name()),
 				zap.String("topic", topic),
@@ -167,8 +166,7 @@ func (m *kafkaTopicManager) fetchAllTopicsPartitionsNum(ctx context.Context) (ma
 	start := time.Now()
 	numPartitions, err := m.admin.GetTopicsPartitionsNum(ctx, topics)
 	if err != nil {
-		log.Warn(
-			"kafka topic metadata refresh failed",
+		log.Warn("kafka topic metadata refresh failed",
 			zap.String("keyspace", m.changefeedID.Keyspace()),
 			zap.String("changefeed", m.changefeedID.Name()),
 			zap.Duration("duration", time.Since(start)),
@@ -247,8 +245,7 @@ func (m *kafkaTopicManager) createTopic(ctx context.Context, topicName string) (
 		ReplicationFactor: m.cfg.ReplicationFactor,
 	})
 	if err != nil {
-		log.Error(
-			"kafka topic creation failed",
+		log.Error("kafka topic creation failed",
 			zap.String("keyspace", m.changefeedID.Keyspace()),
 			zap.String("changefeed", m.changefeedID.Name()),
 			zap.String("topic", topicName),
@@ -296,8 +293,7 @@ func (m *kafkaTopicManager) CreateTopicAndWaitUntilVisible(
 	}
 	m.tryUpdatePartitionsAndLogging(topicName, partitionNum)
 
-	log.Info(
-		"kafka topic created",
+	log.Info("kafka topic created",
 		zap.String("keyspace", m.changefeedID.Keyspace()),
 		zap.String("changefeed", m.changefeedID.Name()),
 		zap.String("topic", topicName),

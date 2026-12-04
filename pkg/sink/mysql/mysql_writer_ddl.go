@@ -27,6 +27,7 @@ import (
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/retry"
+	"github.com/pingcap/ticdc/pkg/util"
 	"github.com/pingcap/tidb/dumpling/export"
 	timodel "github.com/pingcap/tidb/pkg/meta/model"
 	"go.uber.org/zap"
@@ -39,7 +40,7 @@ func (w *Writer) execDDL(event *commonEvent.DDLEvent) error {
 		log.Info("dry run DDL",
 			zap.String("keyspace", w.ChangefeedID.Keyspace()),
 			zap.String("changefeedID", w.ChangefeedID.Name()),
-			zap.String("ddlQuery", event.GetDDLQuery()))
+			zap.String("ddlQuery", util.RedactValue(event.GetDDLQuery())))
 		time.Sleep(w.cfg.DryRunDelay)
 		return nil
 	}
@@ -59,7 +60,7 @@ func (w *Writer) execDDL(event *commonEvent.DDLEvent) error {
 				zap.Int64("tableID", tableID),
 				zap.Uint64("startTs", event.GetStartTs()),
 				zap.Uint64("commitTs", ddlTs),
-				zap.String("ddlQuery", event.GetDDLQuery()))
+				zap.String("ddlQuery", util.RedactValue(event.GetDDLQuery())))
 			return nil
 		}
 	}
@@ -80,14 +81,14 @@ func (w *Writer) execDDL(event *commonEvent.DDLEvent) error {
 			log.Warn("restore anonymous index name failed",
 				zap.String("keyspace", w.ChangefeedID.Keyspace()),
 				zap.String("changefeedID", w.ChangefeedID.Name()),
-				zap.String("ddlQuery", event.Query),
+				zap.String("ddlQuery", util.RedactValue(event.Query)),
 				zap.Error(err))
 		} else if changed {
 			log.Info("restore anonymous index to named index",
 				zap.String("keyspace", w.ChangefeedID.Keyspace()),
 				zap.String("changefeedID", w.ChangefeedID.Name()),
-				zap.String("ddlQuery", event.Query),
-				zap.String("newQuery", newQuery))
+				zap.String("ddlQuery", util.RedactValue(event.Query)),
+				zap.String("newQuery", util.RedactValue(newQuery)))
 			event.Query = newQuery
 		}
 	}
@@ -101,8 +102,8 @@ func (w *Writer) execDDL(event *commonEvent.DDLEvent) error {
 			log.Info("format DDL query",
 				zap.String("keyspace", w.ChangefeedID.Keyspace()),
 				zap.String("changefeedID", w.ChangefeedID.Name()),
-				zap.String("newQuery", newQuery),
-				zap.String("ddlQuery", event.Query))
+				zap.String("newQuery", util.RedactValue(newQuery)),
+				zap.String("ddlQuery", util.RedactValue(event.Query)))
 			event.Query = newQuery
 		}
 	}
@@ -152,7 +153,7 @@ func (w *Writer) execDDL(event *commonEvent.DDLEvent) error {
 				log.Error("rollback DDL txn failed",
 					zap.String("keyspace", w.ChangefeedID.Keyspace()),
 					zap.String("changefeedID", w.ChangefeedID.Name()),
-					zap.String("ddlQuery", query),
+					zap.String("ddlQuery", util.RedactValue(query)),
 					zap.Error(rbErr))
 			}
 			return err
@@ -164,13 +165,13 @@ func (w *Writer) execDDL(event *commonEvent.DDLEvent) error {
 		log.Error("reset session timestamp failed before DDL execution",
 			zap.String("keyspace", w.ChangefeedID.Keyspace()),
 			zap.String("changefeedID", w.ChangefeedID.Name()),
-			zap.String("ddlQuery", query),
+			zap.String("ddlQuery", util.RedactValue(query)),
 			zap.Error(err))
 		if rbErr := tx.Rollback(); rbErr != nil {
 			log.Error("rollback DDL txn failed",
 				zap.String("keyspace", w.ChangefeedID.Keyspace()),
 				zap.String("changefeedID", w.ChangefeedID.Name()),
-				zap.String("ddlQuery", query),
+				zap.String("ddlQuery", util.RedactValue(query)),
 				zap.Error(rbErr))
 		}
 		return err
@@ -190,7 +191,7 @@ func (w *Writer) execDDL(event *commonEvent.DDLEvent) error {
 		log.Warn("skip setting session timestamp due to failpoint",
 			zap.String("keyspace", w.ChangefeedID.Keyspace()),
 			zap.String("changefeedID", w.ChangefeedID.Name()),
-			zap.String("ddlQuery", query))
+			zap.String("ddlQuery", util.RedactValue(query)))
 	}
 	if useSessionTimestamp && !skipSetTimestamp {
 		// set the session timestamp to match upstream DDL execution time
@@ -199,13 +200,13 @@ func (w *Writer) execDDL(event *commonEvent.DDLEvent) error {
 				zap.String("keyspace", w.ChangefeedID.Keyspace()),
 				zap.String("changefeedID", w.ChangefeedID.Name()),
 				zap.Float64("timestamp", ddlTimestamp),
-				zap.String("ddlQuery", query),
+				zap.String("ddlQuery", util.RedactValue(query)),
 				zap.Error(err))
 			if rbErr := tx.Rollback(); rbErr != nil {
 				log.Error("rollback DDL txn failed",
 					zap.String("keyspace", w.ChangefeedID.Keyspace()),
 					zap.String("changefeedID", w.ChangefeedID.Name()),
-					zap.String("ddlQuery", query),
+					zap.String("ddlQuery", util.RedactValue(query)),
 					zap.Error(rbErr))
 			}
 			return err
@@ -219,12 +220,12 @@ func (w *Writer) execDDL(event *commonEvent.DDLEvent) error {
 				log.Warn("skip resetting session timestamp after DDL execution failure due to failpoint",
 					zap.String("keyspace", w.ChangefeedID.Keyspace()),
 					zap.String("changefeedID", w.ChangefeedID.Name()),
-					zap.String("ddlQuery", query))
+					zap.String("ddlQuery", util.RedactValue(query)))
 			} else if tsErr := resetSessionTimestamp(ctx, tx); tsErr != nil {
 				log.Warn("reset session timestamp failed after DDL execution failure",
 					zap.String("keyspace", w.ChangefeedID.Keyspace()),
 					zap.String("changefeedID", w.ChangefeedID.Name()),
-					zap.String("ddlQuery", query),
+					zap.String("ddlQuery", util.RedactValue(query)),
 					zap.Error(tsErr))
 			}
 		}
@@ -232,7 +233,7 @@ func (w *Writer) execDDL(event *commonEvent.DDLEvent) error {
 			log.Error("rollback DDL txn failed",
 				zap.String("keyspace", w.ChangefeedID.Keyspace()),
 				zap.String("changefeedID", w.ChangefeedID.Name()),
-				zap.String("ddlQuery", query),
+				zap.String("ddlQuery", util.RedactValue(query)),
 				zap.Error(rbErr))
 		}
 		return err
@@ -244,18 +245,18 @@ func (w *Writer) execDDL(event *commonEvent.DDLEvent) error {
 			log.Warn("skip resetting session timestamp after DDL execution due to failpoint",
 				zap.String("keyspace", w.ChangefeedID.Keyspace()),
 				zap.String("changefeedID", w.ChangefeedID.Name()),
-				zap.String("ddlQuery", query))
+				zap.String("ddlQuery", util.RedactValue(query)))
 		} else if err := resetSessionTimestamp(ctx, tx); err != nil {
 			log.Error("reset session timestamp failed after DDL execution",
 				zap.String("keyspace", w.ChangefeedID.Keyspace()),
 				zap.String("changefeedID", w.ChangefeedID.Name()),
-				zap.String("ddlQuery", query),
+				zap.String("ddlQuery", util.RedactValue(query)),
 				zap.Error(err))
 			if rbErr := tx.Rollback(); rbErr != nil {
 				log.Error("rollback DDL txn failed",
 					zap.String("keyspace", w.ChangefeedID.Keyspace()),
 					zap.String("changefeedID", w.ChangefeedID.Name()),
-					zap.String("ddlQuery", query),
+					zap.String("ddlQuery", util.RedactValue(query)),
 					zap.Error(rbErr))
 			}
 			return errors.WrapError(errors.ErrMySQLTxnError, err)
@@ -272,7 +273,7 @@ func (w *Writer) execDDL(event *commonEvent.DDLEvent) error {
 		zap.Int64("tableID", event.GetTableID()),
 		zap.Uint64("startTs", event.GetStartTs()),
 		zap.Uint64("commitTs", event.GetCommitTs()),
-		zap.String("ddlQuery", query),
+		zap.String("ddlQuery", util.RedactValue(query)),
 	}
 
 	if useSessionTimestamp {
@@ -310,7 +311,7 @@ func (w *Writer) execDDLWithMaxRetries(event *commonEvent.DDLEvent) error {
 				zap.String("changefeedID", w.ChangefeedID.Name()),
 				zap.Int64("tableID", event.GetTableID()),
 				zap.Uint64("commitTs", event.GetCommitTs()),
-				zap.String("ddlQuery", event.GetDDLQuery()),
+				zap.String("ddlQuery", util.RedactValue(event.GetDDLQuery())),
 				zap.Error(err))
 		}
 	}
@@ -326,7 +327,7 @@ func (w *Writer) execDDLWithMaxRetries(event *commonEvent.DDLEvent) error {
 					zap.Int64("tableID", event.GetTableID()),
 					zap.Uint64("startTs", event.GetStartTs()),
 					zap.Uint64("commitTs", event.GetCommitTs()),
-					zap.String("ddlQuery", event.Query),
+					zap.String("ddlQuery", util.RedactValue(event.Query)),
 					zap.Error(err))
 				// If the error is ignorable, we will ignore the error directly.
 				return nil
@@ -338,7 +339,7 @@ func (w *Writer) execDDLWithMaxRetries(event *commonEvent.DDLEvent) error {
 					zap.Int64("tableID", event.GetTableID()),
 					zap.Uint64("startTs", event.GetStartTs()),
 					zap.Uint64("commitTs", event.GetCommitTs()),
-					zap.String("ddlQuery", event.Query),
+					zap.String("ddlQuery", util.RedactValue(event.Query)),
 					zap.String("ddlCreateTime", ddlCreateTime),
 					zap.String("readTimeout", w.getDDLReadTimeout(event)),
 					zap.Error(err))
@@ -352,7 +353,7 @@ func (w *Writer) execDDLWithMaxRetries(event *commonEvent.DDLEvent) error {
 					zap.Int64("tableID", event.GetTableID()),
 					zap.Uint64("startTs", event.GetStartTs()),
 					zap.Uint64("commitTs", event.GetCommitTs()),
-					zap.String("ddlQuery", event.Query),
+					zap.String("ddlQuery", util.RedactValue(event.Query)),
 					zap.String("ddlCreateTime", ddlCreateTime),
 					zap.Error(err))
 			} else {
@@ -362,7 +363,7 @@ func (w *Writer) execDDLWithMaxRetries(event *commonEvent.DDLEvent) error {
 					zap.Int64("tableID", event.GetTableID()),
 					zap.Uint64("startTs", event.GetStartTs()),
 					zap.Uint64("commitTs", event.GetCommitTs()),
-					zap.String("ddlQuery", event.Query),
+					zap.String("ddlQuery", util.RedactValue(event.Query)),
 					zap.String("ddlCreateTime", ddlCreateTime),
 					zap.Error(err))
 			}
@@ -425,7 +426,7 @@ func (w *Writer) waitDDLDone(ctx context.Context, ddl *commonEvent.DDLEvent, ddl
 				zap.Int64("tableID", ddl.GetTableID()),
 				zap.Uint64("startTs", ddl.GetStartTs()),
 				zap.Uint64("commitTs", ddl.GetCommitTs()),
-				zap.String("ddlQuery", query),
+				zap.String("ddlQuery", util.RedactValue(query)),
 				zap.String("ddlCreateTime", ddlCreateTime))
 		}
 
@@ -444,7 +445,7 @@ func (w *Writer) waitDDLDone(ctx context.Context, ddl *commonEvent.DDLEvent, ddl
 				zap.Int64("tableID", ddl.GetTableID()),
 				zap.Uint64("startTs", ddl.GetStartTs()),
 				zap.Uint64("commitTs", ddl.GetCommitTs()),
-				zap.String("ddlQuery", query),
+				zap.String("ddlQuery", util.RedactValue(query)),
 				zap.String("ddlCreateTime", ddlCreateTime))
 			return nil
 		case timodel.JobStateCancelled, timodel.JobStateRollingback, timodel.JobStateRollbackDone, timodel.JobStateCancelling:
@@ -459,7 +460,7 @@ func (w *Writer) waitDDLDone(ctx context.Context, ddl *commonEvent.DDLEvent, ddl
 					zap.Int64("tableID", ddl.GetTableID()),
 					zap.Uint64("startTs", ddl.GetStartTs()),
 					zap.Uint64("commitTs", ddl.GetCommitTs()),
-					zap.String("ddlQuery", query),
+					zap.String("ddlQuery", util.RedactValue(query)),
 					zap.String("ddlCreateTime", ddlCreateTime),
 					zap.Any("ddlState", state))
 				return nil
@@ -488,7 +489,7 @@ func (w *Writer) waitAsyncDDLDone(event *commonEvent.DDLEvent) {
 				zap.String("changefeedID", w.ChangefeedID.Name()),
 				zap.String("schemaName", blockedTable.SchemaName),
 				zap.String("tableName", blockedTable.TableName),
-				zap.String("ddlQuery", event.GetDDLQuery()),
+				zap.String("ddlQuery", util.RedactValue(event.GetDDLQuery())),
 				zap.Error(err))
 		}
 	}
@@ -520,7 +521,7 @@ func (w *Writer) doQueryAsyncDDL(query, schemaName, tableName string, shouldLog 
 			zap.String("jobType", jobType),
 			zap.String("schemaState", schemaState),
 			zap.String("state", state),
-			zap.String("ddlQuery", runningDDL))
+			zap.String("ddlQuery", util.RedactValue(runningDDL)))
 	}
 
 	return true, nil

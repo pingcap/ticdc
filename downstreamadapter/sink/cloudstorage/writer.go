@@ -255,15 +255,19 @@ func (d *writer) writeFile(ctx context.Context, filePath string, data []byte) er
 	if _, err = writer.Write(ctx, data); err != nil {
 		if closeErr := writer.Close(ctx); closeErr != nil {
 			log.Warn("failed to close writer after write failure",
-				zap.String("keyspace", keyspace), zap.String("changefeed", changefeed),
-				zap.String("path", filePath), zap.Error(closeErr))
+				zap.String("keyspace", keyspace),
+				zap.String("changefeed", changefeed),
+				zap.String("path", filePath),
+				zap.Error(closeErr))
 		}
 		return err
 	}
 	if err = writer.Close(ctx); err != nil {
 		log.Error("failed to close concurrency writer",
-			zap.String("keyspace", keyspace), zap.String("changefeed", changefeed),
-			zap.String("path", filePath), zap.Error(err))
+			zap.String("keyspace", keyspace),
+			zap.String("changefeed", changefeed),
+			zap.String("path", filePath),
+			zap.Error(err))
 		return err
 	}
 	return nil

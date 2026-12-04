@@ -51,12 +51,13 @@ func TestKMSClientFactoryErrorPreservesCauseAndMasksEndpoint(t *testing.T) {
 	require.Contains(t, err.Error(), "region=west")
 	require.NotContains(t, err.Error(), "secret-in-query")
 	require.NotContains(t, err.Error(), "password")
+	var endpoint string
 	for _, entry := range observedLogs.All() {
-		context := fmt.Sprint(entry.ContextMap(), entry.Message)
-		require.Contains(t, context, "factory connection failed")
-		require.NotContains(t, context, "secret-in-query")
-		require.NotContains(t, context, "password")
+		if v, ok := entry.ContextMap()["endpoint"].(string); ok {
+			endpoint = v
+		}
 	}
+	require.Equal(t, "https://user:xxxxx@kms.example.com/kms?token=xxxxx", endpoint)
 }
 
 type fakeDecryptor struct {
