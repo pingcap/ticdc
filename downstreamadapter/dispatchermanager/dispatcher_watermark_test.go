@@ -254,7 +254,7 @@ func TestWatermarkPublicationDuringConcurrentScheduling(t *testing.T) {
 	go func() {
 		defer workers.Done()
 		<-start
-		for i := 0; i < 100; i++ {
+		for range 100 {
 			dispatchers.beginWatermarkScan(&cached)
 			watermark := heartbeatpb.NewMaxWatermark()
 			watermark.Seq = dispatchers.ForEach(func(_ common.DispatcherID, d *dispatcher.EventDispatcher) {
@@ -266,7 +266,7 @@ func TestWatermarkPublicationDuringConcurrentScheduling(t *testing.T) {
 		}
 	}()
 	close(start)
-	for i := 0; i < 1000; i++ {
+	for range 1000 {
 		check(getStatusWatermark(&cached, dispatchers, 0))
 	}
 	workers.Wait()
@@ -287,7 +287,7 @@ func BenchmarkStatusWatermarkAfterScheduling(b *testing.B) {
 				dispatcher.NewSchemaIDToDispatchers(), false, false, 0, nil, &dispatcher.SharedInfo{}, false, nil)
 			// Reuse the progress source to isolate watermark lookup from fixture
 			// allocation, while retaining a distinct map entry for each dispatcher.
-			for i := 0; i < count; i++ {
+			for range count {
 				dispatchers.Set(common.NewDispatcherID(), d)
 			}
 			cached := NewWatermark(500)
