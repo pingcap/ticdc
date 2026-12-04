@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/pingcap/ticdc/downstreamadapter/sink"
 	"github.com/pingcap/ticdc/pkg/common"
 	appcontext "github.com/pingcap/ticdc/pkg/common/context"
 	"github.com/pingcap/ticdc/pkg/config"
@@ -348,12 +347,7 @@ func (s *Service) execute(ctx context.Context, req request) error {
 	if scheme == config.KafkaScheme || scheme == config.KafkaSSLScheme {
 		writer, err = newKafkaWriter(ctx, cfg, uri, gate, statistics)
 	} else {
-		var sk sink.Sink
-		sk, err = sink.New(ctx, cfg, cfg.ChangefeedID, req.Keyspace)
-		if err == nil {
-			sk.SetWriteGate(gate)
-			writer = NewWriter(ctx, sk, cfg.Snapshot, cfg.Epoch, statistics)
-		}
+		writer, err = newStorageWriter(ctx, cfg, req.Keyspace, gate, statistics)
 	}
 	if err != nil {
 		statistics.Error("overall")
