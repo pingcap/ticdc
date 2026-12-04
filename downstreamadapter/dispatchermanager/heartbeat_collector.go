@@ -260,12 +260,14 @@ type changefeedMessagePusher[T any] interface {
 func pushChangefeedMessage[T changefeedMessage](
 	ds changefeedMessagePusher[T],
 	from node.ID,
-	warnMsg string,
+	msgType messaging.IOType,
 	event T,
 ) bool {
 	changefeedID := event.GetChangefeedID()
 	if changefeedID == nil {
-		log.Warn(warnMsg, zap.Stringer("from", from))
+		log.Warn("ignore message without changefeed ID",
+			zap.Stringer("from", from),
+			zap.String("type", msgType.String()))
 		return false
 	}
 	ds.Push(common.NewChangefeedGIDFromPB(changefeedID), event)
@@ -280,8 +282,8 @@ func (c *HeartBeatCollector) RecvMessages(_ context.Context, msg *messaging.Targ
 		pushChangefeedMessage(
 			c.heartBeatResponseDynamicStream,
 			msg.From,
-			"ignore heartbeat response without changefeed ID",
-			HeartBeatResponse{From: msg.From, HeartBeatResponse: heartbeatResponse},
+			msg.Type,
+			NewHeartBeatResponse(msg.From, heartbeatResponse),
 		)
 	case messaging.TypeScheduleDispatcherRequest:
 		schedulerDispatcherRequest := msg.Message[0].(*heartbeatpb.ScheduleDispatcherRequest)
@@ -294,7 +296,7 @@ func (c *HeartBeatCollector) RecvMessages(_ context.Context, msg *messaging.Targ
 		if pushChangefeedMessage(
 			c.schedulerDispatcherRequestDynamicStream,
 			msg.From,
-			"ignore schedule dispatcher request without changefeed ID",
+			msg.Type,
 			NewSchedulerDispatcherRequest(msg.From, schedulerDispatcherRequest),
 		) {
 			// TODO: check metrics
@@ -305,24 +307,24 @@ func (c *HeartBeatCollector) RecvMessages(_ context.Context, msg *messaging.Targ
 		pushChangefeedMessage(
 			c.checkpointTsMessageDynamicStream,
 			msg.From,
-			"ignore checkpoint ts message without changefeed ID",
-			CheckpointTsMessage{From: msg.From, CheckpointTsMessage: checkpointTsMessage},
+			msg.Type,
+			NewCheckpointTsMessage(msg.From, checkpointTsMessage),
 		)
 	case messaging.TypeRedoResolvedTsForwardMessage:
 		redoMessage := msg.Message[0].(*heartbeatpb.RedoResolvedTsForwardMessage)
 		pushChangefeedMessage(
 			c.redoResolvedTsForwardMessageDynamicStream,
 			msg.From,
-			"ignore redo resolved ts forward message without changefeed ID",
-			RedoResolvedTsForwardMessage{From: msg.From, RedoResolvedTsForwardMessage: redoMessage},
+			msg.Type,
+			NewRedoResolvedTsForwardMessage(msg.From, redoMessage),
 		)
 	case messaging.TypeRedoMetaMessage:
 		redoMessage := msg.Message[0].(*heartbeatpb.RedoMetaMessage)
 		pushChangefeedMessage(
 			c.redoMetaMessageDynamicStream,
 			msg.From,
-			"ignore redo meta message without changefeed ID",
-			RedoMetaMessage{From: msg.From, RedoMetaMessage: redoMessage},
+			msg.Type,
+			NewRedoMetaMessage(msg.From, redoMessage),
 		)
 	case messaging.TypeMergeDispatcherRequest:
 		mergeDispatcherRequest := msg.Message[0].(*heartbeatpb.MergeDispatcherRequest)
@@ -331,8 +333,8 @@ func (c *HeartBeatCollector) RecvMessages(_ context.Context, msg *messaging.Targ
 		pushChangefeedMessage(
 			c.mergeDispatcherRequestDynamicStream,
 			msg.From,
-			"ignore merge dispatcher request without changefeed ID",
-			MergeDispatcherRequest{From: msg.From, MergeDispatcherRequest: mergeDispatcherRequest},
+			msg.Type,
+			NewMergeDispatcherRequest(msg.From, mergeDispatcherRequest),
 		)
 	default:
 		log.Warn("unknown message type, ignore it",

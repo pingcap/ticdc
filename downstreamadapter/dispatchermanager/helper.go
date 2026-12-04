@@ -315,8 +315,6 @@ func preCheckForSchedulerHandler(req SchedulerDispatcherRequest, dispatcherManag
 	}
 	if !isMaintainerControlMessageAllowed(
 		dispatcherManager,
-		"drop stale schedule dispatcher request",
-		"requestMaintainerEpoch",
 		req.ChangefeedID,
 		req.From,
 		req.MaintainerEpoch,
@@ -500,6 +498,12 @@ type HeartBeatResponse struct {
 	*heartbeatpb.HeartBeatResponse
 }
 
+// NewHeartBeatResponse carries the sender node with the heartbeat so stale
+// maintainer responses cannot update dispatcher state.
+func NewHeartBeatResponse(from node.ID, resp *heartbeatpb.HeartBeatResponse) HeartBeatResponse {
+	return HeartBeatResponse{From: from, HeartBeatResponse: resp}
+}
+
 type HeartBeatResponseHandler struct {
 	dispatcherManagerMessageHandler[HeartBeatResponse]
 	dispatcherStatusDynamicStream dynstream.DynamicStream[common.GID, common.DispatcherID, dispatcher.DispatcherStatusWithID, dispatcher.Dispatcher, *dispatcher.DispatcherStatusHandler]
@@ -519,8 +523,6 @@ func (h *HeartBeatResponseHandler) Handle(dispatcherManager *DispatcherManager, 
 	defer dispatcherManager.MaintainerFenceMu.Unlock()
 	if !isMaintainerControlMessageAllowed(
 		dispatcherManager,
-		"drop stale heartbeat response",
-		"responseMaintainerEpoch",
 		heartbeatResponse.ChangefeedID,
 		heartbeatResponse.From,
 		heartbeatResponse.MaintainerEpoch,
@@ -577,6 +579,12 @@ type CheckpointTsMessage struct {
 	*heartbeatpb.CheckpointTsMessage
 }
 
+// NewCheckpointTsMessage carries the sender node with persisted checkpoint
+// updates so stale maintainers cannot advance downstream sink watermarks.
+func NewCheckpointTsMessage(from node.ID, msg *heartbeatpb.CheckpointTsMessage) CheckpointTsMessage {
+	return CheckpointTsMessage{From: from, CheckpointTsMessage: msg}
+}
+
 type CheckpointTsMessageHandler struct {
 	dispatcherManagerMessageHandler[CheckpointTsMessage]
 }
@@ -591,8 +599,6 @@ func (h *CheckpointTsMessageHandler) Handle(dispatcherManager *DispatcherManager
 	defer dispatcherManager.MaintainerFenceMu.Unlock()
 	if !isMaintainerControlMessageAllowed(
 		dispatcherManager,
-		"drop stale checkpoint ts message",
-		"requestMaintainerEpoch",
 		checkpointTsMessage.ChangefeedID,
 		checkpointTsMessage.From,
 		checkpointTsMessage.MaintainerEpoch,
@@ -616,6 +622,12 @@ type RedoResolvedTsForwardMessage struct {
 	*heartbeatpb.RedoResolvedTsForwardMessage
 }
 
+// NewRedoResolvedTsForwardMessage carries the sender node with redo
+// resolved-ts updates so stale maintainers cannot unblock redo dispatchers.
+func NewRedoResolvedTsForwardMessage(from node.ID, msg *heartbeatpb.RedoResolvedTsForwardMessage) RedoResolvedTsForwardMessage {
+	return RedoResolvedTsForwardMessage{From: from, RedoResolvedTsForwardMessage: msg}
+}
+
 type RedoResolvedTsForwardMessageHandler struct {
 	dispatcherManagerMessageHandler[RedoResolvedTsForwardMessage]
 }
@@ -629,8 +641,6 @@ func (h *RedoResolvedTsForwardMessageHandler) Handle(dispatcherManager *Dispatch
 	dispatcherManager.MaintainerFenceMu.Lock()
 	if !isMaintainerControlMessageAllowed(
 		dispatcherManager,
-		"drop stale redo resolved ts forward message",
-		"requestMaintainerEpoch",
 		msg.ChangefeedID,
 		msg.From,
 		msg.MaintainerEpoch,
@@ -663,6 +673,12 @@ type RedoMetaMessage struct {
 	*heartbeatpb.RedoMetaMessage
 }
 
+// NewRedoMetaMessage carries the sender node with redo meta updates so redo
+// metadata cannot be advanced by stale maintainers after ownership changes.
+func NewRedoMetaMessage(from node.ID, msg *heartbeatpb.RedoMetaMessage) RedoMetaMessage {
+	return RedoMetaMessage{From: from, RedoMetaMessage: msg}
+}
+
 type RedoMetaMessageHandler struct {
 	dispatcherManagerMessageHandler[RedoMetaMessage]
 }
@@ -677,8 +693,6 @@ func (h *RedoMetaMessageHandler) Handle(dispatcherManager *DispatcherManager, me
 	defer dispatcherManager.MaintainerFenceMu.Unlock()
 	if !isMaintainerControlMessageAllowed(
 		dispatcherManager,
-		"drop stale redo meta message",
-		"requestMaintainerEpoch",
 		msg.ChangefeedID,
 		msg.From,
 		msg.MaintainerEpoch,
@@ -693,8 +707,6 @@ func (h *RedoMetaMessageHandler) Handle(dispatcherManager *DispatcherManager, me
 
 func isMaintainerControlMessageAllowed(
 	dispatcherManager *DispatcherManager,
-	logMessage string,
-	epochField string,
 	changefeedID *heartbeatpb.ChangefeedID,
 	from node.ID,
 	maintainerEpoch uint64,
@@ -708,12 +720,12 @@ func isMaintainerControlMessageAllowed(
 	fields = append(fields,
 		zap.String("changefeedID", changefeedID.String()),
 		zap.String("from", from.String()),
-		zap.Uint64(epochField, maintainerEpoch),
+		zap.Uint64("maintainerEpoch", maintainerEpoch),
 		zap.Uint64("currentMaintainerEpoch", admission.currentEpoch),
 		zap.String("currentMaintainer", admission.currentMaintainer.String()),
 	)
 	fields = append(fields, extraFields...)
-	log.Warn(logMessage, fields...)
+	log.Warn("drop message from stale maintainer", fields...)
 	return false
 }
 
@@ -727,6 +739,12 @@ func newMergeDispatcherRequestDynamicStream() dynstream.DynamicStream[int, commo
 type MergeDispatcherRequest struct {
 	From node.ID
 	*heartbeatpb.MergeDispatcherRequest
+}
+
+// NewMergeDispatcherRequest carries the sender node together with the request
+// so the handler can apply the dispatcher-manager maintainer fence.
+func NewMergeDispatcherRequest(from node.ID, req *heartbeatpb.MergeDispatcherRequest) MergeDispatcherRequest {
+	return MergeDispatcherRequest{From: from, MergeDispatcherRequest: req}
 }
 
 type MergeDispatcherRequestHandler struct {
@@ -743,8 +761,6 @@ func (h *MergeDispatcherRequestHandler) Handle(dispatcherManager *DispatcherMana
 	defer dispatcherManager.MaintainerFenceMu.Unlock()
 	if !isMaintainerControlMessageAllowed(
 		dispatcherManager,
-		"drop stale merge dispatcher request",
-		"requestMaintainerEpoch",
 		mergeDispatcherRequest.ChangefeedID,
 		mergeDispatcherRequest.From,
 		mergeDispatcherRequest.MaintainerEpoch,

@@ -184,29 +184,7 @@ func (m *Manager) recvMessages(ctx context.Context, msg *messaging.TargetMessage
 		messaging.TypeHeartBeatRequest,
 		messaging.TypeBlockStatusRequest,
 		messaging.TypeRedoResolvedTsProgressMessage:
-		var cfID *heartbeatpb.ChangefeedID
-		switch msg.Type {
-		case messaging.TypeMaintainerBootstrapResponse:
-			if req, ok := msg.Message[0].(*heartbeatpb.MaintainerBootstrapResponse); ok {
-				cfID = req.GetChangefeedID()
-			}
-		case messaging.TypeMaintainerPostBootstrapResponse:
-			if req, ok := msg.Message[0].(*heartbeatpb.MaintainerPostBootstrapResponse); ok {
-				cfID = req.GetChangefeedID()
-			}
-		case messaging.TypeHeartBeatRequest:
-			if req, ok := msg.Message[0].(*heartbeatpb.HeartBeatRequest); ok {
-				cfID = req.GetChangefeedID()
-			}
-		case messaging.TypeBlockStatusRequest:
-			if req, ok := msg.Message[0].(*heartbeatpb.BlockStatusRequest); ok {
-				cfID = req.GetChangefeedID()
-			}
-		case messaging.TypeRedoResolvedTsProgressMessage:
-			if req, ok := msg.Message[0].(*heartbeatpb.RedoResolvedTsProgressMessage); ok {
-				cfID = req.GetChangefeedID()
-			}
-		}
+		cfID := msg.Message[0].(interface{ GetChangefeedID() *heartbeatpb.ChangefeedID }).GetChangefeedID()
 		if cfID == nil {
 			log.Warn("ignore invalid maintainer message",
 				zap.Stringer("from", msg.From),

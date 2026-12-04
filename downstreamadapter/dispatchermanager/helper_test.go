@@ -297,58 +297,22 @@ func TestMaintainerControlMessageAllowedByMaintainerEpoch(t *testing.T) {
 	strictDM.meta.maintainerEpoch = 2
 
 	require.False(t, isMaintainerControlMessageAllowed(
-		strictDM,
-		"drop stale control message",
-		"requestMaintainerEpoch",
-		changefeedID.ToPB(),
-		node.ID("old-maintainer"),
-		1,
-	))
+		strictDM, changefeedID.ToPB(), node.ID("old-maintainer"), 1))
 	require.False(t, isMaintainerControlMessageAllowed(
-		strictDM,
-		"drop stale control message",
-		"requestMaintainerEpoch",
-		changefeedID.ToPB(),
-		node.ID("current-maintainer"),
-		0,
-	))
+		strictDM, changefeedID.ToPB(), node.ID("current-maintainer"), 0))
 	require.False(t, isMaintainerControlMessageAllowed(
-		strictDM,
-		"drop stale control message",
-		"requestMaintainerEpoch",
-		changefeedID.ToPB(),
-		node.ID("other-maintainer"),
-		2,
-	))
+		strictDM, changefeedID.ToPB(), node.ID("other-maintainer"), 2))
 	require.True(t, isMaintainerControlMessageAllowed(
-		strictDM,
-		"drop stale control message",
-		"requestMaintainerEpoch",
-		changefeedID.ToPB(),
-		node.ID("current-maintainer"),
-		2,
-	))
+		strictDM, changefeedID.ToPB(), node.ID("current-maintainer"), 2))
 
 	compatDM := &DispatcherManager{
 		changefeedID: changefeedID,
 	}
 	compatDM.meta.maintainerID = "compat-maintainer"
 	require.False(t, isMaintainerControlMessageAllowed(
-		compatDM,
-		"drop stale control message",
-		"requestMaintainerEpoch",
-		changefeedID.ToPB(),
-		node.ID("other-maintainer"),
-		0,
-	))
+		compatDM, changefeedID.ToPB(), node.ID("other-maintainer"), 0))
 	require.True(t, isMaintainerControlMessageAllowed(
-		compatDM,
-		"drop stale control message",
-		"requestMaintainerEpoch",
-		changefeedID.ToPB(),
-		node.ID("compat-maintainer"),
-		0,
-	))
+		compatDM, changefeedID.ToPB(), node.ID("compat-maintainer"), 0))
 }
 
 func TestHeartBeatResponseHandlerDropsStaleMaintainerEpoch(t *testing.T) {
