@@ -193,11 +193,23 @@ batch. A slow synchronous invocation of the shared consumer can still hold
 `consumeMu` and delay the other children. All events continue to use the
 original EventStore consumer and storage identity.
 
-`splitSubscription.advance` receives progress through each child's existing
-`advanceResolvedTs` callback. For a batch requiring asynchronous consumption,
-the event handler invokes this callback after consumer completion. Aggregation
-uses these reports rather than directly reading the Region range locks or the
-child's diagnostic resolved-ts field.
+`splitSubscription.updateProgress` receives progress through each child's
+existing `advanceResolvedTs` callback. For a batch requiring asynchronous
+consumption, the event handler invokes this callback after consumer completion.
+It updates the child's consumed progress under `mu`, then sends a nonblocking
+notification to a channel with capacity one. The latest timestamps remain in
+the child state, so multiple notifications can be coalesced without losing
+progress. Data batches and their completion callbacks are not coalesced here.
+
+Each active split subscription starts one progress goroutine after registering
+all children. Its `run` loop receives notifications and calls `advanceResolvedTs`
+to compute and publish the aggregate. Child completion callbacks do not compute
+the minimum or invoke the original progress callback. They can return and wake
+their event paths even while the original progress callback is still running.
+An unsplit subscription does not create this goroutine.
+
+Aggregation uses consumed-progress reports rather than directly reading the
+Region range locks or the child's diagnostic resolved-ts field.
 
 Each child starts with startTs and a `ready=false` marker. The first report sets
 `ready=true`. The parent reports no resolved timestamp until every child has
@@ -211,8 +223,11 @@ A advances to 1250            -> parent reports 1250
 
 Child progress is monotonically increased. The first aggregate report may equal
 startTs; subsequent reports must exceed the previously reported minimum.
-`advanceMu` serializes updates through the caller's progress callback so
-concurrent completions cannot publish the aggregate out of order.
+Only the progress goroutine accesses the last reported aggregate and invokes
+the caller's progress callback, preserving notification order without a second
+progress mutex. Coalescing can skip intermediate timestamps; the next report
+reflects the latest minimum once all children are ready. There is no polling
+interval or intentional timer delay.
 
 ## 6. Region split, merge, and key-range correctness
 
@@ -268,15 +283,21 @@ The locks have distinct responsibilities:
 | Lock | Protected behavior |
 | --- | --- |
 | `logicalSubscription.mu` | Activation, the active/split fields, and cancellation's choice of cleanup path. |
-| `splitSubscription.mu` | Child membership, per-child consumed progress, and aggregate state. |
+| `splitSubscription.mu` | Child membership and per-child consumed progress. |
 | `consumeMu` | Invocation of the shared event consumer. |
-| `advanceMu` | Ordering of aggregate progress reports through the caller's callback. |
 
 Progress reporting releases the child-state mutex before invoking caller code,
-which may call Unsubscribe. Consumer completion can occur inline, so progress
-uses a different mutex from consumer invocation. Child stopping happens outside
-the child-state mutex because an empty RangeLock can synchronously call back
-into `drained`.
+which may call Unsubscribe. Inline consumer completion only records progress
+and sends a nonblocking notification, allowing it to return while `consumeMu`
+is held. Child stopping happens outside the child-state mutex because an empty
+RangeLock can synchronously call back into `drained`.
+
+Stopping the group closes its stop channel once, under the same mutex and
+stopped-state transition used for child cleanup. The progress goroutine exits
+on that signal or client-context cancellation. The notification channel remains
+open, so a delayed completion cannot send to a closed channel. Unsubscribe does
+not wait for the goroutine, allowing the original progress callback to cancel
+its own subscription without waiting on itself.
 
 Unsubscribe remains asynchronous. Draining concerns Region range ownership and
 event-path removal; it does not wait for all outstanding EventStore completion
@@ -304,10 +325,12 @@ checkpoint and downstream data.
 For N Regions and S children, the planner retains O(S) boundary records plus
 temporary batch metadata. The shared RegionCache and the eventual Region states
 still scale with N. Each child adds an event path, a buffer, and progress state.
-An aggregate update scans S child progress entries. Region-wide calculations
-within a child cover a smaller range, but total CPU and memory savings depend
-on the workload. Strict balancing by Region count, balancing by traffic, and
-dynamic child resizing remain outside this implementation.
+Each split group also owns one progress goroutine and its notification/stop
+channels. Recording a child's progress takes O(1) work; each aggregate update
+scans S child progress entries, with repeated notifications coalesced. Region-wide
+calculations within a child cover a smaller range, but total CPU and memory
+savings depend on the workload. Strict balancing by Region count, balancing by
+traffic, and dynamic child resizing remain outside this implementation.
 
 ## 9. Implementation and validation
 
@@ -324,6 +347,9 @@ before and after activation, concurrent activation/cancellation, blocked queue
 cancellation, asynchronous and inline completion, concurrent progress, and
 independent dynamic-stream paths. They also simulate replacement Regions within
 a child and verify that incomplete recovery holds back the aggregate.
+The concurrent-progress test blocks the original callback while children report
+new progress and acknowledge inline, then verifies that the single publisher
+reports the latest minimum and can unsubscribe from its own callback.
 
 The MySQL integration case
 [`puller_span_split`](../../tests/integration_tests/puller_span_split/run.sh)

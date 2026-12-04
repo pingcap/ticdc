@@ -106,12 +106,21 @@ func newSplitSubscriptionForTest(
 
 func TestSplitSubscriptionAcknowledgedProgress(t *testing.T) {
 	var callbacks []func()
-	var published []uint64
+	published := make(chan uint64, 4)
 	client, group := newSplitSubscriptionForTest(t, func(events []common.RawKVEntry, done func()) bool {
 		require.Len(t, events, 1)
 		callbacks = append(callbacks, done)
 		return true
-	}, func(ts uint64) { published = append(published, ts) })
+	}, func(ts uint64) { published <- ts })
+	checkProgress := func(expected uint64) {
+		t.Helper()
+		select {
+		case actual := <-published:
+			require.Equal(t, expected, actual)
+		case <-time.After(5 * time.Second):
+			t.Fatal("original subscription did not report consumed progress")
+		}
+	}
 	spans := []heartbeatpb.TableSpan{
 		{TableID: 1, StartKey: []byte("a"), EndKey: []byte("m")},
 		{TableID: 1, StartKey: []byte("m"), EndKey: []byte("z")},
@@ -150,7 +159,7 @@ func TestSplitSubscriptionAcknowledgedProgress(t *testing.T) {
 	callbacks[2]()
 	require.Empty(t, published)
 	callbacks[0]()
-	require.Equal(t, []uint64{20}, published)
+	checkProgress(20)
 
 	// Replace child 0's Region with two new Regions, as after a Region split.
 	// Its last reported resolved timestamp (20) must hold back the original
@@ -165,48 +174,85 @@ func TestSplitSubscriptionAcknowledgedProgress(t *testing.T) {
 			state.setInitialized()
 		}
 		handler.Handle(first, regionEvent{states: []*regionFeedState{state}, resolvedTs: 35})
-		require.Equal(t, []uint64{20}, published)
+		require.Empty(t, published)
 		state.setInitialized()
 		handler.Handle(first, regionEvent{states: []*regionFeedState{state}, resolvedTs: 35})
 	}
-	require.Equal(t, []uint64{20, 35}, published)
+	checkProgress(35)
 
 	// Complete an outstanding consumer batch after Unsubscribe. Its progress
 	// must be ignored because the original subscription has been canceled.
 	send(1, 50)
 	client.Unsubscribe(group.parent.subID)
 	callbacks[3]()
-	require.Equal(t, []uint64{20, 35}, published)
+	require.Empty(t, published)
 }
 
 func TestSplitSubscriptionConcurrentProgress(t *testing.T) {
-	var published []uint64
+	published := make(chan uint64, 2)
+	release := make(chan struct{}, 1)
+	t.Cleanup(func() { close(release) })
+	var client *subscriptionClient
+	var subID SubscriptionID
 	client, group := newSplitSubscriptionForTest(t, func(_ []common.RawKVEntry, done func()) bool {
 		// The consumer may complete a batch before returning. Reporting progress
 		// from that callback must not deadlock with the lock around consume.
 		done()
 		return true
-	}, func(ts uint64) { published = append(published, ts) })
+	}, func(ts uint64) {
+		if ts == 100 {
+			// The progress callback must be able to unsubscribe its own group.
+			client.Unsubscribe(subID)
+		}
+		published <- ts
+		if ts == 10 {
+			<-release
+		}
+	})
+	subID = group.parent.subID
 	children := group.prepare([]heartbeatpb.TableSpan{
 		{TableID: 1, StartKey: []byte("a"), EndKey: []byte("m")},
 		{TableID: 1, StartKey: []byte("m"), EndKey: []byte("z")},
 	})
+	for _, child := range children {
+		child.advanceResolvedTs(10)
+	}
+	select {
+	case ts := <-published:
+		require.Equal(t, uint64(10), ts)
+	case <-time.After(5 * time.Second):
+		t.Fatal("original subscription did not report its initial progress")
+	}
+	// Keep the progress callback blocked while children acknowledge inline and
+	// update concurrently. Their completion callbacks must return independently
+	// of the publisher, and its next notification must see the latest progress.
 	var wg sync.WaitGroup
 	for _, child := range children {
 		wg.Go(func() {
 			group.consume(nil, func() { child.advanceResolvedTs(10) })
-			for ts := uint64(10); ts <= 100; ts++ {
+			for ts := uint64(11); ts <= 100; ts++ {
 				child.advanceResolvedTs(ts)
 			}
 		})
 	}
-	wg.Wait()
-	require.NotEmpty(t, published)
-	require.Equal(t, uint64(100), published[len(published)-1])
-	for i := 1; i < len(published); i++ {
-		require.Greater(t, published[i], published[i-1])
+	updated := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(updated)
+	}()
+	select {
+	case <-updated:
+	case <-time.After(5 * time.Second):
+		t.Fatal("child progress updates waited for the blocked original callback")
 	}
-	client.Unsubscribe(group.parent.subID)
+	require.Empty(t, published, "progress callbacks must run serially")
+	release <- struct{}{}
+	select {
+	case ts := <-published:
+		require.Equal(t, uint64(100), ts)
+	case <-time.After(5 * time.Second):
+		t.Fatal("coalesced notifications lost the latest child progress")
+	}
 	_, exists := client.logicalSubscriptions.Load(group.parent.subID)
 	require.False(t, exists)
 }

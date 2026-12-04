@@ -16,6 +16,8 @@ package logpuller
 
 import (
 	"bytes"
+	"context"
+	"math"
 	"sync"
 
 	"github.com/pingcap/kvproto/pkg/metapb"
@@ -102,21 +104,24 @@ type splitSubscription struct {
 	// children are registered to receive Region events in the event sink.
 	parent *subscribedSpan
 
-	// mu protects children, resolvedTs, and notified. All children are added
+	// mu protects children and their consumed progress. All children are added
 	// before any Region request is scheduled and removed as their ranges drain.
 	mu       sync.Mutex
 	children map[SubscriptionID]*splitSubscriptionProgress
 	// resolvedTs is the last minimum reported to the caller. notified records
 	// whether the first report has been sent, even if it equals parent.startTs.
+	// Only the run goroutine accesses these fields.
 	resolvedTs uint64
 	notified   bool
+	// progressCh coalesces notifications that consumed child progress changed.
+	// The latest values remain in children, so a notification carries no timestamp.
+	progressCh chan struct{}
+	// stopCh ends the progress goroutine when the original subscription stops.
+	stopCh chan struct{}
 
 	// consumeMu serializes calls to the shared consumer; it is released when
 	// the consumer returns, allowing several children to await completion.
 	consumeMu sync.Mutex
-	// advanceMu serializes progress reports to the caller. It is separate from
-	// consumeMu because a consumer may report completion before returning.
-	advanceMu sync.Mutex
 }
 
 func newSplitSubscription(client *subscriptionClient, parent *subscribedSpan) *splitSubscription {
@@ -125,6 +130,8 @@ func newSplitSubscription(client *subscriptionClient, parent *subscribedSpan) *s
 		parent:     parent,
 		children:   make(map[SubscriptionID]*splitSubscriptionProgress),
 		resolvedTs: parent.startTs,
+		progressCh: make(chan struct{}, 1),
+		stopCh:     make(chan struct{}),
 	}
 }
 
@@ -144,7 +151,7 @@ func (g *splitSubscription) prepare(spans []heartbeatpb.TableSpan) []*subscribed
 		child := newSubscribedSpan(
 			g.client.ctx, g.client.resolveLockRateLimiter, g.client.resolveLockTaskCh,
 			id, span, g.parent.startTs, g.consume,
-			func(ts uint64) { g.advance(id, ts) },
+			func(ts uint64) { g.updateProgress(id, ts) },
 			g.parent.advanceInterval, g.parent.filterLoop,
 			g.client.upstream.pdClock, g.parent.priorityPolicy.lagThreshold,
 		)
@@ -155,6 +162,7 @@ func (g *splitSubscription) prepare(spans []heartbeatpb.TableSpan) []*subscribed
 		g.client.eventSink.AddPath(child)
 		children = append(children, child)
 	}
+	go g.run(g.client.ctx)
 	return children
 }
 
@@ -172,23 +180,52 @@ func (g *splitSubscription) consume(events []common.RawKVEntry, wakeCallback fun
 	return g.parent.consumeKVEvents(events, wakeCallback)
 }
 
-// advance records a child's consumed progress and reports the minimum to the
-// original subscription's callback once all children have reported at least once.
-func (g *splitSubscription) advance(id SubscriptionID, ts uint64) {
-	// Hold advanceMu through the callback so concurrent child completions cannot
-	// report timestamps out of order. Release mu before calling external code,
-	// which may call Unsubscribe and need mu to stop the children.
-	g.advanceMu.Lock()
-	defer g.advanceMu.Unlock()
+// updateProgress records a child's consumed progress and wakes the progress
+// goroutine without waiting for it or for the original subscription's callback.
+// A full notification channel already guarantees that run will read the latest
+// child values, so repeated notifications can be combined.
+func (g *splitSubscription) updateProgress(id SubscriptionID, ts uint64) {
 	g.mu.Lock()
 	child, ok := g.children[id]
-	if !ok || g.parent.stopped.Load() {
+	if !ok || g.parent.stopped.Load() || (child.ready && ts <= child.resolvedTs) {
 		g.mu.Unlock()
 		return
 	}
 	child.resolvedTs = max(child.resolvedTs, ts)
 	child.ready = true
-	minimum := child.resolvedTs
+	g.mu.Unlock()
+	select {
+	case g.progressCh <- struct{}{}:
+	default:
+	}
+}
+
+// run is the only goroutine that advances this subscription's aggregate
+// resolved timestamp and calls the original progress callback. It starts after
+// all children are registered and exits on unsubscribe or client cancellation.
+func (g *splitSubscription) run(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-g.stopCh:
+			return
+		case <-g.progressCh:
+			g.advanceResolvedTs()
+		}
+	}
+}
+
+// advanceResolvedTs reports the minimum consumed progress once every child has
+// reported. Only run calls it. The caller's callback runs without mu held so it
+// can unsubscribe this group while other children continue recording progress.
+func (g *splitSubscription) advanceResolvedTs() {
+	g.mu.Lock()
+	if g.parent.stopped.Load() || len(g.children) == 0 {
+		g.mu.Unlock()
+		return
+	}
+	minimum := uint64(math.MaxUint64)
 	for _, progress := range g.children {
 		if !progress.ready {
 			g.mu.Unlock()
@@ -196,25 +233,25 @@ func (g *splitSubscription) advance(id SubscriptionID, ts uint64) {
 		}
 		minimum = min(minimum, progress.resolvedTs)
 	}
+	g.mu.Unlock()
 	if g.notified && minimum <= g.resolvedTs {
-		g.mu.Unlock()
 		return
 	}
 	g.resolvedTs = minimum
 	g.notified = true
-	g.mu.Unlock()
 	g.parent.recordResolvedTs(minimum)
 	g.parent.advanceResolvedTs(minimum)
 }
 
 // stop marks the original subscription as canceled before stopping its children,
-// so advance ignores subsequent progress reports from consumer completions.
+// so subsequent progress reports from consumer completions are ignored.
 func (g *splitSubscription) stop() {
 	g.mu.Lock()
 	if !g.parent.stopped.CompareAndSwap(false, true) {
 		g.mu.Unlock()
 		return
 	}
+	close(g.stopCh)
 	children := make([]*subscribedSpan, 0, len(g.children))
 	for _, child := range g.children {
 		children = append(children, child.span)
