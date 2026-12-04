@@ -29,7 +29,6 @@ import (
 
 	"github.com/golang/mock/gomock"
 	"github.com/jarcoal/httpmock"
-	"github.com/pingcap/ticdc/cmd/consumer/ddl"
 	"github.com/pingcap/ticdc/cmd/consumer/source"
 	sourcemock "github.com/pingcap/ticdc/cmd/consumer/source/mock"
 	"github.com/pingcap/ticdc/downstreamadapter/sink/columnselector"
@@ -185,22 +184,19 @@ func TestDecodeGroupBroadcastDDLDedupBootstrapAndStaleSkip(t *testing.T) {
 	group := &Group{
 		codecConfig: cfg,
 		schemas:     schemas,
-		seenDDLs:    make(map[ddl.Key]struct{}),
 	}
 	dec0 := newSimple()
 	dec1 := newSimple()
 
-	// Partition 1 arrives before partition 0 and forwards the DDL.
+	// Partition 1 decodes and forwards the DDL.
 	f1 := &Future{Payload: &source.Payload{Partition: 1, Value: ddlMsg.Value}}
 	require.NoError(t, group.decodeInput(t.Context(), dec1, f1))
 	require.Len(t, f1.Events, 1)
-	require.Zero(t, f1.Marker)
 
-	// Partition 0 drops the duplicate DDL after updating state, keeping commit-ts as Marker.
+	// Partition 0 also forwards the DDL so Conductor can deduplicate in accept order.
 	f0 := &Future{Payload: &source.Payload{Partition: 0, Value: ddlMsg.Value}}
 	require.NoError(t, group.decodeInput(t.Context(), dec0, f0))
-	require.Empty(t, f0.Events)
-	require.Equal(t, ddlEvent.GetCommitTs(), f0.Marker)
+	require.Len(t, f0.Events, 1)
 
 	// Bootstrap updates shared schemas and forwards the Bootstrap event to conductor.
 	fBoot := &Future{Payload: &source.Payload{Partition: 1, Value: bootMsg.Value}}
@@ -208,7 +204,6 @@ func TestDecodeGroupBroadcastDDLDedupBootstrapAndStaleSkip(t *testing.T) {
 	require.Len(t, fBoot.Events, 1)
 	bootEvent := fBoot.Events[0].(*event.DDLEvent)
 	require.True(t, bootEvent.IsBootstrap)
-	require.Zero(t, fBoot.Marker)
 	require.NotNil(t, schemas.Read("test", "t2", 150))
 
 	// Replayed DML with CommitTs <= ReleasedWatermark is skipped without emitting Pending.
@@ -539,12 +534,12 @@ func TestDecodeGroupSimplePendingAndDecodePending(t *testing.T) {
 	require.Equal(t, uint64(180), dml180.CommitTs)
 	require.Equal(t, uint64(210), dml210.CommitTs)
 
-	// Duplicate ALTER drops the DDL while retaining commit-ts as Marker.
+	// Duplicate ALTER still forwards the DDL event; Conductor deduplicates in accept order.
 	require.NoError(t, group.Add(t.Context(), []*source.Payload{
 		{Partition: 3, Offset: 40, Value: alterMsg.Value},
 	}))
 	fDup := <-group.Output()
 	waitReady(t, fDup, runDone)
-	require.Empty(t, fDup.Events)
-	require.Equal(t, uint64(200), fDup.Marker)
+	require.Len(t, fDup.Events, 1)
+	require.Equal(t, uint64(200), fDup.Events[0].GetCommitTs())
 }

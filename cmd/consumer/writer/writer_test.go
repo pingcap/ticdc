@@ -767,3 +767,54 @@ func TestWriterAsyncBackpressureAndOversizedProgress(t *testing.T) {
 	fourth.PostFlush()
 	require.NoError(t, w.Drain(t.Context()))
 }
+
+func TestWriterMinMutationTsPruningAndAccounting(t *testing.T) {
+	tInfo := newTestTableInfo(1, "t_keyed", "id", "v")
+
+	ctrl := gomock.NewController(t)
+	target := mock.NewMockSink(ctrl)
+	target.EXPECT().AddDMLEvent(gomock.Any()).Do(func(dml *event.DMLEvent) {
+		dml.PostFlush()
+	}).AnyTimes()
+	target.EXPECT().AddCheckpointTs(gomock.Any()).AnyTimes()
+
+	w := NewWithSink(target)
+
+	// Out-of-order commits (200, 150, 300) track minMutationTs == 150 and accurate bytes.
+	w.AddDML(newInsertDML(tInfo, 200, 1, 10))
+	w.AddDML(newInsertDML(tInfo, 150, 2, 20))
+	w.AddDML(newInsertDML(tInfo, 300, 3, 30))
+	require.NoError(t, w.Flush(t.Context()))
+
+	count, bytes := w.MutationStats()
+	require.Equal(t, 3, count)
+	require.Greater(t, bytes, int64(3*mutationEntryOverheadBytes))
+	require.Equal(t, uint64(150), w.minMutationTs)
+
+	// Advancing checkpoint below minMutationTs skips pruning and preserves all entries.
+	w.Advance(140, 0)
+	require.NoError(t, w.Flush(t.Context()))
+	require.Equal(t, uint64(140), w.Checkpoint())
+	count, _ = w.MutationStats()
+	require.Equal(t, 3, count)
+	require.Equal(t, uint64(150), w.minMutationTs)
+
+	// Partial prune past 150 & 200 advances minMutationTs to 300.
+	w.Advance(220, 0)
+	require.NoError(t, w.Flush(t.Context()))
+	require.Equal(t, uint64(220), w.Checkpoint())
+	count, partialBytes := w.MutationStats()
+	require.Equal(t, 1, count)
+	require.Greater(t, partialBytes, int64(0))
+	require.Less(t, partialBytes, bytes)
+	require.Equal(t, uint64(300), w.minMutationTs)
+
+	// Full prune clears map, bytes, and minMutationTs.
+	w.Advance(300, 0)
+	require.NoError(t, w.Flush(t.Context()))
+	require.Equal(t, uint64(300), w.Checkpoint())
+	count, fullZeroBytes := w.MutationStats()
+	require.Zero(t, count)
+	require.Zero(t, fullZeroBytes)
+	require.Zero(t, w.minMutationTs)
+}

@@ -69,9 +69,10 @@ type storageIndexRange struct {
 
 // storageRange represents a pending sequential cursor over DML files under key.
 type storageRange struct {
-	key   cloudstorage.DMLPathKey
-	index cloudstorage.FileIndex
-	end   uint64 // The pending range is expanded one file at a time.
+	key                  cloudstorage.DMLPathKey
+	index                cloudstorage.FileIndex
+	end                  uint64 // The pending range is expanded one file at a time.
+	requireWatermarkGate bool
 }
 
 // storageTableKey identifies one physical table/partition for synthetic TableID allocation.
@@ -642,6 +643,7 @@ func (c *storageReader) scanInputs(ctx context.Context) error {
 			return -1
 		})
 
+		multiDispatcher := len(indexKeys) > 1
 		for _, indexKey := range indexKeys {
 			span := files[key][indexKey]
 			c.ranges = append(c.ranges, storageRange{
@@ -650,7 +652,8 @@ func (c *storageReader) scanInputs(ctx context.Context) error {
 					FileIndexKey: indexKey,
 					Idx:          span.start,
 				},
-				end: span.end,
+				end:                  span.end,
+				requireWatermarkGate: multiDispatcher || indexKey.EnableTableAcrossNodes,
 			})
 		}
 	}
@@ -670,7 +673,11 @@ func (c *storageReader) readDMLFile(ctx context.Context, item storageRange, sche
 
 	return &Payload{
 		Value: data,
-		File:  &File{Schema: schema, TableID: tableID},
+		File: &File{
+			Schema:               schema,
+			TableID:              tableID,
+			RequireWatermarkGate: item.requireWatermarkGate,
+		},
 	}, nil
 }
 

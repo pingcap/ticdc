@@ -40,6 +40,9 @@ import (
 const (
 	slowFlushLogInterval    = 30 * time.Second
 	defaultMaxInFlightBytes = 32 << 20
+	// mutationEntryOverheadBytes approximates per-entry heap cost in Writer.mutations
+	// (mutationKey struct + Go map bucket slot and handle string header).
+	mutationEntryOverheadBytes int64 = 96
 )
 
 // Writer owns the downstream sink, async submission, de-duplication, and checkpoints.
@@ -63,6 +66,8 @@ type Writer struct {
 	droppedRows      int64
 	maxInFlightBytes int64
 	onWait           func()
+	minMutationTs    uint64
+	mutationBytes    int64
 
 	mu             sync.Mutex
 	nextInFlightID uint64
@@ -117,6 +122,15 @@ func New(ctx context.Context, downstreamURI string, replicaConfig *config.Replic
 		log.Panic("consumer downstream sink initialization failed", zap.Error(err))
 	}
 
+	return newWithSink(target)
+}
+
+// NewWithSink creates a writer backed by target, intended for tests.
+func NewWithSink(target sink.Sink) *Writer {
+	return newWithSink(target)
+}
+
+func newWithSink(target sink.Sink) *Writer {
 	return &Writer{
 		target:         target,
 		mutations:      make(map[mutationKey]struct{}),
@@ -203,8 +217,20 @@ func (w *Writer) InFlight() (events int, bytes int64) {
 }
 
 // Stats returns cumulative rows written to the sink and rows dropped as replays.
+// Callers must invoke Stats from the single goroutine owning Writer because
+// droppedRows is not synchronized.
 func (w *Writer) Stats() (writtenRows, droppedRows int64) {
 	return w.writtenRows.Load(), w.droppedRows
+}
+
+// MutationStats returns the active dedup key count and its estimated heap bytes.
+// Callers must invoke MutationStats from the single goroutine owning Writer.
+func (w *Writer) MutationStats() (count int, bytes int64) {
+	return len(w.mutations), w.mutationBytes
+}
+
+func mutationEntryBytes(key mutationKey) int64 {
+	return mutationEntryOverheadBytes + int64(len(key.handle))
 }
 
 // AddDML queues one decoded row, merging it into the table's latest pending
@@ -589,16 +615,24 @@ func (w *Writer) advanceCheckpoint() {
 		w.target.AddCheckpointTs(w.checkpoint)
 	}
 
-	if len(w.mutations) == 0 {
+	if len(w.mutations) == 0 || w.checkpoint < w.minMutationTs {
 		return
 	}
+	var nextMin uint64
 	for key := range w.mutations {
-		if key.commitTs > 0 && key.commitTs <= w.checkpoint {
+		if key.commitTs <= w.checkpoint {
 			delete(w.mutations, key)
+			w.mutationBytes -= mutationEntryBytes(key)
+			continue
+		}
+		if nextMin == 0 || key.commitTs < nextMin {
+			nextMin = key.commitTs
 		}
 	}
+	w.minMutationTs = nextMin
 	if len(w.mutations) == 0 {
 		w.mutations = make(map[mutationKey]struct{})
+		w.mutationBytes = 0
 	}
 }
 
@@ -659,6 +693,10 @@ func (w *Writer) filterRows(dml *event.DMLEvent) *event.DMLEvent {
 			retain = !exists
 			if retain {
 				w.mutations[key] = struct{}{}
+				w.mutationBytes += mutationEntryBytes(key)
+				if w.minMutationTs == 0 || key.commitTs < w.minMutationTs {
+					w.minMutationTs = key.commitTs
+				}
 			}
 		}
 

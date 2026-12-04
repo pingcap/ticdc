@@ -17,6 +17,8 @@ package main
 import (
 	"cmp"
 	"context"
+	"math"
+	"runtime/debug"
 	"strings"
 	"time"
 
@@ -33,6 +35,8 @@ import (
 	"go.uber.org/zap"
 	"golang.org/x/sync/errgroup"
 )
+
+const memoryLimitRatio = 0.8
 
 type consumer struct {
 	reader    source.Reader
@@ -51,6 +55,7 @@ func newConsumer(ctx context.Context, options *options) *consumer {
 	}
 
 	version.LogVersionInfo("consumer")
+	configureMemoryLimit()
 
 	tz := resolveTimezone(options.timezone)
 
@@ -98,10 +103,15 @@ func newConsumer(ctx context.Context, options *options) *consumer {
 		Validator:       validator,
 	})
 
+	cond := conductor.New(reader, decoder.Schemas(), decoder)
+	if shouldRequireWatermarkGate(sourceType, reader.Partitions(), codecConfig.Protocol, replicaConfig) {
+		cond.RequireWatermarkGate()
+	}
+
 	c := &consumer{
 		reader:    reader,
 		decoder:   decoder,
-		conductor: conductor.New(reader, decoder.Schemas(), decoder),
+		conductor: cond,
 		writer:    writer.New(ctx, options.downstreamURI, replicaConfig),
 	}
 	return c
@@ -162,4 +172,69 @@ func resolveConsumerID(opts *options) string {
 		return id
 	}
 	return "consumer_" + uuid.NewString()
+}
+
+func configureMemoryLimit() {
+	if debug.SetMemoryLimit(-1) != math.MaxInt64 {
+		return
+	}
+	total, err := util.GetMemoryLimit()
+	if err != nil || total == 0 {
+		return
+	}
+	limit := int64(float64(total) * memoryLimitRatio)
+	if limit <= 0 {
+		return
+	}
+	debug.SetMemoryLimit(limit)
+	log.Info("consumer memory limit configured",
+		zap.Uint64("totalMemoryBytes", total),
+		zap.Int64("goMemLimitBytes", limit))
+}
+
+func shouldRequireWatermarkGate(
+	sourceType source.Kind,
+	partitions int32,
+	protocol config.Protocol,
+	replicaConfig *config.ReplicaConfig,
+) bool {
+	switch sourceType {
+	case source.KindPulsar:
+		// Pulsar's DDL producer sends a single unkeyed message routed round-robin to
+		// one partition even when GetDDLDispatchRule returns PartitionAll.
+		return true
+	case source.KindStorage:
+		return replicaConfig != nil && replicaConfig.Scheduler != nil &&
+			util.GetOrZero(replicaConfig.Scheduler.EnableTableAcrossNodes)
+	case source.KindKafka:
+		if protocol == config.ProtocolCanalJSON || protocol == config.ProtocolCanal {
+			return true
+		}
+		if partitions <= 1 {
+			return false
+		}
+		return hasSplittingKafkaDispatchRule(replicaConfig)
+	default:
+		return true
+	}
+}
+
+func hasSplittingKafkaDispatchRule(replicaConfig *config.ReplicaConfig) bool {
+	if replicaConfig == nil || replicaConfig.Sink == nil {
+		return false
+	}
+	for _, rule := range replicaConfig.Sink.DispatchRules {
+		if rule == nil {
+			continue
+		}
+		if rule.IndexName != "" || len(rule.Columns) > 0 {
+			return true
+		}
+		switch strings.ToLower(strings.TrimSpace(cmp.Or(rule.PartitionRule, rule.DispatcherRule))) {
+		case "", "default", "table":
+		default:
+			return true
+		}
+	}
+	return false
 }

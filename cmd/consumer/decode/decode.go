@@ -23,11 +23,9 @@ import (
 	"database/sql"
 	"net/url"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/pingcap/log"
-	"github.com/pingcap/ticdc/cmd/consumer/ddl"
 	"github.com/pingcap/ticdc/cmd/consumer/source"
 	"github.com/pingcap/ticdc/downstreamadapter/sink/columnselector"
 	commonType "github.com/pingcap/ticdc/pkg/common"
@@ -61,12 +59,12 @@ type Future struct {
 	// Pending holds Simple DMLs whose table schema was absent when decoded so
 	// Conductor can park and wake them on its own goroutine.
 	Pending []*simple.PendingMessage
-	// Marker records the highest CommitTs of a duplicate DDL consumed without
-	// emitting an event so source acks stay behind it.
-	Marker uint64
 	// Bytes retains len(Payload.Key)+len(Payload.Value) before runDecoder clears them.
 	Bytes int64
-	done  chan struct{}
+	// PooledRows indicates Events contains decoder-produced DMLEvents whose
+	// PostTxnFlushed callback holds only common.NewRowsChunk's pool release hook.
+	PooledRows bool
+	done       chan struct{}
 }
 
 // Group decodes inputs across concurrent decoders while preserving submission
@@ -86,9 +84,6 @@ type Group struct {
 	pendingDecoder *simple.Decoder
 	// schemas caches table versions shared across all decoders.
 	schemas *common.TableInfoProvider
-	// ddlMu guards seenDDLs when deduplicating DDLs broadcast across partitions.
-	ddlMu    sync.Mutex
-	seenDDLs map[ddl.Key]struct{}
 	// index round-robins storage inputs across decoders during serial Add calls.
 	index int
 	// queues dispatches undecoded inputs to the decoder pipelines.
@@ -125,7 +120,6 @@ func NewGroup(ctx context.Context, opts Options) *Group {
 		codecConfig: codecConfig,
 		validator:   opts.Validator,
 		schemas:     common.NewTableInfoProvider(),
-		seenDDLs:    make(map[ddl.Key]struct{}),
 		decoders:    make([]common.EventDecoder, decodeConcurrency),
 		queues:      make([]chan *Future, decodeConcurrency),
 		output:      make(chan *Future, outputSize),
@@ -276,6 +270,7 @@ func (d *Group) runDecoder(ctx context.Context, dec common.EventDecoder, futures
 			if err := d.decodeInput(ctx, dec, f); err != nil {
 				return err
 			}
+			f.PooledRows = true
 			if f.Payload != nil {
 				f.Bytes = int64(len(f.Payload.Key) + len(f.Payload.Value))
 				f.Payload.Key = nil
@@ -394,30 +389,11 @@ func (d *Group) decodeInput(ctx context.Context, dec common.EventDecoder, future
 				continue
 			}
 
-			if !d.claimDDL(ddlEvent) {
-				future.Marker = max(future.Marker, ddlEvent.GetCommitTs())
-				continue
-			}
-
 			future.Events = append(future.Events, ddlEvent)
 		case common.MessageTypeResolved:
 			future.Events = append(future.Events, &event.ResolvedEvent{ResolvedTs: dec.NextResolvedEvent()})
 		}
 	}
-}
-
-func (d *Group) claimDDL(ddlEvent *event.DDLEvent) bool {
-	key := ddl.KeyOf(ddlEvent)
-
-	d.ddlMu.Lock()
-	defer d.ddlMu.Unlock()
-
-	if _, ok := d.seenDDLs[key]; ok {
-		return false
-	}
-
-	d.seenDDLs[key] = struct{}{}
-	return true
 }
 
 func (d *Group) decodeStorage(ctx context.Context, future *Future) error {

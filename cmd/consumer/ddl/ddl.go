@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package ddl holds DDL identity shared by the decode group and the writer.
+// Package ddl holds DDL identity shared by the conductor and the writer.
 package ddl
 
 import (
