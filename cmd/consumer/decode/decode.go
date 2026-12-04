@@ -21,6 +21,7 @@ package decode
 import (
 	"context"
 	"database/sql"
+	"encoding/binary"
 	"net/url"
 	"strings"
 	"time"
@@ -61,12 +62,16 @@ type Future struct {
 	Pending []*simple.PendingMessage
 	// Bytes retains len(Payload.Key)+len(Payload.Value) before runDecoder clears them.
 	Bytes int64
-	// PooledRows indicates Events contains decoder-produced DMLEvents whose
-	// PostTxnFlushed callback holds only common.NewRowsChunk's pool release hook.
-	PooledRows bool
 	// RequireWatermarkGate retains Payload.File.RequireWatermarkGate before runDecoder clears Payload.File.
 	RequireWatermarkGate bool
-	done                 chan struct{}
+	// SkippedRows counts DML rows skipped at decode time because CommitTs <= durableCheckpoint.
+	SkippedRows int64
+	done        chan struct{}
+}
+
+type rowSkipper interface {
+	NextDMLCommitTs() uint64
+	SkipDMLEvent()
 }
 
 // Group decodes inputs across concurrent decoders while preserving submission
@@ -86,8 +91,10 @@ type Group struct {
 	pendingDecoder *simple.Decoder
 	// schemas caches table versions shared across all decoders.
 	schemas *common.TableInfoProvider
-	// index round-robins storage inputs across decoders during serial Add calls.
+	// index round-robins storage and parallel open-protocol DML inputs across decoders.
 	index int
+	// durableCheckpoint returns the writer's durable CommitTs for pre-decode replay skipping.
+	durableCheckpoint func() uint64
 	// queues dispatches undecoded inputs to the decoder pipelines.
 	queues []chan *Future
 	// output queues inputs for the conductor in submission order. A Future may
@@ -193,6 +200,12 @@ func (d *Group) Schemas() *common.TableInfoProvider {
 	return d.schemas
 }
 
+// SetDurableCheckpoint registers a lock-free reader of the durable CommitTs so
+// decoders can skip already-persisted DML rows before decoding JSON values.
+func (d *Group) SetDurableCheckpoint(fn func() uint64) {
+	d.durableCheckpoint = fn
+}
+
 // Close releases the upstream metadata connection and shared decoder clients.
 func (d *Group) Close() {
 	if d.upstreamDB != nil {
@@ -220,26 +233,170 @@ func (d *Group) decoderIndex(item *source.Payload) int {
 	return int(uint32(item.Partition) % uint32(len(d.queues)))
 }
 
+func (d *Group) parallelOpen() bool {
+	return d.kind != source.KindStorage && d.codecConfig != nil &&
+		(d.codecConfig.Protocol == config.ProtocolOpen || d.codecConfig.Protocol == config.ProtocolDefault)
+}
+
+func openPayloadHasDDL(key []byte) bool {
+	const (
+		batchVersion1        = 1
+		versionPrefixBytes   = 8
+		keyLengthPrefixBytes = 8
+	)
+	if len(key) < versionPrefixBytes+keyLengthPrefixBytes {
+		return true
+	}
+	if binary.BigEndian.Uint64(key[:versionPrefixBytes]) != batchVersion1 {
+		return true
+	}
+	pos := versionPrefixBytes
+	for pos < len(key) {
+		if pos+keyLengthPrefixBytes > len(key) {
+			return true
+		}
+		kLen := binary.BigEndian.Uint64(key[pos : pos+keyLengthPrefixBytes])
+		pos += keyLengthPrefixBytes
+		if kLen > uint64(len(key)-pos) {
+			return true
+		}
+		msgKey := key[pos : pos+int(kLen)]
+		pos += int(kLen)
+		tp, ok := openKeyMessageType(msgKey)
+		if !ok || (tp != common.MessageTypeRow && tp != common.MessageTypeResolved) {
+			return true
+		}
+	}
+	return false
+}
+
+func openKeyMessageType(b []byte) (common.MessageType, bool) {
+	i := 0
+	for i < len(b) && (b[i] == ' ' || b[i] == '\t' || b[i] == '\r' || b[i] == '\n') {
+		i++
+	}
+	if i >= len(b) || b[i] != '{' {
+		return 0, false
+	}
+	i++
+	for i < len(b) {
+		for i < len(b) && (b[i] == ' ' || b[i] == '\t' || b[i] == '\r' || b[i] == '\n' || b[i] == ',') {
+			i++
+		}
+		if i >= len(b) || b[i] == '}' || b[i] != '"' {
+			return 0, false
+		}
+		i++
+		kStart := i
+		for i < len(b) && b[i] != '"' {
+			if b[i] == '\\' {
+				return 0, false
+			}
+			i++
+		}
+		if i >= len(b) {
+			return 0, false
+		}
+		kEnd := i
+		i++
+		for i < len(b) && (b[i] == ' ' || b[i] == '\t' || b[i] == '\r' || b[i] == '\n') {
+			i++
+		}
+		if i >= len(b) || b[i] != ':' {
+			return 0, false
+		}
+		i++
+		for i < len(b) && (b[i] == ' ' || b[i] == '\t' || b[i] == '\r' || b[i] == '\n') {
+			i++
+		}
+		if i >= len(b) {
+			return 0, false
+		}
+		isTypeField := kEnd-kStart == 1 && b[kStart] == 't'
+		switch b[i] {
+		case '"':
+			if isTypeField {
+				return 0, false
+			}
+			i++
+			for i < len(b) && b[i] != '"' {
+				if b[i] == '\\' {
+					i += 2
+					continue
+				}
+				i++
+			}
+			if i >= len(b) {
+				return 0, false
+			}
+			i++
+		case '{', '[':
+			return 0, false
+		default:
+			vStart := i
+			for i < len(b) && b[i] != ',' && b[i] != '}' && b[i] != ' ' && b[i] != '\t' && b[i] != '\r' && b[i] != '\n' {
+				i++
+			}
+			if isTypeField {
+				if i == vStart {
+					return 0, false
+				}
+				var v int
+				for _, ch := range b[vStart:i] {
+					if ch < '0' || ch > '9' {
+						return 0, false
+					}
+					v = v*10 + int(ch-'0')
+				}
+				return common.MessageType(v), true
+			}
+		}
+	}
+	return 0, false
+}
+
 // Add transfers ownership of the source to the group. The reader calls it
 // serially, so output receives futures in the source's submission order even
 // though the decoders finish them in any order.
 func (d *Group) Add(ctx context.Context, payloads []*source.Payload) error {
+	parallelOpen := d.parallelOpen()
 	for _, item := range payloads {
 		f := &Future{
 			Payload: item,
 			done:    make(chan struct{}),
 		}
 
+		var idx int
+		ddlSync := false
+		if parallelOpen && item.Watermark == 0 {
+			if openPayloadHasDDL(item.Key) {
+				idx = 0
+				ddlSync = true
+			} else {
+				idx = d.index % len(d.queues)
+				d.index++
+			}
+		} else {
+			idx = d.decoderIndex(item)
+		}
+
 		select {
 		case <-ctx.Done():
 			return context.Cause(ctx)
-		case d.queues[d.decoderIndex(item)] <- f:
+		case d.queues[idx] <- f:
 		}
 
 		select {
 		case <-ctx.Done():
 			return context.Cause(ctx)
 		case d.output <- f:
+		}
+
+		// Block until a DDL updates shared schemas before dispatching later DML payloads.
+		if ddlSync {
+			if err := f.Ready(ctx); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -272,7 +429,6 @@ func (d *Group) runDecoder(ctx context.Context, dec common.EventDecoder, futures
 			if err := d.decodeInput(ctx, dec, f); err != nil {
 				return err
 			}
-			f.PooledRows = true
 			if f.Payload != nil {
 				f.Bytes = int64(len(f.Payload.Key) + len(f.Payload.Value))
 				if f.Payload.File != nil {
@@ -376,6 +532,15 @@ func (d *Group) decodeInput(ctx context.Context, dec common.EventDecoder, future
 			if simpleDec != nil {
 				d.decodeSimpleRow(simpleDec, future)
 				continue
+			}
+			if d.durableCheckpoint != nil {
+				if skipper, ok := dec.(rowSkipper); ok {
+					if ts := skipper.NextDMLCommitTs(); ts != 0 && ts <= d.durableCheckpoint() {
+						skipper.SkipDMLEvent()
+						future.SkippedRows++
+						continue
+					}
+				}
 			}
 
 			dml := dec.NextDMLEvent()

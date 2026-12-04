@@ -19,6 +19,7 @@ package writer
 import (
 	"context"
 	"encoding/binary"
+	"hash/maphash"
 	"net/url"
 	"reflect"
 	"slices"
@@ -40,42 +41,55 @@ import (
 const (
 	slowFlushLogInterval    = 30 * time.Second
 	defaultMaxInFlightBytes = 32 << 20
-	// mutationEntryOverheadBytes approximates per-entry heap cost in Writer.mutations
-	// (mutationKey struct + Go map bucket slot and handle string header).
-	mutationEntryOverheadBytes int64 = 96
+	// mutationEntryOverheadBytes approximates per-entry heap cost in Writer.tableMutations
+	// (pointer-free 24B mutationKey struct + Swiss-table bucket/control byte overhead).
+	mutationEntryOverheadBytes int64 = 48
+)
+
+var (
+	handleHashSeedLo = maphash.MakeSeed()
+	handleHashSeedHi = maphash.MakeSeed()
 )
 
 // Writer owns the downstream sink, async submission, de-duplication, and checkpoints.
 //
-// AddDML, WriteDDL, Advance, Flush, Drain, SyncCheckpoint, and pendingDML are
-// single-goroutine owned by conductor (Start runs only the sink loop), while
-// PostFlush callbacks complete asynchronously on sink goroutines and synchronize
-// in-flight state via mu and writtenRows.
+// AddDML, WriteDDL, Advance, AdvanceTable, ClearTableWatermarks, Flush, Drain,
+// SyncCheckpoint, and pendingDML are single-goroutine owned by conductor
+// (Start runs only the sink loop), while PostFlush callbacks complete
+// asynchronously on sink goroutines and synchronize in-flight state via mu and writtenRows.
 type Writer struct {
 	target     sink.Sink
 	pendingDML []*event.DMLEvent
-	// mutations deduplicates row replays within the active checkpoint window.
-	mutations map[mutationKey]struct{}
+	// tableMutations shards active-window dedup keys by tableID so single-partition
+	// tables can reclaim keys ahead of a lagging global checkpoint.
+	tableMutations map[int64]*tableMutations
 	// ddlWrites records DDLs already applied in-process to drop cross-partition replays.
 	ddlWrites map[ddl.Key]struct{}
 
-	watermark        uint64
-	pending          uint64
-	checkpoint       uint64
-	writtenRows      atomic.Int64
-	droppedRows      int64
-	maxInFlightBytes int64
-	onWait           func()
-	minMutationTs    uint64
-	mutationBytes    int64
+	watermark         uint64
+	pending           uint64
+	checkpoint        uint64
+	durableCheckpoint atomic.Uint64
+	writtenRows       atomic.Int64
+	droppedRows       int64
+	maxInFlightBytes  int64
+	onWait            func()
+	mutationCount     int
+	mutationBytes     int64
+	handleHashLo      maphash.Hash
+	handleHashHi      maphash.Hash
+	handleHashReady   bool
 
-	mu             sync.Mutex
-	nextInFlightID uint64
-	inFlight       map[uint64]inFlightDML
-	inFlightTables map[int64]*inFlightTable
-	inFlightBytes  int64
-	waitCh         chan struct{}
-	doneCh         chan struct{}
+	mu                sync.Mutex
+	nextInFlightID    uint64
+	inFlight          map[uint64]inFlightDML
+	inFlightTables    map[int64]*inFlightTable
+	inFlightBytes     int64
+	inFlightZeroCount int
+	inFlightMinTs     uint64
+	inFlightMinValid  bool
+	waitCh            chan struct{}
+	doneCh            chan struct{}
 }
 
 type inFlightDML struct {
@@ -89,12 +103,27 @@ type inFlightTable struct {
 	count  int
 }
 
-// mutationKey identifies one logical row mutation in the active dedup window.
+type tableMutations struct {
+	keys        map[mutationKey]struct{}
+	minCommitTs uint64
+	bytes       int64
+	watermark   uint64
+	pending     uint64
+	checkpoint  uint64
+}
+
+type tableTsBound struct {
+	minTs   uint64
+	hasZero bool
+}
+
+// mutationKey identifies one logical row mutation in the active dedup window
+// for a single table using a pointer-free 128-bit handle digest.
 type mutationKey struct {
-	tableID  int64
 	commitTs uint64
+	handleLo uint64
+	handleHi uint64
 	rowType  common.RowType
-	handle   string
 }
 
 // New creates a writer targeting the configured downstream sink.
@@ -133,7 +162,7 @@ func NewWithSink(target sink.Sink) *Writer {
 func newWithSink(target sink.Sink) *Writer {
 	return &Writer{
 		target:         target,
-		mutations:      make(map[mutationKey]struct{}),
+		tableMutations: make(map[int64]*tableMutations),
 		ddlWrites:      make(map[ddl.Key]struct{}),
 		inFlight:       make(map[uint64]inFlightDML),
 		inFlightTables: make(map[int64]*inFlightTable),
@@ -178,9 +207,58 @@ func (w *Writer) Advance(watermark, pending uint64) {
 	w.pending = pending
 }
 
+func (w *Writer) ensureTableMutations(tableID int64) *tableMutations {
+	if w.tableMutations == nil {
+		w.tableMutations = make(map[int64]*tableMutations)
+	}
+	tm := w.tableMutations[tableID]
+	if tm == nil {
+		tm = &tableMutations{}
+		w.tableMutations[tableID] = tm
+	}
+	return tm
+}
+
+// AdvanceTable records single-partition progress for tableID so its dedup keys
+// can be reclaimed ahead of a slower global checkpoint.
+func (w *Writer) AdvanceTable(tableID int64, watermark, pending uint64) {
+	tm := w.tableMutations[tableID]
+	if tm == nil {
+		if watermark <= w.checkpoint {
+			return
+		}
+		tm = w.ensureTableMutations(tableID)
+	}
+	tm.watermark = max(tm.watermark, watermark)
+	tm.pending = pending
+}
+
+// ClearTableWatermarks resets per-table watermarks after cross-partition DDL
+// boundaries while retaining monotonic per-table checkpoints for active keys.
+func (w *Writer) ClearTableWatermarks() {
+	for tableID, tm := range w.tableMutations {
+		tm.watermark = 0
+		tm.pending = 0
+		if len(tm.keys) == 0 && tm.checkpoint <= w.checkpoint {
+			delete(w.tableMutations, tableID)
+		}
+	}
+}
+
 // Checkpoint returns the last durable checkpoint.
 func (w *Writer) Checkpoint() uint64 {
 	return w.checkpoint
+}
+
+// DurableCheckpoint returns the last durable checkpoint safely from concurrent goroutines.
+func (w *Writer) DurableCheckpoint() uint64 {
+	return w.durableCheckpoint.Load()
+}
+
+// AddDroppedRows adds skipped-at-decode replay row counts to the writer stats.
+// Callers must invoke AddDroppedRows from the single goroutine owning Writer.
+func (w *Writer) AddDroppedRows(n int64) {
+	w.droppedRows += n
 }
 
 // Done returns a signal channel triggered when in-flight DMLs finish flushing.
@@ -226,11 +304,11 @@ func (w *Writer) Stats() (writtenRows, droppedRows int64) {
 // MutationStats returns the active dedup key count and its estimated heap bytes.
 // Callers must invoke MutationStats from the single goroutine owning Writer.
 func (w *Writer) MutationStats() (count int, bytes int64) {
-	return len(w.mutations), w.mutationBytes
+	return w.mutationCount, w.mutationBytes
 }
 
-func mutationEntryBytes(key mutationKey) int64 {
-	return mutationEntryOverheadBytes + int64(len(key.handle))
+func mutationEntryBytes() int64 {
+	return mutationEntryOverheadBytes
 }
 
 // AddDML queues one decoded row, merging it into the table's latest pending
@@ -471,6 +549,14 @@ func (w *Writer) registerInFlight(dml *event.DMLEvent) {
 	id := w.nextInFlightID
 	w.inFlight[id] = item
 	w.inFlightBytes += item.bytes
+	if item.commitTs == 0 {
+		w.inFlightZeroCount++
+	} else if len(w.inFlight) == 1 {
+		w.inFlightMinTs = item.commitTs
+		w.inFlightMinValid = true
+	} else if w.inFlightMinValid && item.commitTs < w.inFlightMinTs {
+		w.inFlightMinTs = item.commitTs
+	}
 	table := w.inFlightTables[item.tableID]
 	if table == nil {
 		table = &inFlightTable{schema: dml.TableInfo}
@@ -491,6 +577,15 @@ func (w *Writer) completeInFlight(id uint64, rows int64) {
 	if item, ok := w.inFlight[id]; ok {
 		delete(w.inFlight, id)
 		w.inFlightBytes -= item.bytes
+		if len(w.inFlight) == 0 {
+			w.inFlightZeroCount = 0
+			w.inFlightMinTs = 0
+			w.inFlightMinValid = false
+		} else if item.commitTs == 0 {
+			w.inFlightZeroCount--
+		} else if w.inFlightMinValid && item.commitTs == w.inFlightMinTs {
+			w.inFlightMinValid = false
+		}
 		if table := w.inFlightTables[item.tableID]; table != nil {
 			table.count--
 			if table.count <= 0 {
@@ -567,15 +662,65 @@ func (w *Writer) minInFlightCommitTs() (minTs uint64, hasZero, ok bool) {
 	if len(w.inFlight) == 0 {
 		return 0, false, false
 	}
+	if w.inFlightZeroCount > 0 {
+		return 0, true, true
+	}
+	if w.inFlightMinValid {
+		return w.inFlightMinTs, false, true
+	}
 	for _, item := range w.inFlight {
-		if item.commitTs == 0 {
-			return 0, true, true
-		}
 		if minTs == 0 || item.commitTs < minTs {
 			minTs = item.commitTs
 		}
 	}
+	w.inFlightMinTs = minTs
+	w.inFlightMinValid = true
 	return minTs, false, true
+}
+
+func recordTableBound(bounds map[int64]tableTsBound, tableID int64, commitTs uint64) {
+	bound := bounds[tableID]
+	if commitTs == 0 {
+		bound.hasZero = true
+		bound.minTs = 0
+		bounds[tableID] = bound
+		return
+	}
+	if !bound.hasZero && (bound.minTs == 0 || commitTs < bound.minTs) {
+		bound.minTs = commitTs
+		bounds[tableID] = bound
+	}
+}
+
+func (w *Writer) minInFlightCommitTsByTable() map[int64]tableTsBound {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if len(w.inFlight) == 0 {
+		return nil
+	}
+	bounds := make(map[int64]tableTsBound, len(w.inFlightTables))
+	for _, item := range w.inFlight {
+		recordTableBound(bounds, item.tableID, item.commitTs)
+	}
+	return bounds
+}
+
+func tableThroughWatermark(tm *tableMutations, pendingBound, inFlightBound tableTsBound) (uint64, bool) {
+	if pendingBound.hasZero || inFlightBound.hasZero {
+		return 0, false
+	}
+	through := tm.watermark
+	if tm.pending != 0 {
+		through = min(through, tm.pending-1)
+	}
+	if pendingBound.minTs != 0 {
+		through = min(through, pendingBound.minTs-1)
+	}
+	if inFlightBound.minTs != 0 {
+		through = min(through, inFlightBound.minTs-1)
+	}
+	return through, true
 }
 
 func sameTableSchema(a, b *common.TableInfo) bool {
@@ -593,14 +738,20 @@ func (w *Writer) advanceCheckpoint() {
 	if w.pending != 0 {
 		through = min(through, w.pending-1)
 	}
+	if through <= w.checkpoint {
+		w.advanceTableCheckpoints()
+		return
+	}
 	for _, dml := range w.pendingDML {
 		if dml.CommitTs == 0 {
+			w.advanceTableCheckpoints()
 			return
 		}
 		through = min(through, dml.CommitTs-1)
 	}
 	if minTs, hasZero, ok := w.minInFlightCommitTs(); ok {
 		if hasZero {
+			w.advanceTableCheckpoints()
 			return
 		}
 		through = min(through, minTs-1)
@@ -608,32 +759,143 @@ func (w *Writer) advanceCheckpoint() {
 
 	previous := w.checkpoint
 	w.checkpoint = max(w.checkpoint, through)
-	if w.checkpoint <= previous {
-		return
+	if w.checkpoint > previous {
+		w.durableCheckpoint.Store(w.checkpoint)
+		if w.target != nil {
+			w.target.AddCheckpointTs(w.checkpoint)
+		}
 	}
-	if w.target != nil {
-		w.target.AddCheckpointTs(w.checkpoint)
+	w.advanceTableCheckpoints()
+}
+
+func (w *Writer) advanceTableCheckpoints() {
+	if len(w.tableMutations) == 0 {
+		return
 	}
 
-	if len(w.mutations) == 0 || w.checkpoint < w.minMutationTs {
-		return
-	}
-	var nextMin uint64
-	for key := range w.mutations {
-		if key.commitTs <= w.checkpoint {
-			delete(w.mutations, key)
-			w.mutationBytes -= mutationEntryBytes(key)
-			continue
-		}
-		if nextMin == 0 || key.commitTs < nextMin {
-			nextMin = key.commitTs
+	needTableBounds := false
+	for _, tm := range w.tableMutations {
+		if tm.watermark > max(w.checkpoint, tm.checkpoint) {
+			needTableBounds = true
+			break
 		}
 	}
-	w.minMutationTs = nextMin
-	if len(w.mutations) == 0 {
-		w.mutations = make(map[mutationKey]struct{})
-		w.mutationBytes = 0
+
+	var (
+		pendingBounds  map[int64]tableTsBound
+		inFlightBounds map[int64]tableTsBound
+	)
+	if needTableBounds {
+		if len(w.pendingDML) > 0 {
+			pendingBounds = make(map[int64]tableTsBound)
+			for _, dml := range w.pendingDML {
+				recordTableBound(pendingBounds, dml.PhysicalTableID, dml.CommitTs)
+			}
+		}
+		inFlightBounds = w.minInFlightCommitTsByTable()
 	}
+
+	for tableID, tm := range w.tableMutations {
+		through := w.checkpoint
+		if needTableBounds && tm.watermark > max(w.checkpoint, tm.checkpoint) {
+			if cand, ok := tableThroughWatermark(tm, pendingBounds[tableID], inFlightBounds[tableID]); ok {
+				through = max(through, cand)
+			}
+		}
+		tm.checkpoint = max(tm.checkpoint, through)
+
+		if len(tm.keys) > 0 && tm.checkpoint >= tm.minCommitTs {
+			var nextMin uint64
+			for key := range tm.keys {
+				if key.commitTs <= tm.checkpoint {
+					delete(tm.keys, key)
+					entryBytes := mutationEntryBytes()
+					tm.bytes -= entryBytes
+					w.mutationBytes -= entryBytes
+					w.mutationCount--
+					continue
+				}
+				if nextMin == 0 || key.commitTs < nextMin {
+					nextMin = key.commitTs
+				}
+			}
+			tm.minCommitTs = nextMin
+			if len(tm.keys) == 0 {
+				tm.keys = nil
+				tm.bytes = 0
+			}
+		}
+
+		if len(tm.keys) == 0 && tm.checkpoint <= w.checkpoint && tm.watermark <= w.checkpoint {
+			delete(w.tableMutations, tableID)
+		}
+	}
+}
+
+func (w *Writer) hashRowHandle(info *common.TableInfo, handleRow *chunk.Row) (uint64, uint64, bool) {
+	handleIDs := info.GetOrderedHandleKeyColumnIDs()
+	if len(handleIDs) == 0 {
+		return 0, 0, false
+	}
+	if !w.handleHashReady {
+		w.handleHashLo.SetSeed(handleHashSeedLo)
+		w.handleHashHi.SetSeed(handleHashSeedHi)
+		w.handleHashReady = true
+	}
+	w.handleHashLo.Reset()
+	w.handleHashHi.Reset()
+
+	var buf [9]byte
+	writeTaggedBytes := func(tag byte, p []byte) {
+		buf[0] = tag
+		binary.LittleEndian.PutUint64(buf[1:9], uint64(len(p)))
+		_, _ = w.handleHashLo.Write(buf[:9])
+		_, _ = w.handleHashHi.Write(buf[:9])
+		_, _ = w.handleHashLo.Write(p)
+		_, _ = w.handleHashHi.Write(p)
+	}
+	writeTaggedString := func(tag byte, s string) {
+		buf[0] = tag
+		binary.LittleEndian.PutUint64(buf[1:9], uint64(len(s)))
+		_, _ = w.handleHashLo.Write(buf[:9])
+		_, _ = w.handleHashHi.Write(buf[:9])
+		_, _ = w.handleHashLo.WriteString(s)
+		_, _ = w.handleHashHi.WriteString(s)
+	}
+	writeTaggedUint64 := func(tag byte, u uint64) {
+		buf[0] = tag
+		binary.LittleEndian.PutUint64(buf[1:9], u)
+		_, _ = w.handleHashLo.Write(buf[:9])
+		_, _ = w.handleHashHi.Write(buf[:9])
+	}
+
+	cols := info.GetColumns()
+	for _, id := range handleIDs {
+		offset := info.MustGetColumnOffsetByID(id)
+		value := common.ExtractColVal(handleRow, cols[offset], offset)
+		if value == nil {
+			return 0, 0, false
+		}
+		switch v := value.(type) {
+		case int64:
+			writeTaggedUint64(1, uint64(v))
+		case uint64:
+			writeTaggedUint64(2, v)
+		case int:
+			writeTaggedUint64(1, uint64(v))
+		case int32:
+			writeTaggedUint64(1, uint64(int64(v)))
+		case uint32:
+			writeTaggedUint64(2, uint64(v))
+		case string:
+			writeTaggedString(3, v)
+		case []byte:
+			writeTaggedBytes(3, v)
+		default:
+			writeTaggedString(0, common.ColumnValueString(value))
+		}
+	}
+	return w.handleHashLo.Sum64(), w.handleHashHi.Sum64(), true
 }
 
 // filterRows drops replays covered by durable checkpoints or already written in
@@ -643,7 +905,8 @@ func (w *Writer) filterRows(dml *event.DMLEvent) *event.DMLEvent {
 	if dml.CommitTs == 0 {
 		return dml
 	}
-	if dml.CommitTs <= w.checkpoint {
+	tm := w.tableMutations[dml.PhysicalTableID]
+	if dml.CommitTs <= w.checkpoint || (tm != nil && dml.CommitTs <= tm.checkpoint) {
 		w.droppedRows += int64(dml.Len())
 		return nil
 	}
@@ -667,35 +930,32 @@ func (w *Writer) filterRows(dml *event.DMLEvent) *event.DMLEvent {
 			handleRow = row.PreRow
 		}
 
-		var handle []byte
-		for _, id := range dml.TableInfo.GetOrderedHandleKeyColumnIDs() {
-			offset := dml.TableInfo.MustGetColumnOffsetByID(id)
-			value := common.ExtractColVal(&handleRow, dml.TableInfo.GetColumns()[offset], offset)
-			if value == nil {
-				handle = nil
-				break
-			}
-
-			valueString := common.ColumnValueString(value)
-			handle = binary.AppendUvarint(handle, uint64(len(valueString)))
-			handle = append(handle, valueString...)
-		}
+		handleLo, handleHi, hasHandle := w.hashRowHandle(dml.TableInfo, &handleRow)
 
 		retain := true
-		if len(handle) != 0 {
-			key := mutationKey{
-				tableID:  dml.PhysicalTableID,
-				commitTs: dml.CommitTs,
-				rowType:  row.RowType,
-				handle:   string(handle),
+		if hasHandle {
+			if tm == nil {
+				tm = w.ensureTableMutations(dml.PhysicalTableID)
 			}
-			_, exists := w.mutations[key]
+			key := mutationKey{
+				commitTs: dml.CommitTs,
+				handleLo: handleLo,
+				handleHi: handleHi,
+				rowType:  row.RowType,
+			}
+			_, exists := tm.keys[key]
 			retain = !exists
 			if retain {
-				w.mutations[key] = struct{}{}
-				w.mutationBytes += mutationEntryBytes(key)
-				if w.minMutationTs == 0 || key.commitTs < w.minMutationTs {
-					w.minMutationTs = key.commitTs
+				if tm.keys == nil {
+					tm.keys = make(map[mutationKey]struct{})
+				}
+				tm.keys[key] = struct{}{}
+				entryBytes := mutationEntryBytes()
+				tm.bytes += entryBytes
+				w.mutationBytes += entryBytes
+				w.mutationCount++
+				if tm.minCommitTs == 0 || key.commitTs < tm.minCommitTs {
+					tm.minCommitTs = key.commitTs
 				}
 			}
 		}

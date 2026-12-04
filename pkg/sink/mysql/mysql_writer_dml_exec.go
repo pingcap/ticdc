@@ -211,7 +211,11 @@ func (w *Writer) multiStmtExecute(
 	conn *sql.Conn,
 	dmls *preparedDMLs, writeTimeout time.Duration,
 ) error {
-	var multiStmtArgs []driver.NamedValue
+	totalArgs := 0
+	for _, values := range dmls.values {
+		totalArgs += len(values)
+	}
+	multiStmtArgs := make([]driver.NamedValue, 0, totalArgs)
 	for _, values := range dmls.values {
 		for _, value := range values {
 			multiStmtArgs = append(multiStmtArgs, driver.NamedValue{Ordinal: len(multiStmtArgs) + 1, Value: value})

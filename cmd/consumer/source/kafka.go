@@ -21,10 +21,12 @@ import (
 	"math"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/pingcap/log"
 	"github.com/pingcap/ticdc/downstreamadapter/sink/eventrouter"
+	"github.com/pingcap/ticdc/downstreamadapter/sink/eventrouter/partition"
 	"github.com/pingcap/ticdc/pkg/common"
 	"github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/config"
@@ -38,13 +40,19 @@ import (
 
 var _ Pauser = (*kafkaReader)(nil)
 
+type tablePartitionKey struct {
+	schema string
+	table  string
+}
+
 // kafkaReader consumes records from a Kafka topic and verifies partition routing.
 type kafkaReader struct {
-	protocol   config.Protocol
-	router     *eventrouter.EventRouter
-	client     *kgo.Client
-	topic      string
-	partitions int32
+	protocol        config.Protocol
+	router          *eventrouter.EventRouter
+	client          *kgo.Client
+	topic           string
+	partitions      int32
+	tablePartitions sync.Map
 }
 
 func newKafkaReader(ctx context.Context, opts Options) *kafkaReader {
@@ -189,9 +197,31 @@ func kafkaTLSConfig(upstreamURI *url.URL, tlsOpts TLSOptions) *tls.Config {
 }
 
 func (c *kafkaReader) CheckDML(dml *event.DMLEvent, part int32, offset int64) {
-	skipKeyOnlyDelete := c.protocol == config.ProtocolAvro && (len(dml.RowTypes) == 2 && dml.RowTypes[0] == common.RowTypeDelete && dml.RowTypes[1] == common.RowTypeInsert)
 	generator := c.router.GetPartitionGenerator(dml.TableInfo.GetSchemaName(), dml.TableInfo.GetTableName())
 	partitionCount := c.partitions
+	if tableGen, ok := generator.(*partition.TablePartitionGenerator); ok {
+		key := tablePartitionKey{
+			schema: dml.TableInfo.GetSchemaName(),
+			table:  dml.TableInfo.GetTableName(),
+		}
+		var expected int32
+		if cached, found := c.tablePartitions.Load(key); found {
+			expected = cached.(int32)
+		} else {
+			var err error
+			expected, _, err = tableGen.GeneratePartitionIndexAndKey(nil, partitionCount, dml.TableInfo, dml.CommitTs)
+			if err != nil {
+				log.Panic("kafka DML partition calculation failed", zap.String("topic", c.topic), zap.Int32("partition", part), zap.Int64("offset", offset), zap.String("schema", key.schema), zap.String("table", key.table), zap.Error(err))
+			}
+			c.tablePartitions.Store(key, expected)
+		}
+		if expected != part {
+			log.Panic("kafka DML was dispatched to the wrong partition", zap.String("topic", c.topic), zap.Int32("partition", part), zap.Int32("expectedPartition", expected), zap.Int32("partitionCount", partitionCount), zap.Int64("offset", offset), zap.String("schema", key.schema), zap.String("table", key.table), zap.Uint64("commitTs", dml.CommitTs))
+		}
+		return
+	}
+
+	skipKeyOnlyDelete := c.protocol == config.ProtocolAvro && (len(dml.RowTypes) == 2 && dml.RowTypes[0] == common.RowTypeDelete && dml.RowTypes[1] == common.RowTypeInsert)
 
 	dml.Rewind()
 	defer dml.Rewind()
