@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"net/url"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -32,6 +33,7 @@ import (
 	"github.com/pingcap/ticdc/cmd/consumer/writer"
 	"github.com/pingcap/ticdc/downstreamadapter/sink/columnselector"
 	sinkmock "github.com/pingcap/ticdc/downstreamadapter/sink/mock"
+	"github.com/pingcap/ticdc/pkg/cloudstorage"
 	"github.com/pingcap/ticdc/pkg/common"
 	"github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/config"
@@ -303,9 +305,9 @@ func (h *simpleTestHarness) acceptPayloads(t *testing.T, payloads ...*source.Pay
 	return marker
 }
 
-func startSimpleGroup(t *testing.T, cfg *codecCommon.Config, validator source.Validator) *decode.Group {
+func startDecodeGroup(t *testing.T, rawURI string, cfg *codecCommon.Config, validator source.Validator) *decode.Group {
 	t.Helper()
-	upstreamURI, err := url.Parse("kafka://127.0.0.1:9092/topic")
+	upstreamURI, err := url.Parse(rawURI)
 	require.NoError(t, err)
 	group := decode.NewGroup(t.Context(), decode.Options{
 		CodecConfig:   cfg,
@@ -324,6 +326,11 @@ func startSimpleGroup(t *testing.T, cfg *codecCommon.Config, validator source.Va
 		group.Close()
 	})
 	return group
+}
+
+func startSimpleGroup(t *testing.T, cfg *codecCommon.Config, validator source.Validator) *decode.Group {
+	t.Helper()
+	return startDecodeGroup(t, "kafka://127.0.0.1:9092/topic", cfg, validator)
 }
 
 func encodeSimpleRow(t *testing.T, enc codecCommon.EventEncoder, dml *event.DMLEvent, commitTs uint64) []byte {
@@ -1010,8 +1017,8 @@ type mockPauserReader struct {
 func TestConductorPacingSteadyStateAndThresholdHysteresis(t *testing.T) {
 	c, mp := newPacedConductor(t, 3, codecCommon.NewTableInfoProvider(), nil)
 	gomock.InOrder(
-		mp.EXPECT().Pause([]int32{0}).Times(1),
-		mp.EXPECT().Resume([]int32{0}).Times(1),
+		mp.EXPECT().Pause([]int32{0, 2}).Times(1),
+		mp.EXPECT().Resume([]int32{0, 2}).Times(1),
 	)
 
 	// Below pausePendingBytes: even with watermark skew (including minWatermark == 0), no stream is paused.
@@ -1021,32 +1028,39 @@ func TestConductorPacingSteadyStateAndThresholdHysteresis(t *testing.T) {
 	require.False(t, c.pacer.throttling)
 	require.Zero(t, c.pacer.pausedCount())
 
-	// At pausePendingBytes: ahead stream pauses while lagging streams stay unpaused.
+	// At pausePendingBytes: only lowest-ID min stream (stream 1 at 0) stays active;
+	// ahead stream 0 and tied stream 2 both pause.
 	c.bufferedBytes = pausePendingBytes
 	c.pacer.sync(c.bufferedBytes, c.maxWaitingTs)
 	require.True(t, c.pacer.throttling)
 	require.True(t, c.pacer.paused[0])
 	require.False(t, c.pacer.paused[1])
-	require.False(t, c.pacer.paused[2])
-	require.Equal(t, 1, c.pacer.pausedCount())
+	require.True(t, c.pacer.paused[2])
+	require.Equal(t, 2, c.pacer.pausedCount())
 
 	// Between resumePendingBytes and pausePendingBytes: hysteresis keeps throttling active.
 	c.bufferedBytes = resumePendingBytes + 1
 	c.pacer.sync(c.bufferedBytes, c.maxWaitingTs)
 	require.True(t, c.pacer.throttling)
 	require.True(t, c.pacer.paused[0])
+	require.True(t, c.pacer.paused[2])
 
-	// At resumePendingBytes: throttling clears and paused stream resumes.
+	// At resumePendingBytes: throttling clears and paused streams resume.
 	c.bufferedBytes = resumePendingBytes
 	c.pacer.sync(c.bufferedBytes, c.maxWaitingTs)
 	require.False(t, c.pacer.throttling)
 	require.False(t, c.pacer.paused[0])
+	require.False(t, c.pacer.paused[2])
 	require.Zero(t, c.pacer.pausedCount())
 }
 
 func TestConductorPacingResumesWhenMinWatermarkCatchesUp(t *testing.T) {
 	c, mp := newPacedConductor(t, 2, codecCommon.NewTableInfoProvider(), nil)
 	gomock.InOrder(
+		mp.EXPECT().Pause([]int32{0}).Times(1),
+		mp.EXPECT().Resume([]int32{0}).Times(1),
+		mp.EXPECT().Pause([]int32{1}).Times(1),
+		mp.EXPECT().Resume([]int32{1}).Times(1),
 		mp.EXPECT().Pause([]int32{0}).Times(1),
 		mp.EXPECT().Resume([]int32{0}).Times(1),
 	)
@@ -1067,16 +1081,61 @@ func TestConductorPacingResumesWhenMinWatermarkCatchesUp(t *testing.T) {
 	c.pacer.sync(c.bufferedBytes, c.maxWaitingTs)
 	require.True(t, c.pacer.paused[0])
 
-	// While still throttling, stream 1 catches up to 200 -> stream 0 resumes immediately.
+	// While still throttling, stream 1 catches up to 200 -> hands off to lowest-ID tied stream 0.
 	c.advanceWatermark(200, 1)
 	c.pacer.sync(c.bufferedBytes, c.maxWaitingTs)
 	require.False(t, c.pacer.paused[0])
-	require.Zero(t, c.pacer.pausedCount())
+	require.True(t, c.pacer.paused[1])
+	require.Equal(t, 1, c.pacer.pausedCount())
 
-	// Flushing buffered DMLs drains all queued bytes back to 0.
+	// Stream 0 advances to 300 while still throttling -> stream 1 becomes sole min and resumes.
+	c.advanceWatermark(300, 0)
+	c.pacer.sync(c.bufferedBytes, c.maxWaitingTs)
+	require.True(t, c.pacer.paused[0])
+	require.False(t, c.pacer.paused[1])
+	require.Equal(t, 1, c.pacer.pausedCount())
+
+	// Flushing buffered DMLs drains memory below resumePendingBytes and resumes stream 0.
 	c.bufferedBytes = initialBytes
 	require.NoError(t, c.flush(t.Context(), w))
 	require.Zero(t, c.bufferedBytes)
+	c.pacer.sync(c.bufferedBytes, c.maxWaitingTs)
+	require.Zero(t, c.pacer.pausedCount())
+}
+
+func TestConductorPacingSerializesAllTiedPartitions(t *testing.T) {
+	c, mp := newPacedConductor(t, 3, codecCommon.NewTableInfoProvider(), nil)
+	gomock.InOrder(
+		mp.EXPECT().Pause([]int32{1, 2}).Times(1),
+		mp.EXPECT().Resume([]int32{1}).Times(1),
+		mp.EXPECT().Pause([]int32{0}).Times(1),
+		mp.EXPECT().Resume([]int32{2}).Times(1),
+		mp.EXPECT().Pause([]int32{1}).Times(1),
+		mp.EXPECT().Resume([]int32{0}).Times(1),
+		mp.EXPECT().Pause([]int32{2}).Times(1),
+		mp.EXPECT().Resume([]int32{1, 2}).Times(1),
+	)
+
+	c.advanceWatermark(100, 0)
+	c.advanceWatermark(100, 1)
+	c.advanceWatermark(100, 2)
+	c.pacer.sync(pausePendingBytes, 0)
+	require.Equal(t, []bool{false, true, true}, c.pacer.paused)
+
+	c.advanceWatermark(200, 0)
+	c.pacer.sync(pausePendingBytes, 0)
+	require.Equal(t, []bool{true, false, true}, c.pacer.paused)
+
+	c.advanceWatermark(200, 1)
+	c.pacer.sync(pausePendingBytes, 0)
+	require.Equal(t, []bool{true, true, false}, c.pacer.paused)
+
+	c.advanceWatermark(200, 2)
+	c.pacer.sync(pausePendingBytes, 0)
+	require.Equal(t, []bool{false, true, true}, c.pacer.paused)
+
+	c.pacer.sync(resumePendingBytes, 0)
+	require.Zero(t, c.pacer.pausedCount())
 }
 
 func TestConductorPacingResumesBehindMaxWaitingTs(t *testing.T) {
@@ -1766,17 +1825,54 @@ func TestConductorParkedDMLAndMaterializedChunkPool(t *testing.T) {
 }
 
 func TestConductorDynamicFileRequireWatermarkGate(t *testing.T) {
-	c, w, rec := newRecordedConductor(t, 0, false)
-	t1 := newTestSchemaTableInfo("db1", 1, "t1", 100, "id", "v")
+	cfg := codecCommon.NewConfig(config.ProtocolCanalJSON)
+	cfg.EnableTiDBExtension = true
+	cfg.Terminator = "\n"
+	group := startDecodeGroup(t, "file://"+t.TempDir(), cfg, nil)
 
+	schema := &cloudstorage.SchemaFile{
+		Schema:       "db1",
+		Table:        "t1",
+		TableVersion: 100,
+		Columns: []cloudstorage.TableCol{
+			{Name: "id", Tp: "int", IsPK: "true"},
+			{Name: "v", Tp: "int", Nullable: "true"},
+		},
+	}
+	row := []byte(`{"id":0,"database":"db1","table":"t1","pkNames":["id"],"isDdl":false,"type":"INSERT","es":1,"ts":1,"sql":"","sqlType":{"id":4,"v":4},"mysqlType":{"id":"int","v":"int"},"data":[{"id":"1","v":"10"}],"old":null,"_tidb":{"commitTs":150}}` + "\n")
+
+	decodeFile := func(flagged bool) *decode.Future {
+		require.NoError(t, group.Add(t.Context(), []*source.Payload{{
+			Value: row,
+			File: &source.File{
+				TableID:              1,
+				Schema:               schema,
+				RequireWatermarkGate: flagged,
+			},
+		}}))
+		f := <-group.Output()
+		require.NoError(t, f.Ready(t.Context()))
+		require.NotNil(t, f.Payload)
+		require.Nil(t, f.Payload.File)
+		require.Equal(t, flagged, f.RequireWatermarkGate)
+		return f
+	}
+
+	// Unflagged storage file keeps bypass active on a fresh conductor.
+	cUnflagged, wUnflagged, recUnflagged := newRecordedConductor(t, 0, false)
+	cUnflagged.acceptEvent(newCreateTableDDL("db1", "t1", 120), &source.Payload{}, false)
+	cUnflagged.accept(decodeFile(false))
+	require.False(t, cUnflagged.watermarkGated)
+	require.NoError(t, cUnflagged.flush(t.Context(), wUnflagged))
+	require.NoError(t, wUnflagged.Drain(t.Context()))
+	require.Equal(t, []string{"t1:ddl@120", "t1:dml@150#1"}, recUnflagged.snapshot())
+
+	// A file-level RequireWatermarkGate hint survives Payload.File cleanup and activates gating.
+	c, w, rec := newRecordedConductor(t, 0, false)
 	c.acceptEvent(newCreateTableDDL("db1", "t1", 120), &source.Payload{}, false)
 	require.False(t, c.watermarkGated)
 
-	// A file-level RequireWatermarkGate hint activates gating on acceptance and suppresses bypass.
-	c.accept(&decode.Future{
-		Payload: &source.Payload{File: &source.File{RequireWatermarkGate: true}},
-		Events:  []event.Event{newInsertDML(t1, 150, 1, 10)},
-	})
+	c.accept(decodeFile(true))
 	require.True(t, c.watermarkGated)
 	require.Empty(t, c.readyBypassDDL)
 
@@ -1788,6 +1884,194 @@ func TestConductorDynamicFileRequireWatermarkGate(t *testing.T) {
 	require.NoError(t, c.flush(t.Context(), w))
 	require.NoError(t, w.Drain(t.Context()))
 	require.Equal(t, []string{"t1:ddl@120", "t1:dml@150#1"}, rec.snapshot())
+}
+
+func TestConductorWriterDoneResumesPausedPartitions(t *testing.T) {
+	cfg := codecCommon.NewConfig(config.ProtocolSimple)
+	enc, err := simple.NewEncoder(cfg, nil)
+	require.NoError(t, err)
+
+	t1 := newTestTableInfo(1, "t1", 40, "id", "v")
+	bootMsg, err := enc.EncodeDDLEvent(codec.NewBootstrapDDLEvent(t1))
+	require.NoError(t, err)
+	wm140Msg, err := enc.EncodeCheckpointEvent(140)
+	require.NoError(t, err)
+	wm160Msg, err := enc.EncodeCheckpointEvent(160)
+	require.NoError(t, err)
+	dmlVal := encodeSimpleRow(t, enc, newInsertDML(t1, 150, 1, 10), 150)
+
+	group := startSimpleGroup(t, cfg, nil)
+	c, mp := newPacedConductor(t, 2, group.Schemas(), group)
+	resumed := make(chan struct{})
+	gomock.InOrder(
+		mp.EXPECT().Pause([]int32{1}).Times(1),
+		mp.EXPECT().Resume([]int32{1}).Do(func([]int32) {
+			close(resumed)
+		}).Times(1),
+	)
+
+	ctrl := gomock.NewController(t)
+	target := sinkmock.NewMockSink(ctrl)
+	submitted := make(chan *event.DMLEvent, 1)
+	target.EXPECT().AddDMLEvent(gomock.Any()).Do(func(dml *event.DMLEvent) {
+		submitted <- dml
+	}).Times(1)
+	target.EXPECT().FlushDMLBeforeBlock(gomock.Any()).Return(nil).AnyTimes()
+	target.EXPECT().AddCheckpointTs(gomock.Any()).AnyTimes()
+	w := writer.NewWithSink(target)
+
+	require.NoError(t, group.Add(t.Context(), []*source.Payload{
+		{Partition: 0, Offset: 1, Value: bootMsg.Value},
+	}))
+	fBoot := <-group.Output()
+	require.NoError(t, fBoot.Ready(t.Context()))
+	c.accept(fBoot)
+
+	// Start throttling with partition 1 paused above minWatermark, then pin total
+	// memory at resumePendingBytes so the active write's mutationBytes alone keeps it throttled.
+	c.advanceWatermark(100, 0)
+	c.advanceWatermark(200, 1)
+	c.pacer.sync(pausePendingBytes, 0)
+	require.True(t, c.pacer.paused[1])
+	c.bufferedBytes = resumePendingBytes
+
+	runCtx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() {
+		done <- c.Start(runCtx, group.Output(), w)
+	}()
+
+	acked := make(chan struct{})
+	require.NoError(t, group.Add(t.Context(), []*source.Payload{
+		{Partition: 1, Offset: 1, Value: dmlVal},
+		{Partition: 0, Offset: 2, Value: wm160Msg.Value},
+		{
+			Partition: 0,
+			Offset:    3,
+			Value:     wm140Msg.Value,
+			Ack: func(context.Context) error {
+				close(acked)
+				return nil
+			},
+		},
+	}))
+
+	dml := <-submitted
+	// Partition 0's resolved-140 ack confirms after all three queued futures finish syncPacer.
+	select {
+	case <-acked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for barrier position confirmation")
+	}
+
+	select {
+	case <-resumed:
+		t.Fatal("partition resumed before in-flight write pruned mutations")
+	default:
+	}
+
+	// Completing the in-flight write fires writerDone -> SyncCheckpoint prunes mutations -> Resume fires.
+	dml.PostFlush()
+
+	select {
+	case <-resumed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for writerDone to resume paused partition")
+	}
+
+	cancel()
+	require.ErrorIs(t, <-done, context.Canceled)
+	require.NoError(t, w.Drain(t.Context()))
+}
+
+func TestConductorPackDMLRefreshesLargeSecondRow(t *testing.T) {
+	c := New(newMockReader(t, 0), codecCommon.NewTableInfoProvider(), nil)
+
+	idFT := types.NewFieldType(mysql.TypeLong)
+	idFT.AddFlag(mysql.PriKeyFlag | mysql.NotNullFlag)
+	blobFT := types.NewFieldType(mysql.TypeBlob)
+	cols := []*model.ColumnInfo{
+		{ID: 1, Name: ast.NewCIStr("id"), Offset: 0, FieldType: *idFT, State: model.StatePublic, Version: model.CurrLatestColumnInfoVersion},
+		{ID: 2, Name: ast.NewCIStr("payload"), Offset: 1, FieldType: *blobFT, State: model.StatePublic, Version: model.CurrLatestColumnInfoVersion},
+	}
+	t1 := common.WrapTableInfo("db1", &model.TableInfo{
+		ID:         1,
+		Name:       ast.NewCIStr("t1"),
+		Charset:    "utf8mb4",
+		Collate:    "utf8mb4_bin",
+		PKIsHandle: true,
+		UpdateTS:   100,
+		Columns:    cols,
+		State:      model.StatePublic,
+	})
+	makeRow := func(commitTs uint64, id int64, val string) *event.DMLEvent {
+		chk := chunk.NewChunkWithCapacity(t1.GetFieldSlice(), 1)
+		chk.AppendInt64(0, id)
+		chk.AppendString(1, val)
+		dml := event.NewDMLEvent(common.DispatcherID{}, t1.TableName.TableID, commitTs-5, commitTs, t1)
+		dml.Rows = chk
+		dml.RowTypes = []common.RowType{common.RowTypeInsert}
+		dml.Length = 1
+		return dml
+	}
+
+	c.acceptEvent(makeRow(200, 1, "a"), &source.Payload{}, false)
+	beforeSecond := c.bufferedBytes
+	require.Greater(t, beforeSecond, int64(0))
+
+	const largePayloadBytes = 64 << 10
+	c.acceptEvent(makeRow(201, 2, strings.Repeat("x", largePayloadBytes)), &source.Payload{}, false)
+	require.GreaterOrEqual(t, c.bufferedBytes-beforeSecond, int64(largePayloadBytes))
+}
+
+func TestConductorMaterializePackedLargeBatchUnpooled(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		captured []struct {
+			length   int32
+			physRows int
+			postCnt  int
+		}
+	)
+	ctrl := gomock.NewController(t)
+	target := sinkmock.NewMockSink(ctrl)
+	target.EXPECT().AddDMLEvent(gomock.Any()).Do(func(dml *event.DMLEvent) {
+		mu.Lock()
+		captured = append(captured, struct {
+			length   int32
+			physRows int
+			postCnt  int
+		}{
+			length:   dml.Length,
+			physRows: dml.Rows.NumRows(),
+			postCnt:  len(dml.PostTxnFlushed),
+		})
+		mu.Unlock()
+		dml.PostFlush()
+	}).AnyTimes()
+	target.EXPECT().FlushDMLBeforeBlock(gomock.Any()).Return(nil).AnyTimes()
+	target.EXPECT().AddCheckpointTs(gomock.Any()).AnyTimes()
+
+	c := New(newMockReader(t, 0), codecCommon.NewTableInfoProvider(), nil)
+	c.RequireWatermarkGate()
+	w := writer.NewWithSink(target)
+
+	t1 := newTestTableInfo(1, "t1", 100, "id", "v")
+	const batchRows = packedPageMaxRows + 4
+	for i := range batchRows {
+		c.acceptEvent(newPooledRow(t1, 200, common.RowTypeInsert, nil, []int64{int64(i + 1), int64(i)}), &source.Payload{}, true)
+	}
+
+	c.advanceWatermark(200, 0)
+	require.NoError(t, c.flush(t.Context(), w))
+	require.NoError(t, w.Drain(t.Context()))
+
+	require.Len(t, captured, 1)
+	require.Equal(t, int32(batchRows), captured[0].length)
+	require.Equal(t, batchRows, captured[0].physRows)
+	// Above packedPageMaxRows, materializePackedDML uses an unpooled chunk (only writer callback remains).
+	require.Equal(t, 1, captured[0].postCnt)
+	require.Zero(t, c.bufferedBytes)
 }
 
 func TestConductorGatedUnresolvedWaitingFreezesProgress(t *testing.T) {

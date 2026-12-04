@@ -20,6 +20,7 @@ import (
 	"cmp"
 	"container/heap"
 	"context"
+	"math/bits"
 	"slices"
 	"sort"
 	"sync"
@@ -224,6 +225,7 @@ func (c *Conductor) run(ctx context.Context, tasks <-chan *decode.Future, w *wri
 			c.logProgress(w, inBytes, &lastLogTime, &lastInBytes, &lastOutRows)
 		case <-writerDone:
 			w.SyncCheckpoint()
+			c.syncPacer(w)
 			c.observeCheckpoint(c.confirmCheckpoint(w.Checkpoint()))
 		case future := <-tasks:
 			if err := future.Ready(ctx); err != nil {
@@ -239,13 +241,17 @@ func (c *Conductor) run(ctx context.Context, tasks <-chan *decode.Future, w *wri
 				}
 				return err
 			}
-			_, mutationBytes := w.MutationStats()
-			c.pacer.sync(c.bufferedBytes+mutationBytes, c.maxWaitingTs)
+			c.syncPacer(w)
 
 			c.observeCheckpoint(c.confirmCheckpoint(w.Checkpoint()))
 			c.recordPosition(marker, future.Payload)
 		}
 	}
+}
+
+func (c *Conductor) syncPacer(w *writer.Writer) {
+	_, mutationBytes := w.MutationStats()
+	c.pacer.sync(c.bufferedBytes+mutationBytes, c.maxWaitingTs)
 }
 
 func (c *Conductor) logProgress(w *writer.Writer, inBytes int64, lastLogTime *time.Time, lastInBytes, lastOutRows *int64) {
@@ -315,7 +321,7 @@ func (c *Conductor) logProgress(w *writer.Writer, inBytes int64, lastLogTime *ti
 }
 
 func (c *Conductor) accept(future *decode.Future) uint64 {
-	if future.Payload != nil && future.Payload.File != nil && future.Payload.File.RequireWatermarkGate {
+	if future.RequireWatermarkGate {
 		c.RequireWatermarkGate()
 	}
 	var marker uint64
@@ -507,11 +513,10 @@ func (c *Conductor) recordPosition(marker uint64, payload *source.Payload) {
 
 // dmlPage holds packed rows sharing one TableInfo until drained.
 type dmlPage struct {
-	tableInfo    *common.TableInfo
-	rows         *chunk.Chunk
-	memBytes     int64
-	liveRows     int32
-	appendedRows int32
+	tableInfo *common.TableInfo
+	rows      *chunk.Chunk
+	memBytes  int64
+	liveRows  int32
 }
 
 // queuedDML holds either a lightweight pointer into a packed dmlPage or a
@@ -865,7 +870,6 @@ func (c *Conductor) packDML(q *tableQueue, item *event.DMLEvent, pooledRows bool
 	physRows := len(item.RowTypes)
 	page := q.activePage
 	if page == nil || page.tableInfo != item.TableInfo || page.rows.NumRows()+physRows > packedPageMaxRows {
-		c.refreshPackedPageMem(page)
 		page = &dmlPage{
 			tableInfo: item.TableInfo,
 			rows:      chunk.NewChunkWithCapacity(item.TableInfo.GetFieldSlice(), max(packedPageInitialCap, physRows)),
@@ -877,10 +881,7 @@ func (c *Conductor) packDML(q *tableQueue, item *event.DMLEvent, pooledRows bool
 	page.rows.Append(item.Rows, 0, physRows)
 	c.bufferedBytes += queuedDMLBytes
 	page.liveRows++
-	page.appendedRows++
-	if offset == 0 || page.appendedRows%packedPageInitialCap == 0 || page.rows.NumRows() == packedPageMaxRows {
-		c.refreshPackedPageMem(page)
-	}
+	c.refreshPackedPageMem(page)
 
 	if pooledRows {
 		// Return the temporary decoder chunk immediately to chunk.Pool now that rows live on page.
@@ -1216,16 +1217,33 @@ func (c *Conductor) popDDLAt(index int) *event.DDLEvent {
 	return head
 }
 
+// packedMaterializePoolCap rounds physRows up to a power-of-two pool bucket
+// within packedPageMaxRows, or returns 0 to allocate an unpooled chunk above it.
+func packedMaterializePoolCap(physRows int) int {
+	if physRows <= 0 || physRows > packedPageMaxRows {
+		return 0
+	}
+	if physRows == 1 {
+		return 1
+	}
+	return 1 << bits.Len(uint(physRows-1))
+}
+
 func materializePackedDML(tableID int64, info *common.TableInfo, entries []queuedDML, physRows int) *event.DMLEvent {
-	chk, release := codecCommon.NewRowsChunk(info.GetFieldSlice(), physRows)
+	fields := info.GetFieldSlice()
 	dml := event.NewDMLEvent(common.DispatcherID{}, tableID, entries[0].startTs, entries[0].commitTs, info)
-	dml.Rows = chk
-	dml.AddPostFlushFunc(release)
+	if poolCap := packedMaterializePoolCap(physRows); poolCap > 0 {
+		chk, release := codecCommon.NewRowsChunk(fields, poolCap)
+		dml.Rows = chk
+		dml.AddPostFlushFunc(release)
+	} else {
+		dml.Rows = chunk.NewChunkWithCapacity(fields, physRows)
+	}
 	dml.RowTypes = make([]common.RowType, 0, physRows)
 	for _, entry := range entries {
 		offset := int(entry.offset)
 		width := entry.physicalWidth()
-		chk.Append(entry.page.rows, offset, offset+width)
+		dml.Rows.Append(entry.page.rows, offset, offset+width)
 		if width == 2 {
 			dml.RowTypes = append(dml.RowTypes, common.RowTypeUpdate, common.RowTypeUpdate)
 		} else {

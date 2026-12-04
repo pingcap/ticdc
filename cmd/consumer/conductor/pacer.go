@@ -100,6 +100,8 @@ func (p *pacer) pausedCount() int {
 // (using maxWaitingTs so streams with resolved <= maxWaitingTs stay active to
 // deliver its DDL) while throttling is active, and resumes streams needed to
 // advance progress or when buffered memory drains below resumePendingBytes.
+// Under throttling, tied minimum-watermark streams advance one at a time
+// (lowest ID first) unless needed for schema wakeup.
 func (p *pacer) sync(pendingBytes int64, maxWaitingTs uint64) {
 	if p.pauser == nil {
 		return
@@ -114,10 +116,11 @@ func (p *pacer) sync(pendingBytes int64, maxWaitingTs uint64) {
 		p.throttling = false
 	}
 
-	_, minWatermark, _ := p.min()
+	minIdx, minWatermark, _ := p.min()
 	var toPause, toResume []int32
 	for id, resolved := range p.watermarks {
-		wantPause := p.throttling && resolved > minWatermark && (maxWaitingTs == 0 || resolved > maxWaitingTs)
+		behindWaiting := maxWaitingTs != 0 && resolved <= maxWaitingTs
+		wantPause := p.throttling && !behindWaiting && (resolved > minWatermark || id != minIdx)
 		if p.paused[id] == wantPause {
 			continue
 		}

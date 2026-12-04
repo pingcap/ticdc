@@ -64,7 +64,9 @@ type Future struct {
 	// PooledRows indicates Events contains decoder-produced DMLEvents whose
 	// PostTxnFlushed callback holds only common.NewRowsChunk's pool release hook.
 	PooledRows bool
-	done       chan struct{}
+	// RequireWatermarkGate retains Payload.File.RequireWatermarkGate before runDecoder clears Payload.File.
+	RequireWatermarkGate bool
+	done                 chan struct{}
 }
 
 // Group decodes inputs across concurrent decoders while preserving submission
@@ -273,6 +275,9 @@ func (d *Group) runDecoder(ctx context.Context, dec common.EventDecoder, futures
 			f.PooledRows = true
 			if f.Payload != nil {
 				f.Bytes = int64(len(f.Payload.Key) + len(f.Payload.Value))
+				if f.Payload.File != nil {
+					f.RequireWatermarkGate = f.Payload.File.RequireWatermarkGate
+				}
 				f.Payload.Key = nil
 				f.Payload.Value = nil
 				f.Payload.File = nil

@@ -543,3 +543,60 @@ func TestDecodeGroupSimplePendingAndDecodePending(t *testing.T) {
 	require.Len(t, fDup.Events, 1)
 	require.Equal(t, uint64(200), fDup.Events[0].GetCommitTs())
 }
+
+func TestDecodeGroupPreservesRequireWatermarkGateAcrossCleanup(t *testing.T) {
+	cfg := common.NewConfig(config.ProtocolCanalJSON)
+	cfg.EnableTiDBExtension = true
+	cfg.Terminator = "\n"
+
+	upstreamURI, err := url.Parse("file://" + t.TempDir())
+	require.NoError(t, err)
+	group := NewGroup(t.Context(), Options{
+		CodecConfig:   cfg,
+		ReplicaConfig: config.GetDefaultReplicaConfig(),
+		UpstreamURI:   upstreamURI,
+	})
+
+	runCtx, cancel := context.WithCancel(t.Context())
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- group.Run(runCtx)
+	}()
+	defer func() {
+		cancel()
+		require.ErrorIs(t, <-runDone, context.Canceled)
+		group.Close()
+	}()
+
+	schema := &cloudstorage.SchemaFile{
+		Schema:       "test",
+		Table:        "t1",
+		TableVersion: 100,
+		Columns: []cloudstorage.TableCol{
+			{Name: "id", Tp: "int", IsPK: "true"},
+			{Name: "v", Tp: "int", Nullable: "true"},
+		},
+	}
+	row := `{"id":0,"database":"test","table":"t1","pkNames":["id"],"isDdl":false,"type":"INSERT","es":1,"ts":1,"sql":"","sqlType":{"id":4,"v":4},"mysqlType":{"id":"int","v":"int"},"data":[{"id":"1","v":"10"}],"old":null,"_tidb":{"commitTs":150}}` + "\n"
+
+	for _, flagged := range []bool{false, true} {
+		require.NoError(t, group.Add(t.Context(), []*source.Payload{{
+			Value: []byte(row),
+			File: &source.File{
+				TableID:              42,
+				Schema:               schema,
+				RequireWatermarkGate: flagged,
+			},
+		}}))
+		f := <-group.Output()
+		waitReady(t, f, runDone)
+		require.NotNil(t, f.Payload)
+		require.Nil(t, f.Payload.File)
+		require.Equal(t, flagged, f.RequireWatermarkGate)
+		for _, ev := range f.Events {
+			if dml, ok := ev.(*event.DMLEvent); ok {
+				dml.PostFlush()
+			}
+		}
+	}
+}
