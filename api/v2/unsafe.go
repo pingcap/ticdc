@@ -14,7 +14,6 @@
 package v2
 
 import (
-	"context"
 	"net/http"
 	"strings"
 
@@ -61,15 +60,10 @@ func (h *OpenAPIV2) ResolveLock(c *gin.Context) {
 		return
 	}
 
-	// The ctx's lifecycle is the same as the HTTP request.
-	// The schema store may use the context to fetch database information asynchronously.
-	// Therefore, we cannot use the context of the HTTP request.
-	// We create a new context here.
-	schemaCxt := context.Background()
 	keyspaceMeta := middleware.GetKeyspaceFromContext(c)
 
 	txnResolver := txnutil.NewLockerResolver()
-	if err := txnResolver.Resolve(schemaCxt, keyspaceMeta.GetId(), resolveLockReq.RegionID, resolveLockReq.Ts); err != nil {
+	if err := txnResolver.Resolve(c.Request.Context(), keyspaceMeta.GetId(), resolveLockReq.RegionID, resolveLockReq.Ts); err != nil {
 		log.Error(
 			"resolve lock failed",
 			zap.Uint32("keyspaceID", keyspaceMeta.GetId()),
