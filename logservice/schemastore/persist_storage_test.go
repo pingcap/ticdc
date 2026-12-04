@@ -15,6 +15,7 @@ package schemastore
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"math"
 	"os"
@@ -31,9 +32,11 @@ import (
 	"github.com/pingcap/ticdc/pkg/filter"
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/charset"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
+	"github.com/pingcap/tidb/pkg/parser/types"
 	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -2812,6 +2815,1125 @@ func TestPrepareRecoverSchemaJob(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, argsV1.RecoverInfo.RecoverTableInfos, 1)
 	require.Equal(t, tableInfo.ID, argsV1.RecoverInfo.RecoverTableInfos[0].TableInfo.ID)
+}
+
+func TestActionCreateMaterializedViewDDL(t *testing.T) {
+	dbPath := fmt.Sprintf("/tmp/testdb-%s", t.Name())
+	t.Cleanup(func() {
+		_ = os.RemoveAll(dbPath)
+	})
+
+	const (
+		schemaID                 int64  = 100
+		schemaName               string = "test"
+		baseTableID              int64  = 150
+		mviewID                  int64  = 200
+		mviewName                string = "mv1"
+		expectedCreateTableQuery string = "CREATE TABLE `test`.`mv1` (`a` int(11) unsigned NOT NULL, `b` varchar(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, PRIMARY KEY (`a`), UNIQUE KEY `uk_a_b` (`a`, `b`))"
+		expectedDropTableQuery   string = "DROP TABLE `test`.`mv1`"
+	)
+
+	readDDLEventForTest := func(t *testing.T, pStorage *persistentStorage, ts uint64) PersistedDDLEvent {
+		t.Helper()
+
+		snap := pStorage.db.NewSnapshot()
+		defer snap.Close()
+		return readPersistedDDLEvent(snap, ts)
+	}
+
+	checkPhysicalTables := func(t *testing.T, pStorage *persistentStorage, snapTs uint64, expected map[int64]string) {
+		t.Helper()
+
+		tables, err := pStorage.getAllPhysicalTables(snapTs, nil, nil)
+		require.NoError(t, err)
+		actual := make(map[int64]string, len(tables))
+		for _, table := range tables {
+			require.NotNil(t, table.SchemaTableName)
+			actual[table.TableID] = table.SchemaTableName.TableName
+		}
+		require.Equal(t, expected, actual)
+	}
+
+	checkCreatedState := func(t *testing.T, pStorage *persistentStorage) {
+		t.Helper()
+
+		require.Equal(t, map[int64]*BasicTableInfo{
+			mviewID: {
+				SchemaID:           schemaID,
+				Name:               mviewName,
+				IsMaterializedView: true,
+			},
+		}, pStorage.tableMap)
+		require.Equal(t, map[int64]*BasicDatabaseInfo{
+			schemaID: {
+				Name: schemaName,
+				Tables: map[int64]bool{
+					mviewID: true,
+				},
+			},
+		}, pStorage.databaseMap)
+		require.Equal(t, map[int64][]uint64{
+			mviewID: {1010},
+		}, pStorage.tablesDDLHistory)
+		require.Equal(t, []uint64{1000, 1010}, pStorage.tableTriggerDDLHistory)
+
+		checkPhysicalTables(t, pStorage, 1005, map[int64]string{})
+		checkPhysicalTables(t, pStorage, 1015, map[int64]string{
+			mviewID: mviewName,
+		})
+
+		createMVDDL := readDDLEventForTest(t, pStorage, 1010)
+		require.Equal(t, byte(model.ActionCreateMaterializedView), createMVDDL.Type)
+		require.Equal(t, schemaName, createMVDDL.SchemaName)
+		require.Equal(t, mviewName, createMVDDL.TableName)
+		require.NotNil(t, createMVDDL.TableInfo.MaterializedView)
+		require.Nil(t, createMVDDL.TableInfo.MaterializedViewShadow)
+		require.Equal(t, []int64{baseTableID}, createMVDDL.TableInfo.MaterializedView.BaseTableIDs)
+
+		tableInfo, err := pStorage.getTableInfoAtTs(mviewID, 1010)
+		require.NoError(t, err)
+		require.NotNil(t, tableInfo)
+		require.Equal(t, mviewID, tableInfo.TableName.TableID)
+		require.Equal(t, mviewName, tableInfo.TableName.Table)
+
+		events, err := pStorage.fetchTableDDLEvents(common.NewDispatcherID(), mviewID, nil, nil, 1000, 2000)
+		require.NoError(t, err)
+		require.Len(t, events, 1)
+		require.Equal(t, byte(model.ActionCreateTable), events[0].Type)
+		require.Equal(t, expectedCreateTableQuery, events[0].Query)
+		require.True(t, events[0].TableInfo.IsMaterializedView())
+		require.Equal(t, []commonEvent.Table{
+			{
+				SchemaID:  schemaID,
+				TableID:   mviewID,
+				Splitable: false,
+			},
+		}, events[0].NeedAddedTables)
+		require.Equal(t, &commonEvent.TableNameChange{
+			AddName: []commonEvent.SchemaTableName{
+				{
+					SchemaName: schemaName,
+					TableName:  mviewName,
+				},
+			},
+		}, events[0].TableNameChange)
+
+		triggerEvents, err := pStorage.fetchTableTriggerDDLEvents(nil, nil, 999, 10)
+		require.NoError(t, err)
+		require.Len(t, triggerEvents, 2)
+		require.Equal(t, byte(model.ActionCreateSchema), triggerEvents[0].Type)
+		require.Equal(t, byte(model.ActionCreateTable), triggerEvents[1].Type)
+		require.Equal(t, expectedCreateTableQuery, triggerEvents[1].Query)
+		require.True(t, triggerEvents[1].TableInfo.IsMaterializedView())
+	}
+
+	checkDroppedState := func(t *testing.T, pStorage *persistentStorage) {
+		t.Helper()
+
+		require.Empty(t, pStorage.tableMap)
+		require.Equal(t, map[int64]*BasicDatabaseInfo{
+			schemaID: {
+				Name:   schemaName,
+				Tables: map[int64]bool{},
+			},
+		}, pStorage.databaseMap)
+		require.Equal(t, map[int64][]uint64{
+			mviewID: {1010, 1020},
+		}, pStorage.tablesDDLHistory)
+		require.Equal(t, []uint64{1000, 1010, 1020}, pStorage.tableTriggerDDLHistory)
+
+		checkPhysicalTables(t, pStorage, 1025, map[int64]string{})
+
+		dropMVDDL := readDDLEventForTest(t, pStorage, 1020)
+		require.Equal(t, byte(model.ActionDropMaterializedView), dropMVDDL.Type)
+		require.Equal(t, schemaName, dropMVDDL.SchemaName)
+		require.Equal(t, mviewName, dropMVDDL.TableName)
+		require.Equal(t, expectedDropTableQuery, dropMVDDL.Query)
+
+		tableFilter := buildTableFilterByNameForTest(schemaName, mviewName)
+		events, err := pStorage.fetchTableDDLEvents(common.NewDispatcherID(), mviewID, tableFilter, nil, 1000, 2000)
+		require.NoError(t, err)
+		require.Len(t, events, 2)
+		require.Equal(t, byte(model.ActionCreateTable), events[0].Type)
+		require.Equal(t, expectedCreateTableQuery, events[0].Query)
+		require.Equal(t, byte(model.ActionDropTable), events[1].Type)
+		require.Equal(t, expectedDropTableQuery, events[1].Query)
+		require.True(t, events[1].TableInfo.IsMaterializedView())
+		require.NotNil(t, events[1].NeedDroppedTables)
+		require.Equal(t, []int64{mviewID}, events[1].NeedDroppedTables.TableIDs)
+		require.Equal(t, &commonEvent.TableNameChange{
+			DropName: []commonEvent.SchemaTableName{
+				{
+					SchemaName: schemaName,
+					TableName:  mviewName,
+				},
+			},
+		}, events[1].TableNameChange)
+
+		triggerEvents, err := pStorage.fetchTableTriggerDDLEvents(nil, nil, 999, 10)
+		require.NoError(t, err)
+		require.Len(t, triggerEvents, 3)
+		require.Equal(t, byte(model.ActionCreateSchema), triggerEvents[0].Type)
+		require.Equal(t, byte(model.ActionCreateTable), triggerEvents[1].Type)
+		require.Equal(t, expectedCreateTableQuery, triggerEvents[1].Query)
+		require.Equal(t, byte(model.ActionDropTable), triggerEvents[2].Type)
+		require.Equal(t, expectedDropTableQuery, triggerEvents[2].Query)
+		require.True(t, triggerEvents[2].TableInfo.IsMaterializedView())
+	}
+
+	createMVJob := buildCreateMaterializedViewJobForTest(
+		schemaID, mviewID, mviewName, []int64{baseTableID}, "select * from t_base", 1010)
+	createMVArgs, err := model.GetCreateMaterializedViewArgs(createMVJob)
+	require.NoError(t, err)
+	createMVArgs.TableInfo.Columns[0].AddFlag(mysql.UnsignedFlag)
+	createMVArgs.TableInfo.Columns[1].FieldType = *types.NewFieldType(mysql.TypeVarchar)
+	createMVArgs.TableInfo.Columns[1].SetFlen(20)
+	createMVArgs.TableInfo.Columns[1].SetCharset(charset.CharsetUTF8MB4)
+	createMVArgs.TableInfo.Columns[1].SetCollate(charset.CollationUTF8MB4)
+	createMVArgs.TableInfo.Columns[1].AddFlag(mysql.NotNullFlag)
+	createMVArgs.TableInfo.Indices = append(createMVArgs.TableInfo.Indices, &model.IndexInfo{
+		Name:   ast.NewCIStr("uk_a_b"),
+		Unique: true,
+		Columns: []*model.IndexColumn{
+			{Name: ast.NewCIStr("a"), Offset: 0},
+			{Name: ast.NewCIStr("b"), Offset: 1},
+		},
+	})
+
+	pStorage := newPersistentStorageForTest(dbPath, nil)
+	for _, job := range []*model.Job{
+		buildCreateSchemaJobForTest(schemaID, schemaName, 1000),
+		createMVJob,
+	} {
+		require.NoError(t, pStorage.handleDDLJob(job))
+	}
+	checkCreatedState(t, pStorage)
+
+	pStorage.close()
+	pStorage = loadPersistentStorageFromPathForTest(dbPath, math.MaxUint64)
+	checkCreatedState(t, pStorage)
+
+	require.NoError(t, pStorage.handleDDLJob(buildDropMaterializedViewJobForTest(schemaID, mviewID, 1020)))
+	checkDroppedState(t, pStorage)
+	pStorage.close()
+
+	pStorage = loadPersistentStorageFromPathForTest(dbPath, math.MaxUint64)
+	defer pStorage.close()
+	checkDroppedState(t, pStorage)
+}
+
+func TestBuildCreateTableQueryForMaterializedViewColumnTypes(t *testing.T) {
+	newColumn := func(name string, tp byte, configure func(*types.FieldType)) *model.ColumnInfo {
+		fieldType := types.NewFieldType(tp)
+		configure(fieldType)
+		return &model.ColumnInfo{
+			Name:      ast.NewCIStr(name),
+			FieldType: *fieldType,
+		}
+	}
+
+	tableInfo := &model.TableInfo{
+		Columns: []*model.ColumnInfo{
+			newColumn("cnt", mysql.TypeLonglong, func(fieldType *types.FieldType) {
+				fieldType.SetFlen(21)
+				fieldType.AddFlag(mysql.BinaryFlag | mysql.NotNullFlag)
+			}),
+			newColumn("sum", mysql.TypeNewDecimal, func(fieldType *types.FieldType) {
+				fieldType.SetFlen(41)
+				fieldType.SetDecimal(0)
+				fieldType.AddFlag(mysql.BinaryFlag)
+			}),
+			newColumn("label", mysql.TypeVarchar, func(fieldType *types.FieldType) {
+				fieldType.SetFlen(20)
+				fieldType.SetCharset(charset.CharsetUTF8MB4)
+				fieldType.SetCollate(charset.CollationUTF8MB4)
+				fieldType.AddFlag(mysql.BinaryFlag)
+			}),
+			newColumn("kind", mysql.TypeEnum, func(fieldType *types.FieldType) {
+				fieldType.SetElems([]string{"a", "b"})
+				fieldType.SetCharset(charset.CharsetUTF8MB4)
+				fieldType.SetCollate(charset.CollationUTF8MB4)
+			}),
+			newColumn("payload", mysql.TypeVarchar, func(fieldType *types.FieldType) {
+				fieldType.SetFlen(16)
+				fieldType.SetCharset(charset.CharsetBin)
+				fieldType.SetCollate(charset.CollationBin)
+				fieldType.AddFlag(mysql.BinaryFlag)
+			}),
+		},
+	}
+
+	query := buildCreateTableQueryForMaterializedView(&PersistedDDLEvent{
+		SchemaName: "test",
+		TableName:  "mv_agg",
+		TableInfo:  tableInfo,
+	})
+	require.Equal(t, "CREATE TABLE `test`.`mv_agg` (`cnt` bigint(21) NOT NULL, `sum` decimal(41,0), `label` varchar(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin, `kind` enum('a','b') CHARACTER SET utf8mb4 COLLATE utf8mb4_bin, `payload` varbinary(16))", query)
+
+	_, err := parser.New().ParseOneStmt(query, "", "")
+	require.NoError(t, err)
+}
+
+func TestActionCreateMaterializedViewLogDDL(t *testing.T) {
+	dbPath := fmt.Sprintf("/tmp/testdb-%s", t.Name())
+	t.Cleanup(func() {
+		_ = os.RemoveAll(dbPath)
+	})
+
+	const (
+		schemaID               int64  = 100
+		schemaName             string = "test"
+		baseTableID            int64  = 150
+		baseTableName          string = "t_base"
+		mlogTableID            int64  = 200
+		mlogTableName          string = "$mlog$t_base"
+		expectedDropTableQuery string = "DROP TABLE `test`.`$mlog$t_base`"
+	)
+
+	readDDLEventForTest := func(t *testing.T, pStorage *persistentStorage, ts uint64) PersistedDDLEvent {
+		t.Helper()
+
+		snap := pStorage.db.NewSnapshot()
+		defer snap.Close()
+		return readPersistedDDLEvent(snap, ts)
+	}
+
+	checkPhysicalTables := func(t *testing.T, pStorage *persistentStorage, snapTs uint64, expected map[int64]string) {
+		t.Helper()
+
+		tables, err := pStorage.getAllPhysicalTables(snapTs, nil, nil)
+		require.NoError(t, err)
+		actual := make(map[int64]string, len(tables))
+		for _, table := range tables {
+			require.NotNil(t, table.SchemaTableName)
+			actual[table.TableID] = table.SchemaTableName.TableName
+		}
+		require.Equal(t, expected, actual)
+	}
+
+	checkCreatedState := func(t *testing.T, pStorage *persistentStorage) {
+		t.Helper()
+
+		require.Equal(t, map[int64]*BasicTableInfo{
+			baseTableID: {
+				SchemaID: schemaID,
+				Name:     baseTableName,
+			},
+			mlogTableID: {
+				SchemaID:              schemaID,
+				Name:                  mlogTableName,
+				IsMaterializedViewLog: true,
+			},
+		}, pStorage.tableMap)
+		require.Equal(t, map[int64]*BasicDatabaseInfo{
+			schemaID: {
+				Name: schemaName,
+				Tables: map[int64]bool{
+					baseTableID: true,
+					mlogTableID: true,
+				},
+			},
+		}, pStorage.databaseMap)
+		require.Equal(t, map[int64][]uint64{
+			baseTableID: {1010},
+			mlogTableID: {1020},
+		}, pStorage.tablesDDLHistory)
+		require.Equal(t, []uint64{1000, 1010}, pStorage.tableTriggerDDLHistory)
+
+		checkPhysicalTables(t, pStorage, 1025, map[int64]string{
+			baseTableID: baseTableName,
+		})
+
+		createMLogDDL := readDDLEventForTest(t, pStorage, 1020)
+		require.Equal(t, byte(model.ActionCreateMaterializedViewLog), createMLogDDL.Type)
+		require.Equal(t, schemaName, createMLogDDL.SchemaName)
+		require.Equal(t, mlogTableID, createMLogDDL.TableID)
+		require.Equal(t, mlogTableName, createMLogDDL.TableName)
+		require.NotNil(t, createMLogDDL.TableInfo)
+		require.NotNil(t, createMLogDDL.TableInfo.MaterializedViewLog)
+		require.Equal(t, baseTableID, createMLogDDL.TableInfo.MaterializedViewLog.BaseTableID)
+
+		tableInfo, err := pStorage.getTableInfoAtTs(mlogTableID, 1025)
+		require.NoError(t, err)
+		require.NotNil(t, tableInfo)
+		require.Equal(t, mlogTableID, tableInfo.TableName.TableID)
+		require.Equal(t, mlogTableName, tableInfo.TableName.Table)
+
+		tableEvents, err := pStorage.fetchTableDDLEvents(common.NewDispatcherID(), mlogTableID, nil, nil, 0, 1029)
+		require.NoError(t, err)
+		require.Empty(t, tableEvents)
+	}
+
+	checkDroppedState := func(t *testing.T, pStorage *persistentStorage) {
+		t.Helper()
+
+		require.Equal(t, map[int64]*BasicTableInfo{
+			baseTableID: {
+				SchemaID: schemaID,
+				Name:     baseTableName,
+			},
+		}, pStorage.tableMap)
+		require.Equal(t, map[int64]*BasicDatabaseInfo{
+			schemaID: {
+				Name: schemaName,
+				Tables: map[int64]bool{
+					baseTableID: true,
+				},
+			},
+		}, pStorage.databaseMap)
+		require.Equal(t, map[int64][]uint64{
+			baseTableID: {1010},
+			mlogTableID: {1020, 1030},
+		}, pStorage.tablesDDLHistory)
+		require.Equal(t, []uint64{1000, 1010}, pStorage.tableTriggerDDLHistory)
+
+		checkPhysicalTables(t, pStorage, 1035, map[int64]string{
+			baseTableID: baseTableName,
+		})
+
+		dropMLogDDL := readDDLEventForTest(t, pStorage, 1030)
+		require.Equal(t, byte(model.ActionDropMaterializedViewLog), dropMLogDDL.Type)
+		require.Equal(t, schemaName, dropMLogDDL.SchemaName)
+		require.Equal(t, mlogTableID, dropMLogDDL.TableID)
+		require.Equal(t, mlogTableName, dropMLogDDL.TableName)
+		require.Equal(t, expectedDropTableQuery, dropMLogDDL.Query)
+
+		var deletedErr *TableDeletedError
+		_, err := pStorage.getTableInfoAtTs(mlogTableID, 1030)
+		require.ErrorAs(t, err, &deletedErr)
+
+		tableEvents, err := pStorage.fetchTableDDLEvents(common.NewDispatcherID(), mlogTableID, nil, nil, 0, 2000)
+		require.NoError(t, err)
+		require.Empty(t, tableEvents)
+
+		triggerEvents, err := pStorage.fetchTableTriggerDDLEvents(nil, nil, 999, 10)
+		require.NoError(t, err)
+		require.Len(t, triggerEvents, 2)
+		require.Equal(t, byte(model.ActionCreateSchema), triggerEvents[0].Type)
+		require.Equal(t, byte(model.ActionCreateTable), triggerEvents[1].Type)
+	}
+
+	pStorage := newPersistentStorageForTest(dbPath, nil)
+	for _, job := range []*model.Job{
+		buildCreateSchemaJobForTest(schemaID, schemaName, 1000),
+		buildCreateTableJobForTest(schemaID, baseTableID, baseTableName, 1010),
+		buildCreateMaterializedViewLogJobForTest(schemaID, mlogTableID, mlogTableName, baseTableID, 1020),
+	} {
+		require.NoError(t, pStorage.handleDDLJob(job))
+	}
+	checkCreatedState(t, pStorage)
+
+	pStorage.close()
+	pStorage = loadPersistentStorageFromPathForTest(dbPath, math.MaxUint64)
+	checkCreatedState(t, pStorage)
+
+	require.NoError(t, pStorage.handleDDLJob(buildDropMaterializedViewLogJobForTest(schemaID, mlogTableID, 1030)))
+	checkDroppedState(t, pStorage)
+	pStorage.close()
+
+	pStorage = loadPersistentStorageFromPathForTest(dbPath, math.MaxUint64)
+	defer pStorage.close()
+	checkDroppedState(t, pStorage)
+}
+
+func TestActionMViewRefreshOutOfPlaceCutoverDDL(t *testing.T) {
+	dbPath := fmt.Sprintf("/tmp/testdb-%s", t.Name())
+	t.Cleanup(func() {
+		_ = os.RemoveAll(dbPath)
+	})
+
+	const (
+		schemaID        int64  = 100
+		schemaName      string = "test"
+		baseTableID     int64  = 150
+		oldMViewID      int64  = 200
+		shadowTableID   int64  = 300
+		mviewName       string = "mv1"
+		shadowTableName string = "__mv_shadow_200_1"
+	)
+
+	newMaterializedViewShadowTableInfoForTest := func(tableID int64, tableName string, sourceMViewID int64) *model.TableInfo {
+		tableInfo := newEligibleTableInfoForTest(tableID, tableName)
+		tableInfo.MaterializedViewShadow = &model.MaterializedViewShadowInfo{
+			SourceMViewID: sourceMViewID,
+		}
+		return tableInfo
+	}
+
+	buildCreateMaterializedViewJob := func(finishedTs uint64) *model.Job {
+		return buildCreateMaterializedViewJobForTest(
+			schemaID, oldMViewID, mviewName, []int64{baseTableID}, "select * from t_base", finishedTs,
+		)
+	}
+
+	buildCreateMaterializedViewShadowJob := func(finishedTs uint64) *model.Job {
+		return &model.Job{
+			Type:     model.ActionCreateMaterializedViewShadow,
+			SchemaID: schemaID,
+			TableID:  shadowTableID,
+			BinlogInfo: &model.HistoryInfo{
+				TableInfo:  newMaterializedViewShadowTableInfoForTest(shadowTableID, shadowTableName, oldMViewID),
+				FinishedTS: finishedTs,
+			},
+		}
+	}
+
+	buildActionMViewRefreshOutOfPlaceCutoverJob := func(finishedTs uint64) *model.Job {
+		job := &model.Job{
+			Type:     model.ActionMViewRefreshOutOfPlaceCutover,
+			Version:  model.JobVersion2,
+			SchemaID: schemaID,
+			TableID:  oldMViewID,
+			Query:    fmt.Sprintf("REFRESH MATERIALIZED VIEW `%s`.`%s` COMPLETE OUT OF PLACE", schemaName, mviewName),
+			BinlogInfo: &model.HistoryInfo{
+				TableInfo:  newEligibleMaterializedViewTableInfoForTest(shadowTableID, mviewName, []int64{baseTableID}, "select * from t_base"),
+				FinishedTS: finishedTs,
+			},
+		}
+		job.FillArgs(&model.RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs{
+			OldMViewID:                         oldMViewID,
+			ShadowTableID:                      shadowTableID,
+			BuildReadTSO:                       finishedTs - 1,
+			NextRefreshUnixSeconds:             nil,
+			ShouldUpdateNextRefreshUnixSeconds: false,
+		})
+		return job
+	}
+
+	readDDLEventForTest := func(t *testing.T, pStorage *persistentStorage, ts uint64) PersistedDDLEvent {
+		t.Helper()
+
+		snap := pStorage.db.NewSnapshot()
+		defer snap.Close()
+		return readPersistedDDLEvent(snap, ts)
+	}
+
+	checkPhysicalTables := func(t *testing.T, pStorage *persistentStorage, snapTs uint64, expected map[int64]string) {
+		t.Helper()
+
+		tables, err := pStorage.getAllPhysicalTables(snapTs, nil, nil)
+		require.NoError(t, err)
+		actual := make(map[int64]string, len(tables))
+		for _, table := range tables {
+			require.NotNil(t, table.SchemaTableName)
+			actual[table.TableID] = table.SchemaTableName.TableName
+		}
+		require.Equal(t, expected, actual)
+	}
+
+	checkState := func(t *testing.T, pStorage *persistentStorage) {
+		t.Helper()
+
+		require.Equal(t, []uint64{1000, 1010, 1030}, pStorage.tableTriggerDDLHistory)
+		require.Equal(t, []uint64{1010, 1030}, pStorage.tablesDDLHistory[oldMViewID])
+		require.Equal(t, []uint64{1020, 1030}, pStorage.tablesDDLHistory[shadowTableID])
+
+		checkPhysicalTables(t, pStorage, 1015, map[int64]string{
+			oldMViewID: mviewName,
+		})
+		checkPhysicalTables(t, pStorage, 1025, map[int64]string{
+			oldMViewID: mviewName,
+		})
+		checkPhysicalTables(t, pStorage, 1035, map[int64]string{
+			shadowTableID: mviewName,
+		})
+		require.True(t, pStorage.tableMap[shadowTableID].IsMaterializedView)
+
+		createShadowDDL := readDDLEventForTest(t, pStorage, 1020)
+		require.NotNil(t, createShadowDDL.TableInfo.MaterializedViewShadow)
+		require.Equal(t, oldMViewID, createShadowDDL.TableInfo.MaterializedViewShadow.SourceMViewID)
+
+		cutoverDDL := readDDLEventForTest(t, pStorage, 1030)
+		require.Equal(t, shadowTableID, cutoverDDL.ExtraTableID)
+		require.NotNil(t, cutoverDDL.TableInfo.MaterializedView)
+		require.Nil(t, cutoverDDL.TableInfo.MaterializedViewShadow)
+		require.Empty(t, cutoverDDL.MultipleTableInfos)
+
+		tableInfo, err := pStorage.getTableInfoAtTs(shadowTableID, 1030)
+		require.NoError(t, err)
+		require.NotNil(t, tableInfo)
+		require.Equal(t, shadowTableID, tableInfo.TableName.TableID)
+		require.Equal(t, mviewName, tableInfo.TableName.Table)
+
+		tableInfo, err = pStorage.getTableInfoAtTs(oldMViewID, 1029)
+		require.NoError(t, err)
+		require.NotNil(t, tableInfo)
+		require.Equal(t, oldMViewID, tableInfo.TableName.TableID)
+		require.Equal(t, mviewName, tableInfo.TableName.Table)
+
+		var deletedErr *TableDeletedError
+		_, err = pStorage.getTableInfoAtTs(oldMViewID, 1030)
+		require.ErrorAs(t, err, &deletedErr)
+
+		events, err := pStorage.fetchTableDDLEvents(common.NewDispatcherID(), oldMViewID, nil, nil, 1010, 1035)
+		require.NoError(t, err)
+		require.Len(t, events, 1)
+
+		ddl := events[0]
+		require.Equal(t, byte(model.ActionMViewRefreshOutOfPlaceCutover), ddl.Type)
+		require.Equal(t, uint64(1030), ddl.FinishedTs)
+		require.True(t, ddl.NotSync)
+		require.False(t, ddl.TiDBOnly)
+		require.Equal(t, &commonEvent.InfluencedTables{
+			InfluenceType: commonEvent.InfluenceTypeNormal,
+			TableIDs:      []int64{oldMViewID, common.DDLSpanTableID},
+		}, ddl.BlockedTables)
+		require.Equal(t, &commonEvent.InfluencedTables{
+			InfluenceType: commonEvent.InfluenceTypeNormal,
+			TableIDs:      []int64{oldMViewID},
+		}, ddl.NeedDroppedTables)
+		require.Equal(t, []commonEvent.Table{
+			{
+				SchemaID:  schemaID,
+				TableID:   shadowTableID,
+				Splitable: true,
+			},
+		}, ddl.NeedAddedTables)
+		require.Equal(t, []commonEvent.SchemaTableName{
+			{SchemaName: schemaName, TableName: mviewName},
+		}, ddl.BlockedTableNames)
+		require.NotNil(t, ddl.TableInfo)
+		require.Equal(t, oldMViewID, ddl.TableInfo.TableName.TableID)
+		require.Equal(t, mviewName, ddl.TableInfo.TableName.Table)
+
+		newTableEvents, err := pStorage.fetchTableDDLEvents(common.NewDispatcherID(), shadowTableID, nil, nil, 0, 2000)
+		require.NoError(t, err)
+		require.Len(t, newTableEvents, 1)
+		require.NotNil(t, newTableEvents[0].TableInfo)
+		require.Equal(t, shadowTableID, newTableEvents[0].TableInfo.TableName.TableID)
+		require.Equal(t, mviewName, newTableEvents[0].TableInfo.TableName.Table)
+
+		triggerEvents, err := pStorage.fetchTableTriggerDDLEvents(nil, nil, 1010, 10)
+		require.NoError(t, err)
+		require.Len(t, triggerEvents, 1)
+		require.Equal(t, byte(model.ActionMViewRefreshOutOfPlaceCutover), triggerEvents[0].Type)
+		require.Equal(t, uint64(1030), triggerEvents[0].FinishedTs)
+		require.True(t, triggerEvents[0].NotSync)
+	}
+
+	pStorage := newPersistentStorageForTest(dbPath, nil)
+	for _, job := range []*model.Job{
+		buildCreateSchemaJobForTest(schemaID, schemaName, 1000),
+		buildCreateMaterializedViewJob(1010),
+		buildCreateMaterializedViewShadowJob(1020),
+		buildActionMViewRefreshOutOfPlaceCutoverJob(1030),
+	} {
+		require.NoError(t, pStorage.handleDDLJob(job))
+	}
+	checkState(t, pStorage)
+	pStorage.close()
+
+	pStorage = loadPersistentStorageFromPathForTest(dbPath, math.MaxUint64)
+	defer pStorage.close()
+	checkState(t, pStorage)
+}
+
+func TestDecodeMViewCutoverMLogIDs(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		version model.JobVersion
+		args    string
+		want    mviewCutoverMLogIDs
+	}{
+		{"legacy v1", model.JobVersion1, `[200,300,1000,0,false,null,false,null]`, mviewCutoverMLogIDs{}},
+		{"v1", model.JobVersion1, `[200,300,1000,0,false,null,false,null,null,400,500]`, mviewCutoverMLogIDs{OldMLogID: 400, NewMLogID: 500}},
+		{"legacy v2", model.JobVersion2, `{"old_mview_id":200,"shadow_table_id":300}`, mviewCutoverMLogIDs{}},
+		{"v2", model.JobVersion2, `{"old_mview_id":200,"shadow_table_id":300,"old_mlog_id":400,"new_mlog_id":500}`, mviewCutoverMLogIDs{OldMLogID: 400, NewMLogID: 500}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ids, err := decodeMViewCutoverMLogIDs(&model.Job{Version: tc.version, RawArgs: json.RawMessage(tc.args)})
+			require.NoError(t, err)
+			require.Equal(t, tc.want, ids)
+		})
+	}
+}
+
+func TestActionMViewRefreshOutOfPlaceCutoverDDLReplacesOutputMLog(t *testing.T) {
+	dbPath := fmt.Sprintf("/tmp/testdb-%s", t.Name())
+	t.Cleanup(func() {
+		_ = os.RemoveAll(dbPath)
+	})
+
+	const (
+		schemaID      int64  = 100
+		schemaName    string = "test"
+		baseTableID   int64  = 150
+		oldMViewID    int64  = 200
+		oldMLogID     int64  = 201
+		newMViewID    int64  = 300
+		newMLogID     int64  = 301
+		mviewName     string = "mv_parent"
+		mlogTableName string = "$mlog$mv_parent"
+	)
+
+	createMViewJob := buildCreateMaterializedViewJobForTest(
+		schemaID, oldMViewID, mviewName, []int64{baseTableID}, "select * from t_base", 1010,
+	)
+	getCreateMaterializedViewTableInfo(createMViewJob).MaterializedViewBase = &model.MaterializedViewBaseInfo{
+		MLogID: oldMLogID,
+	}
+
+	cutoverJob := &model.Job{
+		Type:     model.ActionMViewRefreshOutOfPlaceCutover,
+		Version:  model.JobVersion2,
+		SchemaID: schemaID,
+		TableID:  oldMViewID,
+		Query:    fmt.Sprintf("REFRESH MATERIALIZED VIEW `%s`.`%s` COMPLETE OUT OF PLACE", schemaName, mviewName),
+		BinlogInfo: &model.HistoryInfo{
+			TableInfo:  newEligibleMaterializedViewTableInfoForTest(newMViewID, mviewName, []int64{baseTableID}, "select * from t_base"),
+			FinishedTS: 1040,
+		},
+	}
+	cutoverJob.BinlogInfo.TableInfo.MaterializedViewBase = &model.MaterializedViewBaseInfo{
+		MLogID: newMLogID,
+	}
+	rawArgs, err := json.Marshal(struct {
+		model.RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs
+		mviewCutoverMLogIDs
+	}{
+		RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs: model.RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs{
+			OldMViewID: oldMViewID, ShadowTableID: newMViewID, BuildReadTSO: 1039,
+		},
+		mviewCutoverMLogIDs: mviewCutoverMLogIDs{OldMLogID: oldMLogID, NewMLogID: newMLogID},
+	})
+	require.NoError(t, err)
+	cutoverJob.RawArgs = rawArgs
+
+	checkCutoverState := func(t *testing.T, pStorage *persistentStorage) {
+		t.Helper()
+
+		require.NotContains(t, pStorage.tableMap, oldMViewID)
+		require.NotContains(t, pStorage.tableMap, oldMLogID)
+		require.True(t, pStorage.tableMap[newMViewID].IsMaterializedView)
+		require.Equal(t, &BasicTableInfo{
+			SchemaID:              schemaID,
+			Name:                  mlogTableName,
+			IsMaterializedViewLog: true,
+		}, pStorage.tableMap[newMLogID])
+		require.NotContains(t, pStorage.databaseMap[schemaID].Tables, oldMViewID)
+		require.NotContains(t, pStorage.databaseMap[schemaID].Tables, oldMLogID)
+		require.Contains(t, pStorage.databaseMap[schemaID].Tables, newMViewID)
+		require.Contains(t, pStorage.databaseMap[schemaID].Tables, newMLogID)
+
+		newMLogInfo, err := pStorage.getTableInfoAtTs(newMLogID, 1040)
+		require.NoError(t, err)
+		require.Equal(t, newMLogID, newMLogInfo.TableName.TableID)
+		require.Equal(t, mlogTableName, newMLogInfo.TableName.Table)
+
+		var deletedErr *TableDeletedError
+		_, err = pStorage.getTableInfoAtTs(oldMLogID, 1040)
+		require.ErrorAs(t, err, &deletedErr)
+
+		physicalTables, err := pStorage.getAllPhysicalTables(1040, nil, nil)
+		require.NoError(t, err)
+		for _, table := range physicalTables {
+			require.NotEqual(t, newMLogID, table.TableID)
+		}
+
+		mlogEvents, err := pStorage.fetchTableDDLEvents(common.NewDispatcherID(), newMLogID, nil, nil, 0, 1040)
+		require.NoError(t, err)
+		require.Empty(t, mlogEvents)
+	}
+
+	pStorage := newPersistentStorageForTest(dbPath, nil)
+	for _, job := range []*model.Job{
+		buildCreateSchemaJobForTest(schemaID, schemaName, 1000),
+		createMViewJob,
+		buildCreateMaterializedViewLogJobForTest(schemaID, oldMLogID, mlogTableName, oldMViewID, 1020),
+		{
+			Type:     model.ActionCreateMaterializedViewShadow,
+			SchemaID: schemaID,
+			TableID:  newMViewID,
+			BinlogInfo: &model.HistoryInfo{
+				TableInfo:  newEligibleTableInfoForTest(newMViewID, "__mv_shadow_200_1"),
+				FinishedTS: 1030,
+			},
+		},
+		cutoverJob,
+	} {
+		require.NoError(t, pStorage.handleDDLJob(job))
+	}
+	checkCutoverState(t, pStorage)
+	cutoverEvent := func() PersistedDDLEvent {
+		snap := pStorage.db.NewSnapshot()
+		defer snap.Close()
+		return readPersistedDDLEvent(snap, 1040)
+	}()
+	require.Equal(t, oldMLogID, cutoverEvent.OldMLogID)
+	require.Equal(t, newMLogID, cutoverEvent.NewMLogID)
+	require.Equal(t, mlogTableName, cutoverEvent.MLogTableName)
+
+	pStorage.close()
+	pStorage = loadPersistentStorageFromPathForTest(dbPath, math.MaxUint64)
+	checkCutoverState(t, pStorage)
+
+	// Events written before this fix did not persist the MLog replacement fields.
+	// Verify that restart can recover the replacement from the new MV metadata.
+	cutoverEvent.OldMLogID = 0
+	cutoverEvent.NewMLogID = 0
+	cutoverEvent.MLogTableName = ""
+	require.NoError(t, writePersistedDDLEvent(pStorage.db, &cutoverEvent))
+	pStorage.close()
+	pStorage = loadPersistentStorageFromPathForTest(dbPath, math.MaxUint64)
+	checkCutoverState(t, pStorage)
+
+	require.NoError(t, pStorage.handleDDLJob(buildDropMaterializedViewLogJobForTest(schemaID, newMLogID, 1050)))
+	require.NotContains(t, pStorage.tableMap, newMLogID)
+	pStorage.close()
+
+	pStorage = loadPersistentStorageFromPathForTest(dbPath, math.MaxUint64)
+	defer pStorage.close()
+	require.NotContains(t, pStorage.tableMap, newMLogID)
+}
+
+func TestActionMViewRefreshOutOfPlaceCutoverDDLWithTableFilter(t *testing.T) {
+	dbPath := fmt.Sprintf("/tmp/testdb-%s", t.Name())
+	t.Cleanup(func() {
+		_ = os.RemoveAll(dbPath)
+	})
+
+	const (
+		schemaID      int64  = 100
+		schemaName    string = "test"
+		baseTableID   int64  = 150
+		oldMViewID    int64  = 200
+		shadowTableID int64  = 300
+		mviewName     string = "mv1"
+	)
+
+	newMaterializedViewShadowTableInfoForTest := func(tableID int64, sourceMViewID int64) *model.TableInfo {
+		tableInfo := newEligibleTableInfoForTest(tableID, fmt.Sprintf("__mv_shadow_%d_1", sourceMViewID))
+		tableInfo.MaterializedViewShadow = &model.MaterializedViewShadowInfo{
+			SourceMViewID: sourceMViewID,
+		}
+		return tableInfo
+	}
+
+	buildCreateMaterializedViewShadowJob := func(finishedTs uint64) *model.Job {
+		return &model.Job{
+			Type:     model.ActionCreateMaterializedViewShadow,
+			SchemaID: schemaID,
+			TableID:  shadowTableID,
+			BinlogInfo: &model.HistoryInfo{
+				TableInfo:  newMaterializedViewShadowTableInfoForTest(shadowTableID, oldMViewID),
+				FinishedTS: finishedTs,
+			},
+		}
+	}
+
+	buildActionMViewRefreshOutOfPlaceCutoverJob := func(finishedTs uint64) *model.Job {
+		job := &model.Job{
+			Type:     model.ActionMViewRefreshOutOfPlaceCutover,
+			Version:  model.JobVersion2,
+			SchemaID: schemaID,
+			TableID:  oldMViewID,
+			Query:    fmt.Sprintf("REFRESH MATERIALIZED VIEW `%s`.`%s` COMPLETE OUT OF PLACE", schemaName, mviewName),
+			BinlogInfo: &model.HistoryInfo{
+				TableInfo:  newEligibleMaterializedViewTableInfoForTest(shadowTableID, mviewName, []int64{baseTableID}, "select * from t_base"),
+				FinishedTS: finishedTs,
+			},
+		}
+		job.FillArgs(&model.RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs{
+			OldMViewID:                         oldMViewID,
+			ShadowTableID:                      shadowTableID,
+			BuildReadTSO:                       finishedTs - 1,
+			NextRefreshUnixSeconds:             nil,
+			ShouldUpdateNextRefreshUnixSeconds: false,
+		})
+		return job
+	}
+
+	pStorage := newPersistentStorageForTest(dbPath, nil)
+	for _, job := range []*model.Job{
+		buildCreateSchemaJobForTest(schemaID, schemaName, 1000),
+		buildCreateMaterializedViewJobForTest(schemaID, oldMViewID, mviewName, []int64{baseTableID}, "select * from t_base", 1010),
+		buildCreateMaterializedViewShadowJob(1020),
+		buildActionMViewRefreshOutOfPlaceCutoverJob(1030),
+	} {
+		require.NoError(t, pStorage.handleDDLJob(job))
+	}
+	defer pStorage.close()
+
+	tableFilter := buildTableFilterByNameForTest(schemaName, mviewName)
+
+	events, err := pStorage.fetchTableDDLEvents(common.NewDispatcherID(), oldMViewID, tableFilter, nil, 1000, 2000)
+	require.NoError(t, err)
+	require.Len(t, events, 2)
+	require.Equal(t, byte(model.ActionCreateTable), events[0].Type)
+	require.Equal(t, byte(model.ActionMViewRefreshOutOfPlaceCutover), events[1].Type)
+	require.Equal(t, &commonEvent.InfluencedTables{
+		InfluenceType: commonEvent.InfluenceTypeNormal,
+		TableIDs:      []int64{oldMViewID},
+	}, events[1].NeedDroppedTables)
+	require.Equal(t, []commonEvent.Table{
+		{
+			SchemaID:  schemaID,
+			TableID:   shadowTableID,
+			Splitable: true,
+		},
+	}, events[1].NeedAddedTables)
+
+	triggerEvents, err := pStorage.fetchTableTriggerDDLEvents(tableFilter, nil, 1000, 10)
+	require.NoError(t, err)
+	require.Len(t, triggerEvents, 2)
+	require.Equal(t, byte(model.ActionCreateTable), triggerEvents[0].Type)
+	require.Equal(t, byte(model.ActionMViewRefreshOutOfPlaceCutover), triggerEvents[1].Type)
+}
+
+func TestActionMViewRefreshOutOfPlaceCutoverDDLFilteredByTableFilter(t *testing.T) {
+	dbPath := fmt.Sprintf("/tmp/testdb-%s", t.Name())
+	t.Cleanup(func() {
+		_ = os.RemoveAll(dbPath)
+	})
+
+	const (
+		schemaID      int64  = 100
+		schemaName    string = "test"
+		baseTableID   int64  = 150
+		oldMViewID    int64  = 200
+		shadowTableID int64  = 300
+		mviewName     string = "mv1"
+	)
+
+	buildCreateMaterializedViewShadowJob := func(finishedTs uint64) *model.Job {
+		tableInfo := newEligibleTableInfoForTest(shadowTableID, "__mv_shadow_200_1")
+		tableInfo.MaterializedViewShadow = &model.MaterializedViewShadowInfo{
+			SourceMViewID: oldMViewID,
+		}
+		return &model.Job{
+			Type:     model.ActionCreateMaterializedViewShadow,
+			SchemaID: schemaID,
+			TableID:  shadowTableID,
+			BinlogInfo: &model.HistoryInfo{
+				TableInfo:  tableInfo,
+				FinishedTS: finishedTs,
+			},
+		}
+	}
+
+	buildActionMViewRefreshOutOfPlaceCutoverJob := func(finishedTs uint64) *model.Job {
+		job := &model.Job{
+			Type:     model.ActionMViewRefreshOutOfPlaceCutover,
+			Version:  model.JobVersion2,
+			SchemaID: schemaID,
+			TableID:  oldMViewID,
+			Query:    fmt.Sprintf("REFRESH MATERIALIZED VIEW `%s`.`%s` COMPLETE OUT OF PLACE", schemaName, mviewName),
+			BinlogInfo: &model.HistoryInfo{
+				TableInfo:  newEligibleMaterializedViewTableInfoForTest(shadowTableID, mviewName, []int64{baseTableID}, "select * from t_base"),
+				FinishedTS: finishedTs,
+			},
+		}
+		job.FillArgs(&model.RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs{
+			OldMViewID:                         oldMViewID,
+			ShadowTableID:                      shadowTableID,
+			BuildReadTSO:                       finishedTs - 1,
+			NextRefreshUnixSeconds:             nil,
+			ShouldUpdateNextRefreshUnixSeconds: false,
+		})
+		return job
+	}
+
+	pStorage := newPersistentStorageForTest(dbPath, nil)
+	defer pStorage.close()
+
+	for _, job := range []*model.Job{
+		buildCreateSchemaJobForTest(schemaID, schemaName, 1000),
+		buildCreateMaterializedViewJobForTest(schemaID, oldMViewID, mviewName, []int64{baseTableID}, "select * from t_base", 1010),
+		buildCreateMaterializedViewShadowJob(1020),
+		buildActionMViewRefreshOutOfPlaceCutoverJob(1030),
+	} {
+		require.NoError(t, pStorage.handleDDLJob(job))
+	}
+
+	triggerEvents, err := pStorage.fetchTableTriggerDDLEvents(buildTableFilterByNameForTest(schemaName, "other_mv"), nil, 1000, 10)
+	require.NoError(t, err)
+	require.Empty(t, triggerEvents)
+}
+
+func TestActionMViewRefreshOutOfPlaceCutoverDDLReturnsConsecutiveCutovers(t *testing.T) {
+	dbPath := fmt.Sprintf("/tmp/testdb-%s", t.Name())
+	t.Cleanup(func() {
+		_ = os.RemoveAll(dbPath)
+	})
+
+	const (
+		schemaID       int64  = 100
+		schemaName     string = "test"
+		baseTableID    int64  = 150
+		oldMViewID     int64  = 200
+		shadowTableID1 int64  = 300
+		shadowTableID2 int64  = 400
+		mviewName      string = "mv1"
+	)
+
+	buildCreateMaterializedViewShadowJob := func(tableID int64, sourceMViewID int64, finishedTs uint64) *model.Job {
+		tableInfo := newEligibleTableInfoForTest(tableID, fmt.Sprintf("__mv_shadow_%d_1", sourceMViewID))
+		tableInfo.MaterializedViewShadow = &model.MaterializedViewShadowInfo{
+			SourceMViewID: sourceMViewID,
+		}
+		return &model.Job{
+			Type:     model.ActionCreateMaterializedViewShadow,
+			SchemaID: schemaID,
+			TableID:  tableID,
+			BinlogInfo: &model.HistoryInfo{
+				TableInfo:  tableInfo,
+				FinishedTS: finishedTs,
+			},
+		}
+	}
+
+	buildActionMViewRefreshOutOfPlaceCutoverJob := func(oldMViewID int64, shadowTableID int64, finishedTs uint64) *model.Job {
+		job := &model.Job{
+			Type:     model.ActionMViewRefreshOutOfPlaceCutover,
+			Version:  model.JobVersion2,
+			SchemaID: schemaID,
+			TableID:  oldMViewID,
+			Query:    fmt.Sprintf("REFRESH MATERIALIZED VIEW `%s`.`%s` COMPLETE OUT OF PLACE", schemaName, mviewName),
+			BinlogInfo: &model.HistoryInfo{
+				TableInfo:  newEligibleMaterializedViewTableInfoForTest(shadowTableID, mviewName, []int64{baseTableID}, "select * from t_base"),
+				FinishedTS: finishedTs,
+			},
+		}
+		job.FillArgs(&model.RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs{
+			OldMViewID:                         oldMViewID,
+			ShadowTableID:                      shadowTableID,
+			BuildReadTSO:                       finishedTs - 1,
+			NextRefreshUnixSeconds:             nil,
+			ShouldUpdateNextRefreshUnixSeconds: false,
+		})
+		return job
+	}
+
+	pStorage := newPersistentStorageForTest(dbPath, nil)
+	defer pStorage.close()
+
+	for _, job := range []*model.Job{
+		buildCreateSchemaJobForTest(schemaID, schemaName, 1000),
+		buildCreateMaterializedViewJobForTest(schemaID, oldMViewID, mviewName, []int64{baseTableID}, "select * from t_base", 1010),
+		buildCreateMaterializedViewShadowJob(shadowTableID1, oldMViewID, 1020),
+		buildActionMViewRefreshOutOfPlaceCutoverJob(oldMViewID, shadowTableID1, 1030),
+		buildCreateMaterializedViewShadowJob(shadowTableID2, shadowTableID1, 1040),
+		buildActionMViewRefreshOutOfPlaceCutoverJob(shadowTableID1, shadowTableID2, 1050),
+	} {
+		require.NoError(t, pStorage.handleDDLJob(job))
+	}
+
+	triggerEvents, err := pStorage.fetchTableTriggerDDLEvents(nil, nil, 1000, 10)
+	require.NoError(t, err)
+	require.Len(t, triggerEvents, 3)
+	require.Equal(t, byte(model.ActionCreateTable), triggerEvents[0].Type)
+	require.Equal(t, uint64(1030), triggerEvents[1].FinishedTs)
+	require.Equal(t, uint64(1050), triggerEvents[2].FinishedTs)
+}
+
+func TestActionCreateMaterializedViewShadowDDL(t *testing.T) {
+	dbPath := fmt.Sprintf("/tmp/testdb-%s", t.Name())
+	t.Cleanup(func() {
+		_ = os.RemoveAll(dbPath)
+	})
+
+	const (
+		schemaID        int64  = 100
+		schemaName      string = "test"
+		sourceMViewID   int64  = 200
+		shadowTableID   int64  = 300
+		shadowTableName string = "__mv_shadow_200_1"
+	)
+
+	newMaterializedViewShadowTableInfoForTest := func() *model.TableInfo {
+		tableInfo := newEligibleTableInfoForTest(shadowTableID, shadowTableName)
+		tableInfo.MaterializedViewShadow = &model.MaterializedViewShadowInfo{
+			SourceMViewID: sourceMViewID,
+		}
+		return tableInfo
+	}
+
+	buildCreateMaterializedViewShadowJob := func(finishedTs uint64) *model.Job {
+		return &model.Job{
+			Type:     model.ActionCreateMaterializedViewShadow,
+			SchemaID: schemaID,
+			TableID:  shadowTableID,
+			BinlogInfo: &model.HistoryInfo{
+				TableInfo:  newMaterializedViewShadowTableInfoForTest(),
+				FinishedTS: finishedTs,
+			},
+		}
+	}
+
+	readDDLEventForTest := func(t *testing.T, pStorage *persistentStorage, ts uint64) PersistedDDLEvent {
+		t.Helper()
+
+		snap := pStorage.db.NewSnapshot()
+		defer snap.Close()
+		return readPersistedDDLEvent(snap, ts)
+	}
+
+	checkPhysicalTables := func(t *testing.T, pStorage *persistentStorage, snapTs uint64, expected map[int64]string) {
+		t.Helper()
+
+		tables, err := pStorage.getAllPhysicalTables(snapTs, nil, nil)
+		require.NoError(t, err)
+		actual := make(map[int64]string, len(tables))
+		for _, table := range tables {
+			require.NotNil(t, table.SchemaTableName)
+			actual[table.TableID] = table.SchemaTableName.TableName
+		}
+		require.Equal(t, expected, actual)
+	}
+
+	checkState := func(t *testing.T, pStorage *persistentStorage) {
+		t.Helper()
+
+		require.Equal(t, []uint64{1000}, pStorage.tableTriggerDDLHistory)
+		require.Equal(t, []uint64{1020, 1030}, pStorage.tablesDDLHistory[shadowTableID])
+
+		checkPhysicalTables(t, pStorage, 1025, map[int64]string{})
+		checkPhysicalTables(t, pStorage, 1035, map[int64]string{})
+
+		createShadowDDL := readDDLEventForTest(t, pStorage, 1020)
+		require.Equal(t, byte(model.ActionCreateMaterializedViewShadow), createShadowDDL.Type)
+		require.Equal(t, shadowTableName, createShadowDDL.TableName)
+		require.NotNil(t, createShadowDDL.TableInfo)
+		require.NotNil(t, createShadowDDL.TableInfo.MaterializedViewShadow)
+		require.Equal(t, sourceMViewID, createShadowDDL.TableInfo.MaterializedViewShadow.SourceMViewID)
+
+		tableInfo, err := pStorage.getTableInfoAtTs(shadowTableID, 1025)
+		require.NoError(t, err)
+		require.NotNil(t, tableInfo)
+		require.Equal(t, shadowTableID, tableInfo.TableName.TableID)
+		require.Equal(t, shadowTableName, tableInfo.TableName.Table)
+
+		var deletedErr *TableDeletedError
+		_, err = pStorage.getTableInfoAtTs(shadowTableID, 1030)
+		require.ErrorAs(t, err, &deletedErr)
+
+		dropShadowDDL := readDDLEventForTest(t, pStorage, 1030)
+		require.Equal(t, byte(model.ActionDropMaterializedViewShadow), dropShadowDDL.Type)
+		require.Equal(t, shadowTableName, dropShadowDDL.TableName)
+
+		tableEvents, err := pStorage.fetchTableDDLEvents(common.NewDispatcherID(), shadowTableID, nil, nil, 0, 2000)
+		require.NoError(t, err)
+		require.Empty(t, tableEvents)
+
+		triggerEvents, err := pStorage.fetchTableTriggerDDLEvents(nil, nil, 1000, 10)
+		require.NoError(t, err)
+		require.Empty(t, triggerEvents)
+	}
+
+	pStorage := newPersistentStorageForTest(dbPath, nil)
+	for _, job := range []*model.Job{
+		buildCreateSchemaJobForTest(schemaID, schemaName, 1000),
+		buildCreateMaterializedViewShadowJob(1020),
+		buildDropMaterializedViewShadowJobForTest(schemaID, shadowTableID, 1030),
+	} {
+		require.NoError(t, pStorage.handleDDLJob(job))
+	}
+	checkState(t, pStorage)
+	pStorage.close()
+
+	pStorage = loadPersistentStorageFromPathForTest(dbPath, math.MaxUint64)
+	defer pStorage.close()
+	checkState(t, pStorage)
 }
 
 func TestReadWriteMeta(t *testing.T) {
