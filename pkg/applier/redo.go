@@ -20,16 +20,16 @@ import (
 	"time"
 
 	"github.com/pingcap/log"
-	cmdutil "github.com/pingcap/ticdc/cmd/util"
 	"github.com/pingcap/ticdc/downstreamadapter/sink/mysql"
+	"github.com/pingcap/ticdc/pkg/applier/message"
 	commonType "github.com/pingcap/ticdc/pkg/common"
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/config"
 	"github.com/pingcap/ticdc/pkg/errors"
+	"github.com/pingcap/ticdc/pkg/ordering"
 	"github.com/pingcap/ticdc/pkg/redo"
 	misc "github.com/pingcap/ticdc/pkg/redo/common"
 	"github.com/pingcap/ticdc/pkg/redo/reader"
-	codeccommon "github.com/pingcap/ticdc/pkg/sink/codec/common"
 	"github.com/pingcap/ticdc/pkg/util"
 	timodel "github.com/pingcap/tidb/pkg/meta/model"
 	"go.uber.org/atomic"
@@ -52,9 +52,11 @@ var (
 
 // RedoApplierConfig is the configuration used by a redo log applier
 type RedoApplierConfig struct {
-	SinkURI string
-	Storage string
-	Dir     string
+	SinkURI       string
+	Storage       string
+	Dir           string
+	SinkConfig    *config.SinkConfig
+	CaseSensitive bool
 }
 
 // RedoApplier implements a redo log applier
@@ -66,12 +68,14 @@ type RedoApplier struct {
 	mysqlSink       *mysql.Sink
 	appliedDDLCount uint64
 
-	eventsGroup     map[commonType.TableID]*cmdutil.EventsGroup
-	spillStore      *cmdutil.SpillStore
+	eventsGroup     map[commonType.TableID]*message.EventsGroup
+	spillStore      *message.SpillStore
 	tableDDLTs      map[commonType.TableID]ddlTs
 	appliedLogCount uint64
 
 	needRecoveryInfo bool
+	txnOrderMatcher  *ordering.TxnOrderMatcher
+	hasTableRoute    bool
 }
 
 // NewRedoApplier creates a new RedoApplier instance
@@ -79,8 +83,8 @@ func NewRedoApplier(cfg *RedoApplierConfig) *RedoApplier {
 	return &RedoApplier{
 		cfg:              cfg,
 		tableDDLTs:       make(map[commonType.TableID]ddlTs),
-		eventsGroup:      make(map[commonType.TableID]*cmdutil.EventsGroup),
-		spillStore:       cmdutil.NewSpillStore(),
+		eventsGroup:      make(map[commonType.TableID]*message.EventsGroup),
+		spillStore:       message.NewSpillStore(),
 		needRecoveryInfo: true,
 	}
 }
@@ -353,6 +357,9 @@ func (ra *RedoApplier) applyDDL(
 	if skip {
 		return nil
 	}
+	if err := ra.verifyTxnOrderDDL(ctx, ddl); err != nil {
+		return err
+	}
 	log.Warn("apply DDL", zap.String("ddl", ddl.DDL.Query))
 	// Wait block tables to flush data before applying DDL.
 	tableIDs := ra.getBlockTableIDs(ddl.DDL.BlockedTables)
@@ -374,7 +381,7 @@ func (ra *RedoApplier) applyRow(
 ) error {
 	tableID := row.Row.Table.TableID
 	if _, ok := ra.eventsGroup[tableID]; !ok {
-		ra.eventsGroup[tableID] = cmdutil.NewEventsGroup(0, tableID, ra.spillStore)
+		ra.eventsGroup[tableID] = message.NewEventsGroup(0, tableID, ra.spillStore)
 	}
 
 	if row.Row.CommitTs < ra.eventsGroup[tableID].HighWatermark {
@@ -400,19 +407,30 @@ func (ra *RedoApplier) applyRow(
 		log.Warn("ignore the dml event since the ddl is not finished", zap.Int64("ts", tableDDLTs.ts), zap.String("row", util.RedactAny(row)))
 		return nil
 	}
+	if err := ra.verifyRedoTable(row.Row.SourceTable, row.Row.Table); err != nil {
+		return err
+	}
 
 	data, err := row.MarshalMsg(nil)
 	if err != nil {
 		return errors.WrapError(errors.ErrMarshalFailed, err)
 	}
-	message := newRedoDMLMessage(row)
-	messageData := codeccommon.NewDMLMessageDataWithRestorer(nil, data, redoDMLMessageRestorer)
-	messageData.AttachDMLMessage(message)
-	if err := ra.eventsGroup[tableID].AppendMessage(message); err != nil {
+	dmlMessage := newRedoDMLMessage(row)
+	messageData := message.NewDMLMessageDataWithRestorer(nil, data, redoDMLMessageRestorer)
+	messageData.AttachDMLMessage(dmlMessage)
+	if err := ra.eventsGroup[tableID].AppendMessage(dmlMessage); err != nil {
 		return err
 	}
 
 	ra.appliedLogCount++
+	return nil
+}
+
+func (ra *RedoApplier) verifyTxnOrderTable(table *commonType.TableName) error {
+	if ra.txnOrderMatcher != nil && table != nil && table.IsPartition && ra.txnOrderMatcher.Match(table.Schema, table.Table) {
+		return errors.ErrInvalidReplicaConfig.GenWithStackByArgs(
+			"sink.mysql-config.txn-order-tables does not support partitioned table " + table.String())
+	}
 	return nil
 }
 
@@ -440,7 +458,7 @@ func (ra *RedoApplier) waitTableFlush(
 		if batch == nil {
 			break
 		}
-		events := cmdutil.DMLMessagesToEvents(batch.Messages)
+		events := message.DMLMessagesToEvents(batch.Messages)
 		if err := ra.flushDMLBatch(ctx, events, rts); err != nil {
 			return err
 		}
@@ -520,7 +538,19 @@ func (ra *RedoApplier) Apply(egCtx context.Context) (err error) {
 
 	sinkURI, err := url.Parse(ra.cfg.SinkURI)
 	if err != nil {
-		return errors.WrapError(errors.ErrSinkURIInvalid, err)
+		return errors.WrapError(errors.ErrSinkURIInvalid, util.MaskSensitiveDataInURLError(err), util.MaskSensitiveDataInURIForError(ra.cfg.SinkURI))
+	}
+	ra.txnOrderMatcher, err = ordering.NewTxnOrderMatcher(ra.cfg.SinkConfig.GetTxnOrderTables(sinkURI.Scheme), ra.cfg.CaseSensitive)
+	if err != nil {
+		return err
+	}
+	if ra.cfg.SinkConfig != nil {
+		for _, rule := range ra.cfg.SinkConfig.DispatchRules {
+			if rule != nil && (rule.TargetSchema != "" || rule.TargetTable != "") {
+				ra.hasTableRoute = true
+				break
+			}
+		}
 	}
 	query := sinkURI.Query()
 	query.Set("batch-dml-enable", "false")
@@ -538,8 +568,12 @@ func (ra *RedoApplier) Apply(egCtx context.Context) (err error) {
 		SinkURI: sinkURI.String(),
 		// Redo apply runs without a CDC server instance, so resolve the default
 		// server timezone for the same sink URI validation as normal changefeeds.
-		TimeZone:   timezone,
-		SinkConfig: &config.SinkConfig{},
+		TimeZone:      timezone,
+		CaseSensitive: ra.cfg.CaseSensitive,
+		SinkConfig:    ra.cfg.SinkConfig,
+	}
+	if replicaConfig.SinkConfig == nil {
+		replicaConfig.SinkConfig = &config.SinkConfig{}
 	}
 	if ra.mysqlSink == nil {
 		ra.mysqlSink, err = mysql.New(

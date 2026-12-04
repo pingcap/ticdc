@@ -16,11 +16,11 @@ package open
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
-	"maps"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -37,30 +37,14 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/types"
 	tiTypes "github.com/pingcap/tidb/pkg/types"
-	"github.com/pingcap/tidb/pkg/util/chunk"
 	"go.uber.org/zap"
 )
 
-var tableIDAllocator = common.NewTableIDAllocator()
-
-type tableCacheKey struct {
-	schema      string
-	table       string
-	ddlCommitTs uint64
-}
-
-type cachedTable struct {
-	columns    map[string]column
-	info       *commonType.TableInfo
-	projection string
-}
-
 type decoder struct {
-	// Keep old intervals available for delayed decoding of buffered messages.
-	tables      map[tableCacheKey]*cachedTable
-	ddlCommitTs map[[2]string][]uint64
-	keyBytes    []byte
-	valueBytes  []byte
+	cache *common.TableInfoProvider
+
+	keyBytes   []byte
+	valueBytes []byte
 
 	nextKey *messageKey
 
@@ -69,21 +53,16 @@ type decoder struct {
 	config *common.Config
 
 	upstreamTiDB *sql.DB
-
-	idx int
 }
 
-// NewDecoder creates a new decoder.
+// NewDecoder creates a new decoder, reusing storage when provided.
 func NewDecoder(
-	ctx context.Context, idx int, config *common.Config, db *sql.DB,
-) (common.Decoder, error) {
-	var (
-		externalStorage storeapi.Storage
-		err             error
-	)
-	if config.LargeMessageHandle.EnableClaimCheck() {
+	ctx context.Context, config *common.Config, db *sql.DB, storage storeapi.Storage,
+) (common.EventDecoder, error) {
+	var err error
+	if storage == nil && config.LargeMessageHandle.EnableClaimCheck() {
 		storageURI := config.LargeMessageHandle.ClaimCheckStorageURI
-		externalStorage, err = util.GetExternalStorageWithDefaultTimeout(ctx, storageURI)
+		storage, err = util.GetExternalStorageWithDefaultTimeout(ctx, storageURI)
 		if err != nil {
 			return nil, err
 		}
@@ -95,12 +74,11 @@ func NewDecoder(
 		}
 	}
 
-	tableIDAllocator.Clean()
 	return &decoder{
-		idx:          idx,
 		config:       config,
-		storage:      externalStorage,
+		storage:      storage,
 		upstreamTiDB: db,
+		cache:        common.NewTableInfoProvider(),
 	}, nil
 }
 
@@ -196,30 +174,17 @@ func (b *decoder) NextDDLEvent() *commonEvent.DDLEvent {
 	result.SchemaName = b.nextKey.Schema
 	result.TableName = b.nextKey.Table
 
-	// Every partition decoder must record the boundary, even though only
-	// partition zero executes the DDL downstream.
-	schema, table := result.SchemaName, result.TableName
-	switch m.Type {
-	case timodel.ActionRenameTable, timodel.ActionRenameTables, timodel.ActionExchangeTablePartition:
-		// These DDLs affect multiple names. Start a new cache interval for all
-		// tables rather than relying on the single name carried by the message.
-		schema, table = "", ""
-	}
-	b.addDDLCommitTs(schema, table, result.FinishedTs)
-
-	// only the DDL comes from the first partition will be processed.
-	if b.idx == 0 {
-		tableIDAllocator.AddBlockTableID(result.SchemaName, result.TableName, tableIDAllocator.Allocate(result.SchemaName, result.TableName))
-		result.BlockedTables = common.GetBlockedTables(tableIDAllocator, result)
-	}
+	b.cache.AddBlockTableID(result.SchemaName, result.TableName, b.cache.AllocateTableID(result.SchemaName, result.TableName))
+	result.BlockedTables = common.GetBlockedTables(b.cache, result)
+	b.cache.RecordDDL(result)
 
 	b.nextKey = nil
 	b.valueBytes = nil
 	return result
 }
 
-// NextDMLMessage implements the Decoder interface
-func (b *decoder) NextDMLMessage() *common.DMLMessage {
+// NextDMLEvent implements the Decoder interface
+func (b *decoder) NextDMLEvent() *commonEvent.DMLEvent {
 	if b.nextKey.Type != common.MessageTypeRow {
 		log.Panic("message type is not row", zap.Any("messageType", b.nextKey.Type))
 	}
@@ -227,15 +192,7 @@ func (b *decoder) NextDMLMessage() *common.DMLMessage {
 	key := *b.nextKey
 	value := b.nextDMLValue()
 	b.nextKey = nil
-
-	rowType := commonType.RowTypeInsert
-	if key.ClaimCheckLocation == "" {
-		rowType = b.rowTypeFromDMLValue(value)
-	}
-	tableID := tableIDAllocator.Allocate(key.Schema, key.Table)
-	return common.NewDMLMessage(tableID, key.Schema, key.Table, key.Ts, rowType, func() *commonEvent.DMLEvent {
-		return b.decodeDMLMessage(&key, value)
-	})
+	return b.decodeDMLMessage(&key, value)
 }
 
 func (b *decoder) nextDMLValue() []byte {
@@ -243,33 +200,6 @@ func (b *decoder) nextDMLValue() []byte {
 	value := b.valueBytes[8 : valueLen+8]
 	b.valueBytes = b.valueBytes[valueLen+8:]
 	return append([]byte(nil), value...)
-}
-
-func (b *decoder) rowTypeFromDMLValue(value []byte) commonType.RowType {
-	value, err := common.Decompress(b.config.LargeMessageHandle.LargeMessageHandleCompression, value)
-	if err != nil {
-		log.Panic("decompress failed",
-			zap.String("compression", b.config.LargeMessageHandle.LargeMessageHandleCompression),
-			zap.Any("value", util.RedactAny(value)), zap.Error(err))
-	}
-
-	nextRow := new(messageRow)
-	nextRow.decode(value)
-	return rowTypeFromMessageRow(nextRow)
-}
-
-func rowTypeFromMessageRow(row *messageRow) commonType.RowType {
-	if len(row.Delete) != 0 {
-		return commonType.RowTypeDelete
-	}
-	if len(row.Update) != 0 && len(row.PreColumns) != 0 {
-		return commonType.RowTypeUpdate
-	}
-	if len(row.Update) != 0 {
-		return commonType.RowTypeInsert
-	}
-	log.Panic("unknown event type")
-	return commonType.RowTypeInsert
 }
 
 func (b *decoder) decodeDMLMessage(key *messageKey, value []byte) *commonEvent.DMLEvent {
@@ -328,27 +258,30 @@ func buildColumns(
 // layout as ordinary messages. Cached columns never retain row values.
 func (b *decoder) snapshotColumns(ctx context.Context, key *messageKey, ts uint64, conditions map[string]any, columns map[string]column) map[string]column {
 	schema, table := key.Schema, key.Table
-	cacheKey := b.tableCacheKey(key)
-	cached := b.tables[cacheKey]
-	var holder *common.ColumnsHolder
-	if cached == nil {
-		holder = common.MustSnapshotQuery(ctx, b.upstreamTiDB, ts, schema, table, conditions)
+	_, info := b.cache.ReadAt(key.Schema, key.Table, key.Ts)
+	if info == nil {
+		holder := common.MustSnapshotQuery(ctx, b.upstreamTiDB, ts, schema, table, conditions)
 		columns = buildColumns(holder, columns)
-		b.queryTableInfo(key, &messageRow{Update: columns})
-		cached = b.tables[cacheKey]
+		info = b.queryTableInfo(key, &messageRow{Update: columns})
+		if !slices.ContainsFunc(info.GetColumns(), isEnumOrSet) {
+			return columns
+		}
 	}
-	// On a cold cache, ENUM/SET names need another query to obtain numeric values.
-	if holder == nil || slices.ContainsFunc(cached.info.GetColumns(), func(col *timodel.ColumnInfo) bool {
-		return col.GetType() == mysql.TypeEnum || col.GetType() == mysql.TypeSet
-	}) {
-		holder = common.MustSnapshotQuery(ctx, b.upstreamTiDB, ts, schema, table, conditions, cached.projection)
-	}
-	result := maps.Clone(cached.columns)
+	// A snapshot returns ENUM/SET as strings, while the protocol carries their
+	// numeric values.
+	holder := common.MustSnapshotQuery(ctx, b.upstreamTiDB, ts, schema, table, conditions, projection(info))
+	values := make(map[string]driver.Value, len(holder.Types))
 	for i, typ := range holder.Types {
-		name := typ.Name()
-		col := result[name]
-		col.Value = holder.Values[i]
-		result[name] = col
+		values[typ.Name()] = holder.Values[i]
+	}
+	flags := initColumnFlags(info)
+	result := make(map[string]column, len(info.GetColumns()))
+	for _, col := range info.GetColumns() {
+		result[col.Name.O] = column{
+			Type:  col.GetType(),
+			Flag:  flags[col.Name.O],
+			Value: values[col.Name.O],
+		}
 	}
 	return result
 }
@@ -416,75 +349,49 @@ func (b *decoder) assembleEventFromClaimCheckStorage(ctx context.Context, key *m
 	return b.assembleDMLEvent(msgKey, rowMsg)
 }
 
-// DML at the DDL commit timestamp is flushed before that DDL.
-func (b *decoder) tableCacheKey(key *messageKey) tableCacheKey {
-	var version uint64
-	for _, name := range [][2]string{{"", ""}, {key.Schema, ""}, {key.Schema, key.Table}} {
-		timestamps := b.ddlCommitTs[name]
-		i, _ := slices.BinarySearch(timestamps, key.Ts)
-		if i > 0 {
-			version = max(version, timestamps[i-1])
-		}
-	}
-	return tableCacheKey{schema: key.Schema, table: key.Table, ddlCommitTs: version}
+// A row at a DDL commit ts still reads the previous version: it is flushed
+// before that DDL.
+func isEnumOrSet(col *timodel.ColumnInfo) bool {
+	return col.GetType() == mysql.TypeEnum || col.GetType() == mysql.TypeSet
 }
 
-func (b *decoder) addDDLCommitTs(schema, table string, ts uint64) {
-	if ts == 0 {
-		return
+func projection(info *commonType.TableInfo) string {
+	names := make([]string, 0, len(info.GetColumns()))
+	for _, col := range info.GetColumns() {
+		name := commonType.QuoteName(col.Name.O)
+		if isEnumOrSet(col) {
+			name = "CAST(" + name + " AS UNSIGNED) AS " + name
+		}
+		names = append(names, name)
 	}
-	if b.ddlCommitTs == nil {
-		b.ddlCommitTs = make(map[[2]string][]uint64)
-	}
-	name := [2]string{schema, table}
-	timestamps := b.ddlCommitTs[name]
-	i, exists := slices.BinarySearch(timestamps, ts)
-	if !exists {
-		b.ddlCommitTs[name] = slices.Insert(timestamps, i, ts)
-	}
+	return strings.Join(names, ",")
+}
+
+// ShareTableInfo reads table info through the cache shared by all partitions.
+func (b *decoder) ShareTableInfo(cache *common.TableInfoProvider) {
+	b.cache = cache
 }
 
 func (b *decoder) queryTableInfo(key *messageKey, value *messageRow) *commonType.TableInfo {
-	columns := value.Update
-	if columns == nil {
-		columns = value.Delete
-	}
-	tableKey := b.tableCacheKey(key)
-	if cached := b.tables[tableKey]; cached != nil {
-		id := cached.info.TableName.TableID
+	version, info := b.cache.ReadAt(key.Schema, key.Table, key.Ts)
+	if info != nil {
+		id := info.TableName.TableID
 		key.Partition = &id
-		return cached.info
+		return info
 	}
-	info := b.newTableInfo(key, value)
+	info = b.newTableInfo(key, value)
 	// A delete can contain only handle columns. Use a complete row to seed
 	// the cache; a cold delete must not define the layout of later inserts.
 	if value.Update == nil {
 		return info
 	}
-	metadata := make(map[string]column, len(columns))
-	for name, col := range columns {
-		col.Value = nil
-		col.WhereHandle = nil
-		metadata[name] = col
-	}
-	names := make([]string, 0, len(columns))
-	for _, col := range info.GetColumns() {
-		name := commonType.QuoteName(col.Name.O)
-		if col.GetType() == mysql.TypeEnum || col.GetType() == mysql.TypeSet {
-			name = "CAST(" + name + " AS UNSIGNED) AS " + name
-		}
-		names = append(names, name)
-	}
-	if b.tables == nil {
-		b.tables = make(map[tableCacheKey]*cachedTable)
-	}
-	b.tables[tableKey] = &cachedTable{columns: metadata, info: info, projection: strings.Join(names, ",")}
+	b.cache.Write(key.Schema, key.Table, version, info)
 	return info
 }
 
 func (b *decoder) newTableInfo(key *messageKey, value *messageRow) *commonType.TableInfo {
-	physicalTableID := tableIDAllocator.Allocate(key.Schema, key.Table)
-	tableIDAllocator.AddBlockTableID(key.Schema, key.Table, physicalTableID)
+	physicalTableID := b.cache.AllocateTableID(key.Schema, key.Table)
+	b.cache.AddBlockTableID(key.Schema, key.Table, physicalTableID)
 	key.Partition = &physicalTableID
 	tableInfo := new(timodel.TableInfo)
 	tableInfo.ID = *key.Partition
@@ -650,10 +557,12 @@ func (b *decoder) assembleDMLEvent(key *messageKey, value *messageRow) *commonEv
 	result.CommitTs = key.Ts
 	result.Length++
 
-	chk := chunk.NewChunkFromPoolWithCapacity(tableInfo.GetFieldSlice(), chunk.InitialCapacity)
-	result.AddPostFlushFunc(func() {
-		chk.Destroy(chunk.InitialCapacity, tableInfo.GetFieldSlice())
-	})
+	rowCap := 1
+	if len(value.Delete) == 0 && len(value.Update) != 0 && len(value.PreColumns) != 0 {
+		rowCap = 2
+	}
+	chk, release := common.NewRowsChunk(tableInfo.GetFieldSlice(), rowCap)
+	result.AddPostFlushFunc(release)
 	columns := tableInfo.GetColumns()
 	if len(value.Delete) != 0 {
 		data := collectAllColumnsValue(value.Delete, columns)

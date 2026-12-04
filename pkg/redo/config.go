@@ -62,9 +62,9 @@ const (
 	DefaultFlushWorkerNum = 8
 
 	// DefaultFileMode is the default mode when operation files
-	DefaultFileMode = 0o644
+	DefaultFileMode = 0o600
 	// DefaultDirMode is the default mode when operation dir
-	DefaultDirMode = 0o755
+	DefaultDirMode = 0o700
 
 	// TmpEXT is the file ext of log file before safely wrote to disk
 	TmpEXT = ".tmp"
@@ -216,11 +216,6 @@ func initExternalStorageForTest(ctx context.Context, uri url.URL) (storeapi.Stor
 // an I/O based accessibility check.
 type StorageValidationOptions struct {
 	EnableIOCheck bool
-}
-
-// ValidateStorage validates the storage used by redo.
-func ValidateStorage(uri *url.URL) error {
-	return ValidateStorageWithOptions(uri, StorageValidationOptions{EnableIOCheck: true})
 }
 
 // ValidateStorageWithOptions validates the storage used by redo with options.

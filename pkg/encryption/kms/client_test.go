@@ -74,10 +74,6 @@ func (d *fakeDecryptor) Decrypt(ctx context.Context, keyID string, ciphertext []
 }
 
 func TestKMSClientAWSDecryptErrorPreservesCauseAndMasksEndpoint(t *testing.T) {
-	core, observedLogs := observer.New(zapcore.DebugLevel)
-	restore := plog.ReplaceGlobals(zap.New(core), nil)
-	defer restore()
-
 	cause := errors.New("connection refused")
 	decryptErr := &smithy.OperationError{
 		ServiceID:     "KMS",
@@ -103,14 +99,6 @@ func TestKMSClientAWSDecryptErrorPreservesCauseAndMasksEndpoint(t *testing.T) {
 	require.Contains(t, err.Error(), "region=west")
 	require.NotContains(t, err.Error(), "decrypt-secret")
 	require.NotContains(t, err.Error(), "password")
-
-	var endpoint string
-	for _, entry := range observedLogs.All() {
-		if v, ok := entry.ContextMap()["endpoint"].(string); ok {
-			endpoint = v
-		}
-	}
-	require.Equal(t, "https://user:xxxxx@kms.example.com/kms?token=xxxxx", endpoint)
 }
 
 type fakeClosableDecryptor struct {

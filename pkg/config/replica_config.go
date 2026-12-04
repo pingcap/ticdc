@@ -26,6 +26,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/config/outdated"
 	cerror "github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/integrity"
+	"github.com/pingcap/ticdc/pkg/ordering"
 	"github.com/pingcap/ticdc/pkg/redo"
 	"github.com/pingcap/ticdc/pkg/util"
 	"go.uber.org/zap"
@@ -137,13 +138,6 @@ func GetDefaultReplicaConfig() *ReplicaConfig {
 // Duration wrap time.Duration to override UnmarshalText func
 type Duration struct {
 	time.Duration
-}
-
-// UnmarshalText unmarshal byte to duration
-func (d *Duration) UnmarshalText(text []byte) error {
-	var err error
-	d.Duration, err = time.ParseDuration(string(text))
-	return err
 }
 
 // ReplicaConfig represents some addition replication config for a changefeed
@@ -300,8 +294,7 @@ func (c *ReplicaConfig) ValidateAndAdjust(sinkURI *url.URL) error { // check sin
 	if performanceMode == "" {
 		c.PerformanceMode = util.AddressOf(PerformanceModeThroughput)
 	} else if performanceMode != PerformanceModeThroughput && performanceMode != PerformanceModeLowLatency {
-		return cerror.ErrInvalidReplicaConfig.FastGenByArgs(
-			fmt.Sprintf("unknown performance mode: %s", performanceMode))
+		return cerror.ErrInvalidReplicaConfig.FastGen("unknown performance mode: %s", performanceMode)
 	}
 
 	enableRedoIOCheck := true
@@ -314,6 +307,10 @@ func (c *ReplicaConfig) ValidateAndAdjust(sinkURI *url.URL) error { // check sin
 		if err != nil {
 			return err
 		}
+	}
+	txnOrderMatcher, err := ordering.NewTxnOrderMatcher(c.Sink.GetTxnOrderTables(GetScheme(sinkURI)), util.GetOrZero(c.CaseSensitive))
+	if err != nil {
+		return err
 	}
 
 	if c.Consistent != nil {
@@ -329,21 +326,21 @@ func (c *ReplicaConfig) ValidateAndAdjust(sinkURI *url.URL) error { // check sin
 			return cerror.ErrInvalidReplicaConfig.
 				FastGenByArgs("The SyncPoint must be disabled when the downstream is not tidb or mysql")
 		}
-		if c.SyncPointInterval != nil &&
-			*c.SyncPointInterval < minSyncPointInterval {
-			return cerror.ErrInvalidReplicaConfig.
-				FastGenByArgs(
-					fmt.Sprintf("The SyncPointInterval:%s must be larger than %s",
-						c.SyncPointInterval.String(),
-						minSyncPointInterval.String()))
+		if c.SyncPointInterval == nil {
+			c.SyncPointInterval = util.AddressOf(*defaultReplicaConfig.SyncPointInterval)
+		}
+		if *c.SyncPointInterval < minSyncPointInterval {
+			return cerror.ErrInvalidReplicaConfig.FastGen(
+				"The SyncPointInterval:%s must be larger than %s",
+				c.SyncPointInterval.String(),
+				minSyncPointInterval.String())
 		}
 		if c.SyncPointRetention != nil &&
 			*c.SyncPointRetention < minSyncPointRetention {
-			return cerror.ErrInvalidReplicaConfig.
-				FastGenByArgs(
-					fmt.Sprintf("The SyncPointRetention:%s must be larger than %s",
-						c.SyncPointRetention.String(),
-						minSyncPointRetention.String()))
+			return cerror.ErrInvalidReplicaConfig.FastGen(
+				"The SyncPointRetention:%s must be larger than %s",
+				c.SyncPointRetention.String(),
+				minSyncPointRetention.String())
 		}
 	}
 	if util.GetOrZero(c.MemoryQuota) == uint64(0) {
@@ -356,6 +353,11 @@ func (c *ReplicaConfig) ValidateAndAdjust(sinkURI *url.URL) error { // check sin
 		if err != nil {
 			return err
 		}
+	}
+	if txnOrderMatcher != nil && util.GetOrZero(c.Scheduler.EnableTableAcrossNodes) {
+		// A table must have one dispatcher to preserve its transaction order.
+		return cerror.ErrInvalidReplicaConfig.FastGenByArgs(
+			"sink.mysql-config.txn-order-tables cannot be used with scheduler.enable-table-across-nodes = true")
 	}
 
 	if c.Integrity != nil {
@@ -382,11 +384,10 @@ func (c *ReplicaConfig) ValidateAndAdjust(sinkURI *url.URL) error { // check sin
 
 	if c.ChangefeedErrorStuckDuration != nil &&
 		*c.ChangefeedErrorStuckDuration < minChangeFeedErrorStuckDuration {
-		return cerror.ErrInvalidReplicaConfig.
-			FastGenByArgs(
-				fmt.Sprintf("The ChangefeedErrorStuckDuration:%f must be larger than %f Seconds",
-					c.ChangefeedErrorStuckDuration.Seconds(),
-					minChangeFeedErrorStuckDuration.Seconds()))
+		return cerror.ErrInvalidReplicaConfig.FastGen(
+			"The ChangefeedErrorStuckDuration:%f must be larger than %f Seconds",
+			c.ChangefeedErrorStuckDuration.Seconds(),
+			minChangeFeedErrorStuckDuration.Seconds())
 	}
 
 	// allow the batch count and batch bytes set to 0, to disable the batch mechanism
@@ -394,7 +395,7 @@ func (c *ReplicaConfig) ValidateAndAdjust(sinkURI *url.URL) error { // check sin
 		return cerror.ErrInvalidReplicaConfig.FastGenByArgs("event-collector-batch-count must be set not smaller than 0")
 	}
 	if c.EventCollectorBatchCount != nil && *c.EventCollectorBatchCount > MaxEventCollectorBatchCount {
-		return cerror.ErrInvalidReplicaConfig.FastGenByArgs(
+		return cerror.ErrInvalidReplicaConfig.FastGen(
 			"event-collector-batch-count must be set not larger than %d", MaxEventCollectorBatchCount,
 		)
 	}

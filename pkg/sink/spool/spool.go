@@ -476,7 +476,7 @@ func prepareWorkDir(workDir string) error {
 	if err := os.RemoveAll(workDir); err != nil {
 		return errors.WrapError(errors.ErrCheckDirValid, err)
 	}
-	if err := os.MkdirAll(workDir, 0o755); err != nil {
+	if err := os.MkdirAll(workDir, 0o700); err != nil {
 		return errors.WrapError(errors.ErrCheckDirValid, err)
 	}
 	return nil
@@ -826,7 +826,7 @@ func (s *Spool) rotateLocked() error {
 	// External damage to the spool directory becomes fatal here. Once spool
 	// needs a new segment and cannot create it, it can no longer promise that
 	// new pending data will stay locally readable until flush.
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o644)
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o600)
 	if err != nil {
 		return errors.WrapError(errors.ErrUnexpected, err, "open spool segment file")
 	}

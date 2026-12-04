@@ -40,6 +40,8 @@ func (w *Writer) generateActiveActiveNormalSQLs(events []*commonEvent.DMLEvent) 
 			continue
 		}
 		originTsChecker := w.newOriginTsChecker(event.TableInfo, event.GetTableID())
+		droppedRows := 0
+		var firstRowKey string
 		for {
 			row, ok := event.GetNextRow()
 			if !ok {
@@ -49,7 +51,11 @@ func (w *Writer) generateActiveActiveNormalSQLs(events []*commonEvent.DMLEvent) 
 			// In active-active replication with TiDB downstream, TiCDC assumes user-managed
 			// DMLs keep `_tidb_origin_ts` as NULL. A non-NULL value indicates the row was
 			// written by TiCDC and should be dropped to avoid replication loops.
-			if originTsChecker.shouldDropRow(&row, event.CommitTs) {
+			if originTsChecker.shouldDropRow(&row) {
+				if droppedRows == 0 {
+					firstRowKey = util.RedactKey(row.RowKey)
+				}
+				droppedRows++
 				continue
 			}
 			sql, args, rowType := buildActiveActiveUpsertSQL(
@@ -60,6 +66,16 @@ func (w *Writer) generateActiveActiveNormalSQLs(events []*commonEvent.DMLEvent) 
 			queries = append(queries, sql)
 			argsList = append(argsList, args)
 			rowTypes = append(rowTypes, rowType)
+		}
+		if droppedRows > 0 {
+			log.Info("drop rows with non null origin ts",
+				zap.String("keyspace", w.ChangefeedID.Keyspace()),
+				zap.String("changefeedID", w.ChangefeedID.Name()),
+				zap.Int("writerID", w.id),
+				zap.Int64("tableID", event.GetTableID()),
+				zap.Uint64("commitTs", event.CommitTs),
+				zap.Int("droppedRows", droppedRows),
+				zap.String("firstRowKey", firstRowKey))
 		}
 	}
 	return queries, argsList, rowTypes
@@ -118,8 +134,11 @@ func (w *Writer) generateActiveActiveBatchSQL(events []*commonEvent.DMLEvent) ([
 		// tidb_translate_softdelete_sql = off will lead to delete be a hard delete, which event will be discarded
 		// Then here we will only get insert A + insert A, which may meet error in batch optimization in buildRowChangesForUnSafeBatch
 		// So here we fallback to per-event batching
-		log.Warn("meet error when building row changes for active-active unsafe batch, "+
-			"falling back to per-event batching",
+		log.Warn("meet error when building row changes for active active unsafe batch, "+
+			"falling back to per event batching",
+			zap.String("keyspace", w.ChangefeedID.Keyspace()),
+			zap.String("changefeedID", w.ChangefeedID.Name()),
+			zap.Int("writerID", w.id),
 			zap.Error(err),
 			zap.Int("eventCount", len(events)),
 			zap.Int64("tableID", events[0].GetTableID()))
@@ -136,6 +155,8 @@ func (w *Writer) collectActiveActiveRows(event *commonEvent.DMLEvent) ([]*common
 	commitTs := make([]uint64, 0, event.Len())
 
 	originTsChecker := w.newOriginTsChecker(event.TableInfo, event.GetTableID())
+	droppedRows := 0
+	var firstRowKey string
 
 	for {
 		row, ok := event.GetNextRow()
@@ -144,12 +165,26 @@ func (w *Writer) collectActiveActiveRows(event *commonEvent.DMLEvent) ([]*common
 			break
 		}
 		// See the comment in generateActiveActiveNormalSQLs for the invariant.
-		if originTsChecker.shouldDropRow(&row, event.CommitTs) {
+		if originTsChecker.shouldDropRow(&row) {
+			if droppedRows == 0 {
+				firstRowKey = util.RedactKey(row.RowKey)
+			}
+			droppedRows++
 			continue
 		}
 		rowCopy := row
 		rows = append(rows, &rowCopy)
 		commitTs = append(commitTs, event.CommitTs)
+	}
+	if droppedRows > 0 {
+		log.Info("drop rows with non null origin ts",
+			zap.String("keyspace", w.ChangefeedID.Keyspace()),
+			zap.String("changefeedID", w.ChangefeedID.Name()),
+			zap.Int("writerID", w.id),
+			zap.Int64("tableID", event.GetTableID()),
+			zap.Uint64("commitTs", event.CommitTs),
+			zap.Int("droppedRows", droppedRows),
+			zap.String("firstRowKey", firstRowKey))
 	}
 	return rows, commitTs
 }
@@ -163,20 +198,40 @@ func (w *Writer) batchSingleTxnActiveRows(
 ) ([]string, [][]interface{}, []common.RowType) {
 	if len(rows) != len(commitTs) {
 		log.Panic("mismatched rows and commitTs for active active batch",
-			zap.Int("commitTs", len(commitTs)), zap.Int("rows", len(rows)))
+			zap.String("keyspace", w.ChangefeedID.Keyspace()),
+			zap.String("changefeedID", w.ChangefeedID.Name()),
+			zap.Int("rows", len(rows)), zap.Int("commitTs", len(commitTs)))
 	}
 	filteredRows := make([]*commonEvent.RowChange, 0, len(rows))
 	filteredCommitTs := make([]uint64, 0, len(rows))
 	originTsChecker := w.newOriginTsChecker(tableInfo, tableID)
+	droppedRows := 0
+	var firstRowKey string
+	var firstCommitTs uint64
 	for i, row := range rows {
 		if row == nil || row.Row.IsEmpty() {
 			continue
 		}
-		if originTsChecker.shouldDropRow(row, commitTs[i]) {
+		if originTsChecker.shouldDropRow(row) {
+			if droppedRows == 0 {
+				firstRowKey = util.RedactKey(row.RowKey)
+				firstCommitTs = commitTs[i]
+			}
+			droppedRows++
 			continue
 		}
 		filteredRows = append(filteredRows, row)
 		filteredCommitTs = append(filteredCommitTs, commitTs[i])
+	}
+	if droppedRows > 0 {
+		log.Info("drop rows with non null origin ts",
+			zap.String("keyspace", w.ChangefeedID.Keyspace()),
+			zap.String("changefeedID", w.ChangefeedID.Name()),
+			zap.Int("writerID", w.id),
+			zap.Int64("tableID", tableID),
+			zap.Uint64("commitTs", firstCommitTs),
+			zap.Int("droppedRows", droppedRows),
+			zap.String("firstRowKey", firstRowKey))
 	}
 	if len(filteredRows) == 0 {
 		return nil, nil, nil
@@ -189,8 +244,8 @@ func (w *Writer) batchSingleTxnActiveRows(
 //
 // Business invariant: application DMLs are expected to keep _tidb_origin_ts as NULL. The only expected
 // non-NULL values come from manual operational changes (for example, directly updating the column).
-// To make such incidents visible and to prevent replication loops, TiCDC logs the row metadata and
-// skips these rows during replication.
+// To make such incidents visible and to prevent replication loops, callers log a batch summary and
+// skip these rows during replication.
 type originTsChecker struct {
 	enabled bool
 	tableID int64
@@ -206,12 +261,16 @@ func (w *Writer) newOriginTsChecker(tableInfo *common.TableInfo, tableID int64) 
 	// Missing metadata indicates a schema mismatch and must fail fast.
 	if tableInfo == nil {
 		log.Panic("table info is nil when origin ts checker is enabled",
+			zap.String("keyspace", w.ChangefeedID.Keyspace()),
+			zap.String("changefeedID", w.ChangefeedID.Name()),
 			zap.Int64("tableID", tableID))
 		return originTsChecker{}
 	}
 	colInfo, ok := tableInfo.GetColumnInfoByName(commonEvent.OriginTsColumn)
 	if !ok {
 		log.Panic("origin ts column not found when origin ts checker is enabled",
+			zap.String("keyspace", w.ChangefeedID.Keyspace()),
+			zap.String("changefeedID", w.ChangefeedID.Name()),
 			zap.Int64("tableID", tableID),
 			zap.Int64("logicalTableID", tableInfo.TableName.TableID),
 			zap.String("column", commonEvent.OriginTsColumn))
@@ -220,6 +279,8 @@ func (w *Writer) newOriginTsChecker(tableInfo *common.TableInfo, tableID int64) 
 	offset, ok := tableInfo.GetColumnOffsetByName(commonEvent.OriginTsColumn)
 	if !ok {
 		log.Panic("origin ts column offset not found when origin ts checker is enabled",
+			zap.String("keyspace", w.ChangefeedID.Keyspace()),
+			zap.String("changefeedID", w.ChangefeedID.Name()),
 			zap.Int64("tableID", tableID),
 			zap.Int64("logicalTableID", tableInfo.TableName.TableID),
 			zap.String("column", commonEvent.OriginTsColumn))
@@ -233,22 +294,12 @@ func (w *Writer) newOriginTsChecker(tableInfo *common.TableInfo, tableID int64) 
 	}
 }
 
-func (c originTsChecker) shouldDropRow(row *commonEvent.RowChange, commitTs uint64) bool {
+func (c originTsChecker) shouldDropRow(row *commonEvent.RowChange) bool {
 	if !c.enabled || row == nil {
 		return false
 	}
 	if row.RowType == common.RowTypeDelete || row.Row.IsEmpty() || c.offset >= row.Row.Len() {
 		return false
 	}
-	originTs := common.ExtractColVal(&row.Row, c.col, c.offset)
-	if originTs == nil {
-		return false
-	}
-	log.Info("drop row with non null origin ts",
-		zap.Int64("tableID", c.tableID),
-		zap.Uint64("commitTs", commitTs),
-		zap.Uint8("rowType", uint8(row.RowType)),
-		zap.String("rowKey", util.RedactKey(row.RowKey)),
-		zap.Int("rowLen", row.Row.Len()))
-	return true
+	return common.ExtractColVal(&row.Row, c.col, c.offset) != nil
 }

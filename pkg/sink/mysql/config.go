@@ -31,6 +31,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/common"
 	"github.com/pingcap/ticdc/pkg/config"
 	"github.com/pingcap/ticdc/pkg/errors"
+	"github.com/pingcap/ticdc/pkg/ordering"
 	"github.com/pingcap/ticdc/pkg/security"
 	"github.com/pingcap/ticdc/pkg/sink/sqlmodel"
 	"github.com/pingcap/ticdc/pkg/util"
@@ -100,8 +101,9 @@ const (
 )
 
 type Config struct {
-	sinkURI     *url.URL
-	WorkerCount int
+	TxnOrderMatcher *ordering.TxnOrderMatcher `json:"-"`
+	sinkURI         *url.URL
+	WorkerCount     int
 	// workerCountSpecified indicates whether WorkerCount is explicitly set by user via sink URI or changefeed config.
 	// It is used to avoid overriding user configuration when applying downstream-specific defaults.
 	workerCountSpecified   bool
@@ -285,7 +287,6 @@ func (c *Config) Apply(
 	cfg *config.ChangefeedConfig,
 ) (err error) {
 	if sinkURI == nil {
-		log.Error("empty SinkURI")
 		return errors.ErrMySQLInvalidConfig.GenWithStack("fail to open MySQL sink, empty SinkURI")
 	}
 	c.sinkURI = sinkURI
@@ -296,6 +297,10 @@ func (c *Config) Apply(
 
 	if cfg != nil {
 		c.mergeConfig(cfg)
+		c.TxnOrderMatcher, err = ordering.NewTxnOrderMatcher(cfg.SinkConfig.GetTxnOrderTables(scheme), cfg.CaseSensitive)
+		if err != nil {
+			return err
+		}
 		c.deleteEventFilters, err = buildDeleteEventFilters(cfg)
 		if err != nil {
 			return err
@@ -303,19 +308,19 @@ func (c *Config) Apply(
 	}
 
 	query := sinkURI.Query()
-	if err = getWorkerCount(query, &c.WorkerCount, &c.workerCountSpecified); err != nil {
+	if err = getWorkerCount(changefeedID, query, &c.WorkerCount, &c.workerCountSpecified); err != nil {
 		return err
 	}
-	if err = getMaxTxnRow(query, &c.MaxTxnRow); err != nil {
+	if err = getMaxTxnRow(changefeedID, query, &c.MaxTxnRow); err != nil {
 		return err
 	}
-	if err = getMaxMultiUpdateRowCount(query, &c.MaxMultiUpdateRowCount); err != nil {
+	if err = getMaxMultiUpdateRowCount(changefeedID, query, &c.MaxMultiUpdateRowCount); err != nil {
 		return err
 	}
-	if err = getMaxMultiUpdateRowSize(query, &c.MaxMultiUpdateRowSize); err != nil {
+	if err = getMaxMultiUpdateRowSize(changefeedID, query, &c.MaxMultiUpdateRowSize); err != nil {
 		return err
 	}
-	if err = getTiDBTxnMode(query, &c.TidbTxnMode, &c.tidbTxnModeSpecified); err != nil {
+	if err = getTiDBTxnMode(changefeedID, query, &c.TidbTxnMode, &c.tidbTxnModeSpecified); err != nil {
 		return err
 	}
 	if err = c.getSSLCA(query, changefeedID, &c.TLS); err != nil {
@@ -365,12 +370,17 @@ func (c *Config) Apply(
 	// We do this is because it can cause the data to be inconsistent if the TiDBSourceID is 0
 	// in BDR Mode cluster.
 	if cfg.SinkConfig.TiDBSourceID == 0 {
-		log.Error("The TiDB source ID should never be set to 0. Please report it as a bug. The default value will be used: 1.",
+		log.Error("TiDB source ID should never be set to 0, please report it as a bug, using default value 1",
+			zap.String("keyspace", changefeedID.Keyspace()),
+			zap.String("changefeedID", changefeedID.Name()),
 			zap.Uint64("tidbSourceID", cfg.SinkConfig.TiDBSourceID))
 		c.SourceID = config.DefaultTiDBSourceID
 	} else {
 		c.SourceID = cfg.SinkConfig.TiDBSourceID
-		log.Info("TiDB source ID is set", zap.Uint64("sourceID", c.SourceID))
+		log.Info("TiDB source ID is set",
+			zap.String("keyspace", changefeedID.Keyspace()),
+			zap.String("changefeedID", changefeedID.Name()),
+			zap.Uint64("sourceID", c.SourceID))
 	}
 	return nil
 }
@@ -448,7 +458,10 @@ func closeDMLAndControlDBAfterFailure(
 func newMysqlConfigAndDB(
 	ctx context.Context, changefeedID common.ChangeFeedID, sinkURI *url.URL, config *config.ChangefeedConfig,
 ) (cfg *Config, db *sql.DB, dsnStr string, err error) {
-	log.Info("create db connection", zap.String("sinkURI", util.MaskSensitiveDataInURIForError(sinkURI.String())))
+	log.Info("create db connection",
+		zap.String("keyspace", changefeedID.Keyspace()),
+		zap.String("changefeedID", changefeedID.Name()),
+		zap.String("sinkURI", util.MaskSensitiveDataInURIForError(sinkURI.String())))
 	// create db connection
 	cfg = New()
 	err = cfg.Apply(sinkURI, changefeedID, config)
@@ -515,7 +528,10 @@ func newMysqlConfigAndDB(
 		cfg.stmtCache, err = lru.NewWithEvict(prepStmtCacheSize, func(key, value interface{}) {
 			stmt := value.(*sql.Stmt)
 			if err := stmt.Close(); err != nil {
-				log.Warn("failed to close cached prepared statement", zap.Error(err))
+				log.Warn("close cached prepared statement failed",
+					zap.String("keyspace", changefeedID.Keyspace()),
+					zap.String("changefeedID", changefeedID.Name()),
+					zap.Error(err))
 			}
 		})
 		if err != nil {
@@ -527,7 +543,7 @@ func newMysqlConfigAndDB(
 	cfg.SyncPointRetention = config.SyncPointRetention
 	cfg.MaxAllowedPacket, err = queryMaxAllowedPacket(ctx, db)
 	if err != nil {
-		log.Warn("failed to query max_allowed_packet, use default value",
+		log.Warn("query max_allowed_packet failed, use default value",
 			zap.String("keyspace", changefeedID.Keyspace()),
 			zap.String("changefeedID", changefeedID.Name()),
 			zap.Error(err))
@@ -569,25 +585,9 @@ func configureControlDBConn(db *sql.DB) {
 	})
 }
 
-// IsSinkSafeMode returns whether the sink is in safe mode.
-func IsSinkSafeMode(sinkURI *url.URL, replicaConfig *config.ReplicaConfig) (bool, error) {
-	if sinkURI == nil {
-		return false, errors.ErrMySQLInvalidConfig.GenWithStack("fail to open MySQL sink, empty SinkURI")
-	}
-
-	scheme := strings.ToLower(sinkURI.Scheme)
-	if !config.IsMySQLCompatibleScheme(scheme) {
-		return false, errors.ErrMySQLInvalidConfig.GenWithStack("can't create MySQL sink with unsupported scheme: %s", scheme)
-	}
-	query := sinkURI.Query()
-	var safeMode bool
-	if err := getSafeMode(query, &safeMode); err != nil {
-		return false, err
-	}
-	return safeMode, nil
-}
-
-func getWorkerCount(values url.Values, workerCount *int, workerCountSpecified *bool) error {
+func getWorkerCount(
+	changefeedID common.ChangeFeedID, values url.Values, workerCount *int, workerCountSpecified *bool,
+) error {
 	s := values.Get("worker-count")
 	if len(s) == 0 {
 		return nil
@@ -603,6 +603,8 @@ func getWorkerCount(values url.Values, workerCount *int, workerCountSpecified *b
 	}
 	if c > maxWorkerCount {
 		log.Warn("worker-count too large",
+			zap.String("keyspace", changefeedID.Keyspace()),
+			zap.String("changefeedID", changefeedID.Name()),
 			zap.Int("original", c), zap.Int("override", maxWorkerCount))
 		c = maxWorkerCount
 	}
@@ -612,7 +614,7 @@ func getWorkerCount(values url.Values, workerCount *int, workerCountSpecified *b
 	return nil
 }
 
-func getMaxTxnRow(values url.Values, maxTxnRow *int) error {
+func getMaxTxnRow(changefeedID common.ChangeFeedID, values url.Values, maxTxnRow *int) error {
 	s := values.Get("max-txn-row")
 	if len(s) == 0 {
 		return nil
@@ -628,6 +630,8 @@ func getMaxTxnRow(values url.Values, maxTxnRow *int) error {
 	}
 	if c > maxMaxTxnRow {
 		log.Warn("max-txn-row too large",
+			zap.String("keyspace", changefeedID.Keyspace()),
+			zap.String("changefeedID", changefeedID.Name()),
 			zap.Int("original", c), zap.Int("override", maxMaxTxnRow))
 		c = maxMaxTxnRow
 	}
@@ -635,7 +639,9 @@ func getMaxTxnRow(values url.Values, maxTxnRow *int) error {
 	return nil
 }
 
-func getMaxMultiUpdateRowCount(values url.Values, maxMultiUpdateRow *int) error {
+func getMaxMultiUpdateRowCount(
+	changefeedID common.ChangeFeedID, values url.Values, maxMultiUpdateRow *int,
+) error {
 	s := values.Get("max-multi-update-row")
 	if len(s) == 0 {
 		return nil
@@ -651,6 +657,8 @@ func getMaxMultiUpdateRowCount(values url.Values, maxMultiUpdateRow *int) error 
 	}
 	if c > maxMaxMultiUpdateRowCount {
 		log.Warn("max-multi-update-row too large",
+			zap.String("keyspace", changefeedID.Keyspace()),
+			zap.String("changefeedID", changefeedID.Name()),
 			zap.Int("original", c), zap.Int("override", maxMaxMultiUpdateRowCount))
 		c = maxMaxMultiUpdateRowCount
 	}
@@ -658,7 +666,9 @@ func getMaxMultiUpdateRowCount(values url.Values, maxMultiUpdateRow *int) error 
 	return nil
 }
 
-func getMaxMultiUpdateRowSize(values url.Values, maxMultiUpdateRowSize *int) error {
+func getMaxMultiUpdateRowSize(
+	changefeedID common.ChangeFeedID, values url.Values, maxMultiUpdateRowSize *int,
+) error {
 	s := values.Get("max-multi-update-row-size")
 	if len(s) == 0 {
 		return nil
@@ -675,6 +685,8 @@ func getMaxMultiUpdateRowSize(values url.Values, maxMultiUpdateRowSize *int) err
 	}
 	if c > maxMaxMultiUpdateRowSize {
 		log.Warn("max-multi-update-row-size too large",
+			zap.String("keyspace", changefeedID.Keyspace()),
+			zap.String("changefeedID", changefeedID.Name()),
 			zap.Int("original", c), zap.Int("override", maxMaxMultiUpdateRowSize))
 		c = maxMaxMultiUpdateRowSize
 	}
@@ -682,7 +694,9 @@ func getMaxMultiUpdateRowSize(values url.Values, maxMultiUpdateRowSize *int) err
 	return nil
 }
 
-func getTiDBTxnMode(values url.Values, mode *string, modeSpecified *bool) error {
+func getTiDBTxnMode(
+	changefeedID common.ChangeFeedID, values url.Values, mode *string, modeSpecified *bool,
+) error {
 	s := values.Get("tidb-txn-mode")
 	if len(s) == 0 {
 		return nil
@@ -692,6 +706,8 @@ func getTiDBTxnMode(values url.Values, mode *string, modeSpecified *bool) error 
 		*mode = s
 	} else {
 		log.Warn("invalid tidb-txn-mode, should be pessimistic or optimistic",
+			zap.String("keyspace", changefeedID.Keyspace()),
+			zap.String("changefeedID", changefeedID.Name()),
 			zap.String("default", defaultTiDBTxnMode))
 	}
 	return nil

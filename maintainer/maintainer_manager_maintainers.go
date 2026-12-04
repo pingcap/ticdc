@@ -28,6 +28,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/messaging"
 	"github.com/pingcap/ticdc/pkg/node"
 	"github.com/pingcap/ticdc/utils/threadpool"
+	"go.uber.org/atomic"
 	"go.uber.org/zap"
 )
 
@@ -59,6 +60,12 @@ type managerMaintainerSet struct {
 	registryMu sync.Mutex
 	// registry is the in-memory changefeedID -> maintainer mapping.
 	registry sync.Map
+
+	coordinatorID atomic.String
+}
+
+func (p *managerMaintainerSet) setCoordinatorID(id node.ID) {
+	p.coordinatorID.Store(id.String())
 }
 
 // newManagerMaintainerSet initializes the changefeed-scoped state owned by a manager.
@@ -134,7 +141,7 @@ func (m *Manager) onDispatchMaintainerRequest(
 	case messaging.TypeRemoveMaintainerRequest:
 		return m.onRemoveMaintainerRequest(msg)
 	default:
-		log.Warn("unknown message type", zap.Any("message", msg.Message))
+		log.Warn("unknown message type")
 	}
 	return nil
 }
@@ -227,6 +234,7 @@ func (p *managerMaintainerSet) handleAddMaintainer(
 	newMaintainer := func() *Maintainer {
 		maintainer := NewMaintainer(changefeedID, p.conf, info, p.nodeInfo, p.taskScheduler, req.CheckpointTs, req.IsNewChangefeed, req.KeyspaceId)
 		maintainer.managerHeartbeatCh = p.heartbeatCh
+		maintainer.coordinatorID = &p.coordinatorID
 		return maintainer
 	}
 	registeredMaintainer := p.registerMaintainerForAdd(changefeedID, requestEpoch, newMaintainer)
@@ -356,7 +364,7 @@ func (p *managerMaintainerSet) handleRemoveMaintainer(msg *messaging.TargetMessa
 		p.registryMu.Lock()
 		maintainer, ok = p.registry.Load(changefeedID)
 		if !ok {
-			maintainer = NewMaintainerForRemove(
+			removeMaintainer := NewMaintainerForRemove(
 				changefeedID,
 				p.conf,
 				p.nodeInfo,
@@ -364,7 +372,9 @@ func (p *managerMaintainerSet) handleRemoveMaintainer(msg *messaging.TargetMessa
 				req.KeyspaceId,
 				req.MaintainerEpoch,
 			)
-			p.registry.Store(changefeedID, maintainer)
+			removeMaintainer.coordinatorID = &p.coordinatorID
+			maintainer = removeMaintainer
+			p.registry.Store(changefeedID, removeMaintainer)
 		}
 		p.registryMu.Unlock()
 	}

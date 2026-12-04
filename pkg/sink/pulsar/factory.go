@@ -57,7 +57,7 @@ func NewCreatorFactory(config *config.PulsarConfig, changefeedID commonType.Chan
 	var err error
 	// ismTLSAuthentication is true if it is mTLS authentication
 	var ismTLSAuthentication bool
-	ismTLSAuthentication, option.Authentication, err = setupAuthentication(config)
+	ismTLSAuthentication, option.Authentication, err = SetupAuthentication(config)
 	if err != nil {
 		log.Error("setup pulsar authentication fail", zap.Error(err))
 		return nil, err
@@ -99,9 +99,9 @@ func NewCreatorFactory(config *config.PulsarConfig, changefeedID commonType.Chan
 	return pulsarClient, nil
 }
 
-// setupAuthentication sets up authentication for pulsar client
+// SetupAuthentication sets up authentication for pulsar client
 // returns true if authentication is tls authentication , and the authentication object
-func setupAuthentication(config *config.PulsarConfig) (bool, pulsar.Authentication, error) {
+func SetupAuthentication(config *config.PulsarConfig) (bool, pulsar.Authentication, error) {
 	if config.AuthenticationToken != nil {
 		log.Info("pulsar token authentication is set, use toke authentication")
 		return false, pulsar.NewAuthenticationToken(*config.AuthenticationToken), nil

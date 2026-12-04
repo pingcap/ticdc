@@ -49,42 +49,62 @@ func (w *Writer) SendSyncPointEvent(event *commonEvent.SyncPointEvent) error {
 	if err != nil {
 		return cerror.WrapError(cerror.ErrMySQLTxnError, errors.WithMessage(err, "sync table: begin Tx fail;"))
 	}
+	commitTs := event.GetCommitTs()
 	row := tx.QueryRow("select @@tidb_current_ts")
 	var secondaryTs string
 	err = row.Scan(&secondaryTs)
 	if err != nil {
-		log.Info("sync table: get tidb_current_ts err",
+		log.Error("get tidb_current_ts for syncpoint failed",
 			zap.String("keyspace", w.ChangefeedID.Keyspace()),
-			zap.String("changefeedID", w.ChangefeedID.Name()))
+			zap.String("changefeedID", w.ChangefeedID.Name()),
+			zap.Uint64("commitTs", commitTs),
+			zap.Error(err))
 		err2 := tx.Rollback()
 		if err2 != nil {
-			log.Error("failed to write syncpoint table", zap.Error(err))
+			log.Warn("rollback syncpoint txn failed",
+				zap.String("keyspace", w.ChangefeedID.Keyspace()),
+				zap.String("changefeedID", w.ChangefeedID.Name()),
+				zap.Uint64("commitTs", commitTs),
+				zap.Error(err2))
 		}
 		return cerror.WrapError(cerror.ErrMySQLTxnError, errors.WithMessage(err, "failed to write syncpoint table; Failed to get tidb_current_ts;"))
 	}
 
-	commitTs := event.GetCommitTs()
-
 	// insert ts map
-	query := fmt.Sprintf("insert ignore into %s.%s (ticdc_cluster_id, changefeed, primary_ts, secondary_ts) VALUES ('%s', '%s', %s, %s)",
-		filter.TiCDCSystemSchema,
-		filter.SyncPointTable,
-		config.GetGlobalServerConfig().ClusterID,
-		w.ChangefeedID.String(),
-		strconv.FormatUint(commitTs, 10),
-		secondaryTs)
+	var builder strings.Builder
+	builder.WriteString("insert ignore into ")
+	builder.WriteString(filter.TiCDCSystemSchema)
+	builder.WriteString(".")
+	builder.WriteString(filter.SyncPointTable)
+	builder.WriteString(" (ticdc_cluster_id, changefeed, primary_ts, secondary_ts) VALUES (")
+	builder.WriteString(quoteSQLStringLiteral(config.GetGlobalServerConfig().ClusterID))
+	builder.WriteString(", ")
+	builder.WriteString(quoteSQLStringLiteral(w.ChangefeedID.String()))
+	builder.WriteString(", ")
+	builder.WriteString(strconv.FormatUint(commitTs, 10))
+	builder.WriteString(", ")
+	builder.WriteString(secondaryTs)
+	builder.WriteString(")")
+	query := builder.String()
 
 	_, err = tx.Exec(query)
 	if err != nil {
-		log.Error("failed to write syncpoint table", zap.Error(err))
+		log.Error("write syncpoint table failed",
+			zap.String("keyspace", w.ChangefeedID.Keyspace()),
+			zap.String("changefeedID", w.ChangefeedID.Name()),
+			zap.Uint64("commitTs", commitTs),
+			zap.String("secondaryTs", secondaryTs),
+			zap.Error(err))
 		err2 := tx.Rollback()
 		if err2 != nil {
-			log.Error("failed to write syncpoint table", zap.Error(err2))
+			log.Warn("rollback syncpoint txn failed",
+				zap.String("keyspace", w.ChangefeedID.Keyspace()),
+				zap.String("changefeedID", w.ChangefeedID.Name()),
+				zap.Uint64("commitTs", commitTs),
+				zap.Error(err2))
 		}
 		return cerror.WrapError(cerror.ErrMySQLTxnError, errors.WithMessage(err, fmt.Sprintf("failed to write syncpoint table; Exec Failed; Query is %s", query)))
 	}
-
-	log.Info("exec syncpoint ts query", zap.String("query", query))
 
 	// set global tidb_external_ts to secondary ts
 	// TiDB supports tidb_external_ts system variable since v6.4.0.
@@ -93,11 +113,20 @@ func (w *Writer) SendSyncPointEvent(event *commonEvent.SyncPointEvent) error {
 	if err != nil {
 		if cerror.IsSyncPointIgnoreError(err) {
 			// TODO(dongmen): to confirm if we need to log this error.
-			log.Warn("set global external ts failed, ignore this error", zap.Error(err))
+			log.Warn("set global external ts failed, ignore this error",
+				zap.String("keyspace", w.ChangefeedID.Keyspace()),
+				zap.String("changefeedID", w.ChangefeedID.Name()),
+				zap.Uint64("commitTs", commitTs),
+				zap.String("secondaryTs", secondaryTs),
+				zap.Error(err))
 		} else {
 			err2 := tx.Rollback()
 			if err2 != nil {
-				log.Error("failed to write syncpoint table", zap.Error(err2))
+				log.Warn("rollback syncpoint txn failed",
+					zap.String("keyspace", w.ChangefeedID.Keyspace()),
+					zap.String("changefeedID", w.ChangefeedID.Name()),
+					zap.Uint64("commitTs", commitTs),
+					zap.Error(err2))
 			}
 			return cerror.WrapError(cerror.ErrMySQLTxnError, errors.WithMessage(err, fmt.Sprintf("failed to write syncpoint table; Exec Failed; Query is %s", query)))
 		}
@@ -105,16 +134,16 @@ func (w *Writer) SendSyncPointEvent(event *commonEvent.SyncPointEvent) error {
 
 	// clean stale ts map in downstream
 	if time.Since(w.lastCleanSyncPointTime) >= w.cfg.SyncPointRetention {
-		var builder strings.Builder
+		builder.Reset()
 		builder.WriteString("DELETE IGNORE FROM ")
 		builder.WriteString(filter.TiCDCSystemSchema)
 		builder.WriteString(".")
 		builder.WriteString(filter.SyncPointTable)
-		builder.WriteString(" WHERE ticdc_cluster_id = '")
-		builder.WriteString(config.GetGlobalServerConfig().ClusterID)
-		builder.WriteString("' and changefeed = '")
-		builder.WriteString(w.ChangefeedID.String())
-		builder.WriteString("' and created_at < (NOW() - INTERVAL ")
+		builder.WriteString(" WHERE ticdc_cluster_id = ")
+		builder.WriteString(quoteSQLStringLiteral(config.GetGlobalServerConfig().ClusterID))
+		builder.WriteString(" and changefeed = ")
+		builder.WriteString(quoteSQLStringLiteral(w.ChangefeedID.String()))
+		builder.WriteString(" and created_at < (NOW() - INTERVAL ")
 		fmt.Fprintf(&builder, "%.2f", w.cfg.SyncPointRetention.Seconds())
 		builder.WriteString(" SECOND)")
 		query := builder.String()
@@ -123,7 +152,12 @@ func (w *Writer) SendSyncPointEvent(event *commonEvent.SyncPointEvent) error {
 		if err != nil {
 			// It is ok to ignore the error, since it will not affect the correctness of the system,
 			// and no any business logic depends on this behavior, so we just log the error.
-			log.Error("failed to clean syncpoint table", zap.Error(cerror.WrapError(cerror.ErrMySQLTxnError, err)), zap.Any("query", query))
+			log.Error("clean syncpoint table failed",
+				zap.String("keyspace", w.ChangefeedID.Keyspace()),
+				zap.String("changefeedID", w.ChangefeedID.Name()),
+				zap.Uint64("commitTs", commitTs),
+				zap.Error(err),
+				zap.String("sql", query))
 		} else {
 			w.lastCleanSyncPointTime = time.Now()
 		}

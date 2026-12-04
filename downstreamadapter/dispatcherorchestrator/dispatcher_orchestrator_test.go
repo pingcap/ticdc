@@ -81,6 +81,20 @@ func TestOrchestratorShard_CloseWaitsForRunningHandler(t *testing.T) {
 	}
 }
 
+func TestValidateChangefeedIdentity(t *testing.T) {
+	t.Parallel()
+
+	require.NoError(t, validateChangefeedIdentity(
+		common.NewChangeFeedIDWithName("cf-1", "tenant_a").ToPB()))
+	for _, changefeedID := range []*heartbeatpb.ChangefeedID{
+		nil,
+		{Name: "bad'name", Keyspace: "default"},
+		{Name: "valid-name", Keyspace: "bad'keyspace"},
+	} {
+		require.Error(t, validateChangefeedIdentity(changefeedID))
+	}
+}
+
 func TestOrchestratorShard_RunIsIdempotent(t *testing.T) {
 	t.Parallel()
 
@@ -472,6 +486,37 @@ func TestGetPendingMessageKey_SupportedTypes(t *testing.T) {
 	key, ok = getPendingMessageKey(closeReq)
 	require.True(t, ok)
 	require.Equal(t, pendingMessageKey{changefeedID: cfID, msgType: messaging.TypeMaintainerCloseRequest}, key)
+}
+
+func TestRecvMaintainerRequestRejectsMissingChangefeedID(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		request messaging.IOTypeT
+	}{
+		{name: "bootstrap", request: &heartbeatpb.MaintainerBootstrapRequest{}},
+		{name: "post bootstrap", request: &heartbeatpb.MaintainerPostBootstrapRequest{}},
+		{name: "close", request: &heartbeatpb.MaintainerCloseRequest{}},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			orchestrator := newTestDispatcherOrchestrator()
+			msg := messaging.NewSingleTargetMessage(
+				node.ID("to"),
+				messaging.DispatcherManagerManagerTopic,
+				tc.request,
+			)
+
+			_, ok := getPendingMessageKey(msg)
+			require.False(t, ok)
+			require.NoError(t, orchestrator.RecvMaintainerRequest(t.Context(), msg))
+			for _, shard := range orchestrator.shards {
+				require.Empty(t, shard.queue.pending)
+			}
+		})
+	}
 }
 
 func TestDispatcherOrchestratorLocalFenceDropsNewMessages(t *testing.T) {
@@ -1197,6 +1242,43 @@ func TestHandleBootstrapRequestRejectsClosedOlderMaintainerEpoch(t *testing.T) {
 		MaintainerEpoch: 1,
 	})
 	require.NoError(t, err)
+	require.Empty(t, orchestrator.dispatcherManagers)
+}
+
+func TestHandleBootstrapRequestRejectsMalformedConfig(t *testing.T) {
+	cfID := common.NewChangeFeedIDWithName("cf", "default")
+	orchestrator := &DispatcherOrchestrator{
+		mc:                     messaging.NewMockMessageCenter(),
+		dispatcherManagers:     make(map[common.ChangeFeedID]*dispatchermanager.DispatcherManager),
+		closedMaintainerEpochs: make(map[common.ChangeFeedID]uint64),
+	}
+
+	err := orchestrator.handleBootstrapRequest(node.ID("maintainer"), &heartbeatpb.MaintainerBootstrapRequest{
+		ChangefeedID: cfID.ToPB(),
+		Config:       []byte("invalid config"),
+	})
+	require.Error(t, err)
+	require.ErrorIs(t, err, errors.ErrDecodeFailed)
+	require.Empty(t, orchestrator.dispatcherManagers)
+}
+
+func TestHandleBootstrapRequestRejectsMismatchedConfigIdentity(t *testing.T) {
+	cfID := common.NewChangeFeedIDWithName("cf", "default")
+	otherID := common.NewChangeFeedIDWithName("other", "default")
+	configBytes, err := json.Marshal(newBootstrapResponseTestChangefeedConfig(otherID))
+	require.NoError(t, err)
+	orchestrator := &DispatcherOrchestrator{
+		mc:                     messaging.NewMockMessageCenter(),
+		dispatcherManagers:     make(map[common.ChangeFeedID]*dispatchermanager.DispatcherManager),
+		closedMaintainerEpochs: make(map[common.ChangeFeedID]uint64),
+	}
+
+	err = orchestrator.handleBootstrapRequest(node.ID("maintainer"), &heartbeatpb.MaintainerBootstrapRequest{
+		ChangefeedID: cfID.ToPB(),
+		Config:       configBytes,
+	})
+	require.Error(t, err)
+	require.ErrorIs(t, err, errors.ErrDecodeFailed)
 	require.Empty(t, orchestrator.dispatcherManagers)
 }
 

@@ -15,6 +15,7 @@
 package mysql
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"testing"
@@ -24,6 +25,7 @@ import (
 	"github.com/go-sql-driver/mysql"
 	"github.com/pingcap/ticdc/pkg/common"
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
+	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/stretchr/testify/require"
 )
@@ -84,8 +86,6 @@ func TestFlushDDLEventCreateTables(t *testing.T) {
 			mock.ExpectCommit()
 
 			for i, queryErrors := range tc.queryErrors {
-				mock.ExpectQuery("BEGIN; SET @ticdc_ts := TIDB_PARSE_TSO(@@tidb_current_ts); ROLLBACK; SELECT @ticdc_ts; SET @ticdc_ts=NULL;").
-					WillReturnRows(sqlmock.NewRows([]string{"@ticdc_ts"}))
 				for _, queryError := range queryErrors {
 					mock.ExpectBegin()
 					mock.ExpectExec("USE `test`;").WillReturnResult(sqlmock.NewResult(0, 0))
@@ -125,8 +125,6 @@ func TestFlushDDLEventCreateTables(t *testing.T) {
 			mock.ExpectExec(fmt.Sprintf(ddlTsQuery, 0, 0, 0, 0)).WillReturnResult(sqlmock.NewResult(1, 4))
 			mock.ExpectCommit()
 			for i, query := range queries {
-				mock.ExpectQuery("BEGIN; SET @ticdc_ts := TIDB_PARSE_TSO(@@tidb_current_ts); ROLLBACK; SELECT @ticdc_ts; SET @ticdc_ts=NULL;").
-					WillReturnRows(sqlmock.NewRows([]string{"@ticdc_ts"}))
 				mock.ExpectBegin()
 				mock.ExpectExec("USE `test`;").WillReturnResult(sqlmock.NewResult(0, 0))
 				mock.ExpectExec("SET TIMESTAMP = DEFAULT").WillReturnResult(sqlmock.NewResult(0, 0))
@@ -188,13 +186,192 @@ func TestFlushDDLEventPreservesRenameTables(t *testing.T) {
 		SchemaName: "test",
 		Query:      "RENAME TABLE `t1` TO `t2`, `t3` TO `t4`;",
 	}
-	mock.ExpectQuery("BEGIN; SET @ticdc_ts := TIDB_PARSE_TSO(@@tidb_current_ts); ROLLBACK; SELECT @ticdc_ts; SET @ticdc_ts=NULL;").
-		WillReturnRows(sqlmock.NewRows([]string{"@ticdc_ts"}))
 	mock.ExpectBegin()
 	mock.ExpectExec("USE `test`;").WillReturnResult(sqlmock.NewResult(0, 0))
-	expectDDLExec(mock, event, writer.cfg.Timezone)
+	mock.ExpectExec("SET TIMESTAMP = DEFAULT").WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectExec("RENAME TABLE `t1` TO `t2`, `t3` TO `t4`").WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectCommit()
 
 	require.NoError(t, writer.FlushDDLEvent(event))
 	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestExecDDLRebuildsRenameTablesAtomic(t *testing.T) {
+	writer, db, mock := newTestMysqlWriter(t)
+	defer db.Close()
+	writer.cfg.EnableDDLTs = false
+
+	event := &commonEvent.DDLEvent{
+		Type:       byte(model.ActionRenameTables),
+		SchemaName: "test",
+		Query:      "RENAME TABLE `test`.`t1` TO `test`.`t2`;RENAME TABLE `test`.`t3` TO `test`.`t4`;",
+	}
+
+	mock.ExpectBegin()
+	mock.ExpectExec("USE `test`;").WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectExec("SET TIMESTAMP = DEFAULT").WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectExec("RENAME TABLE `test`.`t1` TO `test`.`t2`, `test`.`t3` TO `test`.`t4`").WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectCommit()
+
+	require.NoError(t, writer.FlushDDLEvent(event))
+	require.NoError(t, mock.ExpectationsWereMet())
+
+	// The event.Query stay untouched.
+	require.Equal(t, event.Query, "RENAME TABLE `test`.`t1` TO `test`.`t2`;RENAME TABLE `test`.`t3` TO `test`.`t4`;")
+}
+
+func TestFlushDDLEventSkipsBlankRenameTablesQuery(t *testing.T) {
+	writer, db, mock := newTestMysqlWriter(t)
+	defer db.Close()
+	writer.cfg.EnableDDLTs = false
+	event := &commonEvent.DDLEvent{
+		Type:       byte(model.ActionRenameTables),
+		SchemaName: "test",
+		Query:      "",
+	}
+
+	// The event is skipped before opening a transaction, so no downstream SQL
+	// or transaction lifecycle is expected.
+	require.NoError(t, writer.FlushDDLEvent(event))
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestWaitDDLDoneUsesExecutedRenameTablesQuery(t *testing.T) {
+	writer, db, mock := newTestMysqlWriterForTiDB(t)
+	defer db.Close()
+	writer.ddlPollInterval = time.Millisecond
+
+	event := &commonEvent.DDLEvent{
+		Type:  byte(model.ActionRenameTables),
+		Query: "RENAME TABLE `test`.`t1` TO `test`.`t2`;RENAME TABLE `test`.`t3` TO `test`.`t4`;",
+	}
+	executedQuery := "RENAME TABLE `test`.`t1` TO `test`.`t2`, `test`.`t3` TO `test`.`t4`"
+	createTime := "2026-11-24 12:00:00.000000"
+	mock.ExpectQuery(checkRunningSQL).
+		WithArgs(createTime, executedQuery).
+		WillReturnRows(sqlmock.NewRows([]string{"QUERY", "STATE", "JOB_ID", "JOB_TYPE", "SCHEMA_STATE"}).
+			AddRow(executedQuery, "synced", "1", "rename tables", "public"))
+
+	require.NoError(t, writer.waitDDLDone(context.Background(), event, createTime))
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestExecDDLWaitBlockingDDLDone(t *testing.T) {
+	const (
+		ddlQuery   = "ALTER TABLE `test`.`t` MODIFY COLUMN `col` DECIMAL(30,10);"
+		createTime = "2026-10-27 16:47:22.856000"
+	)
+
+	newModifyColumnEvent := func() *commonEvent.DDLEvent {
+		return &commonEvent.DDLEvent{
+			Type:       byte(model.ActionModifyColumn),
+			SchemaName: "test",
+			Query:      ddlQuery,
+		}
+	}
+
+	t.Run("waits until synced", func(t *testing.T) {
+		writer, db, mock := newTestMysqlWriterForTiDB(t)
+		defer db.Close()
+		writer.cfg.EnableDDLTs = false
+		writer.ddlPollInterval = time.Millisecond
+
+		mock.ExpectQuery("BEGIN; SET @ticdc_ts := TIDB_PARSE_TSO(@@tidb_current_ts); ROLLBACK; SELECT @ticdc_ts; SET @ticdc_ts=NULL;").
+			WillReturnRows(sqlmock.NewRows([]string{"@ticdc_ts"}).AddRow(createTime))
+		mock.ExpectBegin()
+		mock.ExpectExec("USE `test`;").WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectExec("SET TIMESTAMP = DEFAULT").WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectExec(ddlQuery).WillReturnError(mysql.ErrInvalidConn)
+		mock.ExpectRollback()
+
+		for _, state := range []string{"queueing", "running", "synced"} {
+			mock.ExpectQuery(checkRunningSQL).WithArgs(createTime, ddlQuery).
+				WillReturnRows(sqlmock.NewRows([]string{"QUERY", "STATE", "JOB_ID", "JOB_TYPE", "SCHEMA_STATE"}).
+					AddRow(ddlQuery, state, "1", "modify column", "write reorganization"))
+		}
+
+		require.NoError(t, writer.execDDLWithMaxRetries(newModifyColumnEvent()))
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("fails when cancelled", func(t *testing.T) {
+		writer, db, mock := newTestMysqlWriterForTiDB(t)
+		defer db.Close()
+		writer.cfg.EnableDDLTs = false
+		writer.ddlPollInterval = time.Millisecond
+
+		mock.ExpectQuery("BEGIN; SET @ticdc_ts := TIDB_PARSE_TSO(@@tidb_current_ts); ROLLBACK; SELECT @ticdc_ts; SET @ticdc_ts=NULL;").
+			WillReturnRows(sqlmock.NewRows([]string{"@ticdc_ts"}).AddRow(createTime))
+		mock.ExpectBegin()
+		mock.ExpectExec("USE `test`;").WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectExec("SET TIMESTAMP = DEFAULT").WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectExec(ddlQuery).WillReturnError(mysql.ErrInvalidConn)
+		mock.ExpectRollback()
+		mock.ExpectQuery(checkRunningSQL).WithArgs(createTime, ddlQuery).
+			WillReturnRows(sqlmock.NewRows([]string{"QUERY", "STATE", "JOB_ID", "JOB_TYPE", "SCHEMA_STATE"}).
+				AddRow(ddlQuery, "cancelled", "1", "modify column", "none"))
+
+		err := writer.execDDLWithMaxRetries(newModifyColumnEvent())
+		require.True(t, errors.ErrExecDDLFailed.Equal(err))
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+}
+
+func TestSkipExecutedExchangePartitionDDL(t *testing.T) {
+	const (
+		ddlQuery   = "ALTER TABLE `t3` EXCHANGE PARTITION `p0` WITH TABLE `t4` WITHOUT VALIDATION"
+		ddlTsQuery = "SELECT * FROM tidb_cdc.ddl_ts_v1 WHERE (ticdc_cluster_id, changefeed, table_id, ddl_ts, finished) IN (('default', 'test/test', 10, 200, 1))"
+	)
+
+	newExchangeEvent := func() *commonEvent.DDLEvent {
+		return &commonEvent.DDLEvent{
+			Type:       byte(model.ActionExchangeTablePartition),
+			SchemaName: "test",
+			FinishedTs: 200,
+			Query:      ddlQuery,
+			BlockedTables: &commonEvent.InfluencedTables{
+				InfluenceType: commonEvent.InfluenceTypeNormal,
+				TableIDs:      []int64{10},
+			},
+		}
+	}
+
+	t.Run("already executed", func(t *testing.T) {
+		writer, db, mock := newTestMysqlWriter(t)
+		defer db.Close()
+		writer.cfg.EnableDDLTs = true
+
+		mock.ExpectQuery(ddlTsQuery).
+			WillReturnRows(sqlmock.NewRows([]string{"table_id"}).AddRow(10))
+
+		require.NoError(t, writer.execDDL(newExchangeEvent()))
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("not executed yet", func(t *testing.T) {
+		writer, db, mock := newTestMysqlWriter(t)
+		defer db.Close()
+		writer.cfg.EnableDDLTs = true
+
+		mock.ExpectQuery(ddlTsQuery).
+			WillReturnRows(sqlmock.NewRows([]string{"table_id"}))
+		mock.ExpectBegin()
+		mock.ExpectExec("USE `test`;").WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectExec("SET TIMESTAMP = DEFAULT").WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectExec(ddlQuery).WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectCommit()
+
+		require.NoError(t, writer.execDDL(newExchangeEvent()))
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+}
+
+func TestFormatQuery(t *testing.T) {
+	rewritten, err := formatQuery("CREATE TABLE t (id INT PRIMARY KEY, v VECTOR(3) COMMENT 'vec')")
+	require.NoError(t, err)
+	require.Contains(t, rewritten, "LONGTEXT")
+	require.NotContains(t, rewritten, "VECTOR")
+
+	_, err = formatQuery("CREATE TABLE (invalid")
+	require.Error(t, err)
 }

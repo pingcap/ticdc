@@ -56,7 +56,7 @@ function run() {
 
 	check_sync_diff $WORK_DIR $CUR/conf/diff_config.toml
 
-	check_logs_contains $WORK_DIR "Meet Duplicate Entry Error, retry the dmls in safemode"
+	check_logs_contains $WORK_DIR "meet duplicate entry error, retry the dmls in safemode"
 
 	cleanup_process $CDC_BINARY
 }

@@ -17,11 +17,10 @@ import (
 	"fmt"
 	"strconv"
 
-	"github.com/pingcap/ticdc/cmd/util"
+	"github.com/pingcap/ticdc/pkg/applier/message"
 	commonType "github.com/pingcap/ticdc/pkg/common"
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/errors"
-	codeccommon "github.com/pingcap/ticdc/pkg/sink/codec/common"
 )
 
 func isNonEmptyUniqueOrHandleCol(col commonEvent.RedoColumnValue) bool {
@@ -113,22 +112,26 @@ func splitUpdateEvent(
 	deleteEvent := &commonEvent.RedoDMLEvent{
 		PreColumns: updateEvent.PreColumns,
 		Row: &commonEvent.DMLEventInRedoLog{
-			StartTs:      updateEvent.Row.StartTs,
-			CommitTs:     updateEvent.Row.CommitTs,
-			Table:        updateEvent.Row.Table,
-			PreColumns:   updateEvent.Row.PreColumns,
-			IndexColumns: updateEvent.Row.IndexColumns,
+			StartTs:            updateEvent.Row.StartTs,
+			CommitTs:           updateEvent.Row.CommitTs,
+			Table:              updateEvent.Row.Table,
+			SourceTable:        updateEvent.Row.SourceTable,
+			PreColumns:         updateEvent.Row.PreColumns,
+			IndexColumns:       updateEvent.Row.IndexColumns,
+			IndexColumnLengths: updateEvent.Row.IndexColumnLengths,
 		},
 	}
 
 	insertEvent := &commonEvent.RedoDMLEvent{
 		Columns: updateEvent.Columns,
 		Row: &commonEvent.DMLEventInRedoLog{
-			StartTs:      updateEvent.Row.StartTs,
-			CommitTs:     updateEvent.Row.CommitTs,
-			Table:        updateEvent.Row.Table,
-			Columns:      updateEvent.Row.Columns,
-			IndexColumns: updateEvent.Row.IndexColumns,
+			StartTs:            updateEvent.Row.StartTs,
+			CommitTs:           updateEvent.Row.CommitTs,
+			Table:              updateEvent.Row.Table,
+			SourceTable:        updateEvent.Row.SourceTable,
+			Columns:            updateEvent.Row.Columns,
+			IndexColumns:       updateEvent.Row.IndexColumns,
+			IndexColumnLengths: updateEvent.Row.IndexColumnLengths,
 		},
 	}
 
@@ -137,8 +140,8 @@ func splitUpdateEvent(
 
 // Share one restorer across all redo rows so the spill backlog does not retain
 // a decoder closure or a materialized DML event for each row.
-var redoDMLMessageRestorer = codeccommon.NewDMLMessageRestorer(func(data []byte) ([]*codeccommon.DMLMessage, error) {
-	_, value, err := util.UnmarshalDMLMessageData(data)
+var redoDMLMessageRestorer = message.NewDMLMessageRestorer(func(data []byte) ([]*message.DMLMessage, error) {
+	_, value, err := message.UnmarshalDMLMessageData(data)
 	if err != nil {
 		return nil, err
 	}
@@ -146,18 +149,23 @@ var redoDMLMessageRestorer = codeccommon.NewDMLMessageRestorer(func(data []byte)
 	if _, err := row.UnmarshalMsg(value); err != nil {
 		return nil, errors.WrapError(errors.ErrUnmarshalFailed, err)
 	}
-	return []*codeccommon.DMLMessage{newRedoDMLMessage(row)}, nil
+	return []*message.DMLMessage{newRedoDMLMessage(row)}, nil
 })
 
-func newRedoDMLMessage(row *commonEvent.RedoDMLEvent) *codeccommon.DMLMessage {
-	rowType := commonType.RowTypeInsert
-	if row.IsDelete() {
-		rowType = commonType.RowTypeDelete
-	} else if row.IsUpdate() {
-		rowType = commonType.RowTypeUpdate
-	}
-	return codeccommon.NewDMLMessage(row.Row.Table.TableID, row.Row.Table.Schema,
-		row.Row.Table.Table, row.Row.CommitTs, rowType, row.ToDMLEvent)
+func newRedoDMLMessage(row *commonEvent.RedoDMLEvent) *message.DMLMessage {
+	return message.NewDMLMessage(row.Row.Table.TableID, row.Row.Table.Schema,
+		row.Row.Table.Table, row.Row.CommitTs, func() *commonEvent.DMLEvent {
+			event := row.ToDMLEvent()
+			if source := row.Row.SourceTable; source != nil &&
+				(source.Schema != row.Row.Table.Schema || source.Table != row.Row.Table.Table) {
+				// Match ordering rules against the source while writing the recorded target.
+				info := event.TableInfo.CloneWithRouting(row.Row.Table.Schema, row.Row.Table.Table)
+				info.TableName.Schema, info.TableName.Table = source.Schema, source.Table
+				info.TableName.IsPartition = source.IsPartition
+				event.TableInfo = info
+			}
+			return event
+		})
 }
 
 type ddlTs struct {

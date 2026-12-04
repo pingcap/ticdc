@@ -24,9 +24,9 @@ import (
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/phayes/freeport"
-	"github.com/pingcap/ticdc/cmd/util"
 	dmysql "github.com/pingcap/ticdc/downstreamadapter/sink/mysql"
 	"github.com/pingcap/ticdc/downstreamadapter/sink/statistics"
+	"github.com/pingcap/ticdc/pkg/applier/message"
 	"github.com/pingcap/ticdc/pkg/common"
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/config"
@@ -113,6 +113,34 @@ func newFlag(flag uint) uint64 {
 	return uint64(result)
 }
 
+func TestSplitUpdatePreservesIndexPrefixLength(t *testing.T) {
+	update := &commonEvent.RedoDMLEvent{
+		Row: &commonEvent.DMLEventInRedoLog{
+			Table:              &common.TableName{Schema: "test", Table: "t", TableID: 42},
+			SourceTable:        &common.TableName{Schema: "app", Table: "t", TableID: 42},
+			Columns:            []*commonEvent.RedoColumn{{Name: "id", Type: pmysql.TypeVarchar}},
+			PreColumns:         []*commonEvent.RedoColumn{{Name: "id", Type: pmysql.TypeVarchar}},
+			IndexColumns:       [][]int{{0}},
+			IndexColumnLengths: [][]int{{4}},
+		},
+		Columns:    []commonEvent.RedoColumnValue{{Value: []byte("same-b"), Flag: newFlag(pmysql.PriKeyFlag)}},
+		PreColumns: []commonEvent.RedoColumnValue{{Value: []byte("same-a"), Flag: newFlag(pmysql.PriKeyFlag)}},
+	}
+	deleted, inserted, err := splitUpdateEvent(update)
+	require.NoError(t, err)
+	for _, row := range []*commonEvent.RedoDMLEvent{deleted, inserted} {
+		data, err := row.MarshalMsg(nil)
+		require.NoError(t, err)
+		var decoded commonEvent.RedoDMLEvent
+		_, err = decoded.UnmarshalMsg(data)
+		require.NoError(t, err)
+		require.Equal(t, update.Row.SourceTable, decoded.Row.SourceTable)
+		event := decoded.ToDMLEvent()
+		require.Equal(t, 4, event.TableInfo.GetIndices()[0].Columns[0].Length)
+		event.PostFlush()
+	}
+}
+
 func TestApplyRowSpill(t *testing.T) {
 	ap := NewRedoApplier(&RedoApplierConfig{})
 	ap.needRecoveryInfo = false
@@ -148,12 +176,12 @@ func TestApplyRowSpill(t *testing.T) {
 	rows[0].Columns[0].Value = int64(99)
 
 	group := ap.eventsGroup[42]
-	limit := util.ResolveLimit{MaxMessages: 1, MaxBytes: 1}
+	limit := message.ResolveLimit{MaxMessages: 1, MaxBytes: 1}
 	batch, hasMore, err := group.PrepareResolve(120, limit)
 	require.NoError(t, err)
 	require.True(t, hasMore)
 	require.Len(t, batch.Messages, 1)
-	events := util.DMLMessagesToEvents(batch.Messages)
+	events := message.DMLMessagesToEvents(batch.Messages)
 	require.Len(t, events, 1)
 	row, ok := events[0].GetNextRow()
 	require.True(t, ok)
@@ -166,7 +194,7 @@ func TestApplyRowSpill(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, hasMore)
 	require.Len(t, batch.Messages, 2, "one transaction must remain intact despite batch limits")
-	events = util.DMLMessagesToEvents(batch.Messages)
+	events = message.DMLMessagesToEvents(batch.Messages)
 	require.Len(t, events, 1)
 	require.Equal(t, uint64(120), events[0].CommitTs)
 	require.Equal(t, uint64(115), events[0].StartTs)
@@ -286,8 +314,6 @@ func TestApplyReplicationKeyLossRecovery(t *testing.T) {
 					AddRow(tableID, 120, completed, false))
 			}
 			if !completed {
-				mock.ExpectQuery("BEGIN; SET @ticdc_ts := TIDB_PARSE_TSO(@@tidb_current_ts); ROLLBACK; SELECT @ticdc_ts; SET @ticdc_ts=NULL;").
-					WillReturnRows(sqlmock.NewRows([]string{"ts"}).AddRow("2026-01-01 00:00:00"))
 				mock.ExpectBegin()
 				mock.ExpectExec("USE `test`;").WillReturnResult(sqlmock.NewResult(0, 0))
 				mock.ExpectExec("SET TIMESTAMP = DEFAULT").WillReturnResult(sqlmock.NewResult(0, 0))

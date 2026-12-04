@@ -14,12 +14,11 @@
 package mysql
 
 import (
-	"github.com/pingcap/log"
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
+	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
-	"go.uber.org/zap"
 )
 
 type visiter struct{}
@@ -45,17 +44,17 @@ func (f *visiter) Leave(n ast.Node) (node ast.Node, ok bool) {
 	return n, true
 }
 
-func formatQuery(sql string) string {
+func formatQuery(sql string) (string, error) {
 	p := parser.New()
 	stmt, err := p.ParseOneStmt(sql, "", "")
 	if err != nil {
-		log.Error("format query parse one stmt failed", zap.Error(err))
+		return "", errors.Trace(err)
 	}
 	stmt.Accept(&visiter{})
 
 	query, err := commonEvent.Restore(stmt)
 	if err != nil {
-		log.Error("format query restore failed", zap.Error(err))
+		return "", errors.Trace(err)
 	}
-	return query
+	return query, nil
 }

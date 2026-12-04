@@ -42,7 +42,7 @@ mysql_groups=(
 	# G04
 	'ci_collation_compatibility resourcecontrol fail_over_ddl_E changefeed_create_paused'
 	# G05
-	'vector simple partition_table fail_over_ddl_F conflict_key_generated_column wide_table'
+	'vector simple partition_table fail_over_ddl_F conflict_key_generated_column mysql_conflict_keys wide_table'
 	# G06
 	'http_api http_api_compatibility http_api_tls_old_arch fail_over_ddl_G synced_status same_upstream_downstream'
 	# G07
@@ -54,7 +54,7 @@ mysql_groups=(
 	# G10
 	'overwrite_resume_with_syncpoint restart_changefeed changefeed_error bdr_mode fail_over_ddl_K split_table_check'
 	# G11
-	'pause_changefeed_with_long_time_ddl kill_owner_with_ddl multi_tables_ddl ddl_attributes multi_cdc_cluster fail_over_ddl_L'
+	'pause_changefeed_with_long_time_ddl kill_owner_with_ddl multi_tables_ddl ddl_attributes multi_cdc_cluster fail_over_ddl_L rename_atomic'
 	# G12
 	# ds_memory_control
 	'update_changefeed_check_config row_format tiflash multi_rocks fail_over_ddl_M correctness_for_shared_column_schema partial_index'

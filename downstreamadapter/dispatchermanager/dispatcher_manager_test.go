@@ -33,6 +33,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/filter"
 	"github.com/pingcap/ticdc/pkg/messaging"
 	"github.com/pingcap/ticdc/pkg/node"
+	"github.com/pingcap/ticdc/pkg/ordering"
 	"github.com/pingcap/ticdc/pkg/pdutil"
 	"github.com/pingcap/ticdc/pkg/routing"
 	"github.com/pingcap/ticdc/pkg/util"
@@ -203,6 +204,7 @@ func (s *bootstrapSchemaStoreForTest) GetAllPhysicalTables(
 	keyspaceMeta common.KeyspaceMeta,
 	snapTs uint64,
 	filter filter.Filter,
+	txnOrderMatcher *ordering.TxnOrderMatcher,
 ) ([]event.Table, error) {
 	return nil, nil
 }
@@ -250,6 +252,7 @@ func (s *bootstrapSchemaStoreForTest) FetchTableDDLEvents(
 	dispatcherID common.DispatcherID,
 	tableID int64,
 	tableFilter filter.Filter,
+	txnOrderMatcher *ordering.TxnOrderMatcher,
 	start uint64,
 	end uint64,
 ) ([]event.DDLEvent, error) {
@@ -260,6 +263,7 @@ func (s *bootstrapSchemaStoreForTest) FetchTableTriggerDDLEvents(
 	keyspaceMeta common.KeyspaceMeta,
 	dispatcherID common.DispatcherID,
 	tableFilter filter.Filter,
+	txnOrderMatcher *ordering.TxnOrderMatcher,
 	start uint64,
 	limit int,
 ) ([]event.DDLEvent, uint64, error) {
@@ -692,32 +696,12 @@ func TestCheckpointTsMessageHandlerSkipsWriteAfterLocalFence(t *testing.T) {
 	heartbeatCollector.isClosed.Store(true)
 	appcontext.SetService(appcontext.HeartbeatCollector, heartbeatCollector)
 
-	handlerStarted := make(chan struct{})
-	proceed := make(chan struct{})
-	handlerDone := make(chan struct{})
-	go func() {
-		close(handlerStarted)
-		<-proceed
-		handler := &CheckpointTsMessageHandler{}
-		handler.Handle(manager, NewCheckpointTsMessage(&heartbeatpb.CheckpointTsMessage{
-			ChangefeedID: manager.changefeedID.ToPB(),
-			CheckpointTs: 100,
-		}))
-		close(handlerDone)
-	}()
-
-	select {
-	case <-handlerStarted:
-	case <-time.After(time.Second):
-		require.FailNow(t, "handler goroutine should start")
-	}
 	manager.LocalFence()
-	close(proceed)
-	select {
-	case <-handlerDone:
-	case <-time.After(time.Second):
-		require.FailNow(t, "handler should return without writing checkpoint ts")
-	}
+	handler := &CheckpointTsMessageHandler{}
+	handler.Handle(manager, NewCheckpointTsMessage(manager.GetMaintainerID(), &heartbeatpb.CheckpointTsMessage{
+		ChangefeedID: manager.changefeedID.ToPB(),
+		CheckpointTs: 100,
+	}))
 }
 
 func TestLocalFenceWithRedoEnabledBeforeRedoSinkInitialized(t *testing.T) {

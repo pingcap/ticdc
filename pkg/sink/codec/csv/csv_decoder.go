@@ -35,7 +35,6 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/charset"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/types"
-	"github.com/pingcap/tidb/pkg/util/chunk"
 	"go.uber.org/zap"
 )
 
@@ -214,34 +213,17 @@ func (b *decoder) NextResolvedEvent() uint64 {
 	return 0
 }
 
-// NextDMLMessage implements the Decoder interface.
-func (b *decoder) NextDMLMessage() *common.DMLMessage {
+// NextDMLEvent implements the Decoder interface.
+func (b *decoder) NextDMLEvent() *commonEvent.DMLEvent {
 	if b.closed {
 		log.Panic("batch decoder is closed, cannot fetch the next DML event")
 	}
 
-	msg := *b.msg
-	msg.columns = append([]any(nil), b.msg.columns...)
-	msg.preColumns = append([]any(nil), b.msg.preColumns...)
-
-	rowType := commonType.RowTypeInsert
-	if msg.opType == operationDelete {
-		rowType = commonType.RowTypeDelete
+	e, err := csvMsg2RowChangedEvent(b.codecConfig, b.msg, b.tableInfo)
+	if err != nil {
+		log.Panic("convert message to event failed", zap.Error(err))
 	}
-
-	return common.NewDMLMessage(
-		b.tableInfo.TableName.TableID,
-		msg.schemaName,
-		msg.tableName,
-		msg.commitTs,
-		rowType,
-		func() *commonEvent.DMLEvent {
-			e, err := csvMsg2RowChangedEvent(b.codecConfig, &msg, b.tableInfo)
-			if err != nil {
-				log.Panic("convert message to event failed", zap.Error(err))
-			}
-			return e
-		})
+	return e
 }
 
 // NextDDLEvent implements the Decoder interface.
@@ -346,10 +328,12 @@ func csvMsg2RowChangedEvent(csvConfig *common.Config, csvMsg *csvMessage, tableI
 		}
 	}
 
-	chk := chunk.NewChunkFromPoolWithCapacity(tableInfo.GetFieldSlice(), chunk.InitialCapacity)
-	e.AddPostFlushFunc(func() {
-		chk.Destroy(chunk.InitialCapacity, tableInfo.GetFieldSlice())
-	})
+	rowCap := 1
+	if deleteData != nil {
+		rowCap = 2
+	}
+	chk, release := common.NewRowsChunk(tableInfo.GetFieldSlice(), rowCap)
+	e.AddPostFlushFunc(release)
 	if deleteData != nil {
 		// Handle-key changes are split upstream. Keep the keyed delete and
 		// after-image insert in one event, as for Avro updates without before values.

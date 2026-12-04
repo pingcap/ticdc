@@ -49,7 +49,9 @@ type Sink struct {
 	// progressTableWriter writes progress rows to the downstream progress table for
 	// active-active replication (hard delete safety checks). It is nil when
 	// enableActiveActive is false.
-	progressTableWriter *mysql.ProgressTableWriter
+	progressTableWriter  *mysql.ProgressTableWriter
+	latestCheckpointTs   atomic.Uint64
+	checkpointTsNotifyCh chan struct{}
 
 	// dmlDB, controlDB, and controlAsyncDB are the DB pools this sink is responsible for closing.
 	// Compatibility callers built through NewMySQLSink use one shared pool.
@@ -201,7 +203,7 @@ func newMySQLSinkWithDBs(
 	if enableActiveActive && cfg.IsTiDB && cfg.ActiveActiveSyncStatsInterval > 0 {
 		supported, err := mysql.CheckActiveActiveSyncStatsSupported(ctx, dmlDB)
 		if err != nil {
-			log.Info("failed to check tidb_cdc_active_active_sync_stats support, disable metric collection",
+			log.Warn("check tidb_cdc_active_active_sync_stats support failed, disable metric collection",
 				zap.String("keyspace", changefeedID.Keyspace()),
 				zap.String("changefeedID", changefeedID.Name()),
 				zap.Error(err))
@@ -227,7 +229,7 @@ func newMySQLSinkWithDBs(
 				Size:          1024,
 				BlockStrategy: causality.BlockStrategyWaitEmpty,
 			},
-			changefeedID),
+			changefeedID, cfg.TxnOrderMatcher),
 		isNormal:                       atomic.NewBool(true),
 		cfg:                            cfg,
 		maxTxnRows:                     cfg.MaxTxnRow,
@@ -242,6 +244,7 @@ func newMySQLSinkWithDBs(
 	result.ddlWriter.SetControlAsyncDB(controlAsyncDB)
 	if enableActiveActive {
 		result.progressTableWriter = mysql.NewProgressTableWriter(ctx, controlDB, changefeedID, cfg.MaxTxnRow, progressInterval)
+		result.checkpointTsNotifyCh = make(chan struct{}, 1)
 	}
 	return result
 }
@@ -255,6 +258,12 @@ func (s *Sink) Run(ctx context.Context) error {
 		g.Go(func() error {
 			defer s.conflictDetector.CloseNotifiedNodes()
 			return s.runDMLWriter(ctx, idx)
+		})
+	}
+	if s.enableActiveActive && s.progressTableWriter != nil {
+		g.Go(func() error {
+			s.runProgressTableWriter(ctx)
+			return nil
 		})
 	}
 	err := g.Wait()
@@ -303,6 +312,9 @@ func (s *Sink) runDMLWriter(ctx context.Context, idx int) error {
 			singleFlushStart := time.Now()
 
 			flushEvent := func(beginIndex, endIndex int, rowCount int32) error {
+				if beginIndex == endIndex {
+					return nil
+				}
 				workerHandledRows.Add(float64(rowCount))
 				err := writer.Flush(txnEvents[beginIndex:endIndex])
 				if err != nil {
@@ -313,18 +325,28 @@ func (s *Sink) runDMLWriter(ctx context.Context, idx int) error {
 				return nil
 			}
 
-			beginIndex, rowCount := 0, txnEvents[0].Len()
-			workerEventRowCount.Observe(float64(rowCount))
-			for i := 1; i < len(txnEvents); i++ {
-				workerEventRowCount.Observe(float64(txnEvents[i].Len()))
-				if rowCount+txnEvents[i].Len() > int32(s.maxTxnRows) {
+			beginIndex, rowCount := 0, int32(0)
+			for i, txnEvent := range txnEvents {
+				eventRowCount := txnEvent.Len()
+				workerEventRowCount.Observe(float64(eventRowCount))
+				tableInfo := txnEvent.TableInfo
+				if s.cfg.TxnOrderMatcher != nil && s.cfg.TxnOrderMatcher.Match(tableInfo.GetSchemaName(), tableInfo.GetTableName()) {
 					if err := flushEvent(beginIndex, i, rowCount); err != nil {
 						return errors.Trace(err)
 					}
-					beginIndex, rowCount = i, txnEvents[i].Len()
-				} else {
-					rowCount += txnEvents[i].Len()
+					if err := flushEvent(i, i+1, eventRowCount); err != nil {
+						return errors.Trace(err)
+					}
+					beginIndex, rowCount = i+1, 0
+					continue
 				}
+				if rowCount+eventRowCount > int32(s.maxTxnRows) {
+					if err := flushEvent(beginIndex, i, rowCount); err != nil {
+						return errors.Trace(err)
+					}
+					beginIndex, rowCount = i, 0
+				}
+				rowCount += eventRowCount
 			}
 			// flush last batch
 			if err := flushEvent(beginIndex, len(txnEvents), rowCount); err != nil {
@@ -376,6 +398,20 @@ func (s *Sink) FlushDMLBeforeBlock(_ commonEvent.BlockEvent) error {
 	return nil
 }
 
+// IsTablePartitioned checks the current downstream schema before replaying legacy DDLs.
+func (s *Sink) IsTablePartitioned(ctx context.Context, schema, table string) (bool, error) {
+	const query = "SELECT EXISTS(SELECT 1 FROM information_schema.partitions WHERE table_schema = ? AND table_name = ? AND partition_name IS NOT NULL)"
+	var partitioned bool
+	if err := s.controlDB.QueryRowContext(ctx, query, schema, table).Scan(&partitioned); err != nil {
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		// Downstream errors can contain arbitrary server text, including credentials.
+		return false, errors.ErrMySQLQueryError.GenWithStack("partition metadata query failed (%T)", err)
+	}
+	return partitioned, nil
+}
+
 func (s *Sink) WriteBlockEvent(event commonEvent.BlockEvent) error {
 	var err error
 	switch event.GetType() {
@@ -403,7 +439,7 @@ func (s *Sink) WriteBlockEvent(event commonEvent.BlockEvent) error {
 		log.Panic("mysql sink meet unknown event type",
 			zap.String("keyspace", s.changefeedID.Keyspace()),
 			zap.String("changefeedID", s.changefeedID.Name()),
-			zap.Any("event", event))
+			zap.String("eventType", commonEvent.TypeToString(event.GetType())))
 	}
 	if err != nil {
 		s.isNormal.Store(false)
@@ -414,20 +450,42 @@ func (s *Sink) WriteBlockEvent(event commonEvent.BlockEvent) error {
 }
 
 // AddCheckpointTs is invoked by dispatcher manager whenever Maintainer broadcasts a
-// new changefeed-level checkpoint. It updates the active-active progress table on a
-// best-effort basis. ProgressTableWriter throttles updates internally to avoid
-// hammering downstream on every tick.
+// new changefeed-level checkpoint. It records the latest checkpoint non-blockingly so
+// active-active progress table flushes run on the sink background loop.
 func (s *Sink) AddCheckpointTs(ts uint64) {
-	if !s.enableActiveActive || s.progressTableWriter == nil {
+	if s.progressTableWriter == nil {
 		return
 	}
+	s.latestCheckpointTs.Store(ts)
+	select {
+	case s.checkpointTsNotifyCh <- struct{}{}:
+	default:
+	}
+}
 
-	if err := s.progressTableWriter.Flush(ts); err != nil {
-		log.Warn("failed to update active active progress table",
-			zap.String("keyspace", s.changefeedID.Keyspace()),
-			zap.String("changefeedID", s.changefeedID.Name()),
-			zap.Error(err))
-		return
+func (s *Sink) runProgressTableWriter(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-s.checkpointTsNotifyCh:
+			ts := s.latestCheckpointTs.Load()
+			if ts == 0 {
+				continue
+			}
+			if s.writeGate != nil && !s.writeGate.IsWritable() {
+				continue
+			}
+			if err := s.progressTableWriter.Flush(ctx, ts); err != nil {
+				if ctx.Err() != nil {
+					return
+				}
+				log.Warn("update active active progress table failed",
+					zap.String("keyspace", s.changefeedID.Keyspace()),
+					zap.String("changefeedID", s.changefeedID.Name()),
+					zap.Error(err))
+			}
+		}
 	}
 }
 
@@ -517,7 +575,7 @@ func (s *Sink) Close() {
 
 func (s *Sink) closeDBPool(role string, db *sql.DB) {
 	if err := db.Close(); err != nil {
-		log.Warn("failed to close mysql sink db pool",
+		log.Warn("close mysql sink db pool failed",
 			zap.String("keyspace", s.changefeedID.Keyspace()),
 			zap.String("changefeedID", s.changefeedID.Name()),
 			zap.String("dbRole", role),
@@ -545,7 +603,7 @@ func (s *Sink) CleanupRemovedChangefeed() error {
 	}
 	defer func() {
 		if closeErr := db.Close(); closeErr != nil {
-			log.Warn("close mysql cleanup db meet error",
+			log.Warn("close mysql cleanup db failed",
 				zap.String("keyspace", s.changefeedID.Keyspace()),
 				zap.String("changefeedID", s.changefeedID.Name()),
 				zap.Error(closeErr))

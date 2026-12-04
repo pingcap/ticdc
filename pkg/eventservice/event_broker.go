@@ -31,6 +31,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/filter"
 	"github.com/pingcap/ticdc/pkg/messaging"
 	"github.com/pingcap/ticdc/pkg/node"
+	"github.com/pingcap/ticdc/pkg/ordering"
 	"github.com/pingcap/ticdc/pkg/pdutil"
 	"github.com/pingcap/ticdc/utils/notifyqueue"
 	"github.com/tikv/client-go/v2/oracle"
@@ -295,7 +296,9 @@ func (c *eventBroker) sendDML(remoteID node.ID, batchEvent *event.BatchDMLEvent,
 }
 
 func (c *eventBroker) sendDDL(ctx context.Context, remoteID node.ID, e *event.DDLEvent, d *dispatcherStat) {
-	c.emitSyncPointEventIfNeeded(e.FinishedTs, d, remoteID)
+	if e.Err == "" {
+		c.emitSyncPointEventIfNeeded(e.FinishedTs, d, remoteID)
+	}
 	e.DispatcherID = d.id
 	e.Seq = d.seq.Add(1)
 	e.Epoch = d.epoch
@@ -420,7 +423,7 @@ func (c *eventBroker) tickTableTriggerDispatchers(ctx context.Context) error {
 					ID:   stat.info.GetTableSpan().KeyspaceID,
 					Name: stat.info.GetChangefeedID().Keyspace(),
 				}
-				ddlEvents, endTs, err := c.schemaStore.FetchTableTriggerDDLEvents(keyspaceMeta, key.(common.DispatcherID), stat.filter, startTs, 100)
+				ddlEvents, endTs, err := c.schemaStore.FetchTableTriggerDDLEvents(keyspaceMeta, key.(common.DispatcherID), stat.filter, stat.txnOrderMatcher, startTs, 100)
 				if err != nil {
 					log.Error("table trigger ddl events fetch failed", zap.Uint32("keyspaceID", stat.info.GetTableSpan().KeyspaceID), zap.Stringer("dispatcherID", stat.id), zap.Error(err))
 					return true
@@ -702,16 +705,23 @@ func (c *eventBroker) sendHandshakeIfNeed(task scanTask) {
 
 // hasSyncPointEventBeforeTs checks if there is any sync point events before the given ts.
 func (c *eventBroker) hasSyncPointEventsBeforeTs(ts uint64, d *dispatcherStat) bool {
-	return d.enableSyncPoint && ts > d.nextSyncPoint.Load()
+	return d.enableSyncPoint && d.syncPointInterval > 0 && ts > d.nextSyncPoint.Load()
 }
 
 // emitSyncPointEventIfNeeded emits a sync point event if the current ts is greater than the next sync point, and updates the next sync point.
 // We need call this function every time we send a event(whether dml/ddl/resolvedTs),
 // thus to ensure the sync point event is in correct order for each dispatcher.
 func (c *eventBroker) emitSyncPointEventIfNeeded(ts uint64, d *dispatcherStat, remoteID node.ID) {
+	if !d.enableSyncPoint || d.syncPointInterval <= 0 {
+		return
+	}
 	for d.enableSyncPoint && ts > d.nextSyncPoint.Load() {
 		commitTs := d.nextSyncPoint.Load()
-		d.nextSyncPoint.Store(oracle.GoTimeToTS(oracle.GetTimeFromTS(commitTs).Add(d.syncPointInterval)))
+		nextTs := oracle.GoTimeToTS(oracle.GetTimeFromTS(commitTs).Add(d.syncPointInterval))
+		if nextTs <= commitTs {
+			break
+		}
+		d.nextSyncPoint.Store(nextTs)
 
 		e := event.NewSyncPointEvent(d.id, commitTs, d.seq.Add(1), d.epoch)
 
@@ -861,6 +871,16 @@ func (c *eventBroker) doScan(ctx context.Context, task scanTask) {
 		if task.isRemoved.Load() {
 			return
 		}
+		if errors.ErrInvalidReplicaConfig.Equal(err) {
+			// Use the dispatcher error path with this scan's upper bound as the
+			// event timestamp. No DML or resolved timestamp from this scan is sent.
+			c.sendDDL(ctx, remoteID, &event.DDLEvent{
+				Version:    event.DDLEventVersion1,
+				FinishedTs: request.Range.CommitTsEnd,
+				Err:        errors.WrapChangefeedUnretryableErr(err).Error(),
+			}, task)
+			return
+		}
 		log.Error("scan events failed",
 			zap.String("keyspace", task.changefeedStat.changefeedID.Keyspace()),
 			zap.String("changefeedID", task.changefeedStat.changefeedID.Name()),
@@ -915,7 +935,7 @@ func (c *eventBroker) doScan(ctx context.Context, task scanTask) {
 			}
 			c.sendResolvedTs(task, re.ResolvedTs)
 		default:
-			log.Panic("unknown event type", zap.Any("event", e))
+			log.Panic("unknown event type")
 		}
 	}
 	if progress.valid {
@@ -1731,6 +1751,11 @@ func (c *eventBroker) tryGetOrSetChangefeedStatus(info DispatcherInfo) (*changef
 	// changefeed first, which closes all related dispatchers and removes the old
 	// changefeedStatus before a new one is created. So within one changefeedStatus
 	// lifecycle we expect filter config and timezone to stay stable.
+	txnOrderMatcher, err := ordering.NewTxnOrderMatcher(filterConfig.TxnOrderTables, filterConfig.CaseSensitive)
+	if err != nil {
+		return nil, err
+	}
+
 	changefeedFilter, err := filter.GetSharedFilterStorage().GetOrSetFilter(
 		changefeedID, filterConfig, c.timezone)
 	if err != nil {
@@ -1740,6 +1765,7 @@ func (c *eventBroker) tryGetOrSetChangefeedStatus(info DispatcherInfo) (*changef
 	status := newChangefeedStatus(changefeedID, info.GetSyncPointInterval())
 	status.lowLatencyMode = info.IsLowLatencyMode()
 	status.filter = changefeedFilter
+	status.txnOrderMatcher = txnOrderMatcher
 	status.mounter = event.NewMounter(c.tz, info.GetIntegrity())
 	actual, loaded := c.changefeedMap.LoadOrStore(changefeedID, status)
 	if loaded {

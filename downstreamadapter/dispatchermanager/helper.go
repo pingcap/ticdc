@@ -239,7 +239,7 @@ func (h *SchedulerDispatcherRequestHandler) Handle(dispatcherManager *Dispatcher
 			// The remove operator will be deleted after the dispatcher is removed from dispatcherMap.
 			handleScheduleRemove(dispatcherManager, req, dispatcherID)
 		default:
-			log.Panic("unknown schedule action", zap.Int("action", int(req.ScheduleAction)))
+			log.Warn("ignore unknown schedule action", zap.Int32("action", int32(req.ScheduleAction)))
 		}
 	}
 
@@ -263,9 +263,17 @@ func (h *SchedulerDispatcherRequestHandler) Handle(dispatcherManager *Dispatcher
 // Note: Remove requests are allowed to proceed even if the dispatcher doesn't exist (we still want to emit a
 // terminal status to the maintainer), but we must be careful not to store such requests (see handleScheduleRemove),
 // otherwise the operator entry would never be cleaned up.
+func isValidScheduleAction(action heartbeatpb.ScheduleAction) bool {
+	return action == heartbeatpb.ScheduleAction_Create || action == heartbeatpb.ScheduleAction_Remove
+}
+
 func preCheckForSchedulerHandler(req SchedulerDispatcherRequest, dispatcherManager *DispatcherManager) (common.DispatcherID, bool) {
 	if req.ScheduleDispatcherRequest == nil {
 		log.Warn("scheduleDispatcherRequest is nil, skip")
+		return common.DispatcherID{}, false
+	}
+	if !isValidScheduleAction(req.ScheduleAction) {
+		log.Warn("ignore unknown schedule action", zap.Int32("action", int32(req.ScheduleAction)))
 		return common.DispatcherID{}, false
 	}
 	if req.Config == nil {
@@ -466,7 +474,7 @@ func (h *SchedulerDispatcherRequestHandler) GetType(event SchedulerDispatcherReq
 	case heartbeatpb.ScheduleAction_Remove:
 		return dynstream.EventType{DataGroup: 2, Property: dynstream.NonBatchable}
 	default:
-		log.Panic("unknown schedule action", zap.Int("action", int(event.ScheduleAction)))
+		log.Warn("ignore unknown schedule action", zap.Int32("action", int32(event.ScheduleAction)))
 	}
 	return dynstream.DefaultEventType
 }
@@ -597,11 +605,14 @@ func newCheckpointTsMessageDynamicStream() dynstream.DynamicStream[int, common.G
 }
 
 type CheckpointTsMessage struct {
+	From node.ID
 	*heartbeatpb.CheckpointTsMessage
 }
 
-func NewCheckpointTsMessage(msg *heartbeatpb.CheckpointTsMessage) CheckpointTsMessage {
-	return CheckpointTsMessage{msg}
+// NewCheckpointTsMessage carries the sender node with persisted checkpoint
+// updates so stale maintainers cannot advance downstream sink watermarks.
+func NewCheckpointTsMessage(from node.ID, msg *heartbeatpb.CheckpointTsMessage) CheckpointTsMessage {
+	return CheckpointTsMessage{From: from, CheckpointTsMessage: msg}
 }
 
 type CheckpointTsMessageHandler struct{}
@@ -615,10 +626,20 @@ func (h *CheckpointTsMessageHandler) Handle(dispatcherManager *DispatcherManager
 		// TODO: Support batch
 		panic("invalid message count")
 	}
-	if dispatcherManager.GetTableTriggerEventDispatcher() != nil {
-		checkpointTsMessage := messages[0]
-		dispatcherManager.addCheckpointTs(checkpointTsMessage.CheckpointTs)
+	checkpointTsMessage := messages[0]
+	dispatcherManager.MaintainerFenceMu.Lock()
+	defer dispatcherManager.MaintainerFenceMu.Unlock()
+	if !isMaintainerControlMessageAllowed(
+		dispatcherManager,
+		"drop stale checkpoint ts message",
+		"requestMaintainerEpoch",
+		checkpointTsMessage.ChangefeedID,
+		checkpointTsMessage.From,
+		checkpointTsMessage.MaintainerEpoch,
+	) {
+		return false
 	}
+	dispatcherManager.addCheckpointTs(checkpointTsMessage.CheckpointTs)
 	return false
 }
 
@@ -664,10 +685,6 @@ func NewRedoResolvedTsForwardMessage(from node.ID, msg *heartbeatpb.RedoResolved
 }
 
 type RedoResolvedTsForwardMessageHandler struct{}
-
-func NewRedoResolvedTsForwardMessageHandler() RedoResolvedTsForwardMessageHandler {
-	return RedoResolvedTsForwardMessageHandler{}
-}
 
 func (h *RedoResolvedTsForwardMessageHandler) Path(RedoResolvedTsForwardMessage RedoResolvedTsForwardMessage) common.GID {
 	return common.NewChangefeedGIDFromPB(RedoResolvedTsForwardMessage.ChangefeedID)
@@ -757,10 +774,6 @@ func NewRedoMetaMessage(from node.ID, msg *heartbeatpb.RedoMetaMessage) RedoMeta
 }
 
 type RedoMetaMessageHandler struct{}
-
-func NewRedoMetaMessageHandler() RedoMetaMessageHandler {
-	return RedoMetaMessageHandler{}
-}
 
 func (h *RedoMetaMessageHandler) Path(redoMetaMessage RedoMetaMessage) common.GID {
 	return common.NewChangefeedGIDFromPB(redoMetaMessage.ChangefeedID)
