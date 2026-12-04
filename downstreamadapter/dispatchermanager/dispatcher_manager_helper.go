@@ -30,26 +30,33 @@ import (
 
 func getDispatcherStatus(id common.DispatcherID, dispatcherItem dispatcher.Dispatcher, needCompleteStatus bool) (*heartbeatpb.TableSpanStatus, *cleanMap, *heartbeatpb.Watermark) {
 	heartBeatInfo := &dispatcher.HeartBeatInfo{}
-	// the merged dispatcher in preparing state, don't need to join the calculation of the heartbeat
-	// the dispatcher still not know the startTs of it, and the dispatchers to be merged are still in the calculation of the checkpointTs
-	if dispatcherItem.GetComponentStatus() == heartbeatpb.ComponentState_Preparing || dispatcherItem.GetComponentStatus() == heartbeatpb.ComponentState_MergeReady {
-		return nil, nil, nil
-	}
 	dispatcherItem.GetHeartBeatInfo(heartBeatInfo)
+	provisional := heartBeatInfo.ComponentStatus == heartbeatpb.ComponentState_Preparing ||
+		heartBeatInfo.ComponentStatus == heartbeatpb.ComponentState_MergeReady
 	// If the dispatcher is in removing state, we need to check if it's closed successfully.
 	// If it's closed successfully, we could clean it up.
 	// TODO: we need to consider how to deal with the checkpointTs of the removed dispatcher if the message will be discarded.
 	if heartBeatInfo.IsRemoving {
 		watermark, ok := dispatcherItem.TryClose()
 		if ok {
+			nodeWatermark := &watermark
+			if provisional {
+				// An unactivated merge target has no final startTs. Its removal
+				// must still complete without contributing provisional progress.
+				nodeWatermark = nil
+			}
 			// If the dispatcher is removed successfully, we need to add the tableSpan into message whether needCompleteStatus is true or not.
 			return &heartbeatpb.TableSpanStatus{
 				ID:              id.ToPB(),
 				ComponentStatus: heartbeatpb.ComponentState_Stopped,
 				CheckpointTs:    watermark.CheckpointTs,
 				Mode:            dispatcherItem.GetMode(),
-			}, &cleanMap{dispatcherItem.GetId(), dispatcherItem.GetSchemaID(), dispatcherItem.GetMode()}, &watermark
+			}, &cleanMap{dispatcherItem.GetId(), dispatcherItem.GetSchemaID(), dispatcherItem.GetMode()}, nodeWatermark
 		}
+	}
+	// The source dispatchers still constrain progress until the merge target is active.
+	if provisional {
+		return nil, nil, nil
 	}
 	if needCompleteStatus {
 		if dispatcherItem.GetComponentStatus() == heartbeatpb.ComponentState_Initializing {
@@ -205,8 +212,7 @@ func registerMergeDispatcher[T dispatcher.Dispatcher](changefeedID common.Change
 	memQuota uint64,
 ) {
 	mergedDispatcher.SetComponentStatus(heartbeatpb.ComponentState_Preparing)
-	seq := dispatcherMap.Set(mergedDispatcherID, mergedDispatcher)
-	mergedDispatcher.SetSeq(seq)
+	dispatcherMap.Set(mergedDispatcherID, mergedDispatcher)
 	schemaIDToDispatchers.Set(mergedDispatcher.GetSchemaID(), mergedDispatcherID)
 	metricDispatcherCount.Inc()
 
@@ -238,9 +244,16 @@ func removeDispatcher[T dispatcher.Dispatcher](e *DispatcherManager,
 	changefeedID := e.changefeedID
 	statusesChan := e.sharedInfo.GetStatusesChan()
 
+	// Publish removal intent under the same lock used by merge activation.
+	e.writePathMu.Lock()
 	dispatcherItem, ok := dispatcherMap.Get(id)
+	alreadyRemoving := ok && dispatcherItem.GetTryRemoving()
+	if ok && !alreadyRemoving {
+		dispatcherItem.SetTryRemoving()
+	}
+	e.writePathMu.Unlock()
 	if ok {
-		if dispatcherItem.GetTryRemoving() {
+		if alreadyRemoving {
 			log.Info("dispatcher is already in removing state, skip repeated remove request",
 				zap.Stringer("changefeedID", changefeedID),
 				zap.Stringer("dispatcherID", id))
@@ -263,8 +276,6 @@ func removeDispatcher[T dispatcher.Dispatcher](e *DispatcherManager,
 		}
 
 		e.submitRemoveDispatcherTask(dispatcherItem)
-
-		dispatcherItem.SetTryRemoving()
 
 		log.Info("submitted async remove task",
 			zap.Stringer("changefeedID", changefeedID),
