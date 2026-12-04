@@ -354,8 +354,11 @@ func loadTablesInKVSnapWithEncryptionAndCallback(
 		// TODO: add a unit test for this case
 		databaseInfo.Tables[tableInfo.ID] = true
 		tablesInKVSnap[tableInfo.ID] = &BasicTableInfo{
-			SchemaID: table_info_entry.SchemaID,
-			Name:     tableInfo.Name.O,
+			SchemaID:                 table_info_entry.SchemaID,
+			Name:                     tableInfo.Name.O,
+			IsMaterializedView:       isMaterializedViewTable(&tableInfo),
+			IsMaterializedViewLog:    isMaterializedViewLogTable(&tableInfo),
+			IsMaterializedViewShadow: tableInfo.MaterializedViewShadow != nil,
 		}
 		if onTable != nil {
 			onTable(table_info_entry.SchemaName, &tableInfo)
@@ -863,8 +866,11 @@ func persistSchemaSnapshotWithEncryption(
 					}
 					if collectMetaInfo {
 						tableMap[tableID] = &BasicTableInfo{
-							SchemaID: dbInfo.ID,
-							Name:     tableName,
+							SchemaID:                 dbInfo.ID,
+							Name:                     tableName,
+							IsMaterializedView:       isMaterializedViewTable(tableInfo),
+							IsMaterializedViewLog:    isMaterializedViewLogTable(tableInfo),
+							IsMaterializedViewShadow: tableInfo.MaterializedViewShadow != nil,
 						}
 						tablesInDB[tableID] = true
 						if len(partitionIDs) > 0 {
@@ -1118,6 +1124,9 @@ func loadAllPhysicalTablesAtTs(
 				zap.Int64("tableID", tableID),
 				zap.String("tableName", tableInfo.Name),
 				zap.Any("databaseMapLen", len(databaseMap)))
+		}
+		if tableInfo.IsMaterializedViewLog || tableInfo.IsMaterializedViewShadow {
+			continue
 		}
 		schemaName := databaseMap[tableInfo.SchemaID].Name
 		physicalTableID := tableID

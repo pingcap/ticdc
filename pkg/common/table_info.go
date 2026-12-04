@@ -105,6 +105,12 @@ type TableInfo struct {
 	ActiveActiveTable bool `json:"active-active-table"`
 	SoftDeleteTable   bool `json:"soft-delete-table"`
 
+	// MaterializedView indicates whether this table is a materialized view.
+	// TiCDC exposes materialized views as physical tables, so this marker is
+	// needed to distinguish their generated CREATE TABLE and DROP TABLE events
+	// from events for ordinary tables.
+	MaterializedView bool `json:"materialized-view,omitempty"`
+
 	// UpdateTS is used to record the timestamp of updating the table's schema information.
 	// These changing schema operations don't include 'truncate table', 'rename table',
 	// 'truncate partition' and 'exchange partition'.
@@ -183,6 +189,7 @@ func (ti *TableInfo) CloneWithRouting(targetSchema, targetTable string) *TableIn
 		HasPKOrNotNullUK:  ti.HasPKOrNotNullUK,
 		View:              ti.View,     // Share the pointer (read-only)
 		Sequence:          ti.Sequence, // Share the pointer (read-only)
+		MaterializedView:  ti.MaterializedView,
 		UpdateTS:          ti.UpdateTS,
 		ActiveActiveTable: ti.ActiveActiveTable,
 		SoftDeleteTable:   ti.SoftDeleteTable,
@@ -466,6 +473,11 @@ func (t *TableInfo) IsSequence() bool {
 	return t.Sequence != nil
 }
 
+// IsMaterializedView checks if TableInfo is a materialized view.
+func (t *TableInfo) IsMaterializedView() bool {
+	return t != nil && t.MaterializedView
+}
+
 // GetRowColInfos returns all column infos for rowcodec
 func (ti *TableInfo) GetRowColInfos() ([]int64, map[int64]*types.FieldType, []rowcodec.ColInfo) {
 	return ti.columnSchema.HandleColID, ti.columnSchema.RowColFieldTps, ti.columnSchema.RowColInfos
@@ -724,6 +736,9 @@ func (ti *TableInfo) ToTiDBTableInfo() *model.TableInfo {
 	if ti.SoftDeleteTable {
 		result.SoftdeleteInfo = &model.SoftdeleteInfo{}
 	}
+	if ti.MaterializedView {
+		result.MaterializedView = &model.MaterializedViewInfo{}
+	}
 	return result
 }
 
@@ -739,6 +754,7 @@ func newTableInfo(schema string, table string, tableID int64, isPartition bool, 
 		HasPKOrNotNullUK:  OriginalHasPKOrNotNullUK(tableInfo),
 		View:              tableInfo.View,
 		Sequence:          tableInfo.Sequence,
+		MaterializedView:  tableInfo.MaterializedView != nil,
 		Charset:           tableInfo.Charset,
 		Collate:           tableInfo.Collate,
 		Comment:           tableInfo.Comment,
@@ -760,15 +776,23 @@ func NewTableInfo(schemaName string, tableName string, tableID int64, isPartitio
 	return ti
 }
 
-// WrapTableInfo creates a TableInfo from a model.TableInfo.
-func WrapTableInfo(schemaName string, info *model.TableInfo) *TableInfo {
+// WrapTableInfoWithTableID creates a TableInfo from a model.TableInfo with the specified table ID.
+func WrapTableInfoWithTableID(schemaName string, info *model.TableInfo, tableID int64) *TableInfo {
 	if info == nil {
 		return nil
 	}
 	// search column schema object
 	sharedColumnSchemaStorage := GetSharedColumnSchemaStorage()
 	columnSchema := sharedColumnSchemaStorage.GetOrSetColumnSchema(info)
-	return NewTableInfo(schemaName, info.Name.O, info.ID, info.GetPartitionInfo() != nil, columnSchema, info)
+	return NewTableInfo(schemaName, info.Name.O, tableID, info.GetPartitionInfo() != nil, columnSchema, info)
+}
+
+// WrapTableInfo creates a TableInfo from a model.TableInfo.
+func WrapTableInfo(schemaName string, info *model.TableInfo) *TableInfo {
+	if info == nil {
+		return nil
+	}
+	return WrapTableInfoWithTableID(schemaName, info, info.ID)
 }
 
 // NewTableInfo4Decoder is only used by the codec decoder for the test purpose,

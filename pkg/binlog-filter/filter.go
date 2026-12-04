@@ -120,6 +120,7 @@ const (
 	MultiSchemaChange             EventType = "multi schema change"
 	AddFullTextIndex              EventType = "add fulltext index"
 	CreateHybridIndex             EventType = "create hybrid index"
+	MViewRefreshOutOfPlaceCutover EventType = "mview refresh out of place cutover"
 
 	// NullEvent is used to represents unsupported ddl event type when we
 	// convert a ast.StmtNode or a string to EventType.
@@ -146,7 +147,8 @@ func ClassifyEvent(event EventType) EventType {
 		CreateSchema,
 		AddTablePartition,
 		AddFullTextIndex,
-		CreateHybridIndex:
+		CreateHybridIndex,
+		MViewRefreshOutOfPlaceCutover:
 		return ddl
 	case NullEvent:
 		return NullEvent
