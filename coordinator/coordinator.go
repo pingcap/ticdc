@@ -257,21 +257,21 @@ func (c *coordinator) handleStateChange(
 	if cf == nil {
 		log.Warn("changefeed not found",
 			zap.String("keyspace", event.changefeedID.Keyspace()),
-			zap.String("changefeedID", event.changefeedID.Name()))
+			zap.String("changefeed", event.changefeedID.Name()))
 		return nil
 	}
 	currentInfo := cf.GetInfo()
 	if currentInfo == nil {
 		log.Warn("changefeed info is nil, skip state change",
 			zap.String("keyspace", event.changefeedID.Keyspace()),
-			zap.String("changefeedID", event.changefeedID.Name()),
+			zap.String("changefeed", event.changefeedID.Name()),
 			zap.String("state", string(event.state)))
 		return nil
 	}
 	if isUnchangedRuntimeState(currentInfo, event.state, event.err) {
 		log.Debug("skip persisting unchanged changefeed runtime state",
 			zap.String("keyspace", event.changefeedID.Keyspace()),
-			zap.String("changefeedID", event.changefeedID.Name()),
+			zap.String("changefeed", event.changefeedID.Name()),
 			zap.String("state", string(event.state)))
 		return nil
 	}
@@ -342,7 +342,7 @@ func (c *coordinator) checkStaleCheckpointTs(ctx context.Context, changefeed *ch
 		log.Warn("Failed to send state change event to stateChangedCh since context timeout, "+
 			"there may be a lot of state need to be handled. Try next time",
 			zap.String("keyspace", id.Keyspace()),
-			zap.String("changefeedID", id.Name()),
+			zap.String("changefeed", id.Name()),
 			zap.Error(context.Cause(ctx)))
 	case c.changefeedChangeCh <- []*changefeedChange{change}:
 	}
@@ -419,7 +419,7 @@ func (c *coordinator) RemoveChangefeed(ctx context.Context, id common.ChangeFeed
 	if err := c.tryDeleteGlobalGCSafepoint(ctx); err != nil {
 		log.Warn("failed to delete global gc safepoint after removing last changefeed",
 			zap.String("keyspace", id.Keyspace()),
-			zap.String("changefeedID", id.Name()),
+			zap.String("changefeed", id.Name()),
 			zap.Error(err))
 	}
 	return checkpointTs, nil

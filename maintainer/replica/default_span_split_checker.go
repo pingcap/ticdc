@@ -70,7 +70,7 @@ func NewDefaultSpanSplitChecker(
 	if schedulerCfg == nil {
 		log.Panic("scheduler config is nil, please check the config",
 			zap.String("keyspace", changefeedID.Keyspace()),
-			zap.String("changefeedID", changefeedID.Name()))
+			zap.String("changefeed", changefeedID.Name()))
 	}
 
 	return &defaultSpanSplitChecker{
@@ -103,7 +103,7 @@ func (s *defaultSpanSplitChecker) AddReplica(replica *SpanReplication) {
 	if !replica.enabledSplit {
 		log.Debug("default span split checker: replica not enabled to split, skip add",
 			zap.String("keyspace", s.changefeedID.Keyspace()),
-			zap.String("changefeedID", s.changefeedID.Name()),
+			zap.String("changefeed", s.changefeedID.Name()),
 			zap.String("replica", replica.ID.String()))
 		return
 	}
@@ -132,7 +132,7 @@ func (s *defaultSpanSplitChecker) UpdateStatus(replica *SpanReplication) {
 	if !ok {
 		log.Warn("default span split checker: replica not found",
 			zap.String("keyspace", s.changefeedID.Keyspace()),
-			zap.String("changefeedID", s.changefeedID.Name()),
+			zap.String("changefeed", s.changefeedID.Name()),
 			zap.String("replica", replica.ID.String()))
 		return
 	}

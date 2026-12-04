@@ -95,7 +95,7 @@ func (m *Manager) onAddMaintainerRequest(req *heartbeatpb.AddMaintainerRequest) 
 		changefeedID := common.NewChangefeedIDFromPB(req.Id)
 		log.Info("reject add maintainer request because node is stopping",
 			zap.String("keyspace", changefeedID.Keyspace()),
-			zap.String("changefeedID", changefeedID.Name()),
+			zap.String("changefeed", changefeedID.Name()),
 			zap.Stringer("nodeID", m.nodeInfo.ID))
 		return nil
 	}
@@ -124,12 +124,12 @@ func (m *Manager) onDispatchMaintainerRequest(
 			changefeedID := common.NewChangefeedIDFromPB(msg.Message[0].(*heartbeatpb.AddMaintainerRequest).Id)
 			fields = append(fields,
 				zap.String("keyspace", changefeedID.Keyspace()),
-				zap.String("changefeedID", changefeedID.Name()))
+				zap.String("changefeed", changefeedID.Name()))
 		case messaging.TypeRemoveMaintainerRequest:
 			changefeedID := common.NewChangefeedIDFromPB(msg.Message[0].(*heartbeatpb.RemoveMaintainerRequest).Id)
 			fields = append(fields,
 				zap.String("keyspace", changefeedID.Keyspace()),
-				zap.String("changefeedID", changefeedID.Name()))
+				zap.String("changefeed", changefeedID.Name()))
 		}
 		log.Warn("ignore invalid coordinator id", fields...)
 		return nil
@@ -208,7 +208,7 @@ func (p *managerMaintainerSet) handleAddMaintainer(
 	if req.CheckpointTs == 0 {
 		log.Error("ignore add maintainer request with invalid checkpointTs",
 			zap.String("keyspace", changefeedID.Keyspace()),
-			zap.String("changefeedID", changefeedID.Name()),
+			zap.String("changefeed", changefeedID.Name()),
 			zap.Uint64("checkpointTs", req.CheckpointTs))
 		return nil
 	}
@@ -220,7 +220,7 @@ func (p *managerMaintainerSet) handleAddMaintainer(
 	if err := json.Unmarshal(req.Config, info); err != nil {
 		log.Error("ignore add maintainer request with invalid config",
 			zap.String("keyspace", changefeedID.Keyspace()),
-			zap.String("changefeedID", changefeedID.Name()),
+			zap.String("changefeed", changefeedID.Name()),
 			zap.Int("configBytes", len(req.Config)),
 			zap.Error(err))
 		return nil
@@ -333,7 +333,7 @@ func logRejectedAddMaintainer(changefeedID common.ChangeFeedID, existing *Mainta
 	}
 	log.Warn("reject add maintainer request because existing maintainer is still running",
 		zap.String("keyspace", changefeedID.Keyspace()),
-		zap.String("changefeedID", changefeedID.Name()),
+		zap.String("changefeed", changefeedID.Name()),
 		zap.Uint64("requestMaintainerEpoch", requestEpoch),
 		zap.Uint64("existingMaintainerEpoch", existingEpoch),
 		zap.Bool("existingRemoved", existing.removed.Load()),
@@ -350,7 +350,7 @@ func (p *managerMaintainerSet) handleRemoveMaintainer(msg *messaging.TargetMessa
 			log.Warn("ignore remove maintainer request, "+
 				"since the maintainer not found",
 				zap.String("keyspace", changefeedID.Keyspace()),
-				zap.String("changefeedID", changefeedID.Name()),
+				zap.String("changefeed", changefeedID.Name()),
 				zap.Any("request", req))
 			return &heartbeatpb.MaintainerStatus{
 				ChangefeedID:    req.GetId(),
@@ -385,7 +385,7 @@ func (p *managerMaintainerSet) handleRemoveMaintainer(msg *messaging.TargetMessa
 	})
 	log.Info("received remove maintainer request",
 		zap.String("keyspace", changefeedID.Keyspace()),
-		zap.String("changefeedID", changefeedID.Name()))
+		zap.String("changefeed", changefeedID.Name()))
 	return nil
 }
 
@@ -434,7 +434,7 @@ func (p *managerMaintainerSet) cleanupRemovedMaintainer(key, value interface{}) 
 	cf.Close()
 	log.Info("maintainer removed, remove it from dynamic stream",
 		zap.String("keyspace", cf.changefeedID.Keyspace()),
-		zap.String("changefeedID", cf.changefeedID.Name()),
+		zap.String("changefeed", cf.changefeedID.Name()),
 		zap.Uint64("checkpointTs", cf.getWatermark().CheckpointTs),
 	)
 }
@@ -457,7 +457,7 @@ func (p *managerMaintainerSet) dispatchMaintainerMessage(
 	if !ok {
 		log.Warn("maintainer is not found",
 			zap.String("keyspace", changefeed.Keyspace()),
-			zap.String("changefeedID", changefeed.Name()),
+			zap.String("changefeed", changefeed.Name()),
 			zap.String("message", msg.String()))
 		return nil
 	}

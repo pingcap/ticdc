@@ -759,7 +759,7 @@ func (s *Spool) Close() {
 			if err := seg.file.Close(); err != nil {
 				log.Warn("close spool segment failed",
 					zap.String("keyspace", s.keyspace),
-					zap.String("changefeedID", s.changefeed),
+					zap.String("changefeed", s.changefeed),
 					zap.String("path", seg.path),
 					zap.Error(err))
 			}
@@ -770,7 +770,7 @@ func (s *Spool) Close() {
 	if err := os.RemoveAll(s.workDir); err != nil {
 		log.Warn("remove spool files failed",
 			zap.String("keyspace", s.keyspace),
-			zap.String("changefeedID", s.changefeed),
+			zap.String("changefeed", s.changefeed),
 			zap.String("path", s.workDir),
 			zap.Error(err))
 	}
@@ -878,7 +878,7 @@ func (s *Spool) truncateSegmentLocked(seg *segment) (int64, bool) {
 	if err := s.truncateFile(seg.file, 0); err != nil {
 		log.Warn("truncate active spool segment file failed",
 			zap.String("keyspace", s.keyspace),
-			zap.String("changefeedID", s.changefeed),
+			zap.String("changefeed", s.changefeed),
 			zap.String("path", seg.path),
 			zap.Error(err),
 		)
@@ -896,7 +896,7 @@ func (s *Spool) removeSegmentLocked(seg *segment) bool {
 		if err := seg.file.Close(); err != nil {
 			log.Warn("close spool segment file failed",
 				zap.String("keyspace", s.keyspace),
-				zap.String("changefeedID", s.changefeed),
+				zap.String("changefeed", s.changefeed),
 				zap.Error(err))
 		}
 		seg.file = nil
@@ -904,7 +904,7 @@ func (s *Spool) removeSegmentLocked(seg *segment) bool {
 	if err := s.removeFile(seg.path); err != nil && !os.IsNotExist(err) {
 		log.Warn("remove spool segment file failed",
 			zap.String("keyspace", s.keyspace),
-			zap.String("changefeedID", s.changefeed),
+			zap.String("changefeed", s.changefeed),
 			zap.String("path", seg.path),
 			zap.Error(err))
 		return false

@@ -103,7 +103,7 @@ func (db *ChangefeedDB) AddReplicatingMaintainer(task *Changefeed, nodeID node.I
 	task.SetNodeID(nodeID)
 	log.Info("add an replicating maintainer",
 		zap.String("keyspace", task.ID.Keyspace()),
-		zap.String("changefeedID", task.ID.Name()),
+		zap.String("changefeed", task.ID.Name()),
 		zap.String("nodeID", nodeID.String()))
 
 	db.changefeeds[task.ID] = task
@@ -135,7 +135,7 @@ func (db *ChangefeedDB) StopByChangefeedID(cfID common.ChangeFeedID, remove bool
 	if remove {
 		log.Info("remove changefeed",
 			zap.String("keyspace", cf.ID.Keyspace()),
-			zap.String("changefeedID", cf.ID.Name()))
+			zap.String("changefeed", cf.ID.Name()))
 		delete(db.changefeeds, cfID)
 		delete(db.changefeedDisplayNames, cf.ID.DisplayName)
 		delete(db.stopped, cfID)
@@ -152,7 +152,7 @@ func (db *ChangefeedDB) StopByChangefeedID(cfID common.ChangeFeedID, remove bool
 	} else {
 		log.Info("stop changefeed",
 			zap.String("keyspace", cfID.Keyspace()),
-			zap.String("changefeedID", cfID.Name()))
+			zap.String("changefeed", cfID.Name()))
 		db.stopped[cfID] = cf
 	}
 
@@ -221,7 +221,7 @@ func (db *ChangefeedDB) BindChangefeedToNode(old, new node.ID, task *Changefeed)
 
 	log.Info("bind changefeed to node",
 		zap.String("keyspace", task.ID.Keyspace()),
-		zap.String("changefeedID", task.ID.Name()),
+		zap.String("changefeed", task.ID.Name()),
 		zap.String("oldNode", old.String()),
 		zap.String("node", new.String()))
 	db.BindReplicaToNodeWithoutLock(old, new, task)
@@ -234,7 +234,7 @@ func (db *ChangefeedDB) MarkMaintainerReplicating(task *Changefeed) {
 
 	log.Info("marking changefeed replicating",
 		zap.String("keyspace", task.ID.Keyspace()),
-		zap.String("changefeedID", task.ID.Name()))
+		zap.String("changefeed", task.ID.Name()))
 	db.MarkReplicatingWithoutLock(task)
 	task.StartFinished()
 }
@@ -299,7 +299,7 @@ func (db *ChangefeedDB) MoveToSchedulingQueue(
 		db.AddAbsentWithoutLock(cf)
 		log.Info("move a changefeed to scheduling queue, it will be scheduled later",
 			zap.String("keyspace", id.Keyspace()),
-			zap.String("changefeedID", id.Name()),
+			zap.String("changefeed", id.Name()),
 			zap.Uint64("checkpointTs", cf.GetStatus().CheckpointTs),
 			zap.Bool("overwriteCheckpointTs", overwriteCheckpointTs),
 			zap.Time("nextScheduleTime", cf.backoff.nextRetryTime.Load()),
@@ -318,7 +318,7 @@ func (db *ChangefeedDB) MarkMaintainerAbsent(cf *Changefeed) {
 
 	log.Info("marking changefeed absent",
 		zap.String("keyspace", cf.ID.Keyspace()),
-		zap.String("changefeedID", cf.ID.Name()),
+		zap.String("changefeed", cf.ID.Name()),
 		zap.String("node", cf.GetNodeID().String()))
 	db.MarkAbsentWithoutLock(cf)
 }
@@ -393,7 +393,7 @@ func (db *ChangefeedDB) ReplaceStoppedChangefeed(cf *config.ChangeFeedInfo) {
 	if oldCf == nil {
 		log.Warn("changefeed is not stopped, can not be updated",
 			zap.String("keyspace", cf.ChangefeedID.Keyspace()),
-			zap.String("changefeedID", cf.ChangefeedID.Name()))
+			zap.String("changefeed", cf.ChangefeedID.Name()))
 		return
 	}
 	// todo: not create a new changefeed here?

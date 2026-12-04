@@ -162,7 +162,7 @@ func (ra *RedoApplier) getTableDDLTs(tableIDs ...int64) ddlTs {
 			}
 			log.Info("calculate real startTs for redo apply",
 				zap.String("keyspace", ra.rd.GetChangefeedID().Keyspace()),
-				zap.String("changefeedID", ra.rd.GetChangefeedID().Name()),
+				zap.String("changefeed", ra.rd.GetChangefeedID().Name()),
 				zap.Int64("tableID", tableID),
 				zap.Any("realStartTs", newStartTsList[0]),
 				zap.Any("skipDML", skipDMLAsStartTsList[0]),

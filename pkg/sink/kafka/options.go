@@ -230,7 +230,7 @@ func (o *options) setPartitionNum(changefeedID common.ChangeFeedID, realPartitio
 	if o.PartitionNum < realPartitionCount {
 		log.Warn("configured kafka partition count is lower than topic partition count",
 			zap.String("keyspace", changefeedID.Keyspace()),
-			zap.String("changefeedID", changefeedID.Name()),
+			zap.String("changefeed", changefeedID.Name()),
 			zap.Int32("configuredPartitionNum", o.PartitionNum),
 			zap.Int32("topicPartitionNum", realPartitionCount))
 		return nil
@@ -752,7 +752,7 @@ func adjustExistingTopicOption(ctx context.Context, changefeedID common.ChangeFe
 	if err != nil || !found {
 		log.Warn("kafka topic `max.message.bytes` unavailable, using configured value",
 			zap.String("keyspace", changefeedID.Keyspace()),
-			zap.String("changefeedID", changefeedID.Name()),
+			zap.String("changefeed", changefeedID.Name()),
 			zap.Int("maxMessageBytes", options.MaxMessageBytes),
 			zap.Error(err))
 		maxMessageBytes = options.MaxMessageBytes
@@ -769,7 +769,7 @@ func adjustNewTopicOptions(ctx context.Context, admin AdminClient, changefeedID 
 	if err != nil || !found {
 		log.Warn("kafka broker `message.max.bytes` unavailable, using configured value",
 			zap.String("keyspace", changefeedID.Keyspace()),
-			zap.String("changefeedID", changefeedID.Name()),
+			zap.String("changefeed", changefeedID.Name()),
 			zap.Int("maxMessageBytes", options.MaxMessageBytes),
 			zap.Error(err))
 		messageMaxBytes = options.MaxMessageBytes

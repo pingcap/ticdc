@@ -548,7 +548,7 @@ func addToStatusDynamicStream(d Dispatcher) {
 	if err != nil {
 		log.Error("add dispatcher failed",
 			zap.String("keyspace", d.GetChangefeedID().Keyspace()),
-			zap.String("changefeedID", d.GetChangefeedID().Name()),
+			zap.String("changefeed", d.GetChangefeedID().Name()),
 			zap.Stringer("dispatcherID", d.GetId()),
 			zap.Error(err))
 	}

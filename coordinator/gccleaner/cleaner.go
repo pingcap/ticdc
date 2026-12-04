@@ -113,7 +113,7 @@ func (c *Cleaner) Add(changefeedID common.ChangeFeedID, keyspaceID uint32, tag s
 	default:
 		log.Warn("unknown gc service tag, skip",
 			zap.String("keyspace", changefeedID.Keyspace()),
-			zap.String("changefeedID", changefeedID.Name()),
+			zap.String("changefeed", changefeedID.Name()),
 			zap.String("gcServiceTag", tag))
 	}
 }
@@ -231,7 +231,7 @@ func (c *Cleaner) requeue(tasks []task) {
 		default:
 			log.Warn("unknown gc service tag, skip",
 				zap.String("keyspace", task.changefeedID.Keyspace()),
-				zap.String("changefeedID", task.changefeedID.Name()),
+				zap.String("changefeed", task.changefeedID.Name()),
 				zap.String("gcServiceTag", task.tag))
 		}
 	}

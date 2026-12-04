@@ -210,7 +210,7 @@ func (c *logCoordinator) sendResolvedTsToCoordinator(id node.ID, changefeedID co
 		log.Warn("failed to send resolved ts to coordinator",
 			zap.Stringer("target", id),
 			zap.String("keyspace", changefeedID.Keyspace()),
-			zap.String("changefeedID", changefeedID.Name()),
+			zap.String("changefeed", changefeedID.Name()),
 			zap.Uint64("resolvedTs", resolvedTs),
 			zap.Error(err))
 	}
@@ -332,7 +332,7 @@ func (c *logCoordinator) updateChangefeedStates(from node.ID, states *logservice
 				affectedGIDs[gid] = struct{}{}
 				log.Info("changefeed removed from node",
 					zap.String("keyspace", state.cfID.Keyspace()),
-					zap.String("changefeedID", state.cfID.Name()),
+					zap.String("changefeed", state.cfID.Name()),
 					zap.String("nodeID", string(from)),
 					zap.Uint64("changefeedGIDLow", gid.Low),
 					zap.Uint64("changefeedGIDHigh", gid.High))
@@ -343,7 +343,7 @@ func (c *logCoordinator) updateChangefeedStates(from node.ID, states *logservice
 					delete(c.changefeedStates.m, gid)
 					log.Info("changefeed state removed as it has no active nodes",
 						zap.String("keyspace", state.cfID.Keyspace()),
-						zap.String("changefeedID", state.cfID.Name()),
+						zap.String("changefeed", state.cfID.Name()),
 						zap.Uint64("changefeedGIDLow", gid.Low),
 						zap.Uint64("changefeedGIDHigh", gid.High))
 				}
@@ -358,7 +358,7 @@ func (c *logCoordinator) updateChangefeedStates(from node.ID, states *logservice
 		if _, ok := c.changefeedStates.m[gid]; !ok {
 			log.Info("new changefeed states added",
 				zap.String("keyspace", cfID.Keyspace()),
-				zap.String("changefeedID", cfID.Name()),
+				zap.String("changefeed", cfID.Name()),
 				zap.Uint64("changefeedGIDLow", gid.Low),
 				zap.Uint64("changefeedGIDHigh", gid.High))
 			// Initialize metrics for the new changefeed.
@@ -419,7 +419,7 @@ func (c *logCoordinator) updateChangefeedMetrics(state *changefeedState) {
 	if minResolvedTs == math.MaxUint64 {
 		log.Warn("minResolvedTs is MaxUint64, this should not happen",
 			zap.String("keyspace", state.cfID.Keyspace()),
-			zap.String("changefeedID", state.cfID.Name()))
+			zap.String("changefeed", state.cfID.Name()))
 		return
 	}
 

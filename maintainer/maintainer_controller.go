@@ -248,7 +248,7 @@ func (c *Controller) handleStatus(from node.ID, statusList []*heartbeatpb.TableS
 				// or lost operator state during failover). Remove it to avoid leaks and duplicated outputs.
 				log.Warn("no span found, remove it",
 					zap.String("keyspace", c.changefeedID.Keyspace()),
-					zap.String("changefeedID", c.changefeedID.Name()),
+					zap.String("changefeed", c.changefeedID.Name()),
 					zap.String("dispatcherID", dispatcherID.String()),
 					zap.String("from", from.String()),
 					zap.Any("status", status))
@@ -271,7 +271,7 @@ func (c *Controller) handleStatus(from node.ID, statusList []*heartbeatpb.TableS
 			// todo: handle the case that the nodeID is mismatch
 			log.Warn("nodeID not match",
 				zap.String("keyspace", c.changefeedID.Keyspace()),
-				zap.String("changefeedID", c.changefeedID.Name()),
+				zap.String("changefeed", c.changefeedID.Name()),
 				zap.Any("from", from),
 				zap.Stringer("node", nodeID))
 			continue
@@ -311,7 +311,7 @@ func (c *Controller) handleStatus(from node.ID, statusList []*heartbeatpb.TableS
 				if spanController.MarkSpanAbsentIfCurrent(stm, from) {
 					log.Warn("dispatcher becomes non-working without operator, mark span absent for rescheduling",
 						zap.String("keyspace", c.changefeedID.Keyspace()),
-						zap.String("changefeedID", c.changefeedID.Name()),
+						zap.String("changefeed", c.changefeedID.Name()),
 						zap.String("dispatcherID", dispatcherID.String()),
 						zap.String("from", from.String()),
 						zap.Any("status", status))
@@ -342,7 +342,7 @@ func (c *Controller) removeTerminalSpanCoveredByMergedSpan(
 			// is obsolete desired state and must be removed instead of being marked absent.
 			log.Info("remove terminal span covered by merged span",
 				zap.String("keyspace", c.changefeedID.Keyspace()),
-				zap.String("changefeedID", c.changefeedID.Name()),
+				zap.String("changefeed", c.changefeedID.Name()),
 				zap.String("dispatcherID", stm.ID.String()),
 				zap.String("coveringDispatcherID", candidate.ID.String()))
 			spanController.RemoveReplicatingSpan(stm)

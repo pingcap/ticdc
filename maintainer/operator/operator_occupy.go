@@ -97,7 +97,7 @@ func (m *OccupyDispatcherOperator) Start() {
 func (m *OccupyDispatcherOperator) PostFinish() {
 	log.Info("occupy dispatcher operator finished",
 		zap.String("keyspace", m.replicaSet.ChangefeedID.Keyspace()),
-		zap.String("changefeedID", m.replicaSet.ChangefeedID.Name()),
+		zap.String("changefeed", m.replicaSet.ChangefeedID.Name()),
 		zap.Any("removed", m.removed.Load()),
 		zap.Any("finished", m.finished.Load()),
 		zap.String("replicaSet", m.replicaSet.ID.String()))

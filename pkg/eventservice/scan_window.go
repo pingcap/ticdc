@@ -315,7 +315,7 @@ func (c *changefeedStatus) updateMemoryUsage(now time.Time, usageRatio float64, 
 
 	log.Info("scan interval adjusted",
 		zap.String("keyspace", c.changefeedID.Keyspace()),
-		zap.String("changefeedID", c.changefeedID.Name()),
+		zap.String("changefeed", c.changefeedID.Name()),
 		zap.String("reason", string(decision.reason)),
 		zap.Duration("oldInterval", current),
 		zap.Duration("newInterval", decision.newInterval),
@@ -837,7 +837,7 @@ func (c *changefeedStatus) refreshMinSentResolvedTs() {
 			now.Sub(time.Unix(lastHeartbeatTime, 0)) > scanWindowStaleDispatcherHeartbeatThreshold {
 			log.Info("dispatcher is stale, skip it's sent resolved ts",
 				zap.String("keyspace", c.changefeedID.Keyspace()),
-				zap.String("changefeedID", c.changefeedID.Name()),
+				zap.String("changefeed", c.changefeedID.Name()),
 				zap.Stringer("dispatcherID", dispatcher.id))
 			return true
 		}

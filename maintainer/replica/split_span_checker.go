@@ -184,7 +184,7 @@ func NewSplitSpanChecker(
 	if schedulerCfg == nil {
 		log.Panic("scheduler config is nil, please check the config",
 			zap.String("keyspace", changefeedID.Keyspace()),
-			zap.String("changefeedID", changefeedID.Name()))
+			zap.String("changefeed", changefeedID.Name()))
 	}
 	return &SplitSpanChecker{
 		changefeedID:           changefeedID,
@@ -231,7 +231,7 @@ func (s *SplitSpanChecker) UpdateStatus(replica *SpanReplication) {
 	if !ok {
 		log.Warn("split span checker: replica not found",
 			zap.String("keyspace", s.changefeedID.Keyspace()),
-			zap.String("changefeedID", s.changefeedID.Name()),
+			zap.String("changefeed", s.changefeedID.Name()),
 			zap.String("replica", replica.ID.String()))
 		return
 	}
@@ -302,7 +302,7 @@ func (s *SplitSpanChecker) Check(batch int) replica.GroupCheckResult {
 	if !s.checkAllTaskAvailableLocked() {
 		log.Debug("some task is not available, skip check",
 			zap.String("keyspace", s.changefeedID.Keyspace()),
-			zap.String("changefeedID", s.changefeedID.Name()),
+			zap.String("changefeed", s.changefeedID.Name()),
 			zap.Int64("group", s.groupID),
 		)
 		return results
@@ -360,7 +360,7 @@ func (s *SplitSpanChecker) Check(batch int) replica.GroupCheckResult {
 	if lag > maxLagThreshold {
 		log.Debug("the lag for the group is too large, skip merge",
 			zap.String("keyspace", s.changefeedID.Keyspace()),
-			zap.String("changefeedID", s.changefeedID.Name()),
+			zap.String("changefeed", s.changefeedID.Name()),
 			zap.Int64("groupID", s.groupID),
 			zap.Float64("lag", lag),
 		)
@@ -432,7 +432,7 @@ func (s *SplitSpanChecker) chooseMoveSpans(minTrafficNodeID node.ID, maxTrafficN
 		results = append(results, result...)
 		log.Info("chooseMoveSpans found multiple move plans",
 			zap.String("keyspace", s.changefeedID.Keyspace()),
-			zap.String("changefeedID", s.changefeedID.Name()),
+			zap.String("changefeed", s.changefeedID.Name()),
 			zap.Any("groupID", s.groupID),
 			zap.Int("moveCount", len(result)),
 			zap.Stringer("minTrafficNodeID", minTrafficNodeID),
@@ -765,7 +765,7 @@ func (s *SplitSpanChecker) chooseMergedSpans(batchSize int) ([]SplitSpanCheckRes
 		}
 		log.Info("chooseMergedSpans merge spans",
 			zap.String("keyspace", s.changefeedID.Keyspace()),
-			zap.String("changefeedID", s.changefeedID.Name()),
+			zap.String("changefeed", s.changefeedID.Name()),
 			zap.Int64("group", s.groupID),
 			zap.Int("mergeSpanCount", len(mergeSpans)),
 			zap.Any("node", mergeSpans[0].GetNodeID()),
@@ -793,7 +793,7 @@ func (s *SplitSpanChecker) chooseMergedSpans(batchSize int) ([]SplitSpanCheckRes
 			// just panic for debug
 			log.Panic("unexpected error: span is not continuous",
 				zap.String("keyspace", s.changefeedID.Keyspace()),
-				zap.String("changefeedID", s.changefeedID.Name()),
+				zap.String("changefeed", s.changefeedID.Name()),
 				zap.Any("prev.Span", common.FormatTableSpan(prev.Span)),
 				zap.Any("prev.dispatcherID", prev.ID),
 				zap.Any("cur.Span", common.FormatTableSpan(cur.Span)),
@@ -919,7 +919,7 @@ func (s *SplitSpanChecker) chooseSplitSpans(
 		if nodeID == "" {
 			log.Info("split span checker: node id is empty, please check the node id",
 				zap.String("keyspace", s.changefeedID.Keyspace()),
-				zap.String("changefeedID", s.changefeedID.Name()),
+				zap.String("changefeed", s.changefeedID.Name()),
 				zap.String("dispatcherID", status.ID.String()))
 			continue
 		}
@@ -944,7 +944,7 @@ func (s *SplitSpanChecker) chooseSplitSpans(
 			if status.trafficScore > trafficScoreThreshold {
 				log.Info("chooseSplitSpans split span by traffic",
 					zap.String("keyspace", s.changefeedID.Keyspace()),
-					zap.String("changefeedID", s.changefeedID.Name()),
+					zap.String("changefeed", s.changefeedID.Name()),
 					zap.Int64("group", s.groupID),
 					zap.String("dispatcherID", status.ID.String()),
 					zap.Any("splitTargetNodes", status.GetNodeID()),
@@ -970,7 +970,7 @@ func (s *SplitSpanChecker) chooseSplitSpans(
 			if status.regionCount > s.regionThreshold {
 				log.Info("chooseSplitSpans split span by region",
 					zap.String("keyspace", s.changefeedID.Keyspace()),
-					zap.String("changefeedID", s.changefeedID.Name()),
+					zap.String("changefeed", s.changefeedID.Name()),
 					zap.String("splitSpan", status.ID.String()),
 					zap.Int64("group", s.groupID),
 					zap.Any("splitTargetNodes", status.GetNodeID()),
@@ -1123,7 +1123,7 @@ func (s *SplitSpanChecker) checkBalanceTraffic(
 			log.Panic("unexpected error: diffTraffic is less than 0",
 				zap.Float64("diffTraffic", diffTraffic),
 				zap.String("keyspace", s.changefeedID.Keyspace()),
-				zap.String("changefeedID", s.changefeedID.Name()),
+				zap.String("changefeed", s.changefeedID.Name()),
 				zap.Any("moveSpans", moveSpans),
 				zap.Any("taskMap", taskMap),
 			)
@@ -1140,7 +1140,7 @@ func (s *SplitSpanChecker) checkBalanceTraffic(
 	if len(moveSpans) > 0 {
 		log.Info("checkBalanceTraffic move spans",
 			zap.String("keyspace", s.changefeedID.Keyspace()),
-			zap.String("changefeedID", s.changefeedID.Name()),
+			zap.String("changefeed", s.changefeedID.Name()),
 			zap.Int64("group", s.groupID),
 			zap.Int("moveSpanCount", len(moveSpans)),
 			zap.Any("minTrafficNodeID", minTrafficNodeID),
@@ -1164,7 +1164,7 @@ func (s *SplitSpanChecker) checkBalanceTraffic(
 
 	log.Info("checkBalanceTraffic split span",
 		zap.String("keyspace", s.changefeedID.Keyspace()),
-		zap.String("changefeedID", s.changefeedID.Name()),
+		zap.String("changefeed", s.changefeedID.Name()),
 		zap.String("splitSpan", span.ID.String()),
 		zap.Int64("group", s.groupID),
 		zap.Any("splitTargetNodes", []node.ID{minTrafficNodeID, maxTrafficNodeID}),

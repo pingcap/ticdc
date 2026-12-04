@@ -61,7 +61,7 @@ func newBootstrapWorker(
 	log.Info("Sending bootstrap event is enabled for simple protocol. "+
 		"Both send-bootstrap-interval-in-sec and send-bootstrap-in-msg-count are > 0.",
 		zap.String("keyspace", changefeedID.Keyspace()),
-		zap.String("changefeedID", changefeedID.Name()),
+		zap.String("changefeed", changefeedID.Name()),
 		zap.Int64("sendBootstrapIntervalInSec", sendBootstrapInterval),
 		zap.Int32("sendBootstrapInMsgCount", sendBootstrapInMsgCount))
 	return &bootstrapWorker{
@@ -195,7 +195,7 @@ func (b *bootstrapWorker) gcInactiveTables() {
 		if table.isInactive(b.maxInactiveDuration) {
 			log.Info("A table is removed from the bootstrap worker",
 				zap.String("keyspace", b.changefeedID.Keyspace()),
-				zap.String("changefeedID", b.changefeedID.Name()),
+				zap.String("changefeed", b.changefeedID.Name()),
 				zap.Int64("tableID", table.id),
 				zap.String("topic", table.topic))
 			b.activeTables.Delete(key)

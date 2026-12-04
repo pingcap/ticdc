@@ -51,7 +51,7 @@ func NewCreatorFactory(config *config.PulsarConfig, changefeedID commonType.Chan
 	}
 	log.Info("pulsar client factory created",
 		zap.String("keyspace", changefeedID.Keyspace()),
-		zap.String("changefeedID", changefeedID.Name()),
+		zap.String("changefeed", changefeedID.Name()),
 		zap.Any("clientOptions", option))
 
 	var err error
@@ -142,6 +142,6 @@ func NewMockCreatorFactory(config *config.PulsarConfig, changefeedID commonType.
 ) (pulsar.Client, error) {
 	log.Info("mock pulsar client factory created",
 		zap.String("keyspace", changefeedID.Keyspace()),
-		zap.String("changefeedID", changefeedID.Name()))
+		zap.String("changefeed", changefeedID.Name()))
 	return nil, nil
 }

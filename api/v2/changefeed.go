@@ -249,7 +249,7 @@ func (h *OpenAPIV2) CreateChangefeed(c *gin.Context) {
 		if undoErr != nil {
 			log.Warn("undo ensure changefeed start ts safety failed when creating the changefeed",
 				zap.String("keyspace", changefeedID.Keyspace()),
-				zap.String("changefeedID", changefeedID.Name()),
+				zap.String("changefeed", changefeedID.Name()),
 				zap.Uint64("startTs", cfg.StartTs),
 				zap.String("gcServiceID", createGcServiceID),
 				zap.Error(undoErr))

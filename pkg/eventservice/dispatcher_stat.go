@@ -345,7 +345,7 @@ func (a *dispatcherStat) onResolvedTs(resolvedTs uint64) bool {
 	if !a.hasReceivedFirstResolvedTs.Load() {
 		log.Info("received first resolved ts from event store",
 			zap.String("keyspace", a.changefeedStat.changefeedID.Keyspace()),
-			zap.String("changefeedID", a.changefeedStat.changefeedID.Name()),
+			zap.String("changefeed", a.changefeedStat.changefeedID.Name()),
 			zap.Stringer("dispatcherID", a.id),
 			zap.Uint64("resolvedTs", resolvedTs))
 		a.lastUpdateScanLimitTime.Store(time.Now())

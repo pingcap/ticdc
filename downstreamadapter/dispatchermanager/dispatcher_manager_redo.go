@@ -153,7 +153,7 @@ func (e *DispatcherManager) NewTableTriggerRedoDispatcher(id *heartbeatpb.Dispat
 	}()
 	log.Info("add dispatcher done",
 		zap.String("keyspace", e.changefeedID.Keyspace()),
-		zap.String("changefeedID", e.changefeedID.Name()),
+		zap.String("changefeed", e.changefeedID.Name()),
 		zap.Stringer("dispatcherID", redoDispatcher.GetId()),
 		zap.Uint64("startTs", redoDispatcher.GetStartTs()),
 		zap.String("kind", "tableTrigger"),
@@ -242,7 +242,7 @@ func (e *DispatcherManager) newRedoDispatchers(infos map[common.DispatcherID]dis
 
 		log.Info("add dispatcher done",
 			zap.String("keyspace", e.changefeedID.Keyspace()),
-			zap.String("changefeedID", e.changefeedID.Name()),
+			zap.String("changefeed", e.changefeedID.Name()),
 			zap.Stringer("dispatcherID", id),
 			zap.Int64("startTs", startTsList[idx]),
 			zap.Bool("skipDMLAsStartTs", scheduleSkipDMLAsStartTsList[idx]),
@@ -251,7 +251,7 @@ func (e *DispatcherManager) newRedoDispatchers(infos map[common.DispatcherID]dis
 	e.metricRedoCreateDispatcherDuration.Observe(time.Since(start).Seconds() / float64(len(dispatcherIds)))
 	log.Info("add dispatchers done",
 		zap.String("keyspace", e.changefeedID.Keyspace()),
-		zap.String("changefeedID", e.changefeedID.Name()),
+		zap.String("changefeed", e.changefeedID.Name()),
 		zap.Int("count", len(dispatcherIds)),
 		zap.Bool("redo", true),
 		zap.Duration("duration", time.Since(start)),
@@ -293,7 +293,7 @@ func (e *DispatcherManager) mergeRedoDispatcher(dispatcherIDs []common.Dispatche
 
 	log.Info("add dispatcher done",
 		zap.String("keyspace", e.changefeedID.Keyspace()),
-		zap.String("changefeedID", e.changefeedID.Name()),
+		zap.String("changefeed", e.changefeedID.Name()),
 		zap.Stringer("dispatcherID", mergedDispatcherID),
 		zap.String("kind", "merge"),
 		zap.Bool("redo", true))
@@ -322,7 +322,7 @@ func (e *DispatcherManager) cleanRedoDispatcher(id common.DispatcherID, schemaID
 	}
 	log.Info("remove dispatcher done",
 		zap.String("keyspace", e.changefeedID.Keyspace()),
-		zap.String("changefeedID", e.changefeedID.Name()),
+		zap.String("changefeed", e.changefeedID.Name()),
 		zap.Stringer("dispatcherID", id),
 		zap.Bool("redo", true),
 	)

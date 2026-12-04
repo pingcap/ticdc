@@ -270,7 +270,7 @@ func (s *sink) WriteBlockEvent(event commonEvent.BlockEvent) error {
 	default:
 		log.Error("unsupported kafka sink block event type",
 			zap.String("keyspace", s.changefeedID.Keyspace()),
-			zap.String("changefeedID", s.changefeedID.Name()),
+			zap.String("changefeed", s.changefeedID.Name()),
 			zap.String("eventType", commonEvent.TypeToString(event.GetType())))
 		return errors.ErrInvalidEventType.GenWithStackByArgs(commonEvent.TypeToString(event.GetType()))
 	}
@@ -471,7 +471,7 @@ func (s *sink) sendDDLEvent(event *commonEvent.DDLEvent) error {
 		if message == nil {
 			log.Info("kafka ddl event skipped",
 				zap.String("keyspace", s.changefeedID.Keyspace()),
-				zap.String("changefeedID", s.changefeedID.Name()),
+				zap.String("changefeed", s.changefeedID.Name()),
 				zap.Int64("tableID", e.GetTableID()),
 				zap.Uint64("startTs", e.GetStartTs()),
 				zap.Uint64("commitTs", e.GetCommitTs()),
@@ -505,7 +505,7 @@ func (s *sink) sendDDLEvent(event *commonEvent.DDLEvent) error {
 		}
 		log.Info("kafka ddl event sent",
 			zap.String("keyspace", s.changefeedID.Keyspace()),
-			zap.String("changefeedID", s.changefeedID.Name()),
+			zap.String("changefeed", s.changefeedID.Name()),
 			zap.Int64("tableID", e.GetTableID()),
 			zap.Uint64("startTs", e.GetStartTs()),
 			zap.Uint64("commitTs", e.GetCommitTs()))

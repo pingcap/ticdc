@@ -87,7 +87,7 @@ func testShouldDelayCursorRound(task scanTask, specification string) bool {
 	if changed {
 		log.Info("test cursor scheduling delay",
 			zap.String("keyspace", task.changefeedStat.changefeedID.Keyspace()),
-			zap.String("changefeedID", task.changefeedStat.changefeedID.Name()),
+			zap.String("changefeed", task.changefeedStat.changefeedID.Name()),
 			zap.Stringer("dispatcherID", task.id),
 			zap.Int64("tableID", task.info.GetTableSpan().TableID),
 			zap.Int("cursorRound", count),

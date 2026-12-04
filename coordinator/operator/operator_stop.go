@@ -98,7 +98,7 @@ func (m *StopChangefeedOperator) OnNodeRemove(n node.ID) {
 	if n == m.nodeID {
 		log.Info("node is stopped during stop maintainer, schedule stop command to coordinator node",
 			zap.String("keyspace", m.cfID.Keyspace()),
-			zap.String("changefeedID", m.cfID.Name()),
+			zap.String("changefeed", m.cfID.Name()),
 			zap.Stringer("node", n))
 		m.nodeID = m.coordinatorNodeID
 	}
@@ -124,7 +124,7 @@ func (m *StopChangefeedOperator) OnTaskRemoved() {
 func (m *StopChangefeedOperator) Start() {
 	log.Info("start remove maintainer operator",
 		zap.String("keyspace", m.cfID.Keyspace()),
-		zap.String("changefeedID", m.cfID.Name()))
+		zap.String("changefeed", m.cfID.Name()))
 }
 
 func (m *StopChangefeedOperator) PostFinish() {
@@ -139,7 +139,7 @@ func (m *StopChangefeedOperator) PostFinish() {
 		if err := m.backend.DeleteChangefeed(context.Background(), m.cfID); err != nil {
 			log.Warn("failed to delete changefeed",
 				zap.String("keyspace", m.cfID.Keyspace()),
-				zap.String("changefeedID", m.cfID.Name()),
+				zap.String("changefeed", m.cfID.Name()),
 				zap.Error(err))
 		}
 	} else {
@@ -150,14 +150,14 @@ func (m *StopChangefeedOperator) PostFinish() {
 		); err != nil {
 			log.Warn("failed to set changefeed progress",
 				zap.String("keyspace", m.cfID.Keyspace()),
-				zap.String("changefeedID", m.cfID.Name()),
+				zap.String("changefeed", m.cfID.Name()),
 				zap.Error(err),
 			)
 		}
 	}
 	log.Info("stop maintainer operator finished",
 		zap.String("keyspace", m.cfID.Keyspace()),
-		zap.String("changefeedID", m.cfID.Name()))
+		zap.String("changefeed", m.cfID.Name()))
 }
 
 func (m *StopChangefeedOperator) String() string {

@@ -157,7 +157,7 @@ func (d *writer) flushMessages(ctx context.Context) error {
 				if err != nil {
 					log.Error("failed to write schema file to external storage",
 						zap.String("keyspace", keyspace),
-						zap.String("changefeedID", changefeed),
+						zap.String("changefeed", changefeed),
 						zap.Int("shardID", d.shardID),
 						zap.Error(err))
 					return err
@@ -169,7 +169,7 @@ func (d *writer) flushMessages(ctx context.Context) error {
 				if err != nil {
 					log.Error("failed to generate data file path",
 						zap.String("keyspace", keyspace),
-						zap.String("changefeedID", changefeed),
+						zap.String("changefeed", changefeed),
 						zap.Int("shardID", d.shardID),
 						zap.Error(err))
 					return err
@@ -183,7 +183,7 @@ func (d *writer) flushMessages(ctx context.Context) error {
 				if err := d.writeDataFile(ctx, dataFilePath, indexFilePath, payload); err != nil {
 					log.Error("failed to write data file to external storage",
 						zap.String("keyspace", keyspace),
-						zap.String("changefeedID", changefeed),
+						zap.String("changefeed", changefeed),
 						zap.String("path", dataFilePath),
 						zap.Int("shardID", d.shardID),
 						zap.Error(err))
@@ -215,7 +215,7 @@ func (d *writer) writeDataFile(ctx context.Context, dataFilePath, indexFilePath 
 	if err := d.storage.WriteFile(ctx, indexFilePath, []byte(path.Base(dataFilePath)+"\n")); err != nil {
 		log.Error("failed to write index file to external storage",
 			zap.String("keyspace", keyspace),
-			zap.String("changefeedID", changefeed),
+			zap.String("changefeed", changefeed),
 			zap.String("path", indexFilePath),
 			zap.Int("shardID", d.shardID),
 			zap.Error(err))
@@ -256,7 +256,7 @@ func (d *writer) writeFile(ctx context.Context, filePath string, data []byte) er
 		if closeErr := writer.Close(ctx); closeErr != nil {
 			log.Warn("failed to close writer after write failure",
 				zap.String("keyspace", keyspace),
-				zap.String("changefeedID", changefeed),
+				zap.String("changefeed", changefeed),
 				zap.String("path", filePath),
 				zap.Error(closeErr))
 		}
@@ -265,7 +265,7 @@ func (d *writer) writeFile(ctx context.Context, filePath string, data []byte) er
 	if err = writer.Close(ctx); err != nil {
 		log.Error("failed to close concurrency writer",
 			zap.String("keyspace", keyspace),
-			zap.String("changefeedID", changefeed),
+			zap.String("changefeed", changefeed),
 			zap.String("path", filePath),
 			zap.Error(err))
 		return err

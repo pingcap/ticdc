@@ -109,7 +109,7 @@ func (b *Barrier) HandleStatus(from node.ID,
 		if task == nil {
 			log.Info("Get block status from unexisted dispatcher, ignore it",
 				zap.String("keyspace", request.ChangefeedID.GetKeyspace()),
-				zap.String("changefeedID", request.ChangefeedID.GetName()),
+				zap.String("changefeed", request.ChangefeedID.GetName()),
 				zap.Uint64("commitTs", status.State.BlockTs),
 				zap.String("dispatcher", dispatcherID.String()),
 				zap.Int64("mode", b.mode))
@@ -119,7 +119,7 @@ func (b *Barrier) HandleStatus(from node.ID,
 		if ownerNodeID != from {
 			log.Warn("ignore block status from non-owner dispatcher",
 				zap.String("keyspace", request.ChangefeedID.GetKeyspace()),
-				zap.String("changefeedID", request.ChangefeedID.GetName()),
+				zap.String("changefeed", request.ChangefeedID.GetName()),
 				zap.String("dispatcherID", dispatcherID.String()),
 				zap.Uint64("commitTs", status.State.BlockTs),
 				zap.String("ownerNodeID", ownerNodeID.String()),
@@ -131,7 +131,7 @@ func (b *Barrier) HandleStatus(from node.ID,
 			if !b.spanController.IsReplicating(task) {
 				log.Info("Get block status from unreplicating dispatcher, ignore it",
 					zap.String("keyspace", request.ChangefeedID.GetKeyspace()),
-					zap.String("changefeedID", request.ChangefeedID.GetName()),
+					zap.String("changefeed", request.ChangefeedID.GetName()),
 					zap.Uint64("commitTs", status.State.BlockTs),
 					zap.String("dispatcher", dispatcherID.String()),
 					zap.Int64("mode", b.mode))
@@ -168,7 +168,7 @@ func (b *Barrier) HandleStatus(from node.ID,
 			// should not happen
 			log.Error("handle block status failed, event is nil",
 				zap.String("keyspace", request.ChangefeedID.GetKeyspace()),
-				zap.String("changefeedID", request.ChangefeedID.GetName()),
+				zap.String("changefeed", request.ChangefeedID.GetName()),
 				zap.Uint64("commitTs", status.State.BlockTs),
 				zap.String("from", from.String()),
 				zap.String("detail", status.String()),
@@ -185,7 +185,7 @@ func (b *Barrier) HandleStatus(from node.ID,
 	if invalidStatusCount > 0 {
 		log.Warn("ignore invalid block statuses",
 			zap.String("keyspace", request.ChangefeedID.GetKeyspace()),
-			zap.String("changefeedID", request.ChangefeedID.GetName()),
+			zap.String("changefeed", request.ChangefeedID.GetName()),
 			zap.String("from", from.String()),
 			zap.Int("invalidStatusCount", invalidStatusCount),
 			zap.Int64("mode", b.mode))
@@ -203,7 +203,7 @@ func (b *Barrier) HandleStatus(from node.ID,
 	if len(dispatcherStatus) <= 0 {
 		log.Warn("no dispatcher status to send",
 			zap.String("keyspace", request.ChangefeedID.Keyspace),
-			zap.String("changefeedID", request.ChangefeedID.Name),
+			zap.String("changefeed", request.ChangefeedID.Name),
 			zap.String("from", from.String()),
 			zap.Int64("mode", b.mode))
 	}
@@ -415,7 +415,7 @@ func (b *Barrier) handleEventDone(changefeedID common.ChangeFeedID, dispatcherID
 	if !ok {
 		log.Debug("No block event found, ignore the event done message",
 			zap.String("keyspace", changefeedID.Keyspace()),
-			zap.String("changefeedID", changefeedID.Name()),
+			zap.String("changefeed", changefeedID.Name()),
 			zap.String("dispatcher", dispatcherID.String()),
 			zap.Uint64("commitTs", status.State.BlockTs),
 			zap.Any("state", status.State),
@@ -484,7 +484,7 @@ func (b *Barrier) handleBlockState(changefeedID common.ChangeFeedID,
 			}
 			log.Info("the block event is sent by ddl dispatcher",
 				zap.String("keyspace", changefeedID.Keyspace()),
-				zap.String("changefeedID", changefeedID.Name()),
+				zap.String("changefeed", changefeedID.Name()),
 				zap.Uint64("commitTs", blockState.BlockTs),
 				zap.String("dispatcher", dispatcherID.String()),
 				zap.Int64("mode", b.mode))
@@ -494,7 +494,7 @@ func (b *Barrier) handleBlockState(changefeedID common.ChangeFeedID,
 			// the event already in the selected state, ignore the block event just sent ack
 			log.Debug("the block event already selected, ignore the block event",
 				zap.String("keyspace", changefeedID.Keyspace()),
-				zap.String("changefeedID", changefeedID.Name()),
+				zap.String("changefeed", changefeedID.Name()),
 				zap.String("dispatcher", dispatcherID.String()),
 				zap.Uint64("commitTs", blockState.BlockTs),
 				zap.Int64("mode", b.mode),
@@ -521,7 +521,7 @@ func (b *Barrier) handleBlockState(changefeedID common.ChangeFeedID,
 			if pending := b.pendingEvents.Len(); pending > 0 {
 				log.Debug("discard db/all block event from ddl dispatcher due to pending schedule events, wait next resend",
 					zap.String("keyspace", changefeedID.Keyspace()),
-					zap.String("changefeedID", changefeedID.Name()),
+					zap.String("changefeed", changefeedID.Name()),
 					zap.Uint64("commitTs", blockState.BlockTs),
 					zap.String("dispatcher", dispatcherID.String()),
 					zap.Bool("isSyncPoint", blockState.IsSyncPoint),
@@ -635,7 +635,7 @@ func (b *Barrier) checkEventFinish(be *BarrierEvent) {
 	if be.selected.Load() {
 		log.Info("all dispatchers reported event done, remove event",
 			zap.String("keyspace", be.cfID.Keyspace()),
-			zap.String("changefeedID", be.cfID.Name()),
+			zap.String("changefeed", be.cfID.Name()),
 			zap.Uint64("commitTs", be.commitTs),
 			zap.Int64("mode", b.mode))
 		// already selected a dispatcher to write, now all dispatchers reported the block event
@@ -649,7 +649,7 @@ func (b *Barrier) tryScheduleEvent(event *BarrierEvent) bool {
 	}
 	log.Info("event trySchedule",
 		zap.String("keyspace", event.cfID.Keyspace()),
-		zap.String("changefeedID", event.cfID.Name()),
+		zap.String("changefeed", event.cfID.Name()),
 		zap.String("writerDispatcher", event.writerDispatcher.String()),
 		zap.Uint64("EventCommitTs", event.commitTs),
 		zap.Int64("mode", b.mode))
@@ -659,7 +659,7 @@ func (b *Barrier) tryScheduleEvent(event *BarrierEvent) bool {
 		if candidate == nil {
 			log.Info("no candidate here, skip",
 				zap.String("keyspace", event.cfID.Keyspace()),
-				zap.String("changefeedID", event.cfID.Name()),
+				zap.String("changefeed", event.cfID.Name()),
 				zap.String("writerDispatcher", event.writerDispatcher.String()),
 				zap.Uint64("EventCommitTs", event.commitTs),
 				zap.Bool("isSyncPoint", event.isSyncPoint),
@@ -667,7 +667,7 @@ func (b *Barrier) tryScheduleEvent(event *BarrierEvent) bool {
 		} else {
 			log.Info("event waits for a smaller commitTs before scheduling",
 				zap.String("keyspace", event.cfID.Keyspace()),
-				zap.String("changefeedID", event.cfID.Name()),
+				zap.String("changefeed", event.cfID.Name()),
 				zap.String("writerDispatcher", event.writerDispatcher.String()),
 				zap.Uint64("EventCommitTs", event.commitTs),
 				zap.Bool("isSyncPoint", event.isSyncPoint),

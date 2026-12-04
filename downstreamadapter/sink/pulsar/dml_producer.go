@@ -77,7 +77,7 @@ func newDMLProducers(
 ) (*dmlProducers, error) {
 	log.Info("Creating pulsar DML producer ...",
 		zap.String("keyspace", changefeedID.Keyspace()),
-		zap.String("changefeedID", changefeedID.Name()))
+		zap.String("changefeed", changefeedID.Name()))
 	start := time.Now()
 
 	defaultTopicName := comp.config.GetDefaultTopicName()
@@ -114,7 +114,7 @@ func newDMLProducers(
 	}
 	log.Info("Pulsar DML producer created",
 		zap.String("keyspace", p.changefeedID.Keyspace()),
-		zap.String("changefeedID", p.changefeedID.Name()),
+		zap.String("changefeed", p.changefeedID.Name()),
 		zap.Duration("duration", time.Since(start)))
 	return p, nil
 }
@@ -150,7 +150,7 @@ func (p *dmlProducers) asyncSendMessage(
 		// message to Pulsar meets error
 		log.Info("PulsarSinkAsyncSendError error injected",
 			zap.String("keyspace", p.changefeedID.Keyspace()),
-			zap.String("changefeedID", p.changefeedID.Name()))
+			zap.String("changefeed", p.changefeedID.Name()))
 		p.failpointCh <- errors.New("pulsar sink injected error")
 		failpoint.Return(nil)
 	})
@@ -175,7 +175,7 @@ func (p *dmlProducers) asyncSendMessage(
 				e := errors.WrapError(errors.ErrPulsarAsyncSendMessage, err)
 				log.Error("Pulsar DML producer async send error",
 					zap.String("keyspace", p.changefeedID.Keyspace()),
-					zap.String("changefeedID", p.changefeedID.Name()),
+					zap.String("changefeed", p.changefeedID.Name()),
 					zap.Int("messageSize", len(m.Payload)),
 					zap.String("topic", topic),
 					zap.Error(err))
@@ -189,7 +189,7 @@ func (p *dmlProducers) asyncSendMessage(
 				default:
 					log.Warn("Error channel is full in pulsar DML producer",
 						zap.String("keyspace", p.changefeedID.Keyspace()),
-						zap.String("changefeedID", p.changefeedID.Name()),
+						zap.String("changefeed", p.changefeedID.Name()),
 						zap.Error(e))
 				}
 				return
@@ -217,7 +217,7 @@ func (p *dmlProducers) close() { // We have to hold the lock to synchronize clos
 		// which could lead to panic.
 		log.Warn("Pulsar DML producer already closed",
 			zap.String("keyspace", p.changefeedID.Keyspace()),
-			zap.String("changefeedID", p.changefeedID.Name()))
+			zap.String("changefeed", p.changefeedID.Name()))
 		return
 	}
 	close(p.failpointCh)
@@ -229,7 +229,7 @@ func (p *dmlProducers) close() { // We have to hold the lock to synchronize clos
 		topicName, _ := topic.(string)
 		log.Info("Async client closed in pulsar DML producer",
 			zap.String("keyspace", p.changefeedID.Keyspace()),
-			zap.String("changefeedID", p.changefeedID.Name()),
+			zap.String("changefeed", p.changefeedID.Name()),
 			zap.Duration("duration", time.Since(start)),
 			zap.String("topic", topicName))
 	}

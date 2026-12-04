@@ -324,7 +324,7 @@ func (mc *metricsCollector) logSlowDispatchers(snapshot *metricsSnapshot) {
 
 		log.Warn("slow dispatcher by checkpointTs",
 			zap.String("keyspace", dispatcher.changefeedStat.changefeedID.Keyspace()),
-			zap.String("changefeedID", dispatcher.changefeedStat.changefeedID.Name()),
+			zap.String("changefeed", dispatcher.changefeedStat.changefeedID.Name()),
 			zap.Stringer("dispatcherID", dispatcher.id),
 			zap.Stringer("tableName", dispatcher.startTableInfo.TableName),
 			zap.Int64("tableID", dispatcher.startTableInfo.TableName.TableID),

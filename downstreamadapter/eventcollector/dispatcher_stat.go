@@ -119,7 +119,7 @@ func (d *dispatcherStat) loadCurrentEpochState() *dispatcherEpochState {
 	if state == nil {
 		log.Panic("dispatcher epoch state is not initialized",
 			zap.String("keyspace", d.target.GetChangefeedID().Keyspace()),
-			zap.String("changefeedID", d.target.GetChangefeedID().Name()),
+			zap.String("changefeed", d.target.GetChangefeedID().Name()),
 			zap.Stringer("dispatcher", d.getDispatcherID()))
 	}
 	return state
@@ -165,7 +165,7 @@ func (d *dispatcherStat) verifyEventSequence(event dispatcher.DispatcherEvent, s
 	if event.GetType() != commonEvent.TypeHandshakeEvent && state.lastEventSeq.Load() == 0 {
 		log.Warn("receive non-handshake event before handshake event, reset the dispatcher",
 			zap.String("keyspace", d.target.GetChangefeedID().Keyspace()),
-			zap.String("changefeedID", d.target.GetChangefeedID().Name()),
+			zap.String("changefeed", d.target.GetChangefeedID().Name()),
 			zap.Stringer("dispatcher", d.getDispatcherID()),
 			zap.Any("event", event.Event))
 		return false
@@ -191,7 +191,7 @@ func (d *dispatcherStat) verifyEventSequence(event dispatcher.DispatcherEvent, s
 		if event.GetSeq() != expectedSeq {
 			log.Warn("receive an out-of-order event, reset the dispatcher",
 				zap.String("keyspace", d.target.GetChangefeedID().Keyspace()),
-				zap.String("changefeedID", d.target.GetChangefeedID().Name()),
+				zap.String("changefeed", d.target.GetChangefeedID().Name()),
 				zap.Uint64("commitTs", event.GetCommitTs()),
 				zap.Stringer("dispatcher", d.getDispatcherID()),
 				zap.String("eventType", commonEvent.TypeToString(event.GetType())),
@@ -244,7 +244,7 @@ func (d *dispatcherStat) shouldForwardEventByCommitTs(event dispatcher.Dispatche
 	if shouldIgnore {
 		log.Warn("receive a event older than sendCommitTs, ignore it",
 			zap.String("keyspace", d.target.GetChangefeedID().Keyspace()),
-			zap.String("changefeedID", d.target.GetChangefeedID().Name()),
+			zap.String("changefeed", d.target.GetChangefeedID().Name()),
 			zap.Int64("tableID", d.target.GetTableSpan().TableID),
 			zap.Stringer("dispatcherID", d.getDispatcherID()),
 			zap.Uint64("eventCommitTs", event.GetCommitTs()),
@@ -326,7 +326,7 @@ func (d *dispatcherStat) handleBatchDataEvents(events []dispatcher.DispatcherEve
 			if logger.IsDebugEnabled() {
 				log.Debug("receive DML/Resolved event from a stale epoch, ignore it",
 					zap.String("keyspace", d.target.GetChangefeedID().Keyspace()),
-					zap.String("changefeedID", d.target.GetChangefeedID().Name()),
+					zap.String("changefeed", d.target.GetChangefeedID().Name()),
 					zap.Stringer("dispatcher", d.getDispatcherID()),
 					zap.String("eventType", commonEvent.TypeToString(event.GetType())),
 					zap.Any("event", event.Event))
@@ -350,7 +350,7 @@ func (d *dispatcherStat) handleBatchDataEvents(events []dispatcher.DispatcherEve
 			if tableInfo == nil {
 				log.Panic("should not happen: table info should be set before batch DML event",
 					zap.String("keyspace", d.target.GetChangefeedID().Keyspace()),
-					zap.String("changefeedID", d.target.GetChangefeedID().Name()),
+					zap.String("changefeed", d.target.GetChangefeedID().Name()),
 					zap.Stringer("dispatcher", d.getDispatcherID()))
 			}
 			// The cloudstorage sink replicate different file according the table version.
@@ -371,7 +371,7 @@ func (d *dispatcherStat) handleBatchDataEvents(events []dispatcher.DispatcherEve
 		default:
 			log.Panic("should not happen: unknown event type in batch data events",
 				zap.String("keyspace", d.target.GetChangefeedID().Keyspace()),
-				zap.String("changefeedID", d.target.GetChangefeedID().Name()),
+				zap.String("changefeed", d.target.GetChangefeedID().Name()),
 				zap.Stringer("dispatcherID", d.getDispatcherID()),
 				zap.String("eventType", commonEvent.TypeToString(event.GetType())))
 		}
@@ -385,7 +385,7 @@ func (d *dispatcherStat) handleBatchDataEvents(events []dispatcher.DispatcherEve
 		failpoint.Inject("InjectResetDispatcherAfterBatchDataEvents", func() {
 			log.Info("inject dispatcher reset after batch data events",
 				zap.String("keyspace", d.target.GetChangefeedID().Keyspace()),
-				zap.String("changefeedID", d.target.GetChangefeedID().Name()),
+				zap.String("changefeed", d.target.GetChangefeedID().Name()),
 				zap.Stringer("dispatcherID", d.getDispatcherID()),
 				zap.Uint64("checkpointTs", d.target.GetCheckpointTs()))
 			d.session.resetCurrentEventService()
@@ -412,7 +412,7 @@ func (d *dispatcherStat) handleSingleDataEvents(events []dispatcher.DispatcherEv
 	if !d.isFromCurrentEpoch(events[0], state) {
 		log.Info("receive DDL/SyncPoint/Handshake event from a stale epoch, ignore it",
 			zap.String("keyspace", d.target.GetChangefeedID().Keyspace()),
-			zap.String("changefeedID", d.target.GetChangefeedID().Name()),
+			zap.String("changefeed", d.target.GetChangefeedID().Name()),
 			zap.Stringer("dispatcher", d.getDispatcherID()),
 			zap.String("eventType", commonEvent.TypeToString(events[0].GetType())),
 			zap.Uint64("eventEpoch", events[0].GetEpoch()),
@@ -438,7 +438,7 @@ func (d *dispatcherStat) handleSingleDataEvents(events []dispatcher.DispatcherEv
 		if err != nil {
 			log.Error("failed to apply routing to DDL event",
 				zap.String("keyspace", d.target.GetChangefeedID().Keyspace()),
-				zap.String("changefeedID", d.target.GetChangefeedID().Name()),
+				zap.String("changefeed", d.target.GetChangefeedID().Name()),
 				zap.Stringer("dispatcher", d.getDispatcherID()),
 				zap.Error(err))
 			if target, ok := d.target.(dispatcher.Dispatcher); ok {
@@ -489,7 +489,7 @@ func (d *dispatcherStat) updateTableInfoByDDL(ddl *commonEvent.DDLEvent) {
 	if change.PhysicalTableID != tableSpan.TableID {
 		log.Error("table state change was delivered to the wrong dispatcher",
 			zap.String("keyspace", d.target.GetChangefeedID().Keyspace()),
-			zap.String("changefeedID", d.target.GetChangefeedID().Name()),
+			zap.String("changefeed", d.target.GetChangefeedID().Name()),
 			zap.Uint64("commitTs", ddl.FinishedTs),
 			zap.Stringer("dispatcher", d.getDispatcherID()),
 			zap.Int64("expectedPhysicalTableID", tableSpan.TableID),
@@ -553,7 +553,7 @@ func (d *dispatcherStat) handleDropEvent(event dispatcher.DispatcherEvent) {
 	if !ok {
 		log.Panic("drop event is not a drop event",
 			zap.String("keyspace", d.target.GetChangefeedID().Keyspace()),
-			zap.String("changefeedID", d.target.GetChangefeedID().Name()),
+			zap.String("changefeed", d.target.GetChangefeedID().Name()),
 			zap.Stringer("dispatcher", d.getDispatcherID()),
 			zap.Any("event", event))
 	}
@@ -563,7 +563,7 @@ func (d *dispatcherStat) handleDropEvent(event dispatcher.DispatcherEvent) {
 		if logger.IsDebugEnabled() {
 			log.Debug("receive a drop event from a stale epoch, ignore it",
 				zap.String("keyspace", d.target.GetChangefeedID().Keyspace()),
-				zap.String("changefeedID", d.target.GetChangefeedID().Name()),
+				zap.String("changefeed", d.target.GetChangefeedID().Name()),
 				zap.Stringer("dispatcher", d.getDispatcherID()),
 				zap.Any("event", event.Event))
 		}
@@ -572,7 +572,7 @@ func (d *dispatcherStat) handleDropEvent(event dispatcher.DispatcherEvent) {
 
 	log.Info("received a dropEvent, need to reset the dispatcher",
 		zap.String("keyspace", d.target.GetChangefeedID().Keyspace()),
-		zap.String("changefeedID", d.target.GetChangefeedID().Name()),
+		zap.String("changefeed", d.target.GetChangefeedID().Name()),
 		zap.Uint64("commitTs", dropEvent.GetCommitTs()),
 		zap.Stringer("dispatcher", d.getDispatcherID()),
 		zap.Uint64("sequence", dropEvent.GetSeq()),
@@ -584,7 +584,7 @@ func (d *dispatcherStat) handleDropEvent(event dispatcher.DispatcherEvent) {
 func (d *dispatcherStat) handleHandshakeEvent(event dispatcher.DispatcherEvent) {
 	log.Info("handle handshake event",
 		zap.String("keyspace", d.target.GetChangefeedID().Keyspace()),
-		zap.String("changefeedID", d.target.GetChangefeedID().Name()),
+		zap.String("changefeed", d.target.GetChangefeedID().Name()),
 		zap.Stringer("dispatcher", d.getDispatcherID()),
 		zap.Any("event", event))
 
@@ -596,7 +596,7 @@ func (d *dispatcherStat) handleHandshakeEvent(event dispatcher.DispatcherEvent) 
 	if !d.isFromCurrentEpoch(event, state) {
 		log.Info("receive a handshake event from a stale epoch, ignore it",
 			zap.String("keyspace", d.target.GetChangefeedID().Keyspace()),
-			zap.String("changefeedID", d.target.GetChangefeedID().Name()),
+			zap.String("changefeed", d.target.GetChangefeedID().Name()),
 			zap.Stringer("dispatcher", d.getDispatcherID()),
 			zap.Any("event", event.Event))
 		return
@@ -604,7 +604,7 @@ func (d *dispatcherStat) handleHandshakeEvent(event dispatcher.DispatcherEvent) 
 	if event.GetSeq() != 1 {
 		log.Warn("should not happen: handshake event sequence number is not 1",
 			zap.String("keyspace", d.target.GetChangefeedID().Keyspace()),
-			zap.String("changefeedID", d.target.GetChangefeedID().Name()),
+			zap.String("changefeed", d.target.GetChangefeedID().Name()),
 			zap.Stringer("dispatcher", d.getDispatcherID()),
 			zap.Uint64("sequence", event.GetSeq()))
 		return
@@ -615,7 +615,7 @@ func (d *dispatcherStat) handleHandshakeEvent(event dispatcher.DispatcherEvent) 
 		if err != nil {
 			log.Error("failed to apply routing to handshake table info",
 				zap.String("keyspace", d.target.GetChangefeedID().Keyspace()),
-				zap.String("changefeedID", d.target.GetChangefeedID().Name()),
+				zap.String("changefeed", d.target.GetChangefeedID().Name()),
 				zap.Stringer("dispatcher", d.getDispatcherID()),
 				zap.Error(err))
 			if target, ok := d.target.(dispatcher.Dispatcher); ok {

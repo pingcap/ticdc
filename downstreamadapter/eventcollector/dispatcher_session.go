@@ -380,7 +380,7 @@ func (s *dispatcherSession) retryCurrentRegistrationIfRemovedFrom(serverID node.
 	}
 	log.Info("dispatcher removed in current event service, retry registration",
 		zap.String("keyspace", s.target.GetChangefeedID().Keyspace()),
-		zap.String("changefeedID", s.target.GetChangefeedID().Name()),
+		zap.String("changefeed", s.target.GetChangefeedID().Name()),
 		zap.Stringer("dispatcherID", s.target.GetId()),
 		zap.Stringer("eventServiceID", serverID))
 	if !s.beginRegister(serverID) {
@@ -431,7 +431,7 @@ func (s *dispatcherSession) resetCurrentEventService() {
 	if serverID.IsEmpty() {
 		log.Warn("skip reset because current event service is empty",
 			zap.String("keyspace", s.target.GetChangefeedID().Keyspace()),
-			zap.String("changefeedID", s.target.GetChangefeedID().Name()),
+			zap.String("changefeed", s.target.GetChangefeedID().Name()),
 			zap.Stringer("dispatcher", s.target.GetId()))
 		return
 	}
@@ -460,7 +460,7 @@ func (s *dispatcherSession) doResetLocked(serverID node.ID, resetTs uint64) {
 	s.sendMessage(msg)
 	log.Info("send reset dispatcher request to event service",
 		zap.String("keyspace", s.target.GetChangefeedID().Keyspace()),
-		zap.String("changefeedID", s.target.GetChangefeedID().Name()),
+		zap.String("changefeed", s.target.GetChangefeedID().Name()),
 		zap.Stringer("dispatcher", s.target.GetId()),
 		zap.Stringer("eventServiceID", serverID),
 		zap.Uint64("epoch", epoch),
@@ -487,7 +487,7 @@ func (s *dispatcherSession) remove() {
 func (s *dispatcherSession) removeFromLocked(serverID node.ID) {
 	log.Info("send remove dispatcher request to event service",
 		zap.String("keyspace", s.target.GetChangefeedID().Keyspace()),
-		zap.String("changefeedID", s.target.GetChangefeedID().Name()),
+		zap.String("changefeed", s.target.GetChangefeedID().Name()),
 		zap.Stringer("dispatcher", s.target.GetId()),
 		zap.Stringer("eventServiceID", serverID))
 	msg := messaging.NewSingleTargetMessage(
@@ -569,7 +569,7 @@ func (s *dispatcherSession) handleAcceptedLocalReadyLocked(resetTs uint64) {
 	}
 	log.Info("received ready signal from local event service, prepare to reset the dispatcher",
 		zap.String("keyspace", s.target.GetChangefeedID().Keyspace()),
-		zap.String("changefeedID", s.target.GetChangefeedID().Name()),
+		zap.String("changefeed", s.target.GetChangefeedID().Name()),
 		zap.Stringer("dispatcher", s.target.GetId()))
 	s.doResetLocked(s.localServerID, resetTs)
 }
@@ -578,13 +578,13 @@ func (s *dispatcherSession) handleAcceptedRemoteReadyLocked(serverID node.ID) {
 	if s.readyCallback != nil {
 		log.Panic("ready callback should be nil when accepting remote ready",
 			zap.String("keyspace", s.target.GetChangefeedID().Keyspace()),
-			zap.String("changefeedID", s.target.GetChangefeedID().Name()),
+			zap.String("changefeed", s.target.GetChangefeedID().Name()),
 			zap.Stringer("dispatcher", s.target.GetId()),
 			zap.Stringer("eventServiceID", serverID))
 	}
 	log.Info("received ready signal from remote event service, prepare to reset the dispatcher",
 		zap.String("keyspace", s.target.GetChangefeedID().Keyspace()),
-		zap.String("changefeedID", s.target.GetChangefeedID().Name()),
+		zap.String("changefeed", s.target.GetChangefeedID().Name()),
 		zap.Stringer("dispatcher", s.target.GetId()),
 		zap.Stringer("eventServiceID", serverID))
 	s.doResetLocked(serverID, s.target.GetCheckpointTs())
@@ -680,7 +680,7 @@ func (s *dispatcherSession) startRemoteProbing(nodes []string) {
 	}
 	log.Info("set remote candidates",
 		zap.String("keyspace", s.target.GetChangefeedID().Keyspace()),
-		zap.String("changefeedID", s.target.GetChangefeedID().Name()),
+		zap.String("changefeed", s.target.GetChangefeedID().Name()),
 		zap.Stringer("dispatcherID", s.target.GetId()),
 		zap.Int64("tableID", s.target.GetTableSpan().TableID),
 		zap.Strings("nodes", nodes))

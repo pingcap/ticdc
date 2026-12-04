@@ -287,7 +287,7 @@ func NewMaintainer(cfID common.ChangeFeedID,
 
 	log.Info("changefeed maintainer started",
 		zap.String("keyspace", cfID.Keyspace()),
-		zap.String("changefeedID", cfID.Name()),
+		zap.String("changefeed", cfID.Name()),
 		zap.String("state", string(info.State)),
 		zap.Uint64("checkpointTs", checkpointTs),
 		zap.String("dispatcherID", tableTriggerEventDispatcherID.String()),
@@ -329,7 +329,7 @@ func (m *Maintainer) HandleEvent(event *Event) bool {
 			if event.eventType == EventMessage {
 				log.Info("maintainer is too slow",
 					zap.String("keyspace", m.changefeedID.Keyspace()),
-					zap.String("changefeedID", m.changefeedID.Name()),
+					zap.String("changefeed", m.changefeedID.Name()),
 					zap.Int("eventType", event.eventType),
 					zap.Duration("duration", duration),
 					zap.String("from", event.message.From.String()),
@@ -340,7 +340,7 @@ func (m *Maintainer) HandleEvent(event *Event) bool {
 			} else {
 				log.Info("maintainer is too slow",
 					zap.String("keyspace", m.changefeedID.Keyspace()),
-					zap.String("changefeedID", m.changefeedID.Name()),
+					zap.String("changefeed", m.changefeedID.Name()),
 					zap.Int("eventType", event.eventType),
 					zap.Duration("duration", duration))
 			}
@@ -351,7 +351,7 @@ func (m *Maintainer) HandleEvent(event *Event) bool {
 	if m.scheduleState.Load() == int32(heartbeatpb.ComponentState_Stopped) {
 		log.Warn("maintainer is stopped, stop handling event",
 			zap.String("keyspace", m.changefeedID.Keyspace()),
-			zap.String("changefeedID", m.changefeedID.Name()),
+			zap.String("changefeed", m.changefeedID.Name()),
 			zap.Uint64("checkpointTs", m.getWatermark().CheckpointTs),
 			zap.Uint64("resolvedTs", m.getWatermark().ResolvedTs),
 		)
@@ -459,7 +459,7 @@ func (m *Maintainer) initialize() error {
 	start := time.Now()
 	log.Info("start to initialize changefeed maintainer",
 		zap.String("keyspace", m.changefeedID.Keyspace()),
-		zap.String("changefeedID", m.changefeedID.Name()))
+		zap.String("changefeed", m.changefeedID.Name()))
 
 	failpoint.Inject("NewChangefeedRetryError", func() {
 		failpoint.Return(errors.New("failpoint injected retriable error"))
@@ -476,7 +476,7 @@ func (m *Maintainer) initialize() error {
 	nodes := m.nodeManager.GetAliveNodes()
 	log.Info("changefeed bootstrap initial nodes",
 		zap.String("keyspace", m.changefeedID.Keyspace()),
-		zap.String("changefeedID", m.changefeedID.Name()),
+		zap.String("changefeed", m.changefeedID.Name()),
 		zap.Stringer("selfNodeID", m.selfNode.ID),
 		zap.Int("nodeCount", len(nodes)))
 
@@ -485,7 +485,7 @@ func (m *Maintainer) initialize() error {
 
 	log.Info("changefeed maintainer initialized",
 		zap.String("keyspace", m.changefeedID.Keyspace()),
-		zap.String("changefeedID", m.changefeedID.Name()),
+		zap.String("changefeed", m.changefeedID.Name()),
 		zap.String("status", common.FormatMaintainerStatus(m.GetMaintainerStatus())),
 		zap.String("info", m.info.String()),
 		zap.Duration("duration", time.Since(start)))
@@ -562,7 +562,7 @@ func (m *Maintainer) onMessage(msg *messaging.TargetMessage) {
 		if !m.isMaintainerEpochRequestAllowed(req.MaintainerEpoch) {
 			log.Warn("drop stale remove maintainer request",
 				zap.String("keyspace", m.changefeedID.Keyspace()),
-				zap.String("changefeedID", m.changefeedID.Name()),
+				zap.String("changefeed", m.changefeedID.Name()),
 				zap.Stringer("from", msg.From),
 				zap.Uint64("requestMaintainerEpoch", req.MaintainerEpoch),
 				zap.Uint64("currentMaintainerEpoch", m.currentMaintainerEpoch()))
@@ -604,7 +604,7 @@ func (m *Maintainer) onRemoveMaintainer(cascade, changefeedRemoved bool) {
 		// leaving the maintainer permanently not bootstrapped and the coordinator stuck retrying.
 		log.Info("ignore non-cascade remove request before bootstrap",
 			zap.String("keyspace", m.changefeedID.Keyspace()),
-			zap.String("changefeedID", m.changefeedID.Name()))
+			zap.String("changefeed", m.changefeedID.Name()))
 		return
 	}
 	m.removing.Store(true)
@@ -623,7 +623,7 @@ func (m *Maintainer) onRemoveMaintainer(cascade, changefeedRemoved bool) {
 		m.scheduleState.Store(int32(heartbeatpb.ComponentState_Stopped))
 		log.Info("changefeed maintainer closed",
 			zap.String("keyspace", m.changefeedID.Keyspace()),
-			zap.String("changefeedID", m.changefeedID.Name()),
+			zap.String("changefeed", m.changefeedID.Name()),
 			zap.Uint64("checkpointTs", m.getWatermark().CheckpointTs),
 			zap.Bool("removed", m.removed.Load()))
 	}
@@ -663,7 +663,7 @@ func (m *Maintainer) onNodeChanged() {
 	addedNodes, removedNodes, requests, responses := m.bootstrapper.HandleNodesChange(m.nodeManager.GetAliveNodes())
 	log.Info("maintainer node changed",
 		zap.String("keyspace", m.changefeedID.Keyspace()),
-		zap.String("changefeedID", m.changefeedID.Name()),
+		zap.String("changefeed", m.changefeedID.Name()),
 		zap.Int("addedCount", len(addedNodes)),
 		zap.Int("removedCount", len(removedNodes)),
 		zap.Any("addedNodes", addedNodes),
@@ -693,7 +693,7 @@ func (m *Maintainer) handleRedoMetaTsMessage(ctx context.Context) {
 			if !m.initialized.Load() {
 				log.Warn("can not advance redoTs since not bootstrapped",
 					zap.String("keyspace", m.changefeedID.Keyspace()),
-					zap.String("changefeedID", m.changefeedID.Name()))
+					zap.String("changefeed", m.changefeedID.Name()))
 				break
 			}
 			needUpdate := false
@@ -754,7 +754,7 @@ func (m *Maintainer) calCheckpointTs(ctx context.Context) {
 		if !m.initialized.Load() {
 			log.Warn("can not advance checkpointTs since not bootstrapped",
 				zap.String("keyspace", m.changefeedID.Keyspace()),
-				zap.String("changefeedID", m.changefeedID.Name()),
+				zap.String("changefeed", m.changefeedID.Name()),
 				zap.Uint64("checkpointTs", m.getWatermark().CheckpointTs),
 				zap.Uint64("resolvedTs", m.getWatermark().ResolvedTs))
 			continue
@@ -821,7 +821,7 @@ func (m *Maintainer) calculateNewCheckpointTs() (*heartbeatpb.Watermark, bool) {
 			updateCheckpointTs = false
 			log.Warn("checkpointTs can not be advanced, since missing capture heartbeat",
 				zap.String("keyspace", m.changefeedID.Keyspace()),
-				zap.String("changefeedID", m.changefeedID.Name()),
+				zap.String("changefeed", m.changefeedID.Name()),
 				zap.Uint64("checkpointTs", m.getWatermark().CheckpointTs),
 				zap.Uint64("resolvedTs", m.getWatermark().ResolvedTs),
 				zap.Any("node", id))
@@ -844,7 +844,7 @@ func (m *Maintainer) calculateNewCheckpointTs() (*heartbeatpb.Watermark, bool) {
 	if newWatermark.CheckpointTs == math.MaxUint64 {
 		log.Debug("checkpointTs can not be advanced, since global checkpoint is invalid",
 			zap.String("keyspace", m.changefeedID.Keyspace()),
-			zap.String("changefeedID", m.changefeedID.Name()),
+			zap.String("changefeed", m.changefeedID.Name()),
 			zap.Uint64("resolvedTs", newWatermark.ResolvedTs),
 			zap.Uint64("minCheckpointTsForScheduler", minCheckpointTsForScheduler),
 			zap.Uint64("minCheckpointTsForBarrier", minCheckpointTsForBarrier))
@@ -853,7 +853,7 @@ func (m *Maintainer) calculateNewCheckpointTs() (*heartbeatpb.Watermark, bool) {
 
 	log.Debug("can advance checkpointTs",
 		zap.String("keyspace", m.changefeedID.Keyspace()),
-		zap.String("changefeedID", m.changefeedID.Name()),
+		zap.String("changefeed", m.changefeedID.Name()),
 		zap.Uint64("newCheckpointTs", newWatermark.CheckpointTs),
 		zap.Uint64("newResolvedTs", newWatermark.ResolvedTs),
 		zap.Uint64("minCheckpointTsForScheduler", minCheckpointTsForScheduler),
@@ -883,7 +883,7 @@ func (m *Maintainer) calculateNewRedoCheckpointTs() (*heartbeatpb.Watermark, boo
 			updateCheckpointTs = false
 			log.Warn("redo checkpointTs can not be advanced, since missing capture heartbeat",
 				zap.String("keyspace", m.changefeedID.Keyspace()),
-				zap.String("changefeedID", m.changefeedID.Name()),
+				zap.String("changefeed", m.changefeedID.Name()),
 				zap.Any("node", id))
 			continue
 		}
@@ -900,7 +900,7 @@ func (m *Maintainer) calculateNewRedoCheckpointTs() (*heartbeatpb.Watermark, boo
 	if newWatermark.CheckpointTs == math.MaxUint64 {
 		log.Debug("redo checkpointTs can not be advanced, since redo global checkpoint is invalid",
 			zap.String("keyspace", m.changefeedID.Keyspace()),
-			zap.String("changefeedID", m.changefeedID.Name()),
+			zap.String("changefeed", m.changefeedID.Name()),
 			zap.Uint64("resolvedTs", newWatermark.ResolvedTs),
 			zap.Uint64("minCheckpointTsForScheduler", minRedoCheckpointTsForScheduler),
 			zap.Uint64("minCheckpointTsForBarrier", minRedoCheckpointTsForBarrier))
@@ -909,7 +909,7 @@ func (m *Maintainer) calculateNewRedoCheckpointTs() (*heartbeatpb.Watermark, boo
 
 	log.Debug("can advance redo checkpointTs",
 		zap.String("keyspace", m.changefeedID.Keyspace()),
-		zap.String("changefeedID", m.changefeedID.Name()),
+		zap.String("changefeed", m.changefeedID.Name()),
 		zap.Uint64("newCheckpointTs", newWatermark.CheckpointTs),
 		zap.Uint64("newResolvedTs", newWatermark.ResolvedTs),
 		zap.Uint64("minCheckpointTsForScheduler", minRedoCheckpointTsForScheduler),
@@ -955,7 +955,7 @@ func (m *Maintainer) sendMessages(msgs []*messaging.TargetMessage) {
 		if err != nil {
 			log.Debug("failed to send maintainer request",
 				zap.String("keyspace", m.changefeedID.Keyspace()),
-				zap.String("changefeedID", m.changefeedID.Name()),
+				zap.String("changefeed", m.changefeedID.Name()),
 				zap.Any("msg", msg),
 				zap.Error(err))
 		}
@@ -1011,7 +1011,7 @@ func (m *Maintainer) onHeartbeatRequest(msg *messaging.TargetMessage) {
 	if req.Err != nil {
 		log.Error("dispatcher report an error",
 			zap.String("keyspace", m.changefeedID.Keyspace()),
-			zap.String("changefeedID", m.changefeedID.Name()),
+			zap.String("changefeed", m.changefeedID.Name()),
 			zap.Stringer("sourceNode", msg.From),
 			zap.String("error", req.Err.Message))
 		m.onError(msg.From, req.Err)
@@ -1114,7 +1114,7 @@ func (m *Maintainer) onBlockStateRequest(msg *messaging.TargetMessage) {
 func (m *Maintainer) onMaintainerBootstrapResponse(msg *messaging.TargetMessage) {
 	log.Info("maintainer received bootstrap response",
 		zap.String("keyspace", m.changefeedID.Keyspace()),
-		zap.String("changefeedID", m.changefeedID.Name()),
+		zap.String("changefeed", m.changefeedID.Name()),
 		zap.Stringer("sourceNodeID", msg.From))
 
 	resp := msg.Message[0].(*heartbeatpb.MaintainerBootstrapResponse)
@@ -1125,7 +1125,7 @@ func (m *Maintainer) onMaintainerBootstrapResponse(msg *messaging.TargetMessage)
 	if resp.Err != nil {
 		log.Warn("maintainer bootstrap failed",
 			zap.String("keyspace", m.changefeedID.Keyspace()),
-			zap.String("changefeedID", m.changefeedID.Name()),
+			zap.String("changefeed", m.changefeedID.Name()),
 			zap.String("error", resp.Err.Message))
 		m.onError(msg.From, resp.Err)
 		return
@@ -1144,7 +1144,7 @@ func (m *Maintainer) onMaintainerBootstrapResponse(msg *messaging.TargetMessage)
 func (m *Maintainer) onMaintainerPostBootstrapResponse(msg *messaging.TargetMessage) {
 	log.Info("received maintainer post bootstrap response",
 		zap.String("keyspace", m.changefeedID.Keyspace()),
-		zap.String("changefeedID", m.changefeedID.Name()),
+		zap.String("changefeed", m.changefeedID.Name()),
 		zap.Any("server", msg.From))
 	resp := msg.Message[0].(*heartbeatpb.MaintainerPostBootstrapResponse)
 	if !m.isMaintainerEpochResponseAllowed(resp.MaintainerEpoch) {
@@ -1154,7 +1154,7 @@ func (m *Maintainer) onMaintainerPostBootstrapResponse(msg *messaging.TargetMess
 	if resp.Err != nil {
 		log.Warn("maintainer post bootstrap failed",
 			zap.String("keyspace", m.changefeedID.Keyspace()),
-			zap.String("changefeedID", m.changefeedID.Name()),
+			zap.String("changefeed", m.changefeedID.Name()),
 			zap.String("error", resp.Err.Message))
 		m.onError(msg.From, resp.Err)
 		return
@@ -1187,7 +1187,7 @@ func (m *Maintainer) isMaintainerEpochRequestAllowed(requestEpoch uint64) bool {
 func (m *Maintainer) logDroppedMaintainerResponse(responseType string, from node.ID, responseEpoch uint64) {
 	log.Warn("drop stale maintainer response",
 		zap.String("keyspace", m.changefeedID.Keyspace()),
-		zap.String("changefeedID", m.changefeedID.Name()),
+		zap.String("changefeed", m.changefeedID.Name()),
 		zap.String("responseType", responseType),
 		zap.Stringer("from", from),
 		zap.Uint64("responseMaintainerEpoch", responseEpoch),
@@ -1244,7 +1244,7 @@ func (m *Maintainer) onBootstrapResponses(responses map[node.ID]*heartbeatpb.Mai
 	m.initialized.Store(true)
 	log.Info("changefeed maintainer bootstrapped",
 		zap.String("keyspace", m.changefeedID.Keyspace()),
-		zap.String("changefeedID", m.changefeedID.Name()))
+		zap.String("changefeed", m.changefeedID.Name()))
 	// Memory Consumption is 64(tableName/schemaName limit) * 4(utf8.UTFMax) * 2(tableName+schemaName) * tableNum
 	// For an extreme case(100w tables, and 64 utf8 characters for each name), the memory consumption is about 488MB.
 	// For a normal case(100w tables, and 16 ascii characters for each name), the memory consumption is about 30MB.
@@ -1274,7 +1274,7 @@ func (m *Maintainer) onMaintainerCloseResponse(from node.ID, response *heartbeat
 		// response from a superseded maintainer can share this changefeed ID.
 		log.Warn("drop unexpected maintainer close response",
 			zap.String("keyspace", m.changefeedID.Keyspace()),
-			zap.String("changefeedID", m.changefeedID.Name()),
+			zap.String("changefeed", m.changefeedID.Name()),
 			zap.Stringer("from", from),
 			zap.Uint64("responseMaintainerEpoch", response.MaintainerEpoch),
 			zap.Uint64("currentMaintainerEpoch", m.currentMaintainerEpoch()))
@@ -1345,7 +1345,7 @@ func (m *Maintainer) trySendMaintainerCloseRequestToAllNode() bool {
 		m.sendMessages(msgs)
 		log.Info("send maintainer close request to all dispatcher managers",
 			zap.String("keyspace", m.changefeedID.Keyspace()),
-			zap.String("changefeedID", m.changefeedID.Name()),
+			zap.String("changefeed", m.changefeedID.Name()),
 			zap.Uint64("checkpointTs", m.getWatermark().CheckpointTs),
 			zap.Int("nodeCount", len(msgs)))
 	}
@@ -1357,7 +1357,7 @@ func (m *Maintainer) trySendMaintainerCloseRequestToAllNode() bool {
 func (m *Maintainer) handleError(err error) {
 	log.Error("an error occurred in maintainer",
 		zap.String("keyspace", m.changefeedID.Keyspace()),
-		zap.String("changefeedID", m.changefeedID.Name()),
+		zap.String("changefeed", m.changefeedID.Name()),
 		zap.Error(err))
 	var code string
 	if rfcCode, ok := errors.RFCCode(err); ok {
@@ -1390,7 +1390,7 @@ func (m *Maintainer) createBootstrapMessageFactory() bootstrap.NewBootstrapReque
 	if err != nil {
 		log.Panic("marshal changefeed info failed",
 			zap.String("keyspace", m.changefeedID.Keyspace()),
-			zap.String("changefeedID", m.changefeedID.Name()),
+			zap.String("changefeed", m.changefeedID.Name()),
 			zap.Error(err))
 	}
 	return func(targetNodeID node.ID, targetAddr string) *messaging.TargetMessage {
@@ -1409,7 +1409,7 @@ func (m *Maintainer) createBootstrapMessageFactory() bootstrap.NewBootstrapReque
 		if targetNodeID == m.selfNode.ID {
 			log.Info("create table event trigger dispatcher bootstrap message",
 				zap.String("keyspace", m.changefeedID.Keyspace()),
-				zap.String("changefeedID", m.changefeedID.Name()),
+				zap.String("changefeed", m.changefeedID.Name()),
 				zap.String("nodeAddr", targetAddr),
 				zap.Any("nodeID", targetNodeID),
 				zap.String("dispatcherID", m.ddlSpan.ID.String()),
@@ -1424,7 +1424,7 @@ func (m *Maintainer) createBootstrapMessageFactory() bootstrap.NewBootstrapReque
 
 		log.Info("maintainer new bootstrap message to dispatcher orchestrator",
 			zap.String("keyspace", m.changefeedID.Keyspace()),
-			zap.String("changefeedID", m.changefeedID.Name()),
+			zap.String("changefeed", m.changefeedID.Name()),
 			zap.Uint64("startTs", m.startCheckpointTs),
 			zap.String("nodeAddr", targetAddr),
 			zap.Any("nodeID", targetNodeID))

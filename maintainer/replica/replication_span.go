@@ -68,7 +68,7 @@ func NewSpanReplication(cfID common.ChangeFeedID,
 	})
 	log.Info("span replication created",
 		zap.String("keyspace", cfID.Keyspace()),
-		zap.String("changefeedID", cfID.Name()),
+		zap.String("changefeed", cfID.Name()),
 		zap.String("dispatcherID", id.String()),
 		zap.Int64("tableID", span.TableID),
 		zap.String("tableSpan", common.FormatTableSpan(span)),
@@ -93,7 +93,7 @@ func NewWorkingSpanReplication(
 	r.initStatus(status)
 	log.Info("span replication created",
 		zap.String("keyspace", cfID.Keyspace()),
-		zap.String("changefeedID", cfID.Name()),
+		zap.String("changefeed", cfID.Name()),
 		zap.String("dispatcherID", id.String()),
 		zap.Int64("tableID", span.TableID),
 		zap.String("tableSpan", common.FormatTableSpan(span)),
@@ -128,7 +128,7 @@ func (r *SpanReplication) initStatus(status *heartbeatpb.TableSpanStatus) {
 	if status == nil || status.CheckpointTs == 0 {
 		log.Panic("add replica with invalid checkpoint ts",
 			zap.String("keyspace", r.ChangefeedID.Keyspace()),
-			zap.String("changefeedID", r.ChangefeedID.Name()),
+			zap.String("changefeed", r.ChangefeedID.Name()),
 			zap.String("dispatcherID", r.ID.String()),
 			zap.Uint64("checkpointTs", status.CheckpointTs),
 		)
@@ -149,7 +149,7 @@ func (r *SpanReplication) initGroupID() {
 	if !common.IsSubSpan(span, totalSpan) {
 		log.Warn("invalid span range",
 			zap.String("keyspace", r.ChangefeedID.Keyspace()),
-			zap.String("changefeedID", r.ChangefeedID.Name()),
+			zap.String("changefeed", r.ChangefeedID.Name()),
 			zap.String("dispatcherID", r.ID.String()),
 			zap.Int64("tableID", span.TableID),
 			zap.String("totalSpan", common.FormatTableSpan(&totalSpan)),

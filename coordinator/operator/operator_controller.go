@@ -145,7 +145,7 @@ func (oc *Controller) AddOperator(op operator.Operator[common.ChangeFeedID, *hea
 			zap.String("role", oc.role),
 			zap.String("operator", op.String()),
 			zap.String("keyspace", op.ID().Keyspace()),
-			zap.String("changefeedID", op.ID().Name()),
+			zap.String("changefeed", op.ID().Name()),
 			zap.Error(err))
 		return false
 	}
@@ -335,7 +335,7 @@ func (oc *Controller) stopChangefeed(
 	if scheduledNode == "" {
 		log.Info("changefeed is not scheduled, try stop maintainer using coordinator node",
 			zap.String("keyspace", cfID.Keyspace()),
-			zap.String("changefeedID", cfID.Name()),
+			zap.String("changefeed", cfID.Name()),
 			zap.String("role", oc.role),
 			zap.Bool("removed", removed))
 		scheduledNode = oc.selfNode.ID
@@ -376,7 +376,7 @@ func (oc *Controller) pushStopChangefeedOperator(
 			if oldStop.changefeedRemoved {
 				log.Info("changefeed is in removing progress, skip the stop operator",
 					zap.String("keyspace", cfID.Keyspace()),
-					zap.String("changefeedID", cfID.Name()),
+					zap.String("changefeed", cfID.Name()),
 					zap.String("role", oc.role))
 				return oldStop
 			}
@@ -390,7 +390,7 @@ func (oc *Controller) pushStopChangefeedOperator(
 		}
 		log.Info("changefeed is stopped, replace the old one",
 			zap.String("keyspace", cfID.Keyspace()),
-			zap.String("changefeedID", cfID.Name()),
+			zap.String("changefeed", cfID.Name()),
 			zap.String("role", oc.role),
 			zap.String("operator", old.OP.String()))
 		old.OP.OnTaskRemoved()

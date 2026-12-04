@@ -279,7 +279,7 @@ func (c *EventCollector) PrepareAddDispatcher(
 	if err != nil {
 		log.Warn("add dispatcher failed",
 			zap.String("keyspace", changefeedID.Keyspace()),
-			zap.String("changefeedID", changefeedID.Name()),
+			zap.String("changefeed", changefeedID.Name()),
 			zap.Stringer("dispatcherID", target.GetId()),
 			zap.Int64("tableID", target.GetTableSpan().GetTableID()),
 			zap.Error(err))
@@ -287,7 +287,7 @@ func (c *EventCollector) PrepareAddDispatcher(
 	stat.run()
 	log.Info("add dispatcher done",
 		zap.String("keyspace", changefeedID.Keyspace()),
-		zap.String("changefeedID", changefeedID.Name()),
+		zap.String("changefeed", changefeedID.Name()),
 		zap.Stringer("dispatcherID", target.GetId()),
 		zap.Int64("tableID", target.GetTableSpan().GetTableID()),
 		zap.Uint64("startTs", target.GetStartTs()),
@@ -302,7 +302,7 @@ func (c *EventCollector) CommitAddDispatcher(target dispatcher.DispatcherService
 	if !ok {
 		log.Warn("add dispatcher failed since dispatcher not found",
 			zap.String("keyspace", changefeedID.Keyspace()),
-			zap.String("changefeedID", changefeedID.Name()),
+			zap.String("changefeed", changefeedID.Name()),
 			zap.Stringer("dispatcherID", target.GetId()),
 			zap.Int64("tableID", target.GetTableSpan().GetTableID()),
 			zap.Uint64("startTs", startTs))
@@ -319,7 +319,7 @@ func (c *EventCollector) RemoveDispatcher(target dispatcher.DispatcherService) {
 	defer func() {
 		fields := []zap.Field{
 			zap.String("keyspace", changefeedID.Keyspace()),
-			zap.String("changefeedID", changefeedID.Name()),
+			zap.String("changefeed", changefeedID.Name()),
 			zap.Stringer("dispatcherID", target.GetId()),
 			zap.Int64("tableID", target.GetTableSpan().GetTableID()),
 			zap.Uint64("startTs", target.GetStartTs()),
@@ -343,7 +343,7 @@ func (c *EventCollector) RemoveDispatcher(target dispatcher.DispatcherService) {
 	if err != nil {
 		log.Error("remove dispatcher failed",
 			zap.String("keyspace", changefeedID.Keyspace()),
-			zap.String("changefeedID", changefeedID.Name()),
+			zap.String("changefeed", changefeedID.Name()),
 			zap.Stringer("dispatcherID", target.GetId()),
 			zap.Int64("tableID", target.GetTableSpan().GetTableID()),
 			zap.Error(err))
@@ -354,7 +354,7 @@ func (c *EventCollector) RemoveDispatcher(target dispatcher.DispatcherService) {
 	if !ok {
 		log.Warn("changefeed stat not found when removing dispatcher",
 			zap.String("keyspace", changefeedID.Keyspace()),
-			zap.String("changefeedID", changefeedID.Name()))
+			zap.String("changefeed", changefeedID.Name()))
 		return
 	}
 	cfStat := v.(*changefeedStat)

@@ -313,7 +313,7 @@ func (c *eventBroker) sendDDL(ctx context.Context, remoteID node.ID, e *event.DD
 
 	log.Info("send ddl event to dispatcher",
 		zap.String("keyspace", d.changefeedStat.changefeedID.Keyspace()),
-		zap.String("changefeedID", d.changefeedStat.changefeedID.Name()),
+		zap.String("changefeed", d.changefeedStat.changefeedID.Name()),
 		zap.Stringer("dispatcherID", d.id),
 		zap.Uint64("commitTs", e.FinishedTs),
 		zap.Int64("DDLSpanTableID", d.info.GetTableSpan().TableID),
@@ -459,7 +459,7 @@ func (c *eventBroker) logUninitializedDispatchers(ctx context.Context) error {
 				if isUninitialized(dispatcher) {
 					log.Info("dispatcher not reset",
 						zap.String("keyspace", dispatcher.changefeedStat.changefeedID.Keyspace()),
-						zap.String("changefeedID", dispatcher.changefeedStat.changefeedID.Name()),
+						zap.String("changefeed", dispatcher.changefeedStat.changefeedID.Name()),
 						zap.Any("dispatcherID", dispatcher.id))
 				}
 				return true
@@ -469,7 +469,7 @@ func (c *eventBroker) logUninitializedDispatchers(ctx context.Context) error {
 				if isUninitialized(dispatcher) {
 					log.Info("table trigger dispatcher not reset",
 						zap.String("keyspace", dispatcher.changefeedStat.changefeedID.Keyspace()),
-						zap.String("changefeedID", dispatcher.changefeedStat.changefeedID.Name()),
+						zap.String("changefeed", dispatcher.changefeedStat.changefeedID.Name()),
 						zap.Any("dispatcherID", dispatcher.id))
 				}
 				return true
@@ -541,7 +541,7 @@ func (c *eventBroker) getScanTaskRequestResult(task scanTask) scanTaskRequestRes
 		if dataRange.CommitTsEnd < commitTsEndBeforeWindow {
 			log.Debug("scan window capped",
 				zap.String("keyspace", task.changefeedStat.changefeedID.Keyspace()),
-				zap.String("changefeedID", task.changefeedStat.changefeedID.Name()),
+				zap.String("changefeed", task.changefeedStat.changefeedID.Name()),
 				zap.Stringer("dispatcherID", task.id),
 				zap.Uint64("baseTs", task.changefeedStat.minSentTs.Load()),
 				zap.Uint64("scanMaxTs", scanMaxTs),
@@ -570,7 +570,7 @@ func (c *eventBroker) getScanTaskRequestResult(task scanTask) scanTaskRequestRes
 		if dataRange.CommitTsEnd > dataRange.CommitTsStart {
 			log.Info("scan window local advance due to pending barrier event",
 				zap.String("keyspace", task.changefeedStat.changefeedID.Keyspace()),
-				zap.String("changefeedID", task.changefeedStat.changefeedID.Name()),
+				zap.String("changefeed", task.changefeedStat.changefeedID.Name()),
 				zap.Stringer("dispatcherID", task.id),
 				zap.Uint64("startTs", dataRange.CommitTsStart),
 				zap.Uint64("globalScanMaxTs", scanMaxTs),
@@ -689,7 +689,7 @@ func (c *eventBroker) sendHandshakeIfNeed(task scanTask) {
 	event := event.NewHandshakeEvent(task.id, task.startTs, task.epoch, task.startTableInfo)
 	log.Info("send handshake event to dispatcher",
 		zap.String("keyspace", task.changefeedStat.changefeedID.Keyspace()),
-		zap.String("changefeedID", task.changefeedStat.changefeedID.Name()),
+		zap.String("changefeed", task.changefeedStat.changefeedID.Name()),
 		zap.Stringer("dispatcherID", task.id),
 		zap.Int64("tableID", task.info.GetTableSpan().GetTableID()),
 		zap.Uint64("commitTs", event.GetCommitTs()),
@@ -767,7 +767,7 @@ func (c *eventBroker) doScan(ctx context.Context, task scanTask) {
 	if !c.msgSender.IsReadyToSend(remoteID) {
 		log.Info("The remote target is not ready, skip scan",
 			zap.String("keyspace", changefeedID.Keyspace()),
-			zap.String("changefeedID", changefeedID.Name()),
+			zap.String("changefeed", changefeedID.Name()),
 			zap.Stringer("dispatcherID", task.id),
 			zap.Int64("tableID", task.info.GetTableSpan().GetTableID()),
 			zap.String("remote", remoteID.String()))
@@ -815,7 +815,7 @@ func (c *eventBroker) doScan(ctx context.Context, task scanTask) {
 	if !ok {
 		log.Info("changefeed status is not found, skip scan",
 			zap.String("keyspace", changefeedID.Keyspace()),
-			zap.String("changefeedID", changefeedID.Name()),
+			zap.String("changefeed", changefeedID.Name()),
 			zap.Stringer("dispatcherID", task.id),
 			zap.Int64("tableID", task.info.GetTableSpan().GetTableID()))
 		return
@@ -826,7 +826,7 @@ func (c *eventBroker) doScan(ctx context.Context, task scanTask) {
 	if !ok {
 		log.Info("available memory quota is not set, skip scan",
 			zap.String("keyspace", changefeedID.Keyspace()),
-			zap.String("changefeedID", changefeedID.Name()),
+			zap.String("changefeed", changefeedID.Name()),
 			zap.String("remote", remoteID.String()))
 		return
 	}
@@ -841,7 +841,7 @@ func (c *eventBroker) doScan(ctx context.Context, task scanTask) {
 	if !ok {
 		log.Debug("changefeed available memory quota is not enough, skip scan",
 			zap.String("keyspace", changefeedID.Keyspace()),
-			zap.String("changefeedID", changefeedID.Name()),
+			zap.String("changefeed", changefeedID.Name()),
 			zap.String("remote", remoteID.String()),
 			zap.Uint64("available", available.Load()),
 			zap.Uint64("required", uint64(sl.maxDMLBytes)))
@@ -883,7 +883,7 @@ func (c *eventBroker) doScan(ctx context.Context, task scanTask) {
 		}
 		log.Error("scan events failed",
 			zap.String("keyspace", task.changefeedStat.changefeedID.Keyspace()),
-			zap.String("changefeedID", task.changefeedStat.changefeedID.Name()),
+			zap.String("changefeed", task.changefeedStat.changefeedID.Name()),
 			zap.Stringer("dispatcherID", task.id),
 			zap.Int64("tableID", task.info.GetTableSpan().GetTableID()),
 			zap.Any("scanRequest", request),
@@ -1123,7 +1123,7 @@ func (c *eventBroker) removeInactiveDispatchers() {
 		if c.isInactiveDispatcher(d) {
 			log.Warn("remove dispatcher since it's inactive",
 				zap.String("keyspace", d.changefeedStat.changefeedID.Keyspace()),
-				zap.String("changefeedID", d.changefeedStat.changefeedID.Name()),
+				zap.String("changefeed", d.changefeedStat.changefeedID.Name()),
 				zap.Stringer("dispatcherID", d.id),
 				zap.Time("lastReceivedHeartbeatTime", time.Unix(d.lastReceivedHeartbeatTime.Load(), 0)))
 			c.removeDispatcher(d.info)
@@ -1422,7 +1422,7 @@ func (c *eventBroker) addDispatcher(info DispatcherInfo) error {
 		}
 		log.Info("add dispatcher done",
 			zap.String("keyspace", changefeedID.Keyspace()),
-			zap.String("changefeedID", changefeedID.Name()),
+			zap.String("changefeed", changefeedID.Name()),
 			zap.Stringer("dispatcherID", id),
 			zap.String("tableSpan", common.FormatTableSpan(span)),
 			zap.Uint64("startTs", info.GetStartTs()),
@@ -1456,7 +1456,7 @@ func (c *eventBroker) addDispatcher(info DispatcherInfo) error {
 		if !info.IsOnlyReuse() {
 			log.Error("add dispatcher failed",
 				zap.String("keyspace", changefeedID.Keyspace()),
-				zap.String("changefeedID", changefeedID.Name()),
+				zap.String("changefeed", changefeedID.Name()),
 				zap.Stringer("dispatcherID", id),
 				zap.Int64("tableID", span.GetTableID()),
 				zap.String("tableSpan", common.FormatTableSpan(span)),
@@ -1497,7 +1497,7 @@ func (c *eventBroker) addDispatcher(info DispatcherInfo) error {
 	}
 	log.Info("add dispatcher done",
 		zap.String("keyspace", changefeedID.Keyspace()),
-		zap.String("changefeedID", changefeedID.Name()),
+		zap.String("changefeed", changefeedID.Name()),
 		zap.Stringer("dispatcherID", id),
 		zap.Int64("tableID", span.GetTableID()),
 		zap.Uint64("startTs", info.GetStartTs()),
@@ -1527,7 +1527,7 @@ func (c *eventBroker) removeDispatcher(dispatcherInfo DispatcherInfo) {
 	if err := c.cleanupLargeTxnState(stat); err != nil {
 		log.Warn("cleanup large txn state failed when removing dispatcher, scheduled retry",
 			zap.String("keyspace", dispatcherInfo.GetChangefeedID().Keyspace()),
-			zap.String("changefeedID", dispatcherInfo.GetChangefeedID().Name()),
+			zap.String("changefeed", dispatcherInfo.GetChangefeedID().Name()),
 			zap.Stringer("dispatcherID", id),
 			zap.Error(err))
 	}
@@ -1550,7 +1550,7 @@ func (c *eventBroker) removeDispatcher(dispatcherInfo DispatcherInfo) {
 	if stat.changefeedStat.isEmpty() {
 		log.Info("All dispatchers for the changefeed are removed, remove the changefeed status",
 			zap.String("keyspace", changefeedID.Keyspace()),
-			zap.String("changefeedID", changefeedID.Name()),
+			zap.String("changefeed", changefeedID.Name()),
 		)
 		c.removeChangefeedStatus(stat.changefeedStat)
 	}
@@ -1570,7 +1570,7 @@ func (c *eventBroker) removeDispatcher(dispatcherInfo DispatcherInfo) {
 	log.Info("remove dispatcher done",
 		zap.Uint64("clusterID", c.tidbClusterID),
 		zap.String("keyspace", changefeedID.Keyspace()),
-		zap.String("changefeedID", changefeedID.Name()),
+		zap.String("changefeed", changefeedID.Name()),
 		zap.Stringer("dispatcherID", id),
 		zap.Int64("tableID", dispatcherInfo.GetTableSpan().GetTableID()),
 		zap.String("tableSpan", common.FormatTableSpan(dispatcherInfo.GetTableSpan())),
@@ -1598,7 +1598,7 @@ func (c *eventBroker) resetDispatcher(dispatcherInfo DispatcherInfo) error {
 		// The dispatcher is not registered, ignore it.
 		log.Warn("reset a non-exist dispatcher, ignore it",
 			zap.String("keyspace", dispatcherInfo.GetChangefeedID().Keyspace()),
-			zap.String("changefeedID", dispatcherInfo.GetChangefeedID().Name()),
+			zap.String("changefeed", dispatcherInfo.GetChangefeedID().Name()),
 			zap.Stringer("dispatcherID", dispatcherID),
 			zap.Int64("tableID", dispatcherInfo.GetTableSpan().GetTableID()),
 			zap.Uint64("startTs", dispatcherInfo.GetStartTs()))
@@ -1623,7 +1623,7 @@ func (c *eventBroker) resetDispatcher(dispatcherInfo DispatcherInfo) error {
 	if err := c.cleanupLargeTxnState(oldStat); err != nil {
 		log.Warn("cleanup large txn state failed when resetting dispatcher, scheduled retry",
 			zap.String("keyspace", dispatcherInfo.GetChangefeedID().Keyspace()),
-			zap.String("changefeedID", dispatcherInfo.GetChangefeedID().Name()),
+			zap.String("changefeed", dispatcherInfo.GetChangefeedID().Name()),
 			zap.Stringer("dispatcherID", dispatcherID),
 			zap.Error(err))
 	}
@@ -1643,7 +1643,7 @@ func (c *eventBroker) resetDispatcher(dispatcherInfo DispatcherInfo) error {
 		if err != nil {
 			log.Error("get table info from schemaStore failed",
 				zap.String("keyspace", changefeedID.Keyspace()),
-				zap.String("changefeedID", changefeedID.Name()),
+				zap.String("changefeed", changefeedID.Name()),
 				zap.Stringer("dispatcherID", dispatcherID),
 				zap.Int64("tableID", span.GetTableID()),
 				zap.Uint64("startTs", dispatcherInfo.GetStartTs()),
@@ -1661,7 +1661,7 @@ func (c *eventBroker) resetDispatcher(dispatcherInfo DispatcherInfo) error {
 		}
 		log.Warn("reset dispatcher failed since the dispatcher is changed concurrently",
 			zap.String("keyspace", changefeedID.Keyspace()),
-			zap.String("changefeedID", changefeedID.Name()),
+			zap.String("changefeed", changefeedID.Name()),
 			zap.Stringer("dispatcherID", dispatcherID),
 			zap.Int64("tableID", span.GetTableID()),
 			zap.Uint64("oldStartTs", oldStat.info.GetStartTs()),
@@ -1679,7 +1679,7 @@ func (c *eventBroker) resetDispatcher(dispatcherInfo DispatcherInfo) error {
 		if err := c.cleanupLargeTxnState(oldStat); err != nil {
 			log.Warn("cleanup large txn state failed when retrying dispatcher reset, scheduled retry",
 				zap.String("keyspace", changefeedID.Keyspace()),
-				zap.String("changefeedID", changefeedID.Name()),
+				zap.String("changefeed", changefeedID.Name()),
 				zap.Stringer("dispatcherID", dispatcherID),
 				zap.Error(err))
 		}
@@ -1687,7 +1687,7 @@ func (c *eventBroker) resetDispatcher(dispatcherInfo DispatcherInfo) error {
 
 	log.Info("reset dispatcher",
 		zap.String("keyspace", newStat.changefeedStat.changefeedID.Keyspace()),
-		zap.String("changefeedID", newStat.changefeedStat.changefeedID.Name()),
+		zap.String("changefeed", newStat.changefeedStat.changefeedID.Name()),
 		zap.Stringer("dispatcherID", newStat.id),
 		zap.Int64("tableID", newStat.info.GetTableSpan().GetTableID()),
 		zap.String("tableSpan", common.FormatTableSpan(newStat.info.GetTableSpan())),
@@ -1779,7 +1779,7 @@ func (c *eventBroker) tryGetOrSetChangefeedStatus(info DispatcherInfo) (*changef
 	}
 	log.Info("new changefeed status",
 		zap.String("keyspace", changefeedID.Keyspace()),
-		zap.String("changefeedID", changefeedID.Name()))
+		zap.String("changefeed", changefeedID.Name()))
 	if status.scanWindowController != nil {
 		initializeScanWindowMetrics(changefeedID.String())
 	}
@@ -1817,7 +1817,7 @@ func (c *eventBroker) handleDispatcherHeartbeat(heartbeat *DispatcherHeartBeatWi
 		if checkEpoch && heartbeatEpoch != dispatcher.epoch {
 			fields := []zap.Field{
 				zap.String("keyspace", dispatcher.changefeedStat.changefeedID.Keyspace()),
-				zap.String("changefeedID", dispatcher.changefeedStat.changefeedID.Name()),
+				zap.String("changefeed", dispatcher.changefeedStat.changefeedID.Name()),
 				zap.Stringer("dispatcherID", dispatcher.id),
 				zap.Uint64("heartbeatEpoch", heartbeatEpoch),
 				zap.Uint64("dispatcherEpoch", dispatcher.epoch),

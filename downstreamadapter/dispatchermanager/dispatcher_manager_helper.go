@@ -55,7 +55,7 @@ func getDispatcherStatus(id common.DispatcherID, dispatcherItem dispatcher.Dispa
 		if dispatcherItem.GetComponentStatus() == heartbeatpb.ComponentState_Initializing {
 			log.Debug("dispatcher is initializing",
 				zap.String("keyspace", dispatcherItem.GetChangefeedID().Keyspace()),
-				zap.String("changefeedID", dispatcherItem.GetChangefeedID().Name()),
+				zap.String("changefeed", dispatcherItem.GetChangefeedID().Name()),
 				zap.Stringer("dispatcherID", id),
 				zap.Any("componentStatus", dispatcherItem.GetComponentStatus()),
 			)
@@ -115,7 +115,7 @@ func prepareMergeDispatcher[T dispatcher.Dispatcher](changefeedID common.ChangeF
 	if len(dispatcherIDs) < 2 {
 		log.Error("merge dispatcher failed, invalid dispatcherIDs",
 			zap.String("keyspace", changefeedID.Keyspace()),
-			zap.String("changefeedID", changefeedID.Name()),
+			zap.String("changefeed", changefeedID.Name()),
 			zap.Any("dispatcherIDs", dispatcherIDs))
 		return false
 	}
@@ -156,14 +156,14 @@ func createMergedSpan[T dispatcher.Dispatcher](changefeedID common.ChangeFeedID,
 		if !ok {
 			log.Error("merge dispatcher failed, the dispatcher is not found",
 				zap.String("keyspace", changefeedID.Keyspace()),
-				zap.String("changefeedID", changefeedID.Name()),
+				zap.String("changefeed", changefeedID.Name()),
 				zap.Any("dispatcherID", id))
 			return nil, 0, 0
 		}
 		if dispatcherItem.GetComponentStatus() != heartbeatpb.ComponentState_Working {
 			log.Error("merge dispatcher failed, the dispatcher is not working",
 				zap.String("keyspace", changefeedID.Keyspace()),
-				zap.String("changefeedID", changefeedID.Name()),
+				zap.String("changefeed", changefeedID.Name()),
 				zap.Any("dispatcherID", id),
 				zap.Int64("mode", dispatcherItem.GetMode()),
 				zap.Any("componentStatus", dispatcherItem.GetComponentStatus()))
@@ -181,7 +181,7 @@ func createMergedSpan[T dispatcher.Dispatcher](changefeedID common.ChangeFeedID,
 			if !common.IsTableSpanConsecutive(prevTableSpan, currentTableSpan) {
 				log.Error("merge dispatcher failed, the dispatcherIDs are not consecutive",
 					zap.String("keyspace", changefeedID.Keyspace()),
-					zap.String("changefeedID", changefeedID.Name()),
+					zap.String("changefeed", changefeedID.Name()),
 					zap.Any("dispatcherIDs", dispatcherIDs),
 					zap.Int64("mode", dispatcherItem.GetMode()),
 				)
@@ -232,7 +232,7 @@ func registerMergeDispatcher[T dispatcher.Dispatcher](changefeedID common.Change
 			mergedDispatcher.SetComponentStatus(heartbeatpb.ComponentState_MergeReady)
 			log.Info("merge dispatcher is ready",
 				zap.String("keyspace", changefeedID.Keyspace()),
-				zap.String("changefeedID", changefeedID.Name()),
+				zap.String("changefeed", changefeedID.Name()),
 				zap.Stringer("dispatcherID", mergedDispatcher.GetId()),
 				zap.Int64("mode", mergedDispatcher.GetMode()),
 			)
@@ -252,7 +252,7 @@ func removeDispatcher[T dispatcher.Dispatcher](e *DispatcherManager,
 		if dispatcherItem.GetTryRemoving() {
 			log.Info("dispatcher is already in removing state, skip repeated remove request",
 				zap.String("keyspace", changefeedID.Keyspace()),
-				zap.String("changefeedID", changefeedID.Name()),
+				zap.String("changefeed", changefeedID.Name()),
 				zap.Stringer("dispatcherID", id))
 			return
 		}
@@ -267,7 +267,7 @@ func removeDispatcher[T dispatcher.Dispatcher](e *DispatcherManager,
 			if err != nil {
 				log.Error("remove checkpointTs message failed",
 					zap.String("keyspace", changefeedID.Keyspace()),
-					zap.String("changefeedID", changefeedID.Name()),
+					zap.String("changefeed", changefeedID.Name()),
 					zap.Error(err),
 				)
 			}
@@ -279,7 +279,7 @@ func removeDispatcher[T dispatcher.Dispatcher](e *DispatcherManager,
 
 		log.Info("submitted async remove task",
 			zap.String("keyspace", changefeedID.Keyspace()),
-			zap.String("changefeedID", changefeedID.Name()),
+			zap.String("changefeed", changefeedID.Name()),
 			zap.Stringer("dispatcherID", id))
 	} else {
 		statusesChan <- dispatcher.TableSpanStatusWithSeq{
@@ -320,7 +320,7 @@ func closeAllDispatchers[T dispatcher.Dispatcher](changefeedID common.ChangeFeed
 			if err != nil {
 				log.Error("remove checkpointTs message failed",
 					zap.String("keyspace", changefeedID.Keyspace()),
-					zap.String("changefeedID", changefeedID.Name()),
+					zap.String("changefeed", changefeedID.Name()),
 					zap.Error(err),
 				)
 			}

@@ -401,7 +401,7 @@ func createDispatcherByInfo(
 			if IsWritePathClosedError(err) {
 				log.Info("dispatcher manager write path closed, keep add operators for redo dispatchers",
 					zap.String("keyspace", dispatcherManager.changefeedID.Keyspace()),
-					zap.String("changefeedID", dispatcherManager.changefeedID.Name()),
+					zap.String("changefeed", dispatcherManager.changefeedID.Name()),
 					zap.Int("count", len(redoInfos)),
 					zap.Error(err),
 				)
@@ -417,7 +417,7 @@ func createDispatcherByInfo(
 			if IsWritePathClosedError(err) {
 				log.Info("dispatcher manager write path closed, keep add operators",
 					zap.String("keyspace", dispatcherManager.changefeedID.Keyspace()),
-					zap.String("changefeedID", dispatcherManager.changefeedID.Name()),
+					zap.String("changefeed", dispatcherManager.changefeedID.Name()),
 					zap.Int("count", len(infos)),
 					zap.Error(err),
 				)
@@ -838,7 +838,7 @@ func logStaleMaintainerControlMessage(
 	fields := make([]zap.Field, 0, 6+len(extraFields))
 	fields = append(fields,
 		zap.String("keyspace", changefeedID.GetKeyspace()),
-		zap.String("changefeedID", changefeedID.GetName()),
+		zap.String("changefeed", changefeedID.GetName()),
 		zap.String("from", from.String()),
 		zap.Uint64(epochField, maintainerEpoch),
 		zap.Uint64("currentMaintainerEpoch", admission.currentEpoch),

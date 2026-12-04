@@ -58,7 +58,7 @@ func (r *RegionCountRefresher) addDispatcher(ctx context.Context, id common.Disp
 	if err != nil {
 		log.Warn("load regions failed, just continue",
 			zap.String("keyspace", r.changefeedID.Keyspace()),
-			zap.String("changefeedID", r.changefeedID.Name()),
+			zap.String("changefeed", r.changefeedID.Name()),
 			zap.Stringer("dispatcherID", id),
 			zap.Error(err))
 	}
@@ -86,7 +86,7 @@ func (r *RegionCountRefresher) Run(ctx context.Context) {
 		case <-ctx.Done():
 			log.Info("region count refresher exited",
 				zap.String("keyspace", r.changefeedID.Keyspace()),
-				zap.String("changefeedID", r.changefeedID.Name()))
+				zap.String("changefeed", r.changefeedID.Name()))
 			return
 		case <-ticker.C:
 			r.queryRegionCount(ctx)
@@ -111,7 +111,7 @@ func (r *RegionCountRefresher) queryRegionCount(ctx context.Context) {
 		if err != nil {
 			log.Warn("load regions failed, just continue",
 				zap.String("keyspace", r.changefeedID.Keyspace()),
-				zap.String("changefeedID", r.changefeedID.Name()),
+				zap.String("changefeed", r.changefeedID.Name()),
 				zap.Stringer("dispatcherID", dispatcherID),
 				zap.Error(err))
 			return true
@@ -123,7 +123,7 @@ func (r *RegionCountRefresher) queryRegionCount(ctx context.Context) {
 	if tableCount > 0 {
 		log.Info("refresh region count for all tables",
 			zap.String("keyspace", r.changefeedID.Keyspace()),
-			zap.String("changefeedID", r.changefeedID.Name()),
+			zap.String("changefeed", r.changefeedID.Name()),
 			zap.Int("tableCount", tableCount),
 			zap.Duration("duration", time.Since(start)))
 	}

@@ -758,7 +758,7 @@ func (e *eventStore) UnregisterDispatcher(changefeedID common.ChangeFeedID, disp
 	e.dispatcherMeta.Unlock()
 	log.Info("remove dispatcher done",
 		zap.String("keyspace", changefeedID.Keyspace()),
-		zap.String("changefeedID", changefeedID.Name()),
+		zap.String("changefeed", changefeedID.Name()),
 		zap.Stringer("dispatcherID", dispatcherID))
 }
 

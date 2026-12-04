@@ -537,7 +537,7 @@ func (d *BasicDispatcher) GetCheckpointTs() uint64 {
 func (d *BasicDispatcher) updateDispatcherStatusToWorking() {
 	log.Info("update dispatcher status to working",
 		zap.String("keyspace", d.sharedInfo.changefeedID.Keyspace()),
-		zap.String("changefeedID", d.sharedInfo.changefeedID.Name()),
+		zap.String("changefeed", d.sharedInfo.changefeedID.Name()),
 		zap.Stringer("dispatcherID", d.id),
 		zap.Uint64("checkpointTs", d.GetCheckpointTs()),
 		zap.Uint64("resolvedTs", d.GetResolvedTs()),
@@ -566,7 +566,7 @@ func (d *BasicDispatcher) HandleError(err error) {
 	default:
 		log.Error("error channel is full, discard error",
 			zap.String("keyspace", d.sharedInfo.changefeedID.Keyspace()),
-			zap.String("changefeedID", d.sharedInfo.changefeedID.Name()),
+			zap.String("changefeed", d.sharedInfo.changefeedID.Name()),
 			zap.Stringer("dispatcherID", d.id),
 			zap.Error(err))
 	}
@@ -690,7 +690,7 @@ func (d *BasicDispatcher) handleEvents(dispatcherEvents []DispatcherEvent, wakeC
 
 			log.Info("dispatcher receive ddl event",
 				zap.String("keyspace", d.GetChangefeedID().Keyspace()),
-				zap.String("changefeedID", d.GetChangefeedID().Name()),
+				zap.String("changefeed", d.GetChangefeedID().Name()),
 				zap.Stringer("dispatcherID", d.id),
 				zap.Int64("tableID", ddl.GetTableID()),
 				zap.Uint64("startTs", ddl.GetStartTs()),
@@ -1359,7 +1359,7 @@ func (d *BasicDispatcher) TryClose() (w heartbeatpb.Watermark, ok bool) {
 		}
 		log.Info("dispatcher component has stopped and is ready for cleanup",
 			zap.String("keyspace", d.sharedInfo.changefeedID.Keyspace()),
-			zap.String("changefeedID", d.sharedInfo.changefeedID.Name()),
+			zap.String("changefeed", d.sharedInfo.changefeedID.Name()),
 			zap.Stringer("dispatcherID", d.id),
 			zap.Int64("mode", d.mode),
 			zap.Uint64("checkpointTs", d.GetCheckpointTs()),
@@ -1388,7 +1388,7 @@ func (d *BasicDispatcher) removeDispatcher() {
 	resendTaskCount := len(d.resendTaskMap.Keys())
 	log.Info("remove dispatcher",
 		zap.String("keyspace", d.sharedInfo.changefeedID.Keyspace()),
-		zap.String("changefeedID", d.sharedInfo.changefeedID.Name()),
+		zap.String("changefeed", d.sharedInfo.changefeedID.Name()),
 		zap.Stringer("dispatcherID", d.id),
 		zap.Int64("mode", d.mode),
 		zap.Int("resendTaskCount", resendTaskCount))
@@ -1397,7 +1397,7 @@ func (d *BasicDispatcher) removeDispatcher() {
 	if err != nil {
 		log.Error("remove dispatcher failed",
 			zap.String("keyspace", d.sharedInfo.changefeedID.Keyspace()),
-			zap.String("changefeedID", d.sharedInfo.changefeedID.Name()),
+			zap.String("changefeed", d.sharedInfo.changefeedID.Name()),
 			zap.Stringer("dispatcherID", d.id),
 			zap.Uint64("checkpointTs", d.GetCheckpointTs()),
 			zap.Uint64("resolvedTs", d.GetResolvedTs()),

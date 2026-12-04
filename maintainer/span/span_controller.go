@@ -184,7 +184,7 @@ func (c *Controller) AddNewTable(table commonEvent.Table, startTs uint64) {
 	if c.IsTableExists(table.TableID) {
 		log.Warn("table already add, ignore",
 			zap.String("keyspace", c.changefeedID.Keyspace()),
-			zap.String("changefeedID", c.changefeedID.Name()),
+			zap.String("changefeed", c.changefeedID.Name()),
 			zap.Int64("schema", table.SchemaID),
 			zap.Int64("table", table.TableID))
 		return
@@ -494,7 +494,7 @@ func (c *Controller) ReplaceReplicaSet(
 		if _, ok := c.allTasks[old.ID]; !ok {
 			log.Panic("old replica set not found",
 				zap.String("keyspace", c.changefeedID.Keyspace()),
-				zap.String("changefeedID", c.changefeedID.Name()),
+				zap.String("changefeed", c.changefeedID.Name()),
 				zap.String("span", old.ID.String()))
 		}
 		oldCheckpointTs := old.GetStatus().GetCheckpointTs()

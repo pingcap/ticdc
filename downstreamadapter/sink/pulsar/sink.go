@@ -220,7 +220,7 @@ func (s *sink) WriteBlockEvent(event commonEvent.BlockEvent) error {
 	default:
 		log.Error("pulsar sink doesn't support this type of block event",
 			zap.String("keyspace", s.changefeedID.Keyspace()),
-			zap.String("changefeedID", s.changefeedID.Name()),
+			zap.String("changefeed", s.changefeedID.Name()),
 			zap.String("eventType", commonEvent.TypeToString(event.GetType())))
 		return errors.ErrInvalidEventType.GenWithStackByArgs(commonEvent.TypeToString(event.GetType()))
 	}
@@ -241,7 +241,7 @@ func (s *sink) sendDDLEvent(event *commonEvent.DDLEvent) error {
 		if message == nil {
 			log.Info("Skip ddl event",
 				zap.String("keyspace", s.changefeedID.Keyspace()),
-				zap.String("changefeedID", s.changefeedID.Name()),
+				zap.String("changefeed", s.changefeedID.Name()),
 				zap.Int64("tableID", e.GetTableID()),
 				zap.Uint64("startTs", e.GetStartTs()),
 				zap.Uint64("commitTs", e.GetCommitTs()),
@@ -276,7 +276,7 @@ func (s *sink) sendDDLEvent(event *commonEvent.DDLEvent) error {
 	}
 	log.Info("pulsar sink send DDL event",
 		zap.String("keyspace", s.changefeedID.Keyspace()),
-		zap.String("changefeedID", s.changefeedID.Name()),
+		zap.String("changefeed", s.changefeedID.Name()),
 		zap.Int64("tableID", event.GetTableID()),
 		zap.Uint64("startTs", event.GetStartTs()),
 		zap.Uint64("commitTs", event.GetCommitTs()))
@@ -457,7 +457,7 @@ func (s *sink) batchEncodeRun(ctx context.Context) error {
 		if err != nil {
 			log.Error("pulsar sink batch dml events failed",
 				zap.String("keyspace", s.changefeedID.Keyspace()),
-				zap.String("changefeedID", s.changefeedID.Name()),
+				zap.String("changefeed", s.changefeedID.Name()),
 				zap.Error(err))
 			return errors.Trace(err)
 		}
@@ -563,7 +563,7 @@ func (s *sink) getAllTableNames(ts uint64) []*commonEvent.SchemaTableName {
 	if s.tableSchemaStore == nil {
 		log.Warn("kafka sink table schema store is not set",
 			zap.String("keyspace", s.changefeedID.Keyspace()),
-			zap.String("changefeedID", s.changefeedID.Name()),
+			zap.String("changefeed", s.changefeedID.Name()),
 			zap.Uint64("ts", ts))
 		return nil
 	}

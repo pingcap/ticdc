@@ -315,7 +315,7 @@ func NewDispatcherManager(
 			_, downstreamType := config.ParseSinkURI(manager.config.SinkURI)
 			log.Warn("ignore update only columns is configured but does not take effect for this sink",
 				zap.String("keyspace", changefeedID.Keyspace()),
-				zap.String("changefeedID", changefeedID.Name()),
+				zap.String("changefeed", changefeedID.Name()),
 				zap.String("sinkType", downstreamType),
 				zap.Int("eventFilterRuleCount", ignoreUpdateOnlyColumnsRuleCount))
 		}
@@ -423,7 +423,7 @@ func NewDispatcherManager(
 
 	log.Info("dispatcher manager initialized",
 		zap.String("keyspace", changefeedID.Keyspace()),
-		zap.String("changefeedID", changefeedID.Name()),
+		zap.String("changefeed", changefeedID.Name()),
 		zap.Stringer("maintainerID", maintainerID),
 		zap.Uint64("startTs", startTs),
 		zap.Uint64("sinkQuota", manager.sinkQuota),
@@ -503,7 +503,7 @@ func (e *DispatcherManager) NewTableTriggerEventDispatcher(id *heartbeatpb.Dispa
 	}
 	log.Info("add dispatcher done",
 		zap.String("keyspace", e.changefeedID.Keyspace()),
-		zap.String("changefeedID", e.changefeedID.Name()),
+		zap.String("changefeed", e.changefeedID.Name()),
 		zap.Stringer("dispatcherID", tableTriggerDispatcher.GetId()),
 		zap.Uint64("startTs", tableTriggerDispatcher.GetStartTs()),
 		zap.String("kind", "tableTrigger"),
@@ -575,7 +575,7 @@ func (e *DispatcherManager) getTableRecoveryInfoFromMysqlSink(tableIds, startTsL
 		}
 		log.Info("get table recovery info for dispatchers",
 			zap.String("keyspace", e.changefeedID.Keyspace()),
-			zap.String("changefeedID", e.changefeedID.Name()),
+			zap.String("changefeed", e.changefeedID.Name()),
 			zap.Any("receiveStartTs", startTsList),
 			zap.Any("realStartTs", newStartTsList),
 			zap.Bool("removeDDLTs", removeDDLTs),
@@ -689,7 +689,7 @@ func (e *DispatcherManager) newEventDispatchers(infos map[common.DispatcherID]di
 
 		log.Info("add dispatcher done",
 			zap.String("keyspace", e.changefeedID.Keyspace()),
-			zap.String("changefeedID", e.changefeedID.Name()),
+			zap.String("changefeed", e.changefeedID.Name()),
 			zap.Stringer("dispatcherID", id),
 			zap.Int64("tableID", tableSpans[idx].TableID),
 			zap.Int64("startTs", newStartTsList[idx]),
@@ -698,7 +698,7 @@ func (e *DispatcherManager) newEventDispatchers(infos map[common.DispatcherID]di
 	e.metricCreateDispatcherDuration.Observe(time.Since(start).Seconds() / float64(len(dispatcherIds)))
 	log.Info("add dispatchers done",
 		zap.String("keyspace", e.changefeedID.Keyspace()),
-		zap.String("changefeedID", e.changefeedID.Name()),
+		zap.String("changefeed", e.changefeedID.Name()),
 		zap.Int("count", len(dispatcherIds)),
 		zap.Duration("duration", time.Since(start)),
 	)
@@ -714,7 +714,7 @@ func (e *DispatcherManager) handleError(ctx context.Context, err error) {
 		default:
 			log.Error("error channel is full, discard error",
 				zap.String("keyspace", e.changefeedID.Keyspace()),
-				zap.String("changefeedID", e.changefeedID.Name()),
+				zap.String("changefeed", e.changefeedID.Name()),
 				zap.Error(err),
 			)
 		}
@@ -731,7 +731,7 @@ func (e *DispatcherManager) collectErrors(ctx context.Context) {
 			if !errors.Is(errors.Cause(err), context.Canceled) {
 				log.Error("Event Dispatcher Manager Meets Error",
 					zap.String("keyspace", e.changefeedID.Keyspace()),
-					zap.String("changefeedID", e.changefeedID.Name()),
+					zap.String("changefeed", e.changefeedID.Name()),
 					zap.Error(err),
 				)
 
@@ -1053,7 +1053,7 @@ func (e *DispatcherManager) mergeEventDispatcher(dispatcherIDs []common.Dispatch
 
 	log.Info("add dispatcher done",
 		zap.String("keyspace", e.changefeedID.Keyspace()),
-		zap.String("changefeedID", e.changefeedID.Name()),
+		zap.String("changefeed", e.changefeedID.Name()),
 		zap.Stringer("dispatcherID", mergedDispatcherID),
 		zap.String("kind", "merge"))
 
@@ -1107,7 +1107,7 @@ func (e *DispatcherManager) LocalFence() {
 func (e *DispatcherManager) close() {
 	log.Info("closing event dispatcher manager",
 		zap.String("keyspace", e.changefeedID.Keyspace()),
-		zap.String("changefeedID", e.changefeedID.Name()))
+		zap.String("changefeed", e.changefeedID.Name()))
 
 	e.stopWritePath(false)
 	e.finishClose()
@@ -1124,7 +1124,7 @@ func (e *DispatcherManager) stopWritePath(cancelFirst bool) {
 
 	log.Info("stopping dispatcher manager write path",
 		zap.String("keyspace", e.changefeedID.Keyspace()),
-		zap.String("changefeedID", e.changefeedID.Name()))
+		zap.String("changefeed", e.changefeedID.Name()))
 
 	if cancelFirst && e.cancel != nil {
 		e.cancel()
@@ -1134,20 +1134,20 @@ func (e *DispatcherManager) stopWritePath(cancelFirst bool) {
 		closeAllDispatchers(e.changefeedID, e.redoDispatcherMap, e.redoSink.SinkType())
 		log.Info("closed all redo dispatchers",
 			zap.String("keyspace", e.changefeedID.Keyspace()),
-			zap.String("changefeedID", e.changefeedID.Name()))
+			zap.String("changefeed", e.changefeedID.Name()))
 		if heartbeatCollector, ok := appcontext.TryGetService[*HeartBeatCollector](appcontext.HeartbeatCollector); ok {
 			err := heartbeatCollector.RemoveRedoMessage(e.changefeedID)
 			if err != nil {
 				log.Error("remove redo message failed",
 					zap.String("keyspace", e.changefeedID.Keyspace()),
-					zap.String("changefeedID", e.changefeedID.Name()),
+					zap.String("changefeed", e.changefeedID.Name()),
 					zap.Error(err),
 				)
 			}
 		} else {
 			log.Warn("heartbeat collector is not available when stopping redo write path",
 				zap.String("keyspace", e.changefeedID.Keyspace()),
-				zap.String("changefeedID", e.changefeedID.Name()),
+				zap.String("changefeed", e.changefeedID.Name()),
 			)
 		}
 	}
@@ -1157,21 +1157,21 @@ func (e *DispatcherManager) stopWritePath(cancelFirst bool) {
 	}
 	log.Info("closed all event dispatchers",
 		zap.String("keyspace", e.changefeedID.Keyspace()),
-		zap.String("changefeedID", e.changefeedID.Name()))
+		zap.String("changefeed", e.changefeedID.Name()))
 
 	if heartbeatCollector, ok := appcontext.TryGetService[*HeartBeatCollector](appcontext.HeartbeatCollector); ok {
 		err := heartbeatCollector.RemoveDispatcherManager(e.changefeedID)
 		if err != nil {
 			log.Error("remove dispatcher manager from heartbeat collector failed",
 				zap.String("keyspace", e.changefeedID.Keyspace()),
-				zap.String("changefeedID", e.changefeedID.Name()),
+				zap.String("changefeed", e.changefeedID.Name()),
 				zap.Error(err),
 			)
 		}
 	} else {
 		log.Warn("heartbeat collector is not available when stopping dispatcher manager write path",
 			zap.String("keyspace", e.changefeedID.Keyspace()),
-			zap.String("changefeedID", e.changefeedID.Name()),
+			zap.String("changefeed", e.changefeedID.Name()),
 		)
 	}
 
@@ -1193,7 +1193,7 @@ func (e *DispatcherManager) stopWritePath(cancelFirst bool) {
 
 	log.Info("shared info closed",
 		zap.String("keyspace", e.changefeedID.Keyspace()),
-		zap.String("changefeedID", e.changefeedID.Name()))
+		zap.String("changefeed", e.changefeedID.Name()))
 
 	if e.IsRedoEnabled() && e.redoSink != nil {
 		e.redoSink.Close()
@@ -1203,7 +1203,7 @@ func (e *DispatcherManager) stopWritePath(cancelFirst bool) {
 	}
 	log.Info("sink closed",
 		zap.String("keyspace", e.changefeedID.Keyspace()),
-		zap.String("changefeedID", e.changefeedID.Name()))
+		zap.String("changefeed", e.changefeedID.Name()))
 }
 
 func (e *DispatcherManager) addCheckpointTs(checkpointTs uint64) {
@@ -1237,7 +1237,7 @@ func (e *DispatcherManager) finishClose() {
 	e.tryScheduleRemoveChangefeedCleanup()
 	log.Info("event dispatcher manager closed",
 		zap.String("keyspace", e.changefeedID.Keyspace()),
-		zap.String("changefeedID", e.changefeedID.Name()))
+		zap.String("changefeed", e.changefeedID.Name()))
 }
 
 func (e *DispatcherManager) tryScheduleRemoveChangefeedCleanup() {
@@ -1257,7 +1257,7 @@ func (e *DispatcherManager) tryScheduleRemoveChangefeedCleanup() {
 		if err := e.runRemoveChangefeedCleanup(); err != nil {
 			log.Warn("failed to cleanup removed changefeed",
 				zap.String("keyspace", e.changefeedID.Keyspace()),
-				zap.String("changefeedID", e.changefeedID.Name()),
+				zap.String("changefeed", e.changefeedID.Name()),
 				zap.Error(err))
 			return
 		}

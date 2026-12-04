@@ -44,7 +44,7 @@ func newSaramaFactory(ctx context.Context, o *options, changefeedID common.Chang
 	if duration > 2*time.Second {
 		log.Warn("kafka configuration initialization is slow",
 			zap.String("keyspace", changefeedID.Keyspace()),
-			zap.String("changefeedID", changefeedID.Name()),
+			zap.String("changefeed", changefeedID.Name()),
 			zap.Duration("duration", duration))
 	}
 	if err != nil {
@@ -64,7 +64,7 @@ func newSaramaFactory(ctx context.Context, o *options, changefeedID common.Chang
 	}
 	log.Info("kafka sink configuration resolved",
 		zap.String("keyspace", changefeedID.Keyspace()),
-		zap.String("changefeedID", changefeedID.Name()),
+		zap.String("changefeed", changefeedID.Name()),
 		zap.String("namespace", changefeedID.Keyspace()),
 		zap.String("topic", o.Topic),
 		zap.Int32("partitionNum", o.PartitionNum),
@@ -92,7 +92,7 @@ func newAdminClient(changefeedID common.ChangeFeedID, endpoints []string, config
 	if duration > 2*time.Second {
 		log.Warn("kafka client initialization is slow",
 			zap.String("keyspace", changefeedID.Keyspace()),
-			zap.String("changefeedID", changefeedID.Name()),
+			zap.String("changefeed", changefeedID.Name()),
 			zap.Duration("duration", duration))
 	}
 	if err != nil {
@@ -105,7 +105,7 @@ func newAdminClient(changefeedID common.ChangeFeedID, endpoints []string, config
 	if duration > 2*time.Second {
 		log.Warn("kafka admin client initialization is slow",
 			zap.String("keyspace", changefeedID.Keyspace()),
-			zap.String("changefeedID", changefeedID.Name()),
+			zap.String("changefeed", changefeedID.Name()),
 			zap.Duration("duration", duration))
 	}
 	if err != nil {

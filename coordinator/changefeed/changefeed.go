@@ -58,12 +58,12 @@ func NewChangefeed(cfID common.ChangeFeedID,
 	if info == nil {
 		log.Panic("changefeed info is nil",
 			zap.String("keyspace", cfID.Keyspace()),
-			zap.String("changefeedID", cfID.Name()))
+			zap.String("changefeed", cfID.Name()))
 	}
 	if info.Config == nil {
 		log.Panic("changefeed config is nil",
 			zap.String("keyspace", cfID.Keyspace()),
-			zap.String("changefeedID", cfID.Name()))
+			zap.String("changefeed", cfID.Name()))
 	}
 	sinkType, _ := config.ParseSinkURI(info.SinkURI)
 	res := &Changefeed{
@@ -113,7 +113,7 @@ func (c *Changefeed) SetInfo(info *config.ChangeFeedInfo) {
 	if info == nil {
 		log.Panic("changefeed info is nil",
 			zap.String("keyspace", c.ID.Keyspace()),
-			zap.String("changefeedID", c.ID.Name()))
+			zap.String("changefeed", c.ID.Name()))
 	}
 	if c.info == nil {
 		c.info = atomic.NewPointer(info)
@@ -200,7 +200,7 @@ func (c *Changefeed) UpdateStatus(newStatus *heartbeatpb.MaintainerStatus) (bool
 			c.backoff.checkpointTs = newStatus.CheckpointTs
 			log.Info("Received changefeed status with bootstrapDone",
 				zap.String("keyspace", c.ID.Keyspace()),
-				zap.String("changefeedID", c.ID.Name()),
+				zap.String("changefeed", c.ID.Name()),
 				zap.Bool("bootstrapDone", newStatus.BootstrapDone))
 			return true, config.StateNormal, nil
 		}
