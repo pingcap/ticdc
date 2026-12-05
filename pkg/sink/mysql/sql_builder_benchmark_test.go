@@ -69,6 +69,8 @@ func BenchmarkBuildUpdate(b *testing.B) {
 func BenchmarkPrepareDMLsSafeMode(b *testing.B) {
 	intFT := types.NewFieldType(mysql.TypeLong)
 	intFT.AddFlag(mysql.PriKeyFlag | mysql.NotNullFlag)
+	kFT := types.NewFieldType(mysql.TypeLong)
+	kFT.AddFlag(mysql.NotNullFlag)
 	varFT := types.NewFieldType(mysql.TypeVarchar)
 	varFT.SetCharset("utf8mb4")
 	varFT.SetCollate("utf8mb4_bin")
@@ -80,7 +82,7 @@ func BenchmarkPrepareDMLsSafeMode(b *testing.B) {
 		UpdateTS:   100,
 		Columns: []*timodel.ColumnInfo{
 			{ID: 1, Name: ast.NewCIStr("id"), Offset: 0, FieldType: *intFT, State: timodel.StatePublic, Version: timodel.CurrLatestColumnInfoVersion},
-			{ID: 2, Name: ast.NewCIStr("k"), Offset: 1, FieldType: *intFT, State: timodel.StatePublic, Version: timodel.CurrLatestColumnInfoVersion},
+			{ID: 2, Name: ast.NewCIStr("k"), Offset: 1, FieldType: *kFT, State: timodel.StatePublic, Version: timodel.CurrLatestColumnInfoVersion},
 			{ID: 3, Name: ast.NewCIStr("c"), Offset: 2, FieldType: *varFT, State: timodel.StatePublic, Version: timodel.CurrLatestColumnInfoVersion},
 			{ID: 4, Name: ast.NewCIStr("pad"), Offset: 3, FieldType: *varFT, State: timodel.StatePublic, Version: timodel.CurrLatestColumnInfoVersion},
 		},
