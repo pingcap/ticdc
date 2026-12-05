@@ -97,7 +97,9 @@ var dmlsPool = sync.Pool{
 }
 
 func (d *preparedDMLs) reset() {
+	clear(d.sqls)
 	d.sqls = d.sqls[:0]
+	clear(d.values)
 	d.values = d.values[:0]
 	d.rowTypes = d.rowTypes[:0]
 	d.tsPairs = d.tsPairs[:0]

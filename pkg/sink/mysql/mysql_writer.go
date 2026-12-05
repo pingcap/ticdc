@@ -16,6 +16,7 @@ package mysql
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"strings"
 	"sync"
 	"time"
@@ -99,6 +100,13 @@ type Writer struct {
 	ddlPollInterval time.Duration
 
 	writeGate *writelease.Gate
+
+	// Single-goroutine scratch/cache fields reused across DML batches by this Writer.
+	multiStmtArgsBuf     []driver.NamedValue
+	safeModeEntries      []safeModeEntry
+	safeModeKeyArena     []byte
+	safeModeIndex        map[uint64]int
+	tableInsertMetaCache map[*common.TableInfo]*tableInsertMeta
 }
 
 func NewWriter(
@@ -255,7 +263,11 @@ func (w *Writer) Flush(events []*commonEvent.DMLEvent) error {
 	w.updateIsInErrorCausedSafeMode()
 
 	dmls, err := w.prepareDMLs(events)
-	defer dmlsPool.Put(dmls) // Return dmls to pool after use
+	defer func() {
+		if dmls != nil {
+			dmlsPool.Put(dmls) // Return dmls to pool after use
+		}
+	}()
 	if err != nil {
 		return errors.Trace(err)
 	}
@@ -281,6 +293,8 @@ func (w *Writer) Flush(events []*commonEvent.DMLEvent) error {
 			for _, event := range events {
 				event.Rewind()
 			}
+			dmlsPool.Put(dmls)
+			dmls = nil
 			dmls, err = w.prepareDMLs(events)
 			if err != nil {
 				return errors.Trace(err)

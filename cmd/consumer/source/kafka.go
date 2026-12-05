@@ -133,24 +133,25 @@ func (c *kafkaReader) Read(ctx context.Context) ([]*Payload, error) {
 		return nil, err
 	}
 
-	var batch []*Payload
+	batch := make([]*Payload, 0, fetches.NumRecords())
 	for iterator := fetches.RecordIter(); !iterator.Done(); {
 		record := iterator.Next()
-		// CommitRecords reads only these fields. Copying them keeps the fetch
-		// buffer, which Key and Value alias, out of the acknowledgement closure.
-		position := kgo.Record{
-			Topic:       c.topic,
-			Partition:   record.Partition,
-			Offset:      record.Offset,
-			LeaderEpoch: record.LeaderEpoch,
-		}
+		// Capture only the scalar offset coordinates so neither the fetch buffer nor
+		// the full kgo.Record escapes into the acknowledgement closure.
+		partition, offset, leaderEpoch := record.Partition, record.Offset, record.LeaderEpoch
 
 		batch = append(batch, &Payload{
-			Partition: record.Partition,
+			Partition: partition,
 			Key:       record.Key,
 			Value:     record.Value,
-			Offset:    record.Offset,
+			Offset:    offset,
 			Ack: func(ctx context.Context) error {
+				position := kgo.Record{
+					Topic:       c.topic,
+					Partition:   partition,
+					Offset:      offset,
+					LeaderEpoch: leaderEpoch,
+				}
 				if err := c.client.CommitRecords(ctx, &position); err != nil {
 					return errors.WrapError(errors.ErrInternalCheckFailed, err, "commit Kafka offsets")
 				}

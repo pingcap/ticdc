@@ -853,7 +853,8 @@ func TestWriterPerTableMutationPruningAheadOfGlobalCheckpoint(t *testing.T) {
 	require.Equal(t, uint64(100), w.Checkpoint())
 	count, _ = w.MutationStats()
 	require.Equal(t, 1, count)
-	require.Nil(t, w.tableMutations[1].keys)
+	require.Nil(t, w.tableMutations[1].buckets)
+	require.Zero(t, w.tableMutations[1].count)
 	require.Equal(t, uint64(200), w.tableMutations[1].checkpoint)
 
 	// Late replay below t1's per-table checkpoint is dropped directly without touching t2.
@@ -878,7 +879,8 @@ func TestWriterPerTableMutationPruningAheadOfGlobalCheckpoint(t *testing.T) {
 	require.Equal(t, uint64(300), w.tableMutations[1].checkpoint)
 	count, _ = w.MutationStats()
 	require.Equal(t, 1, count)
-	require.Nil(t, w.tableMutations[1].keys)
+	require.Nil(t, w.tableMutations[1].buckets)
+	require.Zero(t, w.tableMutations[1].count)
 }
 
 func TestWriterInFlightMinCommitTsCacheAndCompositeHandleDedup(t *testing.T) {
@@ -970,4 +972,157 @@ func TestWriterInFlightMinCommitTsCacheAndCompositeHandleDedup(t *testing.T) {
 	inflight[0].PostFlush()
 	w.SyncCheckpoint()
 	require.Equal(t, uint64(300), w.Checkpoint())
+}
+
+func TestWriterMutationBucketEvictionAndShrink(t *testing.T) {
+	tInfo := newTestTableInfo(1, "t", "id", "v")
+	ctrl := gomock.NewController(t)
+	target := mock.NewMockSink(ctrl)
+	var written int
+	target.EXPECT().AddDMLEvent(gomock.Any()).Do(func(dml *event.DMLEvent) {
+		written += int(dml.Len())
+		dml.PostFlush()
+	}).AnyTimes()
+	target.EXPECT().AddCheckpointTs(gomock.Any()).AnyTimes()
+
+	w := NewWithSink(target)
+
+	bucket0Ts := uint64(100)
+	ts1 := uint64(1) << mutationBucketShift
+	ts2 := ts1 + 10
+	bucket2Ts := uint64(2) << mutationBucketShift
+
+	for i := int64(1); i <= 2; i++ {
+		w.AddDML(newInsertDML(tInfo, bucket0Ts, i, i))
+		w.AddDML(newInsertDML(tInfo, bucket2Ts, 10000+i, i))
+	}
+	const evictedInBucket1 = 1000
+	const keptInBucket1 = 124 // 1124 total >= mutationBucketShrinkMinPeak (1024), 124 <= 1124/4
+	for i := int64(1); i <= evictedInBucket1; i++ {
+		w.AddDML(newInsertDML(tInfo, ts1, 100+i, i))
+	}
+	for i := int64(1); i <= keptInBucket1; i++ {
+		w.AddDML(newInsertDML(tInfo, ts2, 5000+i, i))
+	}
+	require.NoError(t, w.Flush(t.Context()))
+
+	totalExpected := 4 + evictedInBucket1 + keptInBucket1
+	require.Equal(t, totalExpected, written)
+	count, bytes := w.MutationStats()
+	require.Equal(t, totalExpected, count)
+	require.Equal(t, int64(totalExpected)*mutationEntryOverheadBytes, bytes)
+
+	tm := w.tableMutations[tInfo.TableName.TableID]
+	require.Len(t, tm.buckets, 3)
+
+	// Whole-bucket drop for bucket 0.
+	w.Advance(bucket0Ts, 0)
+	w.SyncCheckpoint()
+	require.Len(t, tm.buckets, 2)
+	count, bytes = w.MutationStats()
+	require.Equal(t, totalExpected-2, count)
+	require.Equal(t, int64(totalExpected-2)*mutationEntryOverheadBytes, bytes)
+	require.Equal(t, ts1, tm.minCommitTs)
+
+	// Boundary-bucket prune past ts1 removes 1000 keys and triggers shrink rehash on bucket 1.
+	w.Advance(ts1, 0)
+	w.SyncCheckpoint()
+	require.Len(t, tm.buckets, 2)
+	b1 := tm.buckets[ts1>>mutationBucketShift]
+	require.NotNil(t, b1)
+	require.Equal(t, keptInBucket1, len(b1.keys))
+	require.Equal(t, keptInBucket1, b1.peakLen)
+	require.Equal(t, ts2, b1.minCommitTs)
+	require.Equal(t, ts2, b1.maxCommitTs)
+	require.Equal(t, ts2, tm.minCommitTs)
+
+	count, bytes = w.MutationStats()
+	require.Equal(t, keptInBucket1+2, count)
+	require.Equal(t, int64(keptInBucket1+2)*mutationEntryOverheadBytes, bytes)
+
+	// Surviving key at ts2 is still deduplicated after shrink.
+	w.AddDML(newInsertDML(tInfo, ts2, 5001, 1))
+	require.NoError(t, w.Flush(t.Context()))
+	_, dropped := w.Stats()
+	require.Equal(t, int64(1), dropped)
+
+	// Advancing past bucket 2 clears everything.
+	w.Advance(bucket2Ts, 0)
+	w.SyncCheckpoint()
+	count, bytes = w.MutationStats()
+	require.Zero(t, count)
+	require.Zero(t, bytes)
+	require.Empty(t, w.tableMutations)
+}
+
+func TestWriterMutationDedupDistinguishesRowTypes(t *testing.T) {
+	tInfo := newTestTableInfo(1, "t", "id", "v")
+	ctrl := gomock.NewController(t)
+	target := mock.NewMockSink(ctrl)
+	var writtenTypes []common.RowType
+	target.EXPECT().AddDMLEvent(gomock.Any()).Do(func(dml *event.DMLEvent) {
+		writtenTypes = append(writtenTypes, dml.RowTypes[0])
+		dml.PostFlush()
+	}).Times(3)
+	target.EXPECT().AddCheckpointTs(gomock.Any()).AnyTimes()
+
+	w := NewWithSink(target)
+
+	makeDel := func(commitTs uint64, id, v int64) *event.DMLEvent {
+		chk := chunk.NewChunkWithCapacity(tInfo.GetFieldSlice(), 1)
+		chk.AppendInt64(0, id)
+		chk.AppendInt64(1, v)
+		dml := event.NewDMLEvent(common.DispatcherID{}, tInfo.TableName.TableID, commitTs-10, commitTs, tInfo)
+		dml.Rows = chk
+		dml.RowTypes = []common.RowType{common.RowTypeDelete}
+		dml.Length = 1
+		return dml
+	}
+
+	w.AddDML(newInsertDML(tInfo, 200, 1, 10))
+	require.NoError(t, w.Flush(t.Context()))
+	w.AddDML(newUpdateDML(tInfo, 200, []int64{1, 10}, []int64{1, 20}))
+	require.NoError(t, w.Flush(t.Context()))
+	w.AddDML(makeDel(200, 1, 20))
+	require.NoError(t, w.Flush(t.Context()))
+
+	require.Equal(t, []common.RowType{common.RowTypeInsert, common.RowTypeUpdate, common.RowTypeDelete}, writtenTypes)
+	count, _ := w.MutationStats()
+	require.Equal(t, 3, count)
+
+	// Exact replays of each row type must be dropped.
+	w.AddDML(newInsertDML(tInfo, 200, 1, 10))
+	require.NoError(t, w.Flush(t.Context()))
+	w.AddDML(newUpdateDML(tInfo, 200, []int64{1, 10}, []int64{1, 20}))
+	require.NoError(t, w.Flush(t.Context()))
+	w.AddDML(makeDel(200, 1, 20))
+	require.NoError(t, w.Flush(t.Context()))
+	_, dropped := w.Stats()
+	require.Equal(t, int64(3), dropped)
+}
+
+func TestWriterAddDMLMergeCaps(t *testing.T) {
+	tInfo := newTestTableInfo(1, "t", "id", "v")
+	w := &Writer{
+		tableMutations: make(map[int64]*tableMutations),
+		ddlWrites:      make(map[ddl.Key]struct{}),
+	}
+
+	// Row-count cap splits once pending event reaches maxMergedDMLRows.
+	for i := range maxMergedDMLRows + 1 {
+		w.AddDML(newInsertDML(tInfo, 100, int64(i+1), int64(i)))
+	}
+	require.Len(t, w.pendingDML, 2)
+	require.Equal(t, int32(maxMergedDMLRows), w.pendingDML[0].Len())
+	require.Equal(t, int32(1), w.pendingDML[1].Len())
+	w.pendingDML = nil
+
+	// Byte-size cap splits once ApproximateSize would exceed maxMergedDMLBytes.
+	large1 := newInsertDML(tInfo, 200, 1, 10)
+	large1.ApproximateSize = (maxMergedDMLBytes / 2) + 1024
+	large2 := newInsertDML(tInfo, 200, 2, 20)
+	large2.ApproximateSize = (maxMergedDMLBytes / 2) + 1024
+	w.AddDML(large1)
+	w.AddDML(large2)
+	require.Len(t, w.pendingDML, 2)
 }

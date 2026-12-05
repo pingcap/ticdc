@@ -641,8 +641,8 @@ func TestDecodeGroupOpenSkipsRowsAndSynchronizesDDLBarrier(t *testing.T) {
 		Query:      "ALTER TABLE test.t1 ADD COLUMN c INT",
 	})
 	require.NoError(t, err)
-	require.True(t, openPayloadHasDDL(ddlMsg.Key))
-	require.False(t, openPayloadHasDDL(batch1[0].Key))
+	require.True(t, open.BatchHasDDL(ddlMsg.Key))
+	require.False(t, open.BatchHasDDL(batch1[0].Key))
 
 	tInfoAfter := commonType.WrapTableInfo("test", &model.TableInfo{
 		ID:         1,

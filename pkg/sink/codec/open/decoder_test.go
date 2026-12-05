@@ -349,6 +349,92 @@ func TestOpenFastDecodeMatchesSlowPath(t *testing.T) {
 	require.Equal(t, uint32(4), decFast.fast.epoch)
 }
 
+func TestOpenFastDecodeOutOfOrderAndWhitespaceColumns(t *testing.T) {
+	cfg := common.NewConfig(config.ProtocolOpen)
+	cfg.OpenOutputOldValue = true
+
+	packSingle := func(rawKey, rawVal []byte) ([]byte, []byte) {
+		var ver, kb, vb [8]byte
+		binary.BigEndian.PutUint64(ver[:], batchVersion1)
+		binary.BigEndian.PutUint64(kb[:], uint64(len(rawKey)))
+		binary.BigEndian.PutUint64(vb[:], uint64(len(rawVal)))
+		return append(append(ver[:], kb[:]...), rawKey...), append(vb[:], rawVal...)
+	}
+
+	decFast := &decoder{config: cfg, cache: common.NewTableInfoProvider()}
+	decSlow := &decoder{config: cfg, cache: common.NewTableInfoProvider()}
+
+	// Seed table cache on row 0 via standard key/value.
+	seedKey := []byte(`{"ts":100,"scm":"test","tbl":"ooo_ws","t":1}`)
+	seedVal := []byte(`{"u":{"id":{"t":3,"h":true,"f":11,"v":1},"u":{"t":254,"v":"seed"},"n":{"t":3,"v":10}}}`)
+	k0, v0 := packSingle(seedKey, seedVal)
+	decFast.AddKeyValue(k0, v0)
+	_, ok := decFast.HasNext()
+	require.True(t, ok)
+	decFast.NextDMLEvent().PostFlush()
+	require.Zero(t, decFast.fast.epoch)
+	_, cachedInfo := decFast.cache.ReadAt("test", "ooo_ws", 100)
+	require.NotNil(t, cachedInfo)
+
+	cases := []struct {
+		name     string
+		rawKey   []byte
+		rawVal   []byte
+		wantFast bool
+	}{
+		{
+			name:     "out_of_order_columns_update",
+			rawKey:   []byte(`{"ts":110,"scm":"test","tbl":"ooo_ws","t":1}`),
+			rawVal:   []byte(`{"u":{"n":{"t":3,"v":20},"u":{"t":254,"v":"after"},"id":{"t":3,"h":true,"f":11,"v":1}},"p":{"n":{"t":3,"v":10},"id":{"t":3,"h":true,"f":11,"v":1}}}`),
+			wantFast: true,
+		},
+		{
+			name:     "whitespace_column_objects",
+			rawKey:   []byte(`{"ts":120,"scm":"test","tbl":"ooo_ws","t":1}`),
+			rawVal:   []byte(`{ "u" : { "id" : { "t" : 3 , "h" : true , "f" : 11 , "v" : 2 } , "u" : { "t" : 254 , "v" : "ws" } , "n" : { "t" : 3 , "v" : 99 } } }`),
+			wantFast: true,
+		},
+		{
+			name:     "unknown_col_field_falls_back",
+			rawKey:   []byte(`{"ts":130,"scm":"test","tbl":"ooo_ws","t":1}`),
+			rawVal:   []byte(`{"u":{"id":{"t":3,"h":true,"f":11,"v":3,"x":1},"u":{"t":254,"v":"fb"},"n":{"t":3,"v":7}}}`),
+			wantFast: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			kBytes, vBytes := packSingle(tc.rawKey, tc.rawVal)
+			decFast.AddKeyValue(kBytes, vBytes)
+			tp, ok := decFast.HasNext()
+			require.True(t, ok)
+			require.Equal(t, common.MessageTypeRow, tp)
+			fastDML := decFast.NextDMLEvent()
+			require.NotNil(t, fastDML)
+
+			var mk messageKey
+			mk.Decode(tc.rawKey)
+			fastOnlyDML, usedFast := decFast.fast.decodeDMLEvent(&mk, tc.rawVal, cachedInfo)
+			require.Equal(t, tc.wantFast, usedFast)
+			if fastOnlyDML != nil {
+				fastOnlyDML.PostFlush()
+			}
+
+			var mr messageRow
+			mr.decode(tc.rawVal)
+			slowDML := decSlow.assembleDMLEvent(&mk, &mr)
+
+			fastRow, ok := fastDML.GetNextRow()
+			require.True(t, ok)
+			slowRow, ok := slowDML.GetNextRow()
+			require.True(t, ok)
+			common.CompareRow(t, slowRow, slowDML.TableInfo, fastRow, fastDML.TableInfo)
+			fastDML.PostFlush()
+			slowDML.PostFlush()
+		})
+	}
+}
+
 func TestOpenDecoderSkipDMLEvent(t *testing.T) {
 	cfg := common.NewConfig(config.ProtocolOpen)
 	enc, err := NewBatchEncoder(cfg, nil)
@@ -398,6 +484,32 @@ func TestOpenDecoderSkipDMLEvent(t *testing.T) {
 	require.Equal(t, []uint64{150}, kept)
 }
 
+func TestOpenBatchHasDDL(t *testing.T) {
+	pack := func(keys ...[]byte) []byte {
+		var ver [8]byte
+		binary.BigEndian.PutUint64(ver[:], batchVersion1)
+		out := append([]byte(nil), ver[:]...)
+		for _, k := range keys {
+			var kl [8]byte
+			binary.BigEndian.PutUint64(kl[:], uint64(len(k)))
+			out = append(out, kl[:]...)
+			out = append(out, k...)
+		}
+		return out
+	}
+
+	rowKey := []byte(`{"ts":100,"scm":"test","tbl":"t1","t":1}`)
+	resKey := []byte(`{"ts":200,"t":3}`)
+	ddlKey := []byte(`{"ts":150,"scm":"test","tbl":"t1","t":2}`)
+	unknownKey := []byte(`{"ts":100,"scm":"test","tbl":"t1","t":1,"extra":1}`)
+
+	require.False(t, BatchHasDDL(pack(rowKey, rowKey)))
+	require.False(t, BatchHasDDL(pack(rowKey, resKey)))
+	require.True(t, BatchHasDDL(pack(rowKey, ddlKey)))
+	require.True(t, BatchHasDDL(pack(unknownKey)))
+	require.True(t, BatchHasDDL([]byte("short")))
+}
+
 func BenchmarkOpenDecoderDML(b *testing.B) {
 	cfg := common.NewConfig(config.ProtocolOpen)
 	enc, err := NewBatchEncoder(cfg, nil)
@@ -444,8 +556,7 @@ func BenchmarkOpenDecoderDML(b *testing.B) {
 	}
 
 	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		dec.AddKeyValue(msgs[0].Key, msgs[0].Value)
 		for {
 			_, ok := dec.HasNext()

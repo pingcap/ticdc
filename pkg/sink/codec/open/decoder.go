@@ -125,7 +125,7 @@ func (b *decoder) HasNext() (common.MessageType, bool) {
 	keyLen := binary.BigEndian.Uint64(b.keyBytes[:8])
 	key := b.keyBytes[8 : keyLen+8]
 	b.nextKeyBuf = messageKey{}
-	decodeMessageKey(key, &b.nextKeyBuf, &b.nextKeyPtn)
+	decodeMessageKey(key, &b.nextKeyBuf, &b.nextKeyPtn, &b.fast.lastSchema, &b.fast.lastTable)
 	b.nextKey = &b.nextKeyBuf
 	b.keyBytes = b.keyBytes[keyLen+8:]
 
@@ -260,7 +260,7 @@ func buildColumns(
 	holder *common.ColumnsHolder, columns map[string]column,
 ) map[string]column {
 	columnsCount := holder.Length()
-	for i := 0; i < columnsCount; i++ {
+	for i := range columnsCount {
 		columnType := holder.Types[i]
 		name := columnType.Name()
 		if _, ok := columns[name]; ok {
@@ -318,7 +318,7 @@ func (b *decoder) snapshotColumns(ctx context.Context, key *messageKey, ts uint6
 
 func (b *decoder) assembleHandleKeyOnlyDMLEvent(ctx context.Context, key *messageKey, row *messageRow) *commonEvent.DMLEvent {
 	commitTs := key.Ts
-	conditions := make(map[string]interface{}, 1)
+	conditions := make(map[string]any, 1)
 	if len(row.Delete) != 0 {
 		for name, col := range row.Delete {
 			conditions[name] = col.Value

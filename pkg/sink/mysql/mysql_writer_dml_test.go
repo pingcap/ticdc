@@ -23,6 +23,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/common"
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/config"
+	"github.com/pingcap/ticdc/pkg/sink/sqlmodel"
 	tidbmodel "github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	tidbmysql "github.com/pingcap/tidb/pkg/parser/mysql"
@@ -1657,5 +1658,52 @@ func TestPrepareDMLsCompositeKeyNUL(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+func TestGenInsertSQLFromRowsMatchesSQLModel(t *testing.T) {
+	t.Parallel()
+
+	helper := commonEvent.NewEventTestHelper(t)
+	defer helper.Close()
+	helper.Tk().MustExec("use test")
+	job := helper.DDL2Job(`CREATE TABLE t_gen_ins (
+		id INT PRIMARY KEY,
+		u BIGINT UNSIGNED,
+		s VARCHAR(32),
+		g_virt INT GENERATED ALWAYS AS (id + 1) VIRTUAL,
+		g_stored INT GENERATED ALWAYS AS (id * 2) STORED,
+		ts TIMESTAMP NULL,
+		d DECIMAL(10, 2) NULL
+	)`)
+	tableInfo := helper.GetTableInfo(job)
+
+	ev1 := helper.DML2Event("test", "t_gen_ins",
+		"INSERT INTO t_gen_ins (id, u, s, ts, d) VALUES (-5, 18446744073709551610, 'hello', '2026-12-04 12:34:56', 123.45)")
+	ev2 := helper.DML2Event("test", "t_gen_ins",
+		"INSERT INTO t_gen_ins (id, u, s, ts, d) VALUES (10, NULL, NULL, NULL, -0.05)")
+
+	r1, ok := ev1.GetNextRow()
+	require.True(t, ok)
+	r2, ok := ev2.GetNextRow()
+	require.True(t, ok)
+	rows := []commonEvent.RowChange{r1, r2}
+
+	modelChanges := make([]*sqlmodel.RowChange, 0, len(rows))
+	for i := range rows {
+		args := getArgsWithGeneratedColumn(&rows[i].Row, tableInfo)
+		modelChanges = append(modelChanges, sqlmodel.NewRowChange(&tableInfo.TableName, nil, nil, args, tableInfo, nil, nil))
+	}
+
+	w := &Writer{cfg: New()}
+	for _, inSafeMode := range []bool{false, true} {
+		tp := sqlmodel.DMLInsert
+		if inSafeMode {
+			tp = sqlmodel.DMLReplace
+		}
+		wantSQL, wantArgs := sqlmodel.GenInsertSQL(tp, modelChanges...)
+		gotSQL, gotArgs := w.genInsertSQLFromRows(rows, tableInfo, inSafeMode)
+		require.Equal(t, wantSQL, gotSQL)
+		require.Equal(t, wantArgs, gotArgs)
 	}
 }

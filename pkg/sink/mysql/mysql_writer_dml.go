@@ -80,32 +80,48 @@ func (w *Writer) prepareDMLs(events []*commonEvent.DMLEvent) (*preparedDMLs, err
 		dmls.approximateSize += event.GetSize()
 	}
 
-	// Step 1: group the events by table ID and updateTs
-	eventsGroupSortedByUpdateTs := groupEventsByTable(events)
-
-	// Step 2: prepare the dmls for each group
+	// Step 1 & 2: group the events by table ID and updateTs, then prepare DMLs.
 	var (
 		queryList    []string
 		argsList     [][]interface{}
 		rowTypesList []common.RowType
 	)
+	appendGroup := func(eventsInGroup []*commonEvent.DMLEvent) {
+		tableInfo := eventsInGroup[0].TableInfo
+		if w.cfg.EnableActiveActive {
+			queryList, argsList, rowTypesList = w.genActiveActiveSQL(tableInfo, eventsInGroup)
+		} else if w.cfg.hasDeleteFilter(tableInfo.GetSchemaName(), tableInfo.GetTableName()) {
+			queryList, argsList, rowTypesList = w.generateSQLsWithDeleteFilter(eventsInGroup)
+		} else if !w.shouldGenBatchSQL(tableInfo, eventsInGroup) {
+			queryList, argsList, rowTypesList = w.generateNormalSQLs(eventsInGroup)
+		} else {
+			queryList, argsList, rowTypesList = w.generateBatchSQL(eventsInGroup)
+		}
+		dmls.sqls = append(dmls.sqls, queryList...)
+		dmls.values = append(dmls.values, argsList...)
+		dmls.rowTypes = append(dmls.rowTypes, rowTypesList...)
+	}
+
+	if len(events) > 0 {
+		sameGroup := true
+		firstTableID := events[0].GetTableID()
+		firstUpdateTS := events[0].TableInfo.GetUpdateTS()
+		for i := 1; i < len(events); i++ {
+			if events[i].GetTableID() != firstTableID || events[i].TableInfo.GetUpdateTS() != firstUpdateTS {
+				sameGroup = false
+				break
+			}
+		}
+		if sameGroup {
+			appendGroup(events)
+			return dmls, nil
+		}
+	}
+
+	eventsGroupSortedByUpdateTs := groupEventsByTable(events)
 	for _, sortedEventGroups := range eventsGroupSortedByUpdateTs {
 		for _, eventsInGroup := range sortedEventGroups {
-			tableInfo := eventsInGroup[0].TableInfo
-			if w.cfg.EnableActiveActive {
-				queryList, argsList, rowTypesList = w.genActiveActiveSQL(tableInfo, eventsInGroup)
-			} else if w.cfg.hasDeleteFilter(tableInfo.GetSchemaName(), tableInfo.GetTableName()) {
-				queryList, argsList, rowTypesList = w.generateSQLsWithDeleteFilter(eventsInGroup)
-			} else {
-				if !w.shouldGenBatchSQL(tableInfo, eventsInGroup) {
-					queryList, argsList, rowTypesList = w.generateNormalSQLs(eventsInGroup)
-				} else {
-					queryList, argsList, rowTypesList = w.generateBatchSQL(eventsInGroup)
-				}
-			}
-			dmls.sqls = append(dmls.sqls, queryList...)
-			dmls.values = append(dmls.values, argsList...)
-			dmls.rowTypes = append(dmls.rowTypes, rowTypesList...)
+			appendGroup(eventsInGroup)
 		}
 	}
 	return dmls, nil

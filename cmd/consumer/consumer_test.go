@@ -21,7 +21,6 @@ import (
 	"github.com/pingcap/ticdc/cmd/consumer/conductor"
 	"github.com/pingcap/ticdc/cmd/consumer/source"
 	"github.com/pingcap/ticdc/pkg/config"
-	"github.com/pingcap/ticdc/pkg/util"
 	"github.com/stretchr/testify/require"
 )
 
@@ -35,7 +34,7 @@ func TestWatermarkGateMode(t *testing.T) {
 	}
 	withSplitStorage := func(enabled bool) *config.ReplicaConfig {
 		cfg := config.GetDefaultReplicaConfig()
-		cfg.Scheduler.EnableTableAcrossNodes = util.AddressOf(enabled)
+		cfg.Scheduler.EnableTableAcrossNodes = new(enabled)
 		return cfg
 	}
 

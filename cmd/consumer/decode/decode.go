@@ -21,7 +21,6 @@ package decode
 import (
 	"context"
 	"database/sql"
-	"encoding/binary"
 	"net/url"
 	"strings"
 	"time"
@@ -37,6 +36,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/sink/codec/canal"
 	"github.com/pingcap/ticdc/pkg/sink/codec/common"
 	"github.com/pingcap/ticdc/pkg/sink/codec/csv"
+	"github.com/pingcap/ticdc/pkg/sink/codec/open"
 	"github.com/pingcap/ticdc/pkg/sink/codec/schemamanager"
 	"github.com/pingcap/ticdc/pkg/sink/codec/simple"
 	"github.com/pingcap/ticdc/pkg/util"
@@ -238,123 +238,6 @@ func (d *Group) parallelOpen() bool {
 		(d.codecConfig.Protocol == config.ProtocolOpen || d.codecConfig.Protocol == config.ProtocolDefault)
 }
 
-func openPayloadHasDDL(key []byte) bool {
-	const (
-		batchVersion1        = 1
-		versionPrefixBytes   = 8
-		keyLengthPrefixBytes = 8
-	)
-	if len(key) < versionPrefixBytes+keyLengthPrefixBytes {
-		return true
-	}
-	if binary.BigEndian.Uint64(key[:versionPrefixBytes]) != batchVersion1 {
-		return true
-	}
-	pos := versionPrefixBytes
-	for pos < len(key) {
-		if pos+keyLengthPrefixBytes > len(key) {
-			return true
-		}
-		kLen := binary.BigEndian.Uint64(key[pos : pos+keyLengthPrefixBytes])
-		pos += keyLengthPrefixBytes
-		if kLen > uint64(len(key)-pos) {
-			return true
-		}
-		msgKey := key[pos : pos+int(kLen)]
-		pos += int(kLen)
-		tp, ok := openKeyMessageType(msgKey)
-		if !ok || (tp != common.MessageTypeRow && tp != common.MessageTypeResolved) {
-			return true
-		}
-	}
-	return false
-}
-
-func openKeyMessageType(b []byte) (common.MessageType, bool) {
-	i := 0
-	for i < len(b) && (b[i] == ' ' || b[i] == '\t' || b[i] == '\r' || b[i] == '\n') {
-		i++
-	}
-	if i >= len(b) || b[i] != '{' {
-		return 0, false
-	}
-	i++
-	for i < len(b) {
-		for i < len(b) && (b[i] == ' ' || b[i] == '\t' || b[i] == '\r' || b[i] == '\n' || b[i] == ',') {
-			i++
-		}
-		if i >= len(b) || b[i] == '}' || b[i] != '"' {
-			return 0, false
-		}
-		i++
-		kStart := i
-		for i < len(b) && b[i] != '"' {
-			if b[i] == '\\' {
-				return 0, false
-			}
-			i++
-		}
-		if i >= len(b) {
-			return 0, false
-		}
-		kEnd := i
-		i++
-		for i < len(b) && (b[i] == ' ' || b[i] == '\t' || b[i] == '\r' || b[i] == '\n') {
-			i++
-		}
-		if i >= len(b) || b[i] != ':' {
-			return 0, false
-		}
-		i++
-		for i < len(b) && (b[i] == ' ' || b[i] == '\t' || b[i] == '\r' || b[i] == '\n') {
-			i++
-		}
-		if i >= len(b) {
-			return 0, false
-		}
-		isTypeField := kEnd-kStart == 1 && b[kStart] == 't'
-		switch b[i] {
-		case '"':
-			if isTypeField {
-				return 0, false
-			}
-			i++
-			for i < len(b) && b[i] != '"' {
-				if b[i] == '\\' {
-					i += 2
-					continue
-				}
-				i++
-			}
-			if i >= len(b) {
-				return 0, false
-			}
-			i++
-		case '{', '[':
-			return 0, false
-		default:
-			vStart := i
-			for i < len(b) && b[i] != ',' && b[i] != '}' && b[i] != ' ' && b[i] != '\t' && b[i] != '\r' && b[i] != '\n' {
-				i++
-			}
-			if isTypeField {
-				if i == vStart {
-					return 0, false
-				}
-				var v int
-				for _, ch := range b[vStart:i] {
-					if ch < '0' || ch > '9' {
-						return 0, false
-					}
-					v = v*10 + int(ch-'0')
-				}
-				return common.MessageType(v), true
-			}
-		}
-	}
-	return 0, false
-}
-
 // Add transfers ownership of the source to the group. The reader calls it
 // serially, so output receives futures in the source's submission order even
 // though the decoders finish them in any order.
@@ -369,7 +252,7 @@ func (d *Group) Add(ctx context.Context, payloads []*source.Payload) error {
 		var idx int
 		ddlSync := false
 		if parallelOpen && item.Watermark == 0 {
-			if openPayloadHasDDL(item.Key) {
+			if open.BatchHasDDL(item.Key) {
 				idx = 0
 				ddlSync = true
 			} else {

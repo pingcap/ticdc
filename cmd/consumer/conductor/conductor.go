@@ -21,6 +21,7 @@ import (
 	"container/heap"
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"sync"
@@ -263,32 +264,30 @@ func (c *Conductor) run(ctx context.Context, tasks <-chan *decode.Future, w *wri
 			c.syncPacer(w)
 			c.observeCheckpoint(c.confirmCheckpoint(w.Checkpoint()))
 		case future := <-tasks:
-			if err := future.Ready(ctx); err != nil {
+			acceptFuture := func(f *decode.Future) error {
+				if err := f.Ready(ctx); err != nil {
+					return err
+				}
+				inBytes += f.Bytes
+				if f.SkippedRows > 0 {
+					w.AddDroppedRows(f.SkippedRows)
+				}
+				accepted = append(accepted, acceptedPosition{
+					marker:  c.accept(f),
+					payload: f.Payload,
+				})
+				return nil
+			}
+			if err := acceptFuture(future); err != nil {
 				return err
 			}
-			inBytes += future.Bytes
-			if future.SkippedRows > 0 {
-				w.AddDroppedRows(future.SkippedRows)
-			}
-			accepted = append(accepted, acceptedPosition{
-				marker:  c.accept(future),
-				payload: future.Payload,
-			})
 
 			for drain := true; drain && len(accepted) < runBatchMaxFutures && len(c.pendingDDL) == 0 && c.bufferedBytes < roundBytes; {
 				select {
 				case next := <-tasks:
-					if err := next.Ready(ctx); err != nil {
+					if err := acceptFuture(next); err != nil {
 						return err
 					}
-					inBytes += next.Bytes
-					if next.SkippedRows > 0 {
-						w.AddDroppedRows(next.SkippedRows)
-					}
-					accepted = append(accepted, acceptedPosition{
-						marker:  c.accept(next),
-						payload: next.Payload,
-					})
 				default:
 					drain = false
 				}
@@ -922,18 +921,12 @@ func (c *Conductor) deleteTableSources(barrier ddlBarrier) {
 	if len(barrier.tables) == 0 {
 		return
 	}
-	for id, src := range c.tableSources {
-		if src.name.table == "" {
-			continue
-		}
-		for _, target := range barrier.tables {
-			if (target.SchemaName == "" || src.name.schema == "" || src.name.schema == target.SchemaName) &&
-				src.name.table == target.TableName {
-				delete(c.tableSources, id)
-				break
-			}
-		}
-	}
+	maps.DeleteFunc(c.tableSources, func(_ int64, src tableSource) bool {
+		return src.name.table != "" && slices.ContainsFunc(barrier.tables, func(target event.SchemaTableName) bool {
+			return (target.SchemaName == "" || src.name.schema == "" || src.name.schema == target.SchemaName) &&
+				src.name.table == target.TableName
+		})
+	})
 }
 
 func (c *Conductor) deleteSchemaTableSources(schema string) {
@@ -941,11 +934,9 @@ func (c *Conductor) deleteSchemaTableSources(schema string) {
 		clear(c.tableSources)
 		return
 	}
-	for id, src := range c.tableSources {
-		if src.name.schema == schema {
-			delete(c.tableSources, id)
-		}
-	}
+	maps.DeleteFunc(c.tableSources, func(_ int64, src tableSource) bool {
+		return src.name.schema == schema
+	})
 }
 
 func (c *Conductor) tableHasWaiting(info *common.TableInfo) bool {
@@ -1058,13 +1049,6 @@ func (c *Conductor) hasBlockedDMLThrough(ddl ddlBarrier) bool {
 		}
 		return false
 	}
-	if ddl.scope == ddlScopeTables {
-		for _, id := range ddl.tableIDs {
-			if q := c.pendingDML[id]; q != nil && q.entries[0].commitTs <= ddl.commitTs {
-				return true
-			}
-		}
-	}
 	if readyCandidate {
 		for _, q := range c.readyHeap {
 			if q.entries[0].commitTs <= ddl.commitTs && ddl.blocks(q.tableID, q.entries[0].event.TableInfo) {
@@ -1095,12 +1079,9 @@ func ddlMatchesSchema(b ddlBarrier, schema string) bool {
 	if b.event != nil && b.event.SchemaName != "" && b.event.SchemaName == schema {
 		return true
 	}
-	for _, t := range b.tables {
-		if t.SchemaName == "" || t.SchemaName == schema {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(b.tables, func(t event.SchemaTableName) bool {
+		return t.SchemaName == "" || t.SchemaName == schema
+	})
 }
 
 func ddlBarriersConflict(earlier, later ddlBarrier) bool {
@@ -1116,20 +1097,17 @@ func ddlBarriersConflict(earlier, later ddlBarrier) bool {
 	if earlier.scope == ddlScopeDB {
 		return ddlMatchesSchema(later, earlier.schema)
 	}
-	for _, id := range later.tableIDs {
-		if slices.Contains(earlier.tableIDs, id) {
-			return true
-		}
+	if slices.ContainsFunc(later.tableIDs, func(id int64) bool {
+		return slices.Contains(earlier.tableIDs, id)
+	}) {
+		return true
 	}
-	for _, ta := range earlier.tables {
-		for _, tb := range later.tables {
-			if (ta.SchemaName == "" || tb.SchemaName == "" || ta.SchemaName == tb.SchemaName) &&
-				ta.TableName == tb.TableName {
-				return true
-			}
-		}
-	}
-	return false
+	return slices.ContainsFunc(earlier.tables, func(ta event.SchemaTableName) bool {
+		return slices.ContainsFunc(later.tables, func(tb event.SchemaTableName) bool {
+			return (ta.SchemaName == "" || tb.SchemaName == "" || ta.SchemaName == tb.SchemaName) &&
+				ta.TableName == tb.TableName
+		})
+	})
 }
 
 // nextReady returns the index in pendingDDL of a ready DDL (or -1) and the next

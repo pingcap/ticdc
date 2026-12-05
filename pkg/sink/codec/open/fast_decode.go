@@ -17,7 +17,8 @@ package open
 import (
 	"bytes"
 	"encoding/base64"
-	"encoding/json"
+	"encoding/binary"
+	json "encoding/json/v2"
 	"strconv"
 	"unsafe"
 
@@ -48,6 +49,12 @@ type fastCol struct {
 	rawToken  []byte // original JSON token including surrounding quotes
 }
 
+var (
+	rowTypesInsert = [1]commonType.RowType{commonType.RowTypeInsert}
+	rowTypesDelete = [1]commonType.RowType{commonType.RowTypeDelete}
+	rowTypesUpdate = [2]commonType.RowType{commonType.RowTypeUpdate, commonType.RowTypeUpdate}
+)
+
 type fastRowDecoder struct {
 	epoch   uint32
 	updCols []fastCol
@@ -58,6 +65,8 @@ type fastRowDecoder struct {
 	preStamp []uint32
 	delStamp []uint32
 
+	lastSchema    string
+	lastTable     string
 	lastTableInfo *commonType.TableInfo
 	lastColMap    map[string]int
 	tableColMaps  map[*commonType.TableInfo]map[string]int
@@ -161,17 +170,81 @@ func consumeJSONNull(b []byte, i int) (int, bool) {
 	return 0, false
 }
 
+func parseKeyInt(b []byte, i int) (int64, int, bool) {
+	num, next, ok := parseJSONNumber(b, i)
+	if !ok {
+		return 0, 0, false
+	}
+	v, iOK := parseInt64Bytes(num)
+	return v, next, iOK
+}
+
+func parseKeyString(b []byte, i int) ([]byte, int, bool) {
+	s, _, esc, next, ok := parseJSONString(b, i)
+	if !ok || esc {
+		return nil, 0, false
+	}
+	return s, next, true
+}
+
+func assignCachedString(raw []byte, cached *string) string {
+	if cached != nil {
+		if string(raw) == *cached {
+			return *cached
+		}
+		s := string(raw)
+		*cached = s
+		return s
+	}
+	return string(raw)
+}
+
+// BatchHasDDL reports whether an Open Protocol batch key contains any DDL or
+// non-row/non-resolved control message, or cannot be validated safely.
+func BatchHasDDL(key []byte) bool {
+	const (
+		versionPrefixBytes   = 8
+		keyLengthPrefixBytes = 8
+	)
+	if len(key) < versionPrefixBytes+keyLengthPrefixBytes {
+		return true
+	}
+	if binary.BigEndian.Uint64(key[:versionPrefixBytes]) != batchVersion1 {
+		return true
+	}
+	pos := versionPrefixBytes
+	for pos < len(key) {
+		if pos+keyLengthPrefixBytes > len(key) {
+			return true
+		}
+		kLen := binary.BigEndian.Uint64(key[pos : pos+keyLengthPrefixBytes])
+		pos += keyLengthPrefixBytes
+		if kLen > uint64(len(key)-pos) {
+			return true
+		}
+		msgKey := key[pos : pos+int(kLen)]
+		pos += int(kLen)
+		var mk messageKey
+		var ptn int64
+		if !tryDecodeMessageKey(msgKey, &mk, &ptn, nil, nil, false) ||
+			(mk.Type != common.MessageTypeRow && mk.Type != common.MessageTypeResolved) {
+			return true
+		}
+	}
+	return false
+}
+
 // decodeMessageKey decodes a JSON open-protocol key into dst without reflection
 // for the standard unescaped key shape emitted by Open Protocol encoders, falling
 // back to encoding/json on escaped strings or unexpected payloads.
-func decodeMessageKey(data []byte, dst *messageKey, ptnBuf *int64) {
-	if !tryDecodeMessageKey(data, dst, ptnBuf) {
+func decodeMessageKey(data []byte, dst *messageKey, ptnBuf *int64, lastSchema, lastTable *string) {
+	if !tryDecodeMessageKey(data, dst, ptnBuf, lastSchema, lastTable, true) {
 		*dst = messageKey{}
 		dst.Decode(data)
 	}
 }
 
-func tryDecodeMessageKey(b []byte, dst *messageKey, ptnBuf *int64) bool {
+func tryDecodeMessageKey(b []byte, dst *messageKey, ptnBuf *int64, lastSchema, lastTable *string, needStrings bool) bool {
 	i := skipWS(b, 0)
 	if i >= len(b) || b[i] != '{' {
 		return false
@@ -183,11 +256,11 @@ func tryDecodeMessageKey(b []byte, dst *messageKey, ptnBuf *int64) bool {
 	}
 
 	for {
-		field, _, esc, next, ok := parseJSONString(b, i)
-		if !ok || esc {
+		field, fNext, ok := parseKeyString(b, i)
+		if !ok {
 			return false
 		}
-		i = skipWS(b, next)
+		i = skipWS(b, fNext)
 		if i >= len(b) || b[i] != ':' {
 			return false
 		}
@@ -206,25 +279,25 @@ func tryDecodeMessageKey(b []byte, dst *messageKey, ptnBuf *int64) bool {
 			dst.Ts = v
 			i = nNext
 		case "scm":
-			s, _, sEsc, sNext, sOK := parseJSONString(b, i)
-			if !sOK || sEsc {
+			s, sNext, sOK := parseKeyString(b, i)
+			if !sOK {
 				return false
 			}
-			dst.Schema = string(s)
+			if needStrings {
+				dst.Schema = assignCachedString(s, lastSchema)
+			}
 			i = sNext
 		case "tbl":
-			s, _, sEsc, sNext, sOK := parseJSONString(b, i)
-			if !sOK || sEsc {
+			s, sNext, sOK := parseKeyString(b, i)
+			if !sOK {
 				return false
 			}
-			dst.Table = string(s)
+			if needStrings {
+				dst.Table = assignCachedString(s, lastTable)
+			}
 			i = sNext
 		case "rid":
-			num, nNext, nOK := parseJSONNumber(b, i)
-			if !nOK {
-				return false
-			}
-			v, iOK := parseInt64Bytes(num)
+			v, nNext, iOK := parseKeyInt(b, i)
 			if !iOK {
 				return false
 			}
@@ -235,11 +308,7 @@ func tryDecodeMessageKey(b []byte, dst *messageKey, ptnBuf *int64) bool {
 				dst.Partition = nil
 				i = nextNull
 			} else {
-				num, nNext, nOK := parseJSONNumber(b, i)
-				if !nOK {
-					return false
-				}
-				v, iOK := parseInt64Bytes(num)
+				v, nNext, iOK := parseKeyInt(b, i)
 				if !iOK {
 					return false
 				}
@@ -248,11 +317,7 @@ func tryDecodeMessageKey(b []byte, dst *messageKey, ptnBuf *int64) bool {
 				i = nNext
 			}
 		case "t":
-			num, nNext, nOK := parseJSONNumber(b, i)
-			if !nOK {
-				return false
-			}
-			v, iOK := parseInt64Bytes(num)
+			v, nNext, iOK := parseKeyInt(b, i)
 			if !iOK {
 				return false
 			}
@@ -266,11 +331,13 @@ func tryDecodeMessageKey(b []byte, dst *messageKey, ptnBuf *int64) bool {
 			dst.OnlyHandleKey = v
 			i = bNext
 		case "ccl":
-			s, _, sEsc, sNext, sOK := parseJSONString(b, i)
-			if !sOK || sEsc {
+			s, sNext, sOK := parseKeyString(b, i)
+			if !sOK {
 				return false
 			}
-			dst.ClaimCheckLocation = string(s)
+			if needStrings {
+				dst.ClaimCheckLocation = string(s)
+			}
 			i = sNext
 		default:
 			return false
@@ -384,7 +451,7 @@ func (f *fastRowDecoder) decodeDMLEvent(key *messageKey, data []byte, tableInfo 
 			i = nextNull
 		} else {
 			var parsed bool
-			i, parsed = parseColMap(data, i, colMap, dstCols, dstStamp, epoch)
+			i, parsed = parseColMap(data, i, columns, colMap, dstCols, dstStamp, epoch)
 			if !parsed {
 				return nil, false
 			}
@@ -418,19 +485,28 @@ func (f *fastRowDecoder) decodeDMLEvent(key *messageKey, data []byte, tableInfo 
 		rowCap = 2
 	}
 	chk, release := common.NewRowsChunk(tableInfo.GetFieldSlice(), rowCap)
-
-	if hasDel {
+	appendRow := func(cols []fastCol, stamp []uint32) bool {
 		for idx, col := range columns {
-			if f.delStamp[idx] != epoch {
+			if stamp[idx] != epoch {
 				chk.AppendNull(idx)
 				continue
 			}
-			if !f.appendFastCol(idx, &f.delCols[idx], col.FieldType, chk) {
-				release()
-				return nil, false
+			if !f.appendFastCol(idx, &cols[idx], col.FieldType, chk) {
+				return false
 			}
 		}
-	} else if hasPre {
+		return true
+	}
+
+	var rowTypes []commonType.RowType
+	switch {
+	case hasDel:
+		if !appendRow(f.delCols, f.delStamp) {
+			release()
+			return nil, false
+		}
+		rowTypes = rowTypesDelete[:1:1]
+	case hasPre:
 		// Append old row first (inheriting unchanged columns from updCols), then new row.
 		for idx, col := range columns {
 			var fc *fastCol
@@ -447,51 +523,35 @@ func (f *fastRowDecoder) decodeDMLEvent(key *messageKey, data []byte, tableInfo 
 				return nil, false
 			}
 		}
-		for idx, col := range columns {
-			if f.updStamp[idx] != epoch {
-				chk.AppendNull(idx)
-				continue
-			}
-			if !f.appendFastCol(idx, &f.updCols[idx], col.FieldType, chk) {
-				release()
-				return nil, false
-			}
+		if !appendRow(f.updCols, f.updStamp) {
+			release()
+			return nil, false
 		}
-	} else {
-		for idx, col := range columns {
-			if f.updStamp[idx] != epoch {
-				chk.AppendNull(idx)
-				continue
-			}
-			if !f.appendFastCol(idx, &f.updCols[idx], col.FieldType, chk) {
-				release()
-				return nil, false
-			}
+		rowTypes = rowTypesUpdate[:2:2]
+	default:
+		if !appendRow(f.updCols, f.updStamp) {
+			release()
+			return nil, false
 		}
+		rowTypes = rowTypesInsert[:1:1]
 	}
 
-	id := tableInfo.TableName.TableID
-	result := new(commonEvent.DMLEvent)
-	result.TableInfo = tableInfo
-	result.PhysicalTableID = id
-	result.StartTs = key.Ts
-	result.CommitTs = key.Ts
-	result.Length = 1
-	result.Rows = chk
-	result.AddPostFlushFunc(release)
-	if hasDel {
-		result.RowTypes = []commonType.RowType{commonType.RowTypeDelete}
-	} else if hasPre {
-		result.RowTypes = []commonType.RowType{commonType.RowTypeUpdate, commonType.RowTypeUpdate}
-	} else {
-		result.RowTypes = []commonType.RowType{commonType.RowTypeInsert}
-	}
-	return result, true
+	return &commonEvent.DMLEvent{
+		TableInfo:       tableInfo,
+		PhysicalTableID: tableInfo.TableName.TableID,
+		StartTs:         key.Ts,
+		CommitTs:        key.Ts,
+		Length:          1,
+		Rows:            chk,
+		RowTypes:        rowTypes,
+		PostTxnFlushed:  []func(){release},
+	}, true
 }
 
 func parseColMap(
 	b []byte,
 	i int,
+	columns []*timodel.ColumnInfo,
 	colMap map[string]int,
 	dstCols []fastCol,
 	dstStamp []uint32,
@@ -505,14 +565,23 @@ func parseColMap(
 		return i + 1, true
 	}
 
+	hintIdx := 0
 	for {
 		colName, _, esc, next, ok := parseJSONString(b, i)
 		if !ok || esc {
 			return 0, false
 		}
-		idx, found := colMap[string(colName)]
-		if !found {
-			return 0, false
+		var idx int
+		if hintIdx < len(columns) && string(colName) == columns[hintIdx].Name.O {
+			idx = hintIdx
+			hintIdx++
+		} else {
+			var found bool
+			idx, found = colMap[string(colName)]
+			if !found {
+				return 0, false
+			}
+			hintIdx = idx + 1
 		}
 		i = skipWS(b, next)
 		if i >= len(b) || b[i] != ':' {
@@ -553,18 +622,25 @@ func parseColObject(b []byte, i int, fc *fastCol) (int, bool) {
 	}
 
 	for {
-		field, _, esc, next, ok := parseJSONString(b, i)
-		if !ok || esc {
-			return 0, false
+		var fieldByte byte
+		if i+3 < len(b) && b[i] == '"' && b[i+2] == '"' && b[i+3] == ':' {
+			fieldByte = b[i+1]
+			i = skipWS(b, i+4)
+		} else {
+			field, _, esc, next, ok := parseJSONString(b, i)
+			if !ok || esc || len(field) != 1 {
+				return 0, false
+			}
+			i = skipWS(b, next)
+			if i >= len(b) || b[i] != ':' {
+				return 0, false
+			}
+			fieldByte = field[0]
+			i = skipWS(b, i+1)
 		}
-		i = skipWS(b, next)
-		if i >= len(b) || b[i] != ':' {
-			return 0, false
-		}
-		i = skipWS(b, i+1)
 
-		switch string(field) {
-		case "t":
+		switch fieldByte {
+		case 't':
 			num, nNext, nOK := parseJSONNumber(b, i)
 			if !nOK {
 				return 0, false
@@ -575,7 +651,7 @@ func parseColObject(b []byte, i int, fc *fastCol) (int, bool) {
 			}
 			fc.colType = byte(v)
 			i = nNext
-		case "f":
+		case 'f':
 			num, nNext, nOK := parseJSONNumber(b, i)
 			if !nOK {
 				return 0, false
@@ -586,7 +662,7 @@ func parseColObject(b []byte, i int, fc *fastCol) (int, bool) {
 			}
 			fc.flag = v
 			i = nNext
-		case "h":
+		case 'h':
 			if nextNull, nullOK := consumeJSONNull(b, i); nullOK {
 				i = nextNull
 			} else {
@@ -596,7 +672,7 @@ func parseColObject(b []byte, i int, fc *fastCol) (int, bool) {
 				}
 				i = bNext
 			}
-		case "v":
+		case 'v':
 			if nextNull, nullOK := consumeJSONNull(b, i); nullOK {
 				fc.kind = valNull
 				i = nextNull

@@ -21,8 +21,8 @@ import (
 	"runtime/debug"
 	"strings"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/pingcap/log"
 	"github.com/pingcap/ticdc/cmd/consumer/conductor"
 	"github.com/pingcap/ticdc/cmd/consumer/decode"
@@ -181,7 +181,7 @@ func resolveConsumerID(opts *options) string {
 	if id := cmp.Or(strings.TrimSpace(opts.consumerID), strings.TrimSpace(opts.consumerGroupID)); id != "" {
 		return id
 	}
-	return "consumer_" + uuid.NewString()
+	return "consumer_" + uuid.New().String()
 }
 
 func pacerPauseBytes(goMemLimit int64) int64 {
