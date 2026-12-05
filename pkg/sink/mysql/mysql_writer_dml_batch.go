@@ -472,7 +472,7 @@ func (w *Writer) generateBatchSQLInSafeMode(events []*commonEvent.DMLEvent) ([]s
 	}()
 
 	var keyScratch [128]byte
-	addRowToMap := func(rowVal commonEvent.RowChange, rowData *chunk.Row) bool {
+	addRowToMap := func(event *commonEvent.DMLEvent, rowVal commonEvent.RowChange, rowData *chunk.Row) bool {
 		keyValue, keyOK := appendKeyList(keyScratch[:0], rowData, tableInfo)
 		if !keyOK || len(keyValue) == 0 {
 			log.Panic("the table has no primary key or not-null unique key", zap.Any("tableInfo", tableInfo))
@@ -505,6 +505,7 @@ func (w *Writer) generateBatchSQLInSafeMode(events []*commonEvent.DMLEvent) ([]s
 		// should not happen 'insert / insert' or 'delete / delete'
 		// so only the last one can be the final row changes
 		if entry.last.RowType == rowVal.RowType {
+			event.Rewind()
 			sql, values, rowTypes := w.generateBatchSQLsPerEvent(events)
 			log.Panic("invalid row changes",
 				zap.String("keyspace", w.ChangefeedID.Keyspace()),
@@ -536,11 +537,11 @@ func (w *Writer) generateBatchSQLInSafeMode(events []*commonEvent.DMLEvent) ([]s
 			case common.RowTypeUpdate:
 				deleteRow := commonEvent.RowChange{RowType: common.RowTypeDelete, PreRow: row.PreRow}
 				insertRow := commonEvent.RowChange{RowType: common.RowTypeInsert, Row: row.Row}
-				added = addRowToMap(deleteRow, &row.PreRow) && addRowToMap(insertRow, &row.Row)
+				added = addRowToMap(event, deleteRow, &row.PreRow) && addRowToMap(event, insertRow, &row.Row)
 			case common.RowTypeDelete:
-				added = addRowToMap(row, &row.PreRow)
+				added = addRowToMap(event, row, &row.PreRow)
 			case common.RowTypeInsert:
-				added = addRowToMap(row, &row.Row)
+				added = addRowToMap(event, row, &row.Row)
 			}
 			if !added {
 				event.Rewind()
