@@ -206,20 +206,52 @@ func (w *Writer) sequenceExecute(
 	return nil
 }
 
+const maxRetainedMultiStmtArgsCap = 65536
+
 // multiStmtExecute runs SQLs using the multi-statements protocol with an implicit transaction.
 func (w *Writer) multiStmtExecute(
 	conn *sql.Conn,
 	dmls *preparedDMLs, writeTimeout time.Duration,
 ) error {
-	var multiStmtArgs []driver.NamedValue
+	totalArgs := 0
+	for _, values := range dmls.values {
+		totalArgs += len(values)
+	}
+	multiStmtArgs := w.multiStmtArgsBuf[:0]
+	if cap(w.multiStmtArgsBuf) < totalArgs {
+		multiStmtArgs = make([]driver.NamedValue, 0, totalArgs)
+	}
+	defer func() {
+		clear(multiStmtArgs)
+		w.multiStmtArgsBuf = nil
+		if cap(multiStmtArgs) <= maxRetainedMultiStmtArgsCap {
+			w.multiStmtArgsBuf = multiStmtArgs[:0]
+		}
+	}()
 	for _, values := range dmls.values {
 		for _, value := range values {
 			multiStmtArgs = append(multiStmtArgs, driver.NamedValue{Ordinal: len(multiStmtArgs) + 1, Value: value})
 		}
 	}
-	multiStmtSQL := strings.Join(dmls.sqls, ";")
-	// we use BEGIN and COMMIT to ensure the transaction is atomic.
-	multiStmtSQLWithTxn := "BEGIN;" + multiStmtSQL + ";COMMIT;"
+
+	sqlLen := len("BEGIN;") + len(";COMMIT;")
+	if len(dmls.sqls) > 1 {
+		sqlLen += len(dmls.sqls) - 1
+	}
+	for _, sqlStr := range dmls.sqls {
+		sqlLen += len(sqlStr)
+	}
+	var sqlBuilder strings.Builder
+	sqlBuilder.Grow(sqlLen)
+	sqlBuilder.WriteString("BEGIN;")
+	for i, sqlStr := range dmls.sqls {
+		if i > 0 {
+			sqlBuilder.WriteByte(';')
+		}
+		sqlBuilder.WriteString(sqlStr)
+	}
+	sqlBuilder.WriteString(";COMMIT;")
+	multiStmtSQLWithTxn := sqlBuilder.String()
 
 	ctx, cancel := context.WithTimeout(w.ctx, writeTimeout)
 	defer cancel()
