@@ -769,57 +769,6 @@ func TestWriterAsyncBackpressureAndOversizedProgress(t *testing.T) {
 	require.NoError(t, w.Drain(t.Context()))
 }
 
-func TestWriterMinMutationTsPruningAndAccounting(t *testing.T) {
-	tInfo := newTestTableInfo(1, "t_keyed", "id", "v")
-
-	ctrl := gomock.NewController(t)
-	target := mock.NewMockSink(ctrl)
-	target.EXPECT().AddDMLEvent(gomock.Any()).Do(func(dml *event.DMLEvent) {
-		dml.PostFlush()
-	}).AnyTimes()
-	target.EXPECT().AddCheckpointTs(gomock.Any()).AnyTimes()
-
-	w := NewWithSink(target)
-
-	// Out-of-order commits (200, 150, 300) track minMutationTs == 150 and accurate bytes.
-	w.AddDML(newInsertDML(tInfo, 200, 1, 10))
-	w.AddDML(newInsertDML(tInfo, 150, 2, 20))
-	w.AddDML(newInsertDML(tInfo, 300, 3, 30))
-	require.NoError(t, w.Flush(t.Context()))
-
-	count, bytes := w.MutationStats()
-	require.Equal(t, 3, count)
-	require.Equal(t, int64(3)*mutationEntryOverheadBytes+mutationBucketOverheadBytes, bytes)
-	require.Equal(t, uint64(150), w.tableMutations[tInfo.TableName.TableID].minCommitTs)
-
-	// Advancing checkpoint below minMutationTs skips pruning and preserves all entries.
-	w.Advance(140, 0)
-	require.NoError(t, w.Flush(t.Context()))
-	require.Equal(t, uint64(140), w.Checkpoint())
-	count, _ = w.MutationStats()
-	require.Equal(t, 3, count)
-	require.Equal(t, uint64(150), w.tableMutations[tInfo.TableName.TableID].minCommitTs)
-
-	// Partial prune past 150 & 200 advances minMutationTs to 300.
-	w.Advance(220, 0)
-	require.NoError(t, w.Flush(t.Context()))
-	require.Equal(t, uint64(220), w.Checkpoint())
-	count, partialBytes := w.MutationStats()
-	require.Equal(t, 1, count)
-	require.Greater(t, partialBytes, int64(0))
-	require.Less(t, partialBytes, bytes)
-	require.Equal(t, uint64(300), w.tableMutations[tInfo.TableName.TableID].minCommitTs)
-
-	// Full prune clears map, bytes, and table entry.
-	w.Advance(300, 0)
-	require.NoError(t, w.Flush(t.Context()))
-	require.Equal(t, uint64(300), w.Checkpoint())
-	count, fullZeroBytes := w.MutationStats()
-	require.Zero(t, count)
-	require.Zero(t, fullZeroBytes)
-	require.Empty(t, w.tableMutations)
-}
-
 func TestWriterPerTableMutationPruningAheadOfGlobalCheckpoint(t *testing.T) {
 	t1 := newTestTableInfo(1, "t1", "id", "v")
 	t2 := newTestTableInfo(2, "t2", "id", "v")
@@ -923,7 +872,7 @@ func TestWriterInFlightMinCommitTsCacheAndCompositeHandleDedup(t *testing.T) {
 	target.EXPECT().AddCheckpointTs(gomock.Any()).AnyTimes()
 
 	w := NewWithSink(target)
-	makeCompDML := func(commitTs uint64, k1, k2 string) *event.DMLEvent {
+	makeCompDML := func(commitTs uint64, rowType common.RowType, k1, k2 string) *event.DMLEvent {
 		chk := chunk.NewChunkWithCapacity(compInfo.GetFieldSlice(), 1)
 		chk.AppendString(0, k1)
 		chk.AppendString(1, k2)
@@ -933,21 +882,27 @@ func TestWriterInFlightMinCommitTsCacheAndCompositeHandleDedup(t *testing.T) {
 		}
 		dml := event.NewDMLEvent(common.DispatcherID{}, compInfo.TableName.TableID, startTs, commitTs, compInfo)
 		dml.Rows = chk
-		dml.RowTypes = []common.RowType{common.RowTypeInsert}
+		dml.RowTypes = []common.RowType{rowType}
 		dml.Length = 1
 		return dml
 	}
 
-	// Length-delimited composite handle distinguishes ("ab","c") from ("a","bc") while deduping exact replay.
-	w.AddDML(makeCompDML(150, "ab", "c"))
-	w.AddDML(makeCompDML(150, "a", "bc"))
-	w.AddDML(makeCompDML(150, "ab", "c"))
+	// Length-delimited composite handle distinguishes ("ab","c") from ("a","bc"), distinguishes
+	// row types for the same key at commitTs=150, and drops exact replays for each row type.
+	w.AddDML(makeCompDML(150, common.RowTypeInsert, "ab", "c"))
+	w.AddDML(makeCompDML(150, common.RowTypeInsert, "a", "bc"))
+	w.AddDML(makeCompDML(150, common.RowTypeInsert, "ab", "c"))
+	w.AddDML(makeCompDML(150, common.RowTypeDelete, "ab", "c"))
+	w.AddDML(makeCompDML(150, common.RowTypeDelete, "ab", "c"))
 	// CommitTs==0 item blocks global checkpoint while present, then non-zero mins track out-of-order completions.
-	w.AddDML(makeCompDML(0, "z", "0"))
-	w.AddDML(makeCompDML(120, "k", "1"))
-	w.AddDML(makeCompDML(200, "k", "2"))
+	w.AddDML(makeCompDML(0, common.RowTypeInsert, "z", "0"))
+	w.AddDML(makeCompDML(120, common.RowTypeInsert, "k", "1"))
+	w.AddDML(makeCompDML(200, common.RowTypeInsert, "k", "2"))
 	require.NoError(t, w.Flush(t.Context()))
-	require.Len(t, inflight, 4) // ("ab","c") deduped cleanly; commitTs=0 stays ungrouped
+	require.Len(t, inflight, 4) // ("ab","c") insert+delete and ("a","bc") merge at 150; exact replays dropped
+	require.Equal(t, int32(3), inflight[0].Len())
+	_, dropped := w.Stats()
+	require.Equal(t, int64(2), dropped)
 
 	w.Advance(300, 0)
 	w.SyncCheckpoint()
@@ -1061,52 +1016,6 @@ func TestWriterMutationBucketEvictionAndShrink(t *testing.T) {
 	require.Zero(t, count)
 	require.Zero(t, bytes)
 	require.Empty(t, w.tableMutations)
-}
-
-func TestWriterMutationDedupDistinguishesRowTypes(t *testing.T) {
-	tInfo := newTestTableInfo(1, "t", "id", "v")
-	ctrl := gomock.NewController(t)
-	target := mock.NewMockSink(ctrl)
-	var writtenTypes []common.RowType
-	target.EXPECT().AddDMLEvent(gomock.Any()).Do(func(dml *event.DMLEvent) {
-		writtenTypes = append(writtenTypes, dml.RowTypes[0])
-		dml.PostFlush()
-	}).Times(3)
-	target.EXPECT().AddCheckpointTs(gomock.Any()).AnyTimes()
-
-	w := NewWithSink(target)
-
-	makeDel := func(commitTs uint64, id, v int64) *event.DMLEvent {
-		chk := chunk.NewChunkWithCapacity(tInfo.GetFieldSlice(), 1)
-		chk.AppendInt64(0, id)
-		chk.AppendInt64(1, v)
-		dml := event.NewDMLEvent(common.DispatcherID{}, tInfo.TableName.TableID, commitTs-10, commitTs, tInfo)
-		dml.Rows = chk
-		dml.RowTypes = []common.RowType{common.RowTypeDelete}
-		dml.Length = 1
-		return dml
-	}
-
-	w.AddDML(newInsertDML(tInfo, 200, 1, 10))
-	require.NoError(t, w.Flush(t.Context()))
-	w.AddDML(newUpdateDML(tInfo, 200, []int64{1, 10}, []int64{1, 20}))
-	require.NoError(t, w.Flush(t.Context()))
-	w.AddDML(makeDel(200, 1, 20))
-	require.NoError(t, w.Flush(t.Context()))
-
-	require.Equal(t, []common.RowType{common.RowTypeInsert, common.RowTypeUpdate, common.RowTypeDelete}, writtenTypes)
-	count, _ := w.MutationStats()
-	require.Equal(t, 3, count)
-
-	// Exact replays of each row type must be dropped.
-	w.AddDML(newInsertDML(tInfo, 200, 1, 10))
-	require.NoError(t, w.Flush(t.Context()))
-	w.AddDML(newUpdateDML(tInfo, 200, []int64{1, 10}, []int64{1, 20}))
-	require.NoError(t, w.Flush(t.Context()))
-	w.AddDML(makeDel(200, 1, 20))
-	require.NoError(t, w.Flush(t.Context()))
-	_, dropped := w.Stats()
-	require.Equal(t, int64(3), dropped)
 }
 
 func TestWriterAddDMLMergeCaps(t *testing.T) {

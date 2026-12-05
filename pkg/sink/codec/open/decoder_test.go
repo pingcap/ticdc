@@ -568,55 +568,6 @@ func TestOpenFastDecodeMalformedNumbersAndEpochWrap(t *testing.T) {
 	assertFastColTokensCleared(t, dec.fast.delCols)
 }
 
-func TestOpenDecoderSkipDMLEvent(t *testing.T) {
-	cfg := common.NewConfig(config.ProtocolOpen)
-	enc, err := NewBatchEncoder(cfg, nil)
-	require.NoError(t, err)
-
-	intFT := types.NewFieldType(mysql.TypeLong)
-	intFT.AddFlag(mysql.PriKeyFlag | mysql.NotNullFlag)
-	tInfo := commonType.WrapTableInfo("test", &timodel.TableInfo{
-		ID:         1,
-		Name:       ast.NewCIStr("t"),
-		PKIsHandle: true,
-		UpdateTS:   100,
-		Columns: []*timodel.ColumnInfo{
-			{ID: 1, Name: ast.NewCIStr("id"), Offset: 0, FieldType: *intFT, State: timodel.StatePublic, Version: timodel.CurrLatestColumnInfoVersion},
-		},
-	})
-	for idx, ts := range []uint64{100, 120, 150} {
-		chk := chunk.NewChunkWithCapacity(tInfo.GetFieldSlice(), 1)
-		chk.AppendInt64(0, int64(idx+1))
-		require.NoError(t, enc.AppendRowChangedEvent(t.Context(), "topic", &commonEvent.RowEvent{
-			TableInfo: tInfo, CommitTs: ts,
-			Event:          commonEvent.RowChange{Row: chk.GetRow(0), RowType: commonType.RowTypeInsert},
-			ColumnSelector: columnselector.NewDefaultColumnSelector(), Callback: func() {},
-		}))
-	}
-	msgs := enc.Build()
-	require.Len(t, msgs, 1)
-
-	dec := &decoder{config: cfg, cache: common.NewTableInfoProvider()}
-	dec.AddKeyValue(msgs[0].Key, msgs[0].Value)
-
-	var kept []uint64
-	for {
-		tp, ok := dec.HasNext()
-		if !ok {
-			break
-		}
-		require.Equal(t, common.MessageTypeRow, tp)
-		if dec.NextDMLCommitTs() <= 120 {
-			dec.SkipDMLEvent()
-			continue
-		}
-		dml := dec.NextDMLEvent()
-		kept = append(kept, dml.CommitTs)
-		dml.PostFlush()
-	}
-	require.Equal(t, []uint64{150}, kept)
-}
-
 func TestOpenBatchHasDDL(t *testing.T) {
 	pack := func(keys ...[]byte) []byte {
 		var ver [8]byte

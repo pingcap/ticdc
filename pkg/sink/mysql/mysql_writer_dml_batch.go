@@ -168,7 +168,16 @@ func (w *Writer) generateBatchSQLsPerEvent(events []*commonEvent.DMLEvent) ([]st
 			continue
 		}
 		inSafeMode := w.cfg.SafeMode || w.isInErrorCausedSafeMode || event.CommitTs <= event.ReplicatingTs
-		sqls, vals, rowTypes := w.generateSQLForSingleEvent(event, inSafeMode)
+		var (
+			sqls     []string
+			vals     [][]any
+			rowTypes []common.RowType
+		)
+		if inSafeMode {
+			sqls, vals, rowTypes = w.generateSafeBatchSQLForSingleEvent(event)
+		} else {
+			sqls, vals, rowTypes = w.generateSQLForSingleEvent(event, false)
+		}
 		queries = append(queries, sqls...)
 		args = append(args, vals...)
 		rowTypesList = append(rowTypesList, rowTypes...)
@@ -214,7 +223,10 @@ func (w *Writer) generateBatchSQL(events []*commonEvent.DMLEvent) ([]string, [][
 
 	if len(events) == 1 {
 		// only one event, we don't need to do batch
-		return w.generateSQLForSingleEvent(events[0], inSafeMode)
+		if inSafeMode {
+			return w.generateSafeBatchSQLForSingleEvent(events[0])
+		}
+		return w.generateSQLForSingleEvent(events[0], false)
 	}
 
 	if inSafeMode {
@@ -679,6 +691,7 @@ func (w *Writer) getTableInsertMeta(tableInfo *common.TableInfo) *tableInsertMet
 	return meta
 }
 
+// genInsertSQLFromRows builds the same INSERT/REPLACE SQL and args as sqlmodel.GenInsertSQL without per-row sqlmodel.RowChange allocations.
 func (w *Writer) genInsertSQLFromRows(rows []commonEvent.RowChange, tableInfo *common.TableInfo, inSafeMode bool) (string, []any) {
 	meta := w.getTableInsertMeta(tableInfo)
 	prefix := meta.insertPrefix

@@ -252,6 +252,7 @@ func (d *Group) Add(ctx context.Context, payloads []*source.Payload) error {
 		var idx int
 		ddlSync := false
 		if parallelOpen && item.Watermark == 0 {
+			// Cheap linear key scan trades a second key pass for parallel pure-DML decoding while keeping DDL batches serialized.
 			if open.BatchHasDDL(item.Key) {
 				idx = 0
 				ddlSync = true
