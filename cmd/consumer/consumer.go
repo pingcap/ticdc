@@ -17,6 +17,8 @@ package main
 import (
 	"cmp"
 	"context"
+	"math"
+	"runtime/debug"
 	"strings"
 	"time"
 
@@ -26,6 +28,7 @@ import (
 	"github.com/pingcap/ticdc/cmd/consumer/decode"
 	"github.com/pingcap/ticdc/cmd/consumer/source"
 	"github.com/pingcap/ticdc/cmd/consumer/writer"
+	"github.com/pingcap/ticdc/downstreamadapter/sink/helper"
 	"github.com/pingcap/ticdc/pkg/config"
 	"github.com/pingcap/ticdc/pkg/logger"
 	"github.com/pingcap/ticdc/pkg/util"
@@ -33,6 +36,8 @@ import (
 	"go.uber.org/zap"
 	"golang.org/x/sync/errgroup"
 )
+
+const memoryLimitRatio = 0.8
 
 type consumer struct {
 	reader    source.Reader
@@ -51,6 +56,7 @@ func newConsumer(ctx context.Context, options *options) *consumer {
 	}
 
 	version.LogVersionInfo("consumer")
+	pauseBytes := configureMemoryLimit()
 
 	tz := resolveTimezone(options.timezone)
 
@@ -98,11 +104,25 @@ func newConsumer(ctx context.Context, options *options) *consumer {
 		Validator:       validator,
 	})
 
+	gateMode := watermarkGateMode(sourceType, reader.Partitions(), codecConfig.Protocol, replicaConfig)
+	cond := conductor.New(reader, decoder.Schemas(), decoder, pauseBytes)
+	cond.SetWatermarkGate(gateMode)
+	log.Info("consumer watermark gate configured",
+		zap.String("mode", gateMode.String()),
+		zap.String("sourceType", string(sourceType)),
+		zap.Int32("partitions", reader.Partitions()),
+		zap.String("protocol", codecConfig.Protocol.String()),
+		zap.Int64("pausePendingBytes", pauseBytes),
+		zap.Int64("resumePendingBytes", pauseBytes/2))
+
+	w := writer.New(ctx, options.downstreamURI, replicaConfig)
+	decoder.SetDurableCheckpoint(w.Checkpoint)
+
 	c := &consumer{
 		reader:    reader,
 		decoder:   decoder,
-		conductor: conductor.New(reader, decoder.Schemas(), decoder),
-		writer:    writer.New(ctx, options.downstreamURI, replicaConfig),
+		conductor: cond,
+		writer:    w,
 	}
 	return c
 }
@@ -161,5 +181,74 @@ func resolveConsumerID(opts *options) string {
 	if id := cmp.Or(strings.TrimSpace(opts.consumerID), strings.TrimSpace(opts.consumerGroupID)); id != "" {
 		return id
 	}
-	return "consumer_" + uuid.NewString()
+	return "consumer_" + uuid.New().String()
+}
+
+func pacerPauseBytes(goMemLimit int64) int64 {
+	if goMemLimit <= 0 || goMemLimit == math.MaxInt64 {
+		return 1 << 30
+	}
+	return min(int64(1<<30), max(int64(64<<20), goMemLimit/4))
+}
+
+func configureMemoryLimit() int64 {
+	if existing := debug.SetMemoryLimit(-1); existing != math.MaxInt64 {
+		return pacerPauseBytes(existing)
+	}
+	total, err := util.GetMemoryLimit()
+	if err != nil || total == 0 {
+		return pacerPauseBytes(0)
+	}
+	limit := int64(float64(total) * memoryLimitRatio)
+	if limit <= 0 {
+		return pacerPauseBytes(0)
+	}
+	debug.SetMemoryLimit(limit)
+	log.Info("consumer memory limit configured",
+		zap.Uint64("totalMemoryBytes", total),
+		zap.Int64("goMemLimitBytes", limit))
+	return pacerPauseBytes(limit)
+}
+
+func watermarkGateMode(
+	sourceType source.Kind,
+	partitions int32,
+	protocol config.Protocol,
+	replicaConfig *config.ReplicaConfig,
+) conductor.WatermarkGate {
+	switch sourceType {
+	case source.KindPulsar:
+		// Pulsar's DDL producer sends a single unkeyed message routed round-robin to
+		// one partition even when GetDDLDispatchRule returns PartitionAll.
+		return conductor.WatermarkGateGlobal
+	case source.KindStorage:
+		if util.GetOrZero(replicaConfig.Scheduler.EnableTableAcrossNodes) {
+			return conductor.WatermarkGateGlobal
+		}
+		return conductor.WatermarkGateNone
+	case source.KindKafka:
+		if partitions > 1 && hasSplittingKafkaDispatchRule(replicaConfig) {
+			return conductor.WatermarkGateGlobal
+		}
+		if helper.GetDDLDispatchRule(protocol) == helper.PartitionZero {
+			return conductor.WatermarkGatePartitionZero
+		}
+		return conductor.WatermarkGateNone
+	default:
+		return conductor.WatermarkGateGlobal
+	}
+}
+
+func hasSplittingKafkaDispatchRule(replicaConfig *config.ReplicaConfig) bool {
+	for _, rule := range replicaConfig.Sink.DispatchRules {
+		if rule.IndexName != "" || len(rule.Columns) > 0 {
+			return true
+		}
+		switch strings.ToLower(rule.PartitionRule) {
+		case "", "default", "table":
+		default:
+			return true
+		}
+	}
+	return false
 }

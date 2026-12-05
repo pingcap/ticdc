@@ -59,6 +59,9 @@ type Payload struct {
 type File struct {
 	Schema  *cloudstorage.SchemaFile
 	TableID int64
+	// RequireWatermarkGate is true when a table version spans multiple dispatchers
+	// or EnableTableAcrossNodes, requiring watermark gating to order cross-file rows.
+	RequireWatermarkGate bool
 }
 
 // Reader reads source data. Read and Close are called by one goroutine.

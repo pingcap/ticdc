@@ -46,7 +46,11 @@ type decoder struct {
 	keyBytes   []byte
 	valueBytes []byte
 
-	nextKey *messageKey
+	nextKey    *messageKey
+	nextKeyBuf messageKey
+	nextKeyPtn int64
+
+	fast fastRowDecoder
 
 	storage storeapi.Storage
 
@@ -120,12 +124,30 @@ func (b *decoder) HasNext() (common.MessageType, bool) {
 
 	keyLen := binary.BigEndian.Uint64(b.keyBytes[:8])
 	key := b.keyBytes[8 : keyLen+8]
-	msgKey := new(messageKey)
-	msgKey.Decode(key)
-	b.nextKey = msgKey
+	b.nextKeyBuf = messageKey{}
+	decodeMessageKey(key, &b.nextKeyBuf, &b.nextKeyPtn, &b.fast.lastSchema, &b.fast.lastTable)
+	b.nextKey = &b.nextKeyBuf
 	b.keyBytes = b.keyBytes[keyLen+8:]
 
 	return b.nextKey.Type, true
+}
+
+// NextDMLCommitTs returns the pending DML row's commit timestamp, or 0 if not a row.
+func (b *decoder) NextDMLCommitTs() uint64 {
+	if b.nextKey == nil || b.nextKey.Type != common.MessageTypeRow {
+		return 0
+	}
+	return b.nextKey.Ts
+}
+
+// SkipDMLEvent discards the current DML row's raw value without decoding JSON.
+func (b *decoder) SkipDMLEvent() {
+	if b.nextKey == nil || b.nextKey.Type != common.MessageTypeRow {
+		log.Panic("message type is not row", zap.Any("messageType", b.nextKey))
+	}
+	valueLen := binary.BigEndian.Uint64(b.valueBytes[:8])
+	b.valueBytes = b.valueBytes[valueLen+8:]
+	b.nextKey = nil
 }
 
 // NextResolvedEvent implements the Decoder interface
@@ -199,7 +221,7 @@ func (b *decoder) nextDMLValue() []byte {
 	valueLen := binary.BigEndian.Uint64(b.valueBytes[:8])
 	value := b.valueBytes[8 : valueLen+8]
 	b.valueBytes = b.valueBytes[valueLen+8:]
-	return append([]byte(nil), value...)
+	return value
 }
 
 func (b *decoder) decodeDMLMessage(key *messageKey, value []byte) *commonEvent.DMLEvent {
@@ -208,6 +230,15 @@ func (b *decoder) decodeDMLMessage(key *messageKey, value []byte) *commonEvent.D
 		log.Panic("decompress failed",
 			zap.String("compression", b.config.LargeMessageHandle.LargeMessageHandleCompression),
 			zap.Any("value", util.RedactAny(value)), zap.Error(err))
+	}
+
+	if key.ClaimCheckLocation == "" && !(key.OnlyHandleKey && b.upstreamTiDB != nil) && b.cache != nil {
+		if _, tableInfo, meta := b.cache.ReadAtWithMeta(key.Schema, key.Table, key.Ts); tableInfo != nil {
+			colMap, _ := meta.(map[string]int)
+			if dml, ok := b.fast.decodeDMLEvent(key, value, tableInfo, colMap); ok {
+				return dml
+			}
+		}
 	}
 
 	nextRow := new(messageRow)
@@ -230,7 +261,7 @@ func buildColumns(
 	holder *common.ColumnsHolder, columns map[string]column,
 ) map[string]column {
 	columnsCount := holder.Length()
-	for i := 0; i < columnsCount; i++ {
+	for i := range columnsCount {
 		columnType := holder.Types[i]
 		name := columnType.Name()
 		if _, ok := columns[name]; ok {
@@ -288,7 +319,7 @@ func (b *decoder) snapshotColumns(ctx context.Context, key *messageKey, ts uint6
 
 func (b *decoder) assembleHandleKeyOnlyDMLEvent(ctx context.Context, key *messageKey, row *messageRow) *commonEvent.DMLEvent {
 	commitTs := key.Ts
-	conditions := make(map[string]interface{}, 1)
+	conditions := make(map[string]any, 1)
 	if len(row.Delete) != 0 {
 		for name, col := range row.Delete {
 			conditions[name] = col.Value
@@ -385,7 +416,7 @@ func (b *decoder) queryTableInfo(key *messageKey, value *messageRow) *commonType
 	if value.Update == nil {
 		return info
 	}
-	b.cache.Write(key.Schema, key.Table, version, info)
+	b.cache.WriteWithMeta(key.Schema, key.Table, version, info, buildColMap(info))
 	return info
 }
 

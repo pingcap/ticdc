@@ -23,11 +23,9 @@ import (
 	"database/sql"
 	"net/url"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/pingcap/log"
-	"github.com/pingcap/ticdc/cmd/consumer/ddl"
 	"github.com/pingcap/ticdc/cmd/consumer/source"
 	"github.com/pingcap/ticdc/downstreamadapter/sink/columnselector"
 	commonType "github.com/pingcap/ticdc/pkg/common"
@@ -38,6 +36,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/sink/codec/canal"
 	"github.com/pingcap/ticdc/pkg/sink/codec/common"
 	"github.com/pingcap/ticdc/pkg/sink/codec/csv"
+	"github.com/pingcap/ticdc/pkg/sink/codec/open"
 	"github.com/pingcap/ticdc/pkg/sink/codec/schemamanager"
 	"github.com/pingcap/ticdc/pkg/sink/codec/simple"
 	"github.com/pingcap/ticdc/pkg/util"
@@ -61,36 +60,49 @@ type Future struct {
 	// Pending holds Simple DMLs whose table schema was absent when decoded so
 	// Conductor can park and wake them on its own goroutine.
 	Pending []*simple.PendingMessage
-	// Marker records the highest CommitTs of a duplicate DDL consumed without
-	// emitting an event so source acks stay behind it.
-	Marker uint64
 	// Bytes retains len(Payload.Key)+len(Payload.Value) before runDecoder clears them.
 	Bytes int64
-	done  chan struct{}
+	// RequireWatermarkGate retains Payload.File.RequireWatermarkGate before runDecoder clears Payload.File.
+	RequireWatermarkGate bool
+	// SkippedRows counts DML rows skipped at decode time because CommitTs <= durableCheckpoint.
+	SkippedRows int64
+	done        chan struct{}
+}
+
+type rowSkipper interface {
+	NextDMLCommitTs() uint64
+	SkipDMLEvent()
 }
 
 // Group decodes inputs across concurrent decoders while preserving submission
 // order. Same-partition MQ inputs map deterministically to the same decoder,
 // and storage inputs round-robin across decoders.
 type Group struct {
-	kind              source.Kind
-	codecConfig       *common.Config
-	upstreamDB        *sql.DB
+	// kind identifies the upstream source transport (Kafka, Pulsar, or Cloud Storage).
+	kind source.Kind
+	// codecConfig configures the downstream-protocol event decoders.
+	codecConfig *common.Config
+	// upstreamDB optionally connects to upstream TiDB for handle-key-only lookups.
+	upstreamDB *sql.DB
+	// claimCheckStorage reads offloaded claim-check message payloads when enabled.
 	claimCheckStorage storeapi.Storage
-	schemaManager     schemamanager.SchemaManager
-	selectors         *columnselector.ColumnSelectors
-	validator         source.Validator
-	decoders          []common.EventDecoder
+	// schemaManager tracks Confluent/Glue Avro schema registries when enabled.
+	schemaManager schemamanager.SchemaManager
+	// selectors applies per-table column filters for sink output parity.
+	selectors *columnselector.ColumnSelectors
+	// validator checks per-row partition routing invariants on decoded DML events.
+	validator source.Validator
+	// decoders holds the worker decoder instances paired 1:1 with queues.
+	decoders []common.EventDecoder
 	// pendingDecoder is a Simple decoder dedicated to Conductor's single-goroutine
 	// assembly of parked DMLs via DecodePending.
 	pendingDecoder *simple.Decoder
 	// schemas caches table versions shared across all decoders.
 	schemas *common.TableInfoProvider
-	// ddlMu guards seenDDLs when deduplicating DDLs broadcast across partitions.
-	ddlMu    sync.Mutex
-	seenDDLs map[ddl.Key]struct{}
-	// index round-robins storage inputs across decoders during serial Add calls.
+	// index round-robins storage and parallel open-protocol DML inputs across decoders.
 	index int
+	// durableCheckpoint returns the writer's durable CommitTs for pre-decode replay skipping.
+	durableCheckpoint func() uint64
 	// queues dispatches undecoded inputs to the decoder pipelines.
 	queues []chan *Future
 	// output queues inputs for the conductor in submission order. A Future may
@@ -125,7 +137,6 @@ func NewGroup(ctx context.Context, opts Options) *Group {
 		codecConfig: codecConfig,
 		validator:   opts.Validator,
 		schemas:     common.NewTableInfoProvider(),
-		seenDDLs:    make(map[ddl.Key]struct{}),
 		decoders:    make([]common.EventDecoder, decodeConcurrency),
 		queues:      make([]chan *Future, decodeConcurrency),
 		output:      make(chan *Future, outputSize),
@@ -197,6 +208,12 @@ func (d *Group) Schemas() *common.TableInfoProvider {
 	return d.schemas
 }
 
+// SetDurableCheckpoint registers a lock-free reader of the durable CommitTs so
+// decoders can skip already-persisted DML rows before decoding JSON values.
+func (d *Group) SetDurableCheckpoint(fn func() uint64) {
+	d.durableCheckpoint = fn
+}
+
 // Close releases the upstream metadata connection and shared decoder clients.
 func (d *Group) Close() {
 	if d.upstreamDB != nil {
@@ -224,26 +241,54 @@ func (d *Group) decoderIndex(item *source.Payload) int {
 	return int(uint32(item.Partition) % uint32(len(d.queues)))
 }
 
+func (d *Group) parallelOpen() bool {
+	return d.kind != source.KindStorage &&
+		(d.codecConfig.Protocol == config.ProtocolOpen || d.codecConfig.Protocol == config.ProtocolDefault)
+}
+
+func (d *Group) dispatchTarget(item *source.Payload, parallelOpen bool) (idx int, ddlSync bool) {
+	if !parallelOpen || item.Watermark != 0 {
+		return d.decoderIndex(item), false
+	}
+	// Cheap linear key scan trades a second key pass for parallel pure-DML decoding while keeping DDL batches serialized.
+	if open.BatchHasDDL(item.Key) {
+		return 0, true
+	}
+	idx = d.index % len(d.queues)
+	d.index++
+	return idx, false
+}
+
 // Add transfers ownership of the source to the group. The reader calls it
 // serially, so output receives futures in the source's submission order even
 // though the decoders finish them in any order.
 func (d *Group) Add(ctx context.Context, payloads []*source.Payload) error {
+	parallelOpen := d.parallelOpen()
 	for _, item := range payloads {
 		f := &Future{
 			Payload: item,
 			done:    make(chan struct{}),
 		}
 
+		idx, ddlSync := d.dispatchTarget(item, parallelOpen)
+
 		select {
 		case <-ctx.Done():
 			return context.Cause(ctx)
-		case d.queues[d.decoderIndex(item)] <- f:
+		case d.queues[idx] <- f:
 		}
 
 		select {
 		case <-ctx.Done():
 			return context.Cause(ctx)
 		case d.output <- f:
+		}
+
+		// Block until a DDL updates shared schemas before dispatching later DML payloads.
+		if ddlSync {
+			if err := f.Ready(ctx); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -276,12 +321,13 @@ func (d *Group) runDecoder(ctx context.Context, dec common.EventDecoder, futures
 			if err := d.decodeInput(ctx, dec, f); err != nil {
 				return err
 			}
-			if f.Payload != nil {
-				f.Bytes = int64(len(f.Payload.Key) + len(f.Payload.Value))
-				f.Payload.Key = nil
-				f.Payload.Value = nil
-				f.Payload.File = nil
+			f.Bytes = int64(len(f.Payload.Key) + len(f.Payload.Value))
+			if f.Payload.File != nil {
+				f.RequireWatermarkGate = f.Payload.File.RequireWatermarkGate
 			}
+			f.Payload.Key = nil
+			f.Payload.Value = nil
+			f.Payload.File = nil
 
 			close(f.done)
 		}
@@ -377,6 +423,15 @@ func (d *Group) decodeInput(ctx context.Context, dec common.EventDecoder, future
 				d.decodeSimpleRow(simpleDec, future)
 				continue
 			}
+			if d.durableCheckpoint != nil {
+				if skipper, ok := dec.(rowSkipper); ok {
+					if ts := skipper.NextDMLCommitTs(); ts != 0 && ts <= d.durableCheckpoint() {
+						skipper.SkipDMLEvent()
+						future.SkippedRows++
+						continue
+					}
+				}
+			}
 
 			dml := dec.NextDMLEvent()
 			if dml == nil {
@@ -394,30 +449,11 @@ func (d *Group) decodeInput(ctx context.Context, dec common.EventDecoder, future
 				continue
 			}
 
-			if !d.claimDDL(ddlEvent) {
-				future.Marker = max(future.Marker, ddlEvent.GetCommitTs())
-				continue
-			}
-
 			future.Events = append(future.Events, ddlEvent)
 		case common.MessageTypeResolved:
 			future.Events = append(future.Events, &event.ResolvedEvent{ResolvedTs: dec.NextResolvedEvent()})
 		}
 	}
-}
-
-func (d *Group) claimDDL(ddlEvent *event.DDLEvent) bool {
-	key := ddl.KeyOf(ddlEvent)
-
-	d.ddlMu.Lock()
-	defer d.ddlMu.Unlock()
-
-	if _, ok := d.seenDDLs[key]; ok {
-		return false
-	}
-
-	d.seenDDLs[key] = struct{}{}
-	return true
 }
 
 func (d *Group) decodeStorage(ctx context.Context, future *Future) error {
