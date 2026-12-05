@@ -233,8 +233,9 @@ func (b *decoder) decodeDMLMessage(key *messageKey, value []byte) *commonEvent.D
 	}
 
 	if key.ClaimCheckLocation == "" && !(key.OnlyHandleKey && b.upstreamTiDB != nil) && b.cache != nil {
-		if _, tableInfo := b.cache.ReadAt(key.Schema, key.Table, key.Ts); tableInfo != nil {
-			if dml, ok := b.fast.decodeDMLEvent(key, value, tableInfo); ok {
+		if _, tableInfo, meta := b.cache.ReadAtWithMeta(key.Schema, key.Table, key.Ts); tableInfo != nil {
+			colMap, _ := meta.(map[string]int)
+			if dml, ok := b.fast.decodeDMLEvent(key, value, tableInfo, colMap); ok {
 				return dml
 			}
 		}
@@ -415,7 +416,7 @@ func (b *decoder) queryTableInfo(key *messageKey, value *messageRow) *commonType
 	if value.Update == nil {
 		return info
 	}
-	b.cache.Write(key.Schema, key.Table, version, info)
+	b.cache.WriteWithMeta(key.Schema, key.Table, version, info, buildColMap(info))
 	return info
 }
 

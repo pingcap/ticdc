@@ -31,16 +31,19 @@ func TestNewRowsChunkSkipsPoolingOversizedChunks(t *testing.T) {
 	grown.AppendString(0, "row-2")
 	require.Greater(t, grown.NumRows(), 1)
 	releaseGrown()
+	require.Equal(t, len(fields), grown.NumCols())
 
 	wide, releaseWide := NewRowsChunk(fields, 1)
 	wide.AppendString(0, strings.Repeat("x", int(maxPooledRowsChunkBytes)+1024))
 	require.Greater(t, wide.MemoryUsage(), maxPooledRowsChunkBytes)
 	releaseWide()
+	require.Equal(t, len(fields), wide.NumCols())
 
 	normal, releaseNormal := NewRowsChunk(fields, 1)
 	normal.AppendString(0, "ok")
 	require.LessOrEqual(t, normal.MemoryUsage(), maxPooledRowsChunkBytes)
 	releaseNormal()
+	require.Zero(t, normal.NumCols())
 
 	for range 32 {
 		chk, release := NewRowsChunk(fields, 1)

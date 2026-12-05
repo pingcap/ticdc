@@ -1247,15 +1247,17 @@ func (c *Conductor) flush(ctx context.Context, w *writer.Writer) error {
 			bytes += b
 		}
 
-		c.advanceWriter(w)
 		if readyDDL != nil {
-			if err := w.WriteDDL(ctx, readyDDL); err != nil {
-				return err
-			}
 			switch model.ActionType(readyDDL.Type) {
 			case model.ActionRenameTable, model.ActionRenameTables, model.ActionExchangeTablePartition:
 				clear(c.tableSources)
 				w.ClearTableWatermarks()
+			}
+			c.advanceWriter(w)
+			if err := w.WriteDDL(ctx, readyDDL); err != nil {
+				return err
+			}
+			switch model.ActionType(readyDDL.Type) {
 			case model.ActionDropTable, model.ActionTruncateTable:
 				c.deleteTableSources(readyBarrier)
 			case model.ActionDropSchema:
@@ -1264,6 +1266,7 @@ func (c *Conductor) flush(ctx context.Context, w *writer.Writer) error {
 			continue
 		}
 
+		c.advanceWriter(w)
 		if err := w.Flush(ctx); err != nil {
 			return err
 		}

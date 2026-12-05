@@ -65,11 +65,8 @@ type fastRowDecoder struct {
 	preStamp []uint32
 	delStamp []uint32
 
-	lastSchema    string
-	lastTable     string
-	lastTableInfo *commonType.TableInfo
-	lastColMap    map[string]int
-	tableColMaps  map[*commonType.TableInfo]map[string]int
+	lastSchema string
+	lastTable  string
 }
 
 func unsafeBytesToString(b []byte) string {
@@ -122,22 +119,43 @@ func parseJSONNumber(b []byte, i int) (num []byte, next int, ok bool) {
 	if i < len(b) && b[i] == '-' {
 		i++
 	}
-	digits := 0
-	for i < len(b) {
-		c := b[i]
-		if c >= '0' && c <= '9' {
-			digits++
-			i++
-			continue
-		}
-		if c == '.' || c == 'e' || c == 'E' || c == '+' || c == '-' {
-			i++
-			continue
-		}
-		break
-	}
-	if digits == 0 {
+	if i >= len(b) {
 		return nil, 0, false
+	}
+	switch {
+	case b[i] == '0':
+		i++
+		if i < len(b) && b[i] >= '0' && b[i] <= '9' {
+			return nil, 0, false
+		}
+	case b[i] >= '1' && b[i] <= '9':
+		i++
+		for i < len(b) && b[i] >= '0' && b[i] <= '9' {
+			i++
+		}
+	default:
+		return nil, 0, false
+	}
+	if i < len(b) && b[i] == '.' {
+		i++
+		if i >= len(b) || b[i] < '0' || b[i] > '9' {
+			return nil, 0, false
+		}
+		for i < len(b) && b[i] >= '0' && b[i] <= '9' {
+			i++
+		}
+	}
+	if i < len(b) && (b[i] == 'e' || b[i] == 'E') {
+		i++
+		if i < len(b) && (b[i] == '+' || b[i] == '-') {
+			i++
+		}
+		if i >= len(b) || b[i] < '0' || b[i] > '9' {
+			return nil, 0, false
+		}
+		for i < len(b) && b[i] >= '0' && b[i] <= '9' {
+			i++
+		}
 	}
 	return b[start:i], i, true
 }
@@ -372,8 +390,16 @@ func tryDecodeMessageKey(b []byte, dst *messageKey, ptnBuf *int64, lastSchema, l
 	}
 }
 
-func (f *fastRowDecoder) ensureCols(columns []*timodel.ColumnInfo, info *commonType.TableInfo) (map[string]int, uint32) {
-	n := len(columns)
+func buildColMap(info *commonType.TableInfo) map[string]int {
+	columns := info.GetColumns()
+	colMap := make(map[string]int, len(columns))
+	for idx, col := range columns {
+		colMap[col.Name.O] = idx
+	}
+	return colMap
+}
+
+func (f *fastRowDecoder) ensureCols(n int) uint32 {
 	if cap(f.updCols) < n {
 		f.updCols = make([]fastCol, n)
 		f.preCols = make([]fastCol, n)
@@ -392,36 +418,42 @@ func (f *fastRowDecoder) ensureCols(columns []*timodel.ColumnInfo, info *commonT
 
 	f.epoch++
 	if f.epoch == 0 {
-		clear(f.updStamp)
-		clear(f.preStamp)
-		clear(f.delStamp)
+		clear(f.updStamp[:cap(f.updStamp)])
+		clear(f.preStamp[:cap(f.preStamp)])
+		clear(f.delStamp[:cap(f.delStamp)])
 		f.epoch = 1
 	}
 
-	if info == f.lastTableInfo && f.lastColMap != nil {
-		return f.lastColMap, f.epoch
-	}
-	if f.tableColMaps == nil {
-		f.tableColMaps = make(map[*commonType.TableInfo]map[string]int)
-	} else if len(f.tableColMaps) > 4096 {
-		clear(f.tableColMaps)
-	}
-	colMap, ok := f.tableColMaps[info]
-	if !ok {
-		colMap = make(map[string]int, n)
-		for idx, col := range columns {
-			colMap[col.Name.O] = idx
-		}
-		f.tableColMaps[info] = colMap
-	}
-	f.lastTableInfo = info
-	f.lastColMap = colMap
-	return colMap, f.epoch
+	return f.epoch
 }
 
-func (f *fastRowDecoder) decodeDMLEvent(key *messageKey, data []byte, tableInfo *commonType.TableInfo) (*commonEvent.DMLEvent, bool) {
+func (f *fastRowDecoder) decodeDMLEvent(
+	key *messageKey,
+	data []byte,
+	tableInfo *commonType.TableInfo,
+	colMap map[string]int,
+) (*commonEvent.DMLEvent, bool) {
 	columns := tableInfo.GetColumns()
-	colMap, epoch := f.ensureCols(columns, tableInfo)
+	if colMap == nil {
+		colMap = buildColMap(tableInfo)
+	}
+	epoch := f.ensureCols(len(columns))
+
+	var (
+		seenUpd, seenPre, seenDel bool
+		hasUpd, hasPre, hasDel    bool
+	)
+	defer func() {
+		if seenUpd {
+			clear(f.updCols)
+		}
+		if seenPre {
+			clear(f.preCols)
+		}
+		if seenDel {
+			clear(f.delCols)
+		}
+	}()
 
 	i := skipWS(data, 0)
 	if i >= len(data) || data[i] != '{' {
@@ -432,7 +464,6 @@ func (f *fastRowDecoder) decodeDMLEvent(key *messageKey, data []byte, tableInfo 
 		return nil, false
 	}
 
-	var hasUpd, hasPre, hasDel bool
 	for {
 		outerKey, _, esc, next, ok := parseJSONString(data, i)
 		if !ok || esc {
@@ -448,27 +479,32 @@ func (f *fastRowDecoder) decodeDMLEvent(key *messageKey, data []byte, tableInfo 
 			dstCols  []fastCol
 			dstStamp []uint32
 			seenFlag *bool
+			hasFlag  *bool
 		)
 		switch string(outerKey) {
 		case "u":
-			dstCols, dstStamp, seenFlag = f.updCols, f.updStamp, &hasUpd
+			dstCols, dstStamp, seenFlag, hasFlag = f.updCols, f.updStamp, &seenUpd, &hasUpd
 		case "p":
-			dstCols, dstStamp, seenFlag = f.preCols, f.preStamp, &hasPre
+			dstCols, dstStamp, seenFlag, hasFlag = f.preCols, f.preStamp, &seenPre, &hasPre
 		case "d":
-			dstCols, dstStamp, seenFlag = f.delCols, f.delStamp, &hasDel
+			dstCols, dstStamp, seenFlag, hasFlag = f.delCols, f.delStamp, &seenDel, &hasDel
 		default:
 			return nil, false
 		}
+		if *seenFlag {
+			return nil, false
+		}
+		*seenFlag = true
 
 		if nextNull, nullOK := consumeJSONNull(data, i); nullOK {
 			i = nextNull
 		} else {
-			var parsed bool
-			i, parsed = parseColMap(data, i, columns, colMap, dstCols, dstStamp, epoch)
+			var nonEmpty, parsed bool
+			i, nonEmpty, parsed = parseColMap(data, i, columns, colMap, dstCols, dstStamp, epoch)
 			if !parsed {
 				return nil, false
 			}
-			*seenFlag = true
+			*hasFlag = nonEmpty
 		}
 
 		i = skipWS(data, i)
@@ -569,20 +605,20 @@ func parseColMap(
 	dstCols []fastCol,
 	dstStamp []uint32,
 	epoch uint32,
-) (int, bool) {
+) (int, bool, bool) {
 	if i >= len(b) || b[i] != '{' {
-		return 0, false
+		return 0, false, false
 	}
 	i = skipWS(b, i+1)
 	if i < len(b) && b[i] == '}' {
-		return i + 1, true
+		return i + 1, false, true
 	}
 
 	hintIdx := 0
 	for {
 		colName, _, esc, next, ok := parseJSONString(b, i)
 		if !ok || esc {
-			return 0, false
+			return 0, false, false
 		}
 		var idx int
 		if hintIdx < len(columns) && string(colName) == columns[hintIdx].Name.O {
@@ -592,36 +628,36 @@ func parseColMap(
 			var found bool
 			idx, found = colMap[string(colName)]
 			if !found {
-				return 0, false
+				return 0, false, false
 			}
 			hintIdx = idx + 1
 		}
 		i = skipWS(b, next)
 		if i >= len(b) || b[i] != ':' {
-			return 0, false
+			return 0, false, false
 		}
 		i = skipWS(b, i+1)
 
 		var fc fastCol
 		i, ok = parseColObject(b, i, &fc)
 		if !ok {
-			return 0, false
+			return 0, false, false
 		}
 		dstCols[idx] = fc
 		dstStamp[idx] = epoch
 
 		i = skipWS(b, i)
 		if i >= len(b) {
-			return 0, false
+			return 0, false, false
 		}
 		if b[i] == ',' {
 			i = skipWS(b, i+1)
 			continue
 		}
 		if b[i] == '}' {
-			return i + 1, true
+			return i + 1, true, true
 		}
-		return 0, false
+		return 0, false, false
 	}
 }
 

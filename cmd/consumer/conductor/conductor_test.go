@@ -2265,3 +2265,41 @@ func TestConductorDDLGateTargetTsSelectsEarliestBarrierAndCustomPacerThresholds(
 	c.pacer.sync(512, 0, 0)
 	require.Equal(t, []bool{false, false}, c.pacer.paused)
 }
+
+func TestConductorRenameClearsTableSourceBeforeAdvanceWriter(t *testing.T) {
+	c := New(newMockReader(t, 2), codecCommon.NewTableInfoProvider(), nil, 0)
+	c.SetWatermarkGate(WatermarkGateNone)
+	w, rec := newRecordingWriter(t)
+
+	oldInfo := newTestSchemaTableInfo("test", 1, "t1", 100, "id", "v")
+	newInfo := newTestSchemaTableInfo("test", 1, "t2", 200, "id", "v")
+
+	// Table 1 initially arrives on partition 1 and flushes at commitTs 100.
+	c.acceptEvent(newInsertDML(oldInfo, 100, 1, 10), &source.Payload{Partition: 1})
+	c.advanceWatermark(150, 0)
+	c.advanceWatermark(150, 1)
+	require.NoError(t, c.flush(t.Context(), w))
+
+	// RENAME@200 arrives with old partition P1 already at 500 while new partition P2 is at 200.
+	renameDDL := &event.DDLEvent{
+		FinishedTs: 200,
+		Type:       byte(model.ActionRenameTable),
+		SchemaName: "test",
+		TableName:  "t2",
+		Query:      "RENAME TABLE test.t1 TO test.t2",
+		BlockedTables: &event.InfluencedTables{
+			InfluenceType: event.InfluenceTypeNormal,
+			TableIDs:      []int64{1},
+		},
+	}
+	c.acceptEvent(renameDDL, &source.Payload{Partition: 0})
+	c.advanceWatermark(200, 0)
+	c.advanceWatermark(500, 1)
+	require.NoError(t, c.flush(t.Context(), w))
+
+	// Renamed DML@250 arriving on P0 must not be dropped as stale by P1's 500 watermark.
+	c.acceptEvent(newInsertDML(newInfo, 250, 2, 20), &source.Payload{Partition: 0})
+	require.NoError(t, c.flush(t.Context(), w))
+
+	require.Equal(t, []string{"t1:dml@100#1", "t2:ddl@200", "t2:dml@250#1"}, rec.snapshot())
+}

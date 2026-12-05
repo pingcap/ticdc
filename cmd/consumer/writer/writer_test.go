@@ -789,7 +789,7 @@ func TestWriterMinMutationTsPruningAndAccounting(t *testing.T) {
 
 	count, bytes := w.MutationStats()
 	require.Equal(t, 3, count)
-	require.Equal(t, int64(3*mutationEntryOverheadBytes), bytes)
+	require.Equal(t, int64(3)*mutationEntryOverheadBytes+mutationBucketOverheadBytes, bytes)
 	require.Equal(t, uint64(150), w.tableMutations[tInfo.TableName.TableID].minCommitTs)
 
 	// Advancing checkpoint below minMutationTs skips pruning and preserves all entries.
@@ -1010,7 +1010,7 @@ func TestWriterMutationBucketEvictionAndShrink(t *testing.T) {
 	require.Equal(t, totalExpected, written)
 	count, bytes := w.MutationStats()
 	require.Equal(t, totalExpected, count)
-	require.Equal(t, int64(totalExpected)*mutationEntryOverheadBytes, bytes)
+	require.Equal(t, int64(totalExpected)*mutationEntryOverheadBytes+3*mutationBucketOverheadBytes, bytes)
 
 	tm := w.tableMutations[tInfo.TableName.TableID]
 	require.Len(t, tm.buckets, 3)
@@ -1021,7 +1021,7 @@ func TestWriterMutationBucketEvictionAndShrink(t *testing.T) {
 	require.Len(t, tm.buckets, 2)
 	count, bytes = w.MutationStats()
 	require.Equal(t, totalExpected-2, count)
-	require.Equal(t, int64(totalExpected-2)*mutationEntryOverheadBytes, bytes)
+	require.Equal(t, int64(totalExpected-2)*mutationEntryOverheadBytes+2*mutationBucketOverheadBytes, bytes)
 	require.Equal(t, ts1, tm.minCommitTs)
 
 	// Boundary-bucket prune past ts1 removes 1000 keys and triggers shrink rehash on bucket 1.
@@ -1038,13 +1038,21 @@ func TestWriterMutationBucketEvictionAndShrink(t *testing.T) {
 
 	count, bytes = w.MutationStats()
 	require.Equal(t, keptInBucket1+2, count)
-	require.Equal(t, int64(keptInBucket1+2)*mutationEntryOverheadBytes, bytes)
+	require.Equal(t, int64(keptInBucket1+2)*mutationEntryOverheadBytes+2*mutationBucketOverheadBytes, bytes)
 
 	// Surviving key at ts2 is still deduplicated after shrink.
 	w.AddDML(newInsertDML(tInfo, ts2, 5001, 1))
 	require.NoError(t, w.Flush(t.Context()))
 	_, dropped := w.Stats()
 	require.Equal(t, int64(1), dropped)
+
+	// Emptying bucket 1 boundary-by-boundary subtracts bucket overhead cleanly too.
+	w.Advance(ts2, 0)
+	w.SyncCheckpoint()
+	require.Len(t, tm.buckets, 1)
+	count, bytes = w.MutationStats()
+	require.Equal(t, 2, count)
+	require.Equal(t, 2*mutationEntryOverheadBytes+mutationBucketOverheadBytes, bytes)
 
 	// Advancing past bucket 2 clears everything.
 	w.Advance(bucket2Ts, 0)
@@ -1124,5 +1132,42 @@ func TestWriterAddDMLMergeCaps(t *testing.T) {
 	large2.ApproximateSize = (maxMergedDMLBytes / 2) + 1024
 	w.AddDML(large1)
 	w.AddDML(large2)
+	require.Len(t, w.pendingDML, 2)
+	w.pendingDML = nil
+
+	// Populated Rows chunk bytes must also enforce maxMergedDMLBytes when ApproximateSize is zero.
+	idFT := types.NewFieldType(mysql.TypeLong)
+	idFT.AddFlag(mysql.PriKeyFlag | mysql.NotNullFlag)
+	strFT := types.NewFieldType(mysql.TypeVarchar)
+	strInfo := common.WrapTableInfo("test", &model.TableInfo{
+		ID:         2,
+		Name:       ast.NewCIStr("big_rows"),
+		PKIsHandle: true,
+		UpdateTS:   100,
+		Columns: []*model.ColumnInfo{
+			{ID: 1, Name: ast.NewCIStr("id"), Offset: 0, FieldType: *idFT, State: model.StatePublic, Version: model.CurrLatestColumnInfoVersion},
+			{ID: 2, Name: ast.NewCIStr("payload"), Offset: 1, FieldType: *strFT, State: model.StatePublic, Version: model.CurrLatestColumnInfoVersion},
+		},
+	})
+	bigPayload := make([]byte, (maxMergedDMLBytes/2)+4096)
+	newBigRow := func(id int64, buf []byte) *event.DMLEvent {
+		chk := chunk.NewChunkWithCapacity(strInfo.GetFieldSlice(), 1)
+		chk.AppendInt64(0, id)
+		chk.AppendBytes(1, buf)
+		dml := event.NewDMLEvent(common.DispatcherID{}, 2, 290, 300, strInfo)
+		dml.Rows = chk
+		dml.RowTypes = []common.RowType{common.RowTypeInsert}
+		dml.Length = 1
+		return dml
+	}
+	w.AddDML(newBigRow(1, bigPayload))
+	w.AddDML(newBigRow(2, bigPayload))
+	require.Len(t, w.pendingDML, 2)
+	w.pendingDML = nil
+
+	// Standalone oversized row (> maxMergedDMLBytes) still queues cleanly without merging a second row.
+	oversized := make([]byte, maxMergedDMLBytes+4096)
+	w.AddDML(newBigRow(3, oversized))
+	w.AddDML(newBigRow(4, []byte("small")))
 	require.Len(t, w.pendingDML, 2)
 }

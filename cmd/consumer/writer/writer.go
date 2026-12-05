@@ -45,7 +45,9 @@ const (
 	defaultMaxInFlightBytes = 32 << 20
 	// mutationEntryOverheadBytes approximates per-entry heap cost in Writer.tableMutations
 	// (pointer-free 24B mutationKey struct + Swiss-table load factor and bucket overhead).
-	mutationEntryOverheadBytes  int64 = 64
+	mutationEntryOverheadBytes int64 = 64
+	// mutationBucketOverheadBytes approximates per-bucket map header + struct overhead.
+	mutationBucketOverheadBytes int64 = 256
 	mutationBucketShift               = 29 // ~2.048s per bucket in TiDB TSO (1<<18 == 1ms)
 	mutationBucketShrinkMinPeak       = 1024
 	maxMergedDMLRows                  = 4096
@@ -367,7 +369,7 @@ func canMergeDML(prev, dml *event.DMLEvent) bool {
 		prev.PreviousTotalOffset == 0 &&
 		dml.PreviousTotalOffset == 0 &&
 		int(prev.Length)+int(dml.Length) <= maxMergedDMLRows &&
-		prev.ApproximateSize+dml.ApproximateSize <= maxMergedDMLBytes &&
+		dmlBytes(prev)+dmlBytes(dml) <= maxMergedDMLBytes &&
 		sameTableSchema(prev.TableInfo, dml.TableInfo)
 }
 
@@ -942,7 +944,7 @@ func (w *Writer) advanceTableCheckpoints() {
 					delete(tm.buckets, bid)
 					tm.count -= dropped
 					w.mutationCount -= dropped
-					delta := int64(dropped) * mutationEntryOverheadBytes
+					delta := int64(dropped)*mutationEntryOverheadBytes + mutationBucketOverheadBytes
 					tm.bytes -= delta
 					w.mutationBytes -= delta
 					continue
@@ -972,6 +974,8 @@ func (w *Writer) advanceTableCheckpoints() {
 				}
 				if len(b.keys) == 0 {
 					delete(tm.buckets, bid)
+					tm.bytes -= mutationBucketOverheadBytes
+					w.mutationBytes -= mutationBucketOverheadBytes
 					continue
 				}
 				b.minCommitTs = bMin
@@ -1155,6 +1159,8 @@ func (w *Writer) filterRows(dml *event.DMLEvent) *event.DMLEvent {
 						maxCommitTs: key.commitTs,
 					}
 					tm.buckets[bid] = bucket
+					tm.bytes += mutationBucketOverheadBytes
+					w.mutationBytes += mutationBucketOverheadBytes
 				}
 				bucket.keys[key] = struct{}{}
 				bucket.minCommitTs = min(bucket.minCommitTs, key.commitTs)
