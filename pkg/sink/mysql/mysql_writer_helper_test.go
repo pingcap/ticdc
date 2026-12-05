@@ -14,6 +14,7 @@
 package mysql
 
 import (
+	"hash/fnv"
 	"testing"
 
 	"github.com/pingcap/ticdc/pkg/common"
@@ -76,6 +77,73 @@ func TestGenKeyListUsesSchemaIndexWithVirtualGeneratedColumn(t *testing.T) {
 	chk.AppendInt64(3, 1)
 
 	row := chk.GetRow(0)
-	key := genKeyList(&row, tableInfo)
+	key, ok := appendKeyList(nil, &row, tableInfo)
+	require.True(t, ok)
 	require.Equal(t, []byte{1, '1'}, key)
+}
+
+func TestAppendKeyListMatchesLegacyExtractAndFNV(t *testing.T) {
+	t.Parallel()
+
+	signedFT := types.NewFieldType(mysql.TypeLonglong)
+	signedFT.AddFlag(mysql.PriKeyFlag | mysql.NotNullFlag)
+	unsignedFT := types.NewFieldType(mysql.TypeLonglong)
+	unsignedFT.AddFlag(mysql.PriKeyFlag | mysql.NotNullFlag | mysql.UnsignedFlag)
+	ciStrFT := types.NewFieldType(mysql.TypeVarchar)
+	ciStrFT.AddFlag(mysql.PriKeyFlag | mysql.NotNullFlag)
+	ciStrFT.SetCharset("utf8mb4")
+	ciStrFT.SetCollate("utf8mb4_general_ci")
+
+	tableInfo := common.WrapTableInfo("test", &timodel.TableInfo{
+		ID:             200,
+		Name:           ast.NewCIStr("comp_pk"),
+		IsCommonHandle: true,
+		Columns: []*timodel.ColumnInfo{
+			{ID: 1, Offset: 0, Name: ast.NewCIStr("s64"), State: timodel.StatePublic, FieldType: *signedFT},
+			{ID: 2, Offset: 1, Name: ast.NewCIStr("u64"), State: timodel.StatePublic, FieldType: *unsignedFT},
+			{ID: 3, Offset: 2, Name: ast.NewCIStr("kci"), State: timodel.StatePublic, FieldType: *ciStrFT},
+		},
+		Indices: []*timodel.IndexInfo{{
+			ID:      1,
+			Name:    ast.NewCIStr("PRIMARY"),
+			Primary: true,
+			Unique:  true,
+			State:   timodel.StatePublic,
+			Columns: []*timodel.IndexColumn{
+				{Name: ast.NewCIStr("s64"), Offset: 0, Length: types.UnspecifiedLength},
+				{Name: ast.NewCIStr("u64"), Offset: 1, Length: types.UnspecifiedLength},
+				{Name: ast.NewCIStr("kci"), Offset: 2, Length: types.UnspecifiedLength},
+			},
+		}},
+	})
+
+	const bigU64 = (uint64(1) << 63) + 424242
+	chk := chunk.NewChunkWithCapacity(tableInfo.GetFieldSlice(), 2)
+	chk.AppendInt64(0, -123456789)
+	chk.AppendUint64(1, bigU64)
+	chk.AppendString(2, "AbCd")
+
+	chk.AppendInt64(0, 1)
+	chk.AppendUint64(1, 2)
+	chk.AppendNull(2)
+
+	row0 := chk.GetRow(0)
+	var scratch [128]byte
+	keyBytes, ok := appendKeyList(scratch[:0], &row0, tableInfo)
+	require.True(t, ok)
+
+	h := fnv.New32a()
+	_, err := h.Write(keyBytes)
+	require.NoError(t, err)
+	require.Equal(t, uint64(h.Sum32()), fnv32aBytes(keyBytes))
+
+	gotHash, gotKey := genKeyAndHash(&row0, tableInfo)
+	require.Equal(t, uint64(h.Sum32()), gotHash)
+	require.Equal(t, keyBytes, gotKey)
+	require.Contains(t, string(gotKey), "abcd")
+
+	row1 := chk.GetRow(1)
+	nullKey, ok := appendKeyList(scratch[:0], &row1, tableInfo)
+	require.False(t, ok)
+	require.Empty(t, nullKey)
 }
