@@ -35,11 +35,6 @@ func ExtractColVal(row *chunk.Row, col *model.ColumnInfo, idx int) interface{} {
 		return nil
 	}
 	switch col.GetType() {
-	case mysql.TypeTiny, mysql.TypeShort, mysql.TypeInt24, mysql.TypeLong, mysql.TypeLonglong:
-		if mysql.HasUnsignedFlag(col.GetFlag()) {
-			return row.GetUint64(idx)
-		}
-		return row.GetInt64(idx)
 	case mysql.TypeDate, mysql.TypeDatetime, mysql.TypeNewDate, mysql.TypeTimestamp:
 		return row.GetTime(idx).String()
 	case mysql.TypeDuration:

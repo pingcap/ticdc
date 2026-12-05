@@ -41,13 +41,27 @@ const (
 )
 
 type fastCol struct {
-	raw       []byte // unquoted content for valString (without surrounding quotes) or number bytes
-	rawToken  []byte // original JSON token including surrounding quotes
-	flag      uint64
-	colType   byte
-	kind      fastValKind
+	// raw holds unquoted content bytes for valString (without quotes) or number token bytes.
+	raw []byte
+	// rawToken holds the original JSON string token including surrounding quotes for unmarshal fallback.
+	rawToken []byte
+	// flag carries encoded TiCDC column flags (unsigned, binary, etc.).
+	flag uint64
+	// colType stores the MySQL field type code from the payload.
+	colType byte
+	// kind classifies the parsed JSON scalar token.
+	kind fastValKind
+	// hasEscape reports whether the string token contains backslash escape sequences.
 	hasEscape bool
 }
+
+type rowGroupMask uint8
+
+const (
+	rowGroupUpd rowGroupMask = 1 << iota
+	rowGroupPre
+	rowGroupDel
+)
 
 var (
 	rowTypesInsert = [1]commonType.RowType{commonType.RowTypeInsert}
@@ -56,17 +70,25 @@ var (
 )
 
 type fastRowDecoder struct {
-	epoch   uint32
+	// epoch increments per decoded row so per-column stamp arrays avoid full slice clears.
+	epoch uint32
+	// updCols holds parsed current/updated column tokens for the active row.
 	updCols []fastCol
+	// preCols holds parsed previous column tokens for UPDATE rows.
 	preCols []fastCol
+	// delCols holds parsed deleted column tokens for DELETE rows.
 	delCols []fastCol
-	// Per-column stamp arrays track presence in O(present) time without clearing slices per row.
+	// updStamp records epoch when the corresponding updCols slot is populated.
 	updStamp []uint32
+	// preStamp records epoch when the corresponding preCols slot is populated.
 	preStamp []uint32
+	// delStamp records epoch when the corresponding delCols slot is populated.
 	delStamp []uint32
 
+	// lastSchema caches the last schema name string to avoid repeated short-string copies across keys.
 	lastSchema string
-	lastTable  string
+	// lastTable caches the last table name string to avoid repeated short-string copies across keys.
+	lastTable string
 }
 
 func unsafeBytesToString(b []byte) string {
@@ -206,15 +228,12 @@ func parseKeyString(b []byte, i int) ([]byte, int, bool) {
 }
 
 func assignCachedString(raw []byte, cached *string) string {
-	if cached != nil {
-		if string(raw) == *cached {
-			return *cached
-		}
-		s := string(raw)
-		*cached = s
-		return s
+	if string(raw) == *cached {
+		return *cached
 	}
-	return string(raw)
+	s := string(raw)
+	*cached = s
+	return s
 }
 
 // BatchHasDDL reports whether an Open Protocol batch key contains any DDL or
@@ -261,7 +280,7 @@ func decodeMessageKey(data []byte, dst *messageKey, ptnBuf *int64, lastSchema, l
 	}
 }
 
-func tryDecodeMessageKey(b []byte, dst *messageKey, ptnBuf *int64, lastSchema, lastTable *string, needStrings bool) bool {
+func tryDecodeMessageKey(b []byte, dst *messageKey, ptnBuf *int64, lastSchema, lastTable *string, fullDecode bool) bool {
 	i := skipWS(b, 0)
 	if i >= len(b) || b[i] != '{' {
 		return false
@@ -289,7 +308,7 @@ func tryDecodeMessageKey(b []byte, dst *messageKey, ptnBuf *int64, lastSchema, l
 			if !nOK {
 				return false
 			}
-			if needStrings {
+			if fullDecode {
 				v, uOK := parseUint64Bytes(num)
 				if !uOK {
 					return false
@@ -302,7 +321,7 @@ func tryDecodeMessageKey(b []byte, dst *messageKey, ptnBuf *int64, lastSchema, l
 			if !sOK {
 				return false
 			}
-			if needStrings {
+			if fullDecode {
 				dst.Schema = assignCachedString(s, lastSchema)
 			}
 			i = sNext
@@ -311,7 +330,7 @@ func tryDecodeMessageKey(b []byte, dst *messageKey, ptnBuf *int64, lastSchema, l
 			if !sOK {
 				return false
 			}
-			if needStrings {
+			if fullDecode {
 				dst.Table = assignCachedString(s, lastTable)
 			}
 			i = sNext
@@ -320,7 +339,7 @@ func tryDecodeMessageKey(b []byte, dst *messageKey, ptnBuf *int64, lastSchema, l
 			if !nOK {
 				return false
 			}
-			if needStrings {
+			if fullDecode {
 				v, iOK := parseInt64Bytes(num)
 				if !iOK {
 					return false
@@ -332,21 +351,21 @@ func tryDecodeMessageKey(b []byte, dst *messageKey, ptnBuf *int64, lastSchema, l
 			if nextNull, nullOK := consumeJSONNull(b, i); nullOK {
 				dst.Partition = nil
 				i = nextNull
-			} else {
-				num, nNext, nOK := parseJSONNumber(b, i)
-				if !nOK {
+				break
+			}
+			num, nNext, nOK := parseJSONNumber(b, i)
+			if !nOK {
+				return false
+			}
+			if fullDecode {
+				v, iOK := parseInt64Bytes(num)
+				if !iOK {
 					return false
 				}
-				if needStrings {
-					v, iOK := parseInt64Bytes(num)
-					if !iOK {
-						return false
-					}
-					*ptnBuf = v
-					dst.Partition = ptnBuf
-				}
-				i = nNext
+				*ptnBuf = v
+				dst.Partition = ptnBuf
 			}
+			i = nNext
 		case "t":
 			v, nNext, iOK := parseKeyInt(b, i)
 			if !iOK {
@@ -366,7 +385,7 @@ func tryDecodeMessageKey(b []byte, dst *messageKey, ptnBuf *int64, lastSchema, l
 			if !sOK {
 				return false
 			}
-			if needStrings {
+			if fullDecode {
 				dst.ClaimCheckLocation = string(s)
 			}
 			i = sNext
@@ -407,14 +426,13 @@ func (f *fastRowDecoder) ensureCols(n int) uint32 {
 		f.updStamp = make([]uint32, n)
 		f.preStamp = make([]uint32, n)
 		f.delStamp = make([]uint32, n)
-	} else {
-		f.updCols = f.updCols[:n]
-		f.preCols = f.preCols[:n]
-		f.delCols = f.delCols[:n]
-		f.updStamp = f.updStamp[:n]
-		f.preStamp = f.preStamp[:n]
-		f.delStamp = f.delStamp[:n]
 	}
+	f.updCols = f.updCols[:n]
+	f.preCols = f.preCols[:n]
+	f.delCols = f.delCols[:n]
+	f.updStamp = f.updStamp[:n]
+	f.preStamp = f.preStamp[:n]
+	f.delStamp = f.delStamp[:n]
 
 	f.epoch++
 	if f.epoch == 0 {
@@ -425,6 +443,102 @@ func (f *fastRowDecoder) ensureCols(n int) uint32 {
 	}
 
 	return f.epoch
+}
+
+func (f *fastRowDecoder) parseRowEnvelope(
+	data []byte,
+	columns []*timodel.ColumnInfo,
+	colMap map[string]int,
+	epoch uint32,
+) (seen, has rowGroupMask, ok bool) {
+	i := skipWS(data, 0)
+	if i >= len(data) || data[i] != '{' {
+		return 0, 0, false
+	}
+	i = skipWS(data, i+1)
+	if i < len(data) && data[i] == '}' {
+		return 0, 0, false
+	}
+
+	for {
+		outerKey, _, esc, next, kOK := parseJSONString(data, i)
+		if !kOK || esc {
+			return seen, 0, false
+		}
+		i = skipWS(data, next)
+		if i >= len(data) || data[i] != ':' {
+			return seen, 0, false
+		}
+		i = skipWS(data, i+1)
+
+		var (
+			dstCols  []fastCol
+			dstStamp []uint32
+			bit      rowGroupMask
+		)
+		switch string(outerKey) {
+		case "u":
+			dstCols, dstStamp, bit = f.updCols, f.updStamp, rowGroupUpd
+		case "p":
+			dstCols, dstStamp, bit = f.preCols, f.preStamp, rowGroupPre
+		case "d":
+			dstCols, dstStamp, bit = f.delCols, f.delStamp, rowGroupDel
+		default:
+			return seen, 0, false
+		}
+		if seen&bit != 0 {
+			return seen, 0, false
+		}
+		seen |= bit
+
+		nextNull, nullOK := consumeJSONNull(data, i)
+		if nullOK {
+			i = nextNull
+		}
+		if !nullOK {
+			var nonEmpty, parsed bool
+			i, nonEmpty, parsed = parseColMap(data, i, columns, colMap, dstCols, dstStamp, epoch)
+			if !parsed {
+				return seen, 0, false
+			}
+			if nonEmpty {
+				has |= bit
+			}
+		}
+
+		i = skipWS(data, i)
+		if i >= len(data) {
+			return seen, 0, false
+		}
+		if data[i] == ',' {
+			i = skipWS(data, i+1)
+			continue
+		}
+		if data[i] == '}' {
+			i = skipWS(data, i+1)
+			return seen, has, i == len(data)
+		}
+		return seen, 0, false
+	}
+}
+
+func (f *fastRowDecoder) appendUpdatePreRow(chk *chunk.Chunk, columns []*timodel.ColumnInfo, epoch uint32) bool {
+	for idx, col := range columns {
+		var fc *fastCol
+		switch epoch {
+		case f.preStamp[idx]:
+			fc = &f.preCols[idx]
+		case f.updStamp[idx]:
+			fc = &f.updCols[idx]
+		default:
+			chk.AppendNull(idx)
+			continue
+		}
+		if !f.appendFastCol(idx, fc, col.FieldType, chk) {
+			return false
+		}
+	}
+	return true
 }
 
 func (f *fastRowDecoder) decodeDMLEvent(
@@ -439,98 +553,24 @@ func (f *fastRowDecoder) decodeDMLEvent(
 	}
 	epoch := f.ensureCols(len(columns))
 
-	var (
-		seenUpd, seenPre, seenDel bool
-		hasUpd, hasPre, hasDel    bool
-	)
+	seen, has, parsed := f.parseRowEnvelope(data, columns, colMap, epoch)
 	defer func() {
-		if seenUpd {
+		if seen&rowGroupUpd != 0 {
 			clear(f.updCols)
 		}
-		if seenPre {
+		if seen&rowGroupPre != 0 {
 			clear(f.preCols)
 		}
-		if seenDel {
+		if seen&rowGroupDel != 0 {
 			clear(f.delCols)
 		}
 	}()
-
-	i := skipWS(data, 0)
-	if i >= len(data) || data[i] != '{' {
-		return nil, false
-	}
-	i = skipWS(data, i+1)
-	if i < len(data) && data[i] == '}' {
-		return nil, false
-	}
-
-	for {
-		outerKey, _, esc, next, ok := parseJSONString(data, i)
-		if !ok || esc {
-			return nil, false
-		}
-		i = skipWS(data, next)
-		if i >= len(data) || data[i] != ':' {
-			return nil, false
-		}
-		i = skipWS(data, i+1)
-
-		var (
-			dstCols  []fastCol
-			dstStamp []uint32
-			seenFlag *bool
-			hasFlag  *bool
-		)
-		switch string(outerKey) {
-		case "u":
-			dstCols, dstStamp, seenFlag, hasFlag = f.updCols, f.updStamp, &seenUpd, &hasUpd
-		case "p":
-			dstCols, dstStamp, seenFlag, hasFlag = f.preCols, f.preStamp, &seenPre, &hasPre
-		case "d":
-			dstCols, dstStamp, seenFlag, hasFlag = f.delCols, f.delStamp, &seenDel, &hasDel
-		default:
-			return nil, false
-		}
-		if *seenFlag {
-			return nil, false
-		}
-		*seenFlag = true
-
-		if nextNull, nullOK := consumeJSONNull(data, i); nullOK {
-			i = nextNull
-		} else {
-			var nonEmpty, parsed bool
-			i, nonEmpty, parsed = parseColMap(data, i, columns, colMap, dstCols, dstStamp, epoch)
-			if !parsed {
-				return nil, false
-			}
-			*hasFlag = nonEmpty
-		}
-
-		i = skipWS(data, i)
-		if i >= len(data) {
-			return nil, false
-		}
-		if data[i] == ',' {
-			i = skipWS(data, i+1)
-			continue
-		}
-		if data[i] == '}' {
-			i = skipWS(data, i+1)
-			if i != len(data) {
-				return nil, false
-			}
-			break
-		}
-		return nil, false
-	}
-
-	if !hasDel && !hasUpd {
+	if !parsed || has&(rowGroupDel|rowGroupUpd) == 0 {
 		return nil, false
 	}
 
 	rowCap := 1
-	if !hasDel && hasUpd && hasPre {
+	if has&(rowGroupDel|rowGroupUpd|rowGroupPre) == (rowGroupUpd | rowGroupPre) {
 		rowCap = 2
 	}
 	chk, release := common.NewRowsChunk(tableInfo.GetFieldSlice(), rowCap)
@@ -549,30 +589,15 @@ func (f *fastRowDecoder) decodeDMLEvent(
 
 	var rowTypes []commonType.RowType
 	switch {
-	case hasDel:
+	case has&rowGroupDel != 0:
 		if !appendRow(f.delCols, f.delStamp) {
 			release()
 			return nil, false
 		}
 		rowTypes = rowTypesDelete[:1:1]
-	case hasPre:
+	case has&rowGroupPre != 0:
 		// Append old row first (inheriting unchanged columns from updCols), then new row.
-		for idx, col := range columns {
-			var fc *fastCol
-			if f.preStamp[idx] == epoch {
-				fc = &f.preCols[idx]
-			} else if f.updStamp[idx] == epoch {
-				fc = &f.updCols[idx]
-			} else {
-				chk.AppendNull(idx)
-				continue
-			}
-			if !f.appendFastCol(idx, fc, col.FieldType, chk) {
-				release()
-				return nil, false
-			}
-		}
-		if !appendRow(f.updCols, f.updStamp) {
+		if !f.appendUpdatePreRow(chk, columns, epoch) || !appendRow(f.updCols, f.updStamp) {
 			release()
 			return nil, false
 		}
@@ -620,11 +645,12 @@ func parseColMap(
 		if !ok || esc {
 			return 0, false, false
 		}
-		var idx int
+		idx := -1
 		if hintIdx < len(columns) && string(colName) == columns[hintIdx].Name.O {
 			idx = hintIdx
 			hintIdx++
-		} else {
+		}
+		if idx < 0 {
 			var found bool
 			idx, found = colMap[string(colName)]
 			if !found {
@@ -672,10 +698,12 @@ func parseColObject(b []byte, i int, fc *fastCol) (int, bool) {
 
 	for {
 		var fieldByte byte
-		if i+3 < len(b) && b[i] == '"' && b[i+2] == '"' && b[i+3] == ':' {
+		fastField := i+3 < len(b) && b[i] == '"' && b[i+2] == '"' && b[i+3] == ':'
+		if fastField {
 			fieldByte = b[i+1]
 			i = skipWS(b, i+4)
-		} else {
+		}
+		if !fastField {
 			field, _, esc, next, ok := parseJSONString(b, i)
 			if !ok || esc || len(field) != 1 {
 				return 0, false
@@ -714,18 +742,20 @@ func parseColObject(b []byte, i int, fc *fastCol) (int, bool) {
 		case 'h':
 			if nextNull, nullOK := consumeJSONNull(b, i); nullOK {
 				i = nextNull
-			} else {
-				_, bNext, bOK := consumeJSONBool(b, i)
-				if !bOK {
-					return 0, false
-				}
-				i = bNext
+				break
 			}
+			_, bNext, bOK := consumeJSONBool(b, i)
+			if !bOK {
+				return 0, false
+			}
+			i = bNext
 		case 'v':
 			if nextNull, nullOK := consumeJSONNull(b, i); nullOK {
 				fc.kind = valNull
 				i = nextNull
-			} else if i < len(b) && b[i] == '"' {
+				break
+			}
+			if i < len(b) && b[i] == '"' {
 				content, rawTok, sEsc, sNext, sOK := parseJSONString(b, i)
 				if !sOK {
 					return 0, false
@@ -735,15 +765,15 @@ func parseColObject(b []byte, i int, fc *fastCol) (int, bool) {
 				fc.raw = content
 				fc.rawToken = rawTok
 				i = sNext
-			} else {
-				num, nNext, nOK := parseJSONNumber(b, i)
-				if !nOK {
-					return 0, false
-				}
-				fc.kind = valNumber
-				fc.raw = num
-				i = nNext
+				break
 			}
+			num, nNext, nOK := parseJSONNumber(b, i)
+			if !nOK {
+				return 0, false
+			}
+			fc.kind = valNumber
+			fc.raw = num
+			i = nNext
 		default:
 			return 0, false
 		}
@@ -825,9 +855,9 @@ func (f *fastRowDecoder) appendFastCol(idx int, fc *fastCol, ft types.FieldType,
 		}
 		if fc.colType == mysql.TypeFloat {
 			chk.AppendFloat32(idx, float32(v))
-		} else {
-			chk.AppendFloat64(idx, v)
+			return true
 		}
+		chk.AppendFloat64(idx, v)
 		return true
 
 	case mysql.TypeTiny, mysql.TypeShort, mysql.TypeLong, mysql.TypeLonglong, mysql.TypeInt24:
@@ -843,13 +873,13 @@ func (f *fastRowDecoder) appendFastCol(idx int, fc *fastCol, ft types.FieldType,
 				return false
 			}
 			chk.AppendUint64(idx, v)
-		} else {
-			v, ok := parseInt64Bytes(fc.raw)
-			if !ok {
-				return false
-			}
-			chk.AppendInt64(idx, v)
+			return true
 		}
+		v, ok := parseInt64Bytes(fc.raw)
+		if !ok {
+			return false
+		}
+		chk.AppendInt64(idx, v)
 		return true
 
 	case mysql.TypeYear:
@@ -906,9 +936,9 @@ func (f *fastRowDecoder) appendFastCol(idx int, fc *fastCol, ft types.FieldType,
 		}
 		if fc.colType == mysql.TypeEnum {
 			chk.AppendEnum(idx, tiTypes.Enum{Value: v})
-		} else {
-			chk.AppendSet(idx, tiTypes.Set{Value: v})
+			return true
 		}
+		chk.AppendSet(idx, tiTypes.Set{Value: v})
 		return true
 
 	case mysql.TypeJSON:

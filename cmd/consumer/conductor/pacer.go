@@ -31,13 +31,20 @@ const (
 // pacer tracks per-stream resolved watermarks and pauses streams that cannot
 // currently advance delivery when buffered memory exceeds high-water marks.
 type pacer struct {
-	pauser      source.Pauser
-	watermarks  []uint64
-	paused      []bool
-	global      uint64
-	pauseBytes  int64
+	// pauser controls partition Pause/Resume on MQ readers (nil for Storage/tests).
+	pauser source.Pauser
+	// watermarks tracks the latest ResolvedTs per partition (empty when unpartitioned).
+	watermarks []uint64
+	// paused records current partition pause state to avoid redundant Pause/Resume calls.
+	paused []bool
+	// global holds the minimum resolved watermark across all partitions.
+	global uint64
+	// pauseBytes is the memory high-water mark that enables throttling.
+	pauseBytes int64
+	// resumeBytes is the memory low-water mark (pauseBytes / 2) that disables throttling.
 	resumeBytes int64
-	throttling  bool
+	// throttling tracks active hysteresis state between pauseBytes and resumeBytes.
+	throttling bool
 }
 
 func newPacer(reader source.Reader, pauseBytes int64) *pacer {
@@ -122,6 +129,28 @@ func (p *pacer) partitionWatermark(id int32) uint64 {
 	return p.watermarks[id]
 }
 
+func (p *pacer) updateThrottling(pendingBytes int64) bool {
+	if !p.throttling {
+		if pendingBytes < p.pauseBytes {
+			return false
+		}
+		p.throttling = true
+		log.Info("consumer pacer throttling enabled",
+			zap.Int64("pendingBytes", pendingBytes),
+			zap.Int64("pausePendingBytes", p.pauseBytes),
+			zap.Int64("resumePendingBytes", p.resumeBytes))
+		return true
+	}
+
+	if pendingBytes <= p.resumeBytes {
+		p.throttling = false
+		log.Info("consumer pacer throttling disabled",
+			zap.Int64("pendingBytes", pendingBytes),
+			zap.Int64("resumePendingBytes", p.resumeBytes))
+	}
+	return true
+}
+
 // sync pauses streams that cannot currently advance watermark or schema wakeup
 // (using maxWaitingTs so streams with resolved <= maxWaitingTs stay active to
 // deliver its DDL) while throttling is active, and resumes streams needed to
@@ -132,21 +161,8 @@ func (p *pacer) sync(pendingBytes int64, maxWaitingTs, ddlGateTargetTs uint64) {
 	if p.pauser == nil {
 		return
 	}
-
-	if !p.throttling {
-		if pendingBytes < p.pauseBytes {
-			return
-		}
-		p.throttling = true
-		log.Info("consumer pacer throttling enabled",
-			zap.Int64("pendingBytes", pendingBytes),
-			zap.Int64("pausePendingBytes", p.pauseBytes),
-			zap.Int64("resumePendingBytes", p.resumeBytes))
-	} else if pendingBytes <= p.resumeBytes {
-		p.throttling = false
-		log.Info("consumer pacer throttling disabled",
-			zap.Int64("pendingBytes", pendingBytes),
-			zap.Int64("resumePendingBytes", p.resumeBytes))
+	if !p.updateThrottling(pendingBytes) {
+		return
 	}
 
 	minIdx, minWatermark, _ := p.min()
@@ -161,9 +177,9 @@ func (p *pacer) sync(pendingBytes int64, maxWaitingTs, ddlGateTargetTs uint64) {
 		p.paused[id] = wantPause
 		if wantPause {
 			toPause = append(toPause, int32(id))
-		} else {
-			toResume = append(toResume, int32(id))
+			continue
 		}
+		toResume = append(toResume, int32(id))
 	}
 
 	if len(toResume) > 0 {

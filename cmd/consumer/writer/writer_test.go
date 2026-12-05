@@ -110,18 +110,15 @@ func TestWriterAdvanceCheckpointNotifiesTarget(t *testing.T) {
 		target.EXPECT().AddCheckpointTs(uint64(149)).Times(1),
 	)
 
-	w := &Writer{
-		target:         target,
-		tableMutations: make(map[int64]*tableMutations),
-	}
+	w := NewWithSink(target)
 
 	w.Advance(100, 0)
-	w.advanceCheckpoint()
+	w.SyncCheckpoint()
 	// Calling again without progress must not re-emit the same checkpoint.
-	w.advanceCheckpoint()
+	w.SyncCheckpoint()
 
 	w.Advance(200, 150)
-	w.advanceCheckpoint()
+	w.SyncCheckpoint()
 
 	require.Equal(t, uint64(149), w.Checkpoint())
 }
@@ -153,11 +150,7 @@ func TestWriterReplayDedupAcrossCheckpointAndOutOfOrder(t *testing.T) {
 		target.EXPECT().AddCheckpointTs(uint64(200)).Times(1),
 	)
 
-	w := &Writer{
-		target:         target,
-		tableMutations: make(map[int64]*tableMutations),
-		ddlWrites:      make(map[ddl.Key]struct{}),
-	}
+	w := NewWithSink(target)
 
 	w.Advance(100, 0)
 	w.AddDML(dml200)
@@ -179,7 +172,7 @@ func TestWriterReplayDedupAcrossCheckpointAndOutOfOrder(t *testing.T) {
 	w.Advance(200, 0)
 	require.NoError(t, w.Flush(t.Context()))
 	require.Equal(t, uint64(200), w.Checkpoint())
-	require.Empty(t, w.tableMutations)
+	require.Empty(t, w.mutations.tables)
 }
 
 func TestWriterFlushOrdersDMLBeforeDDLAndRetainsDDLWrites(t *testing.T) {
@@ -199,11 +192,7 @@ func TestWriterFlushOrdersDMLBeforeDDLAndRetainsDDLWrites(t *testing.T) {
 		target.EXPECT().AddCheckpointTs(uint64(200)).Times(1),
 	)
 
-	w := &Writer{
-		target:         target,
-		tableMutations: make(map[int64]*tableMutations),
-		ddlWrites:      make(map[ddl.Key]struct{}),
-	}
+	w := NewWithSink(target)
 
 	w.AddDML(dml100)
 	require.NoError(t, w.WriteDDL(t.Context(), ddlEvent))
@@ -255,11 +244,7 @@ func TestWriterFilterRowsPartialMultiRowWithUpdate(t *testing.T) {
 		}).Times(1),
 	)
 
-	w := &Writer{
-		target:         target,
-		tableMutations: make(map[int64]*tableMutations),
-		ddlWrites:      make(map[ddl.Key]struct{}),
-	}
+	w := NewWithSink(target)
 
 	w.AddDML(ins1Seen)
 	require.NoError(t, w.Flush(t.Context()))
@@ -338,11 +323,7 @@ func TestWriterAddDMLMergesSameTableCommitTsAndSetsDispatcherID(t *testing.T) {
 	}).Times(2)
 	target.EXPECT().AddCheckpointTs(uint64(300)).Times(1)
 
-	w := &Writer{
-		target:         target,
-		tableMutations: make(map[int64]*tableMutations),
-		ddlWrites:      make(map[ddl.Key]struct{}),
-	}
+	w := NewWithSink(target)
 	w.Advance(300, 0)
 
 	// Interleave t1 and t2 events at the same CommitTs=300.
@@ -393,10 +374,7 @@ func TestWriterAddDMLMergeBoundaries(t *testing.T) {
 	row0A := newInsertDML(tInfo, 0, 1, 10)
 	row0B := newInsertDML(tInfo, 0, 2, 20)
 
-	w := &Writer{
-		tableMutations: make(map[int64]*tableMutations),
-		ddlWrites:      make(map[ddl.Key]struct{}),
-	}
+	w := NewWithSink(nil)
 
 	// Zero CommitTs rows must never merge.
 	w.AddDML(row0A)
@@ -468,11 +446,7 @@ func TestWriterAsyncCheckpointTracksMinInFlightAndSignalsDone(t *testing.T) {
 		target.EXPECT().AddCheckpointTs(uint64(250)).Times(1),
 	)
 
-	w := &Writer{
-		target:         target,
-		tableMutations: make(map[int64]*tableMutations),
-		ddlWrites:      make(map[ddl.Key]struct{}),
-	}
+	w := NewWithSink(target)
 	doneCh := w.Done()
 
 	w.Advance(250, 0)
@@ -497,7 +471,7 @@ func TestWriterAsyncCheckpointTracksMinInFlightAndSignalsDone(t *testing.T) {
 	<-doneCh
 	w.SyncCheckpoint()
 	require.Equal(t, uint64(250), w.Checkpoint())
-	require.Empty(t, w.tableMutations)
+	require.Empty(t, w.mutations.tables)
 	inFlightEvents, inFlightBytes := w.InFlight()
 	require.Zero(t, inFlightEvents)
 	require.Zero(t, inFlightBytes)
@@ -536,16 +510,12 @@ func TestWriterAsyncWriteDDLWaitsForInFlightDML(t *testing.T) {
 	)
 
 	waiting := make(chan struct{}, 1)
-	w := &Writer{
-		target:         target,
-		tableMutations: make(map[int64]*tableMutations),
-		ddlWrites:      make(map[ddl.Key]struct{}),
-		onWait: func() {
-			select {
-			case waiting <- struct{}{}:
-			default:
-			}
-		},
+	w := NewWithSink(target)
+	w.onWait = func() {
+		select {
+		case waiting <- struct{}{}:
+		default:
+		}
 	}
 	w.AddDML(dml100)
 	require.NoError(t, w.Flush(t.Context()))
@@ -603,16 +573,12 @@ func TestWriterAsyncSameTableSchemaBarrier(t *testing.T) {
 	}).Times(3)
 
 	waiting := make(chan struct{}, 1)
-	w := &Writer{
-		target:         target,
-		tableMutations: make(map[int64]*tableMutations),
-		ddlWrites:      make(map[ddl.Key]struct{}),
-		onWait: func() {
-			select {
-			case waiting <- struct{}{}:
-			default:
-			}
-		},
+	w := NewWithSink(target)
+	w.onWait = func() {
+		select {
+		case waiting <- struct{}{}:
+		default:
+		}
 	}
 	w.AddDML(t1V1)
 	w.AddDML(t2A)
@@ -688,17 +654,13 @@ func TestWriterAsyncBackpressureAndOversizedProgress(t *testing.T) {
 	}).Times(4)
 
 	waiting := make(chan struct{}, 1)
-	w := &Writer{
-		target:           target,
-		tableMutations:   make(map[int64]*tableMutations),
-		ddlWrites:        make(map[ddl.Key]struct{}),
-		maxInFlightBytes: 100,
-		onWait: func() {
-			select {
-			case waiting <- struct{}{}:
-			default:
-			}
-		},
+	w := NewWithSink(target)
+	w.maxInFlightBytes = 100
+	w.onWait = func() {
+		select {
+		case waiting <- struct{}{}:
+		default:
+		}
 	}
 
 	// An oversized transaction must proceed when no events are in-flight.
@@ -802,9 +764,9 @@ func TestWriterPerTableMutationPruningAheadOfGlobalCheckpoint(t *testing.T) {
 	require.Equal(t, uint64(100), w.Checkpoint())
 	count, _ = w.MutationStats()
 	require.Equal(t, 1, count)
-	require.Nil(t, w.tableMutations[1].buckets)
-	require.Zero(t, w.tableMutations[1].count)
-	require.Equal(t, uint64(200), w.tableMutations[1].checkpoint)
+	require.Nil(t, w.mutations.tables[1].buckets)
+	require.Zero(t, w.mutations.tables[1].count)
+	require.Equal(t, uint64(200), w.mutations.tables[1].checkpoint)
 
 	// Late replay below t1's per-table checkpoint is dropped directly without touching t2.
 	w.AddDML(newInsertDML(t1, 180, 1, 10))
@@ -817,7 +779,7 @@ func TestWriterPerTableMutationPruningAheadOfGlobalCheckpoint(t *testing.T) {
 	require.NoError(t, w.Flush(t.Context()))
 	w.AdvanceTable(1, 300, 0)
 	w.SyncCheckpoint()
-	require.Equal(t, uint64(249), w.tableMutations[1].checkpoint)
+	require.Equal(t, uint64(249), w.mutations.tables[1].checkpoint)
 	count, _ = w.MutationStats()
 	require.Equal(t, 2, count)
 
@@ -825,11 +787,11 @@ func TestWriterPerTableMutationPruningAheadOfGlobalCheckpoint(t *testing.T) {
 		dml.PostFlush()
 	}
 	w.SyncCheckpoint()
-	require.Equal(t, uint64(300), w.tableMutations[1].checkpoint)
+	require.Equal(t, uint64(300), w.mutations.tables[1].checkpoint)
 	count, _ = w.MutationStats()
 	require.Equal(t, 1, count)
-	require.Nil(t, w.tableMutations[1].buckets)
-	require.Zero(t, w.tableMutations[1].count)
+	require.Nil(t, w.mutations.tables[1].buckets)
+	require.Zero(t, w.mutations.tables[1].count)
 }
 
 func TestWriterInFlightMinCommitTsCacheAndCompositeHandleDedup(t *testing.T) {
@@ -967,7 +929,7 @@ func TestWriterMutationBucketEvictionAndShrink(t *testing.T) {
 	require.Equal(t, totalExpected, count)
 	require.Equal(t, int64(totalExpected)*mutationEntryOverheadBytes+3*mutationBucketOverheadBytes, bytes)
 
-	tm := w.tableMutations[tInfo.TableName.TableID]
+	tm := w.mutations.tables[tInfo.TableName.TableID]
 	require.Len(t, tm.buckets, 3)
 
 	// Whole-bucket drop for bucket 0.
@@ -1015,15 +977,12 @@ func TestWriterMutationBucketEvictionAndShrink(t *testing.T) {
 	count, bytes = w.MutationStats()
 	require.Zero(t, count)
 	require.Zero(t, bytes)
-	require.Empty(t, w.tableMutations)
+	require.Empty(t, w.mutations.tables)
 }
 
 func TestWriterAddDMLMergeCaps(t *testing.T) {
 	tInfo := newTestTableInfo(1, "t", "id", "v")
-	w := &Writer{
-		tableMutations: make(map[int64]*tableMutations),
-		ddlWrites:      make(map[ddl.Key]struct{}),
-	}
+	w := NewWithSink(nil)
 
 	// Row-count cap splits once pending event reaches maxMergedDMLRows.
 	for i := range maxMergedDMLRows + 1 {

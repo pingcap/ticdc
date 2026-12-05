@@ -116,7 +116,7 @@ func newConsumer(ctx context.Context, options *options) *consumer {
 		zap.Int64("resumePendingBytes", pauseBytes/2))
 
 	w := writer.New(ctx, options.downstreamURI, replicaConfig)
-	decoder.SetDurableCheckpoint(w.DurableCheckpoint)
+	decoder.SetDurableCheckpoint(w.Checkpoint)
 
 	c := &consumer{
 		reader:    reader,
@@ -222,8 +222,7 @@ func watermarkGateMode(
 		// one partition even when GetDDLDispatchRule returns PartitionAll.
 		return conductor.WatermarkGateGlobal
 	case source.KindStorage:
-		if replicaConfig != nil && replicaConfig.Scheduler != nil &&
-			util.GetOrZero(replicaConfig.Scheduler.EnableTableAcrossNodes) {
+		if util.GetOrZero(replicaConfig.Scheduler.EnableTableAcrossNodes) {
 			return conductor.WatermarkGateGlobal
 		}
 		return conductor.WatermarkGateNone
@@ -241,13 +240,7 @@ func watermarkGateMode(
 }
 
 func hasSplittingKafkaDispatchRule(replicaConfig *config.ReplicaConfig) bool {
-	if replicaConfig == nil || replicaConfig.Sink == nil {
-		return false
-	}
 	for _, rule := range replicaConfig.Sink.DispatchRules {
-		if rule == nil {
-			continue
-		}
 		if rule.IndexName != "" || len(rule.Columns) > 0 {
 			return true
 		}

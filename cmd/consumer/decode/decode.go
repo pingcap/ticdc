@@ -78,14 +78,22 @@ type rowSkipper interface {
 // order. Same-partition MQ inputs map deterministically to the same decoder,
 // and storage inputs round-robin across decoders.
 type Group struct {
-	kind              source.Kind
-	codecConfig       *common.Config
-	upstreamDB        *sql.DB
+	// kind identifies the upstream source transport (Kafka, Pulsar, or Cloud Storage).
+	kind source.Kind
+	// codecConfig configures the downstream-protocol event decoders.
+	codecConfig *common.Config
+	// upstreamDB optionally connects to upstream TiDB for handle-key-only lookups.
+	upstreamDB *sql.DB
+	// claimCheckStorage reads offloaded claim-check message payloads when enabled.
 	claimCheckStorage storeapi.Storage
-	schemaManager     schemamanager.SchemaManager
-	selectors         *columnselector.ColumnSelectors
-	validator         source.Validator
-	decoders          []common.EventDecoder
+	// schemaManager tracks Confluent/Glue Avro schema registries when enabled.
+	schemaManager schemamanager.SchemaManager
+	// selectors applies per-table column filters for sink output parity.
+	selectors *columnselector.ColumnSelectors
+	// validator checks per-row partition routing invariants on decoded DML events.
+	validator source.Validator
+	// decoders holds the worker decoder instances paired 1:1 with queues.
+	decoders []common.EventDecoder
 	// pendingDecoder is a Simple decoder dedicated to Conductor's single-goroutine
 	// assembly of parked DMLs via DecodePending.
 	pendingDecoder *simple.Decoder
@@ -234,8 +242,21 @@ func (d *Group) decoderIndex(item *source.Payload) int {
 }
 
 func (d *Group) parallelOpen() bool {
-	return d.kind != source.KindStorage && d.codecConfig != nil &&
+	return d.kind != source.KindStorage &&
 		(d.codecConfig.Protocol == config.ProtocolOpen || d.codecConfig.Protocol == config.ProtocolDefault)
+}
+
+func (d *Group) dispatchTarget(item *source.Payload, parallelOpen bool) (idx int, ddlSync bool) {
+	if !parallelOpen || item.Watermark != 0 {
+		return d.decoderIndex(item), false
+	}
+	// Cheap linear key scan trades a second key pass for parallel pure-DML decoding while keeping DDL batches serialized.
+	if open.BatchHasDDL(item.Key) {
+		return 0, true
+	}
+	idx = d.index % len(d.queues)
+	d.index++
+	return idx, false
 }
 
 // Add transfers ownership of the source to the group. The reader calls it
@@ -249,20 +270,7 @@ func (d *Group) Add(ctx context.Context, payloads []*source.Payload) error {
 			done:    make(chan struct{}),
 		}
 
-		var idx int
-		ddlSync := false
-		if parallelOpen && item.Watermark == 0 {
-			// Cheap linear key scan trades a second key pass for parallel pure-DML decoding while keeping DDL batches serialized.
-			if open.BatchHasDDL(item.Key) {
-				idx = 0
-				ddlSync = true
-			} else {
-				idx = d.index % len(d.queues)
-				d.index++
-			}
-		} else {
-			idx = d.decoderIndex(item)
-		}
+		idx, ddlSync := d.dispatchTarget(item, parallelOpen)
 
 		select {
 		case <-ctx.Done():
@@ -313,15 +321,13 @@ func (d *Group) runDecoder(ctx context.Context, dec common.EventDecoder, futures
 			if err := d.decodeInput(ctx, dec, f); err != nil {
 				return err
 			}
-			if f.Payload != nil {
-				f.Bytes = int64(len(f.Payload.Key) + len(f.Payload.Value))
-				if f.Payload.File != nil {
-					f.RequireWatermarkGate = f.Payload.File.RequireWatermarkGate
-				}
-				f.Payload.Key = nil
-				f.Payload.Value = nil
-				f.Payload.File = nil
+			f.Bytes = int64(len(f.Payload.Key) + len(f.Payload.Value))
+			if f.Payload.File != nil {
+				f.RequireWatermarkGate = f.Payload.File.RequireWatermarkGate
 			}
+			f.Payload.Key = nil
+			f.Payload.Value = nil
+			f.Payload.File = nil
 
 			close(f.done)
 		}

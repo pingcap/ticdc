@@ -14,8 +14,6 @@
 package mysql
 
 import (
-	"strings"
-
 	"github.com/pingcap/log"
 	"github.com/pingcap/ticdc/pkg/common"
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
@@ -123,22 +121,22 @@ func (w *Writer) generateNormalSQL(event *commonEvent.DMLEvent) ([]string, [][]i
 // generateSQLForSingleEvent batches all row changes of one DMLEvent using the given safe-mode flag.
 func (w *Writer) generateSQLForSingleEvent(event *commonEvent.DMLEvent, inDataSafeMode bool) ([]string, [][]interface{}, []common.RowType) {
 	tableInfo := event.TableInfo
-	rowLists := make([]commonEvent.RowChange, 0, event.Len())
+	rowLists := make([]*commonEvent.RowChange, 0, event.Len())
 	for {
 		row, ok := event.GetNextRow()
 		if !ok {
 			event.Rewind()
 			break
 		}
-		rowLists = append(rowLists, row)
+		rowLists = append(rowLists, &row)
 	}
-	return w.batchSingleTxnRowChanges(rowLists, tableInfo, inDataSafeMode)
+	return w.batchSingleTxnDmls(rowLists, tableInfo, inDataSafeMode)
 }
 
 // generateSafeBatchSQLForSingleEvent rewrites updates as delete/replace pairs
 // so safe mode can recover rows missing downstream without merging events.
 func (w *Writer) generateSafeBatchSQLForSingleEvent(event *commonEvent.DMLEvent) ([]string, [][]any, []common.RowType) {
-	rows := make([]commonEvent.RowChange, 0, event.Len()*2)
+	rows := make([]*commonEvent.RowChange, 0, event.Len())
 	for {
 		row, ok := event.GetNextRow()
 		if !ok {
@@ -147,13 +145,13 @@ func (w *Writer) generateSafeBatchSQLForSingleEvent(event *commonEvent.DMLEvent)
 		}
 		if row.RowType == common.RowTypeUpdate {
 			rows = append(rows,
-				commonEvent.RowChange{RowType: common.RowTypeDelete, PreRow: row.PreRow},
-				commonEvent.RowChange{RowType: common.RowTypeInsert, Row: row.Row})
+				&commonEvent.RowChange{RowType: common.RowTypeDelete, PreRow: row.PreRow},
+				&commonEvent.RowChange{RowType: common.RowTypeInsert, Row: row.Row})
 		} else {
-			rows = append(rows, row)
+			rows = append(rows, &row)
 		}
 	}
-	return w.batchSingleTxnRowChanges(rows, event.TableInfo, true)
+	return w.batchSingleTxnDmls(rows, event.TableInfo, true)
 }
 
 // generateBatchSQLsPerEvent falls back to per-event batching when cross-event merging is not possible.
@@ -168,16 +166,7 @@ func (w *Writer) generateBatchSQLsPerEvent(events []*commonEvent.DMLEvent) ([]st
 			continue
 		}
 		inSafeMode := w.cfg.SafeMode || w.isInErrorCausedSafeMode || event.CommitTs <= event.ReplicatingTs
-		var (
-			sqls     []string
-			vals     [][]any
-			rowTypes []common.RowType
-		)
-		if inSafeMode {
-			sqls, vals, rowTypes = w.generateSafeBatchSQLForSingleEvent(event)
-		} else {
-			sqls, vals, rowTypes = w.generateSQLForSingleEvent(event, false)
-		}
+		sqls, vals, rowTypes := w.generateSQLForSingleEvent(event, inSafeMode)
 		queries = append(queries, sqls...)
 		args = append(args, vals...)
 		rowTypesList = append(rowTypesList, rowTypes...)
@@ -223,10 +212,7 @@ func (w *Writer) generateBatchSQL(events []*commonEvent.DMLEvent) ([]string, [][
 
 	if len(events) == 1 {
 		// only one event, we don't need to do batch
-		if inSafeMode {
-			return w.generateSafeBatchSQLForSingleEvent(events[0])
-		}
-		return w.generateSQLForSingleEvent(events[0], false)
+		return w.generateSQLForSingleEvent(events[0], inSafeMode)
 	}
 
 	if inSafeMode {
@@ -417,83 +403,23 @@ func (w *Writer) generateBatchSQLInUnSafeMode(events []*commonEvent.DMLEvent) ([
 			zap.Error(err),
 			zap.Any("events", events))
 	}
-	rowVals := make([]commonEvent.RowChange, 0, len(finalRowLists))
-	for _, r := range finalRowLists {
-		if r != nil {
-			rowVals = append(rowVals, *r)
-		}
-	}
-	return w.batchSingleTxnRowChanges(rowVals, tableInfo, false)
-}
-
-const (
-	maxRetainedSafeModeEntries  = 4096
-	maxRetainedSafeModeKeyArena = 256 << 10
-	maxTableInsertMetaCacheSize = 512
-)
-
-type safeModeEntry struct {
-	keyOff int
-	keyLen int
-	last   commonEvent.RowChange
-}
-
-type tableInsertMeta struct {
-	insertPrefix  string
-	replacePrefix string
-	holder        string
-	colOffsets    []int
+	return w.batchSingleTxnDmls(finalRowLists, tableInfo, false)
 }
 
 // generateBatchSQLInSafeMode rewrites rows into delete/insert pairs to ensure REPLACE semantics.
-func (w *Writer) generateBatchSQLInSafeMode(events []*commonEvent.DMLEvent) ([]string, [][]any, []common.RowType) {
+func (w *Writer) generateBatchSQLInSafeMode(events []*commonEvent.DMLEvent) ([]string, [][]interface{}, []common.RowType) {
 	tableInfo := events[0].TableInfo
 
-	if w.safeModeIndex == nil {
-		w.safeModeIndex = make(map[uint64]int)
-	}
-	entries := w.safeModeEntries[:0]
-	arena := w.safeModeKeyArena[:0]
-	defer func() {
-		oversized := len(entries) > maxRetainedSafeModeEntries
-		clear(entries)
-		if oversized {
-			w.safeModeIndex = nil
-		} else {
-			clear(w.safeModeIndex)
-		}
-		if cap(entries) <= maxRetainedSafeModeEntries {
-			w.safeModeEntries = entries[:0]
-		} else {
-			w.safeModeEntries = nil
-		}
-		if cap(arena) <= maxRetainedSafeModeKeyArena {
-			w.safeModeKeyArena = arena[:0]
-		} else {
-			w.safeModeKeyArena = nil
-		}
-	}()
+	// step 1. divide update row to delete row and insert row, and set into map based on the key hash
+	rowsMap := make(map[uint64][]*commonEvent.RowChange)
+	hashToKeyMap := make(map[uint64][]byte)
 
-	var keyScratch [128]byte
-	addRowToMap := func(rowVal commonEvent.RowChange, rowData *chunk.Row, event *commonEvent.DMLEvent) ([]string, [][]any, []common.RowType, bool) {
-		keyValue, keyOK := appendKeyList(keyScratch[:0], rowData, tableInfo)
-		if !keyOK || len(keyValue) == 0 {
-			log.Panic("the table has no primary key or not-null unique key", zap.Any("tableInfo", tableInfo))
-		}
-		hashValue := fnv32aBytes(keyValue)
-		if idx, exists := w.safeModeIndex[hashValue]; !exists {
-			off := len(arena)
-			arena = append(arena, keyValue...)
-			w.safeModeIndex[hashValue] = len(entries)
-			entries = append(entries, safeModeEntry{
-				keyOff: off,
-				keyLen: len(keyValue),
-				last:   rowVal,
-			})
+	addRowToMap := func(row *commonEvent.RowChange, rowData *chunk.Row, event *commonEvent.DMLEvent) ([]string, [][]interface{}, []common.RowType, bool) {
+		hashValue, keyValue := genKeyAndHash(rowData, tableInfo)
+		if _, ok := hashToKeyMap[hashValue]; !ok {
+			hashToKeyMap[hashValue] = keyValue
 		} else {
-			entry := &entries[idx]
-			entryKey := arena[entry.keyOff : entry.keyOff+entry.keyLen]
-			if !compareKeys(entryKey, keyValue) {
+			if !compareKeys(hashToKeyMap[hashValue], keyValue) {
 				log.Warn("the key hash is equal, but the keys is not the same; so we don't use batch generate sql, but use the normal generated sql instead",
 					zap.String("keyspace", w.ChangefeedID.Keyspace()),
 					zap.String("changefeedID", w.ChangefeedID.Name()),
@@ -504,27 +430,8 @@ func (w *Writer) generateBatchSQLInSafeMode(events []*commonEvent.DMLEvent) ([]s
 				sql, args, rowTypes := w.generateBatchSQLsPerEvent(events)
 				return sql, args, rowTypes, false
 			}
-			// should only happen the rows like 'insert / delete / insert / delete ...' or 'delete / insert /delete ...' ,
-			// should not happen 'insert / insert' or 'delete / delete'
-			// so only the last one can be the final row changes
-			if entry.last.RowType == rowVal.RowType {
-				sql, values, rowTypes := w.generateBatchSQLsPerEvent(events)
-				log.Panic("invalid row changes",
-					zap.String("keyspace", w.ChangefeedID.Keyspace()),
-					zap.String("changefeedID", w.ChangefeedID.Name()),
-					zap.Int64("tableID", tableInfo.TableName.TableID),
-					zap.Int("writerID", w.id),
-					zap.String("schemaName", tableInfo.GetSchemaName()),
-					zap.Any("PKIndex", tableInfo.GetPKIndex()),
-					zap.String("tableName", tableInfo.GetTableName()),
-					zap.Any("normalSQL", sql),
-					zap.String("normalValues", util.RedactAny(values)),
-					zap.Any("normalRowTypes", rowTypes),
-					zap.Any("prevType", entry.last.RowType),
-					zap.Any("currentType", rowVal.RowType))
-			}
-			entry.last = rowVal
 		}
+		rowsMap[hashValue] = append(rowsMap[hashValue], row)
 		return nil, nil, nil, true
 	}
 
@@ -537,261 +444,101 @@ func (w *Writer) generateBatchSQLInSafeMode(events []*commonEvent.DMLEvent) ([]s
 			}
 			switch row.RowType {
 			case common.RowTypeUpdate:
-				deleteRow := commonEvent.RowChange{RowType: common.RowTypeDelete, PreRow: row.PreRow}
-				if sql, args, rowTypes, ok := addRowToMap(deleteRow, &row.PreRow, event); !ok {
-					return sql, args, rowTypes
+				{
+					deleteRow := commonEvent.RowChange{RowType: common.RowTypeDelete, PreRow: row.PreRow}
+					sql, args, rowTypes, ok := addRowToMap(&deleteRow, &row.PreRow, event)
+					if !ok {
+						return sql, args, rowTypes
+					}
 				}
-				insertRow := commonEvent.RowChange{RowType: common.RowTypeInsert, Row: row.Row}
-				if sql, args, rowTypes, ok := addRowToMap(insertRow, &row.Row, event); !ok {
-					return sql, args, rowTypes
+
+				{
+					insertRow := commonEvent.RowChange{RowType: common.RowTypeInsert, Row: row.Row}
+					sql, args, rowTypes, ok := addRowToMap(&insertRow, &row.Row, event)
+					if !ok {
+						return sql, args, rowTypes
+					}
 				}
 			case common.RowTypeDelete:
-				if sql, args, rowTypes, ok := addRowToMap(row, &row.PreRow, event); !ok {
+				sql, args, rowTypes, ok := addRowToMap(&row, &row.PreRow, event)
+				if !ok {
 					return sql, args, rowTypes
 				}
 			case common.RowTypeInsert:
-				if sql, args, rowTypes, ok := addRowToMap(row, &row.Row, event); !ok {
+				sql, args, rowTypes, ok := addRowToMap(&row, &row.Row, event)
+				if !ok {
 					return sql, args, rowTypes
 				}
 			}
 		}
 	}
 
-	insertRows := w.insertRowBuf[:0]
-	defer func() {
-		w.releaseInsertRowBuf(insertRows)
-	}()
-
-	var (
-		sqls        []string
-		values      [][]any
-		rowTypes    []common.RowType
-		deleteChunk []*sqlmodel.RowChange
-	)
-	for i := range entries {
-		row := &entries[i].last
-		switch row.RowType {
-		case common.RowTypeInsert:
-			insertRows = append(insertRows, *row)
-		case common.RowTypeDelete:
-			deleteChunk = append(deleteChunk, newDeleteSQLRow(&row.PreRow, tableInfo))
-			if len(deleteChunk) >= w.cfg.MaxTxnRow {
-				sql, value := sqlmodel.GenDeleteSQL(w.cfg.whereClause, deleteChunk...)
-				sqls = append(sqls, sql)
-				values = append(values, value)
-				rowTypes = append(rowTypes, common.RowTypeDelete)
-				clear(deleteChunk)
-				deleteChunk = deleteChunk[:0]
-			}
-		}
-	}
-	if len(deleteChunk) > 0 {
-		sql, value := sqlmodel.GenDeleteSQL(w.cfg.whereClause, deleteChunk...)
-		sqls = append(sqls, sql)
-		values = append(values, value)
-		rowTypes = append(rowTypes, common.RowTypeDelete)
-	}
-	return w.emitInsertRows(insertRows, tableInfo, true, sqls, values, rowTypes)
-}
-
-func (w *Writer) releaseInsertRowBuf(buf []commonEvent.RowChange) {
-	clear(buf)
-	if cap(buf) <= maxRetainedSafeModeEntries {
-		w.insertRowBuf = buf[:0]
-	} else {
-		w.insertRowBuf = nil
-	}
-}
-
-func newDeleteSQLRow(preRow *chunk.Row, tableInfo *common.TableInfo) *sqlmodel.RowChange {
-	return sqlmodel.NewRowChange(
-		&tableInfo.TableName,
-		nil,
-		getArgsWithGeneratedColumn(preRow, tableInfo),
-		nil,
-		tableInfo,
-		nil, nil)
-}
-
-func (w *Writer) emitInsertRows(
-	insertRows []commonEvent.RowChange,
-	tableInfo *common.TableInfo,
-	inSafeMode bool,
-	sqls []string,
-	values [][]any,
-	rowTypes []common.RowType,
-) ([]string, [][]any, []common.RowType) {
-	if len(insertRows) == 0 {
-		return sqls, values, rowTypes
-	}
-	step := max(w.cfg.MaxTxnRow, 1)
-	for start := 0; start < len(insertRows); start += step {
-		end := min(start+step, len(insertRows))
-		sql, value := w.genInsertSQLFromRows(insertRows[start:end], tableInfo, inSafeMode)
-		sqls = append(sqls, sql)
-		values = append(values, value)
-		rowTypes = append(rowTypes, common.RowTypeInsert)
-	}
-	return sqls, values, rowTypes
-}
-
-func valuesHolder(n int) string {
-	if n <= 0 {
-		return "()"
-	}
-	return "(" + strings.Repeat("?,", n-1) + "?)"
-}
-
-func (w *Writer) getTableInsertMeta(tableInfo *common.TableInfo) *tableInsertMeta {
-	if tableInfo == w.lastInsertTable && w.lastInsertMeta != nil {
-		return w.lastInsertMeta
-	}
-	if meta := w.tableInsertMetaCache[tableInfo]; meta != nil {
-		w.lastInsertTable = tableInfo
-		w.lastInsertMeta = meta
-		return meta
-	}
-
-	cols := tableInfo.GetColumns()
-	colOffsets := make([]int, 0, len(cols))
-	var colList strings.Builder
-	colList.Grow(len(cols)*16 + len(" () VALUES "))
-	colList.WriteString(" (")
-	for i, col := range cols {
-		if col == nil || col.IsGenerated() {
+	// step 2. compare the rows in the same key hash, to generate the final rows
+	rowsList := make([]*commonEvent.RowChange, 0, len(rowsMap))
+	for _, rowChanges := range rowsMap {
+		if len(rowChanges) == 0 {
 			continue
 		}
-		if len(colOffsets) > 0 {
-			colList.WriteByte(',')
+		if len(rowChanges) == 1 {
+			rowsList = append(rowsList, rowChanges[0])
+			continue
 		}
-		colOffsets = append(colOffsets, i)
-		colList.WriteString(common.QuoteName(col.Name.O))
+		// should only happen the rows like 'insert / delete / insert / delete ...' or 'delete / insert /delete ...' ,
+		// should not happen 'insert / insert' or 'delete / delete'
+		// so only the last one can be the final row changes
+		prevType := rowChanges[0].RowType
+		for i := 1; i < len(rowChanges); i++ {
+			rowType := rowChanges[i].RowType
+			if rowType == prevType {
+				sql, values, rowTypes := w.generateBatchSQLsPerEvent(events)
+				log.Panic("invalid row changes",
+					zap.String("keyspace", w.ChangefeedID.Keyspace()),
+					zap.String("changefeedID", w.ChangefeedID.Name()),
+					zap.Int64("tableID", tableInfo.TableName.TableID),
+					zap.Int("writerID", w.id),
+					zap.String("schemaName", tableInfo.GetSchemaName()),
+					zap.Any("PKIndex", tableInfo.GetPKIndex()),
+					zap.String("tableName", tableInfo.GetTableName()),
+					zap.Any("normalSQL", sql),
+					zap.String("normalValues", util.RedactAny(values)),
+					zap.Any("normalRowTypes", rowTypes),
+					zap.Any("rowChanges", rowChanges),
+					zap.Any("prevType", prevType),
+					zap.Any("currentType", rowType))
+			}
+			prevType = rowType
+		}
+		rowsList = append(rowsList, rowChanges[len(rowChanges)-1])
 	}
-	colList.WriteString(") VALUES ")
-
-	quotedTable := tableInfo.TableName.QuoteTargetString()
-	colListStr := colList.String()
-	meta := &tableInsertMeta{
-		insertPrefix:  "INSERT INTO " + quotedTable + colListStr,
-		replacePrefix: "REPLACE INTO " + quotedTable + colListStr,
-		holder:        valuesHolder(len(colOffsets)),
-		colOffsets:    colOffsets,
-	}
-
-	if w.tableInsertMetaCache == nil {
-		w.tableInsertMetaCache = make(map[*common.TableInfo]*tableInsertMeta)
-	} else if len(w.tableInsertMetaCache) >= maxTableInsertMetaCacheSize {
-		clear(w.tableInsertMetaCache)
-		w.lastInsertTable = nil
-		w.lastInsertMeta = nil
-	}
-	w.tableInsertMetaCache[tableInfo] = meta
-	w.lastInsertTable = tableInfo
-	w.lastInsertMeta = meta
-	return meta
+	// step 3. generate sqls based on rowsList
+	return w.batchSingleTxnDmls(rowsList, tableInfo, true)
 }
 
-// genInsertSQLFromRows builds the same INSERT/REPLACE SQL and args as sqlmodel.GenInsertSQL without per-row sqlmodel.RowChange allocations.
-func (w *Writer) genInsertSQLFromRows(rows []commonEvent.RowChange, tableInfo *common.TableInfo, inSafeMode bool) (string, []any) {
-	meta := w.getTableInsertMeta(tableInfo)
-	prefix := meta.insertPrefix
-	if inSafeMode {
-		prefix = meta.replacePrefix
-	}
-
-	var buf strings.Builder
-	bufLen := len(prefix) + len(rows)*len(meta.holder)
-	if len(rows) > 1 {
-		bufLen += len(rows) - 1
-	}
-	buf.Grow(bufLen)
-	buf.WriteString(prefix)
-	for i := range rows {
-		if i > 0 {
-			buf.WriteByte(',')
-		}
-		buf.WriteString(meta.holder)
-	}
-
-	cols := tableInfo.GetColumns()
-	args := make([]any, 0, len(rows)*len(meta.colOffsets))
-	for i := range rows {
-		for _, off := range meta.colOffsets {
-			args = append(args, common.ExtractColVal(&rows[i].Row, cols[off], off))
-		}
-	}
-	return buf.String(), args
-}
-
-func (w *Writer) batchSingleTxnRowChanges(
-	rows []commonEvent.RowChange,
+// batchSingleTxnDmls groups row changes into delete/update/insert SQLs for a single transaction.
+// inSafeMode means we should use replace sql instead of insert sql to make sure there will not
+// be duplicate entry error.
+func (w *Writer) batchSingleTxnDmls(
+	rows []*commonEvent.RowChange,
 	tableInfo *common.TableInfo,
 	inSafeMode bool,
-) (sqls []string, values [][]any, rowTypes []common.RowType) {
-	insertRows := w.insertRowBuf[:0]
-	defer func() {
-		w.releaseInsertRowBuf(insertRows)
-	}()
+) (sqls []string, values [][]interface{}, rowTypes []common.RowType) {
+	insertRows, updateRows, deleteRows := w.groupRowsByType(rows, tableInfo)
 
-	var (
-		deleteChunks [][]*sqlmodel.RowChange
-		deleteChunk  []*sqlmodel.RowChange
-		updateChunks [][]*sqlmodel.RowChange
-		updateChunk  []*sqlmodel.RowChange
-	)
-
-	for i := range rows {
-		row := &rows[i]
-		switch row.RowType {
-		case common.RowTypeInsert:
-			insertRows = append(insertRows, *row)
-		case common.RowTypeUpdate:
-			args := getArgsWithGeneratedColumn(&row.Row, tableInfo)
-			preArgs := getArgsWithGeneratedColumn(&row.PreRow, tableInfo)
-			newUpdateRow := sqlmodel.NewRowChange(
-				&tableInfo.TableName,
-				nil,
-				preArgs,
-				args,
-				tableInfo,
-				nil, nil)
-			var approximateSize int64
-			for j := range row.Row.Len() {
-				approximateSize += int64(len(row.PreRow.GetRaw(j)) + len(row.Row.GetRaw(j)))
-			}
-			newUpdateRow.SetApproximateDataSize(approximateSize)
-			updateChunk = append(updateChunk, newUpdateRow)
-			if len(updateChunk) >= w.cfg.MaxMultiUpdateRowCount {
-				updateChunks = append(updateChunks, updateChunk)
-				updateChunk = nil
-			}
-		case common.RowTypeDelete:
-			deleteChunk = append(deleteChunk, newDeleteSQLRow(&row.PreRow, tableInfo))
-			if len(deleteChunk) >= w.cfg.MaxTxnRow {
-				deleteChunks = append(deleteChunks, deleteChunk)
-				deleteChunk = nil
-			}
+	// handle delete
+	if len(deleteRows) > 0 {
+		for _, rows := range deleteRows {
+			sql, value := sqlmodel.GenDeleteSQL(w.cfg.whereClause, rows...)
+			sqls = append(sqls, sql)
+			values = append(values, value)
+			rowTypes = append(rowTypes, common.RowTypeDelete)
 		}
 	}
-	if len(updateChunk) > 0 {
-		updateChunks = append(updateChunks, updateChunk)
-	}
-	if len(deleteChunk) > 0 {
-		deleteChunks = append(deleteChunks, deleteChunk)
-	}
 
-	// Emit deletes, updates, then inserts in the exact same order as legacy batchSingleTxnDmls.
-	for _, chunkRows := range deleteChunks {
-		sql, value := sqlmodel.GenDeleteSQL(w.cfg.whereClause, chunkRows...)
-		sqls = append(sqls, sql)
-		values = append(values, value)
-		rowTypes = append(rowTypes, common.RowTypeDelete)
-	}
-
-	if len(updateChunks) > 0 {
+	// handle update
+	if len(updateRows) > 0 {
 		if w.cfg.IsTiDB {
-			for _, chunkRows := range updateChunks {
-				s, v, rowType := w.genUpdateSQL(chunkRows...)
+			for _, rows := range updateRows {
+				s, v, rowType := w.genUpdateSQL(rows...)
 				sqls = append(sqls, s...)
 				values = append(values, v...)
 				rowTypes = append(rowTypes, rowType...)
@@ -800,8 +547,8 @@ func (w *Writer) batchSingleTxnRowChanges(
 			// So we don't use batch update statement when downstream is MySQL.
 			// Ref:https://docs.pingcap.com/tidb/stable/sql-statement-update#mysql-compatibility
 		} else {
-			for _, chunkRows := range updateChunks {
-				for _, row := range chunkRows {
+			for _, rows := range updateRows {
+				for _, row := range rows {
 					sql, value := row.GenSQL(sqlmodel.DMLUpdate)
 					sqls = append(sqls, sql)
 					values = append(values, value)
@@ -811,7 +558,105 @@ func (w *Writer) batchSingleTxnRowChanges(
 		}
 	}
 
-	return w.emitInsertRows(insertRows, tableInfo, inSafeMode, sqls, values, rowTypes)
+	// handle insert
+	if len(insertRows) > 0 {
+		for _, rows := range insertRows {
+			if inSafeMode {
+				sql, value := sqlmodel.GenInsertSQL(sqlmodel.DMLReplace, rows...)
+				sqls = append(sqls, sql)
+				values = append(values, value)
+			} else {
+				sql, value := sqlmodel.GenInsertSQL(sqlmodel.DMLInsert, rows...)
+				sqls = append(sqls, sql)
+				values = append(values, value)
+			}
+			rowTypes = append(rowTypes, common.RowTypeInsert)
+		}
+	}
+
+	return
+}
+
+// groupRowsByType categorizes row changes by operation type and splits them by configured limits.
+func (w *Writer) groupRowsByType(
+	rows []*commonEvent.RowChange,
+	tableInfo *common.TableInfo,
+) (insertRows, updateRows, deleteRows [][]*sqlmodel.RowChange) {
+	rowSize := len(rows)
+	if rowSize > w.cfg.MaxTxnRow {
+		rowSize = w.cfg.MaxTxnRow
+	}
+
+	insertRow := make([]*sqlmodel.RowChange, 0, rowSize)
+	updateRow := make([]*sqlmodel.RowChange, 0, rowSize)
+	deleteRow := make([]*sqlmodel.RowChange, 0, rowSize)
+
+	eventTableInfo := tableInfo
+	for _, row := range rows {
+		switch row.RowType {
+		case common.RowTypeInsert:
+			args := getArgsWithGeneratedColumn(&row.Row, tableInfo)
+			newInsertRow := sqlmodel.NewRowChange(
+				&tableInfo.TableName,
+				nil,
+				nil,
+				args,
+				eventTableInfo,
+				nil, nil)
+
+			insertRow = append(insertRow, newInsertRow)
+			if len(insertRow) >= w.cfg.MaxTxnRow {
+				insertRows = append(insertRows, insertRow)
+				insertRow = make([]*sqlmodel.RowChange, 0, rowSize)
+			}
+		case common.RowTypeUpdate:
+			args := getArgsWithGeneratedColumn(&row.Row, tableInfo)
+			preArgs := getArgsWithGeneratedColumn(&row.PreRow, tableInfo)
+			newUpdateRow := sqlmodel.NewRowChange(
+				&tableInfo.TableName,
+				nil,
+				preArgs,
+				args,
+				eventTableInfo,
+				nil, nil)
+			// Include both row images in the size estimate used to limit batch updates.
+			var approximateSize int64
+			for i := 0; i < row.Row.Len(); i++ {
+				approximateSize += int64(len(row.PreRow.GetRaw(i)) + len(row.Row.GetRaw(i)))
+			}
+			newUpdateRow.SetApproximateDataSize(approximateSize)
+			updateRow = append(updateRow, newUpdateRow)
+			if len(updateRow) >= w.cfg.MaxMultiUpdateRowCount {
+				updateRows = append(updateRows, updateRow)
+				updateRow = make([]*sqlmodel.RowChange, 0, rowSize)
+			}
+		case common.RowTypeDelete:
+			preArgs := getArgsWithGeneratedColumn(&row.PreRow, tableInfo)
+			newDeleteRow := sqlmodel.NewRowChange(
+				&tableInfo.TableName,
+				nil,
+				preArgs,
+				nil,
+				eventTableInfo,
+				nil, nil)
+			deleteRow = append(deleteRow, newDeleteRow)
+			if len(deleteRow) >= w.cfg.MaxTxnRow {
+				deleteRows = append(deleteRows, deleteRow)
+				deleteRow = make([]*sqlmodel.RowChange, 0, rowSize)
+			}
+		}
+	}
+	if len(insertRow) > 0 {
+		insertRows = append(insertRows, insertRow)
+	}
+	if len(updateRow) > 0 {
+		updateRows = append(updateRows, updateRow)
+	}
+	if len(deleteRow) > 0 {
+		deleteRows = append(deleteRows, deleteRow)
+	}
+
+	return
 }
 
 // genUpdateSQL creates batched UPDATE statements when the payload size permits.

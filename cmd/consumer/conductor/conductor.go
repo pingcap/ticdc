@@ -17,14 +17,12 @@
 package conductor
 
 import (
-	"cmp"
 	"container/heap"
 	"context"
 	"fmt"
 	"maps"
 	"slices"
 	"sort"
-	"sync"
 	"time"
 
 	"github.com/pingcap/log"
@@ -37,36 +35,10 @@ import (
 	codecCommon "github.com/pingcap/ticdc/pkg/sink/codec/common"
 	"github.com/pingcap/ticdc/pkg/sink/codec/simple"
 	"github.com/pingcap/tidb/pkg/meta/model"
-	"github.com/pingcap/tidb/pkg/parser"
-	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/tikv/client-go/v2/oracle"
 	"go.uber.org/zap"
 	"golang.org/x/sync/errgroup"
 )
-
-// sourcePosition is one confirmable input position on a source partition.
-type sourcePosition struct {
-	// through is the highest CommitTs covered up to this position.
-	through uint64
-	// ack hides transport-specific handles (Kafka offsets, Pulsar IDs) from Conductor.
-	ack func(context.Context) error
-}
-
-// waitingSchemaKey identifies the schema version a parked Simple DML needs.
-type waitingSchemaKey struct {
-	schema  string
-	table   string
-	version uint64
-}
-
-// waitingDML retains a parked Simple DML with its source position for
-// post-decode partition validation and panic diagnostics once woken.
-type waitingDML struct {
-	pending   *simple.PendingMessage
-	partition int32
-	offset    int64
-	bytes     int64
-}
 
 const (
 	// roundRows bounds the rows handed to the writer in one round.
@@ -88,23 +60,6 @@ const (
 	runBatchMaxFutures = 64
 )
 
-type ddlScope uint8
-
-const (
-	ddlScopeTables ddlScope = iota
-	ddlScopeDB
-	ddlScopeAll
-)
-
-type ddlBarrier struct {
-	event    *event.DDLEvent
-	commitTs uint64
-	scope    ddlScope
-	schema   string
-	tableIDs []int64
-	tables   []event.SchemaTableName
-}
-
 type tableNameKey struct {
 	schema string
 	table  string
@@ -112,8 +67,10 @@ type tableNameKey struct {
 
 // tableSource tracks which single source partition a table's DMLs arrive from.
 type tableSource struct {
+	// partition holds the single-partition source index, or -1 if rows arrived from multiple partitions.
 	partition int32
-	name      tableNameKey
+	// name stores the latest observed schema.table name for matching name-only DDLs.
+	name tableNameKey
 }
 
 // WatermarkGate controls which watermark boundary gates DMLs and independent
@@ -140,58 +97,55 @@ func (g WatermarkGate) String() string {
 	return fmt.Sprintf("unknown(%d)", g)
 }
 
-// Conductor coordinates write ordering and completion progress.
+// Conductor coordinates write ordering, DDL barriers, memory pacing, and
+// checkpoint confirmation.
+//
+// All fields except confirm are owned exclusively by the single run goroutine.
 type Conductor struct {
-	// positionsMu guards positions and checkpoint shared with the confirm loop.
-	positions   map[int32][]sourcePosition
-	checkpoint  uint64
-	positionsMu sync.Mutex
-
-	schemas  *codecCommon.TableInfoProvider
+	// confirm tracks thread-safe per-partition ack state shared with the confirm loop.
+	confirm confirmTracker
+	// waiting parks Simple-protocol DMLs waiting for missing schema versions.
+	waiting waitingBuffer
+	// schemas is the shared multi-version schema cache reclaimed via effectiveWatermark.
+	schemas *codecCommon.TableInfoProvider
+	// notifier wakes Cloud Storage scans during DDL barrier waits when non-nil.
 	notifier source.SchemaNotifier
-	pacer    *pacer
-	// decoder assembles woken Simple DMLs serially via DecodePending.
-	decoder  *decode.Group
+	// pacer tracks per-partition watermarks and pauses ahead partitions under memory pressure.
+	pacer *pacer
+	// decoder assembles woken Simple DMLs serially.
+	decoder *decode.Group
+	// seenDDLs deduplicates broadcast PartitionAll DDLs in submission order.
 	seenDDLs map[ddl.Key]struct{}
 
-	// confirmable wakes the confirm goroutine when positions or checkpoint advance.
-	confirmable chan struct{}
-
-	// pendingDML indexes all buffered per-table queues; readyHeap holds only
-	// queues whose head row is not blocked behind pendingDDL or waiting schemas,
-	// while parkedDML holds the off-heap complement (heapIndex < 0).
-	pendingDML    map[int64]*tableQueue
-	parkedDML     map[int64]*tableQueue
+	// pendingDML indexes all per-table DML queues currently buffered in Conductor.
+	pendingDML map[int64]*tableQueue
+	// parkedDML holds the off-heap subset of pendingDML blocked behind DDL or waiting schema.
+	parkedDML map[int64]*tableQueue
+	// bufferedBytes approximates total heap bytes retained across pendingDML and waiting.
 	bufferedBytes int64
-	readyHeap     tableHeap
-	pendingDDL    []ddlBarrier
+	// readyHeap orders unblocked table queues by head (CommitTs, rowOrder, tableID).
+	readyHeap tableHeap
+	// pendingDDL holds unresolved DDL barriers sorted monotonically by CommitTs.
+	pendingDDL []ddlBarrier
+	// watermarkGate selects how DMLs and independent CREATE DDLs are gated on watermarks.
 	watermarkGate WatermarkGate
-	tableSources  map[int64]tableSource
-
-	// waiting parks Simple DMLs whose schema version has not arrived yet,
-	// single-goroutine owned by run.
-	waiting       map[waitingSchemaKey][]waitingDML
-	waitingTables map[tableNameKey]int
-	waitingCount  int
-	minWaitingTs  uint64
-	maxWaitingTs  uint64
+	// tableSources maps physical table IDs to their single-partition route for per-table dedup pruning.
+	tableSources map[int64]tableSource
 }
 
 // New creates a conductor driven by reader metadata, decoder schema state, and
 // pending-DML assembly. A non-positive pauseBytes uses the default pacer threshold.
 func New(reader source.Reader, schemas *codecCommon.TableInfoProvider, decoder *decode.Group, pauseBytes int64) *Conductor {
 	c := &Conductor{
-		schemas:       schemas,
-		pacer:         newPacer(reader, pauseBytes),
-		decoder:       decoder,
-		seenDDLs:      make(map[ddl.Key]struct{}),
-		confirmable:   make(chan struct{}, 1),
-		positions:     make(map[int32][]sourcePosition),
-		pendingDML:    make(map[int64]*tableQueue),
-		parkedDML:     make(map[int64]*tableQueue),
-		tableSources:  make(map[int64]tableSource),
-		waiting:       make(map[waitingSchemaKey][]waitingDML),
-		waitingTables: make(map[tableNameKey]int),
+		confirm:      newConfirmTracker(),
+		waiting:      newWaitingBuffer(),
+		schemas:      schemas,
+		pacer:        newPacer(reader, pauseBytes),
+		decoder:      decoder,
+		seenDDLs:     make(map[ddl.Key]struct{}),
+		pendingDML:   make(map[int64]*tableQueue),
+		parkedDML:    make(map[int64]*tableQueue),
+		tableSources: make(map[int64]tableSource),
 	}
 
 	if notifier, ok := reader.(source.SchemaNotifier); ok {
@@ -230,7 +184,7 @@ func (c *Conductor) Start(ctx context.Context, tasks <-chan *decode.Future, w *w
 		return c.run(ctx, tasks, w)
 	})
 	g.Go(func() error {
-		return c.confirm(ctx)
+		return c.confirm.run(ctx)
 	})
 
 	return g.Wait()
@@ -262,7 +216,7 @@ func (c *Conductor) run(ctx context.Context, tasks <-chan *decode.Future, w *wri
 		case <-writerDone:
 			w.SyncCheckpoint()
 			c.syncPacer(w)
-			c.observeCheckpoint(c.confirmCheckpoint(w.Checkpoint()))
+			c.confirm.observeCheckpoint(c.confirmCheckpoint(w.Checkpoint()))
 		case future := <-tasks:
 			acceptFuture := func(f *decode.Future) error {
 				if err := f.Ready(ctx); err != nil {
@@ -301,9 +255,9 @@ func (c *Conductor) run(ctx context.Context, tasks <-chan *decode.Future, w *wri
 			}
 			c.syncPacer(w)
 
-			c.observeCheckpoint(c.confirmCheckpoint(w.Checkpoint()))
+			c.confirm.observeCheckpoint(c.confirmCheckpoint(w.Checkpoint()))
 			for _, pos := range accepted {
-				c.recordPosition(pos.marker, pos.payload)
+				c.confirm.record(pos.marker, pos.payload)
 			}
 			clear(accepted)
 			accepted = accepted[:0]
@@ -313,7 +267,7 @@ func (c *Conductor) run(ctx context.Context, tasks <-chan *decode.Future, w *wri
 
 func (c *Conductor) syncPacer(w *writer.Writer) {
 	_, mutationBytes := w.MutationStats()
-	c.pacer.sync(c.bufferedBytes+mutationBytes, c.maxWaitingTs, c.ddlGateTargetTs())
+	c.pacer.sync(c.bufferedBytes+mutationBytes, c.waiting.maxTs, c.ddlGateTargetTs())
 }
 
 func (c *Conductor) ddlSourceWatermark() uint64 {
@@ -326,8 +280,8 @@ func (c *Conductor) ddlSourceWatermark() uint64 {
 	default:
 		return 0
 	}
-	if c.minWaitingTs != 0 {
-		return min(wm, c.minWaitingTs-1)
+	if c.waiting.minTs != 0 {
+		return min(wm, c.waiting.minTs-1)
 	}
 	return wm
 }
@@ -403,7 +357,7 @@ func (c *Conductor) logProgress(w *writer.Writer, inBytes int64, lastLogTime *ti
 		zap.String("watermarkGate", c.watermarkGate.String()),
 		zap.Int("pendingDMLTables", len(c.pendingDML)),
 		zap.Int("pendingDDL", len(c.pendingDDL)),
-		zap.Int("pendingDecode", c.waitingCount),
+		zap.Int("pendingDecode", c.waiting.count),
 		zap.Int64("bufferedBytes", c.bufferedBytes),
 		zap.Int("pausedPartitions", c.pacer.pausedCount()),
 	}
@@ -426,8 +380,8 @@ func (c *Conductor) logProgress(w *writer.Writer, inBytes int64, lastLogTime *ti
 	if checkpoint != 0 {
 		fields = append(fields, zap.Duration("checkpointLag", time.Since(oracle.GetTimeFromTS(checkpoint))))
 	}
-	if c.minWaitingTs != 0 {
-		fields = append(fields, zap.Uint64("minPendingDecode", c.minWaitingTs))
+	if c.waiting.minTs != 0 {
+		fields = append(fields, zap.Uint64("minPendingDecode", c.waiting.minTs))
 	}
 	if minPartition, minWatermark, ok := c.pacer.min(); ok {
 		fields = append(fields,
@@ -473,31 +427,8 @@ func (c *Conductor) acceptPending(items []*simple.PendingMessage, payload *sourc
 			continue
 		}
 
-		itemBytes := max(pending.Bytes*waitingDMLHeapFactor, waitingDMLMinBytes)
-		key := waitingSchemaKey{
-			schema:  pending.Schema,
-			table:   pending.Table,
-			version: pending.SchemaVersion,
-		}
-		c.waiting[key] = append(c.waiting[key], waitingDML{
-			pending:   pending,
-			partition: payload.Partition,
-			offset:    payload.Offset,
-			bytes:     itemBytes,
-		})
-		tk := tableNameKey{schema: pending.Schema, table: pending.Table}
-		prevWaiting := c.waitingTables[tk]
-		c.waitingTables[tk] = prevWaiting + 1
-		c.waitingCount++
+		itemBytes, prevWaiting := c.waiting.park(pending, payload.Partition, payload.Offset)
 		c.bufferedBytes += itemBytes
-		if pending.CommitTs != 0 {
-			if c.minWaitingTs == 0 || pending.CommitTs < c.minWaitingTs {
-				c.minWaitingTs = pending.CommitTs
-			}
-			if pending.CommitTs > c.maxWaitingTs {
-				c.maxWaitingTs = pending.CommitTs
-			}
-		}
 		if c.watermarkGate == WatermarkGateNone && prevWaiting == 0 {
 			var parked []*tableQueue
 			for _, q := range c.readyHeap {
@@ -508,8 +439,7 @@ func (c *Conductor) acceptPending(items []*simple.PendingMessage, payload *sourc
 				}
 			}
 			for _, q := range parked {
-				heap.Remove(&c.readyHeap, q.heapIndex)
-				c.parkedDML[q.tableID] = q
+				c.parkQueue(q)
 			}
 		}
 	}
@@ -518,35 +448,17 @@ func (c *Conductor) acceptPending(items []*simple.PendingMessage, payload *sourc
 }
 
 func (c *Conductor) wakeWaiting(info *common.TableInfo) {
-	if info == nil || info.TableName.Schema == "" || info.TableName.Table == "" {
-		return
-	}
-
-	key := waitingSchemaKey{
-		schema:  info.TableName.Schema,
-		table:   info.TableName.Table,
-		version: info.GetUpdateTS(),
-	}
-	items := c.waiting[key]
+	items, freedBytes := c.waiting.wake(info)
 	if len(items) == 0 {
 		return
 	}
 
-	delete(c.waiting, key)
-	tk := tableNameKey{schema: info.TableName.Schema, table: info.TableName.Table}
-	if remaining := c.waitingTables[tk] - len(items); remaining > 0 {
-		c.waitingTables[tk] = remaining
-	} else {
-		delete(c.waitingTables, tk)
-	}
-	c.waitingCount -= len(items)
+	c.bufferedBytes -= freedBytes
 	for _, item := range items {
-		c.bufferedBytes -= item.bytes
 		dml := c.decoder.DecodePending(item.pending, info, item.partition, item.offset)
 		c.recordTableSource(dml, item.partition)
 		c.queueDML(dml)
 	}
-	c.recomputeWaitingBounds()
 	if c.watermarkGate == WatermarkGateNone {
 		for _, q := range c.parkedDML {
 			if headInfo := q.entries[0].event.TableInfo; headInfo != nil &&
@@ -558,32 +470,10 @@ func (c *Conductor) wakeWaiting(info *common.TableInfo) {
 	}
 }
 
-func (c *Conductor) recomputeWaitingBounds() {
-	var minTs, maxTs uint64
-	for _, items := range c.waiting {
-		for _, item := range items {
-			ts := item.pending.CommitTs
-			if ts == 0 {
-				continue
-			}
-			if minTs == 0 || ts < minTs {
-				minTs = ts
-			}
-			if ts > maxTs {
-				maxTs = ts
-			}
-		}
-	}
-	c.minWaitingTs = minTs
-	c.maxWaitingTs = maxTs
-}
-
 func (c *Conductor) acceptEvent(e event.Event, payload *source.Payload) uint64 {
 	switch e := e.(type) {
 	case *event.DMLEvent:
-		if payload != nil {
-			c.recordTableSource(e, payload.Partition)
-		}
+		c.recordTableSource(e, payload.Partition)
 		c.queueDML(e)
 		return e.CommitTs
 	case *event.ResolvedEvent:
@@ -618,260 +508,6 @@ func (c *Conductor) acceptEvent(e event.Event, payload *source.Payload) uint64 {
 	return 0
 }
 
-// recordPosition registers a confirmable source position once its decoded events
-// have been accepted and flushed.
-func (c *Conductor) recordPosition(marker uint64, payload *source.Payload) {
-	if payload == nil || payload.Ack == nil {
-		return
-	}
-
-	c.positionsMu.Lock()
-	pending := c.positions[payload.Partition]
-	through := marker
-	if n := len(pending); n != 0 {
-		if through <= pending[n-1].through && (c.checkpoint == 0 || pending[n-1].through > c.checkpoint) {
-			pending[n-1].ack = payload.Ack
-			c.positionsMu.Unlock()
-			notifyConfirmation(c.confirmable)
-			return
-		}
-		through = max(through, pending[n-1].through)
-	}
-	c.positions[payload.Partition] = append(pending, sourcePosition{through: through, ack: payload.Ack})
-	c.positionsMu.Unlock()
-
-	notifyConfirmation(c.confirmable)
-}
-
-// queuedDML holds a buffered DMLEvent with its ordering keys.
-type queuedDML struct {
-	commitTs uint64
-	event    *event.DMLEvent
-	rowOrder uint8
-}
-
-// tableQueue holds one table's pending DMLs ordered by (CommitTs, rowOrder).
-type tableQueue struct {
-	tableID int64
-	entries []queuedDML
-	dropped int
-	// heapIndex records the index in readyHeap, or -1 when blocked behind pendingDDL.
-	heapIndex int
-}
-
-type tableHeap []*tableQueue
-
-func (h tableHeap) Len() int { return len(h) }
-
-func (h tableHeap) Less(i, j int) bool {
-	a, b := h[i], h[j]
-	if a.entries[0].commitTs != b.entries[0].commitTs {
-		return a.entries[0].commitTs < b.entries[0].commitTs
-	}
-
-	if a.entries[0].rowOrder != b.entries[0].rowOrder {
-		return a.entries[0].rowOrder < b.entries[0].rowOrder
-	}
-
-	return a.tableID < b.tableID
-}
-
-func (h tableHeap) Swap(i, j int) {
-	h[i], h[j] = h[j], h[i]
-	h[i].heapIndex = i
-	h[j].heapIndex = j
-}
-
-func (h *tableHeap) Push(x any) {
-	q := x.(*tableQueue)
-	q.heapIndex = len(*h)
-	*h = append(*h, q)
-}
-
-func (h *tableHeap) Pop() any {
-	old := *h
-	n := len(old)
-	q := old[n-1]
-	old[n-1] = nil
-	q.heapIndex = -1
-	*h = old[:n-1]
-	return q
-}
-
-func rowTypeOrder(rt common.RowType) uint8 {
-	switch rt {
-	case common.RowTypeDelete:
-		return 0
-	case common.RowTypeInsert:
-		return 2
-	default:
-		return 1
-	}
-}
-
-// dmlRowOrder orders same-table, same-CommitTs events when a split UPDATE
-// (emitted as separate DELETE and INSERT events) or same-transaction
-// DELETE/UPDATE/INSERT pair arrives out of order across partitions or storage
-// files. Mixed-row events or standalone UPDATE halves share order 1 and preserve
-// arrival order.
-func dmlRowOrder(dml *event.DMLEvent) uint8 {
-	if len(dml.RowTypes) == 0 {
-		return 1
-	}
-
-	first := dml.RowTypes[0]
-	for _, rt := range dml.RowTypes[1:] {
-		if rt != first {
-			return 1
-		}
-	}
-
-	return rowTypeOrder(first)
-}
-
-func entryBefore(a, b queuedDML) bool {
-	if a.commitTs != b.commitTs {
-		return a.commitTs < b.commitTs
-	}
-
-	return a.rowOrder < b.rowOrder
-}
-
-func insertDMLEntry(entries []queuedDML, item queuedDML) ([]queuedDML, bool) {
-	if len(entries) == 0 || !entryBefore(item, entries[len(entries)-1]) {
-		return append(entries, item), len(entries) == 0
-	}
-
-	index := sort.Search(len(entries), func(i int) bool {
-		return entryBefore(item, entries[i])
-	})
-
-	return slices.Insert(entries, index, item), index == 0
-}
-
-func newDDLBarrier(ddl *event.DDLEvent) ddlBarrier {
-	barrier := ddlBarrier{
-		event:    ddl,
-		commitTs: ddl.GetCommitTs(),
-	}
-	action := model.ActionType(ddl.Type)
-	if (ddl.BlockedTables != nil && ddl.BlockedTables.InfluenceType == event.InfluenceTypeAll) ||
-		action == model.ActionCreateView {
-		barrier.scope = ddlScopeAll
-		return barrier
-	}
-
-	if (ddl.BlockedTables != nil && ddl.BlockedTables.InfluenceType == event.InfluenceTypeDB) ||
-		action == model.ActionCreateSchema ||
-		action == model.ActionDropSchema ||
-		action == model.ActionModifySchemaCharsetAndCollate ||
-		action == model.ActionRecoverSchema {
-		if ddl.SchemaName != "" {
-			barrier.scope = ddlScopeDB
-			barrier.schema = ddl.SchemaName
-		} else {
-			barrier.scope = ddlScopeAll
-		}
-		return barrier
-	}
-
-	var tableIDs []int64
-	addID := func(id int64) {
-		if id != 0 && !slices.Contains(tableIDs, id) {
-			tableIDs = append(tableIDs, id)
-		}
-	}
-	if ddl.BlockedTables != nil {
-		for _, id := range ddl.BlockedTables.TableIDs {
-			addID(id)
-		}
-	}
-	if ddl.TableInfo != nil {
-		addID(ddl.TableInfo.TableName.TableID)
-	}
-	for _, info := range ddl.MultipleTableInfos {
-		if info != nil {
-			addID(info.TableName.TableID)
-		}
-	}
-
-	var tables []event.SchemaTableName
-	addTable := func(schema, table string) {
-		if table == "" {
-			return
-		}
-		target := event.SchemaTableName{SchemaName: schema, TableName: table}
-		if !slices.Contains(tables, target) {
-			tables = append(tables, target)
-		}
-	}
-	addTable(ddl.SchemaName, ddl.TableName)
-	addTable(ddl.ExtraSchemaName, ddl.ExtraTableName)
-	for _, name := range ddl.BlockedTableNames {
-		addTable(name.SchemaName, name.TableName)
-	}
-	if ddl.TableInfo != nil {
-		addTable(ddl.TableInfo.GetSchemaName(), ddl.TableInfo.GetTableName())
-	}
-	for _, info := range ddl.MultipleTableInfos {
-		if info != nil {
-			addTable(info.GetSchemaName(), info.GetTableName())
-		}
-	}
-
-	if len(tableIDs) == 0 && len(tables) == 0 {
-		if ddl.SchemaName != "" {
-			barrier.scope = ddlScopeDB
-			barrier.schema = ddl.SchemaName
-		} else {
-			barrier.scope = ddlScopeAll
-		}
-		return barrier
-	}
-
-	barrier.scope = ddlScopeTables
-	barrier.tableIDs = tableIDs
-	barrier.tables = tables
-	return barrier
-}
-
-func (b ddlBarrier) blocks(tableID int64, info *common.TableInfo) bool {
-	var schemaName, tableName string
-	if info != nil {
-		schemaName = info.GetSchemaName()
-		tableName = info.GetTableName()
-	}
-	return b.blocksTable(tableID, schemaName, tableName)
-}
-
-func (b ddlBarrier) blocksTable(tableID int64, schemaName, tableName string) bool {
-	switch b.scope {
-	case ddlScopeAll:
-		return true
-	case ddlScopeDB:
-		if schemaName == "" {
-			return true
-		}
-		return schemaName == b.schema
-	case ddlScopeTables:
-		if tableID != 0 && slices.Contains(b.tableIDs, tableID) {
-			return true
-		}
-		if tableName == "" {
-			return len(b.tableIDs) == 0
-		}
-		for _, target := range b.tables {
-			if (target.SchemaName == "" || schemaName == "" || schemaName == target.SchemaName) &&
-				tableName == target.TableName {
-				return true
-			}
-		}
-		return false
-	default:
-		return true
-	}
-}
-
 func (c *Conductor) rowBlockedByDDL(tableID int64, entry queuedDML) bool {
 	if len(c.pendingDDL) == 0 || c.pendingDDL[0].commitTs >= entry.commitTs {
 		return false
@@ -889,7 +525,7 @@ func (c *Conductor) rowBlockedByDDL(tableID int64, entry queuedDML) bool {
 }
 
 func (c *Conductor) recordTableSource(dml *event.DMLEvent, partition int32) {
-	if c.watermarkGate == WatermarkGateGlobal || c.pacer.partitionCount() == 0 || dml == nil || dml.PhysicalTableID == 0 {
+	if c.watermarkGate == WatermarkGateGlobal || c.pacer.partitionCount() == 0 || dml.PhysicalTableID == 0 {
 		return
 	}
 	var name tableNameKey
@@ -947,33 +583,36 @@ func (c *Conductor) deleteSchemaTableSources(schema string) {
 }
 
 func (c *Conductor) tableHasWaiting(info *common.TableInfo) bool {
-	if c.watermarkGate != WatermarkGateNone || c.waitingCount == 0 || info == nil {
+	if c.watermarkGate != WatermarkGateNone {
 		return false
 	}
-	return c.waitingTables[tableNameKey{schema: info.GetSchemaName(), table: info.GetTableName()}] > 0
+	return c.waiting.hasTable(info)
 }
 
 func (c *Conductor) rowBlocked(tableID int64, entry queuedDML) bool {
 	return c.rowBlockedByDDL(tableID, entry) || c.tableHasWaiting(entry.event.TableInfo)
 }
 
-func (c *Conductor) syncTable(q *tableQueue) {
-	if !c.rowBlocked(q.tableID, q.entries[0]) {
-		if q.heapIndex >= 0 {
-			heap.Fix(&c.readyHeap, q.heapIndex)
-			return
-		}
-		if len(c.parkedDML) != 0 {
-			delete(c.parkedDML, q.tableID)
-		}
-		heap.Push(&c.readyHeap, q)
-		return
-	}
-
+func (c *Conductor) parkQueue(q *tableQueue) {
 	if q.heapIndex >= 0 {
 		heap.Remove(&c.readyHeap, q.heapIndex)
 	}
 	c.parkedDML[q.tableID] = q
+}
+
+func (c *Conductor) syncTable(q *tableQueue) {
+	if c.rowBlocked(q.tableID, q.entries[0]) {
+		c.parkQueue(q)
+		return
+	}
+	if q.heapIndex >= 0 {
+		heap.Fix(&c.readyHeap, q.heapIndex)
+		return
+	}
+	if len(c.parkedDML) != 0 {
+		delete(c.parkedDML, q.tableID)
+	}
+	heap.Push(&c.readyHeap, q)
 }
 
 // queueDML records a decoded row until the writer can accept it.
@@ -1035,8 +674,7 @@ func (c *Conductor) queueDDL(ddlEvent *event.DDLEvent) {
 	}
 
 	for _, q := range blocked {
-		heap.Remove(&c.readyHeap, q.heapIndex)
-		c.parkedDML[q.tableID] = q
+		c.parkQueue(q)
 	}
 }
 
@@ -1069,52 +707,6 @@ func (c *Conductor) hasBlockedDMLThrough(ddl ddlBarrier) bool {
 		}
 	}
 	return false
-}
-
-func isIndependentCreateDDL(ddl *event.DDLEvent) bool {
-	switch model.ActionType(ddl.Type) {
-	case model.ActionCreateSchema:
-		return true
-	case model.ActionCreateTable:
-		return len(ddl.BlockedTableNames) == 0
-	default:
-		return false
-	}
-}
-
-func ddlMatchesSchema(b ddlBarrier, schema string) bool {
-	if b.event != nil && b.event.SchemaName != "" && b.event.SchemaName == schema {
-		return true
-	}
-	return slices.ContainsFunc(b.tables, func(t event.SchemaTableName) bool {
-		return t.SchemaName == "" || t.SchemaName == schema
-	})
-}
-
-func ddlBarriersConflict(earlier, later ddlBarrier) bool {
-	if earlier.scope == ddlScopeAll || later.scope == ddlScopeAll {
-		return true
-	}
-	if later.scope == ddlScopeDB {
-		if earlier.scope == ddlScopeDB {
-			return earlier.schema == later.schema
-		}
-		return ddlMatchesSchema(earlier, later.schema)
-	}
-	if earlier.scope == ddlScopeDB {
-		return ddlMatchesSchema(later, earlier.schema)
-	}
-	if slices.ContainsFunc(later.tableIDs, func(id int64) bool {
-		return slices.Contains(earlier.tableIDs, id)
-	}) {
-		return true
-	}
-	return slices.ContainsFunc(earlier.tables, func(ta event.SchemaTableName) bool {
-		return slices.ContainsFunc(later.tables, func(tb event.SchemaTableName) bool {
-			return (ta.SchemaName == "" || tb.SchemaName == "" || ta.SchemaName == tb.SchemaName) &&
-				ta.TableName == tb.TableName
-		})
-	})
 }
 
 // nextReady returns the index in pendingDDL of a ready DDL (or -1) and the next
@@ -1162,11 +754,7 @@ func (c *Conductor) popDMLEntry(q *tableQueue) queuedDML {
 	q.dropped++
 
 	if len(q.entries) == 0 {
-		if q.heapIndex >= 0 {
-			heap.Remove(&c.readyHeap, q.heapIndex)
-		} else {
-			delete(c.parkedDML, q.tableID)
-		}
+		heap.Remove(&c.readyHeap, q.heapIndex)
 		delete(c.pendingDML, q.tableID)
 		return entry
 	}
@@ -1278,8 +866,8 @@ func (c *Conductor) flush(ctx context.Context, w *writer.Writer) error {
 
 func (c *Conductor) effectiveWatermark() uint64 {
 	watermark := c.pacer.watermark()
-	if c.minWaitingTs != 0 {
-		return min(watermark, c.minWaitingTs-1)
+	if c.waiting.minTs != 0 {
+		return min(watermark, c.waiting.minTs-1)
 	}
 
 	return watermark
@@ -1295,13 +883,6 @@ func (c *Conductor) releaseSchemas() {
 func (c *Conductor) advanceWatermark(ts uint64, partition int32) {
 	c.pacer.advance(partition, ts)
 	c.releaseSchemas()
-}
-
-func dmlMemoryBytes(item *event.DMLEvent) int64 {
-	if item.Rows == nil {
-		return dmlEventOverheadBytes
-	}
-	return dmlEventOverheadBytes + item.Rows.MemoryUsage()
 }
 
 func (c *Conductor) minBlockingDDLTs(tableID int64, name tableNameKey) uint64 {
@@ -1342,10 +923,11 @@ func (c *Conductor) advanceTableWriter(w *writer.Writer, tableID int64, src tabl
 		return
 	}
 	tableWM := c.pacer.partitionWatermark(src.partition)
+	if c.waiting.minTs != 0 {
+		tableWM = min(tableWM, c.waiting.minTs-1)
+	}
 	if c.watermarkGate == WatermarkGatePartitionZero {
 		tableWM = min(tableWM, c.ddlSourceWatermark())
-	} else if c.minWaitingTs != 0 {
-		tableWM = min(tableWM, c.minWaitingTs-1)
 	}
 	var tablePending uint64
 	if q := c.pendingDML[tableID]; q != nil && len(q.entries) > 0 {
@@ -1368,206 +950,10 @@ func (c *Conductor) confirmCheckpoint(checkpoint uint64) uint64 {
 	return min(checkpoint, ts-1)
 }
 
-// observeCheckpoint publishes a durable checkpoint and wakes the confirm loop.
-func (c *Conductor) observeCheckpoint(checkpoint uint64) {
-	c.positionsMu.Lock()
-	if c.checkpoint == checkpoint {
-		c.positionsMu.Unlock()
-		return
-	}
-	c.checkpoint = checkpoint
-	c.positionsMu.Unlock()
-
-	notifyConfirmation(c.confirmable)
-}
-
-type readyAck struct {
-	partition int32
-	count     int
-	ack       func(context.Context) error
-}
-
-func (c *Conductor) confirm(ctx context.Context) error {
-	for {
-		select {
-		case <-ctx.Done():
-			return context.Cause(ctx)
-		case <-c.confirmable:
-			c.positionsMu.Lock()
-			checkpoint := c.checkpoint
-			c.positionsMu.Unlock()
-			if checkpoint == 0 {
-				continue
-			}
-
-			c.ackPositions(ctx, checkpoint)
-		}
-	}
-}
-
-// ackPositions acknowledges the checkpoint-covered prefix of every partition.
-// Superseded prefix entries are dropped immediately, while the final covered
-// position remains queued until subsequent watermark progress or incoming
-// positions re-trigger confirmation if acknowledgement fails before shutdown.
-func (c *Conductor) ackPositions(ctx context.Context, checkpoint uint64) {
-	c.positionsMu.Lock()
-	var ready []readyAck
-	for partition, pending := range c.positions {
-		count := sort.Search(len(pending), func(i int) bool {
-			return pending[i].through > checkpoint
-		})
-		if count > 0 {
-			ready = append(ready, readyAck{
-				partition: partition,
-				count:     count,
-				ack:       pending[count-1].ack,
-			})
-		}
-	}
-	c.positionsMu.Unlock()
-
-	for _, item := range ready {
-		if err := item.ack(ctx); err != nil {
-			if ctx.Err() == nil {
-				log.Warn("consumer input confirmation failed", zap.Error(err))
-				c.dropPositions(item.partition, item.count-1)
-			}
-			continue
-		}
-
-		c.dropPositions(item.partition, item.count)
-	}
-}
-
-func (c *Conductor) dropPositions(partition int32, count int) {
-	c.positionsMu.Lock()
-	defer c.positionsMu.Unlock()
-
-	pending := c.positions[partition]
-	if count <= 0 || len(pending) == 0 {
-		return
-	}
-
-	pending = slices.Delete(pending, 0, min(count, len(pending)))
-	if len(pending) == 0 && cap(pending) > 1024 {
-		c.positions[partition] = nil
-		return
-	}
-	if cap(pending) > 1024 && len(pending)*4 < cap(pending) {
-		pending = slices.Clone(pending)
-	}
-	c.positions[partition] = pending
-}
-
 func earliest(current, ts uint64) uint64 {
 	if current == 0 || ts < current {
 		return ts
 	}
 
 	return current
-}
-
-func setDDLTableNames(ddl *event.DDLEvent) {
-	// Decoder table IDs describe metadata already observed, not the complete
-	// scope of rename, exchange, or CREATE TABLE LIKE. Extract their logical names.
-	switch model.ActionType(ddl.Type) {
-	case model.ActionRenameTable, model.ActionRenameTables, model.ActionExchangeTablePartition, model.ActionCreateTable, model.ActionDropTable:
-		stmt, err := parser.New().ParseOneStmt(ddl.Query, "", "")
-		if err != nil {
-			log.Panic("consumer DDL query parsing failed", zap.String("query", ddl.Query), zap.Error(err))
-		}
-
-		switch stmt := stmt.(type) {
-		case *ast.CreateTableStmt:
-			// CREATE fences its new table and, for LIKE or FOREIGN KEY, the referenced tables.
-			ddl.BlockedTables = &event.InfluencedTables{InfluenceType: event.InfluenceTypeNormal}
-			var refs []*ast.TableName
-			if stmt.ReferTable != nil {
-				refs = append(refs, stmt.ReferTable)
-			}
-			for _, constraint := range stmt.Constraints {
-				if constraint.Tp == ast.ConstraintForeignKey && constraint.Refer != nil && constraint.Refer.Table != nil {
-					refs = append(refs, constraint.Refer.Table)
-				}
-			}
-			for _, col := range stmt.Cols {
-				for _, opt := range col.Options {
-					if opt.Tp == ast.ColumnOptionReference && opt.Refer != nil && opt.Refer.Table != nil {
-						refs = append(refs, opt.Refer.Table)
-					}
-				}
-			}
-			if len(refs) != 0 {
-				ddl.BlockedTableNames = appendDDLTableNames(ddl.BlockedTableNames, ddl.SchemaName, stmt.Table)
-				ddl.BlockedTableNames = appendDDLTableNames(ddl.BlockedTableNames, ddl.SchemaName, refs...)
-			}
-		case *ast.DropTableStmt:
-			ddl.BlockedTableNames = appendDDLTableNames(ddl.BlockedTableNames, ddl.SchemaName, stmt.Tables...)
-		case *ast.RenameTableStmt:
-			for _, pair := range stmt.TableToTables {
-				ddl.BlockedTableNames = appendDDLTableNames(ddl.BlockedTableNames, ddl.SchemaName, pair.OldTable, pair.NewTable)
-			}
-		case *ast.AlterTableStmt:
-			ddl.BlockedTableNames = appendDDLTableNames(ddl.BlockedTableNames, ddl.SchemaName, stmt.Table)
-			for _, spec := range stmt.Specs {
-				if spec.Tp == ast.AlterTableExchangePartition || spec.Tp == ast.AlterTableRenameTable {
-					ddl.BlockedTableNames = appendDDLTableNames(ddl.BlockedTableNames, ddl.SchemaName, spec.NewTable)
-				}
-			}
-		}
-	}
-}
-
-func ddlProcessedTables(ddlEvent *event.DDLEvent) []event.SchemaTableName {
-	var tables []event.SchemaTableName
-	add := func(schema, table string) {
-		if schema == "" && table == "" {
-			return
-		}
-
-		entry := event.SchemaTableName{SchemaName: schema, TableName: table}
-		if !slices.Contains(tables, entry) {
-			tables = append(tables, entry)
-		}
-	}
-	add(ddlEvent.SchemaName, ddlEvent.TableName)
-	add(ddlEvent.ExtraSchemaName, ddlEvent.ExtraTableName)
-
-	// CREATE TABLE ... LIKE ... only fences the referenced table at the DDL
-	// barrier; it does not bump the source table's Storage TableVersion.
-	if model.ActionType(ddlEvent.Type) != model.ActionCreateTable {
-		for _, name := range ddlEvent.BlockedTableNames {
-			add(name.SchemaName, name.TableName)
-		}
-	}
-
-	for _, info := range ddlEvent.MultipleTableInfos {
-		if info != nil {
-			add(info.GetSchemaName(), info.GetTableName())
-		}
-	}
-
-	return tables
-}
-
-func appendDDLTableNames(names []event.SchemaTableName, defaultSchema string, tables ...*ast.TableName) []event.SchemaTableName {
-	for _, table := range tables {
-		if table == nil {
-			continue
-		}
-
-		names = append(names, event.SchemaTableName{
-			SchemaName: cmp.Or(table.Schema.O, defaultSchema),
-			TableName:  table.Name.O,
-		})
-	}
-
-	return names
-}
-
-func notifyConfirmation(ch chan<- struct{}) {
-	select {
-	case ch <- struct{}{}:
-	default:
-	}
 }

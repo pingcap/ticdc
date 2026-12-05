@@ -86,8 +86,6 @@ func (d *preparedDMLs) RowsAffected() int64 {
 	return count
 }
 
-const maxRetainedPreparedDMLCap = 1024
-
 var dmlsPool = sync.Pool{
 	New: func() interface{} {
 		return &preparedDMLs{
@@ -98,24 +96,8 @@ var dmlsPool = sync.Pool{
 	},
 }
 
-func putPreparedDMLs(d *preparedDMLs) {
-	if d == nil {
-		return
-	}
-	if cap(d.sqls) > maxRetainedPreparedDMLCap ||
-		cap(d.values) > maxRetainedPreparedDMLCap ||
-		cap(d.rowTypes) > maxRetainedPreparedDMLCap ||
-		cap(d.tsPairs) > maxRetainedPreparedDMLCap {
-		return
-	}
-	d.reset()
-	dmlsPool.Put(d)
-}
-
 func (d *preparedDMLs) reset() {
-	clear(d.sqls)
 	d.sqls = d.sqls[:0]
-	clear(d.values)
 	d.values = d.values[:0]
 	d.rowTypes = d.rowTypes[:0]
 	d.tsPairs = d.tsPairs[:0]

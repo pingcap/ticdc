@@ -328,7 +328,7 @@ func TestConductorPositionsNonMonotonicIdleAndBoundedMemory(t *testing.T) {
 			Events:  []event.Event{e},
 			Payload: payload,
 		})
-		c.recordPosition(marker, payload)
+		c.confirm.record(marker, payload)
 	}
 
 	dmlHigh := &event.DMLEvent{CommitTs: 500, PhysicalTableID: 1}
@@ -363,7 +363,7 @@ func TestConductorPositionsNonMonotonicIdleAndBoundedMemory(t *testing.T) {
 	})
 
 	confirm := func(checkpoint uint64) {
-		c.ackPositions(t.Context(), checkpoint)
+		c.confirm.ackPositions(t.Context(), checkpoint)
 	}
 
 	// At checkpoint 200, Partition 0 must NOT skip past through=500 to ack offset 2.
@@ -375,7 +375,7 @@ func TestConductorPositionsNonMonotonicIdleAndBoundedMemory(t *testing.T) {
 	// At checkpoint 500, Partition 0 acks offset 2 and clears its slice.
 	confirm(500)
 	require.Equal(t, int64(2), acked0.Load())
-	require.Empty(t, c.positions[0])
+	require.Empty(t, c.confirm.positions[0])
 
 	// Repeated enqueue + partial confirm keeps slice capacity bounded.
 	for i := uint64(1); i <= 2000; i++ {
@@ -387,11 +387,11 @@ func TestConductorPositionsNonMonotonicIdleAndBoundedMemory(t *testing.T) {
 		})
 		if i%10 == 0 {
 			confirm(1000 + i - 1)
-			require.Less(t, cap(c.positions[0]), 256)
+			require.Less(t, cap(c.confirm.positions[0]), 256)
 		}
 	}
 	confirm(5000)
-	require.Empty(t, c.positions[0])
+	require.Empty(t, c.confirm.positions[0])
 
 	// Consecutive positions sharing through coalesce unless tail is already covered by checkpoint.
 	var coalesced int
@@ -409,9 +409,9 @@ func TestConductorPositionsNonMonotonicIdleAndBoundedMemory(t *testing.T) {
 			return nil
 		},
 	})
-	require.Len(t, c.positions[1], 1)
+	require.Len(t, c.confirm.positions[1], 1)
 
-	c.observeCheckpoint(200)
+	c.confirm.observeCheckpoint(200)
 	acceptAndRecord(&event.DMLEvent{CommitTs: 200, PhysicalTableID: 1}, &source.Payload{
 		Partition: 1,
 		Ack: func(context.Context) error {
@@ -419,7 +419,7 @@ func TestConductorPositionsNonMonotonicIdleAndBoundedMemory(t *testing.T) {
 			return nil
 		},
 	})
-	require.Len(t, c.positions[1], 2)
+	require.Len(t, c.confirm.positions[1], 2)
 	confirm(200)
 	require.Equal(t, 3, coalesced)
 }
@@ -557,8 +557,8 @@ func TestConductorEffectiveWatermarkPendingDecode(t *testing.T) {
 	// Pending Simple DML at CommitTs=200 must cap effectiveW at 199 even when W=300.
 	require.Equal(t, uint64(200), h.acceptPayloads(t, &source.Payload{Partition: 0, Offset: 1, Value: dmlVal}))
 
-	require.Equal(t, 1, c.waitingCount)
-	require.Equal(t, uint64(200), c.minWaitingTs)
+	require.Equal(t, 1, c.waiting.count)
+	require.Equal(t, uint64(200), c.waiting.minTs)
 
 	c.accept(&decode.Future{
 		Payload: &source.Payload{Partition: 0, Offset: 2},
@@ -581,8 +581,8 @@ func TestConductorEffectiveWatermarkPendingDecode(t *testing.T) {
 
 	// Bootstrap wakes waiting DML in conductor, freeing effectiveW and checkpoint to 300.
 	h.acceptPayloads(t, &source.Payload{Partition: 1, Offset: 2, Value: bootMsg.Value})
-	require.Zero(t, c.waitingCount)
-	require.Zero(t, c.minWaitingTs)
+	require.Zero(t, c.waiting.count)
+	require.Zero(t, c.waiting.minTs)
 	q := c.pendingDML[t1Info.TableName.TableID]
 	require.NotNil(t, q)
 	require.Len(t, q.entries, 2)
@@ -862,19 +862,19 @@ func TestConductorSimpleCrossPartitionWakeupAndPrePostSchema(t *testing.T) {
 		c.accept(f)
 	}
 	require.NoError(t, <-addErr)
-	require.Equal(t, t1PreCount+1+t2Count, c.waitingCount)
-	require.Equal(t, uint64(180), c.minWaitingTs)
+	require.Equal(t, t1PreCount+1+t2Count, c.waiting.count)
+	require.Equal(t, uint64(180), c.waiting.minTs)
 
 	// Out-of-order Bootstrap(t2) wakes only t2 waiters while t1 stays parked at minWaitingTs=180.
 	h.acceptPayloads(t, &source.Payload{Partition: 3, Offset: 1, Value: t2BootMsg.Value})
-	require.Equal(t, t1PreCount+1, c.waitingCount)
-	require.Equal(t, uint64(180), c.minWaitingTs)
+	require.Equal(t, t1PreCount+1, c.waiting.count)
+	require.Equal(t, uint64(180), c.waiting.minTs)
 
 	// ALTER wakes both PreTableSchema (t1@180) and post-DDL (t1@210) waiters with original partition/offset.
 	h.acceptPayloads(t, &source.Payload{Partition: 3, Offset: 2, Value: alterMsg.Value})
-	require.Empty(t, c.waiting)
-	require.Zero(t, c.waitingCount)
-	require.Zero(t, c.minWaitingTs)
+	require.Empty(t, c.waiting.items)
+	require.Zero(t, c.waiting.count)
+	require.Zero(t, c.waiting.minTs)
 
 	mu.Lock()
 	require.Equal(t, [2]int64{0, 10 + t1PreCount - 1}, checks[180])
@@ -901,8 +901,8 @@ func TestConductorDDLWakesAllMultipleTableInfos(t *testing.T) {
 	c := h.c
 	dmlVal := encodeSimpleRow(t, h.enc, d3DML, 310)
 	h.acceptPayloads(t, &source.Payload{Partition: 0, Offset: 1, Value: dmlVal})
-	require.Equal(t, 1, c.waitingCount)
-	require.Equal(t, uint64(310), c.minWaitingTs)
+	require.Equal(t, 1, c.waiting.count)
+	require.Equal(t, uint64(310), c.waiting.minTs)
 
 	// DDL carries three tables; the 3rd table in MultipleTableInfos must still wake t3's waiting DML.
 	c.acceptEvent(&event.DDLEvent{
@@ -914,9 +914,9 @@ func TestConductorDDLWakesAllMultipleTableInfos(t *testing.T) {
 		MultipleTableInfos: []*common.TableInfo{d1Info, d2Info, d3Info},
 	}, &source.Payload{Partition: 0, Offset: 2})
 
-	require.Empty(t, c.waiting)
-	require.Zero(t, c.waitingCount)
-	require.Zero(t, c.minWaitingTs)
+	require.Empty(t, c.waiting.items)
+	require.Zero(t, c.waiting.count)
+	require.Zero(t, c.waiting.minTs)
 	c.advanceWatermark(400, 0)
 	require.Equal(t, uint64(400), c.effectiveWatermark())
 }
@@ -991,14 +991,14 @@ func TestConductorPacingSteadyStateAndThresholdHysteresis(t *testing.T) {
 	// Below pausePendingBytes: even with watermark skew (including minWatermark == 0), no stream is paused.
 	c.advanceWatermark(100, 0)
 	c.bufferedBytes = pausePendingBytes - 1
-	c.pacer.sync(c.bufferedBytes, c.maxWaitingTs, 0)
+	c.pacer.sync(c.bufferedBytes, c.waiting.maxTs, 0)
 	require.False(t, c.pacer.throttling)
 	require.Zero(t, c.pacer.pausedCount())
 
 	// At pausePendingBytes: only lowest-ID min stream (stream 1 at 0) stays active;
 	// ahead stream 0 and tied stream 2 both pause.
 	c.bufferedBytes = pausePendingBytes
-	c.pacer.sync(c.bufferedBytes, c.maxWaitingTs, 0)
+	c.pacer.sync(c.bufferedBytes, c.waiting.maxTs, 0)
 	require.True(t, c.pacer.throttling)
 	require.True(t, c.pacer.paused[0])
 	require.False(t, c.pacer.paused[1])
@@ -1007,14 +1007,14 @@ func TestConductorPacingSteadyStateAndThresholdHysteresis(t *testing.T) {
 
 	// Between c.pacer.resumeBytes and pausePendingBytes: hysteresis keeps throttling active.
 	c.bufferedBytes = c.pacer.resumeBytes + 1
-	c.pacer.sync(c.bufferedBytes, c.maxWaitingTs, 0)
+	c.pacer.sync(c.bufferedBytes, c.waiting.maxTs, 0)
 	require.True(t, c.pacer.throttling)
 	require.True(t, c.pacer.paused[0])
 	require.True(t, c.pacer.paused[2])
 
 	// At c.pacer.resumeBytes: throttling clears and paused streams resume.
 	c.bufferedBytes = c.pacer.resumeBytes
-	c.pacer.sync(c.bufferedBytes, c.maxWaitingTs, 0)
+	c.pacer.sync(c.bufferedBytes, c.waiting.maxTs, 0)
 	require.False(t, c.pacer.throttling)
 	require.False(t, c.pacer.paused[0])
 	require.False(t, c.pacer.paused[2])
@@ -1045,19 +1045,19 @@ func TestConductorPacingResumesWhenMinWatermarkCatchesUp(t *testing.T) {
 	c.advanceWatermark(100, 1)
 	c.advanceWatermark(200, 0)
 	c.bufferedBytes = pausePendingBytes
-	c.pacer.sync(c.bufferedBytes, c.maxWaitingTs, 0)
+	c.pacer.sync(c.bufferedBytes, c.waiting.maxTs, 0)
 	require.True(t, c.pacer.paused[0])
 
 	// While still throttling, stream 1 catches up to 200 -> hands off to lowest-ID tied stream 0.
 	c.advanceWatermark(200, 1)
-	c.pacer.sync(c.bufferedBytes, c.maxWaitingTs, 0)
+	c.pacer.sync(c.bufferedBytes, c.waiting.maxTs, 0)
 	require.False(t, c.pacer.paused[0])
 	require.True(t, c.pacer.paused[1])
 	require.Equal(t, 1, c.pacer.pausedCount())
 
 	// Stream 0 advances to 300 while still throttling -> stream 1 becomes sole min and resumes.
 	c.advanceWatermark(300, 0)
-	c.pacer.sync(c.bufferedBytes, c.maxWaitingTs, 0)
+	c.pacer.sync(c.bufferedBytes, c.waiting.maxTs, 0)
 	require.True(t, c.pacer.paused[0])
 	require.False(t, c.pacer.paused[1])
 	require.Equal(t, 1, c.pacer.pausedCount())
@@ -1066,7 +1066,7 @@ func TestConductorPacingResumesWhenMinWatermarkCatchesUp(t *testing.T) {
 	c.bufferedBytes = initialBytes
 	require.NoError(t, c.flush(t.Context(), w))
 	require.Zero(t, c.bufferedBytes)
-	c.pacer.sync(c.bufferedBytes, c.maxWaitingTs, 0)
+	c.pacer.sync(c.bufferedBytes, c.waiting.maxTs, 0)
 	require.Zero(t, c.pacer.pausedCount())
 }
 
@@ -1082,7 +1082,7 @@ func TestConductorPacingResumesBehindMaxWaitingTs(t *testing.T) {
 	c.advanceWatermark(300, 1)
 	c.advanceWatermark(400, 0)
 	c.bufferedBytes = pausePendingBytes
-	c.pacer.sync(c.bufferedBytes, c.maxWaitingTs, 0)
+	c.pacer.sync(c.bufferedBytes, c.waiting.maxTs, 0)
 	require.True(t, c.pacer.paused[0])
 	require.True(t, c.pacer.paused[1])
 	require.True(t, c.pacer.paused[2])
@@ -1094,9 +1094,9 @@ func TestConductorPacingResumesBehindMaxWaitingTs(t *testing.T) {
 		{Schema: "test", Table: "t2", SchemaVersion: 200, CommitTs: 200, Bytes: 512},
 		{Schema: "test", Table: "t3", SchemaVersion: 300, CommitTs: 300, Bytes: 512},
 	}, &source.Payload{Partition: 2, Offset: 1})
-	require.Equal(t, uint64(200), c.minWaitingTs)
-	require.Equal(t, uint64(300), c.maxWaitingTs)
-	c.pacer.sync(c.bufferedBytes, c.maxWaitingTs, 0)
+	require.Equal(t, uint64(200), c.waiting.minTs)
+	require.Equal(t, uint64(300), c.waiting.maxTs)
+	c.pacer.sync(c.bufferedBytes, c.waiting.maxTs, 0)
 	require.True(t, c.pacer.paused[0])
 	require.False(t, c.pacer.paused[1])
 	require.False(t, c.pacer.paused[2])
@@ -1279,7 +1279,7 @@ func TestConductorSimpleWaitingDoesNotDropEarlierBufferedRows(t *testing.T) {
 
 	// Park schema v350 pending row t1@360, moving t1 off readyHeap.
 	h.acceptPayloads(t, &source.Payload{Partition: 1, Offset: 1, Value: val360})
-	require.Equal(t, uint64(360), c.minWaitingTs)
+	require.Equal(t, uint64(360), c.waiting.minTs)
 	require.Negative(t, c.pendingDML[1].heapIndex)
 
 	// Advance watermarks to 340 while t1@100 and t1@300 sit off-heap: checkpoint must stay < 100.
