@@ -123,11 +123,11 @@ func TestMultiStmtExecuteBufferReuseAndSinglePassSQL(t *testing.T) {
 	db, mock := newTestMockDB(t)
 	defer db.Close()
 
-	conn, err := db.Conn(context.Background())
+	conn, err := db.Conn(t.Context())
 	require.NoError(t, err)
 	defer conn.Close()
 
-	writer := &Writer{ctx: context.Background(), cfg: New()}
+	writer := &Writer{ctx: t.Context(), cfg: New()}
 	sentinelErr := errors.New("sentinel exec stop")
 
 	mock.ExpectExec("BEGIN;INSERT INTO t VALUES (?,?);UPDATE t SET v = ? WHERE id = ?;COMMIT;").

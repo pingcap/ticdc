@@ -16,6 +16,7 @@ package main
 
 import (
 	"math"
+	"net/url"
 	"testing"
 
 	"github.com/pingcap/ticdc/cmd/consumer/conductor"
@@ -32,6 +33,10 @@ func TestWatermarkGateMode(t *testing.T) {
 		cfg.Sink.DispatchRules = rules
 		return cfg
 	}
+	legacyCfg := withRules(&config.DispatchRule{Matcher: []string{"*.*"}, DispatcherRule: "ts"})
+	avroURI, err := url.Parse("kafka://127.0.0.1:9092/test?protocol=avro")
+	require.NoError(t, err)
+	require.NoError(t, legacyCfg.ValidateAndAdjust(avroURI))
 	withSplitStorage := func(enabled bool) *config.ReplicaConfig {
 		cfg := config.GetDefaultReplicaConfig()
 		cfg.Scheduler.EnableTableAcrossNodes = new(enabled)
@@ -134,7 +139,7 @@ func TestWatermarkGateMode(t *testing.T) {
 			sourceType: source.KindKafka,
 			partitions: 4,
 			protocol:   config.ProtocolAvro,
-			cfg:        withRules(&config.DispatchRule{Matcher: []string{"*.*"}, DispatcherRule: "ts"}),
+			cfg:        legacyCfg,
 			want:       conductor.WatermarkGateGlobal,
 		},
 		{

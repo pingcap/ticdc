@@ -836,23 +836,30 @@ func newDDLBarrier(ddl *event.DDLEvent) ddlBarrier {
 }
 
 func (b ddlBarrier) blocks(tableID int64, info *common.TableInfo) bool {
+	var schemaName, tableName string
+	if info != nil {
+		schemaName = info.GetSchemaName()
+		tableName = info.GetTableName()
+	}
+	return b.blocksTable(tableID, schemaName, tableName)
+}
+
+func (b ddlBarrier) blocksTable(tableID int64, schemaName, tableName string) bool {
 	switch b.scope {
 	case ddlScopeAll:
 		return true
 	case ddlScopeDB:
-		if info == nil || info.GetSchemaName() == "" {
+		if schemaName == "" {
 			return true
 		}
-		return info.GetSchemaName() == b.schema
+		return schemaName == b.schema
 	case ddlScopeTables:
 		if tableID != 0 && slices.Contains(b.tableIDs, tableID) {
 			return true
 		}
-		if info == nil || info.GetTableName() == "" {
+		if tableName == "" {
 			return len(b.tableIDs) == 0
 		}
-		schemaName := info.GetSchemaName()
-		tableName := info.GetTableName()
 		for _, target := range b.tables {
 			if (target.SchemaName == "" || schemaName == "" || schemaName == target.SchemaName) &&
 				tableName == target.TableName {
@@ -1296,24 +1303,8 @@ func dmlMemoryBytes(item *event.DMLEvent) int64 {
 
 func (c *Conductor) minBlockingDDLTs(tableID int64, name tableNameKey) uint64 {
 	for _, ddl := range c.pendingDDL {
-		switch ddl.scope {
-		case ddlScopeAll:
+		if ddl.blocksTable(tableID, name.schema, name.table) {
 			return ddl.commitTs
-		case ddlScopeDB:
-			if name.schema != "" && ddl.schema == name.schema {
-				return ddl.commitTs
-			}
-		case ddlScopeTables:
-			if tableID != 0 && slices.Contains(ddl.tableIDs, tableID) {
-				return ddl.commitTs
-			}
-			if name.table != "" {
-				for _, t := range ddl.tables {
-					if t.TableName == name.table && (t.SchemaName == "" || t.SchemaName == name.schema) {
-						return ddl.commitTs
-					}
-				}
-			}
 		}
 	}
 	return 0

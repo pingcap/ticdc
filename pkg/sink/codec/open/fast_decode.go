@@ -41,12 +41,12 @@ const (
 )
 
 type fastCol struct {
-	colType   byte
-	flag      uint64
-	kind      fastValKind
-	hasEscape bool
 	raw       []byte // unquoted content for valString (without surrounding quotes) or number bytes
 	rawToken  []byte // original JSON token including surrounding quotes
+	flag      uint64
+	colType   byte
+	kind      fastValKind
+	hasEscape bool
 }
 
 var (
@@ -225,8 +225,7 @@ func BatchHasDDL(key []byte) bool {
 		msgKey := key[pos : pos+int(kLen)]
 		pos += int(kLen)
 		var mk messageKey
-		var ptn int64
-		if !tryDecodeMessageKey(msgKey, &mk, &ptn, nil, nil, false) ||
+		if !tryDecodeMessageKey(msgKey, &mk, nil, nil, nil, false) ||
 			(mk.Type != common.MessageTypeRow && mk.Type != common.MessageTypeResolved) {
 			return true
 		}
@@ -272,11 +271,13 @@ func tryDecodeMessageKey(b []byte, dst *messageKey, ptnBuf *int64, lastSchema, l
 			if !nOK {
 				return false
 			}
-			v, uOK := parseUint64Bytes(num)
-			if !uOK {
-				return false
+			if needStrings {
+				v, uOK := parseUint64Bytes(num)
+				if !uOK {
+					return false
+				}
+				dst.Ts = v
 			}
-			dst.Ts = v
 			i = nNext
 		case "scm":
 			s, sNext, sOK := parseKeyString(b, i)
@@ -297,23 +298,35 @@ func tryDecodeMessageKey(b []byte, dst *messageKey, ptnBuf *int64, lastSchema, l
 			}
 			i = sNext
 		case "rid":
-			v, nNext, iOK := parseKeyInt(b, i)
-			if !iOK {
+			num, nNext, nOK := parseJSONNumber(b, i)
+			if !nOK {
 				return false
 			}
-			dst.RowID = v
+			if needStrings {
+				v, iOK := parseInt64Bytes(num)
+				if !iOK {
+					return false
+				}
+				dst.RowID = v
+			}
 			i = nNext
 		case "ptn":
 			if nextNull, nullOK := consumeJSONNull(b, i); nullOK {
 				dst.Partition = nil
 				i = nextNull
 			} else {
-				v, nNext, iOK := parseKeyInt(b, i)
-				if !iOK {
+				num, nNext, nOK := parseJSONNumber(b, i)
+				if !nOK {
 					return false
 				}
-				*ptnBuf = v
-				dst.Partition = ptnBuf
+				if needStrings {
+					v, iOK := parseInt64Bytes(num)
+					if !iOK {
+						return false
+					}
+					*ptnBuf = v
+					dst.Partition = ptnBuf
+				}
 				i = nNext
 			}
 		case "t":
@@ -693,7 +706,6 @@ func parseColObject(b []byte, i int, fc *fastCol) (int, bool) {
 				}
 				fc.kind = valNumber
 				fc.raw = num
-				fc.rawToken = num
 				i = nNext
 			}
 		default:
@@ -733,14 +745,20 @@ func (f *fastRowDecoder) appendFastCol(idx int, fc *fastCol, ft types.FieldType,
 			chk.AppendBytes(idx, fc.raw)
 			return true
 		}
-		var s string
 		if !fc.hasEscape {
-			s = unsafeBytesToString(fc.raw)
-		} else if err := json.Unmarshal(fc.rawToken, &s); err != nil {
+			unquoted, err := strconv.Unquote(`"` + unsafeBytesToString(fc.raw) + `"`)
+			if err != nil {
+				return false
+			}
+			chk.AppendString(idx, unquoted)
+			return true
+		}
+		var s string
+		if err := json.Unmarshal(fc.rawToken, &s); err != nil {
 			return false
 		}
 		if isBinary(fc.flag) {
-			unquoted, err := strconv.Unquote("\"" + s + "\"")
+			unquoted, err := strconv.Unquote(`"` + s + `"`)
 			if err != nil {
 				return false
 			}
@@ -762,7 +780,7 @@ func (f *fastRowDecoder) appendFastCol(idx int, fc *fastCol, ft types.FieldType,
 		return true
 
 	case mysql.TypeFloat, mysql.TypeDouble:
-		if fc.kind != valNumber || bytes.HasPrefix(fc.raw, []byte{'0', 'x'}) {
+		if fc.kind != valNumber {
 			return false
 		}
 		v, err := strconv.ParseFloat(unsafeBytesToString(fc.raw), 64)
@@ -861,10 +879,16 @@ func (f *fastRowDecoder) appendFastCol(idx int, fc *fastCol, ft types.FieldType,
 		if fc.kind != valString {
 			return false
 		}
-		var s string
 		if !fc.hasEscape {
-			s = unsafeBytesToString(fc.raw)
-		} else if err := json.Unmarshal(fc.rawToken, &s); err != nil {
+			bj, err := tiTypes.ParseBinaryJSONFromString(unsafeBytesToString(fc.raw))
+			if err != nil {
+				return false
+			}
+			chk.AppendJSON(idx, bj)
+			return true
+		}
+		var s string
+		if err := json.Unmarshal(fc.rawToken, &s); err != nil {
 			return false
 		}
 		bj, err := tiTypes.ParseBinaryJSONFromString(s)

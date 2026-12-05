@@ -86,7 +86,6 @@ func BenchmarkPrepareDMLsSafeMode(b *testing.B) {
 		},
 	})
 
-	const batchRows = 64
 	events := make([]*commonEvent.DMLEvent, 0, 4)
 	for evIdx := range 4 {
 		chk := chunk.NewChunkWithCapacity(tableInfo.GetFieldSlice(), 32)
@@ -119,7 +118,6 @@ func BenchmarkPrepareDMLsSafeMode(b *testing.B) {
 		events = append(events, dml)
 	}
 	require.Equal(b, 4, len(events))
-	_ = batchRows
 
 	cfg := New()
 	cfg.SafeMode = true
@@ -134,6 +132,6 @@ func BenchmarkPrepareDMLsSafeMode(b *testing.B) {
 		if err != nil {
 			b.Fatal(err)
 		}
-		dmlsPool.Put(dmls)
+		putPreparedDMLs(dmls)
 	}
 }

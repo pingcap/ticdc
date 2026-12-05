@@ -405,7 +405,13 @@ func (w *Writer) generateBatchSQLInUnSafeMode(events []*commonEvent.DMLEvent) ([
 			zap.Error(err),
 			zap.Any("events", events))
 	}
-	return w.batchSingleTxnDmls(finalRowLists, tableInfo, false)
+	rowVals := make([]commonEvent.RowChange, 0, len(finalRowLists))
+	for _, r := range finalRowLists {
+		if r != nil {
+			rowVals = append(rowVals, *r)
+		}
+	}
+	return w.batchSingleTxnRowChanges(rowVals, tableInfo, false)
 }
 
 const (
@@ -428,7 +434,7 @@ type tableInsertMeta struct {
 }
 
 // generateBatchSQLInSafeMode rewrites rows into delete/insert pairs to ensure REPLACE semantics.
-func (w *Writer) generateBatchSQLInSafeMode(events []*commonEvent.DMLEvent) ([]string, [][]interface{}, []common.RowType) {
+func (w *Writer) generateBatchSQLInSafeMode(events []*commonEvent.DMLEvent) ([]string, [][]any, []common.RowType) {
 	tableInfo := events[0].TableInfo
 
 	if w.safeModeIndex == nil {
@@ -437,8 +443,13 @@ func (w *Writer) generateBatchSQLInSafeMode(events []*commonEvent.DMLEvent) ([]s
 	entries := w.safeModeEntries[:0]
 	arena := w.safeModeKeyArena[:0]
 	defer func() {
+		oversized := len(entries) > maxRetainedSafeModeEntries
 		clear(entries)
-		clear(w.safeModeIndex)
+		if oversized {
+			w.safeModeIndex = nil
+		} else {
+			clear(w.safeModeIndex)
+		}
 		if cap(entries) <= maxRetainedSafeModeEntries {
 			w.safeModeEntries = entries[:0]
 		} else {
@@ -452,7 +463,7 @@ func (w *Writer) generateBatchSQLInSafeMode(events []*commonEvent.DMLEvent) ([]s
 	}()
 
 	var keyScratch [128]byte
-	addRowToMap := func(rowVal commonEvent.RowChange, rowData *chunk.Row, event *commonEvent.DMLEvent) ([]string, [][]interface{}, []common.RowType, bool) {
+	addRowToMap := func(rowVal commonEvent.RowChange, rowData *chunk.Row, event *commonEvent.DMLEvent) ([]string, [][]any, []common.RowType, bool) {
 		keyValue, keyOK := appendKeyList(keyScratch[:0], rowData, tableInfo)
 		if !keyOK || len(keyValue) == 0 {
 			log.Panic("the table has no primary key or not-null unique key", zap.Any("tableInfo", tableInfo))
@@ -534,29 +545,98 @@ func (w *Writer) generateBatchSQLInSafeMode(events []*commonEvent.DMLEvent) ([]s
 		}
 	}
 
-	rowsList := make([]commonEvent.RowChange, len(entries))
+	insertRows := w.insertRowBuf[:0]
+	defer func() {
+		w.releaseInsertRowBuf(insertRows)
+	}()
+
+	var (
+		sqls        []string
+		values      [][]any
+		rowTypes    []common.RowType
+		deleteChunk []*sqlmodel.RowChange
+	)
 	for i := range entries {
-		rowsList[i] = entries[i].last
+		row := &entries[i].last
+		switch row.RowType {
+		case common.RowTypeInsert:
+			insertRows = append(insertRows, *row)
+		case common.RowTypeDelete:
+			deleteChunk = append(deleteChunk, newDeleteSQLRow(&row.PreRow, tableInfo))
+			if len(deleteChunk) >= w.cfg.MaxTxnRow {
+				sql, value := sqlmodel.GenDeleteSQL(w.cfg.whereClause, deleteChunk...)
+				sqls = append(sqls, sql)
+				values = append(values, value)
+				rowTypes = append(rowTypes, common.RowTypeDelete)
+				clear(deleteChunk)
+				deleteChunk = deleteChunk[:0]
+			}
+		}
 	}
-	return w.batchSingleTxnRowChanges(rowsList, tableInfo, true)
+	if len(deleteChunk) > 0 {
+		sql, value := sqlmodel.GenDeleteSQL(w.cfg.whereClause, deleteChunk...)
+		sqls = append(sqls, sql)
+		values = append(values, value)
+		rowTypes = append(rowTypes, common.RowTypeDelete)
+	}
+	return w.emitInsertRows(insertRows, tableInfo, true, sqls, values, rowTypes)
+}
+
+func (w *Writer) releaseInsertRowBuf(buf []commonEvent.RowChange) {
+	clear(buf)
+	if cap(buf) <= maxRetainedSafeModeEntries {
+		w.insertRowBuf = buf[:0]
+	} else {
+		w.insertRowBuf = nil
+	}
+}
+
+func newDeleteSQLRow(preRow *chunk.Row, tableInfo *common.TableInfo) *sqlmodel.RowChange {
+	return sqlmodel.NewRowChange(
+		&tableInfo.TableName,
+		nil,
+		getArgsWithGeneratedColumn(preRow, tableInfo),
+		nil,
+		tableInfo,
+		nil, nil)
+}
+
+func (w *Writer) emitInsertRows(
+	insertRows []commonEvent.RowChange,
+	tableInfo *common.TableInfo,
+	inSafeMode bool,
+	sqls []string,
+	values [][]any,
+	rowTypes []common.RowType,
+) ([]string, [][]any, []common.RowType) {
+	if len(insertRows) == 0 {
+		return sqls, values, rowTypes
+	}
+	step := max(w.cfg.MaxTxnRow, 1)
+	for start := 0; start < len(insertRows); start += step {
+		end := min(start+step, len(insertRows))
+		sql, value := w.genInsertSQLFromRows(insertRows[start:end], tableInfo, inSafeMode)
+		sqls = append(sqls, sql)
+		values = append(values, value)
+		rowTypes = append(rowTypes, common.RowTypeInsert)
+	}
+	return sqls, values, rowTypes
 }
 
 func valuesHolder(n int) string {
-	var builder strings.Builder
-	builder.Grow((n-1)*2 + 3)
-	builder.WriteByte('(')
-	for i := range n {
-		if i > 0 {
-			builder.WriteString(",")
-		}
-		builder.WriteString("?")
+	if n <= 0 {
+		return "()"
 	}
-	builder.WriteByte(')')
-	return builder.String()
+	return "(" + strings.Repeat("?,", n-1) + "?)"
 }
 
 func (w *Writer) getTableInsertMeta(tableInfo *common.TableInfo) *tableInsertMeta {
+	if tableInfo == w.lastInsertTable && w.lastInsertMeta != nil {
+		return w.lastInsertMeta
+	}
 	if meta := w.tableInsertMetaCache[tableInfo]; meta != nil {
+		w.lastInsertTable = tableInfo
+		w.lastInsertMeta = meta
 		return meta
 	}
 
@@ -590,12 +670,16 @@ func (w *Writer) getTableInsertMeta(tableInfo *common.TableInfo) *tableInsertMet
 		w.tableInsertMetaCache = make(map[*common.TableInfo]*tableInsertMeta)
 	} else if len(w.tableInsertMetaCache) >= maxTableInsertMetaCacheSize {
 		clear(w.tableInsertMetaCache)
+		w.lastInsertTable = nil
+		w.lastInsertMeta = nil
 	}
 	w.tableInsertMetaCache[tableInfo] = meta
+	w.lastInsertTable = tableInfo
+	w.lastInsertMeta = meta
 	return meta
 }
 
-func (w *Writer) genInsertSQLFromRows(rows []commonEvent.RowChange, tableInfo *common.TableInfo, inSafeMode bool) (string, []interface{}) {
+func (w *Writer) genInsertSQLFromRows(rows []commonEvent.RowChange, tableInfo *common.TableInfo, inSafeMode bool) (string, []any) {
 	meta := w.getTableInsertMeta(tableInfo)
 	prefix := meta.insertPrefix
 	if inSafeMode {
@@ -617,7 +701,7 @@ func (w *Writer) genInsertSQLFromRows(rows []commonEvent.RowChange, tableInfo *c
 	}
 
 	cols := tableInfo.GetColumns()
-	args := make([]interface{}, 0, len(rows)*len(meta.colOffsets))
+	args := make([]any, 0, len(rows)*len(meta.colOffsets))
 	for i := range rows {
 		for _, off := range meta.colOffsets {
 			args = append(args, common.ExtractColVal(&rows[i].Row, cols[off], off))
@@ -626,36 +710,17 @@ func (w *Writer) genInsertSQLFromRows(rows []commonEvent.RowChange, tableInfo *c
 	return buf.String(), args
 }
 
-// batchSingleTxnDmls groups row changes into delete/update/insert SQLs for a single transaction.
-// inSafeMode means we should use replace sql instead of insert sql to make sure there will not
-// be duplicate entry error.
-func (w *Writer) batchSingleTxnDmls(
-	rows []*commonEvent.RowChange,
-	tableInfo *common.TableInfo,
-	inSafeMode bool,
-) (sqls []string, values [][]interface{}, rowTypes []common.RowType) {
-	rowVals := make([]commonEvent.RowChange, 0, len(rows))
-	for _, r := range rows {
-		if r != nil {
-			rowVals = append(rowVals, *r)
-		}
-	}
-	return w.batchSingleTxnRowChanges(rowVals, tableInfo, inSafeMode)
-}
-
 func (w *Writer) batchSingleTxnRowChanges(
 	rows []commonEvent.RowChange,
 	tableInfo *common.TableInfo,
 	inSafeMode bool,
-) (sqls []string, values [][]interface{}, rowTypes []common.RowType) {
-	chunkCap := w.cfg.MaxTxnRow
-	if chunkCap <= 0 || chunkCap > len(rows) {
-		chunkCap = len(rows)
-	}
+) (sqls []string, values [][]any, rowTypes []common.RowType) {
+	insertRows := w.insertRowBuf[:0]
+	defer func() {
+		w.releaseInsertRowBuf(insertRows)
+	}()
 
 	var (
-		insertChunks [][]commonEvent.RowChange
-		insertChunk  []commonEvent.RowChange
 		deleteChunks [][]*sqlmodel.RowChange
 		deleteChunk  []*sqlmodel.RowChange
 		updateChunks [][]*sqlmodel.RowChange
@@ -666,14 +731,7 @@ func (w *Writer) batchSingleTxnRowChanges(
 		row := &rows[i]
 		switch row.RowType {
 		case common.RowTypeInsert:
-			if insertChunk == nil {
-				insertChunk = make([]commonEvent.RowChange, 0, chunkCap)
-			}
-			insertChunk = append(insertChunk, *row)
-			if len(insertChunk) >= w.cfg.MaxTxnRow {
-				insertChunks = append(insertChunks, insertChunk)
-				insertChunk = nil
-			}
+			insertRows = append(insertRows, *row)
 		case common.RowTypeUpdate:
 			args := getArgsWithGeneratedColumn(&row.Row, tableInfo)
 			preArgs := getArgsWithGeneratedColumn(&row.PreRow, tableInfo)
@@ -685,7 +743,7 @@ func (w *Writer) batchSingleTxnRowChanges(
 				tableInfo,
 				nil, nil)
 			var approximateSize int64
-			for j := 0; j < row.Row.Len(); j++ {
+			for j := range row.Row.Len() {
 				approximateSize += int64(len(row.PreRow.GetRaw(j)) + len(row.Row.GetRaw(j)))
 			}
 			newUpdateRow.SetApproximateDataSize(approximateSize)
@@ -695,23 +753,12 @@ func (w *Writer) batchSingleTxnRowChanges(
 				updateChunk = nil
 			}
 		case common.RowTypeDelete:
-			preArgs := getArgsWithGeneratedColumn(&row.PreRow, tableInfo)
-			newDeleteRow := sqlmodel.NewRowChange(
-				&tableInfo.TableName,
-				nil,
-				preArgs,
-				nil,
-				tableInfo,
-				nil, nil)
-			deleteChunk = append(deleteChunk, newDeleteRow)
+			deleteChunk = append(deleteChunk, newDeleteSQLRow(&row.PreRow, tableInfo))
 			if len(deleteChunk) >= w.cfg.MaxTxnRow {
 				deleteChunks = append(deleteChunks, deleteChunk)
 				deleteChunk = nil
 			}
 		}
-	}
-	if len(insertChunk) > 0 {
-		insertChunks = append(insertChunks, insertChunk)
 	}
 	if len(updateChunk) > 0 {
 		updateChunks = append(updateChunks, updateChunk)
@@ -751,14 +798,7 @@ func (w *Writer) batchSingleTxnRowChanges(
 		}
 	}
 
-	for _, chunkRows := range insertChunks {
-		sql, value := w.genInsertSQLFromRows(chunkRows, tableInfo, inSafeMode)
-		sqls = append(sqls, sql)
-		values = append(values, value)
-		rowTypes = append(rowTypes, common.RowTypeInsert)
-	}
-
-	return sqls, values, rowTypes
+	return w.emitInsertRows(insertRows, tableInfo, inSafeMode, sqls, values, rowTypes)
 }
 
 // genUpdateSQL creates batched UPDATE statements when the payload size permits.

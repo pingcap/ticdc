@@ -251,7 +251,7 @@ func hasSplittingKafkaDispatchRule(replicaConfig *config.ReplicaConfig) bool {
 		if rule.IndexName != "" || len(rule.Columns) > 0 {
 			return true
 		}
-		switch strings.ToLower(strings.TrimSpace(cmp.Or(rule.PartitionRule, rule.DispatcherRule))) {
+		switch rule.PartitionRule {
 		case "", "default", "table":
 		default:
 			return true

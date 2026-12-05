@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/binary"
 	"hash/maphash"
+	"maps"
 	"net/url"
 	"slices"
 	"sync"
@@ -980,9 +981,7 @@ func (w *Writer) advanceTableCheckpoints() {
 				}
 				if b.peakLen >= mutationBucketShrinkMinPeak && len(b.keys) <= b.peakLen/4 {
 					shrunk := make(map[mutationKey]struct{}, len(b.keys))
-					for key := range b.keys {
-						shrunk[key] = struct{}{}
-					}
+					maps.Copy(shrunk, b.keys)
 					b.keys = shrunk
 					b.peakLen = len(shrunk)
 				}
@@ -1000,11 +999,13 @@ func (w *Writer) advanceTableCheckpoints() {
 	}
 }
 
-func (w *Writer) hashRowHandle(info *common.TableInfo, rowType common.RowType, handleRow *chunk.Row) (uint64, uint64, bool) {
-	handleIDs := info.GetOrderedHandleKeyColumnIDs()
-	if len(handleIDs) == 0 {
-		return 0, 0, false
-	}
+func (w *Writer) hashRowHandle(
+	info *common.TableInfo,
+	cols []*timodel.ColumnInfo,
+	handleIDs []int64,
+	rowType common.RowType,
+	handleRow *chunk.Row,
+) (uint64, uint64, bool) {
 	if !w.handleHashReady {
 		w.handleHashLo.SetSeed(handleHashSeedLo)
 		w.handleHashHi.SetSeed(handleHashSeedHi)
@@ -1042,7 +1043,6 @@ func (w *Writer) hashRowHandle(info *common.TableInfo, rowType common.RowType, h
 		_, _ = w.handleHashHi.Write(buf[:9])
 	}
 
-	cols := info.GetColumns()
 	for _, id := range handleIDs {
 		offset := info.MustGetColumnOffsetByID(id)
 		if handleRow.IsNull(offset) {
@@ -1100,8 +1100,15 @@ func (w *Writer) filterRows(dml *event.DMLEvent) *event.DMLEvent {
 		return nil
 	}
 
-	if len(dml.TableInfo.GetOrderedHandleKeyColumnIDs()) == 0 {
+	handleIDs := dml.TableInfo.GetOrderedHandleKeyColumnIDs()
+	if len(handleIDs) == 0 {
 		return dml
+	}
+	cols := dml.TableInfo.GetColumns()
+	bid := dml.CommitTs >> mutationBucketShift
+	var bucket *mutationBucket
+	if tm != nil {
+		bucket = tm.buckets[bid]
 	}
 
 	var (
@@ -1120,41 +1127,39 @@ func (w *Writer) filterRows(dml *event.DMLEvent) *event.DMLEvent {
 			handleRow = row.PreRow
 		}
 
-		handleLo, handleHi, hasHandle := w.hashRowHandle(dml.TableInfo, row.RowType, &handleRow)
+		handleLo, handleHi, hasHandle := w.hashRowHandle(dml.TableInfo, cols, handleIDs, row.RowType, &handleRow)
 
 		retain := true
 		if hasHandle {
-			if tm == nil {
-				tm = w.ensureTableMutations(dml.PhysicalTableID)
-			}
 			key := mutationKey{
 				commitTs: dml.CommitTs,
 				handleLo: handleLo,
 				handleHi: handleHi,
 			}
-			bid := key.commitTs >> mutationBucketShift
 			var exists bool
-			if b := tm.buckets[bid]; b != nil {
-				_, exists = b.keys[key]
+			if bucket != nil {
+				_, exists = bucket.keys[key]
 			}
 			retain = !exists
 			if retain {
-				if tm.buckets == nil {
-					tm.buckets = make(map[uint64]*mutationBucket)
-				}
-				b := tm.buckets[bid]
-				if b == nil {
-					b = &mutationBucket{
+				if bucket == nil {
+					if tm == nil {
+						tm = w.ensureTableMutations(dml.PhysicalTableID)
+					}
+					if tm.buckets == nil {
+						tm.buckets = make(map[uint64]*mutationBucket)
+					}
+					bucket = &mutationBucket{
 						keys:        make(map[mutationKey]struct{}),
 						minCommitTs: key.commitTs,
 						maxCommitTs: key.commitTs,
 					}
-					tm.buckets[bid] = b
+					tm.buckets[bid] = bucket
 				}
-				b.keys[key] = struct{}{}
-				b.minCommitTs = min(b.minCommitTs, key.commitTs)
-				b.maxCommitTs = max(b.maxCommitTs, key.commitTs)
-				b.peakLen = max(b.peakLen, len(b.keys))
+				bucket.keys[key] = struct{}{}
+				bucket.minCommitTs = min(bucket.minCommitTs, key.commitTs)
+				bucket.maxCommitTs = max(bucket.maxCommitTs, key.commitTs)
+				bucket.peakLen = max(bucket.peakLen, len(bucket.keys))
 				tm.count++
 				tm.bytes += mutationEntryOverheadBytes
 				w.mutationBytes += mutationEntryOverheadBytes

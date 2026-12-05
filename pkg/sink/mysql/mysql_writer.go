@@ -106,7 +106,10 @@ type Writer struct {
 	safeModeEntries      []safeModeEntry
 	safeModeKeyArena     []byte
 	safeModeIndex        map[uint64]int
+	insertRowBuf         []commonEvent.RowChange
 	tableInsertMetaCache map[*common.TableInfo]*tableInsertMeta
+	lastInsertTable      *common.TableInfo
+	lastInsertMeta       *tableInsertMeta
 }
 
 func NewWriter(
@@ -264,9 +267,7 @@ func (w *Writer) Flush(events []*commonEvent.DMLEvent) error {
 
 	dmls, err := w.prepareDMLs(events)
 	defer func() {
-		if dmls != nil {
-			dmlsPool.Put(dmls) // Return dmls to pool after use
-		}
+		putPreparedDMLs(dmls) // Return dmls to pool after use
 	}()
 	if err != nil {
 		return errors.Trace(err)
@@ -293,7 +294,7 @@ func (w *Writer) Flush(events []*commonEvent.DMLEvent) error {
 			for _, event := range events {
 				event.Rewind()
 			}
-			dmlsPool.Put(dmls)
+			putPreparedDMLs(dmls)
 			dmls = nil
 			dmls, err = w.prepareDMLs(events)
 			if err != nil {
