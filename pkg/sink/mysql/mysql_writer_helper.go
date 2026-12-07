@@ -16,6 +16,7 @@ package mysql
 import (
 	"bytes"
 	"encoding/binary"
+	"hash/fnv"
 	"strconv"
 	"strings"
 
@@ -31,16 +32,9 @@ func compareKeys(firstKey, secondKey []byte) bool {
 }
 
 func fnv32aBytes(b []byte) uint64 {
-	const (
-		offset32 = 2166136261
-		prime32  = 16777619
-	)
-	h := uint32(offset32)
-	for _, c := range b {
-		h ^= uint32(c)
-		h *= prime32
-	}
-	return uint64(h)
+	h := fnv.New32a()
+	_, _ = h.Write(b)
+	return uint64(h.Sum32())
 }
 
 func genKeyAndHash(row *chunk.Row, tableInfo *common.TableInfo) (uint64, []byte) {

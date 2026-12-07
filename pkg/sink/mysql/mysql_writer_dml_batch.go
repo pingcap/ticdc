@@ -406,7 +406,6 @@ func (w *Writer) generateBatchSQLInUnSafeMode(events []*commonEvent.DMLEvent) ([
 const (
 	maxRetainedSafeModeEntries  = 4096
 	maxRetainedSafeModeKeyArena = 256 << 10
-	maxTableInsertMetaCacheSize = 512
 )
 
 type safeModeEntry struct {
@@ -449,13 +448,6 @@ func (s *dmlBatchScratch) releaseInsertRows(buf []commonEvent.RowChange) {
 	if cap(buf) <= maxRetainedSafeModeEntries {
 		s.insertRowBuf = buf[:0]
 	}
-}
-
-type tableInsertMeta struct {
-	insertPrefix  string
-	replacePrefix string
-	holder        string
-	colOffsets    []int
 }
 
 // generateBatchSQLInSafeMode rewrites rows into delete/insert pairs to ensure REPLACE semantics.
@@ -619,84 +611,43 @@ func (w *Writer) emitInsertRows(
 	return sqls, values, rowTypes
 }
 
-func valuesHolder(n int) string {
-	if n <= 0 {
-		return "()"
-	}
-	return "(" + strings.Repeat("?,", n-1) + "?)"
-}
-
-func (w *Writer) getTableInsertMeta(tableInfo *common.TableInfo) *tableInsertMeta {
-	if meta := w.tableInsertMetaCache[tableInfo]; meta != nil {
-		return meta
-	}
-
-	cols := tableInfo.GetColumns()
-	colOffsets := make([]int, 0, len(cols))
-	var colList strings.Builder
-	colList.Grow(len(cols)*16 + len(" () VALUES "))
-	colList.WriteString(" (")
-	for i, col := range cols {
-		if col.IsGenerated() {
-			continue
-		}
-		if len(colOffsets) > 0 {
-			colList.WriteByte(',')
-		}
-		colOffsets = append(colOffsets, i)
-		colList.WriteString(common.QuoteName(col.Name.O))
-	}
-	colList.WriteString(") VALUES ")
-
-	quotedTable := tableInfo.TableName.QuoteTargetString()
-	colListStr := colList.String()
-	meta := &tableInsertMeta{
-		insertPrefix:  "INSERT INTO " + quotedTable + colListStr,
-		replacePrefix: "REPLACE INTO " + quotedTable + colListStr,
-		holder:        valuesHolder(len(colOffsets)),
-		colOffsets:    colOffsets,
-	}
-
-	if w.tableInsertMetaCache == nil {
-		w.tableInsertMetaCache = make(map[*common.TableInfo]*tableInsertMeta)
-	}
-	if len(w.tableInsertMetaCache) >= maxTableInsertMetaCacheSize {
-		clear(w.tableInsertMetaCache)
-	}
-	w.tableInsertMetaCache[tableInfo] = meta
-	return meta
-}
-
 // genInsertSQLFromRows builds the same INSERT/REPLACE SQL and args as sqlmodel.GenInsertSQL without per-row sqlmodel.RowChange allocations.
 func (w *Writer) genInsertSQLFromRows(rows []commonEvent.RowChange, tableInfo *common.TableInfo, inSafeMode bool) (string, []any) {
-	meta := w.getTableInsertMeta(tableInfo)
-	prefix := meta.insertPrefix
+	preSQL := tableInfo.GetPreInsertSQL()
 	if inSafeMode {
-		prefix = meta.replacePrefix
+		preSQL = tableInfo.GetPreReplaceSQL()
 	}
 
-	var buf strings.Builder
-	bufLen := len(prefix) + len(rows)*len(meta.holder)
+	sql := preSQL
 	if len(rows) > 1 {
-		bufLen += len(rows) - 1
-	}
-	buf.Grow(bufLen)
-	buf.WriteString(prefix)
-	for i := range rows {
-		if i > 0 {
+		holder := preSQL[strings.LastIndexByte(preSQL, '('):]
+		var buf strings.Builder
+		buf.Grow(len(preSQL) + (len(rows)-1)*(len(holder)+1))
+		buf.WriteString(preSQL)
+		for range len(rows) - 1 {
 			buf.WriteByte(',')
+			buf.WriteString(holder)
 		}
-		buf.WriteString(meta.holder)
+		sql = buf.String()
 	}
 
 	cols := tableInfo.GetColumns()
-	args := make([]any, 0, len(rows)*len(meta.colOffsets))
-	for i := range rows {
-		for _, off := range meta.colOffsets {
-			args = append(args, common.ExtractColVal(&rows[i].Row, cols[off], off))
+	nonGenCols := 0
+	for _, col := range cols {
+		if !col.IsGenerated() {
+			nonGenCols++
 		}
 	}
-	return buf.String(), args
+	args := make([]any, 0, len(rows)*nonGenCols)
+	for i := range rows {
+		for off, col := range cols {
+			if col.IsGenerated() {
+				continue
+			}
+			args = append(args, common.ExtractColVal(&rows[i].Row, col, off))
+		}
+	}
+	return sql, args
 }
 
 func (w *Writer) batchSingleTxnRowChanges(
@@ -764,41 +715,29 @@ func (w *Writer) batchSingleTxnRowChanges(
 		rowTypes = append(rowTypes, common.RowTypeDelete)
 	}
 
-	if len(updateChunks) > 0 {
-		sqls, values, rowTypes = w.appendUpdateChunks(updateChunks, sqls, values, rowTypes)
-	}
-
-	return w.emitInsertRows(insertRows, tableInfo, inSafeMode, sqls, values, rowTypes)
-}
-
-func (w *Writer) appendUpdateChunks(
-	updateChunks [][]*sqlmodel.RowChange,
-	sqls []string,
-	values [][]any,
-	rowTypes []common.RowType,
-) ([]string, [][]any, []common.RowType) {
 	// The behavior of update statement differs between TiDB and MySQL.
 	// So we don't use batch update statement when downstream is MySQL.
 	// Ref:https://docs.pingcap.com/tidb/stable/sql-statement-update#mysql-compatibility
-	if w.cfg.IsTiDB {
+	switch {
+	case w.cfg.IsTiDB:
 		for _, chunkRows := range updateChunks {
 			s, v, rowType := w.genUpdateSQL(chunkRows...)
 			sqls = append(sqls, s...)
 			values = append(values, v...)
 			rowTypes = append(rowTypes, rowType...)
 		}
-		return sqls, values, rowTypes
-	}
-
-	for _, chunkRows := range updateChunks {
-		for _, row := range chunkRows {
-			sql, value := row.GenSQL(sqlmodel.DMLUpdate)
-			sqls = append(sqls, sql)
-			values = append(values, value)
-			rowTypes = append(rowTypes, common.RowTypeUpdate)
+	default:
+		for _, chunkRows := range updateChunks {
+			for _, row := range chunkRows {
+				sql, value := row.GenSQL(sqlmodel.DMLUpdate)
+				sqls = append(sqls, sql)
+				values = append(values, value)
+				rowTypes = append(rowTypes, common.RowTypeUpdate)
+			}
 		}
 	}
-	return sqls, values, rowTypes
+
+	return w.emitInsertRows(insertRows, tableInfo, inSafeMode, sqls, values, rowTypes)
 }
 
 // genUpdateSQL creates batched UPDATE statements when the payload size permits.

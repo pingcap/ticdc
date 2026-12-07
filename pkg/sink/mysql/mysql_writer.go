@@ -105,8 +105,6 @@ type Writer struct {
 	multiStmtArgsBuf []driver.NamedValue
 	// batchScratch holds reused scratch buffers for single-goroutine DML batch generation.
 	batchScratch dmlBatchScratch
-	// tableInsertMetaCache caches prebuilt INSERT/REPLACE SQL prefixes per TableInfo.
-	tableInsertMetaCache map[*common.TableInfo]*tableInsertMeta
 }
 
 func NewWriter(

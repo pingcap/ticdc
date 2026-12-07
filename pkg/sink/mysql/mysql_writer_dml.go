@@ -145,19 +145,14 @@ func (w *Writer) generateSQLsWithDeleteFilter(events []*commonEvent.DMLEvent) ([
 		if event.Len() == 0 {
 			continue
 		}
-		var (
-			sqls  []string
-			vals  [][]any
-			types []common.RowType
-		)
 		if canBatch && event.Len() > 1 {
-			sqls, vals, types = w.generateSQLForSingleEvent(event, w.isEventSafeMode(event))
+			sqls, vals, types := w.generateSQLForSingleEvent(event, w.isEventSafeMode(event))
 			queries = append(queries, sqls...)
 			args = append(args, vals...)
 			rowTypes = append(rowTypes, types...)
 			continue
 		}
-		sqls, vals, types = w.generateNormalSQL(event)
+		sqls, vals, types := w.generateNormalSQL(event)
 		queries = append(queries, sqls...)
 		args = append(args, vals...)
 		rowTypes = append(rowTypes, types...)
