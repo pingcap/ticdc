@@ -22,34 +22,60 @@ import (
 	"go.uber.org/zap"
 )
 
+// mergeOperator is immutable. Binding a target or tracking another request
+// replaces the entry, so cleanup can compare against the exact journal it read.
+type mergeOperator struct {
+	request *heartbeatpb.MergeDispatcherRequest
+	target  dispatcher.Dispatcher
+}
+
 // TrackMergeOperator records an in-flight merge request so bootstrap can restore it after maintainer failover.
-func (e *DispatcherManager) TrackMergeOperator(req *heartbeatpb.MergeDispatcherRequest) {
+func (e *DispatcherManager) TrackMergeOperator(req *heartbeatpb.MergeDispatcherRequest) *mergeOperator {
 	if req == nil || req.MergedDispatcherID == nil {
-		return
+		return nil
 	}
 	mergedID := common.NewDispatcherIDFromPB(req.MergedDispatcherID)
 	if mergedID.IsZero() {
 		log.Warn("ignore merge operator with invalid merged dispatcher ID",
 			zap.Stringer("changefeedID", e.changefeedID),
 			zap.Int64("mode", req.Mode))
-		return
+		return nil
 	}
-	e.mergeOperatorMap.Store(mergedID.String(), proto.Clone(req).(*heartbeatpb.MergeDispatcherRequest))
+	operator := &mergeOperator{request: proto.Clone(req).(*heartbeatpb.MergeDispatcherRequest)}
+	e.writePathMu.Lock()
+	defer e.writePathMu.Unlock()
+	operator.target = e.getMergedDispatcher(req)
+	e.mergeOperatorMap.Store(mergedID.String(), operator)
+	return operator
 }
 
-// RemoveMergeOperator drops a persisted merge request that no longer needs bootstrap recovery.
-func (e *DispatcherManager) RemoveMergeOperator(mergedDispatcherID common.DispatcherID) {
-	e.mergeOperatorMap.Delete(mergedDispatcherID.String())
+// bindMergeOperator associates a journal with the target registered by this
+// attempt. The caller holds writePathMu across registration and binding.
+func (e *DispatcherManager) bindMergeOperator(target dispatcher.Dispatcher) {
+	key := target.GetId().String()
+	if value, ok := e.mergeOperatorMap.Load(key); ok {
+		e.mergeOperatorMap.Store(key, &mergeOperator{
+			request: value.(*mergeOperator).request,
+			target:  target,
+		})
+	}
 }
 
-// MaybeCleanupMergeOperator removes a persisted merge request when the merged dispatcher is already complete or gone.
-func (e *DispatcherManager) MaybeCleanupMergeOperator(req *heartbeatpb.MergeDispatcherRequest) {
-	if req == nil || req.MergedDispatcherID == nil {
+// maybeCleanupMergeOperator only removes the journal tracked by this request.
+func (e *DispatcherManager) maybeCleanupMergeOperator(operator *mergeOperator) {
+	if operator == nil {
 		return
 	}
+	req := operator.request
 	mergedID := common.NewDispatcherIDFromPB(req.MergedDispatcherID)
+	e.writePathMu.Lock()
+	defer e.writePathMu.Unlock()
+	value, ok := e.mergeOperatorMap.Load(mergedID.String())
+	if !ok || value != operator {
+		return
+	}
 	if e.isMergeOperatorFinished(req) {
-		e.RemoveMergeOperator(mergedID)
+		e.mergeOperatorMap.CompareAndDelete(mergedID.String(), operator)
 		return
 	}
 	if e.hasMergedDispatcher(req) {
@@ -59,15 +85,15 @@ func (e *DispatcherManager) MaybeCleanupMergeOperator(req *heartbeatpb.MergeDisp
 		zap.Stringer("changefeedID", e.changefeedID),
 		zap.String("dispatcherID", mergedID.String()),
 		zap.Int64("mode", req.Mode))
-	e.RemoveMergeOperator(mergedID)
+	e.mergeOperatorMap.CompareAndDelete(mergedID.String(), operator)
 }
 
 func (e *DispatcherManager) cleanupFinishedMergeOperators() {
 	e.mergeOperatorMap.Range(func(_, value any) bool {
-		req, ok := value.(*heartbeatpb.MergeDispatcherRequest)
-		if !ok || req == nil || req.MergedDispatcherID == nil {
-			return true
-		}
+		operator := value.(*mergeOperator)
+		req := operator.request
+		e.writePathMu.Lock()
+		defer e.writePathMu.Unlock()
 		if !e.isMergeOperatorFinished(req) {
 			return true
 		}
@@ -76,7 +102,7 @@ func (e *DispatcherManager) cleanupFinishedMergeOperators() {
 			zap.Stringer("changefeedID", e.changefeedID),
 			zap.String("dispatcherID", mergedID.String()),
 			zap.Int64("mode", req.Mode))
-		e.RemoveMergeOperator(mergedID)
+		e.mergeOperatorMap.CompareAndDelete(mergedID.String(), operator)
 		return true
 	})
 }
@@ -120,29 +146,34 @@ func isMergeOperatorFinished[T dispatcher.Dispatcher](
 }
 
 func (e *DispatcherManager) hasMergedDispatcher(req *heartbeatpb.MergeDispatcherRequest) bool {
+	return e.getMergedDispatcher(req) != nil
+}
+
+func (e *DispatcherManager) getMergedDispatcher(req *heartbeatpb.MergeDispatcherRequest) dispatcher.Dispatcher {
 	if req == nil || req.MergedDispatcherID == nil {
-		return false
+		return nil
 	}
 	mergedID := common.NewDispatcherIDFromPB(req.MergedDispatcherID)
 	if common.IsRedoMode(req.Mode) {
 		if !e.IsRedoReady() {
-			return false
+			return nil
 		}
-		_, ok := e.redoDispatcherMap.Get(mergedID)
-		return ok
+		if target, ok := e.redoDispatcherMap.Get(mergedID); ok {
+			return target
+		}
+		return nil
 	}
-	_, ok := e.dispatcherMap.Get(mergedID)
-	return ok
+	if target, ok := e.dispatcherMap.Get(mergedID); ok {
+		return target
+	}
+	return nil
 }
 
 // GetMergeOperators returns cloned in-flight merge requests for maintainer bootstrap.
 func (e *DispatcherManager) GetMergeOperators() []*heartbeatpb.MergeDispatcherRequest {
 	operators := make([]*heartbeatpb.MergeDispatcherRequest, 0)
 	e.mergeOperatorMap.Range(func(_, value any) bool {
-		req, ok := value.(*heartbeatpb.MergeDispatcherRequest)
-		if !ok || req == nil {
-			return true
-		}
+		req := value.(*mergeOperator).request
 		operators = append(operators, proto.Clone(req).(*heartbeatpb.MergeDispatcherRequest))
 		return true
 	})

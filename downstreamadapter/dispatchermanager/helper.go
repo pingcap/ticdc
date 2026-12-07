@@ -893,7 +893,7 @@ func (h *MergeDispatcherRequestHandler) Handle(dispatcherManager *DispatcherMana
 	) {
 		return false
 	}
-	dispatcherManager.TrackMergeOperator(mergeDispatcherRequest.MergeDispatcherRequest)
+	operator := dispatcherManager.TrackMergeOperator(mergeDispatcherRequest.MergeDispatcherRequest)
 	dispatcherIDs := make([]common.DispatcherID, 0, len(mergeDispatcherRequest.DispatcherIDs))
 	for _, id := range mergeDispatcherRequest.DispatcherIDs {
 		dispatcherIDs = append(dispatcherIDs, common.NewDispatcherIDFromPB(id))
@@ -904,7 +904,7 @@ func (h *MergeDispatcherRequestHandler) Handle(dispatcherManager *DispatcherMana
 		mergeDispatcherRequest.Mode,
 	)
 	if task == nil {
-		dispatcherManager.MaybeCleanupMergeOperator(mergeDispatcherRequest.MergeDispatcherRequest)
+		dispatcherManager.maybeCleanupMergeOperator(operator)
 	}
 	return false
 }

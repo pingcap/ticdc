@@ -17,6 +17,7 @@ import (
 	"math"
 	"time"
 
+	"github.com/pingcap/failpoint"
 	"github.com/pingcap/log"
 	"github.com/pingcap/ticdc/downstreamadapter/dispatcher"
 	"github.com/pingcap/ticdc/downstreamadapter/eventcollector"
@@ -31,6 +32,9 @@ import (
 func getDispatcherStatus(id common.DispatcherID, dispatcherItem dispatcher.Dispatcher, needCompleteStatus bool) (*heartbeatpb.TableSpanStatus, *cleanMap, *heartbeatpb.Watermark) {
 	heartBeatInfo := &dispatcher.HeartBeatInfo{}
 	dispatcherItem.GetHeartBeatInfo(heartBeatInfo)
+	failpoint.Inject("afterReadDispatcherHeartbeat", func() {
+		failpoint.Call("github.com/pingcap/ticdc/downstreamadapter/dispatchermanager/afterReadDispatcherHeartbeat", dispatcherItem)
+	})
 	provisional := isProvisionalState(heartBeatInfo.ComponentStatus)
 	// If the dispatcher is in removing state, we need to check if it's closed successfully.
 	// If it's closed successfully, we could clean it up.
@@ -237,12 +241,27 @@ func removeDispatcher[T dispatcher.Dispatcher](e *DispatcherManager,
 	dispatcherMap *DispatcherMap[T],
 	sinkType common.SinkType,
 ) {
+	removeDispatcherIfMatch(e, id, dispatcherMap, sinkType, nil)
+}
+
+// removeDispatcherIfMatch prevents a delayed rollback from removing a new
+// dispatcher registered with the same ID. A nil expected target matches any entry.
+func removeDispatcherIfMatch[T dispatcher.Dispatcher](e *DispatcherManager,
+	id common.DispatcherID,
+	dispatcherMap *DispatcherMap[T],
+	sinkType common.SinkType,
+	expected dispatcher.Dispatcher,
+) {
 	changefeedID := e.changefeedID
 	statusesChan := e.sharedInfo.GetStatusesChan()
 
 	// Publish removal intent under the same lock used by merge activation.
 	e.writePathMu.Lock()
 	dispatcherItem, ok := dispatcherMap.Get(id)
+	if expected != nil && (!ok || any(dispatcherItem) != expected) {
+		e.writePathMu.Unlock()
+		return
+	}
 	alreadyRemoving := ok && dispatcherItem.GetTryRemoving()
 	if ok && !alreadyRemoving {
 		dispatcherItem.SetTryRemoving()
