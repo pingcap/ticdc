@@ -42,7 +42,9 @@ import (
 	"github.com/pingcap/ticdc/pkg/node"
 	"github.com/pingcap/ticdc/pkg/orchestrator"
 	"github.com/pingcap/ticdc/pkg/pdutil"
+	"github.com/pingcap/ticdc/pkg/writelease"
 	"github.com/pingcap/ticdc/server/watcher"
+	"github.com/pingcap/ticdc/utils/chann"
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -888,4 +890,93 @@ func (m *mockEtcdClient) GetOwnerRevision(_ context.Context, captureID config.Ca
 		return 0, fmt.Errorf("capture %s is not the owner", captureID)
 	}
 	return 1, nil
+}
+
+func TestManagerBootstrapUpdatesMaintainerCoordinatorFence(t *testing.T) {
+	t.Parallel()
+
+	mockMC := messaging.NewMockMessageCenter()
+	var nodeLiveness liveness.Liveness
+	cfID := common.NewChangeFeedIDWithName("test", common.DefaultKeyspaceName)
+	manager := &Manager{
+		mc:            mockMC,
+		nodeInfo:      &node.Info{ID: "self"},
+		coordinatorID: node.ID("coordinator-1"),
+		msgCh:         make(chan *messaging.TargetMessage, 1),
+		node:          newManagerNodeState(&nodeLiveness),
+		maintainers:   &managerMaintainerSet{},
+		writeGate:     writelease.NewGate(),
+		verifyCoordinator: func(context.Context, node.ID, int64) error {
+			return nil
+		},
+	}
+	manager.maintainers.setCoordinatorID("coordinator-1")
+
+	m := &Maintainer{
+		changefeedID:  cfID,
+		selfNode:      &node.Info{ID: "self"},
+		mc:            mockMC,
+		info:          &config.ChangeFeedInfo{Epoch: 2},
+		coordinatorID: &manager.maintainers.coordinatorID,
+	}
+
+	bootstrap := messaging.NewSingleTargetMessage(
+		node.ID("self"),
+		messaging.MaintainerManagerTopic,
+		&heartbeatpb.CoordinatorBootstrapRequest{Version: 2},
+	)
+	bootstrap.From = node.ID("coordinator-2")
+	manager.onCoordinatorBootstrapRequest(bootstrap)
+	require.Equal(t, node.ID("coordinator-2"), manager.coordinatorID)
+	require.Equal(t, "coordinator-2", manager.maintainers.coordinatorID.Load())
+
+	for len(mockMC.GetMessageChannel()) > 0 {
+		<-mockMC.GetMessageChannel()
+	}
+
+	queuedOldMsg := messaging.NewSingleTargetMessage(
+		node.ID("self"),
+		messaging.MaintainerManagerTopic,
+		&heartbeatpb.CheckpointTsMessage{
+			ChangefeedID:    cfID.ToPB(),
+			CheckpointTs:    100,
+			MaintainerEpoch: 2,
+		},
+	)
+	queuedOldMsg.From = node.ID("coordinator-1")
+	m.onMessage(queuedOldMsg)
+	require.Empty(t, mockMC.GetMessageChannel())
+
+	currentMsg := messaging.NewSingleTargetMessage(
+		node.ID("self"),
+		messaging.MaintainerManagerTopic,
+		&heartbeatpb.CheckpointTsMessage{
+			ChangefeedID:    cfID.ToPB(),
+			CheckpointTs:    200,
+			MaintainerEpoch: 2,
+		},
+	)
+	currentMsg.From = node.ID("coordinator-2")
+	m.onMessage(currentMsg)
+	forwarded := <-mockMC.GetMessageChannel()
+	require.Equal(t, messaging.HeartbeatCollectorTopic, forwarded.Topic)
+	forwardedPB := forwarded.Message[0].(*heartbeatpb.CheckpointTsMessage)
+	require.Equal(t, uint64(200), forwardedPB.CheckpointTs)
+	require.Equal(t, uint64(2), forwardedPB.MaintainerEpoch)
+	require.Empty(t, mockMC.GetMessageChannel())
+
+	// The Run loop path applies the same fence: recvMessages enqueues, then
+	// handleMessage drops stale senders before dispatch.
+	local := &Maintainer{eventCh: chann.NewAutoDrainChann[*Event]()}
+	manager.maintainers.registry.Store(cfID, local)
+	for _, msg := range []*messaging.TargetMessage{queuedOldMsg, currentMsg} {
+		require.NoError(t, manager.recvMessages(context.Background(), msg))
+		manager.handleMessage(context.Background(), <-manager.msgCh)
+	}
+	select {
+	case event := <-local.eventCh.Out():
+		require.Equal(t, currentMsg, event.message)
+	case <-time.After(time.Second):
+		require.FailNow(t, "checkpoint ts message was not dispatched")
+	}
 }

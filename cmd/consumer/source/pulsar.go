@@ -53,14 +53,14 @@ func newPulsarReader(opts Options) *pulsarReader {
 		pulsarConfig = *replicaConfig.Sink.PulsarConfig
 	}
 
-	tlsTrustCerts := cmp.Or(query.Get("ca"), util.GetOrZero(pulsarConfig.TLSTrustCertsFilePath))
-	tlsCert := cmp.Or(query.Get("cert"), util.GetOrZero(pulsarConfig.TLSCertificateFile))
-	tlsKey := cmp.Or(query.Get("key"), util.GetOrZero(pulsarConfig.TLSKeyFilePath))
+	tlsTrustCerts := cmp.Or(query.Get("ca"), opts.TLS.CA, util.GetOrZero(pulsarConfig.TLSTrustCertsFilePath))
+	tlsCert := cmp.Or(query.Get("cert"), opts.TLS.Cert, util.GetOrZero(pulsarConfig.TLSCertificateFile))
+	tlsKey := cmp.Or(query.Get("key"), opts.TLS.Key, util.GetOrZero(pulsarConfig.TLSKeyFilePath))
 	if (tlsCert == "") != (tlsKey == "") {
 		log.Panic("pulsar TLS certificate and key must be configured together")
 	}
 
-	authentication, useTLS := pulsarAuthentication(query, pulsarConfig)
+	authentication, useTLS := pulsarAuthentication(query, pulsarConfig, opts.PulsarAuth)
 
 	brokerScheme := upstreamURI.Scheme
 	switch brokerScheme {
@@ -185,11 +185,16 @@ func (c *pulsarReader) Close() {
 	c.client.Close()
 }
 
-func pulsarAuthentication(query url.Values, pulsarConfig config.PulsarConfig) (pulsar.Authentication, bool) {
+func pulsarAuthentication(query url.Values, pulsarConfig config.PulsarConfig, authOpts PulsarAuthOptions) (pulsar.Authentication, bool) {
 	oauth2 := config.OAuth2{}
 	if pulsarConfig.OAuth2 != nil {
 		oauth2 = *pulsarConfig.OAuth2
 	}
+	oauth2.OAuth2IssuerURL = cmp.Or(authOpts.OAuth2IssuerURL, oauth2.OAuth2IssuerURL)
+	oauth2.OAuth2PrivateKey = cmp.Or(authOpts.OAuth2PrivateKey, oauth2.OAuth2PrivateKey)
+	oauth2.OAuth2ClientID = cmp.Or(authOpts.OAuth2ClientID, oauth2.OAuth2ClientID)
+	oauth2.OAuth2Scope = cmp.Or(authOpts.OAuth2Scope, oauth2.OAuth2Scope)
+	oauth2.OAuth2Audience = cmp.Or(authOpts.OAuth2Audience, oauth2.OAuth2Audience)
 	for name, dst := range map[string]*string{
 		"oauth2-issuer-url":  &oauth2.OAuth2IssuerURL,
 		"oauth2-private-key": &oauth2.OAuth2PrivateKey,
@@ -209,8 +214,8 @@ func pulsarAuthentication(query url.Values, pulsarConfig config.PulsarConfig) (p
 	if (basicUser == "") != (basicPass == "") {
 		log.Panic("pulsar basic username and password must be configured together")
 	}
-	certificate := cmp.Or(query.Get("auth-tls-certificate-path"), util.GetOrZero(pulsarConfig.AuthTLSCertificatePath))
-	key := cmp.Or(query.Get("auth-tls-private-key-path"), util.GetOrZero(pulsarConfig.AuthTLSPrivateKeyPath))
+	certificate := cmp.Or(query.Get("auth-tls-certificate-path"), authOpts.TLSCertificatePath, util.GetOrZero(pulsarConfig.AuthTLSCertificatePath))
+	key := cmp.Or(query.Get("auth-tls-private-key-path"), authOpts.TLSPrivateKeyPath, util.GetOrZero(pulsarConfig.AuthTLSPrivateKeyPath))
 	if (certificate == "") != (key == "") {
 		log.Panic("pulsar authentication certificate and key must be configured together")
 	}

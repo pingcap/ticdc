@@ -271,6 +271,12 @@ func (c *HeartBeatCollector) RecvMessages(_ context.Context, msg *messaging.Targ
 			log.Warn("ignore schedule dispatcher request without changefeed ID", zap.Stringer("from", msg.From))
 			return nil
 		}
+		if !isValidScheduleAction(schedulerDispatcherRequest.ScheduleAction) {
+			log.Warn("ignore schedule dispatcher request with unknown action",
+				zap.Stringer("from", msg.From),
+				zap.Int32("action", int32(schedulerDispatcherRequest.ScheduleAction)))
+			return nil
+		}
 		c.schedulerDispatcherRequestDynamicStream.Push(
 			common.NewChangefeedGIDFromPB(schedulerDispatcherRequest.ChangefeedID),
 			NewSchedulerDispatcherRequest(msg.From, schedulerDispatcherRequest))
@@ -284,7 +290,7 @@ func (c *HeartBeatCollector) RecvMessages(_ context.Context, msg *messaging.Targ
 		}
 		c.checkpointTsMessageDynamicStream.Push(
 			common.NewChangefeedGIDFromPB(checkpointTsMessage.ChangefeedID),
-			NewCheckpointTsMessage(checkpointTsMessage))
+			NewCheckpointTsMessage(msg.From, checkpointTsMessage))
 	case messaging.TypeRedoResolvedTsForwardMessage:
 		redoMessage := msg.Message[0].(*heartbeatpb.RedoResolvedTsForwardMessage)
 		if redoMessage.ChangefeedID == nil {

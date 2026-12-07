@@ -15,8 +15,10 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/pingcap/log"
@@ -24,7 +26,9 @@ import (
 	"github.com/pingcap/ticdc/cmd/consumer/decode"
 	"github.com/pingcap/ticdc/cmd/consumer/source"
 	"github.com/pingcap/ticdc/cmd/consumer/writer"
+	"github.com/pingcap/ticdc/pkg/config"
 	"github.com/pingcap/ticdc/pkg/logger"
+	"github.com/pingcap/ticdc/pkg/util"
 	"github.com/pingcap/ticdc/pkg/version"
 	"go.uber.org/zap"
 	"golang.org/x/sync/errgroup"
@@ -38,8 +42,9 @@ type consumer struct {
 }
 
 func newConsumer(ctx context.Context, options *options) *consumer {
+	logLevel := cmp.Or(strings.TrimSpace(options.logLevel), "info")
 	if err := logger.InitLogger(&logger.Config{
-		Level: "info",
+		Level: logLevel,
 		File:  options.logFile,
 	}); err != nil {
 		log.Panic("consumer logger initialization failed", zap.Error(err))
@@ -47,15 +52,15 @@ func newConsumer(ctx context.Context, options *options) *consumer {
 
 	version.LogVersionInfo("consumer")
 
+	tz := resolveTimezone(options.timezone)
+
 	upstreamURI := parseRequiredURI(options.upstreamURI)
 	sourceType := source.TypeOf(upstreamURI)
-	consumerID := options.consumerID
-	if strings.TrimSpace(consumerID) == "" {
-		consumerID = "consumer_" + uuid.NewString()
-	}
+	consumerID := resolveConsumerID(options)
 
-	replicaConfig := loadReplicaConfig(options.configFile, upstreamURI)
-	codecConfig := newCodecConfig(upstreamURI, replicaConfig)
+	replicaConfig := loadReplicaConfig(options.configFile, upstreamURI, options)
+	codecConfig := newCodecConfig(upstreamURI, replicaConfig, options.schemaRegistryURI)
+	codecConfig.TimeZone = tz
 	logConsumerConfig(sourceType, consumerID, upstreamURI, options.downstreamURI, replicaConfig, codecConfig)
 
 	reader := source.Open(ctx, source.Options{
@@ -63,6 +68,21 @@ func newConsumer(ctx context.Context, options *options) *consumer {
 		ConsumerID:    consumerID,
 		ReplicaConfig: replicaConfig,
 		CodecConfig:   codecConfig,
+		FlushInterval: options.flushInterval,
+		TLS: source.TLSOptions{
+			CA:   options.ca,
+			Cert: options.cert,
+			Key:  options.key,
+		},
+		PulsarAuth: source.PulsarAuthOptions{
+			TLSCertificatePath: options.authTLSCertificatePath,
+			TLSPrivateKeyPath:  options.authTLSPrivateKeyPath,
+			OAuth2PrivateKey:   options.oauth2PrivateKey,
+			OAuth2IssuerURL:    options.oauth2IssuerURL,
+			OAuth2ClientID:     options.oauth2ClientID,
+			OAuth2Scope:        options.oauth2Scope,
+			OAuth2Audience:     options.oauth2Audience,
+		},
 	})
 
 	var validator source.Validator
@@ -71,10 +91,11 @@ func newConsumer(ctx context.Context, options *options) *consumer {
 	}
 
 	decoder := decode.NewGroup(ctx, decode.Options{
-		CodecConfig:   codecConfig,
-		ReplicaConfig: replicaConfig,
-		UpstreamURI:   upstreamURI,
-		Validator:     validator,
+		CodecConfig:     codecConfig,
+		ReplicaConfig:   replicaConfig,
+		UpstreamURI:     upstreamURI,
+		UpstreamTiDBDSN: options.upstreamTiDBDSN,
+		Validator:       validator,
 	})
 
 	c := &consumer{
@@ -122,4 +143,23 @@ func (c *consumer) readSource(ctx context.Context) error {
 			return err
 		}
 	}
+}
+
+func resolveTimezone(raw string) *time.Location {
+	timezone := cmp.Or(strings.TrimSpace(raw), "System")
+	tz, err := util.GetTimezone(timezone)
+	if err != nil {
+		log.Panic("consumer timezone parsing failed", zap.String("tz", timezone), zap.Error(err))
+	}
+	serverCfg := config.GetGlobalServerConfig().Clone()
+	serverCfg.TZ = timezone
+	config.StoreGlobalServerConfig(serverCfg)
+	return tz
+}
+
+func resolveConsumerID(opts *options) string {
+	if id := cmp.Or(strings.TrimSpace(opts.consumerID), strings.TrimSpace(opts.consumerGroupID)); id != "" {
+		return id
+	}
+	return "consumer_" + uuid.NewString()
 }

@@ -36,6 +36,8 @@ import (
 	"go.uber.org/zap"
 )
 
+var _ Pauser = (*kafkaReader)(nil)
+
 // kafkaReader consumes records from a Kafka topic and verifies partition routing.
 type kafkaReader struct {
 	protocol   config.Protocol
@@ -74,7 +76,7 @@ func newKafkaReader(ctx context.Context, opts Options) *kafkaReader {
 		kgo.BrokerMaxReadBytes(brokerMaxReadBytes),
 	}
 
-	if tlsConfig := kafkaTLSConfig(upstreamURI); tlsConfig != nil {
+	if tlsConfig := kafkaTLSConfig(upstreamURI, opts.TLS); tlsConfig != nil {
 		kafkaOptions = append(kafkaOptions, kgo.DialTLSConfig(tlsConfig))
 	}
 
@@ -106,6 +108,14 @@ func newKafkaReader(ctx context.Context, opts Options) *kafkaReader {
 
 func (c *kafkaReader) Partitions() int32 {
 	return c.partitions
+}
+
+func (c *kafkaReader) Pause(ids []int32) {
+	c.client.PauseFetchPartitions(map[string][]int32{c.topic: ids})
+}
+
+func (c *kafkaReader) Resume(ids []int32) {
+	c.client.ResumeFetchPartitions(map[string][]int32{c.topic: ids})
 }
 
 func (c *kafkaReader) Read(ctx context.Context) ([]*Payload, error) {
@@ -148,9 +158,11 @@ func (c *kafkaReader) Close() {
 	c.client.Close()
 }
 
-func kafkaTLSConfig(upstreamURI *url.URL) *tls.Config {
+func kafkaTLSConfig(upstreamURI *url.URL, tlsOpts TLSOptions) *tls.Config {
 	query := upstreamURI.Query()
-	ca, cert, key := query.Get("ca"), query.Get("cert"), query.Get("key")
+	ca := cmp.Or(query.Get("ca"), tlsOpts.CA)
+	cert := cmp.Or(query.Get("cert"), tlsOpts.Cert)
+	key := cmp.Or(query.Get("key"), tlsOpts.Key)
 	if upstreamURI.Scheme != config.KafkaSSLScheme && cmp.Or(ca, cert, key) == "" {
 		return nil
 	}

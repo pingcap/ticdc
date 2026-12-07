@@ -790,32 +790,12 @@ func TestCheckpointTsMessageHandlerSkipsWriteAfterLocalFence(t *testing.T) {
 	heartbeatCollector.isClosed.Store(true)
 	appcontext.SetService(appcontext.HeartbeatCollector, heartbeatCollector)
 
-	handlerStarted := make(chan struct{})
-	proceed := make(chan struct{})
-	handlerDone := make(chan struct{})
-	go func() {
-		close(handlerStarted)
-		<-proceed
-		handler := &CheckpointTsMessageHandler{}
-		handler.Handle(manager, NewCheckpointTsMessage(&heartbeatpb.CheckpointTsMessage{
-			ChangefeedID: manager.changefeedID.ToPB(),
-			CheckpointTs: 100,
-		}))
-		close(handlerDone)
-	}()
-
-	select {
-	case <-handlerStarted:
-	case <-time.After(time.Second):
-		require.FailNow(t, "handler goroutine should start")
-	}
 	manager.LocalFence()
-	close(proceed)
-	select {
-	case <-handlerDone:
-	case <-time.After(time.Second):
-		require.FailNow(t, "handler should return without writing checkpoint ts")
-	}
+	handler := &CheckpointTsMessageHandler{}
+	handler.Handle(manager, NewCheckpointTsMessage(manager.GetMaintainerID(), &heartbeatpb.CheckpointTsMessage{
+		ChangefeedID: manager.changefeedID.ToPB(),
+		CheckpointTs: 100,
+	}))
 }
 
 func TestLocalFenceWithRedoEnabledBeforeRedoSinkInitialized(t *testing.T) {
