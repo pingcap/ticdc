@@ -14,6 +14,7 @@
 package mysql
 
 import (
+	"encoding/binary"
 	"testing"
 
 	"github.com/pingcap/ticdc/pkg/common"
@@ -127,17 +128,24 @@ func TestAppendKeyList(t *testing.T) {
 	chk.AppendNull(2)
 
 	row0 := chk.GetRow(0)
+	var expectedKey []byte
+	for _, tok := range []string{"-123456789", "9223372036855200050", "abcd"} {
+		expectedKey = binary.AppendUvarint(expectedKey, uint64(len(tok)))
+		expectedKey = append(expectedKey, tok...)
+	}
+
 	var scratch [128]byte
 	keyBytes, ok := appendKeyList(scratch[:0], &row0, tableInfo)
 	require.True(t, ok)
+	require.Equal(t, expectedKey, keyBytes)
 
 	gotHash, gotKey := genKeyAndHash(nil, &row0, tableInfo)
 	require.NotZero(t, gotHash)
-	require.Equal(t, keyBytes, gotKey)
-	require.Contains(t, string(gotKey), "abcd")
+	require.Equal(t, expectedKey, gotKey)
 
 	row1 := chk.GetRow(1)
-	nullKey, ok := appendKeyList(scratch[:0], &row1, tableInfo)
+	prefixed := append(scratch[:0], "pre"...)
+	nullKey, ok := appendKeyList(prefixed, &row1, tableInfo)
 	require.False(t, ok)
-	require.Empty(t, nullKey)
+	require.Equal(t, []byte("pre"), nullKey)
 }

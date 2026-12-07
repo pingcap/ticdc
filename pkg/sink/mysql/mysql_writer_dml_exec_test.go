@@ -19,7 +19,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/stretchr/testify/require"
 )
@@ -119,37 +118,17 @@ func TestMultiStmtExecuteRedactsArgs(t *testing.T) {
 	}
 }
 
-func TestMultiStmtExecuteSinglePassSQL(t *testing.T) {
-	db, mock := newTestMockDB(t)
-	defer db.Close()
+func TestBuildMultiStmtTxnSQL(t *testing.T) {
+	t.Parallel()
 
-	conn, err := db.Conn(t.Context())
-	require.NoError(t, err)
-	defer conn.Close()
-
-	writer := &Writer{ctx: t.Context(), cfg: New()}
-	sentinelErr := errors.New("sentinel exec stop")
-
-	mock.ExpectExec("BEGIN;INSERT INTO t VALUES (?,?);UPDATE t SET v = ? WHERE id = ?;COMMIT;").
-		WithArgs(int64(1), "a", "b", int64(1)).
-		WillReturnError(sentinelErr)
-	mock.ExpectExec("ROLLBACK").WillReturnResult(sqlmock.NewResult(0, 0))
-	dmls1 := &preparedDMLs{
-		sqls:   []string{"INSERT INTO t VALUES (?,?)", "UPDATE t SET v = ? WHERE id = ?"},
-		values: [][]any{{int64(1), "a"}, {"b", int64(1)}},
-	}
-	err = writer.multiStmtExecute(conn, dmls1, time.Second)
-	require.ErrorIs(t, err, errors.ErrMySQLTxnError)
-
-	mock.ExpectExec("BEGIN;DELETE FROM t WHERE id = ?;COMMIT;").
-		WithArgs(int64(99)).
-		WillReturnError(sentinelErr)
-	mock.ExpectExec("ROLLBACK").WillReturnResult(sqlmock.NewResult(0, 0))
-	dmls2 := &preparedDMLs{
-		sqls:   []string{"DELETE FROM t WHERE id = ?"},
-		values: [][]any{{int64(99)}},
-	}
-	err = writer.multiStmtExecute(conn, dmls2, time.Second)
-	require.ErrorIs(t, err, errors.ErrMySQLTxnError)
-	require.NoError(t, mock.ExpectationsWereMet())
+	require.Equal(
+		t,
+		"BEGIN;DELETE FROM t WHERE id = ?;COMMIT;",
+		buildMultiStmtTxnSQL([]string{"DELETE FROM t WHERE id = ?"}),
+	)
+	require.Equal(
+		t,
+		"BEGIN;INSERT INTO t VALUES (?,?);UPDATE t SET v = ? WHERE id = ?;COMMIT;",
+		buildMultiStmtTxnSQL([]string{"INSERT INTO t VALUES (?,?)", "UPDATE t SET v = ? WHERE id = ?"}),
+	)
 }

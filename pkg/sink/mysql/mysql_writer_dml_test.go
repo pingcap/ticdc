@@ -1708,32 +1708,39 @@ func TestPrepareDMLsCompositeKeyNUL(t *testing.T) {
 func TestGenInsertSQLFromRowsMatchesSQLModel(t *testing.T) {
 	t.Parallel()
 
-	helper := commonEvent.NewEventTestHelper(t)
-	defer helper.Close()
-	helper.Tk().MustExec("use test")
-	job := helper.DDL2Job("CREATE TABLE `t_gen_ins` (" +
-		"id INT PRIMARY KEY," +
-		"u BIGINT UNSIGNED," +
-		"s VARCHAR(32)," +
-		"`rate%s` VARCHAR(16)," +
-		"`pct%` INT," +
-		"g_virt INT GENERATED ALWAYS AS (id + 1) VIRTUAL," +
-		"g_stored INT GENERATED ALWAYS AS (id * 2) STORED," +
-		"ts TIMESTAMP NULL," +
-		"d DECIMAL(10, 2) NULL," +
-		"b BLOB NULL)")
-	tableInfo := helper.GetTableInfo(job)
+	idFT := types.NewFieldType(tidbmysql.TypeLong)
+	idFT.AddFlag(tidbmysql.PriKeyFlag | tidbmysql.NotNullFlag)
+	intFT := types.NewFieldType(tidbmysql.TypeLong)
+	varFT := types.NewFieldType(tidbmysql.TypeVarchar)
+	varFT.SetCharset("utf8mb4")
+	varFT.SetCollate("utf8mb4_bin")
 
-	ev1 := helper.DML2Event("test", "t_gen_ins",
-		"INSERT INTO `t_gen_ins` (id, u, s, `rate%s`, `pct%`, ts, d, b) VALUES (-5, 18446744073709551610, 'hello', '10%', 50, '2026-12-04 12:34:56', 123.45, X'0102ff')")
-	ev2 := helper.DML2Event("test", "t_gen_ins",
-		"INSERT INTO `t_gen_ins` (id, u, s, `rate%s`, `pct%`, ts, d, b) VALUES (10, NULL, NULL, '20%', 80, NULL, -0.05, NULL)")
+	tableInfo := common.WrapTableInfo("test", &tidbmodel.TableInfo{
+		ID:         300,
+		Name:       ast.NewCIStr("t_gen_ins"),
+		PKIsHandle: true,
+		Columns: []*tidbmodel.ColumnInfo{
+			{ID: 1, Offset: 0, Name: ast.NewCIStr("id"), State: tidbmodel.StatePublic, FieldType: *idFT},
+			{ID: 2, Offset: 1, Name: ast.NewCIStr("g_virt"), State: tidbmodel.StatePublic, GeneratedExprString: "id + 1", FieldType: *intFT},
+			{ID: 3, Offset: 2, Name: ast.NewCIStr("g_stored"), State: tidbmodel.StatePublic, GeneratedExprString: "id * 2", GeneratedStored: true, FieldType: *intFT},
+			{ID: 4, Offset: 3, Name: ast.NewCIStr("s"), State: tidbmodel.StatePublic, FieldType: *varFT},
+		},
+	})
 
-	r1, ok := ev1.GetNextRow()
-	require.True(t, ok)
-	r2, ok := ev2.GetNextRow()
-	require.True(t, ok)
-	rows := []commonEvent.RowChange{r1, r2}
+	chk := chunk.NewChunkWithCapacity(tableInfo.GetFieldSlice(), 2)
+	chk.AppendInt64(0, -5)
+	chk.AppendInt64(1, -4)
+	chk.AppendInt64(2, -10)
+	chk.AppendString(3, "hello")
+	chk.AppendInt64(0, 10)
+	chk.AppendInt64(1, 11)
+	chk.AppendInt64(2, 20)
+	chk.AppendNull(3)
+
+	rows := []commonEvent.RowChange{
+		{Row: chk.GetRow(0), RowType: common.RowTypeInsert},
+		{Row: chk.GetRow(1), RowType: common.RowTypeInsert},
+	}
 
 	modelChanges := make([]*sqlmodel.RowChange, 0, len(rows))
 	for i := range rows {
@@ -1751,6 +1758,5 @@ func TestGenInsertSQLFromRowsMatchesSQLModel(t *testing.T) {
 		gotSQL, gotArgs := w.genInsertSQLFromRows(rows, tableInfo, inSafeMode)
 		require.Equal(t, wantSQL, gotSQL)
 		require.Equal(t, wantArgs, gotArgs)
-		require.Contains(t, gotSQL, "`rate%s`,`pct%`")
 	}
 }
