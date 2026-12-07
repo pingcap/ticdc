@@ -17,6 +17,7 @@ import (
 	"math"
 	"time"
 
+	"github.com/pingcap/failpoint"
 	"github.com/pingcap/log"
 	"github.com/pingcap/ticdc/downstreamadapter/dispatcher"
 	"github.com/pingcap/ticdc/downstreamadapter/eventcollector"
@@ -30,33 +31,42 @@ import (
 
 func getDispatcherStatus(id common.DispatcherID, dispatcherItem dispatcher.Dispatcher, needCompleteStatus bool) (*heartbeatpb.TableSpanStatus, *cleanMap, *heartbeatpb.Watermark) {
 	heartBeatInfo := &dispatcher.HeartBeatInfo{}
-	// the merged dispatcher in preparing state, don't need to join the calculation of the heartbeat
-	// the dispatcher still not know the startTs of it, and the dispatchers to be merged are still in the calculation of the checkpointTs
-	if dispatcherItem.GetComponentStatus() == heartbeatpb.ComponentState_Preparing || dispatcherItem.GetComponentStatus() == heartbeatpb.ComponentState_MergeReady {
-		return nil, nil, nil
-	}
 	dispatcherItem.GetHeartBeatInfo(heartBeatInfo)
+	failpoint.Inject("afterReadDispatcherHeartbeat", func() {
+		failpoint.Call("github.com/pingcap/ticdc/downstreamadapter/dispatchermanager/afterReadDispatcherHeartbeat", dispatcherItem)
+	})
+	provisional := isProvisionalState(heartBeatInfo.ComponentStatus)
 	// If the dispatcher is in removing state, we need to check if it's closed successfully.
 	// If it's closed successfully, we could clean it up.
 	// TODO: we need to consider how to deal with the checkpointTs of the removed dispatcher if the message will be discarded.
 	if heartBeatInfo.IsRemoving {
 		watermark, ok := dispatcherItem.TryClose()
 		if ok {
+			nodeWatermark := &watermark
+			if provisional {
+				// An unactivated merge target has no final startTs. Its removal
+				// must still complete without contributing provisional progress.
+				nodeWatermark = nil
+			}
 			// If the dispatcher is removed successfully, we need to add the tableSpan into message whether needCompleteStatus is true or not.
 			return &heartbeatpb.TableSpanStatus{
 				ID:              id.ToPB(),
 				ComponentStatus: heartbeatpb.ComponentState_Stopped,
 				CheckpointTs:    watermark.CheckpointTs,
 				Mode:            dispatcherItem.GetMode(),
-			}, &cleanMap{dispatcherItem.GetId(), dispatcherItem.GetSchemaID(), dispatcherItem.GetMode()}, &watermark
+			}, &cleanMap{dispatcherItem.GetId(), dispatcherItem.GetSchemaID(), dispatcherItem.GetMode()}, nodeWatermark
 		}
 	}
+	// The source dispatchers still constrain progress until the merge target is active.
+	if provisional {
+		return nil, nil, nil
+	}
 	if needCompleteStatus {
-		if dispatcherItem.GetComponentStatus() == heartbeatpb.ComponentState_Initializing {
+		if heartBeatInfo.ComponentStatus == heartbeatpb.ComponentState_Initializing {
 			log.Debug("dispatcher is initializing",
 				zap.Stringer("changefeedID", dispatcherItem.GetChangefeedID()),
 				zap.Stringer("dispatcherID", id),
-				zap.Any("componentStatus", dispatcherItem.GetComponentStatus()),
+				zap.Any("componentStatus", heartBeatInfo.ComponentStatus),
 			)
 			return nil, nil, &heartBeatInfo.Watermark
 		}
@@ -109,7 +119,7 @@ func prepareMergeDispatcher[T dispatcher.Dispatcher](changefeedID common.ChangeF
 	dispatcherIDs []common.DispatcherID,
 	dispatcherMap *DispatcherMap[T],
 	mergedDispatcherID common.DispatcherID,
-	statusesChan chan dispatcher.TableSpanStatusWithSeq,
+	statusesChan chan *heartbeatpb.TableSpanStatus,
 ) bool {
 	if len(dispatcherIDs) < 2 {
 		log.Error("merge dispatcher failed, invalid dispatcherIDs",
@@ -120,14 +130,11 @@ func prepareMergeDispatcher[T dispatcher.Dispatcher](changefeedID common.ChangeF
 	if dispatcherItem, ok := dispatcherMap.Get(mergedDispatcherID); ok {
 		// if the status is working, means the mergeDispatcher is outdated, return the latest status info
 		if dispatcherItem.GetComponentStatus() == heartbeatpb.ComponentState_Working {
-			statusesChan <- dispatcher.TableSpanStatusWithSeq{
-				TableSpanStatus: &heartbeatpb.TableSpanStatus{
-					ID:              mergedDispatcherID.ToPB(),
-					CheckpointTs:    dispatcherItem.GetCheckpointTs(),
-					ComponentStatus: heartbeatpb.ComponentState_Working,
-					Mode:            dispatcherItem.GetMode(),
-				},
-				Seq: dispatcherMap.GetSeq(),
+			statusesChan <- &heartbeatpb.TableSpanStatus{
+				ID:              mergedDispatcherID.ToPB(),
+				CheckpointTs:    dispatcherItem.GetCheckpointTs(),
+				ComponentStatus: heartbeatpb.ComponentState_Working,
+				Mode:            dispatcherItem.GetMode(),
 			}
 		}
 		// otherwise, merge is in process, just return.
@@ -205,8 +212,7 @@ func registerMergeDispatcher[T dispatcher.Dispatcher](changefeedID common.Change
 	memQuota uint64,
 ) {
 	mergedDispatcher.SetComponentStatus(heartbeatpb.ComponentState_Preparing)
-	seq := dispatcherMap.Set(mergedDispatcherID, mergedDispatcher)
-	mergedDispatcher.SetSeq(seq)
+	dispatcherMap.Set(mergedDispatcherID, mergedDispatcher)
 	schemaIDToDispatchers.Set(mergedDispatcher.GetSchemaID(), mergedDispatcherID)
 	metricDispatcherCount.Inc()
 
@@ -238,48 +244,54 @@ func removeDispatcher[T dispatcher.Dispatcher](e *DispatcherManager,
 	changefeedID := e.changefeedID
 	statusesChan := e.sharedInfo.GetStatusesChan()
 
+	// Publish removal intent under the same lock used by merge activation.
+	e.writePathMu.Lock()
 	dispatcherItem, ok := dispatcherMap.Get(id)
+	alreadyRemoving := ok && dispatcherItem.GetTryRemoving()
+	if ok && !alreadyRemoving {
+		dispatcherItem.SetTryRemoving()
+	}
+	e.writePathMu.Unlock()
 	if ok {
-		if dispatcherItem.GetTryRemoving() {
+		if alreadyRemoving {
 			log.Info("dispatcher is already in removing state, skip repeated remove request",
 				zap.Stringer("changefeedID", changefeedID),
 				zap.Stringer("dispatcherID", id))
 			return
 		}
 
-		// Perform fast synchronous cleanup operations
-		appcontext.GetService[*eventcollector.EventCollector](appcontext.EventCollector).RemoveDispatcher(dispatcherItem)
-
-		// for non-mysql class sink, only the event dispatcher manager with table trigger event dispatcher need to receive the checkpointTs message.
-		needCheckpointUpdates := commonEvent.NeedTableNameStoreAndCheckpointTs(sinkType == common.MysqlSinkType, e.sharedInfo.EnableActiveActive())
-		if common.IsDefaultMode(dispatcherItem.GetMode()) && dispatcherItem.IsTableTriggerDispatcher() && needCheckpointUpdates {
-			err := appcontext.GetService[*HeartBeatCollector](appcontext.HeartbeatCollector).RemoveCheckpointTsMessage(changefeedID)
-			if err != nil {
-				log.Error("remove checkpointTs message failed",
-					zap.Stringer("changefeedID", changefeedID),
-					zap.Error(err),
-				)
-			}
-		}
-
-		e.submitRemoveDispatcherTask(dispatcherItem)
-
-		dispatcherItem.SetTryRemoving()
-
-		log.Info("submitted async remove task",
-			zap.Stringer("changefeedID", changefeedID),
-			zap.Stringer("dispatcherID", id))
+		removeDispatcherAfterMark(e, dispatcherItem, sinkType)
 	} else {
-		statusesChan <- dispatcher.TableSpanStatusWithSeq{
-			TableSpanStatus: &heartbeatpb.TableSpanStatus{
-				ID:              id.ToPB(),
-				ComponentStatus: heartbeatpb.ComponentState_Stopped,
-				// If the dispatcherItem is not existed, we use sinkType to check
-				Mode: common.GetModeBySinkType(sinkType),
-			},
-			Seq: dispatcherMap.GetSeq(),
+		statusesChan <- &heartbeatpb.TableSpanStatus{
+			ID:              id.ToPB(),
+			ComponentStatus: heartbeatpb.ComponentState_Stopped,
+			// If the dispatcherItem is not existed, we use sinkType to check
+			Mode: common.GetModeBySinkType(sinkType),
 		}
 	}
+}
+
+// removeDispatcherAfterMark finishes removal admission without looking up the ID
+// again. The caller owns removal after setting TryRemoving under writePathMu.
+func removeDispatcherAfterMark(e *DispatcherManager, dispatcherItem dispatcher.Dispatcher, sinkType common.SinkType) {
+	changefeedID := e.changefeedID
+	appcontext.GetService[*eventcollector.EventCollector](appcontext.EventCollector).RemoveDispatcher(dispatcherItem)
+
+	// For non-mysql class sinks, only the table trigger dispatcher receives checkpoint updates.
+	needCheckpointUpdates := commonEvent.NeedTableNameStoreAndCheckpointTs(sinkType == common.MysqlSinkType, e.sharedInfo.EnableActiveActive())
+	if common.IsDefaultMode(dispatcherItem.GetMode()) && dispatcherItem.IsTableTriggerDispatcher() && needCheckpointUpdates {
+		err := appcontext.GetService[*HeartBeatCollector](appcontext.HeartbeatCollector).RemoveCheckpointTsMessage(changefeedID)
+		if err != nil {
+			log.Error("remove checkpointTs message failed",
+				zap.Stringer("changefeedID", changefeedID),
+				zap.Error(err),
+			)
+		}
+	}
+	e.submitRemoveDispatcherTask(dispatcherItem)
+	log.Info("submitted async remove task",
+		zap.Stringer("changefeedID", changefeedID),
+		zap.Stringer("dispatcherID", dispatcherItem.GetId()))
 }
 
 func (e *DispatcherManager) submitRemoveDispatcherTask(dispatcherItem dispatcher.Dispatcher) {
