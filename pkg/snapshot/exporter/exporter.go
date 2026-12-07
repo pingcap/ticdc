@@ -516,7 +516,7 @@ func (s *Runner) waitForSpace(ctx context.Context, id string) error {
 			return err
 		}
 		reserve := int64(max(1, s.Workers)) * (64 << 20)
-		if int64(stat.Bavail)*int64(stat.Bsize) >= s.MinFreeBytes && (s.DiskQuota == 0 || used+reserve < s.DiskQuota) {
+		if int64(stat.Bavail*uint64(stat.Bsize)) >= s.MinFreeBytes && (s.DiskQuota == 0 || used+reserve < s.DiskQuota) {
 			if blocked {
 				return s.update(id, func(j *Job) error {
 					if err := activeJob(j); err != nil {
