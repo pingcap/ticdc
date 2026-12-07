@@ -71,13 +71,26 @@ func (w *Writer) prepareDMLs(events []*commonEvent.DMLEvent) (*preparedDMLs, err
 	dmls := dmlsPool.Get().(*preparedDMLs)
 	dmls.reset()
 
-	// calculate metrics
-	for _, event := range events {
+	// Calculate metrics and check whether all events belong to the same table and schema version.
+	sameGroup := len(events) > 0
+	var (
+		firstTableID  int64
+		firstUpdateTS uint64
+	)
+	for i, event := range events {
 		dmls.rowCount += int(event.Len())
 		if len(dmls.tsPairs) == 0 || dmls.tsPairs[len(dmls.tsPairs)-1].startTs != event.StartTs {
 			dmls.tsPairs = append(dmls.tsPairs, tsPair{startTs: event.StartTs, commitTs: event.CommitTs})
 		}
 		dmls.approximateSize += event.GetSize()
+		if i == 0 {
+			firstTableID = event.GetTableID()
+			firstUpdateTS = event.TableInfo.GetUpdateTS()
+			continue
+		}
+		if sameGroup && (event.GetTableID() != firstTableID || event.TableInfo.GetUpdateTS() != firstUpdateTS) {
+			sameGroup = false
+		}
 	}
 
 	// Step 1 & 2: group the events by table ID and updateTs, then prepare DMLs.
@@ -103,20 +116,9 @@ func (w *Writer) prepareDMLs(events []*commonEvent.DMLEvent) (*preparedDMLs, err
 		dmls.rowTypes = append(dmls.rowTypes, rowTypesList...)
 	}
 
-	if len(events) > 0 {
-		sameGroup := true
-		firstTableID := events[0].GetTableID()
-		firstUpdateTS := events[0].TableInfo.GetUpdateTS()
-		for i := 1; i < len(events); i++ {
-			if events[i].GetTableID() != firstTableID || events[i].TableInfo.GetUpdateTS() != firstUpdateTS {
-				sameGroup = false
-				break
-			}
-		}
-		if sameGroup {
-			appendGroup(events)
-			return dmls, nil
-		}
+	if sameGroup {
+		appendGroup(events)
+		return dmls, nil
 	}
 
 	eventsGroupSortedByUpdateTs := groupEventsByTable(events)

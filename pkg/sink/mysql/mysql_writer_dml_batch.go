@@ -26,6 +26,14 @@ import (
 	"go.uber.org/zap"
 )
 
+const (
+	// Cap retained scratch entries at 2x maxMaxTxnRow (2048) so outlier batches
+	// do not stay pinned across up to 64+ per-worker writers.
+	maxRetainedSafeModeEntries = 4096
+	// Pair 4096 keys at ~64 B/key (256 KiB) to bound per-writer key arena retention.
+	maxRetainedSafeModeKeyArena = 256 << 10
+)
+
 // mysql_writer DML flow exposes three batching levels:
 //  1. Normal SQL: one row → one statement, no batching (`generateNormalSQL`/`generateNormalSQLs`).
 //  2. Per-event batch: rows inside a single DMLEvent are grouped before execution
@@ -169,33 +177,13 @@ func (w *Writer) generateBatchSQLsPerEvent(events []*commonEvent.DMLEvent) ([]st
 
 // ========= Cross-event batch: multiple DMLEvents ========
 
-// buildRowChangesForUnSafeBatch merges row changes within the same batch following the
-// unsafe-mode algorithm that splits delete/update/insert combinations.
-// It returns the merged rows which can be used to generate final SQLs.
-// for generate batch sql for multi events, we first need to compare the rows with the same pk, to generate the final rows.
-// because for the batch sqls, we will first execute delete sqls, then update sqls, and finally insert sqls.
-// Here we mainly divide it into 2 cases:
-//  1. if all the events are in unsafe mode, we need to split update into delete and insert. So we first split each update row into a delete and a insert one.
-//     Then compare all delete and insert rows, to delete useless rows.
-//     if the previous row is Insert A, and the next row is Delete A -- Romove the `Insert A` one.
-//
-// 2. if all the events are in safe mode:
-// Consider we will split the event if PK is changed, so the Update will not change the PK
-// for the rows comparation, there are six situations:
-// 1. the previous row is Delete A, the next row is Insert A. --- we don't need to combine the rows.
-// 2. the previous row is Delete A, the next row is Update xx where A . --- we don't need to combine the rows.
-// 3. the previous row is Insert A, the next row is Delete A. --- remove the row of `Insert A`
-// 4. the previous row is Insert A, the next row is Update xx where A --  remove the row of `Insert A`, change the row `Update A` to `Insert A`
-// 5. the previous row is Update xx where A, the next row is Delete A. --- remove the row `Update xx where A`
-// 6. the previous row is Update xx where A, the next row is Update xx where A. --- we need to remove the row, and change the second Update's preRows = first Update's preRows
-//
-// For these all changes to row, we will continue to compare from the beginnning to the end, until there is no change.
-// Then we can generate the final sql of delete/update/insert.
-//
-// generateBatchSQL decides which batch algorithm (safe vs unsafe) should be used and
-// returns the SQLs/args pairs accordingly.
-// Considering the batch algorithm in safe mode is O(n^3), which n is the number of rows.
-// So we need to limit the number of rows in one batch to avoid performance issues.
+// generateBatchSQL selects the cross-event batching path for a single table/schema group:
+//   - Single event: delegates directly to generateSQLForSingleEvent.
+//   - Safe mode: expands updates into delete+insert pairs and deduplicates by primary/unique key
+//     in O(n) average time via hash map, emitting batched DELETEs followed by REPLACE INTOs
+//     (falling back to per-event batching on hash collision).
+//   - Unsafe mode: merges conflicting row changes per key via buildRowChangesForUnSafeBatch
+//     and emits batched DELETE, UPDATE, and INSERT statements in order.
 func (w *Writer) generateBatchSQL(events []*commonEvent.DMLEvent) ([]string, [][]interface{}, []common.RowType) {
 	if len(events) == 0 {
 		return []string{}, [][]interface{}{}, []common.RowType{}
@@ -402,14 +390,6 @@ func (w *Writer) generateBatchSQLInUnSafeMode(events []*commonEvent.DMLEvent) ([
 	}
 	return w.batchSingleTxnRowChanges(rowVals, tableInfo, false)
 }
-
-const (
-	// Cap retained scratch entries at 2x maxMaxTxnRow (2048) so outlier batches
-	// do not stay pinned across up to 64+ per-worker writers.
-	maxRetainedSafeModeEntries = 4096
-	// Pair 4096 keys at ~64 B/key (256 KiB) to bound per-writer key arena retention.
-	maxRetainedSafeModeKeyArena = 256 << 10
-)
 
 type safeModeEntry struct {
 	keyOff int

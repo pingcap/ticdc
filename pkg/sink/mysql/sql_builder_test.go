@@ -401,6 +401,8 @@ func TestPutPreparedDMLs(t *testing.T) {
 	require.Zero(t, normal.approximateSize)
 	require.Empty(t, normal.sqls[:1][0])
 	require.Nil(t, normal.values[:1][0])
+	require.Zero(t, normal.rowTypes[:1][0])
+	require.Zero(t, normal.tsPairs[:1][0])
 	putPreparedDMLs(normal)
 
 	oversized := &preparedDMLs{

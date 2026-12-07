@@ -32,6 +32,10 @@ import (
 	"go.uber.org/zap"
 )
 
+// Cap pooled args at 16384 (~640 KiB at 40 B per driver.NamedValue) so oversized
+// wide-table spikes are GC'd while sync.Pool shares common buffers across writers and frees them when idle.
+const maxRetainedMultiStmtArgsCap = 16384
+
 // execDMLWithMaxRetries executes prepared DMLs with retry/backoff handling.
 func (w *Writer) execDMLWithMaxRetries(dmls *preparedDMLs) error {
 	if len(dmls.sqls) != len(dmls.values) || len(dmls.sqls) != len(dmls.rowTypes) {
@@ -206,10 +210,6 @@ func (w *Writer) sequenceExecute(
 	}
 	return nil
 }
-
-// Cap pooled args at 16384 (~640 KiB at 40 B per driver.NamedValue) so oversized
-// wide-table spikes are GC'd while sync.Pool shares common buffers across writers and frees them when idle.
-const maxRetainedMultiStmtArgsCap = 16384
 
 var multiStmtArgsPool = sync.Pool{
 	New: func() any {
