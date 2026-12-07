@@ -26,4 +26,26 @@ type Schema struct {
 type SchemaBundle struct {
 	SnapshotTS uint64   `json:"snapshot_ts"`
 	Tables     []Schema `json:"tables"`
+	// SQL is absent for the existing Kafka/storage bundle format.
+	SQL *SQLSchema `json:"sql,omitempty"`
+}
+
+type DatabaseSchema struct {
+	Name  string `json:"name"`
+	Data  []byte `json:"database_info"`
+	Query string `json:"query"`
+}
+
+type TableSchema struct {
+	Schema  string `json:"schema"`
+	Name    string `json:"name"`
+	TableID int64  `json:"logical_table_id"`
+	Data    []byte `json:"table_info"`
+	Query   string `json:"query"`
+}
+
+// SQLSchema retains full logical metadata separately from physical decode spans.
+type SQLSchema struct {
+	Databases []DatabaseSchema `json:"databases"`
+	Tables    []TableSchema    `json:"tables"`
 }

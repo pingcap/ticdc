@@ -227,3 +227,47 @@ func TestApplyRangesDiscoversWorkWhileAnotherRangeWaitsForAck(t *testing.T) {
 	close(releaseSlow)
 	require.NoError(t, <-done)
 }
+
+func TestControllerPersistsTargetIntentBeforeDDLAndResumes(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	repo, capture := NewMockRepository(ctrl), NewMockCapture(ctrl)
+	id := common.NewChangeFeedIDWithName("sql", common.DefaultKeyspaceName)
+	var saved *protocol.State
+	repo.EXPECT().LoadSnapshot(gomock.Any(), id, uint64(1)).DoAndReturn(func(context.Context, common.ChangeFeedID, uint64) (*protocol.State, error) {
+		if saved == nil {
+			return nil, nil
+		}
+		copy := *saved
+		return &copy, nil
+	}).AnyTimes()
+	repo.EXPECT().SaveSnapshot(gomock.Any(), id, uint64(1), gomock.Any()).DoAndReturn(func(_ context.Context, _ common.ChangeFeedID, _ uint64, state *protocol.State) error {
+		copy := *state
+		saved = &copy
+		return nil
+	}).AnyTimes()
+	capture.EXPECT().AbortSnapshot(id).Times(3)
+	checks, prepares := 0, 0
+	c := Controller{
+		ID: id, Epoch: 1, TS: 42, ArtifactDir: t.TempDir(), Config: &protocol.Config{}, Repository: repo, Capture: capture,
+		Freeze: func() (SchemaBundle, []protocol.Span, error) { return SchemaBundle{SnapshotTS: 42}, nil, nil },
+		CheckTarget: func(context.Context, SchemaBundle) error {
+			checks++
+			return protocol.Invalid("target table already exists")
+		},
+		PrepareTarget: func(context.Context, SchemaBundle) error {
+			prepares++
+			require.True(t, saved.TargetPreparationStarted)
+			return protocol.Invalid("DDL interrupted")
+		},
+	}
+	require.ErrorContains(t, c.Run(t.Context()), "already exists")
+	require.False(t, saved.TargetPreparationStarted)
+	require.Zero(t, prepares)
+	c.CheckTarget = func(context.Context, SchemaBundle) error { checks++; return nil }
+	require.ErrorContains(t, c.Run(t.Context()), "DDL interrupted")
+	require.True(t, saved.TargetPreparationStarted)
+	c.CheckTarget = func(context.Context, SchemaBundle) error { t.Fatal("resume rechecked empty target"); return nil }
+	require.ErrorContains(t, c.Run(t.Context()), "DDL interrupted")
+	require.Equal(t, 2, checks)
+	require.Equal(t, 2, prepares)
+}

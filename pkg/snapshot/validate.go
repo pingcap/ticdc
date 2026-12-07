@@ -33,9 +33,23 @@ func Validate(cfg *config.ChangefeedConfig) error {
 		if options.RequiredAcks == kafka.NoResponse {
 			return protocol.Invalid("snapshot requires Kafka acknowledgements")
 		}
+	case config.MySQLScheme, config.MySQLSSLScheme, config.TiDBScheme, config.TiDBSSLScheme:
+		if cfg.BDRMode || cfg.EnableActiveActive {
+			return protocol.Invalid("snapshot SQL supports ordinary one-way replication")
+		}
+		if cfg.SinkConfig != nil {
+			if len(cfg.SinkConfig.ColumnSelectors) != 0 {
+				return protocol.Invalid("snapshot SQL does not support column selectors")
+			}
+			for _, rule := range cfg.SinkConfig.DispatchRules {
+				if rule != nil && (rule.TargetSchema != "" || rule.TargetTable != "") {
+					return protocol.Invalid("snapshot SQL does not support table routing")
+				}
+			}
+		}
 	case config.S3Scheme, config.FileScheme, config.GCSScheme, config.GSScheme, config.AzblobScheme, config.AzureScheme:
 	default:
-		return protocol.Invalid("snapshot supports Kafka and cloud storage sinks")
+		return protocol.Invalid("snapshot supports TiDB, Kafka and cloud storage sinks")
 	}
 	if cfg.Consistent != nil && util.GetOrZero(cfg.Consistent.Level) != "none" && util.GetOrZero(cfg.Consistent.Level) != "" {
 		return protocol.Invalid("snapshot does not support redo")

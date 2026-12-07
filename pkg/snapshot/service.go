@@ -343,9 +343,12 @@ func (s *Service) execute(ctx context.Context, req request) error {
 	}
 	gate, _ := appcontext.TryGetService[*writelease.Gate](appcontext.CaptureWriteGate)
 	var writer *Writer
+	var mysqlTarget *mysqlTarget
 	scheme := config.GetScheme(uri)
 	if scheme == config.KafkaScheme || scheme == config.KafkaSSLScheme {
 		writer, err = newKafkaWriter(ctx, cfg, uri, gate, statistics)
+	} else if config.IsMySQLCompatibleScheme(scheme) {
+		writer, mysqlTarget, err = newMySQLWriter(ctx, cfg, uri, gate, statistics)
 	} else {
 		writer, err = newStorageWriter(ctx, cfg, req.Keyspace, gate, statistics)
 	}
@@ -379,6 +382,9 @@ func (s *Service) execute(ctx context.Context, req request) error {
 		Freeze: func() (bootstrap.SchemaBundle, []protocol.Span, error) {
 			return bundle, spans, nil
 		},
+	}
+	if mysqlTarget != nil {
+		ctl.CheckTarget, ctl.PrepareTarget = mysqlTarget.checkEmpty, mysqlTarget.prepare
 	}
 	err = ctl.Run(ctx)
 	if err == nil {

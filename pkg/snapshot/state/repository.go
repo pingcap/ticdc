@@ -72,6 +72,9 @@ func (b *Repository) save(ctx context.Context, id common.ChangeFeedID, epoch uin
 			if old.InputDigest != "" && old.InputDigest != next.InputDigest {
 				return protocol.Invalid("frozen snapshot input changed")
 			}
+			if old.TargetPreparationStarted && !next.TargetPreparationStarted {
+				return protocol.Invalid("cannot reset snapshot target preparation")
+			}
 		}
 		if next.Phase == "SNAPSHOT_COMMITTED" && (next.PlanRef.URI == "" || next.Applied != next.Total) {
 			return protocol.Invalid("incomplete snapshot commit")

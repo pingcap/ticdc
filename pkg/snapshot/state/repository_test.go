@@ -66,3 +66,20 @@ func TestPausedSnapshotRemainsReadableButCannotWrite(t *testing.T) {
 	raw.EXPECT().Get(gomock.Any(), gomock.Any()).Return(&clientv3.GetResponse{Kvs: []*mvccpb.KeyValue{{Value: []byte(data), ModRevision: 7}}}, nil)
 	require.ErrorContains(t, repo.SaveSnapshot(context.Background(), id, 2, next), "no longer active")
 }
+
+func TestTargetPreparationIntentCannotBeReset(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	client, raw := etcd.NewMockCDCEtcdClient(ctrl), etcd.NewMockClient(ctrl)
+	client.EXPECT().GetEtcdClient().Return(raw).AnyTimes()
+	client.EXPECT().GetClusterID().Return("test").AnyTimes()
+	id := common.NewChangeFeedIDWithName("sql", common.DefaultKeyspaceName)
+	info := &config.ChangeFeedInfo{ChangefeedID: id, Epoch: 2, State: config.StateNormal}
+	data, err := info.Marshal()
+	require.NoError(t, err)
+	raw.EXPECT().Get(gomock.Any(), gomock.Any()).Return(&clientv3.GetResponse{Kvs: []*mvccpb.KeyValue{{Value: []byte(data), ModRevision: 7}}}, nil)
+	old := &protocol.State{Generation: "g", SnapshotID: "g", SnapshotTS: 42, TargetPreparationStarted: true}
+	next := *old
+	next.TargetPreparationStarted = false
+	client.EXPECT().GetChangeFeedStatus(gomock.Any(), id).Return(&config.ChangeFeedStatus{Snapshot: old}, int64(1), nil)
+	require.ErrorContains(t, (&Repository{Client: client}).SaveSnapshot(t.Context(), id, 2, &next), "cannot reset")
+}

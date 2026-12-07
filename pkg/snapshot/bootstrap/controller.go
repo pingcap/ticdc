@@ -32,6 +32,8 @@ type Controller struct {
 	Repository        Repository
 	Capture           Capture
 	Freeze            func() (SchemaBundle, []protocol.Span, error)
+	CheckTarget       func(context.Context, SchemaBundle) error
+	PrepareTarget     func(context.Context, SchemaBundle) error
 }
 
 func (c Controller) Run(ctx context.Context) (result error) {
@@ -122,6 +124,28 @@ func (c Controller) Run(ctx context.Context) (result error) {
 	var spec protocol.Spec
 	if err = protocol.Read(state.SpecRef, &spec); err != nil {
 		return err
+	}
+	if c.PrepareTarget != nil {
+		c.Statistics.Start("schema")
+		// Validate all selected names before any target mutation. The intent is
+		// stored in changefeed status, so it survives losing the executor's disk.
+		if !state.TargetPreparationStarted {
+			if c.CheckTarget == nil {
+				return protocol.Invalid("missing snapshot target preflight")
+			}
+			if err = c.CheckTarget(ctx, bundle); err != nil {
+				return err
+			}
+			state.TargetPreparationStarted = true
+			if err = save(); err != nil {
+				return err
+			}
+		}
+		if err = c.PrepareTarget(ctx, bundle); err != nil {
+			c.Statistics.Error("schema")
+			return err
+		}
+		c.Statistics.Finish("schema")
 	}
 	if c.CSEBinary == "" {
 		return protocol.Invalid("snapshot export requires a configured CSE binary")

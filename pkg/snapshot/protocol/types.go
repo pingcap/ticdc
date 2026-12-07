@@ -105,6 +105,9 @@ type State struct {
 	Total       int       `json:"total"`
 	Executor    string    `json:"executor,omitempty"`
 	InputDigest string    `json:"input_digest,omitempty"`
+	// Persisted before the first target DDL. Relocation must preserve this intent:
+	// an existing table is a conflict only for a fresh snapshot, not its retry.
+	TargetPreparationStarted bool `json:"target_preparation_started,omitempty"`
 }
 
 // Config controls the independent snapshot pipeline. Quotas are in bytes.
