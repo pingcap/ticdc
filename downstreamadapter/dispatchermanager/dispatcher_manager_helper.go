@@ -241,27 +241,12 @@ func removeDispatcher[T dispatcher.Dispatcher](e *DispatcherManager,
 	dispatcherMap *DispatcherMap[T],
 	sinkType common.SinkType,
 ) {
-	removeDispatcherIfMatch(e, id, dispatcherMap, sinkType, nil)
-}
-
-// removeDispatcherIfMatch prevents a delayed rollback from removing a new
-// dispatcher registered with the same ID. A nil expected target matches any entry.
-func removeDispatcherIfMatch[T dispatcher.Dispatcher](e *DispatcherManager,
-	id common.DispatcherID,
-	dispatcherMap *DispatcherMap[T],
-	sinkType common.SinkType,
-	expected dispatcher.Dispatcher,
-) {
 	changefeedID := e.changefeedID
 	statusesChan := e.sharedInfo.GetStatusesChan()
 
 	// Publish removal intent under the same lock used by merge activation.
 	e.writePathMu.Lock()
 	dispatcherItem, ok := dispatcherMap.Get(id)
-	if expected != nil && (!ok || any(dispatcherItem) != expected) {
-		e.writePathMu.Unlock()
-		return
-	}
 	alreadyRemoving := ok && dispatcherItem.GetTryRemoving()
 	if ok && !alreadyRemoving {
 		dispatcherItem.SetTryRemoving()
@@ -275,26 +260,7 @@ func removeDispatcherIfMatch[T dispatcher.Dispatcher](e *DispatcherManager,
 			return
 		}
 
-		// Perform fast synchronous cleanup operations
-		appcontext.GetService[*eventcollector.EventCollector](appcontext.EventCollector).RemoveDispatcher(dispatcherItem)
-
-		// for non-mysql class sink, only the event dispatcher manager with table trigger event dispatcher need to receive the checkpointTs message.
-		needCheckpointUpdates := commonEvent.NeedTableNameStoreAndCheckpointTs(sinkType == common.MysqlSinkType, e.sharedInfo.EnableActiveActive())
-		if common.IsDefaultMode(dispatcherItem.GetMode()) && dispatcherItem.IsTableTriggerDispatcher() && needCheckpointUpdates {
-			err := appcontext.GetService[*HeartBeatCollector](appcontext.HeartbeatCollector).RemoveCheckpointTsMessage(changefeedID)
-			if err != nil {
-				log.Error("remove checkpointTs message failed",
-					zap.Stringer("changefeedID", changefeedID),
-					zap.Error(err),
-				)
-			}
-		}
-
-		e.submitRemoveDispatcherTask(dispatcherItem)
-
-		log.Info("submitted async remove task",
-			zap.Stringer("changefeedID", changefeedID),
-			zap.Stringer("dispatcherID", id))
+		removeDispatcherAfterMark(e, dispatcherItem, sinkType)
 	} else {
 		statusesChan <- &heartbeatpb.TableSpanStatus{
 			ID:              id.ToPB(),
@@ -303,6 +269,29 @@ func removeDispatcherIfMatch[T dispatcher.Dispatcher](e *DispatcherManager,
 			Mode: common.GetModeBySinkType(sinkType),
 		}
 	}
+}
+
+// removeDispatcherAfterMark finishes removal admission without looking up the ID
+// again. The caller owns removal after setting TryRemoving under writePathMu.
+func removeDispatcherAfterMark(e *DispatcherManager, dispatcherItem dispatcher.Dispatcher, sinkType common.SinkType) {
+	changefeedID := e.changefeedID
+	appcontext.GetService[*eventcollector.EventCollector](appcontext.EventCollector).RemoveDispatcher(dispatcherItem)
+
+	// For non-mysql class sinks, only the table trigger dispatcher receives checkpoint updates.
+	needCheckpointUpdates := commonEvent.NeedTableNameStoreAndCheckpointTs(sinkType == common.MysqlSinkType, e.sharedInfo.EnableActiveActive())
+	if common.IsDefaultMode(dispatcherItem.GetMode()) && dispatcherItem.IsTableTriggerDispatcher() && needCheckpointUpdates {
+		err := appcontext.GetService[*HeartBeatCollector](appcontext.HeartbeatCollector).RemoveCheckpointTsMessage(changefeedID)
+		if err != nil {
+			log.Error("remove checkpointTs message failed",
+				zap.Stringer("changefeedID", changefeedID),
+				zap.Error(err),
+			)
+		}
+	}
+	e.submitRemoveDispatcherTask(dispatcherItem)
+	log.Info("submitted async remove task",
+		zap.Stringer("changefeedID", changefeedID),
+		zap.Stringer("dispatcherID", dispatcherItem.GetId()))
 }
 
 func (e *DispatcherManager) submitRemoveDispatcherTask(dispatcherItem dispatcher.Dispatcher) {
