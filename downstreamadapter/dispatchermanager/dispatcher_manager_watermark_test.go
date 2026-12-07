@@ -62,6 +62,35 @@ func addWatermarkTestDispatcher(manager *DispatcherManager, mode int64, span *he
 	return d
 }
 
+func TestFullHeartbeatUsesComponentStatusSnapshot(t *testing.T) {
+	for _, mode := range []int64{common.DefaultMode, common.RedoMode} {
+		t.Run(common.StringMode(mode), func(t *testing.T) {
+			manager := newWatermarkTestManager(t, mode)
+			span := common.TableIDToComparableSpan(1, 1)
+			target := addWatermarkTestDispatcher(manager, mode, &span, 100)
+			target.SetComponentStatus(heartbeatpb.ComponentState_Initializing)
+			advanced := false
+			const point = "github.com/pingcap/ticdc/downstreamadapter/dispatchermanager/afterReadDispatcherHeartbeat"
+			require.NoError(t, failpoint.EnableCall(point, func(d dispatcher.Dispatcher) {
+				if d == target {
+					target.SetComponentStatus(heartbeatpb.ComponentState_Working)
+					advanced = true
+				}
+			}))
+			t.Cleanup(func() { require.NoError(t, failpoint.Disable(point)) })
+			request := manager.aggregateDispatcherHeartbeats(true)
+			if !advanced {
+				t.Skip("requires failpoint instrumentation")
+			}
+			require.Empty(t, request.Statuses, "an Initializing snapshot must be withheld even if the live state has advanced")
+			request = manager.aggregateDispatcherHeartbeats(true)
+			require.Len(t, request.Statuses, 1)
+			require.Equal(t, heartbeatpb.ComponentState_Working, request.Statuses[0].ComponentStatus)
+			require.Equal(t, mode, request.Statuses[0].Mode)
+		})
+	}
+}
+
 func TestFullHeartbeatWatermarkCoversWorkingDispatchers(t *testing.T) {
 	for _, mode := range []int64{common.DefaultMode, common.RedoMode} {
 		t.Run(common.StringMode(mode), func(t *testing.T) {

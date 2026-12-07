@@ -62,11 +62,11 @@ func getDispatcherStatus(id common.DispatcherID, dispatcherItem dispatcher.Dispa
 		return nil, nil, nil
 	}
 	if needCompleteStatus {
-		if dispatcherItem.GetComponentStatus() == heartbeatpb.ComponentState_Initializing {
+		if heartBeatInfo.ComponentStatus == heartbeatpb.ComponentState_Initializing {
 			log.Debug("dispatcher is initializing",
 				zap.Stringer("changefeedID", dispatcherItem.GetChangefeedID()),
 				zap.Stringer("dispatcherID", id),
-				zap.Any("componentStatus", dispatcherItem.GetComponentStatus()),
+				zap.Any("componentStatus", heartBeatInfo.ComponentStatus),
 			)
 			return nil, nil, &heartBeatInfo.Watermark
 		}
