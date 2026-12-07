@@ -192,7 +192,7 @@ type DispatcherManager struct {
 	// Shared info for all dispatchers
 	sharedInfo *dispatcher.SharedInfo
 
-	metering meteringSealer
+	metering meteringCounter
 
 	metricTableTriggerEventDispatcherCount prometheus.Gauge
 	metricEventDispatcherCount             prometheus.Gauge
@@ -252,6 +252,7 @@ func NewDispatcherManager(
 		schemaIDToDispatchers: dispatcher.NewSchemaIDToDispatchers(),
 		sinkQuota:             cfConfig.MemoryQuota,
 		redoEnabled:           isRedoConfigEnabled(cfConfig),
+		metering:              newMeteringCounter(),
 
 		metricTableTriggerEventDispatcherCount: tableTriggerEventDispatcherGauge.WithLabelValues(changefeedID.Keyspace(), changefeedID.Name(), "eventDispatcher"),
 		metricEventDispatcherCount:             eventDispatcherGauge.WithLabelValues(changefeedID.Keyspace(), changefeedID.Name(), "eventDispatcher"),
@@ -1009,9 +1010,22 @@ func (e *DispatcherManager) aggregateDispatcherHeartbeats(needCompleteStatus boo
 	e.metricCheckpointTsLag.Set(float64(oracle.GetPhysical(pdTime)-phyCheckpointTs) / 1e3)
 	e.metricResolvedTsLag.Set(float64(oracle.GetPhysical(pdTime)-phyResolvedTs) / 1e3)
 
-	message.CoordinatorVersion, message.MeteringSeq, message.MeteringBytes = e.metering.Sealed()
+	if dmEpoch, bytes := e.GetMeteringSnapshot(); dmEpoch > 0 {
+		message.DmEpoch = dmEpoch
+		message.MeteringBytes = bytes
+		e.metering.MarkSent(bytes)
+	}
 
 	return &message
+}
+
+// GetMeteringSnapshot returns (dm_epoch, metering_bytes) when traffic metering
+// is enabled on this DispatcherManager, or (0, 0) otherwise.
+func (e *DispatcherManager) GetMeteringSnapshot() (dmEpoch, totalBytes uint64) {
+	if e.sharedInfo == nil || !e.sharedInfo.IsTrafficMeteringEnabled() {
+		return 0, 0
+	}
+	return e.metering.Snapshot()
 }
 
 func (e *DispatcherManager) MergeDispatcher(dispatcherIDs []common.DispatcherID, mergedDispatcherID common.DispatcherID, mode int64) *MergeCheckTask {
@@ -1155,6 +1169,20 @@ func (e *DispatcherManager) stopWritePath(cancelFirst bool) {
 	}
 	log.Info("closed all event dispatchers",
 		zap.Stringer("changefeedID", e.changefeedID))
+
+	if !cancelFirst && e.heartbeatRequestQueue != nil && e.metering.HasUnsent() {
+		if dmEpoch, bytes := e.GetMeteringSnapshot(); dmEpoch > 0 {
+			e.heartbeatRequestQueue.Enqueue(&HeartBeatRequestWithTargetID{
+				TargetID: e.GetMaintainerID(),
+				Request: &heartbeatpb.HeartBeatRequest{
+					ChangefeedID:  e.changefeedID.ToPB(),
+					DmEpoch:       dmEpoch,
+					MeteringBytes: bytes,
+				},
+			})
+			e.metering.MarkSent(bytes)
+		}
+	}
 
 	if heartbeatCollector, ok := appcontext.TryGetService[*HeartBeatCollector](appcontext.HeartbeatCollector); ok {
 		err := heartbeatCollector.RemoveDispatcherManager(e.changefeedID)

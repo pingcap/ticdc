@@ -35,52 +35,78 @@ const (
 	maxShutdownFlushAttempts     = 5
 )
 
+type maintainerMeteringState struct {
+	maintainerEpoch uint64
+	lastTotal       uint64
+}
+
 // meteringAccumulator buffers unreported per-changefeed traffic deltas in memory.
-// Sequence deduplication is tracked per ChangeFeedID, while unreported byte
+// Monotonic maintainer baselines are tracked per ChangeFeedID, while unreported byte
 // balances are keyed by DisplayName so concurrent deletions and uploads stay decoupled.
 type meteringAccumulator struct {
-	mu      sync.Mutex
-	lastSeq map[common.ChangeFeedID]uint64
-	pending map[common.ChangeFeedDisplayName]uint64
+	mu               sync.Mutex
+	lastByChangefeed map[common.ChangeFeedID]maintainerMeteringState
+	pending          map[common.ChangeFeedDisplayName]uint64
 }
 
 func newMeteringAccumulator() *meteringAccumulator {
 	return &meteringAccumulator{
-		lastSeq: make(map[common.ChangeFeedID]uint64),
-		pending: make(map[common.ChangeFeedDisplayName]uint64),
+		lastByChangefeed: make(map[common.ChangeFeedID]maintainerMeteringState),
+		pending:          make(map[common.ChangeFeedDisplayName]uint64),
 	}
 }
 
-// Accept records a maintainer round report if seq == lastSeq + 1 and returns
-// the cumulative accepted sequence number for ACK. Duplicate reports with
-// seq <= lastSeq return (lastSeq, true) idempotently without double-counting.
-func (m *meteringAccumulator) Accept(cfID common.ChangeFeedID, seq, delta uint64) (ackedSeq uint64, ok bool) {
-	if seq == 0 {
-		return 0, false
+// Anchor records the initial (maintainer_epoch, metering_bytes) baseline for cfID
+// without adding historical totals to pending bytes.
+func (m *meteringAccumulator) Anchor(cfID common.ChangeFeedID, maintainerEpoch, totalBytes uint64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.lastByChangefeed[cfID] = maintainerMeteringState{
+		maintainerEpoch: maintainerEpoch,
+		lastTotal:       totalBytes,
+	}
+}
+
+// Observe records a cumulative metering report from a maintainer, adding deltas
+// within the same maintainer_epoch or counting from 0 on a higher maintainer_epoch.
+func (m *meteringAccumulator) Observe(cfID common.ChangeFeedID, maintainerEpoch, totalBytes uint64) {
+	if maintainerEpoch == 0 {
+		return
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	prev := m.lastSeq[cfID]
-	if seq == prev+1 {
-		m.lastSeq[cfID] = seq
-		if delta > 0 {
-			m.pending[cfID.DisplayName] += delta
+	state, ok := m.lastByChangefeed[cfID]
+	if !ok {
+		// Defensively anchor unbootstrapped statuses to avoid double-counting history.
+		m.lastByChangefeed[cfID] = maintainerMeteringState{
+			maintainerEpoch: maintainerEpoch,
+			lastTotal:       totalBytes,
 		}
-		return seq, true
+		return
 	}
-	if seq <= prev {
-		return prev, true
+	switch {
+	case maintainerEpoch > state.maintainerEpoch:
+		if totalBytes > 0 {
+			m.pending[cfID.DisplayName] += totalBytes
+		}
+		m.lastByChangefeed[cfID] = maintainerMeteringState{
+			maintainerEpoch: maintainerEpoch,
+			lastTotal:       totalBytes,
+		}
+	case maintainerEpoch == state.maintainerEpoch && totalBytes > state.lastTotal:
+		m.pending[cfID.DisplayName] += totalBytes - state.lastTotal
+		state.lastTotal = totalBytes
+		m.lastByChangefeed[cfID] = state
 	}
-	return prev, false
 }
 
-// Forget releases sequence tracking for cfID while preserving any
+// Forget releases baseline tracking for cfID while preserving any
 // unreported pending bytes in memory until uploaded.
 func (m *meteringAccumulator) Forget(cfID common.ChangeFeedID) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	delete(m.lastSeq, cfID)
+	delete(m.lastByChangefeed, cfID)
 }
 
 // Snapshot returns a deterministic batch of all positive pending balances

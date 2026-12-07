@@ -106,6 +106,7 @@ func createTestManager(t *testing.T) *DispatcherManager {
 		latestWatermark:         NewWatermark(0),
 		latestRedoWatermark:     NewWatermark(0),
 		closing:                 atomic.Bool{},
+		metering:                newMeteringCounter(),
 		pdClock:                 pdutil.NewClock4Test(),
 		config: &config.ChangefeedConfig{
 			BDRMode: true,

@@ -142,7 +142,7 @@ func (e *elector) campaignCoordinator(ctx context.Context) error {
 		log.Info("campaign coordinator successfully",
 			zap.String("nodeID", nodeID), zap.Int64("coordinatorVersion", coordinatorVersion))
 
-		co := coordinator.New(
+		co, err := coordinator.New(
 			e.svr.info,
 			e.svr.pdClient,
 			changefeed.NewEtcdBackend(e.svr.EtcdClient),
@@ -151,11 +151,13 @@ func (e *elector) campaignCoordinator(ctx context.Context) error {
 			e.coordinatorMaxTaskConcurrency,
 			e.coordinatorCheckBalanceInterval,
 		)
-		e.svr.setCoordinator(co)
-		err = co.Run(ctx)
-		// When coordinator exits, we need to stop it.
-		e.svr.coordinator.Stop()
-		e.svr.setCoordinator(nil)
+		if err == nil {
+			e.svr.setCoordinator(co)
+			err = co.Run(ctx)
+			// When coordinator exits, we need to stop it.
+			e.svr.coordinator.Stop()
+			e.svr.setCoordinator(nil)
+		}
 		log.Info("coordinator stop", zap.String("nodeID", nodeID),
 			zap.Int64("coordinatorVersion", coordinatorVersion), zap.Error(err))
 

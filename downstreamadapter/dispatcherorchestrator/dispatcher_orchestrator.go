@@ -707,6 +707,7 @@ func (m *DispatcherOrchestrator) handleCloseRequest(
 			m.recordClosedMaintainerEpochLocked(cfId, req.MaintainerEpoch, req.Removed)
 			m.mutex.Unlock()
 			if closed := manager.TryClose(req.Removed); closed {
+				response.DmEpoch, response.MeteringBytes = manager.GetMeteringSnapshot()
 				m.mutex.Lock()
 				delete(m.dispatcherManagers, cfId)
 				m.mutex.Unlock()
@@ -821,10 +822,13 @@ func createBootstrapResponse(
 	manager *dispatchermanager.DispatcherManager,
 	startTs, redoStartTs uint64,
 ) *heartbeatpb.MaintainerBootstrapResponse {
+	dmEpoch, meteringBytes := manager.GetMeteringSnapshot()
 	response := &heartbeatpb.MaintainerBootstrapResponse{
 		ChangefeedID:    changefeedID,
 		Spans:           make([]*heartbeatpb.BootstrapTableSpan, 0, manager.GetDispatcherMap().Len()),
 		MaintainerEpoch: manager.GetMaintainerEpoch(),
+		DmEpoch:         dmEpoch,
+		MeteringBytes:   meteringBytes,
 	}
 
 	// table trigger event dispatcher startTs

@@ -15,7 +15,6 @@
 package dispatchermanager
 
 import (
-	"sync"
 	"sync/atomic"
 
 	"github.com/pingcap/ticdc/downstreamadapter/sink/columnselector"
@@ -24,42 +23,44 @@ import (
 	"github.com/pingcap/ticdc/pkg/config"
 )
 
-// meteringSealer manages node-local traffic byte accumulation and monotonic
-// round sealing for one changefeed DispatcherManager.
-type meteringSealer struct {
-	current                  atomic.Uint64
-	mu                       sync.Mutex
-	sealedCoordinatorVersion int64
-	sealedSeq                uint64
-	sealedBytes              uint64
+var nextDmEpoch atomic.Uint64
+
+// meteringCounter tracks monotonically increasing flushed traffic bytes for one
+// changefeed DispatcherManager instance.
+type meteringCounter struct {
+	dmEpoch       uint64
+	totalBytes    atomic.Uint64
+	lastSentBytes atomic.Uint64
 }
 
-// Add records flushed metered bytes into the unsealed accumulator.
-func (s *meteringSealer) Add(bytes uint64) {
-	s.current.Add(bytes)
-}
-
-// Seal advances or idempotently retains the sealed traffic metering snapshot
-// for the given (coordinator_version, metering_seq).
-func (s *meteringSealer) Seal(targetCoordinatorVersion int64, targetSeq uint64) {
-	if targetCoordinatorVersion <= 0 || targetSeq == 0 {
-		return
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if targetCoordinatorVersion > s.sealedCoordinatorVersion ||
-		(targetCoordinatorVersion == s.sealedCoordinatorVersion && targetSeq > s.sealedSeq) {
-		s.sealedBytes = s.current.Swap(0)
-		s.sealedCoordinatorVersion = targetCoordinatorVersion
-		s.sealedSeq = targetSeq
+func newMeteringCounter() meteringCounter {
+	return meteringCounter{
+		dmEpoch: nextDmEpoch.Add(1),
 	}
 }
 
-// Sealed returns the currently sealed (coordinator_version, metering_seq, metering_bytes) tuple.
-func (s *meteringSealer) Sealed() (coordinatorVersion int64, seq, bytes uint64) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.sealedCoordinatorVersion, s.sealedSeq, s.sealedBytes
+func (c *meteringCounter) Add(bytes uint64) {
+	c.totalBytes.Add(bytes)
+}
+
+func (c *meteringCounter) Snapshot() (dmEpoch, totalBytes uint64) {
+	return c.dmEpoch, c.totalBytes.Load()
+}
+
+func (c *meteringCounter) MarkSent(totalBytes uint64) {
+	for {
+		prev := c.lastSentBytes.Load()
+		if totalBytes <= prev {
+			return
+		}
+		if c.lastSentBytes.CompareAndSwap(prev, totalBytes) {
+			return
+		}
+	}
+}
+
+func (c *meteringCounter) HasUnsent() bool {
+	return c.totalBytes.Load() > c.lastSentBytes.Load()
 }
 
 func appliesColumnSelector(sinkType common.SinkType) bool {

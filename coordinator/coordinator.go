@@ -109,7 +109,11 @@ func New(node *node.Info,
 	version int64,
 	batchSize int,
 	balanceCheckInterval time.Duration,
-) server.Coordinator {
+) (server.Coordinator, error) {
+	reporter, err := createMeteringReporter()
+	if err != nil {
+		return nil, err
+	}
 	mc := appcontext.GetService[messaging.MessageCenter](appcontext.MessageCenter)
 	c := &coordinator{
 		version:        version,
@@ -129,7 +133,6 @@ func New(node *node.Info,
 	}
 	// handle messages from message center
 	mc.RegisterHandler(messaging.CoordinatorTopic, c.recvMessages)
-	reporter := createMeteringReporter()
 	var accumulator *meteringAccumulator
 	if reporter != nil {
 		accumulator = newMeteringAccumulator()
@@ -161,7 +164,7 @@ func New(node *node.Info,
 			}
 		})
 
-	return c
+	return c, nil
 }
 
 func (c *coordinator) recvMessages(ctx context.Context, msg *messaging.TargetMessage) error {
@@ -217,18 +220,12 @@ func (c *coordinator) Run(ctx context.Context) error {
 	return err
 }
 
-func createMeteringReporter() *metering.Reporter {
+func createMeteringReporter() (*metering.Reporter, error) {
 	serverCfg := config.GetGlobalServerConfig()
 	if serverCfg == nil || !metering.IsEnabled(serverCfg.Metering) {
-		return nil
+		return nil, nil
 	}
-	reporter, err := metering.NewReporter(serverCfg.Metering, serverCfg.ClusterID)
-	if err != nil {
-		log.Error("failed to initialize traffic metering reporter; disabling metering for this coordinator term",
-			zap.Error(err))
-		return nil
-	}
-	return reporter
+	return metering.NewReporter(serverCfg.Metering, serverCfg.ClusterID)
 }
 
 // run handles the following:

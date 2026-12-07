@@ -61,8 +61,7 @@ type managerMaintainerSet struct {
 	// registry is the in-memory changefeedID -> maintainer mapping.
 	registry sync.Map
 
-	coordinatorID   atomic.String
-	meteringEnabled atomic.Bool
+	coordinatorID atomic.String
 }
 
 func (p *managerMaintainerSet) setCoordinatorID(id node.ID) {
@@ -239,9 +238,6 @@ func (p *managerMaintainerSet) handleAddMaintainer(
 	// manager-level drain fanout can always observe it in the registry.
 	target, epoch := getDrainTarget()
 	registeredMaintainer.SetDispatcherDrainTarget(target, epoch)
-	if p.meteringEnabled.Load() {
-		registeredMaintainer.SetMeteringInitialState(req.CoordinatorVersion, req.MeteringLastSeq)
-	}
 	registeredMaintainer.pushEvent(&Event{changefeedID: changefeedID, eventType: EventInit})
 	return nil
 }
@@ -437,14 +433,6 @@ func (p *managerMaintainerSet) cleanupRemovedMaintainer(key, value interface{}) 
 func (p *managerMaintainerSet) applyDispatcherDrainTarget(target node.ID, epoch uint64) {
 	p.registry.Range(func(_, value interface{}) bool {
 		value.(*Maintainer).SetDispatcherDrainTarget(target, epoch)
-		return true
-	})
-}
-
-func (p *managerMaintainerSet) applyMeteringCoordinatorVersion(enabled bool, version int64) {
-	p.meteringEnabled.Store(enabled)
-	p.registry.Range(func(_, value any) bool {
-		value.(*Maintainer).SetMeteringCoordinatorVersion(version)
 		return true
 	})
 }

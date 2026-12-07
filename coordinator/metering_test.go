@@ -37,13 +37,10 @@ import (
 	"github.com/pingcap/ticdc/coordinator/operator"
 	"github.com/pingcap/ticdc/heartbeatpb"
 	"github.com/pingcap/ticdc/pkg/common"
-	appcontext "github.com/pingcap/ticdc/pkg/common/context"
 	"github.com/pingcap/ticdc/pkg/config"
 	"github.com/pingcap/ticdc/pkg/messaging"
 	"github.com/pingcap/ticdc/pkg/metering"
 	"github.com/pingcap/ticdc/pkg/node"
-	"github.com/pingcap/ticdc/pkg/pdutil"
-	"github.com/pingcap/ticdc/server/watcher"
 	"github.com/pingcap/ticdc/utils/chann"
 	"github.com/stretchr/testify/require"
 )
@@ -80,7 +77,7 @@ func readMeteringFile(t *testing.T, path string) decodedMeteringFile {
 	return payload
 }
 
-func TestMeteringInitializationDegrades(t *testing.T) {
+func TestMeteringInitializationFails(t *testing.T) {
 	original := config.GetGlobalServerConfig()
 	t.Cleanup(func() { config.StoreGlobalServerConfig(original) })
 	base := filepath.Join(t.TempDir(), "file")
@@ -96,36 +93,9 @@ func TestMeteringInitializationDegrades(t *testing.T) {
 			cfg := original.Clone()
 			cfg.Metering = tc.cfg
 			config.StoreGlobalServerConfig(cfg)
-			c := &coordinator{
-				gcTickInterval:     time.Hour,
-				controller:         &Controller{},
-				gcCleaner:          gccleaner.New(nil, "test"),
-				eventCh:            chann.NewAutoDrainChann[*Event](),
-				changefeedChangeCh: make(chan []*changefeedChange),
-			}
-			if reporter := createMeteringReporter(); reporter != nil {
-				c.metering = newMeteringReporter(reporter, c.controller.metering)
-			}
-			defer c.eventCh.CloseAndDrain()
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			done := make(chan error, 1)
-			go func() { done <- c.Run(ctx) }()
-			select {
-			case c.changefeedChangeCh <- nil:
-			case err := <-done:
-				t.Fatalf("coordinator exited instead of degrading metering: %v", err)
-			case <-time.After(10 * time.Second):
-				t.Fatal("coordinator did not start")
-			}
-			cancel()
-			select {
-			case err := <-done:
-				require.ErrorIs(t, err, context.Canceled)
-			case <-time.After(10 * time.Second):
-				t.Fatal("coordinator did not stop")
-			}
-			require.Nil(t, c.metering)
+			co, err := New(nil, nil, nil, "", 1, 1, time.Second)
+			require.Error(t, err)
+			require.Nil(t, co)
 		})
 	}
 }
@@ -155,7 +125,9 @@ func TestMeteringCoordinatorTerm(t *testing.T) {
 				eventCh:            chann.NewAutoDrainChann[*Event](),
 				changefeedChangeCh: make(chan []*changefeedChange),
 			}
-			if reporter := createMeteringReporter(); reporter != nil {
+			reporter, err := createMeteringReporter()
+			require.NoError(t, err)
+			if reporter != nil {
 				c.metering = newMeteringReporter(reporter, c.controller.metering)
 			}
 			defer c.eventCh.CloseAndDrain()
@@ -196,30 +168,22 @@ func TestMeteringAccumulatorConcurrencyAndDeletion(t *testing.T) {
 	acc := newMeteringAccumulator()
 
 	cf1 := common.NewChangeFeedIDWithName("cf-1", "ks-1")
-	// Out-of-order seq must be rejected.
-	acked, ok := acc.Accept(cf1, 2, 100)
-	require.False(t, ok)
-	require.Zero(t, acked)
+	acc.Anchor(cf1, 0, 0)
 
-	// Seq 1 succeeds.
-	acked, ok = acc.Accept(cf1, 1, 100)
-	require.True(t, ok)
-	require.Equal(t, uint64(1), acked)
+	// Initial epoch 1 counts from 0.
+	acc.Observe(cf1, 1, 100)
 
-	// Duplicate seq 1 returns ACK idempotently without double-counting.
-	acked, ok = acc.Accept(cf1, 1, 100)
-	require.True(t, ok)
-	require.Equal(t, uint64(1), acked)
+	// Duplicate or regressed totals in the same epoch are ignored without double-counting.
+	acc.Observe(cf1, 1, 100)
+	acc.Observe(cf1, 1, 80)
 
-	// Snapshot pending state, then concurrently accept more bytes AND delete cf1 before Commit.
+	// Snapshot pending state, then concurrently observe more bytes AND delete cf1 before Commit.
 	snap, total := acc.Snapshot()
 	require.Equal(t, uint64(100), total)
 	require.Len(t, snap, 1)
 	require.Equal(t, uint64(100), snap[0].EffectiveBytes)
 
-	acked, ok = acc.Accept(cf1, 2, 25)
-	require.True(t, ok)
-	require.Equal(t, uint64(2), acked)
+	acc.Observe(cf1, 1, 125)
 	acc.Forget(cf1)
 
 	// Commit must deduct only the snapshotted 100 bytes, leaving 25.
@@ -253,10 +217,12 @@ func TestCoordinatorMeteringReportingAndShutdownFlush(t *testing.T) {
 			metering:           newMeteringAccumulator(),
 		}
 
+		reporter, err := createMeteringReporter()
+		require.NoError(t, err)
 		c := &coordinator{
 			gcTickInterval:     time.Hour,
 			controller:         ctrl,
-			metering:           newMeteringReporter(createMeteringReporter(), ctrl.metering),
+			metering:           newMeteringReporter(reporter, ctrl.metering),
 			gcCleaner:          gccleaner.New(nil, "test"),
 			eventCh:            chann.NewAutoDrainChann[*Event](),
 			changefeedChangeCh: make(chan []*changefeedChange),
@@ -288,8 +254,8 @@ func TestCoordinatorMeteringReportingAndShutdownFlush(t *testing.T) {
 		require.NoError(t, os.WriteFile(conflictPath, []byte("existing"), 0o644))
 
 		cf := common.NewChangeFeedIDWithName("cf-a", "ks-a")
-		_, ok := ctrl.metering.Accept(cf, 1, 500)
-		require.True(t, ok)
+		ctrl.metering.Anchor(cf, 0, 0)
+		ctrl.metering.Observe(cf, 1, 500)
 
 		// Tick 2 hits ErrFileExists -> retains 500 bytes in memory.
 		time.Sleep(time.Minute)
@@ -298,8 +264,7 @@ func TestCoordinatorMeteringReportingAndShutdownFlush(t *testing.T) {
 		require.Equal(t, uint64(500), total)
 
 		// Add 250 more bytes -> next whole minute merges all 750 bytes.
-		_, ok = ctrl.metering.Accept(cf, 2, 250)
-		require.True(t, ok)
+		ctrl.metering.Observe(cf, 1, 750)
 		time.Sleep(time.Minute)
 		synctest.Wait()
 		_, total = ctrl.metering.Snapshot()
@@ -314,8 +279,7 @@ func TestCoordinatorMeteringReportingAndShutdownFlush(t *testing.T) {
 
 		// Add final bytes and delete before shutdown; pre-create next unused minute so
 		// shutdown flush retries and advances cleanly to nextMinute+180 within its budget.
-		_, ok = ctrl.metering.Accept(cf, 3, 120)
-		require.True(t, ok)
+		ctrl.metering.Observe(cf, 1, 870)
 		ctrl.metering.Forget(cf)
 
 		shutdownCollisionPath := filepath.Join(dir, "metering/ru", strconv.FormatInt(nextMinute+120, 10), "ticdc/pool1/cluster_1-0.json.gz")
@@ -335,39 +299,8 @@ func TestCoordinatorMeteringReportingAndShutdownFlush(t *testing.T) {
 	})
 }
 
-func TestNewControllerBootstrapAdvertisesMetering(t *testing.T) {
-	self := node.NewInfo("127.0.0.1:8300", "")
-	nodeManager := watcher.NewNodeManager(nil, nil)
-	nodeManager.GetAliveNodes()[self.ID] = self
+func TestControllerMeteringBootstrapAnchorAndEpochBump(t *testing.T) {
 	mc := messaging.NewMockMessageCenter()
-	appcontext.SetService(appcontext.MessageCenter, mc)
-	appcontext.SetService(watcher.NodeManagerName, nodeManager)
-	appcontext.SetService(appcontext.DefaultPDClock, pdutil.NewClock4Test())
-
-	ctrl := NewController(
-		77,
-		self,
-		make(chan []*changefeedChange, 1),
-		nil,
-		chann.NewAutoDrainChann[*Event](),
-		1,
-		time.Minute,
-		nil,
-		newMeteringAccumulator(),
-	)
-	t.Cleanup(func() {
-		ctrl.taskScheduler.Stop()
-		ctrl.eventCh.CloseAndDrain()
-	})
-
-	sent := <-mc.GetMessageChannel()
-	msg := sent.Message[0].(*heartbeatpb.CoordinatorBootstrapRequest)
-	require.True(t, msg.MeteringEnabled)
-	require.Equal(t, int64(77), msg.Version)
-}
-
-func TestControllerMeteringAckAndAddMaintainerRecovery(t *testing.T) {
-	mc, _, _ := messaging.NewMessageCenterForTest(t)
 	cfID := common.NewChangeFeedIDWithName("payments", "tenant-a")
 	owner := node.ID("maintainer-node")
 	info := &config.ChangeFeedInfo{
@@ -380,7 +313,6 @@ func TestControllerMeteringAckAndAddMaintainerRecovery(t *testing.T) {
 	cf.SetNodeID(owner)
 
 	db := changefeed.NewChangefeedDB(42)
-	db.SetCoordinatorVersion(42)
 	db.AddReplicatingMaintainer(cf, owner)
 
 	ctrl := &Controller{
@@ -391,48 +323,47 @@ func TestControllerMeteringAckAndAddMaintainerRecovery(t *testing.T) {
 		metering:           newMeteringAccumulator(),
 	}
 
-	// handleSingleMaintainerStatus accepts matching epoch and updates cf's AddMaintainerRequest state.
+	// Surviving maintainer anchored at historical total 1000 must only bill subsequent deltas.
+	ctrl.metering.Anchor(cfID, 7, 1000)
 	_ = ctrl.handleSingleMaintainerStatus(owner, &heartbeatpb.MaintainerStatus{
-		ChangefeedID:       cfID.ToPB(),
-		MaintainerEpoch:    7,
-		CheckpointTs:       110,
-		State:              heartbeatpb.ComponentState_Working,
-		CoordinatorVersion: 42,
-		MeteringSeq:        1,
-		MeteringBytes:      640,
+		ChangefeedID:    cfID.ToPB(),
+		MaintainerEpoch: 7,
+		CheckpointTs:    110,
+		State:           heartbeatpb.ComponentState_Working,
+		MeteringBytes:   1640,
 	}, cfID)
 	_, total := ctrl.metering.Snapshot()
 	require.Equal(t, uint64(640), total)
 
-	addMsg := cf.NewAddMaintainerMessage(node.ID("new-maintainer")).Message[0].(*heartbeatpb.AddMaintainerRequest)
-	require.Equal(t, int64(42), addMsg.CoordinatorVersion)
-	require.Equal(t, uint64(1), addMsg.MeteringLastSeq)
-
-	// Stale coordinator version must be ignored.
+	// Stale maintainer epoch must be ignored without double-counting.
 	_ = ctrl.handleSingleMaintainerStatus(owner, &heartbeatpb.MaintainerStatus{
-		ChangefeedID:       cfID.ToPB(),
-		MaintainerEpoch:    7,
-		CheckpointTs:       115,
-		State:              heartbeatpb.ComponentState_Working,
-		CoordinatorVersion: 41,
-		MeteringSeq:        1,
-		MeteringBytes:      999,
+		ChangefeedID:    cfID.ToPB(),
+		MaintainerEpoch: 6,
+		CheckpointTs:    115,
+		State:           heartbeatpb.ComponentState_Working,
+		MeteringBytes:   999,
 	}, cfID)
 	_, total = ctrl.metering.Snapshot()
 	require.Equal(t, uint64(640), total)
 
-	// Out-of-order seq must be dropped cleanly.
+	// Migrated/recreated maintainer with higher maintainer_epoch counts from 0.
+	info.Epoch = 8
 	_ = ctrl.handleSingleMaintainerStatus(owner, &heartbeatpb.MaintainerStatus{
-		ChangefeedID:       cfID.ToPB(),
-		MaintainerEpoch:    7,
-		CheckpointTs:       120,
-		State:              heartbeatpb.ComponentState_Working,
-		CoordinatorVersion: 42,
-		MeteringSeq:        3,
-		MeteringBytes:      500,
+		ChangefeedID:    cfID.ToPB(),
+		MaintainerEpoch: 8,
+		CheckpointTs:    120,
+		State:           heartbeatpb.ComponentState_Working,
+		MeteringBytes:   500,
 	}, cfID)
 	_, total = ctrl.metering.Snapshot()
-	require.Equal(t, uint64(640), total)
+	require.Equal(t, uint64(1140), total)
+
+	// No extra metering ACK CheckpointTsMessage may be emitted.
+	select {
+	case unexpected := <-mc.GetMessageChannel():
+		t.Fatalf("unexpected control message emitted by metering status handling: %#v", unexpected)
+	default:
+	}
 }
 
 func TestCoordinatorMeteringResolvesUncertainUpload(t *testing.T) {
@@ -514,8 +445,8 @@ func TestCoordinatorMeteringResolvesUncertainUpload(t *testing.T) {
 			acc := newMeteringAccumulator()
 			mr := newMeteringReporter(rep, acc)
 			cf := common.NewChangeFeedIDWithName("cf-a", "ks-a")
-			_, ok := acc.Accept(cf, 1, 500)
-			require.True(t, ok)
+			acc.Anchor(cf, 0, 0)
+			acc.Observe(cf, 1, 500)
 
 			// All attempts fail on t1, leaving upload persistence uncertain.
 			err = mr.reportAt(t.Context(), t1)
@@ -524,8 +455,7 @@ func TestCoordinatorMeteringResolvesUncertainUpload(t *testing.T) {
 			require.Len(t, mr.uncertainRecords, 1)
 
 			// Additional bytes arrive before t2; reportAt(t2) must probe t1 first.
-			_, ok = acc.Accept(cf, 2, 250)
-			require.True(t, ok)
+			acc.Observe(cf, 1, 750)
 			require.NoError(t, mr.reportAt(t.Context(), t2))
 			require.False(t, rep.HasUncertainUpload())
 			require.Empty(t, mr.uncertainRecords)

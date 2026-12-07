@@ -318,12 +318,6 @@ func (m *Manager) onCoordinatorBootstrapRequest(msg *messaging.TargetMessage) {
 		m.maintainers.setCoordinatorID(msg.From)
 	}
 
-	var meteringCoordinatorVersion int64
-	if req.GetMeteringEnabled() && req.Version > 0 {
-		meteringCoordinatorVersion = req.Version
-	}
-	m.maintainers.applyMeteringCoordinatorVersion(req.GetMeteringEnabled(), meteringCoordinatorVersion)
-
 	response := m.maintainers.buildBootstrapResponse()
 	drainTarget, drainEpoch := m.getDispatcherDrainTarget()
 	response.DispatcherDrainTargetNodeId = drainTarget.String()

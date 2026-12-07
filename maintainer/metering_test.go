@@ -16,192 +16,53 @@ package maintainer
 
 import (
 	"testing"
-	"time"
 
 	"github.com/pingcap/ticdc/pkg/node"
 	"github.com/stretchr/testify/require"
 )
 
-func TestMeteringCollectorMultiDMAndAckGating(t *testing.T) {
-	var mc meteringCollector
-	mc.SetInitialState(10, 0)
+func TestMeteringCollectorAnchorObserveAndEpochBump(t *testing.T) {
+	t.Parallel()
 
+	var mc meteringCollector
 	n1 := node.ID("node-1")
 	n2 := node.ID("node-2")
-	activeCalls := 0
-	getActive := func() []node.ID {
-		activeCalls++
-		return []node.ID{n1, n2}
-	}
-	now := time.Now()
+	legacyNode := node.ID("legacy-node")
 
-	// Both DMs have no sealed data for (10, 1) yet.
-	res := mc.OnHeartbeat(n1, 0, 0, 0, getActive, now)
-	require.Equal(t, int64(10), res.cmdCoordinatorVersion)
-	require.Equal(t, uint64(1), res.cmdSeq)
-	require.False(t, res.roundCompleted)
-	require.Equal(t, 1, activeCalls)
+	// Surviving DM on n1 anchored at 500 must not count historical bytes.
+	mc.Anchor(n1, 1, 500)
+	// Newly created DM on n2 anchored at 0 counts subsequent bytes from 0.
+	mc.Anchor(n2, 1, 0)
+	require.Zero(t, mc.TotalBytes())
 
-	res = mc.OnHeartbeat(n2, 0, 0, 0, getActive, now)
-	require.Equal(t, int64(10), res.cmdCoordinatorVersion)
-	require.Equal(t, uint64(1), res.cmdSeq)
-	require.False(t, res.roundCompleted)
+	// Legacy or disabled nodes (dm_epoch == 0) are ignored without blocking active DMs.
+	mc.Observe(legacyNode, 0, 999)
+	mc.Observe(n1, 1, 800) // +300
+	mc.Observe(n2, 1, 250) // +250
+	require.Equal(t, uint64(550), mc.TotalBytes())
 
-	// n1 reports round 1; round is still incomplete until n2 reports.
-	res = mc.OnHeartbeat(n1, 10, 1, 300, getActive, now)
-	require.Zero(t, res.cmdCoordinatorVersion)
-	require.False(t, res.roundCompleted)
-	version, _, _ := mc.CompletedRound()
-	require.Zero(t, version)
+	// Duplicate or regressed reports for the same dm_epoch are ignored.
+	mc.Observe(n1, 1, 800)
+	mc.Observe(n1, 1, 700)
+	require.Equal(t, uint64(550), mc.TotalBytes())
 
-	// n2 reports round 1 -> round completes with sum 300 + 700 = 1000.
-	res = mc.OnHeartbeat(n2, 10, 1, 700, getActive, now)
-	require.Zero(t, res.cmdCoordinatorVersion)
-	require.True(t, res.roundCompleted)
-	version, seq, bytes := mc.CompletedRound()
-	require.Equal(t, int64(10), version)
-	require.Equal(t, uint64(1), seq)
-	require.Equal(t, uint64(1000), bytes)
+	// Recreated DM on the same node ID with a strictly higher dm_epoch counts from 0.
+	mc.Observe(n1, 2, 120) // +120
+	require.Equal(t, uint64(670), mc.TotalBytes())
 
-	// Before ACK arrives, collector must NOT advance targetSeq or recompute active nodes.
-	callsBefore := activeCalls
-	res = mc.OnHeartbeat(n1, 10, 1, 300, getActive, now)
-	require.Zero(t, res.cmdCoordinatorVersion)
-	require.False(t, res.roundCompleted)
-	require.Equal(t, callsBefore, activeCalls)
+	// Stale dm_epoch packet arriving late is ignored.
+	mc.Observe(n1, 1, 1000)
+	require.Equal(t, uint64(670), mc.TotalBytes())
 
-	// Coordinator ACKs (10, 1) -> collector advances to targetSeq = 2 after 1s interval.
-	mc.OnAck(10, 1, now)
-	version, _, _ = mc.CompletedRound()
-	require.Zero(t, version)
+	// Unanchored early heartbeat is defensively anchored without adding unknown history.
+	n3 := node.ID("node-3")
+	mc.Observe(n3, 4, 900)
+	require.Equal(t, uint64(670), mc.TotalBytes())
+	mc.Observe(n3, 4, 950) // +50
+	require.Equal(t, uint64(720), mc.TotalBytes())
 
-	// Before roundInterval elapses, OnHeartbeat is throttled and skips active node lookup.
-	res = mc.OnHeartbeat(n1, 10, 1, 300, getActive, now)
-	require.Zero(t, res.cmdCoordinatorVersion)
-	require.False(t, res.roundCompleted)
-	require.Equal(t, callsBefore, activeCalls)
-
-	res = mc.OnHeartbeat(n1, 10, 1, 300, getActive, now.Add(defaultMeteringRoundInterval))
-	require.Equal(t, int64(10), res.cmdCoordinatorVersion)
-	require.Equal(t, uint64(2), res.cmdSeq)
-	require.False(t, res.roundCompleted)
-	require.Equal(t, callsBefore+1, activeCalls)
-}
-
-func TestMeteringCollectorRecoveryAndFailover(t *testing.T) {
-	var mc meteringCollector
-	// Maintainer restarts inheriting (coordinatorVersion=10, lastSeq=5) from Coordinator.
-	mc.SetInitialState(10, 5)
-
-	dm1 := node.ID("dm-1")
-	dm2 := node.ID("dm-2")
-	active := func() []node.ID { return []node.ID{dm1, dm2} }
-	now := time.Now()
-
-	res := mc.OnHeartbeat(dm1, 0, 0, 0, active, now)
-	require.Equal(t, int64(10), res.cmdCoordinatorVersion)
-	require.Equal(t, uint64(6), res.cmdSeq)
-	require.False(t, res.roundCompleted)
-
-	// dm1 reports round 6, then dm2 stalls past threshold -> reported with rate limit.
-	res = mc.OnHeartbeat(dm1, 10, 6, 450, active, now)
-	require.False(t, res.roundCompleted)
-	require.Empty(t, res.missingNodes)
-
-	res = mc.OnHeartbeat(dm1, 10, 6, 450, active, now.Add(meteringRoundStallThreshold))
-	require.False(t, res.roundCompleted)
-	require.Equal(t, uint64(6), res.targetSeq)
-	require.Equal(t, []node.ID{dm2}, res.missingNodes)
-
-	res = mc.OnHeartbeat(dm1, 10, 6, 450, active, now.Add(meteringRoundStallThreshold+10*time.Second))
-	require.Empty(t, res.missingNodes)
-
-	completed := mc.RemoveNode(dm2, []node.ID{dm1})
-	require.True(t, completed)
-	version, seq, bytes := mc.CompletedRound()
-	require.Equal(t, int64(10), version)
-	require.Equal(t, uint64(6), seq)
-	require.Equal(t, uint64(450), bytes)
-
-	// Coordinator failover bumps coordinator_version -> collector resets cleanly to seq=1.
-	mc.SetCoordinatorVersion(11)
-	version, _, _ = mc.CompletedRound()
-	require.Zero(t, version)
-
-	// Stale SetCoordinatorVersion(10) after SetCoordinatorVersion(11) must be ignored and keep version=11 intact.
-	mc.OnHeartbeat(dm1, 10, 6, 450, func() []node.ID { return []node.ID{dm1} }, now)
-	mc.SetCoordinatorVersion(10)
-	res = mc.OnHeartbeat(dm1, 10, 6, 450, func() []node.ID { return []node.ID{dm1} }, now)
-	require.Equal(t, int64(11), res.cmdCoordinatorVersion)
-	require.Equal(t, uint64(1), res.cmdSeq)
-	require.False(t, res.roundCompleted)
-
-	// SetCoordinatorVersion(0) disables metering cleanly.
-	mc.SetCoordinatorVersion(0)
-	calls := 0
-	res = mc.OnHeartbeat(dm1, 11, 1, 100, func() []node.ID {
-		calls++
-		return []node.ID{dm1}
-	}, now)
-	require.Zero(t, res.cmdCoordinatorVersion)
-	require.Zero(t, calls)
-}
-
-func TestMeteringCollectorOnAckClearsPartialRound(t *testing.T) {
-	var mc meteringCollector
-	mc.SetInitialState(10, 5)
-
-	n1 := node.ID("node-1")
-	n2 := node.ID("node-2")
-	active := func() []node.ID { return []node.ID{n1, n2} }
-	now := time.Now()
-
-	// node-1 reports partial round 6, then a catch-up ACK advances targetSeq to 7.
-	res := mc.OnHeartbeat(n1, 10, 6, 450, active, now)
-	require.False(t, res.roundCompleted)
-
-	mc.OnAck(10, 6, now)
-
-	// node-2 reporting round 7 must NOT complete round 7 using node-1's stale seq=6 bytes.
-	next := now.Add(defaultMeteringRoundInterval)
-	res = mc.OnHeartbeat(n2, 10, 7, 200, active, next)
-	require.False(t, res.roundCompleted)
-	version, _, _ := mc.CompletedRound()
-	require.Zero(t, version)
-
-	// node-1 receives seal command for (10, 7) and completes round 7 cleanly.
-	res = mc.OnHeartbeat(n1, 10, 6, 450, active, next)
-	require.Equal(t, int64(10), res.cmdCoordinatorVersion)
-	require.Equal(t, uint64(7), res.cmdSeq)
-	require.False(t, res.roundCompleted)
-
-	res = mc.OnHeartbeat(n1, 10, 7, 100, active, next)
-	require.True(t, res.roundCompleted)
-	version, seq, bytes := mc.CompletedRound()
-	require.Equal(t, int64(10), version)
-	require.Equal(t, uint64(7), seq)
-	require.Equal(t, uint64(300), bytes)
-}
-
-func TestMeteringCollectorConcurrentSetCoordinatorVersionDuringHeartbeat(t *testing.T) {
-	var mc meteringCollector
-	mc.SetInitialState(10, 0)
-
-	n1 := node.ID("node-1")
-	n2 := node.ID("node-2")
-
-	now := time.Now()
-	switched := false
-	res := mc.OnHeartbeat(n1, 10, 1, 100, func() []node.ID {
-		if !switched {
-			switched = true
-			mc.SetCoordinatorVersion(11)
-		}
-		return []node.ID{n1, n2}
-	}, now)
-	require.False(t, res.roundCompleted)
-	require.Zero(t, res.stalledFor)
-	require.Empty(t, res.missingNodes)
-	require.Equal(t, int64(11), res.cmdCoordinatorVersion)
-	require.Equal(t, uint64(1), res.cmdSeq)
+	// RemoveNode clears per-node baseline; re-appearing reports anchor safely.
+	mc.RemoveNode(n3)
+	mc.Observe(n3, 4, 1000)
+	require.Equal(t, uint64(720), mc.TotalBytes())
 }

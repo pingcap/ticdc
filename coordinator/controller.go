@@ -199,9 +199,6 @@ func NewController(
 		writeLease:         newCaptureWriteLeaseController(version, selfNode.ID),
 	}
 	c.nodeChanged.changed = false
-	if version > 0 {
-		changefeedDB.SetCoordinatorVersion(version)
-	}
 	if accumulator != nil {
 		c.metering = accumulator
 	}
@@ -783,48 +780,18 @@ func (c *Controller) handleSingleMaintainerStatus(
 		return nil
 	}
 
-	c.acceptMeteringStatus(cf, from, status)
+	c.acceptMeteringStatus(cf, status)
 	return c.updateChangefeedStatus(cf, cfID, status)
 }
 
-// acceptMeteringStatus records one sealed traffic delta from a maintainer and
-// acknowledges the cumulative sequence. Stale or out-of-order reports are dropped.
 func (c *Controller) acceptMeteringStatus(
 	cf *changefeed.Changefeed,
-	from node.ID,
 	status *heartbeatpb.MaintainerStatus,
 ) {
-	if c.metering == nil || c.version <= 0 ||
-		status.CoordinatorVersion != c.version || status.MeteringSeq == 0 {
+	if c.metering == nil {
 		return
 	}
-	ackedSeq, ok := c.metering.Accept(cf.ID, status.MeteringSeq, status.MeteringBytes)
-	if !ok {
-		log.Warn("drop out-of-order traffic metering status",
-			zap.Stringer("changefeedID", cf.ID),
-			zap.Stringer("from", from),
-			zap.Int64("coordinatorVersion", status.CoordinatorVersion),
-			zap.Uint64("reportedSeq", status.MeteringSeq),
-			zap.Uint64("lastAcceptedSeq", ackedSeq),
-			zap.Uint64("meteringBytes", status.MeteringBytes))
-		return
-	}
-	cf.SetMeteringLastSeq(ackedSeq)
-	if c.messageCenter == nil {
-		return
-	}
-	// Reuse CheckpointTsMessage with CheckpointTs=0 as a metering-only ACK
-	// carrier so Maintainer drops it before forwarding downstream.
-	_ = c.messageCenter.SendCommand(messaging.NewSingleTargetMessage(
-		from,
-		messaging.MaintainerManagerTopic,
-		&heartbeatpb.CheckpointTsMessage{
-			ChangefeedID:       cf.ID.ToPB(),
-			CheckpointTs:       0,
-			CoordinatorVersion: c.version,
-			MeteringAckedSeq:   ackedSeq,
-		},
-	))
+	c.metering.Observe(cf.ID, status.MaintainerEpoch, status.MeteringBytes)
 }
 
 // markChangefeedBootstrapped serializes the acknowledgement with API lifecycle
@@ -977,6 +944,9 @@ func (c *Controller) finishBootstrap(ctx context.Context, runningChangefeeds map
 		if !ok {
 			// The changefeed is not running on other nodes, add it to changefeedDB.
 			// We will create this changefeed later.
+			if c.metering != nil {
+				c.metering.Anchor(cfID, 0, 0)
+			}
 			cf := changefeed.NewChangefeed(cfID, cfMeta.Info, cfMeta.Status.CheckpointTs, false)
 			if shouldRunChangefeed(cf.GetInfo().State) {
 				c.changefeedDB.AddAbsentChangefeed(cf)
@@ -988,6 +958,9 @@ func (c *Controller) finishBootstrap(ctx context.Context, runningChangefeeds map
 				zap.String("changefeed", cfID.String()),
 				zap.String("node", rm.nodeID.String()),
 				zap.String("status", common.FormatMaintainerStatus(rm.status)))
+			if c.metering != nil {
+				c.metering.Anchor(cfID, rm.status.MaintainerEpoch, rm.status.MeteringBytes)
+			}
 			cf := changefeed.NewChangefeed(cfID, cfMeta.Info, rm.status.CheckpointTs, false)
 			c.changefeedDB.AddReplicatingMaintainer(cf, rm.nodeID)
 		}
@@ -1175,6 +1148,9 @@ func (c *Controller) CreateChangefeed(ctx context.Context, info *config.ChangeFe
 		return errors.Trace(err)
 	}
 	cf := changefeed.NewChangefeed(info.ChangefeedID, info, info.StartTs, true)
+	if c.metering != nil {
+		c.metering.Anchor(info.ChangefeedID, 0, 0)
+	}
 	if info.State == config.StateStopped {
 		c.changefeedDB.AddStoppedChangefeed(cf)
 	} else {
@@ -1465,7 +1441,6 @@ func (c *Controller) newBootstrapMessage(id node.ID, addr string) *messaging.Tar
 		&heartbeatpb.CoordinatorBootstrapRequest{
 			Version:                   c.version,
 			WriteLeaseProtocolVersion: heartbeatpb.LegacyWriteLeaseProtocolVersion,
-			MeteringEnabled:           c.metering != nil,
 		})
 }
 

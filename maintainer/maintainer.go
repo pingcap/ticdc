@@ -31,6 +31,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/config"
 	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/messaging"
+	"github.com/pingcap/ticdc/pkg/metering"
 	"github.com/pingcap/ticdc/pkg/node"
 	"github.com/pingcap/ticdc/pkg/pdutil"
 	"github.com/pingcap/ticdc/pkg/redo"
@@ -172,7 +173,8 @@ type Maintainer struct {
 	tableCountGauge     prometheus.Gauge
 	handleEventDuration prometheus.Observer
 
-	metering meteringCollector
+	meteringEnabled bool
+	metering        meteringCollector
 
 	redoScheduledTaskGauge prometheus.Gauge
 	redoSpanCountGauge     prometheus.Gauge
@@ -209,6 +211,8 @@ func NewMaintainer(cfID common.ChangeFeedID,
 		ID:   keyspaceID,
 		Name: keyspaceName,
 	}
+	serverCfg := config.GetGlobalServerConfig()
+	meteringEnabled := serverCfg != nil && metering.IsEnabled(serverCfg.Metering)
 	m := &Maintainer{
 		changefeedID: cfID,
 		selfNode:     selfNode,
@@ -234,6 +238,7 @@ func NewMaintainer(cfID common.ChangeFeedID,
 		redoTsByCapture:       newWatermarkCaptureMap(),
 		newChangefeed:         newChangefeed,
 		enableRedo:            enableRedo,
+		meteringEnabled:       meteringEnabled,
 
 		checkpointTsGauge:    maintainerCheckpointTsGauge.WithLabelValues(keyspaceName, name),
 		checkpointTsLagGauge: maintainerCheckpointTsLagGauge.WithLabelValues(keyspaceName, name),
@@ -411,10 +416,8 @@ func (m *Maintainer) GetMaintainerStatus() *heartbeatpb.MaintainerStatus {
 		LastSyncedTs:    m.getWatermark().LastSyncedTs,
 		MaintainerEpoch: m.currentMaintainerEpoch(),
 	}
-	if version, seq, bytes := m.metering.CompletedRound(); version > 0 {
-		status.CoordinatorVersion = version
-		status.MeteringSeq = seq
-		status.MeteringBytes = bytes
+	if m.meteringEnabled {
+		status.MeteringBytes = m.metering.TotalBytes()
 	}
 	drainTarget, drainEpoch := m.controller.getDispatcherDrainTarget()
 	if !drainTarget.IsEmpty() && drainEpoch > 0 {
@@ -456,30 +459,6 @@ func clampIntToUint32(v int) uint32 {
 func (m *Maintainer) SetDispatcherDrainTarget(target node.ID, epoch uint64) {
 	m.controller.SetDispatcherDrainTarget(target, epoch)
 	m.markStatusChanged()
-}
-
-// SetMeteringInitialState initializes traffic metering state inherited from Coordinator.
-func (m *Maintainer) SetMeteringInitialState(coordinatorVersion int64, lastSeq uint64) {
-	m.metering.SetInitialState(coordinatorVersion, lastSeq)
-}
-
-// SetMeteringCoordinatorVersion switches the traffic metering coordinator version when Coordinator changes.
-func (m *Maintainer) SetMeteringCoordinatorVersion(version int64) {
-	m.metering.SetCoordinatorVersion(version)
-}
-
-func (m *Maintainer) activeMeteringNodes() []node.ID {
-	if m.bootstrapper == nil || m.controller == nil || m.controller.spanController == nil {
-		return nil
-	}
-	allNodes := m.bootstrapper.GetAllNodeIDs()
-	active := make([]node.ID, 0, len(allNodes))
-	for _, id := range allNodes {
-		if (m.selfNode != nil && id == m.selfNode.ID) || m.controller.spanController.GetTaskSizeByNodeID(id) > 0 {
-			active = append(active, id)
-		}
-	}
-	return active
 }
 
 func (m *Maintainer) initialize() error {
@@ -652,14 +631,6 @@ func (m *Maintainer) onRemoveMaintainer(cascade, changefeedRemoved bool) {
 // which is co-located on the same node as the maintainer. The dispatcher will propagate
 // the watermark information to downstream sinks.
 func (m *Maintainer) onCheckpointTsPersisted(msg *heartbeatpb.CheckpointTsMessage) {
-	if msg.CoordinatorVersion > 0 {
-		m.metering.OnAck(msg.CoordinatorVersion, msg.MeteringAckedSeq, time.Now())
-	}
-	// CheckpointTs == 0 denotes a metering-only ACK from Coordinator and must not
-	// be forwarded downstream to the table trigger dispatcher.
-	if msg.CheckpointTs == 0 {
-		return
-	}
 	m.sendMessages([]*messaging.TargetMessage{
 		messaging.NewSingleTargetMessage(m.selfNode.ID, messaging.HeartbeatCollectorTopic, &heartbeatpb.CheckpointTsMessage{
 			ChangefeedID:    msg.ChangefeedID,
@@ -698,8 +669,8 @@ func (m *Maintainer) onNodeChanged() {
 		m.controller.RemoveNode(id)
 		m.checkpointTsByCapture.Delete(id)
 		m.redoTsByCapture.Delete(id)
-		if m.metering.RemoveNode(id, m.activeMeteringNodes()) {
-			m.markStatusChanged()
+		if m.meteringEnabled {
+			m.metering.RemoveNode(id)
 		}
 	}
 
@@ -1046,44 +1017,17 @@ func (m *Maintainer) onHeartbeatRequest(msg *messaging.TargetMessage) {
 		if watermarkUpdated {
 			m.notifyCheckpointUpdate()
 		}
+		if m.meteringEnabled {
+			m.metering.Observe(msg.From, req.DmEpoch, req.MeteringBytes)
+		}
 		return
 	}
 	m.controller.HandleStatus(msg.From, req.Statuses)
 	if watermarkUpdated {
 		m.notifyCheckpointUpdate()
 	}
-	res := m.metering.OnHeartbeat(
-		msg.From,
-		req.CoordinatorVersion,
-		req.MeteringSeq,
-		req.MeteringBytes,
-		m.activeMeteringNodes,
-		time.Now(),
-	)
-	if len(res.missingNodes) > 0 {
-		log.Warn("traffic metering round stalled waiting for dispatcher managers",
-			zap.Stringer("changefeedID", m.changefeedID),
-			zap.Uint64("targetSeq", res.targetSeq),
-			zap.Duration("stalledFor", res.stalledFor),
-			zap.Any("missingNodes", res.missingNodes))
-	}
-	if res.cmdCoordinatorVersion > 0 {
-		m.sendMessages([]*messaging.TargetMessage{
-			messaging.NewSingleTargetMessage(
-				msg.From,
-				messaging.HeartbeatCollectorTopic,
-				&heartbeatpb.HeartBeatResponse{
-					ChangefeedID:       m.changefeedID.ToPB(),
-					Mode:               common.DefaultMode,
-					MaintainerEpoch:    m.currentMaintainerEpoch(),
-					CoordinatorVersion: res.cmdCoordinatorVersion,
-					MeteringSeq:        res.cmdSeq,
-				},
-			),
-		})
-	}
-	if res.roundCompleted {
-		m.markStatusChanged()
+	if m.meteringEnabled {
+		m.metering.Observe(msg.From, req.DmEpoch, req.MeteringBytes)
 	}
 }
 
@@ -1176,6 +1120,9 @@ func (m *Maintainer) onMaintainerBootstrapResponse(msg *messaging.TargetMessage)
 			zap.String("error", resp.Err.Message))
 		m.onError(msg.From, resp.Err)
 		return
+	}
+	if m.meteringEnabled {
+		m.metering.Anchor(msg.From, resp.DmEpoch, resp.MeteringBytes)
 	}
 
 	responses := m.bootstrapper.HandleBootstrapResponse(msg.From, resp)
@@ -1322,6 +1269,9 @@ func (m *Maintainer) onMaintainerCloseResponse(from node.ID, response *heartbeat
 		return
 	}
 	if response.Success {
+		if m.meteringEnabled {
+			m.metering.Observe(from, response.DmEpoch, response.MeteringBytes)
+		}
 		m.closedNodes[from] = struct{}{}
 		m.onRemoveMaintainer(m.cascadeRemoving.Load(), m.changefeedRemoved.Load())
 	}
