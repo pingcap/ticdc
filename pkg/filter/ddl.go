@@ -45,7 +45,9 @@ var ddlWhiteListMap = map[timodel.ActionType]bf.EventType{
 	// table related DDLs
 	timodel.ActionCreateTable:                  bf.CreateTable,
 	timodel.ActionCreateTables:                 bf.CreateTable,
+	timodel.ActionCreateMaterializedView:       bf.CreateTable,
 	timodel.ActionDropTable:                    bf.DropTable,
+	timodel.ActionDropMaterializedView:         bf.DropTable,
 	timodel.ActionTruncateTable:                bf.TruncateTable,
 	timodel.ActionRenameTable:                  bf.RenameTable,
 	timodel.ActionRenameTables:                 bf.RenameTable,
@@ -56,6 +58,9 @@ var ddlWhiteListMap = map[timodel.ActionType]bf.EventType{
 	// view related DDLs
 	timodel.ActionCreateView: bf.CreateView,
 	timodel.ActionDropView:   bf.DropView,
+
+	// materialized view related DDLs
+	timodel.ActionMViewRefreshOutOfPlaceCutover: bf.MViewRefreshOutOfPlaceCutover,
 
 	// partition related DDLs
 	timodel.ActionAddTablePartition:      bf.AddTablePartition,

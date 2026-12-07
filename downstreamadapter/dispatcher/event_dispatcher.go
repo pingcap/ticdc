@@ -221,6 +221,9 @@ func (d *EventDispatcher) EmitBootstrap(ctx context.Context, shouldStop func() b
 		if table.IsView() {
 			continue
 		}
+		if !shouldSyncMaterializedView(table, d.sink.SinkType()) {
+			continue
+		}
 		if shouldStop() {
 			return false
 		}

@@ -51,6 +51,12 @@ type PersistedDDLEvent struct {
 	// - for RenameTable, it is the table name of the old table
 	ExtraTableName string `msg:"extra_table_name"`
 
+	// The following fields are only used for materialized view out-of-place
+	// refresh cutover when the materialized view has an output MLog.
+	OldMLogID     int64  `msg:"old_mlog_id"`
+	NewMLogID     int64  `msg:"new_mlog_id"`
+	MLogTableName string `msg:"mlog_table_name"`
+
 	// the following fields are only used for RenameTables
 	SchemaIDs        []int64  `msg:"schema_ids"`
 	SchemaNames      []string `msg:"schema_names"`
@@ -146,6 +152,15 @@ type BasicDatabaseInfo struct {
 type BasicTableInfo struct {
 	SchemaID int64
 	Name     string
+	// IsMaterializedView is used to recognize DROP MATERIALIZED VIEW, which
+	// TiDB emits as ActionDropTable without full TableInfo.
+	IsMaterializedView bool
+	// IsMaterializedViewLog is a narrow marker used to recognize DROP MATERIALIZED VIEW LOG,
+	// which TiDB emits as ActionDropTable without full TableInfo.
+	// TODO: replace this with a generic internal table kind when more internal-table types need
+	// special schema-store handling.
+	IsMaterializedViewLog    bool
+	IsMaterializedViewShadow bool
 }
 
 type BasicPartitionInfo map[int64]interface{}
