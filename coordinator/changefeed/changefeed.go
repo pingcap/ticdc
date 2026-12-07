@@ -46,8 +46,8 @@ type Changefeed struct {
 	// the heartbeatpb.MaintainerStatus is read only
 	status *atomic.Pointer[heartbeatpb.MaintainerStatus]
 
-	meteringEpoch   uint64
-	meteringLastSeq atomic.Uint64
+	coordinatorVersion int64
+	meteringLastSeq    atomic.Uint64
 
 	backoff *Backoff
 }
@@ -306,9 +306,9 @@ func (c *Changefeed) GetLastSavedCheckPointTs() uint64 {
 	return c.lastSavedCheckpointTs.Load()
 }
 
-// SetMeteringEpoch sets the coordinator metering epoch included in AddMaintainerRequest.
-func (c *Changefeed) SetMeteringEpoch(epoch uint64) {
-	c.meteringEpoch = epoch
+// SetCoordinatorVersion sets the coordinator version included in AddMaintainerRequest.
+func (c *Changefeed) SetCoordinatorVersion(version int64) {
+	c.coordinatorVersion = version
 }
 
 // SetMeteringLastSeq records the latest accepted metering sequence for maintainer recovery.
@@ -334,14 +334,14 @@ func (c *Changefeed) NewAddMaintainerMessage(server node.ID) *messaging.TargetMe
 	return messaging.NewSingleTargetMessage(server,
 		messaging.MaintainerManagerTopic,
 		&heartbeatpb.AddMaintainerRequest{
-			Id:              c.ID.ToPB(),
-			CheckpointTs:    checkpointTs,
-			Config:          []byte(configData),
-			IsNewChangefeed: c.isNew.Load(),
-			KeyspaceId:      info.KeyspaceID,
-			MaintainerEpoch: info.Epoch,
-			MeteringEpoch:   c.meteringEpoch,
-			MeteringLastSeq: c.meteringLastSeq.Load(),
+			Id:                 c.ID.ToPB(),
+			CheckpointTs:       checkpointTs,
+			Config:             []byte(configData),
+			IsNewChangefeed:    c.isNew.Load(),
+			KeyspaceId:         info.KeyspaceID,
+			MaintainerEpoch:    info.Epoch,
+			CoordinatorVersion: c.coordinatorVersion,
+			MeteringLastSeq:    c.meteringLastSeq.Load(),
 		})
 }
 

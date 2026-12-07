@@ -101,7 +101,6 @@ func recordMeteringMeasureError(sharedInfo *SharedInfo, err error) {
 	if errors.Is(err, metering.ErrUnsupportedSQLType) {
 		reason = "unsupported_type"
 	}
-	meteringMeasureErrorCounter.WithLabelValues(reason).Inc()
 	now := time.Now().Unix()
 	prev := sharedInfo.lastMeasureErrorLogUnix.Load()
 	if now-prev >= measureErrorLogIntervalSeconds && sharedInfo.lastMeasureErrorLogUnix.CompareAndSwap(prev, now) {

@@ -29,49 +29,54 @@ const (
 )
 
 type meteringHeartbeatResult struct {
-	cmdEpoch       uint64
-	cmdSeq         uint64
-	roundCompleted bool
-	targetSeq      uint64
-	stalledFor     time.Duration
-	missingNodes   []node.ID
+	cmdCoordinatorVersion int64
+	cmdSeq                uint64
+	roundCompleted        bool
+	targetSeq             uint64
+	stalledFor            time.Duration
+	missingNodes          []node.ID
 }
 
 // meteringCollector coordinates sealed round collection across DispatcherManagers
-// for one changefeed within a single Coordinator metering_epoch.
+// for one changefeed within a single Coordinator term (coordinator_version).
 type meteringCollector struct {
-	mu             sync.Mutex
-	epoch          uint64
-	targetSeq      uint64
-	completedSeq   uint64
-	completedBytes uint64
-	supportedNodes map[node.ID]struct{}
-	roundBytes     map[node.ID]uint64
-	nextRoundAt    time.Time
-	roundStartedAt time.Time
-	lastStallLogAt time.Time
+	mu                 sync.Mutex
+	coordinatorVersion int64
+	targetSeq          uint64
+	completedSeq       uint64
+	completedBytes     uint64
+	roundBytes         map[node.ID]uint64
+	nextRoundAt        time.Time
+	roundStartedAt     time.Time
+	lastStallLogAt     time.Time
 }
 
-func (m *meteringCollector) SetInitialState(epoch, lastSeq uint64) {
+func (m *meteringCollector) SetInitialState(coordinatorVersion int64, lastSeq uint64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.resetLocked(epoch, lastSeq)
+	m.resetLocked(coordinatorVersion, lastSeq)
 }
 
-func (m *meteringCollector) SetEpoch(epoch uint64) {
+func (m *meteringCollector) SetCoordinatorVersion(version int64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	// Reject stale epochs to match DispatcherManager's monotonic sealing, while allowing 0 to disable metering.
-	if epoch == m.epoch || (epoch > 0 && epoch < m.epoch) {
+	if version < 0 {
+		version = 0
+	}
+	// Reject stale versions to match DispatcherManager's monotonic sealing, while allowing 0 to disable metering.
+	if version == m.coordinatorVersion || (version > 0 && version < m.coordinatorVersion) {
 		return
 	}
-	m.resetLocked(epoch, 0)
+	m.resetLocked(version, 0)
 }
 
-func (m *meteringCollector) resetLocked(epoch, lastSeq uint64) {
-	m.epoch = epoch
+func (m *meteringCollector) resetLocked(coordinatorVersion int64, lastSeq uint64) {
+	if coordinatorVersion < 0 {
+		coordinatorVersion = 0
+	}
+	m.coordinatorVersion = coordinatorVersion
 	m.targetSeq = 0
-	if epoch > 0 {
+	if coordinatorVersion > 0 {
 		m.targetSeq = lastSeq + 1
 	}
 	m.completedSeq = 0
@@ -82,23 +87,11 @@ func (m *meteringCollector) resetLocked(epoch, lastSeq uint64) {
 	m.lastStallLogAt = time.Time{}
 }
 
-// MarkNodeSupported records bootstrap-time metering capability before heartbeats
-// arrive so Maintainer failover does not prematurely complete rounds without
-// waiting for other surviving DispatcherManagers.
-func (m *meteringCollector) MarkNodeSupported(id node.ID) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.supportedNodes == nil {
-		m.supportedNodes = make(map[node.ID]struct{})
-	}
-	m.supportedNodes[id] = struct{}{}
-}
-
 func (m *meteringCollector) RemoveNode(id node.ID, activeNodes []node.ID) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	delete(m.supportedNodes, id)
-	if m.epoch == 0 || m.completedSeq > 0 {
+	delete(m.roundBytes, id)
+	if m.coordinatorVersion <= 0 || m.completedSeq > 0 {
 		return false
 	}
 	return m.tryCompleteRoundLocked(activeNodes)
@@ -107,24 +100,18 @@ func (m *meteringCollector) RemoveNode(id node.ID, activeNodes []node.ID) bool {
 // roundBlockedLocked reports whether a heartbeat must not start or advance a
 // metering round. m.mu must be held.
 func (m *meteringCollector) roundBlockedLocked(now time.Time) bool {
-	return m.epoch == 0 || m.completedSeq > 0 ||
+	return m.coordinatorVersion <= 0 || m.completedSeq > 0 ||
 		(!m.nextRoundAt.IsZero() && now.Before(m.nextRoundAt))
 }
 
 func (m *meteringCollector) OnHeartbeat(
 	from node.ID,
-	supported bool,
-	msgEpoch, msgSeq, msgBytes uint64,
+	msgCoordinatorVersion int64,
+	msgSeq, msgBytes uint64,
 	getActiveNodes func() []node.ID,
 	now time.Time,
 ) meteringHeartbeatResult {
 	m.mu.Lock()
-	if supported {
-		if m.supportedNodes == nil {
-			m.supportedNodes = make(map[node.ID]struct{})
-		}
-		m.supportedNodes[from] = struct{}{}
-	}
 	if m.roundBlockedLocked(now) {
 		m.mu.Unlock()
 		return meteringHeartbeatResult{}
@@ -132,7 +119,7 @@ func (m *meteringCollector) OnHeartbeat(
 	if m.roundStartedAt.IsZero() {
 		m.roundStartedAt = now
 	}
-	if msgEpoch == m.epoch && msgSeq == m.targetSeq {
+	if msgCoordinatorVersion == m.coordinatorVersion && msgSeq == m.targetSeq {
 		if m.roundBytes == nil {
 			m.roundBytes = make(map[node.ID]uint64)
 		}
@@ -162,7 +149,7 @@ func (m *meteringCollector) OnHeartbeat(
 	var res meteringHeartbeatResult
 	if stalledFor := now.Sub(m.roundStartedAt); stalledFor >= meteringRoundStallThreshold &&
 		(m.lastStallLogAt.IsZero() || now.Sub(m.lastStallLogAt) >= meteringRoundStallLogInterval) {
-		if missing := m.missingSupportedNodesLocked(activeNodes); len(missing) > 0 {
+		if missing := m.missingNodesLocked(activeNodes); len(missing) > 0 {
 			m.lastStallLogAt = now
 			res.targetSeq = m.targetSeq
 			res.stalledFor = stalledFor
@@ -170,19 +157,16 @@ func (m *meteringCollector) OnHeartbeat(
 		}
 	}
 
-	if _, ok := m.supportedNodes[from]; ok && (msgEpoch != m.epoch || msgSeq != m.targetSeq) {
-		res.cmdEpoch = m.epoch
+	if msgCoordinatorVersion != m.coordinatorVersion || msgSeq != m.targetSeq {
+		res.cmdCoordinatorVersion = m.coordinatorVersion
 		res.cmdSeq = m.targetSeq
 	}
 	return res
 }
 
-func (m *meteringCollector) missingSupportedNodesLocked(activeNodes []node.ID) []node.ID {
+func (m *meteringCollector) missingNodesLocked(activeNodes []node.ID) []node.ID {
 	var missing []node.ID
 	for _, id := range activeNodes {
-		if _, ok := m.supportedNodes[id]; !ok {
-			continue
-		}
 		if _, reported := m.roundBytes[id]; !reported {
 			missing = append(missing, id)
 		}
@@ -192,23 +176,17 @@ func (m *meteringCollector) missingSupportedNodesLocked(activeNodes []node.ID) [
 }
 
 func (m *meteringCollector) tryCompleteRoundLocked(activeNodes []node.ID) bool {
-	supportedActiveCount := 0
+	if len(activeNodes) == 0 {
+		return false
+	}
 	for _, id := range activeNodes {
-		if _, ok := m.supportedNodes[id]; !ok {
-			// Skip legacy nodes that have not declared metering support yet during rolling upgrade.
-			continue
-		}
-		supportedActiveCount++
 		if _, reported := m.roundBytes[id]; !reported {
 			return false
 		}
 	}
-	if supportedActiveCount == 0 {
-		return false
-	}
 	var sum uint64
-	for _, n := range m.roundBytes {
-		sum += n
+	for _, id := range activeNodes {
+		sum += m.roundBytes[id]
 	}
 	m.completedSeq = m.targetSeq
 	m.completedBytes = sum
@@ -218,19 +196,19 @@ func (m *meteringCollector) tryCompleteRoundLocked(activeNodes []node.ID) bool {
 	return true
 }
 
-func (m *meteringCollector) CompletedRound() (epoch, seq, bytes uint64) {
+func (m *meteringCollector) CompletedRound() (coordinatorVersion int64, seq, bytes uint64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.epoch == 0 || m.completedSeq == 0 {
+	if m.coordinatorVersion <= 0 || m.completedSeq == 0 {
 		return 0, 0, 0
 	}
-	return m.epoch, m.completedSeq, m.completedBytes
+	return m.coordinatorVersion, m.completedSeq, m.completedBytes
 }
 
-func (m *meteringCollector) OnAck(epoch, ackedSeq uint64, now time.Time) {
+func (m *meteringCollector) OnAck(coordinatorVersion int64, ackedSeq uint64, now time.Time) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.epoch == 0 || epoch != m.epoch || ackedSeq < m.targetSeq {
+	if m.coordinatorVersion <= 0 || coordinatorVersion != m.coordinatorVersion || ackedSeq < m.targetSeq {
 		return
 	}
 	if m.completedSeq > 0 && ackedSeq >= m.completedSeq {

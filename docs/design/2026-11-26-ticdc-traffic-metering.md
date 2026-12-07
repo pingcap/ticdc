@@ -20,8 +20,8 @@ flowchart LR
     filter["Event Filter"] --> dispatcher["Event Dispatcher (Canonical Byte Calculation)"]
     dispatcher --> flush["Event-Level PostFlush"]
     flush --> dm["DispatcherManager (current / sealed)"]
-    dm -- "HeartBeatRequest (metering_epoch, seq, bytes)" --> maintainer["Maintainer"]
-    maintainer -- "HeartBeatResponse (metering_epoch, seq)" --> dm
+    dm -- "HeartBeatRequest (coordinator_version, seq, bytes)" --> maintainer["Maintainer"]
+    maintainer -- "HeartBeatResponse (coordinator_version, seq)" --> dm
     maintainer -- "MaintainerStatus" --> coordinator["Coordinator (In-Memory pendingBytes / lastSeq)"]
     coordinator --> reporter["Reporter (metering_sdk)"]
     reporter --> obj["Object Storage"]
@@ -90,29 +90,29 @@ Lifecycle semantics are as follows:
 
 #### 2. Heartbeat Reuse and Cumulative Acknowledgment Protocol
 
-Cross-node aggregation reuses existing control-plane heartbeat messages without adding new RPCs. Sealing and cumulative acknowledgment are coordinated using `metering_epoch` and `metering_seq`:
+Cross-node aggregation reuses existing control-plane heartbeat messages without adding new RPCs. Sealing and cumulative acknowledgment are coordinated using `coordinator_version` and `metering_seq`:
 
-- **`metering_epoch`**: identifies the Coordinator term (reusing the monotonically increasing owner revision from leader election). It distinguishes Coordinator terms and fences stale leaders so that when a new Coordinator takes over and resets its in-memory round sequence, surviving `DispatcherManager` instances do not reject the new Coordinator's instructions as stale.
+- **`coordinator_version`**: identifies the Coordinator term (reusing the monotonically increasing owner revision from leader election). It distinguishes Coordinator terms and fences stale leaders so that when a new Coordinator takes over and resets its in-memory round sequence, surviving `DispatcherManager` instances do not reject the new Coordinator's instructions as stale.
 - **`metering_seq`**: identifies the per-changefeed aggregation round within a Coordinator term (starting from `1` and increasing monotonically), enabling idempotent deduplication and cumulative acknowledgment across heartbeat retries and Maintainer failovers.
 
 The protocol operates as follows:
 
-1. **Maintainer → DispatcherManager**: `HeartBeatResponse` (already fenced by `maintainer_epoch`) carries `metering_epoch` and target `metering_seq` (`lastSeq + 1`), indicating that all rounds earlier than `metering_seq` in the same epoch have been aggregated and instructing the node to seal and report the current round.
-2. **DispatcherManager local sealing state machine**: each `DispatcherManager` maintains four unsigned integers—`current`, `sealedEpoch`, `sealedSeq`, and `sealedBytes`:
-   - On receiving a strictly higher `(metering_epoch, metering_seq)`, atomically swap `current` to `0` into `sealedBytes` and update `sealedEpoch` and `sealedSeq`.
-   - On receiving the same `(metering_epoch, metering_seq)`, idempotently resend `(sealedEpoch, sealedSeq, sealedBytes)`.
-   - On receiving an older `(metering_epoch, metering_seq)`, ignore it.
-3. **DispatcherManager → Maintainer**: `HeartBeatRequest` carries `metering_epoch`, `metering_seq`, and `metering_bytes`.
-4. **Maintainer → Coordinator**: after collecting and summing contributions from all active metering-capable `DispatcherManager` instances for the round, Maintainer reports `(metering_epoch, metering_seq, delta_bytes)` via `MaintainerStatus`. Coordinator verifies `maintainer_epoch`, confirms `metering_epoch` matches its current term and `seq == lastSeq + 1`, and then updates `pendingBytes += delta_bytes` and `lastSeq` in memory.
+1. **Maintainer → DispatcherManager**: `HeartBeatResponse` (already fenced by `maintainer_epoch`) carries `coordinator_version` and target `metering_seq` (`lastSeq + 1`), indicating that all rounds earlier than `metering_seq` in the same term have been aggregated and instructing the node to seal and report the current round.
+2. **DispatcherManager local sealing state machine**: each `DispatcherManager` maintains four scalars—`current`, `sealedCoordinatorVersion`, `sealedSeq`, and `sealedBytes`:
+   - On receiving a strictly higher `(coordinator_version, metering_seq)`, atomically swap `current` to `0` into `sealedBytes` and update `sealedCoordinatorVersion` and `sealedSeq`.
+   - On receiving the same `(coordinator_version, metering_seq)`, idempotently resend `(sealedCoordinatorVersion, sealedSeq, sealedBytes)`.
+   - On receiving an older `(coordinator_version, metering_seq)`, ignore it.
+3. **DispatcherManager → Maintainer**: `HeartBeatRequest` carries `coordinator_version`, `metering_seq`, and `metering_bytes`.
+4. **Maintainer → Coordinator**: after collecting and summing contributions from all active `DispatcherManager` instances for the round, Maintainer reports `(coordinator_version, metering_seq, delta_bytes)` via `MaintainerStatus`. Coordinator verifies `maintainer_epoch`, confirms `coordinator_version` matches its current term and `seq == lastSeq + 1`, and then updates `pendingBytes += delta_bytes` and `lastSeq` in memory.
 
 #### 3. Failure Recovery and Rolling Upgrade
 
-- **Maintainer crash or migration (Coordinator alive)**: Coordinator retains `lastSeq` and `pendingBytes` in memory, and the new or migrated Maintainer inherits `(metering_epoch, lastSeq)` to realign with surviving `DispatcherManager` nodes. If the crash occurred before Coordinator accepted the round, DMs resend `sealedBytes` (zero loss); if it occurred after acceptance, the new Maintainer requests the next sequence and DMs discard the already-accepted snapshot and seal newly flushed traffic (zero double-counting).
+- **Maintainer crash or migration (Coordinator alive)**: Coordinator retains `lastSeq` and `pendingBytes` in memory, and the new or migrated Maintainer inherits `(coordinator_version, lastSeq)` to realign with surviving `DispatcherManager` nodes. If the crash occurred before Coordinator accepted the round, DMs resend `sealedBytes` (zero loss); if it occurred after acceptance, the new Maintainer requests the next sequence and DMs discard the already-accepted snapshot and seal newly flushed traffic (zero double-counting).
 - **DispatcherManager node crash or restart**: the restarted node starts from zero state and Maintainer removes the lost node from the active round. Events on the crashed node that were not yet confirmed at the checkpoint are resynchronized after rescheduling and metered normally upon confirmation, while the bytes flushed since that node's last seal, and any sealed snapshot the Maintainer has not yet received, are discarded; `defaultMeteringRoundInterval` delays the next round after an acknowledgment and does not bound how long a stalled round remains open.
 - **Transient object storage failures or object conflicts**: Coordinator retains in-memory `pendingBytes` without deducting it; if a failed write already attempted storage `PUT` with an unknown outcome, Coordinator checks the object's existence before the next upload—committing the prior batch if persisted or merging it into the next whole-minute upload otherwise—guaranteeing zero loss and preventing cross-minute duplication.
-- **Graceful shutdown, failover, and rolling upgrade**: before stepping down or exiting, Coordinator flushes unreported in-memory deltas to the next unused whole minute. The newly elected Coordinator holds a strictly greater `metering_epoch` and immediately advances sealing from sequence `1` of the new epoch across surviving `DispatcherManager` nodes without being blocked by prior `sealedSeq` values; any prior-term `sealedBytes` not yet absorbed before epoch switch—as well as the trailing unsealed round during changefeed deletion or close—are discarded on purpose rather than carried across epochs or blocking deletion, guaranteeing zero double-counting.
-- **Unexpected Coordinator crash**: an abrupt process termination or host outage loses all unreported in-memory `pendingBytes` accumulated since the last successful upload (typically `< 60` seconds under healthy object storage, or the full unuploaded window during prolonged storage outages); the newly elected Coordinator resumes seamlessly with a higher `metering_epoch`.
-- **Mixed-version rolling upgrade**: normal rolling upgrades upgrade the Coordinator node last. `DispatcherManager` nodes advertise metering capability during handshake and heartbeats; when advancing `metering_seq`, Maintainer waits only for capable nodes and skips un-upgraded nodes until they are upgraded and naturally join subsequent rounds.
+- **Graceful shutdown, failover, and rolling upgrade**: before stepping down or exiting, Coordinator flushes unreported in-memory deltas to the next unused whole minute. The newly elected Coordinator holds a strictly greater `coordinator_version` and immediately advances sealing from sequence `1` of the new term across surviving `DispatcherManager` nodes without being blocked by prior `sealedSeq` values; any prior-term `sealedBytes` not yet absorbed before term switch—as well as the trailing unsealed round during changefeed deletion or close—are discarded on purpose rather than carried across terms or blocking deletion, guaranteeing zero double-counting.
+- **Unexpected Coordinator crash**: an abrupt process termination or host outage loses all unreported in-memory `pendingBytes` accumulated since the last successful upload (typically `< 60` seconds under healthy object storage, or the full unuploaded window during prolonged storage outages); the newly elected Coordinator resumes seamlessly with a higher `coordinator_version`.
+- **Mixed-version rolling upgrade**: standard rolling upgrades upgrade DispatcherManager nodes before the Coordinator (when Coordinator upgrades last and enables metering, all DMs already support sealing and `metering_seq`); mixed-version handling when upgrading in reverse order or enabling mid-upgrade is pending further alignment.
 
 ---
 
@@ -186,5 +186,5 @@ During its term, Coordinator uploads per-minute **incremental traffic deltas** f
 ### Benefits
 
 1. **Complete decoupling from protocols and sinks**: metering at the sink-agnostic event dispatching layer with event-level `PostFlush` confirmation avoids touching encoders or downstream SQL builders and remains invariant to batching and compression.
-2. **Simple, accurate cross-node aggregation**: reusing existing heartbeats with `(metering_epoch, metering_seq)` achieves sealing and cumulative acknowledgment with zero new RPCs, avoiding double-counting and data loss while enabling fast failover recovery.
+2. **Simple, accurate cross-node aggregation**: reusing existing heartbeats with `(coordinator_version, metering_seq)` achieves sealing and cumulative acknowledgment with zero new RPCs, avoiding double-counting and data loss while enabling fast failover recovery.
 3. **Zero metadata intrusion and minimal storage cost**: pure in-memory aggregation combined with per-minute single-file delta uploads leaves etcd untouched, avoids metadata downgrade burdens, and keeps cluster-wide object storage writes down to one request per minute.

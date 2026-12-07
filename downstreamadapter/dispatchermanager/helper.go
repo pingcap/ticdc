@@ -522,8 +522,8 @@ func (h *HeartBeatResponseHandler) Handle(dispatcherManager *DispatcherManager, 
 	if !isHeartBeatResponseAllowed(dispatcherManager, heartbeatResponse) {
 		return false
 	}
-	if heartbeatResponse.MeteringEpoch > 0 && heartbeatResponse.MeteringSeq > 0 {
-		dispatcherManager.metering.Seal(heartbeatResponse.MeteringEpoch, heartbeatResponse.MeteringSeq)
+	if heartbeatResponse.CoordinatorVersion > 0 && heartbeatResponse.MeteringSeq > 0 {
+		dispatcherManager.metering.Seal(heartbeatResponse.CoordinatorVersion, heartbeatResponse.MeteringSeq)
 	}
 	dispatcherStatuses := heartbeatResponse.GetDispatcherStatuses()
 	for _, dispatcherStatus := range dispatcherStatuses {

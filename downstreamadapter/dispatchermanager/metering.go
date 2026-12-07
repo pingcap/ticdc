@@ -27,11 +27,11 @@ import (
 // meteringSealer manages node-local traffic byte accumulation and monotonic
 // round sealing for one changefeed DispatcherManager.
 type meteringSealer struct {
-	current     atomic.Uint64
-	mu          sync.Mutex
-	sealedEpoch uint64
-	sealedSeq   uint64
-	sealedBytes uint64
+	current                  atomic.Uint64
+	mu                       sync.Mutex
+	sealedCoordinatorVersion int64
+	sealedSeq                uint64
+	sealedBytes              uint64
 }
 
 // Add records flushed metered bytes into the unsealed accumulator.
@@ -40,25 +40,26 @@ func (s *meteringSealer) Add(bytes uint64) {
 }
 
 // Seal advances or idempotently retains the sealed traffic metering snapshot
-// for the given (metering_epoch, metering_seq).
-func (s *meteringSealer) Seal(targetEpoch, targetSeq uint64) {
-	if targetEpoch == 0 || targetSeq == 0 {
+// for the given (coordinator_version, metering_seq).
+func (s *meteringSealer) Seal(targetCoordinatorVersion int64, targetSeq uint64) {
+	if targetCoordinatorVersion <= 0 || targetSeq == 0 {
 		return
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if targetEpoch > s.sealedEpoch || (targetEpoch == s.sealedEpoch && targetSeq > s.sealedSeq) {
+	if targetCoordinatorVersion > s.sealedCoordinatorVersion ||
+		(targetCoordinatorVersion == s.sealedCoordinatorVersion && targetSeq > s.sealedSeq) {
 		s.sealedBytes = s.current.Swap(0)
-		s.sealedEpoch = targetEpoch
+		s.sealedCoordinatorVersion = targetCoordinatorVersion
 		s.sealedSeq = targetSeq
 	}
 }
 
-// Sealed returns the currently sealed (metering_epoch, metering_seq, metering_bytes) tuple.
-func (s *meteringSealer) Sealed() (epoch, seq, bytes uint64) {
+// Sealed returns the currently sealed (coordinator_version, metering_seq, metering_bytes) tuple.
+func (s *meteringSealer) Sealed() (coordinatorVersion int64, seq, bytes uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.sealedEpoch, s.sealedSeq, s.sealedBytes
+	return s.sealedCoordinatorVersion, s.sealedSeq, s.sealedBytes
 }
 
 func appliesColumnSelector(sinkType common.SinkType) bool {

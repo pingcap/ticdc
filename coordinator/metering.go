@@ -196,7 +196,6 @@ func (r *meteringReporter) resolveUncertain(ctx context.Context) error {
 	}
 	persisted, err := r.reporter.ResolveUncertainUpload(ctx)
 	if err != nil {
-		meteringReportCounter.WithLabelValues("failure").Inc()
 		log.Warn("failed to verify uncertain traffic metering upload",
 			zap.Int64("timestamp", r.uncertainTS),
 			zap.Int("recordCount", len(r.uncertainRecords)),
@@ -204,9 +203,7 @@ func (r *meteringReporter) resolveUncertain(ctx context.Context) error {
 		return err
 	}
 	if persisted {
-		meteringPendingBytesGauge.Set(float64(r.accumulator.Commit(r.uncertainRecords)))
-		meteringReportCounter.WithLabelValues("success").Inc()
-		meteringLastSuccessTimestampGauge.Set(float64(r.uncertainTS))
+		r.accumulator.Commit(r.uncertainRecords)
 	}
 	r.uncertainTS = 0
 	r.uncertainRecords = nil
@@ -217,26 +214,18 @@ func (r *meteringReporter) reportAt(ctx context.Context, reportTime time.Time) e
 	if err := r.resolveUncertain(ctx); err != nil {
 		return err
 	}
-	records, pending := r.accumulator.Snapshot()
-	meteringPendingBytesGauge.Set(float64(pending))
+	records, _ := r.accumulator.Snapshot()
 	if len(records) == 0 {
 		return nil
 	}
 	ts := reportTime.Truncate(time.Minute).Unix()
 
-	start := time.Now()
 	err := r.reporter.Report(ctx, ts, records)
-	meteringReportDuration.Observe(time.Since(start).Seconds())
 	if err != nil {
 		if r.reporter.HasUncertainUpload() {
 			r.uncertainTS = ts
 			r.uncertainRecords = records
 		}
-		reason := "failure"
-		if errors.Is(err, writer.ErrFileExists) {
-			reason = "exists"
-		}
-		meteringReportCounter.WithLabelValues(reason).Inc()
 		log.Warn("failed to upload traffic metering delta",
 			zap.Int64("timestamp", ts),
 			zap.Int("recordCount", len(records)),
@@ -244,9 +233,7 @@ func (r *meteringReporter) reportAt(ctx context.Context, reportTime time.Time) e
 		return err
 	}
 
-	meteringPendingBytesGauge.Set(float64(r.accumulator.Commit(records)))
-	meteringReportCounter.WithLabelValues("success").Inc()
-	meteringLastSuccessTimestampGauge.Set(float64(ts))
+	r.accumulator.Commit(records)
 	return nil
 }
 

@@ -411,8 +411,8 @@ func (m *Maintainer) GetMaintainerStatus() *heartbeatpb.MaintainerStatus {
 		LastSyncedTs:    m.getWatermark().LastSyncedTs,
 		MaintainerEpoch: m.currentMaintainerEpoch(),
 	}
-	if epoch, seq, bytes := m.metering.CompletedRound(); epoch > 0 {
-		status.MeteringEpoch = epoch
+	if version, seq, bytes := m.metering.CompletedRound(); version > 0 {
+		status.CoordinatorVersion = version
 		status.MeteringSeq = seq
 		status.MeteringBytes = bytes
 	}
@@ -459,13 +459,13 @@ func (m *Maintainer) SetDispatcherDrainTarget(target node.ID, epoch uint64) {
 }
 
 // SetMeteringInitialState initializes traffic metering state inherited from Coordinator.
-func (m *Maintainer) SetMeteringInitialState(epoch, lastSeq uint64) {
-	m.metering.SetInitialState(epoch, lastSeq)
+func (m *Maintainer) SetMeteringInitialState(coordinatorVersion int64, lastSeq uint64) {
+	m.metering.SetInitialState(coordinatorVersion, lastSeq)
 }
 
-// SetMeteringEpoch switches the traffic metering epoch when Coordinator changes.
-func (m *Maintainer) SetMeteringEpoch(epoch uint64) {
-	m.metering.SetEpoch(epoch)
+// SetMeteringCoordinatorVersion switches the traffic metering coordinator version when Coordinator changes.
+func (m *Maintainer) SetMeteringCoordinatorVersion(version int64) {
+	m.metering.SetCoordinatorVersion(version)
 }
 
 func (m *Maintainer) activeMeteringNodes() []node.ID {
@@ -652,8 +652,8 @@ func (m *Maintainer) onRemoveMaintainer(cascade, changefeedRemoved bool) {
 // which is co-located on the same node as the maintainer. The dispatcher will propagate
 // the watermark information to downstream sinks.
 func (m *Maintainer) onCheckpointTsPersisted(msg *heartbeatpb.CheckpointTsMessage) {
-	if msg.MeteringEpoch > 0 {
-		m.metering.OnAck(msg.MeteringEpoch, msg.MeteringAckedSeq, time.Now())
+	if msg.CoordinatorVersion > 0 {
+		m.metering.OnAck(msg.CoordinatorVersion, msg.MeteringAckedSeq, time.Now())
 	}
 	// CheckpointTs == 0 denotes a metering-only ACK from Coordinator and must not
 	// be forwarded downstream to the table trigger dispatcher.
@@ -1054,32 +1054,30 @@ func (m *Maintainer) onHeartbeatRequest(msg *messaging.TargetMessage) {
 	}
 	res := m.metering.OnHeartbeat(
 		msg.From,
-		req.MeteringSupported,
-		req.MeteringEpoch,
+		req.CoordinatorVersion,
 		req.MeteringSeq,
 		req.MeteringBytes,
 		m.activeMeteringNodes,
 		time.Now(),
 	)
 	if len(res.missingNodes) > 0 {
-		meteringRoundStalledCounter.Inc()
 		log.Warn("traffic metering round stalled waiting for dispatcher managers",
 			zap.Stringer("changefeedID", m.changefeedID),
 			zap.Uint64("targetSeq", res.targetSeq),
 			zap.Duration("stalledFor", res.stalledFor),
 			zap.Any("missingNodes", res.missingNodes))
 	}
-	if res.cmdEpoch > 0 {
+	if res.cmdCoordinatorVersion > 0 {
 		m.sendMessages([]*messaging.TargetMessage{
 			messaging.NewSingleTargetMessage(
 				msg.From,
 				messaging.HeartbeatCollectorTopic,
 				&heartbeatpb.HeartBeatResponse{
-					ChangefeedID:    m.changefeedID.ToPB(),
-					Mode:            common.DefaultMode,
-					MaintainerEpoch: m.currentMaintainerEpoch(),
-					MeteringEpoch:   res.cmdEpoch,
-					MeteringSeq:     res.cmdSeq,
+					ChangefeedID:       m.changefeedID.ToPB(),
+					Mode:               common.DefaultMode,
+					MaintainerEpoch:    m.currentMaintainerEpoch(),
+					CoordinatorVersion: res.cmdCoordinatorVersion,
+					MeteringSeq:        res.cmdSeq,
 				},
 			),
 		})
@@ -1178,9 +1176,6 @@ func (m *Maintainer) onMaintainerBootstrapResponse(msg *messaging.TargetMessage)
 			zap.String("error", resp.Err.Message))
 		m.onError(msg.From, resp.Err)
 		return
-	}
-	if resp.MeteringSupported {
-		m.metering.MarkNodeSupported(msg.From)
 	}
 
 	responses := m.bootstrapper.HandleBootstrapResponse(msg.From, resp)

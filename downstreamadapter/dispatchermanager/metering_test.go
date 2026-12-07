@@ -30,57 +30,52 @@ func TestDispatcherManagerMeteringStateMachine(t *testing.T) {
 	dm.meta.maintainerEpoch = 3
 
 	dm.metering.Add(120)
-	epoch, seq, bytes := dm.metering.Sealed()
-	require.Zero(t, epoch)
+	version, seq, bytes := dm.metering.Sealed()
+	require.Zero(t, version)
 	require.Zero(t, seq)
 	require.Zero(t, bytes)
 
-	// New epoch & seq seals current into sealedBytes and swaps current to 0.
+	// New coordinator version & seq seals current into sealedBytes and swaps current to 0.
 	dm.metering.Seal(10, 1)
-	epoch, seq, bytes = dm.metering.Sealed()
-	require.Equal(t, uint64(10), epoch)
+	version, seq, bytes = dm.metering.Sealed()
+	require.Equal(t, int64(10), version)
 	require.Equal(t, uint64(1), seq)
 	require.Equal(t, uint64(120), bytes)
 
-	// Receiving the same (epoch, seq) must be idempotent even if new bytes flushed.
+	// Receiving the same (version, seq) must be idempotent even if new bytes flushed.
 	dm.metering.Add(45)
 	dm.metering.Seal(10, 1)
-	epoch, seq, bytes = dm.metering.Sealed()
-	require.Equal(t, uint64(10), epoch)
+	version, seq, bytes = dm.metering.Sealed()
+	require.Equal(t, int64(10), version)
 	require.Equal(t, uint64(1), seq)
 	require.Equal(t, uint64(120), bytes)
 
-	// Older epoch/seq must be ignored.
+	// Older coordinator version/seq must be ignored.
 	dm.metering.Seal(9, 99)
-	epoch, seq, bytes = dm.metering.Sealed()
-	require.Equal(t, uint64(10), epoch)
+	version, seq, bytes = dm.metering.Sealed()
+	require.Equal(t, int64(10), version)
 	require.Equal(t, uint64(1), seq)
 	require.Equal(t, uint64(120), bytes)
 
-	// Higher seq in same epoch seals only the newly flushed 45 bytes.
+	// Higher seq in same coordinator version seals only the newly flushed 45 bytes.
 	dm.metering.Seal(10, 2)
-	epoch, seq, bytes = dm.metering.Sealed()
-	require.Equal(t, uint64(10), epoch)
+	version, seq, bytes = dm.metering.Sealed()
+	require.Equal(t, int64(10), version)
 	require.Equal(t, uint64(2), seq)
 	require.Equal(t, uint64(45), bytes)
 
-	// Higher epoch (coordinator failover) resets seq cleanly and seals new bytes.
+	// Higher coordinator version (coordinator failover) resets seq cleanly and seals new bytes.
 	dm.metering.Add(80)
 	dm.metering.Seal(11, 1)
-	epoch, seq, bytes = dm.metering.Sealed()
-	require.Equal(t, uint64(11), epoch)
+	version, seq, bytes = dm.metering.Sealed()
+	require.Equal(t, int64(11), version)
 	require.Equal(t, uint64(1), seq)
 	require.Equal(t, uint64(80), bytes)
 
-	// Without traffic metering attached on SharedInfo, heartbeats do not advertise support.
-	req := dm.aggregateDispatcherHeartbeats(false)
-	require.False(t, req.MeteringSupported)
-
-	// Once attached on SharedInfo, aggregateDispatcherHeartbeats advertises capability and sealed values.
+	// aggregateDispatcherHeartbeats carries the sealed tuple.
 	dm.sharedInfo.SetTrafficMetering(nil, dm.metering.Add)
-	req = dm.aggregateDispatcherHeartbeats(false)
-	require.True(t, req.MeteringSupported)
-	require.Equal(t, uint64(11), req.MeteringEpoch)
+	req := dm.aggregateDispatcherHeartbeats(false)
+	require.Equal(t, int64(11), req.CoordinatorVersion)
 	require.Equal(t, uint64(1), req.MeteringSeq)
 	require.Equal(t, uint64(80), req.MeteringBytes)
 
@@ -88,22 +83,22 @@ func TestDispatcherManagerMeteringStateMachine(t *testing.T) {
 	handler := &HeartBeatResponseHandler{}
 	dm.metering.Add(15)
 	handler.Handle(dm, NewHeartBeatResponse(node.ID("stale-maintainer"), &heartbeatpb.HeartBeatResponse{
-		ChangefeedID:    dm.changefeedID.ToPB(),
-		MaintainerEpoch: 2,
-		MeteringEpoch:   11,
-		MeteringSeq:     2,
+		ChangefeedID:       dm.changefeedID.ToPB(),
+		MaintainerEpoch:    2,
+		CoordinatorVersion: 11,
+		MeteringSeq:        2,
 	}))
 	_, seq, _ = dm.metering.Sealed()
 	require.Equal(t, uint64(1), seq)
 
 	handler.Handle(dm, NewHeartBeatResponse(node.ID("maintainer-1"), &heartbeatpb.HeartBeatResponse{
-		ChangefeedID:    dm.changefeedID.ToPB(),
-		MaintainerEpoch: 3,
-		MeteringEpoch:   11,
-		MeteringSeq:     2,
+		ChangefeedID:       dm.changefeedID.ToPB(),
+		MaintainerEpoch:    3,
+		CoordinatorVersion: 11,
+		MeteringSeq:        2,
 	}))
-	epoch, seq, bytes = dm.metering.Sealed()
-	require.Equal(t, uint64(11), epoch)
+	version, seq, bytes = dm.metering.Sealed()
+	require.Equal(t, int64(11), version)
 	require.Equal(t, uint64(2), seq)
 	require.Equal(t, uint64(15), bytes)
 }

@@ -199,11 +199,11 @@ func NewController(
 		writeLease:         newCaptureWriteLeaseController(version, selfNode.ID),
 	}
 	c.nodeChanged.changed = false
+	if version > 0 {
+		changefeedDB.SetCoordinatorVersion(version)
+	}
 	if accumulator != nil {
 		c.metering = accumulator
-		if version > 0 {
-			changefeedDB.SetMeteringEpoch(uint64(version))
-		}
 	}
 
 	c.bootstrapper = bootstrap.NewBootstrapper[heartbeatpb.CoordinatorBootstrapResponse](
@@ -795,16 +795,15 @@ func (c *Controller) acceptMeteringStatus(
 	status *heartbeatpb.MaintainerStatus,
 ) {
 	if c.metering == nil || c.version <= 0 ||
-		status.MeteringEpoch != uint64(c.version) || status.MeteringSeq == 0 {
+		status.CoordinatorVersion != c.version || status.MeteringSeq == 0 {
 		return
 	}
 	ackedSeq, ok := c.metering.Accept(cf.ID, status.MeteringSeq, status.MeteringBytes)
 	if !ok {
-		meteringRejectedStatusCounter.Inc()
 		log.Warn("drop out-of-order traffic metering status",
 			zap.Stringer("changefeedID", cf.ID),
 			zap.Stringer("from", from),
-			zap.Uint64("meteringEpoch", status.MeteringEpoch),
+			zap.Int64("coordinatorVersion", status.CoordinatorVersion),
 			zap.Uint64("reportedSeq", status.MeteringSeq),
 			zap.Uint64("lastAcceptedSeq", ackedSeq),
 			zap.Uint64("meteringBytes", status.MeteringBytes))
@@ -820,10 +819,10 @@ func (c *Controller) acceptMeteringStatus(
 		from,
 		messaging.MaintainerManagerTopic,
 		&heartbeatpb.CheckpointTsMessage{
-			ChangefeedID:     cf.ID.ToPB(),
-			CheckpointTs:     0,
-			MeteringEpoch:    uint64(c.version),
-			MeteringAckedSeq: ackedSeq,
+			ChangefeedID:       cf.ID.ToPB(),
+			CheckpointTs:       0,
+			CoordinatorVersion: c.version,
+			MeteringAckedSeq:   ackedSeq,
 		},
 	))
 }

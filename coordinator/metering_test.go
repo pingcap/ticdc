@@ -45,7 +45,6 @@ import (
 	"github.com/pingcap/ticdc/pkg/pdutil"
 	"github.com/pingcap/ticdc/server/watcher"
 	"github.com/pingcap/ticdc/utils/chann"
-	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -97,7 +96,6 @@ func TestMeteringInitializationDegrades(t *testing.T) {
 			cfg := original.Clone()
 			cfg.Metering = tc.cfg
 			config.StoreGlobalServerConfig(cfg)
-			meteringEnabledGauge.Set(1)
 			c := &coordinator{
 				gcTickInterval:     time.Hour,
 				controller:         &Controller{},
@@ -128,7 +126,6 @@ func TestMeteringInitializationDegrades(t *testing.T) {
 				t.Fatal("coordinator did not stop")
 			}
 			require.Nil(t, c.metering)
-			require.Zero(t, testutil.ToFloat64(meteringEnabledGauge))
 		})
 	}
 }
@@ -383,7 +380,7 @@ func TestControllerMeteringAckAndAddMaintainerRecovery(t *testing.T) {
 	cf.SetNodeID(owner)
 
 	db := changefeed.NewChangefeedDB(42)
-	db.SetMeteringEpoch(42)
+	db.SetCoordinatorVersion(42)
 	db.AddReplicatingMaintainer(cf, owner)
 
 	ctrl := &Controller{
@@ -396,48 +393,46 @@ func TestControllerMeteringAckAndAddMaintainerRecovery(t *testing.T) {
 
 	// handleSingleMaintainerStatus accepts matching epoch and updates cf's AddMaintainerRequest state.
 	_ = ctrl.handleSingleMaintainerStatus(owner, &heartbeatpb.MaintainerStatus{
-		ChangefeedID:    cfID.ToPB(),
-		MaintainerEpoch: 7,
-		CheckpointTs:    110,
-		State:           heartbeatpb.ComponentState_Working,
-		MeteringEpoch:   42,
-		MeteringSeq:     1,
-		MeteringBytes:   640,
+		ChangefeedID:       cfID.ToPB(),
+		MaintainerEpoch:    7,
+		CheckpointTs:       110,
+		State:              heartbeatpb.ComponentState_Working,
+		CoordinatorVersion: 42,
+		MeteringSeq:        1,
+		MeteringBytes:      640,
 	}, cfID)
 	_, total := ctrl.metering.Snapshot()
 	require.Equal(t, uint64(640), total)
 
 	addMsg := cf.NewAddMaintainerMessage(node.ID("new-maintainer")).Message[0].(*heartbeatpb.AddMaintainerRequest)
-	require.Equal(t, uint64(42), addMsg.MeteringEpoch)
+	require.Equal(t, int64(42), addMsg.CoordinatorVersion)
 	require.Equal(t, uint64(1), addMsg.MeteringLastSeq)
 
-	// Stale metering epoch must be ignored.
+	// Stale coordinator version must be ignored.
 	_ = ctrl.handleSingleMaintainerStatus(owner, &heartbeatpb.MaintainerStatus{
-		ChangefeedID:    cfID.ToPB(),
-		MaintainerEpoch: 7,
-		CheckpointTs:    115,
-		State:           heartbeatpb.ComponentState_Working,
-		MeteringEpoch:   41,
-		MeteringSeq:     1,
-		MeteringBytes:   999,
+		ChangefeedID:       cfID.ToPB(),
+		MaintainerEpoch:    7,
+		CheckpointTs:       115,
+		State:              heartbeatpb.ComponentState_Working,
+		CoordinatorVersion: 41,
+		MeteringSeq:        1,
+		MeteringBytes:      999,
 	}, cfID)
 	_, total = ctrl.metering.Snapshot()
 	require.Equal(t, uint64(640), total)
 
-	// Out-of-order seq must be dropped cleanly and increment meteringRejectedStatusCounter.
-	rejectedBefore := testutil.ToFloat64(meteringRejectedStatusCounter)
+	// Out-of-order seq must be dropped cleanly.
 	_ = ctrl.handleSingleMaintainerStatus(owner, &heartbeatpb.MaintainerStatus{
-		ChangefeedID:    cfID.ToPB(),
-		MaintainerEpoch: 7,
-		CheckpointTs:    120,
-		State:           heartbeatpb.ComponentState_Working,
-		MeteringEpoch:   42,
-		MeteringSeq:     3,
-		MeteringBytes:   500,
+		ChangefeedID:       cfID.ToPB(),
+		MaintainerEpoch:    7,
+		CheckpointTs:       120,
+		State:              heartbeatpb.ComponentState_Working,
+		CoordinatorVersion: 42,
+		MeteringSeq:        3,
+		MeteringBytes:      500,
 	}, cfID)
 	_, total = ctrl.metering.Snapshot()
 	require.Equal(t, uint64(640), total)
-	require.Equal(t, rejectedBefore+1, testutil.ToFloat64(meteringRejectedStatusCounter))
 }
 
 func TestCoordinatorMeteringResolvesUncertainUpload(t *testing.T) {

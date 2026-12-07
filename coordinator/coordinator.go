@@ -187,11 +187,7 @@ func (c *coordinator) Run(ctx context.Context) error {
 	c.cancel = cancel
 	defer cancel()
 	if c.metering != nil {
-		meteringEnabledGauge.Set(1)
-		defer func() {
-			meteringEnabledGauge.Set(0)
-			c.metering.Close()
-		}()
+		defer c.metering.Close()
 	}
 
 	eg, ctx := errgroup.WithContext(ctx)
@@ -228,7 +224,6 @@ func createMeteringReporter() *metering.Reporter {
 	}
 	reporter, err := metering.NewReporter(serverCfg.Metering, serverCfg.ClusterID)
 	if err != nil {
-		meteringEnabledGauge.Set(0)
 		log.Error("failed to initialize traffic metering reporter; disabling metering for this coordinator term",
 			zap.Error(err))
 		return nil

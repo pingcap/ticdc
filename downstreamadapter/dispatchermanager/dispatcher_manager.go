@@ -1009,15 +1009,9 @@ func (e *DispatcherManager) aggregateDispatcherHeartbeats(needCompleteStatus boo
 	e.metricCheckpointTsLag.Set(float64(oracle.GetPhysical(pdTime)-phyCheckpointTs) / 1e3)
 	e.metricResolvedTsLag.Set(float64(oracle.GetPhysical(pdTime)-phyResolvedTs) / 1e3)
 
-	message.MeteringSupported = e.IsTrafficMeteringEnabled()
-	message.MeteringEpoch, message.MeteringSeq, message.MeteringBytes = e.metering.Sealed()
+	message.CoordinatorVersion, message.MeteringSeq, message.MeteringBytes = e.metering.Sealed()
 
 	return &message
-}
-
-// IsTrafficMeteringEnabled reports whether local traffic metering collection is attached.
-func (e *DispatcherManager) IsTrafficMeteringEnabled() bool {
-	return e.sharedInfo.IsTrafficMeteringEnabled()
 }
 
 func (e *DispatcherManager) MergeDispatcher(dispatcherIDs []common.DispatcherID, mergedDispatcherID common.DispatcherID, mode int64) *MergeCheckTask {

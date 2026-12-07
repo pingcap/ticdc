@@ -27,7 +27,6 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/chunk"
-	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -203,12 +202,8 @@ func TestDispatcherTrafficMeteringFailOpenOnUnknownType(t *testing.T) {
 		tableProgress: NewTableProgress(),
 	}
 
-	beforeUnsupported := testutil.ToFloat64(meteringMeasureErrorCounter.WithLabelValues("unsupported_type"))
-	beforeValueErr := testutil.ToFloat64(meteringMeasureErrorCounter.WithLabelValues("value_error"))
 	ok := d.AddDMLEventsToSink([]*commonEvent.DMLEvent{dml}, func() {})
 	require.True(t, ok)
 	testSink.dmls[0].PostFlush()
 	require.Equal(t, uint64(6), counter.Load())
-	require.Equal(t, beforeUnsupported+1, testutil.ToFloat64(meteringMeasureErrorCounter.WithLabelValues("unsupported_type")))
-	require.Equal(t, beforeValueErr, testutil.ToFloat64(meteringMeasureErrorCounter.WithLabelValues("value_error")))
 }
