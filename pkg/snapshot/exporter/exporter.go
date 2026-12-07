@@ -100,8 +100,8 @@ func (s *Runner) Ensure(ref protocol.ObjectRef) (Job, error) {
 	if e := protocol.Read(ref, &spec); e != nil {
 		return Job{}, e
 	}
-	if !validID(spec.JobID) || spec.ProtocolVersion != 1 || spec.SnapshotTS == 0 || len(spec.SelectedSpans) > 256 {
-		return Job{}, protocol.Invalid("invalid or oversized demo spec")
+	if !validID(spec.JobID) || spec.ProtocolVersion != 1 || spec.SnapshotTS == 0 {
+		return Job{}, protocol.Invalid("invalid snapshot export spec")
 	}
 	j := Job{Spec: spec, SpecRef: ref, Phase: "ACCEPTED"}
 	_, e := s.Objects.CAS(key(spec.JobID), "", j)

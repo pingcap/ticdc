@@ -7,10 +7,32 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
+
+func TestReadLargeSchemaMetadata(t *testing.T) {
+	want := struct{ Schema string }{Schema: strings.Repeat("table metadata ", 400000)}
+	b, err := json.Marshal(want)
+	require.NoError(t, err)
+	require.Greater(t, len(b), 4<<20)
+	path := filepath.Join(t.TempDir(), "schema.json")
+	require.NoError(t, os.WriteFile(path, b, 0o600))
+	ref, err := Ref(path)
+	require.NoError(t, err)
+	var got struct{ Schema string }
+	require.NoError(t, Read(ref, &got))
+	require.Equal(t, want, got)
+	for _, bad := range []ObjectRef{
+		{URI: path, Digest: ref.Digest, Size: maxMetadataBytes + 1},
+		{URI: path, Digest: ref.Digest, Size: ref.Size - 1},
+		{URI: path, Digest: "corrupt", Size: ref.Size},
+	} {
+		require.Error(t, Read(bad, &got))
+	}
+}
 
 func TestCoverageAndStableIdentity(t *testing.T) {
 	spec := Spec{JobID: "j", SnapshotID: "s", SnapshotTS: 1, SelectedSpans: []Span{{TableID: 1, Start: []byte("a"), End: []byte("z")}}}

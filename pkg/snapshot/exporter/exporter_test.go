@@ -59,6 +59,29 @@ func TestPublishedExportRecoveredAndCursorFinalTail(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestEnsureAcceptsThousandTableSnapshot(t *testing.T) {
+	s := New(t.TempDir(), "must-not-run")
+	defer s.Close()
+	spec := protocol.Spec{ProtocolVersion: 1, JobID: "large", SnapshotID: "s", SnapshotTS: 42}
+	// 1,000 logical tables with partitions can select more physical spans.
+	for i := range 1800 {
+		spec.SelectedSpans = append(spec.SelectedSpans, protocol.Span{TableID: int64(i + 1), Start: []byte("a"), End: []byte("z")})
+	}
+	ref, err := s.Objects.Put("spec", spec)
+	require.NoError(t, err)
+	_, err = s.Objects.Put(key(spec.JobID), Job{Spec: spec, SpecRef: ref, Phase: "SOURCE_COMPLETE"})
+	require.NoError(t, err)
+	job, err := s.Ensure(ref)
+	require.NoError(t, err)
+	require.Equal(t, "SOURCE_COMPLETE", job.Phase)
+	require.Equal(t, spec, job.Spec)
+	spec.SnapshotTS = 0
+	ref, err = s.Objects.Put("invalid-spec", spec)
+	require.NoError(t, err)
+	_, err = s.Ensure(ref)
+	require.ErrorContains(t, err, "invalid snapshot export spec")
+}
+
 func TestEmbeddedCloseStopsExportWithoutFailingJob(t *testing.T) {
 	root := t.TempDir()
 	marker := filepath.Join(root, "started")

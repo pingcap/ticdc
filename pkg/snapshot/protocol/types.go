@@ -194,16 +194,20 @@ func Ref(path string) (ObjectRef, error) {
 	return ObjectRef{path, hex.EncodeToString(h.Sum(nil)), n}, Wrap(e)
 }
 
+// Frozen logical schemas and physical decode metadata for thousands of tables
+// share one immutable object. Keep its allocation bounded independently of chunks.
+const maxMetadataBytes = 128 << 20
+
 func Read(ref ObjectRef, dst any) error {
-	if ref.Size < 0 || ref.Size > 4<<20 {
-		return Invalid("metadata size exceeds 4 MiB")
+	if ref.Size < 0 || ref.Size > maxMetadataBytes {
+		return Invalid("metadata size exceeds 128 MiB")
 	}
 	f, e := os.Open(ref.URI)
 	if e != nil {
 		return Wrap(e)
 	}
 	defer func() { _ = f.Close() }()
-	b, e := io.ReadAll(io.LimitReader(f, (4<<20)+1))
+	b, e := io.ReadAll(io.LimitReader(f, ref.Size+1))
 	if e != nil {
 		return Wrap(e)
 	}
