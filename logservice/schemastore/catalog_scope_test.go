@@ -155,6 +155,30 @@ func TestIgnoredControlDDLDoesNotBlockHistoricalRecovery(t *testing.T) {
 	require.Equal(t, []uint64{150}, p.tableTriggerDDLHistory)
 }
 
+func TestRecoverSchemaDoesNotRequireExistingCatalog(t *testing.T) {
+	for _, empty := range []bool{true, false} {
+		t.Run(fmt.Sprintf("empty=%t", empty), func(t *testing.T) {
+			p := newPersistentStorageForTest(t.TempDir(), nil)
+			defer p.close()
+			local := &keyspaceSchemaStore{ctx: context.Background(), pdClock: pdutil.NewClock4Test(), dataStorage: p, unsortedCache: newDDLCache()}
+			local.resolvedTs.Store(90)
+			local.pendingResolvedTs.Store(110)
+			var tables []*model.TableInfo
+			if !empty {
+				tables = []*model.TableInfo{newEligibleTableInfoForTest(200, "t")}
+			}
+			job := buildRecoverSchemaJobForTest(100, "recovered", tables, 100)
+			job.BinlogInfo.SchemaVersion = 1
+			local.unsortedCache.addDDLEvent(DDLJobWithCommitTs{Job: job, CommitTs: 100})
+			local.tryUpdateResolvedTs()
+			require.Equal(t, uint64(110), local.resolvedTs.Load())
+			require.Empty(t, local.schemaErrors)
+			require.Equal(t, "recovered", p.databaseMap[100].Name)
+			require.Len(t, p.databaseMap[100].Tables, len(tables))
+		})
+	}
+}
+
 func TestPitrRefreshFailureReportsWithoutRegistry(t *testing.T) {
 	p := newPersistentStorageForTest(t.TempDir(), nil)
 	defer p.close()

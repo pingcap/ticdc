@@ -368,7 +368,7 @@ func buildDDLEventForCatalog(raw *PersistedDDLEvent, f filter.Filter, tableID in
 // pre-DDL snapshot so the pending DDL can still be applied exactly once.
 // It cannot replace the earlier restore signal or invent a new start boundary.
 func (s *keyspaceSchemaStore) recoverMissingDDLMetadata(job *model.Job) error {
-	if job.Type == model.ActionCreateSchema || job.Type == model.ActionRefreshMeta ||
+	if job.Type == model.ActionCreateSchema || job.Type == model.ActionRecoverSchema || job.Type == model.ActionRefreshMeta ||
 		job.SchemaID <= 0 || allDDLHandlers[job.Type] == nil {
 		// Ignored control DDLs can reuse SchemaID for a resource group or
 		// another object. Only handled catalog DDLs need historical repair.
@@ -380,7 +380,9 @@ func (s *keyspaceSchemaStore) recoverMissingDDLMetadata(job *model.Job) error {
 	needTable := job.TableID > 0
 	switch job.Type {
 	case model.ActionCreateTable, model.ActionCreateTables, model.ActionCreateView,
-		model.ActionRecoverTable, model.ActionRecoverSchema, model.ActionDropView, model.ActionRenameTable:
+		model.ActionRecoverTable, model.ActionDropView, model.ActionRenameTable, model.ActionRenameTables:
+		// These handlers carry their own table metadata. Renames can also
+		// introduce tables whose system-schema creation was filtered out.
 		needTable = false
 	}
 	if job.BinlogInfo.TableInfo != nil && job.BinlogInfo.TableInfo.IsView() {
