@@ -61,6 +61,10 @@ func TestStorageSnapshotConcurrentRangesAndReplay(t *testing.T) {
 	}
 
 	dir := t.TempDir()
+	// LocalStorage's lazy parent creation can race between concurrent writes.
+	// Prepare the fixture prefixes while leaving all sink writes concurrent.
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "test", "snapshot_storage", "meta"), 0o700))
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "test", "snapshot_storage", fmt.Sprint(spec.SnapshotTS), "meta"), 0o700))
 	sinkConfig := config.GetDefaultReplicaConfig().Sink
 	sinkConfig.Protocol = util.AddressOf("canal-json")
 	sinkConfig.DateSeparator = util.AddressOf(config.DateSeparatorNone)
