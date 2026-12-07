@@ -76,7 +76,7 @@ func TestEncodeCheckpoint(t *testing.T) {
 			m, err := enc.EncodeCheckpointEvent(uint64(checkpoint))
 			require.NoError(t, err)
 
-			rowEventDecoder, err := NewDecoder(ctx, codecConfig, nil)
+			rowEventDecoder, err := NewDecoder(ctx, codecConfig, nil, nil)
 			require.NoError(t, err)
 			dec, ok := rowEventDecoder.(*Decoder)
 			require.True(t, ok)
@@ -117,7 +117,7 @@ func TestEncodeDMLEnableChecksum(t *testing.T) {
 			enc, err := NewEncoder(codecConfig, nil)
 			require.NoError(t, err)
 
-			rowEventDecoder, err := NewDecoder(ctx, codecConfig, nil)
+			rowEventDecoder, err := NewDecoder(ctx, codecConfig, nil, nil)
 			require.NoError(t, err)
 			dec, ok := rowEventDecoder.(*Decoder)
 			require.True(t, ok)
@@ -152,7 +152,7 @@ func TestEncodeDMLEnableChecksum(t *testing.T) {
 			require.True(t, hasNext)
 			require.Equal(t, common.MessageTypeRow, messageType)
 
-			// decodedRow:= decoder.NextDMLMessage().ToDMLEvent()
+			// decodedRow:= decoder.NextDMLEvent()
 			// require.NoError(t, err)
 			// require.Equal(t, updateEvent.Checksum.Current, decodedRow.Checksum.Current)
 			// require.Equal(t, updateEvent.Checksum.Previous, decodedRow.Checksum.Previous)
@@ -167,7 +167,7 @@ func TestEncodeDMLEnableChecksum(t *testing.T) {
 	enc, err := NewEncoder(codecConfig, nil)
 	require.NoError(t, err)
 
-	rowEventDecoder, err := NewDecoder(ctx, codecConfig, nil)
+	rowEventDecoder, err := NewDecoder(ctx, codecConfig, nil, nil)
 	require.NoError(t, err)
 	dec, ok := rowEventDecoder.(*Decoder)
 	require.True(t, ok)
@@ -195,7 +195,7 @@ func TestEncodeDMLEnableChecksum(t *testing.T) {
 	require.True(t, hasNext)
 	require.Equal(t, common.MessageTypeRow, messageType)
 
-	// decodedRow:= decoder.NextDMLMessage().ToDMLEvent()
+	// decodedRow:= decoder.NextDMLEvent()
 	// require.Error(t, err)
 	// require.Nil(t, decodedRow)
 }
@@ -213,7 +213,7 @@ func TestEncodeRoutedEventsUsesTargetNames(t *testing.T) {
 		require.NoError(t, err)
 		encoder := encIface.(*Encoder)
 
-		rowEventDecoder, err := NewDecoder(ctx, codecConfig, nil)
+		rowEventDecoder, err := NewDecoder(ctx, codecConfig, nil, nil)
 		require.NoError(t, err)
 		decoder := rowEventDecoder.(*Decoder)
 
@@ -244,7 +244,7 @@ func TestEncodeRoutedEventsUsesTargetNames(t *testing.T) {
 		require.True(t, hasNext)
 		require.Equal(t, common.MessageTypeRow, messageType)
 
-		decodedDML := decoder.NextDMLMessage().ToDMLEvent()
+		decodedDML := decoder.NextDMLEvent()
 		require.Equal(t, "target_db", decodedDML.TableInfo.GetSchemaName())
 		require.Equal(t, "target_table", decodedDML.TableInfo.GetTableName())
 	}
@@ -287,7 +287,7 @@ func TestE2EPartitionTable(t *testing.T) {
 		codecConfig.EncodingFormat = format
 		enc, err := NewEncoder(codecConfig, nil)
 		require.NoError(t, err)
-		dec, err := NewDecoder(ctx, codecConfig, nil)
+		dec, err := NewDecoder(ctx, codecConfig, nil, nil)
 		require.NoError(t, err)
 
 		m, err := enc.EncodeDDLEvent(createPartitionTableDDL)
@@ -324,7 +324,7 @@ func TestE2EPartitionTable(t *testing.T) {
 			require.True(t, hasNext)
 			require.Equal(t, common.MessageTypeRow, tp)
 
-			decodedEvent := dec.NextDMLMessage().ToDMLEvent()
+			decodedEvent := dec.NextDMLEvent()
 			// table id should be set to the partition table id, the PhysicalTableID
 			require.Equal(t, decodedEvent.GetTableID(), e.GetTableID())
 
@@ -435,7 +435,7 @@ func TestEncodeDDLSequence(t *testing.T) {
 			enc, err := NewEncoder(codecConfig, nil)
 			require.NoError(t, err)
 
-			rowEventDecoder, err := NewDecoder(ctx, codecConfig, nil)
+			rowEventDecoder, err := NewDecoder(ctx, codecConfig, nil, nil)
 			require.NoError(t, err)
 			dec, ok := rowEventDecoder.(*Decoder)
 			require.True(t, ok)
@@ -871,7 +871,7 @@ func TestEncodeDDLEvent(t *testing.T) {
 			enc, err := NewEncoder(codecConfig, nil)
 			require.NoError(t, err)
 
-			rowEventDecoder, err := NewDecoder(ctx, codecConfig, nil)
+			rowEventDecoder, err := NewDecoder(ctx, codecConfig, nil, nil)
 			require.NoError(t, err)
 			dec, ok := rowEventDecoder.(*Decoder)
 			require.True(t, ok)
@@ -933,7 +933,7 @@ func TestEncodeDDLEvent(t *testing.T) {
 			require.Equal(t, common.MessageTypeRow, messageType)
 			require.NotEqual(t, 0, dec.msg.BuildTs)
 
-			decodedRow := dec.NextDMLMessage().ToDMLEvent()
+			decodedRow := dec.NextDMLEvent()
 			require.Equal(t, decodedRow.CommitTs, insertEvent.GetCommitTs())
 			require.Equal(t, decodedRow.TableInfo.GetSchemaName(), insertEvent.TableInfo.GetSchemaName())
 			require.Equal(t, decodedRow.TableInfo.GetTableName(), insertEvent.TableInfo.GetTableName())
@@ -982,7 +982,7 @@ func TestEncodeDDLEvent(t *testing.T) {
 			require.Equal(t, common.MessageTypeRow, messageType)
 			require.NotEqual(t, 0, dec.msg.BuildTs)
 
-			decodedRow = dec.NextDMLMessage().ToDMLEvent()
+			decodedRow = dec.NextDMLEvent()
 			require.Equal(t, insertEvent2.GetCommitTs(), decodedRow.GetCommitTs())
 			require.Equal(t, insertEvent2.TableInfo.GetSchemaName(), decodedRow.TableInfo.GetSchemaName())
 			require.Equal(t, insertEvent2.TableInfo.GetTableName(), decodedRow.TableInfo.GetTableName())
@@ -1019,7 +1019,7 @@ func TestColumnFlags(t *testing.T) {
 		m, err := enc.EncodeDDLEvent(createTableDDLEvent)
 		require.NoError(t, err)
 
-		rowEventDecoder, err := NewDecoder(ctx, codecConfig, nil)
+		rowEventDecoder, err := NewDecoder(ctx, codecConfig, nil, nil)
 		require.NoError(t, err)
 		dec, ok := rowEventDecoder.(*Decoder)
 		require.True(t, ok)
@@ -1100,7 +1100,7 @@ func TestEncodeIntegerTypes(t *testing.T) {
 		m, err := enc.EncodeDDLEvent(ddlEvent)
 		require.NoError(t, err)
 
-		rowEventDecoder, err := NewDecoder(ctx, codecConfig, nil)
+		rowEventDecoder, err := NewDecoder(ctx, codecConfig, nil, nil)
 		require.NoError(t, err)
 		dec, ok := rowEventDecoder.(*Decoder)
 		require.True(t, ok)
@@ -1136,7 +1136,7 @@ func TestEncodeIntegerTypes(t *testing.T) {
 			require.True(t, hasNext)
 			require.Equal(t, common.MessageTypeRow, messageType)
 
-			decodedRow := dec.NextDMLMessage().ToDMLEvent()
+			decodedRow := dec.NextDMLEvent()
 			require.Equal(t, decodedRow.CommitTs, event.GetCommitTs())
 
 			decoded, ok := decodedRow.GetNextRow()
@@ -1179,7 +1179,7 @@ func TestEncoderOtherTypes(t *testing.T) {
 		m, err := enc.EncodeDDLEvent(ddlEvent)
 		require.NoError(t, err)
 
-		rowEventDecoder, err := NewDecoder(ctx, codecConfig, nil)
+		rowEventDecoder, err := NewDecoder(ctx, codecConfig, nil, nil)
 		require.NoError(t, err)
 		dec, ok := rowEventDecoder.(*Decoder)
 		require.True(t, ok)
@@ -1211,7 +1211,7 @@ func TestEncoderOtherTypes(t *testing.T) {
 		require.True(t, hasNext)
 		require.Equal(t, common.MessageTypeRow, messageType)
 
-		decodedRow := dec.NextDMLMessage().ToDMLEvent()
+		decodedRow := dec.NextDMLEvent()
 		decoded, ok := decodedRow.GetNextRow()
 		require.True(t, ok)
 
@@ -1253,9 +1253,11 @@ func TestE2EPartitionTableDMLBeforeDDL(t *testing.T) {
 		enc, err := NewEncoder(codecConfig, nil)
 		require.NoError(t, err)
 
-		dec, err := NewDecoder(ctx, codecConfig, nil)
+		dec, err := NewDecoder(ctx, codecConfig, nil, nil)
 		require.NoError(t, err)
+		simpleDec := dec.(*Decoder)
 
+		var pendingDMLs []*PendingMessage
 		columnSelector := columnselector.NewDefaultColumnSelector()
 		codecConfig.EncodingFormat = format
 		for _, e := range events {
@@ -1279,8 +1281,9 @@ func TestE2EPartitionTableDMLBeforeDDL(t *testing.T) {
 			require.True(t, hasNext)
 			require.Equal(t, common.MessageTypeRow, tp)
 
-			decodedMessage := dec.NextDMLMessage()
-			require.Nil(t, decodedMessage)
+			pending := simpleDec.TakePendingDML()
+			require.NotNil(t, pending)
+			pendingDMLs = append(pendingDMLs, pending)
 
 			e.Rewind()
 		}
@@ -1296,9 +1299,10 @@ func TestE2EPartitionTableDMLBeforeDDL(t *testing.T) {
 		decodedDDL := dec.NextDDLEvent()
 		require.NotNil(t, decodedDDL)
 
-		cachedMessages := dec.(*Decoder).GetCachedMessages()
-		for idx, message := range cachedMessages {
-			decodedRow := message.ToDMLEvent()
+		for idx, pending := range pendingDMLs {
+			tableInfo := simpleDec.memo.Read(pending.Schema, pending.Table, pending.SchemaVersion)
+			require.NotNil(t, tableInfo)
+			decodedRow := simpleDec.DecodeDMLWithInfo(pending, tableInfo)
 			require.NotNil(t, decodedRow)
 			require.NotNil(t, decodedRow.TableInfo)
 			require.Equal(t, decodedRow.GetTableID(), events[idx].GetTableID())
@@ -1335,7 +1339,7 @@ func TestEncodeDMLBeforeDDL(t *testing.T) {
 	messages := enc.Build()
 	require.Len(t, messages, 1)
 
-	rowEventDecoder, err := NewDecoder(ctx, codecConfig, nil)
+	rowEventDecoder, err := NewDecoder(ctx, codecConfig, nil, nil)
 	require.NoError(t, err)
 	dec, ok := rowEventDecoder.(*Decoder)
 	require.True(t, ok)
@@ -1346,8 +1350,8 @@ func TestEncodeDMLBeforeDDL(t *testing.T) {
 	require.True(t, hasNext)
 	require.Equal(t, common.MessageTypeRow, messageType)
 
-	decodedMessage := dec.NextDMLMessage()
-	require.Nil(t, decodedMessage)
+	pending := dec.TakePendingDML()
+	require.NotNil(t, pending)
 
 	m, err := enc.EncodeDDLEvent(ddlEvent)
 	require.NoError(t, err)
@@ -1361,13 +1365,12 @@ func TestEncodeDMLBeforeDDL(t *testing.T) {
 	ddlEvent = dec.NextDDLEvent()
 	require.NotNil(t, ddlEvent)
 
-	cachedMessages := dec.GetCachedMessages()
-	for _, message := range cachedMessages {
-		decodedRow := message.ToDMLEvent()
-		require.NotNil(t, decodedRow)
-		require.NotNil(t, decodedRow.TableInfo)
-		require.Equal(t, decodedRow.TableInfo.TableName.TableID, ddlEvent.TableInfo.TableName.TableID)
-	}
+	tableInfo := dec.memo.Read(pending.Schema, pending.Table, pending.SchemaVersion)
+	require.NotNil(t, tableInfo)
+	decodedRow := dec.DecodeDMLWithInfo(pending, tableInfo)
+	require.NotNil(t, decodedRow)
+	require.NotNil(t, decodedRow.TableInfo)
+	require.Equal(t, decodedRow.TableInfo.TableName.TableID, ddlEvent.TableInfo.TableName.TableID)
 }
 
 func TestEncodeBootstrapEvent(t *testing.T) {
@@ -1409,7 +1412,7 @@ func TestEncodeBootstrapEvent(t *testing.T) {
 			m, err := enc.EncodeDDLEvent(ddlEvent)
 			require.NoError(t, err)
 
-			rowEventDecoder, err := NewDecoder(ctx, codecConfig, nil)
+			rowEventDecoder, err := NewDecoder(ctx, codecConfig, nil, nil)
 			require.NoError(t, err)
 			dec, ok := rowEventDecoder.(*Decoder)
 			require.True(t, ok)
@@ -1452,7 +1455,7 @@ func TestEncodeBootstrapEvent(t *testing.T) {
 			require.Equal(t, common.MessageTypeRow, messageType)
 			require.NotEqual(t, 0, dec.msg.BuildTs)
 
-			decodedRow := dec.NextDMLMessage().ToDMLEvent()
+			decodedRow := dec.NextDMLEvent()
 			decode, ok := decodedRow.GetNextRow()
 			require.True(t, ok)
 			require.Equal(t, decodedRow.CommitTs, dmlEvent.CommitTs)
@@ -1483,7 +1486,7 @@ func TestEncodeLargeEventsNormal(t *testing.T) {
 			enc, err := NewEncoder(codecConfig, nil)
 			require.NoError(t, err)
 
-			rowEventDecoder, err := NewDecoder(ctx, codecConfig, nil)
+			rowEventDecoder, err := NewDecoder(ctx, codecConfig, nil, nil)
 			require.NoError(t, err)
 			dec, ok := rowEventDecoder.(*Decoder)
 			require.True(t, ok)
@@ -1536,7 +1539,7 @@ func TestEncodeLargeEventsNormal(t *testing.T) {
 					require.Equal(t, dec.msg.Type, DMLTypeInsert)
 				}
 
-				decodedRow := dec.NextDMLMessage().ToDMLEvent()
+				decodedRow := dec.NextDMLEvent()
 
 				require.Equal(t, decodedRow.CommitTs, event.CommitTs)
 				require.Equal(t, decodedRow.TableInfo.GetSchemaName(), event.TableInfo.GetSchemaName())
@@ -1619,7 +1622,7 @@ func TestLargerMessageHandleClaimCheck(t *testing.T) {
 
 	codecConfig.LargeMessageHandle.ClaimCheckStorageURI = "unsupported:///"
 
-	badRowEventDecoder, err := NewDecoder(ctx, codecConfig, nil)
+	badRowEventDecoder, err := NewDecoder(ctx, codecConfig, nil, nil)
 	require.Error(t, err)
 	require.Nil(t, badRowEventDecoder)
 
@@ -1648,7 +1651,7 @@ func TestLargerMessageHandleClaimCheck(t *testing.T) {
 				m, err := enc.EncodeDDLEvent(ddlEvent)
 				require.NoError(t, err)
 
-				rowEventDecoder, err := NewDecoder(ctx, codecConfig, nil)
+				rowEventDecoder, err := NewDecoder(ctx, codecConfig, nil, nil)
 				require.NoError(t, err)
 				dec, ok := rowEventDecoder.(*Decoder)
 				require.True(t, ok)
@@ -1674,7 +1677,7 @@ func TestLargerMessageHandleClaimCheck(t *testing.T) {
 				require.Equal(t, common.MessageTypeRow, messageType)
 				require.NotEqual(t, "", dec.msg.ClaimCheckLocation)
 
-				decodedRow := dec.NextDMLMessage().ToDMLEvent()
+				decodedRow := dec.NextDMLEvent()
 
 				require.Equal(t, decodedRow.CommitTs, updateEvent.CommitTs)
 				require.Equal(t, decodedRow.TableInfo.GetSchemaName(), updateEvent.TableInfo.GetSchemaName())
@@ -1745,7 +1748,7 @@ func TestClaimCheckChecksumWithTimeZone(t *testing.T) {
 					require.NoError(t, err)
 					decoderCfg := *cfg
 					decoderCfg.TimeZone = consumerLocation
-					decoder, err := NewDecoder(ctx, &decoderCfg, nil)
+					decoder, err := NewDecoder(ctx, &decoderCfg, nil, nil)
 					require.NoError(t, err)
 					dec := decoder.(*Decoder)
 					message, err := enc.EncodeDDLEvent(ddl)
@@ -1764,7 +1767,7 @@ func TestClaimCheckChecksumWithTimeZone(t *testing.T) {
 					require.True(t, hasNext)
 					require.Equal(t, common.MessageTypeRow, messageType)
 					require.NotEmpty(t, dec.msg.ClaimCheckLocation)
-					decoded := dec.NextDMLMessage().ToDMLEvent()
+					decoded := dec.NextDMLEvent()
 					require.NotNil(t, decoded)
 					decodedRow, ok := decoded.GetNextRow()
 					require.True(t, ok)
@@ -1813,7 +1816,7 @@ func TestChecksumAfterColumnTypeChange(t *testing.T) {
 			ctx := context.Background()
 			enc, err := NewEncoder(cfg, nil)
 			require.NoError(t, err)
-			dec, err := NewDecoder(ctx, cfg, nil)
+			dec, err := NewDecoder(ctx, cfg, nil, nil)
 			require.NoError(t, err)
 			message, err := enc.EncodeDDLEvent(ddl)
 			require.NoError(t, err)
@@ -1834,7 +1837,7 @@ func TestChecksumAfterColumnTypeChange(t *testing.T) {
 			messageType, hasNext = dec.HasNext()
 			require.True(t, hasNext)
 			require.Equal(t, common.MessageTypeRow, messageType)
-			decoded := dec.NextDMLMessage().ToDMLEvent()
+			decoded := dec.NextDMLEvent()
 			t.Cleanup(decoded.PostFlush)
 			decodedRow, ok := decoded.GetNextRow()
 			require.True(t, ok)
@@ -1854,7 +1857,7 @@ func TestLargeMessageHandleKeyOnly(t *testing.T) {
 	codecConfig := common.NewConfig(config.ProtocolSimple)
 	codecConfig.LargeMessageHandle.LargeMessageHandleOption = config.LargeMessageHandleOptionHandleKeyOnly
 
-	badRowEventDecoder, err := NewDecoder(ctx, codecConfig, nil)
+	badRowEventDecoder, err := NewDecoder(ctx, codecConfig, nil, nil)
 	require.Error(t, err)
 	require.Nil(t, badRowEventDecoder)
 
@@ -1869,6 +1872,10 @@ func TestLargeMessageHandleKeyOnly(t *testing.T) {
 		common.EncodingFormatJSON,
 	} {
 		codecConfig.EncodingFormat = format
+		var handleKeyArg any = int64(127)
+		if format == common.EncodingFormatJSON {
+			handleKeyArg = "127"
+		}
 		for _, compressionType := range []string{
 			compression.None,
 			compression.Snappy,
@@ -1880,13 +1887,14 @@ func TestLargeMessageHandleKeyOnly(t *testing.T) {
 			enc, err := NewEncoder(codecConfig, nil)
 			require.NoError(t, err)
 
-			rowEventDecoder, err := NewDecoder(ctx, codecConfig, db)
+			rowEventDecoder, err := NewDecoder(ctx, codecConfig, db, nil)
 			require.NoError(t, err)
 			dec, ok := rowEventDecoder.(*Decoder)
 			require.True(t, ok)
 
 			enc.(*Encoder).config.MaxMessageBytes = 500
 			dec.config.MaxMessageBytes = 500
+			var pendingDMLs []*PendingMessage
 			for _, event = range events {
 				err = enc.AppendRowChangedEvent(ctx, "", event)
 				require.NoError(t, err)
@@ -1901,8 +1909,9 @@ func TestLargeMessageHandleKeyOnly(t *testing.T) {
 				require.Equal(t, common.MessageTypeRow, messageType)
 				require.True(t, dec.msg.HandleKeyOnly)
 
-				decodedMessage := dec.NextDMLMessage()
-				require.Nil(t, decodedMessage)
+				pending := dec.TakePendingDML()
+				require.NotNil(t, pending)
+				pendingDMLs = append(pendingDMLs, pending)
 			}
 
 			enc.(*Encoder).config.MaxMessageBytes = config.DefaultMaxMessageBytes
@@ -1927,19 +1936,22 @@ func TestLargeMessageHandleKeyOnly(t *testing.T) {
 				mock.ExpectExec(query).WillReturnResult(driver.ResultNoRows)
 
 				names, values := common.LargeColumnKeyValues()
-				mock.ExpectQuery("select * from test.t where tu1 = 127").
+				mock.ExpectQuery("select * from `test`.`t` where `tu1` = ?").
+					WithArgs(handleKeyArg).
 					WillReturnRows(mock.NewRows(names).AddRow(values...))
 
-				mock.ExpectQuery("select * from test.t where tu1 = 127").
+				mock.ExpectQuery("select * from `test`.`t` where `tu1` = ?").
+					WithArgs(handleKeyArg).
 					WillReturnRows(mock.NewRows(names).AddRow(values...))
 
 			}
 			_ = dec.NextDDLEvent()
 
-			decodedMessages := dec.GetCachedMessages()
-			for idx, message := range decodedMessages {
-				decodedRow := message.ToDMLEvent()
+			for idx, pending := range pendingDMLs {
 				event := events[idx]
+				tableInfo := dec.memo.Read(pending.Schema, pending.Table, pending.SchemaVersion)
+				require.NotNil(t, tableInfo)
+				decodedRow := dec.DecodeDMLWithInfo(pending, tableInfo)
 
 				require.Equal(t, decodedRow.CommitTs, event.CommitTs)
 				require.Equal(t, decodedRow.TableInfo.GetSchemaName(), event.TableInfo.GetSchemaName())
@@ -1976,7 +1988,7 @@ func TestMarshallerError(t *testing.T) {
 	err = enc.AppendRowChangedEvent(ctx, "", &commonEvent.RowEvent{})
 	require.ErrorIs(t, err, errors.ErrEncodeFailed)
 
-	rowEventDecoder, err := NewDecoder(ctx, codecConfig, nil)
+	rowEventDecoder, err := NewDecoder(ctx, codecConfig, nil, nil)
 	require.NoError(t, err)
 	dec, ok := rowEventDecoder.(*Decoder)
 	require.True(t, ok)

@@ -37,11 +37,8 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/types"
 	tiTypes "github.com/pingcap/tidb/pkg/types"
-	"github.com/pingcap/tidb/pkg/util/chunk"
 	"go.uber.org/zap"
 )
-
-var tableIDAllocator = common.NewTableIDAllocator()
 
 type decoder struct {
 	cache *common.TableInfoProvider
@@ -56,21 +53,16 @@ type decoder struct {
 	config *common.Config
 
 	upstreamTiDB *sql.DB
-
-	idx int
 }
 
-// NewDecoder creates a new decoder.
+// NewDecoder creates a new decoder, reusing storage when provided.
 func NewDecoder(
-	ctx context.Context, idx int, config *common.Config, db *sql.DB,
-) (common.Decoder, error) {
-	var (
-		externalStorage storeapi.Storage
-		err             error
-	)
-	if config.LargeMessageHandle.EnableClaimCheck() {
+	ctx context.Context, config *common.Config, db *sql.DB, storage storeapi.Storage,
+) (common.EventDecoder, error) {
+	var err error
+	if storage == nil && config.LargeMessageHandle.EnableClaimCheck() {
 		storageURI := config.LargeMessageHandle.ClaimCheckStorageURI
-		externalStorage, err = util.GetExternalStorageWithDefaultTimeout(ctx, storageURI)
+		storage, err = util.GetExternalStorageWithDefaultTimeout(ctx, storageURI)
 		if err != nil {
 			return nil, err
 		}
@@ -82,11 +74,9 @@ func NewDecoder(
 		}
 	}
 
-	tableIDAllocator.Clean()
 	return &decoder{
-		idx:          idx,
 		config:       config,
-		storage:      externalStorage,
+		storage:      storage,
 		upstreamTiDB: db,
 		cache:        common.NewTableInfoProvider(),
 	}, nil
@@ -184,30 +174,17 @@ func (b *decoder) NextDDLEvent() *commonEvent.DDLEvent {
 	result.SchemaName = b.nextKey.Schema
 	result.TableName = b.nextKey.Table
 
-	// Every partition decoder must record the boundary, even though only
-	// partition zero executes the DDL downstream.
-	switch m.Type {
-	case timodel.ActionRenameTable, timodel.ActionRenameTables, timodel.ActionExchangeTablePartition:
-		// These DDLs move the layout between names, so the entry cached for a
-		// name may belong to another table afterwards.
-		b.cache.InvalidateAll(result.FinishedTs)
-	default:
-		b.cache.AddDDL(result.SchemaName, result.TableName, result.FinishedTs)
-	}
-
-	// only the DDL comes from the first partition will be processed.
-	if b.idx == 0 {
-		tableIDAllocator.AddBlockTableID(result.SchemaName, result.TableName, tableIDAllocator.Allocate(result.SchemaName, result.TableName))
-		result.BlockedTables = common.GetBlockedTables(tableIDAllocator, result)
-	}
+	b.cache.AddBlockTableID(result.SchemaName, result.TableName, b.cache.AllocateTableID(result.SchemaName, result.TableName))
+	result.BlockedTables = common.GetBlockedTables(b.cache, result)
+	b.cache.RecordDDL(result)
 
 	b.nextKey = nil
 	b.valueBytes = nil
 	return result
 }
 
-// NextDMLMessage implements the Decoder interface
-func (b *decoder) NextDMLMessage() *common.DMLMessage {
+// NextDMLEvent implements the Decoder interface
+func (b *decoder) NextDMLEvent() *commonEvent.DMLEvent {
 	if b.nextKey.Type != common.MessageTypeRow {
 		log.Panic("message type is not row", zap.Any("messageType", b.nextKey.Type))
 	}
@@ -215,15 +192,7 @@ func (b *decoder) NextDMLMessage() *common.DMLMessage {
 	key := *b.nextKey
 	value := b.nextDMLValue()
 	b.nextKey = nil
-
-	rowType := commonType.RowTypeInsert
-	if key.ClaimCheckLocation == "" {
-		rowType = b.rowTypeFromDMLValue(value)
-	}
-	tableID := tableIDAllocator.Allocate(key.Schema, key.Table)
-	return common.NewDMLMessage(tableID, key.Schema, key.Table, key.Ts, rowType, func() *commonEvent.DMLEvent {
-		return b.decodeDMLMessage(&key, value)
-	})
+	return b.decodeDMLMessage(&key, value)
 }
 
 func (b *decoder) nextDMLValue() []byte {
@@ -231,33 +200,6 @@ func (b *decoder) nextDMLValue() []byte {
 	value := b.valueBytes[8 : valueLen+8]
 	b.valueBytes = b.valueBytes[valueLen+8:]
 	return append([]byte(nil), value...)
-}
-
-func (b *decoder) rowTypeFromDMLValue(value []byte) commonType.RowType {
-	value, err := common.Decompress(b.config.LargeMessageHandle.LargeMessageHandleCompression, value)
-	if err != nil {
-		log.Panic("decompress failed",
-			zap.String("compression", b.config.LargeMessageHandle.LargeMessageHandleCompression),
-			zap.Any("value", util.RedactAny(value)), zap.Error(err))
-	}
-
-	nextRow := new(messageRow)
-	nextRow.decode(value)
-	return rowTypeFromMessageRow(nextRow)
-}
-
-func rowTypeFromMessageRow(row *messageRow) commonType.RowType {
-	if len(row.Delete) != 0 {
-		return commonType.RowTypeDelete
-	}
-	if len(row.Update) != 0 && len(row.PreColumns) != 0 {
-		return commonType.RowTypeUpdate
-	}
-	if len(row.Update) != 0 {
-		return commonType.RowTypeInsert
-	}
-	log.Panic("unknown event type")
-	return commonType.RowTypeInsert
 }
 
 func (b *decoder) decodeDMLMessage(key *messageKey, value []byte) *commonEvent.DMLEvent {
@@ -425,6 +367,11 @@ func projection(info *commonType.TableInfo) string {
 	return strings.Join(names, ",")
 }
 
+// ShareTableInfo reads table info through the cache shared by all partitions.
+func (b *decoder) ShareTableInfo(cache *common.TableInfoProvider) {
+	b.cache = cache
+}
+
 func (b *decoder) queryTableInfo(key *messageKey, value *messageRow) *commonType.TableInfo {
 	version, info := b.cache.ReadAt(key.Schema, key.Table, key.Ts)
 	if info != nil {
@@ -443,8 +390,8 @@ func (b *decoder) queryTableInfo(key *messageKey, value *messageRow) *commonType
 }
 
 func (b *decoder) newTableInfo(key *messageKey, value *messageRow) *commonType.TableInfo {
-	physicalTableID := tableIDAllocator.Allocate(key.Schema, key.Table)
-	tableIDAllocator.AddBlockTableID(key.Schema, key.Table, physicalTableID)
+	physicalTableID := b.cache.AllocateTableID(key.Schema, key.Table)
+	b.cache.AddBlockTableID(key.Schema, key.Table, physicalTableID)
 	key.Partition = &physicalTableID
 	tableInfo := new(timodel.TableInfo)
 	tableInfo.ID = *key.Partition
@@ -610,10 +557,12 @@ func (b *decoder) assembleDMLEvent(key *messageKey, value *messageRow) *commonEv
 	result.CommitTs = key.Ts
 	result.Length++
 
-	chk := chunk.NewChunkFromPoolWithCapacity(tableInfo.GetFieldSlice(), chunk.InitialCapacity)
-	result.AddPostFlushFunc(func() {
-		chk.Destroy(chunk.InitialCapacity, tableInfo.GetFieldSlice())
-	})
+	rowCap := 1
+	if len(value.Delete) == 0 && len(value.Update) != 0 && len(value.PreColumns) != 0 {
+		rowCap = 2
+	}
+	chk, release := common.NewRowsChunk(tableInfo.GetFieldSlice(), rowCap)
+	result.AddPostFlushFunc(release)
 	columns := tableInfo.GetColumns()
 	if len(value.Delete) != 0 {
 		data := collectAllColumnsValue(value.Delete, columns)

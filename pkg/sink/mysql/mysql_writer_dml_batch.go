@@ -392,9 +392,16 @@ func (w *Writer) generateBatchSQLInUnSafeMode(events []*commonEvent.DMLEvent) ([
 	finalRowLists, _, err := w.buildRowChangesForUnSafeBatch(events, tableInfo)
 	if err != nil {
 		sql, values, rowTypes := w.generateBatchSQLsPerEvent(events)
-		log.Info("normal sql should be", zap.Any("sql", sql), zap.String("values", util.RedactAny(values)), zap.Any("rowTypes", rowTypes), zap.Int("writerID", w.id))
 		log.Panic("invalid rows when generating batch SQL in unsafe mode",
-			zap.Error(err), zap.Any("events", events), zap.Int("writerID", w.id))
+			zap.String("keyspace", w.ChangefeedID.Keyspace()),
+			zap.String("changefeedID", w.ChangefeedID.Name()),
+			zap.Int64("tableID", tableInfo.TableName.TableID),
+			zap.Int("writerID", w.id),
+			zap.Any("normalSQL", sql),
+			zap.String("normalValues", util.RedactAny(values)),
+			zap.Any("normalRowTypes", rowTypes),
+			zap.Error(err),
+			zap.Any("events", events))
 	}
 	return w.batchSingleTxnDmls(finalRowLists, tableInfo, false)
 }
@@ -413,7 +420,11 @@ func (w *Writer) generateBatchSQLInSafeMode(events []*commonEvent.DMLEvent) ([]s
 			hashToKeyMap[hashValue] = keyValue
 		} else {
 			if !compareKeys(hashToKeyMap[hashValue], keyValue) {
-				log.Warn("the key hash is equal, but the keys is not the same; so we don't use batch generate sql, but use the normal generated sql instead")
+				log.Warn("the key hash is equal, but the keys is not the same; so we don't use batch generate sql, but use the normal generated sql instead",
+					zap.String("keyspace", w.ChangefeedID.Keyspace()),
+					zap.String("changefeedID", w.ChangefeedID.Name()),
+					zap.Int("writerID", w.id),
+					zap.Int64("tableID", tableInfo.TableName.TableID))
 				event.Rewind() // reset event
 				// fallback to per-event batch sql
 				sql, args, rowTypes := w.generateBatchSQLsPerEvent(events)
@@ -480,10 +491,20 @@ func (w *Writer) generateBatchSQLInSafeMode(events []*commonEvent.DMLEvent) ([]s
 			rowType := rowChanges[i].RowType
 			if rowType == prevType {
 				sql, values, rowTypes := w.generateBatchSQLsPerEvent(events)
-				log.Info("normal sql should be", zap.Any("sql", sql), zap.String("values", util.RedactAny(values)), zap.Any("rowTypes", rowTypes), zap.Int("writerID", w.id))
-				log.Panic("invalid row changes", zap.String("schemaName", tableInfo.GetSchemaName()), zap.Any("PKIndex", tableInfo.GetPKIndex()),
-					zap.String("tableName", tableInfo.GetTableName()), zap.Any("rowChanges", rowChanges),
-					zap.Any("prevType", prevType), zap.Any("currentType", rowType), zap.Int("writerID", w.id))
+				log.Panic("invalid row changes",
+					zap.String("keyspace", w.ChangefeedID.Keyspace()),
+					zap.String("changefeedID", w.ChangefeedID.Name()),
+					zap.Int64("tableID", tableInfo.TableName.TableID),
+					zap.Int("writerID", w.id),
+					zap.String("schemaName", tableInfo.GetSchemaName()),
+					zap.Any("PKIndex", tableInfo.GetPKIndex()),
+					zap.String("tableName", tableInfo.GetTableName()),
+					zap.Any("normalSQL", sql),
+					zap.String("normalValues", util.RedactAny(values)),
+					zap.Any("normalRowTypes", rowTypes),
+					zap.Any("rowChanges", rowChanges),
+					zap.Any("prevType", prevType),
+					zap.Any("currentType", rowType))
 			}
 			prevType = rowType
 		}

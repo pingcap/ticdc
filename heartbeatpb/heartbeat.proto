@@ -85,8 +85,9 @@ message HeartBeatResponse {
 message CheckpointTsMessage {
     ChangefeedID changefeedID = 1;
     uint64 checkpointTs = 2;
-    uint64 metering_epoch = 3;
-    uint64 metering_acked_seq = 4;
+    uint64 maintainer_epoch = 3;
+    uint64 metering_epoch = 4;
+    uint64 metering_acked_seq = 5;
 }
 
 // RedoMetaMessage used to send unflushed ts to update redo meta

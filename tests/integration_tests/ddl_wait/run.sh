@@ -84,7 +84,13 @@ function run() {
 	check_sync_diff $WORK_DIR $CUR/conf/diff_config.toml 300
 	check_cdc_server_guard --workdir "$WORK_DIR"
 
-	ensure 10 "check_logs_contains $WORK_DIR 'DDL replicate success'"
+	# Verify the long-running modify column DDL completed once downstream without being retried.
+	modify_jobs=$(mysql -uroot -h${DOWN_TIDB_HOST} -P${DOWN_TIDB_PORT} -N -B \
+		-e "SELECT STATE FROM information_schema.ddl_jobs WHERE DB_NAME = 'test' AND TABLE_NAME = 't' AND JOB_TYPE = 'modify column';")
+	if [ "${modify_jobs}" != "synced" ]; then
+		echo "expected a single synced modify column DDL job downstream, got: ${modify_jobs}"
+		exit 1
+	fi
 
 	# indexes should be the same when CDC retries happened
 	# ref: https://github.com/pingcap/tiflow/issues/12128

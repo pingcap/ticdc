@@ -72,6 +72,7 @@ type Maintainer struct {
 	eventCh            *chann.DrainableChann[*Event]
 	checkpointUpdateCh chan struct{}
 	managerHeartbeatCh chan<- struct{}
+	coordinatorID      *atomic.String
 	// blockStatusPending keeps the dedupe window local to the maintainer event
 	// queue so duplicate block-status resends do not pile up while an earlier
 	// equivalent event is still pending or being handled.
@@ -209,8 +210,12 @@ func NewMaintainer(cfID common.ChangeFeedID,
 		Name: keyspaceName,
 	}
 	m := &Maintainer{
-		changefeedID:       cfID,
-		selfNode:           selfNode,
+		changefeedID: cfID,
+		selfNode:     selfNode,
+		// The owning managerMaintainerSet replaces this with its own shared
+		// coordinatorID; the default keeps the field non-nil for maintainers
+		// created outside a set.
+		coordinatorID:      atomic.NewString(""),
 		eventCh:            chann.NewAutoDrainChann[*Event](),
 		checkpointUpdateCh: make(chan struct{}, 1),
 		startCheckpointTs:  checkpointTs,
@@ -589,6 +594,21 @@ func (m *Maintainer) onMessage(msg *messaging.TargetMessage) {
 		m.onRemoveMaintainer(req.Cascade, req.Removed)
 	case messaging.TypeCheckpointTsMessage:
 		req := msg.Message[0].(*heartbeatpb.CheckpointTsMessage)
+		if coordinatorID := node.ID(m.coordinatorID.Load()); coordinatorID != msg.From {
+			log.Warn("drop checkpoint ts message from stale coordinator",
+				zap.Stringer("changefeedID", m.changefeedID),
+				zap.Stringer("from", msg.From),
+				zap.Stringer("coordinatorID", coordinatorID))
+			return
+		}
+		if !common.MaintainerEpochMatches(req.MaintainerEpoch, m.currentMaintainerEpoch()) {
+			log.Warn("drop stale checkpoint ts message",
+				zap.Stringer("changefeedID", m.changefeedID),
+				zap.Stringer("from", msg.From),
+				zap.Uint64("requestMaintainerEpoch", req.MaintainerEpoch),
+				zap.Uint64("currentMaintainerEpoch", m.currentMaintainerEpoch()))
+			return
+		}
 		m.onCheckpointTsPersisted(req)
 	case messaging.TypeRedoResolvedTsProgressMessage:
 		req := msg.Message[0].(*heartbeatpb.RedoResolvedTsProgressMessage)
@@ -641,7 +661,11 @@ func (m *Maintainer) onCheckpointTsPersisted(msg *heartbeatpb.CheckpointTsMessag
 		return
 	}
 	m.sendMessages([]*messaging.TargetMessage{
-		messaging.NewSingleTargetMessage(m.selfNode.ID, messaging.HeartbeatCollectorTopic, msg),
+		messaging.NewSingleTargetMessage(m.selfNode.ID, messaging.HeartbeatCollectorTopic, &heartbeatpb.CheckpointTsMessage{
+			ChangefeedID:    msg.ChangefeedID,
+			CheckpointTs:    msg.CheckpointTs,
+			MaintainerEpoch: m.currentMaintainerEpoch(),
+		}),
 	})
 }
 
