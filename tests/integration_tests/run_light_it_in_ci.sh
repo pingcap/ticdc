@@ -32,7 +32,7 @@ group_num=${group#G}
 # 4 CPU, 16 Gi memory.
 mysql_groups=(
 	# G00
-	'event_filter charset_gbk changefeed_finish sql_mode changefeed_reconstruct fail_over_ddl_A'
+	'event_filter charset_gbk changefeed_finish sql_mode changefeed_reconstruct fail_over_ddl_A pitr_restore'
 	# G01
 	'common_1 large_txn large_txn_split foreign_key changefeed_pause_resume fail_over_ddl_B'
 	# G02

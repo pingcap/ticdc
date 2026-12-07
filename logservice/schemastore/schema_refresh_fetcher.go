@@ -79,6 +79,8 @@ func (p *ddlJobFetcher) schemaRefreshEntry(entry *common.RawKVEntry) bool {
 		})
 		return true
 	}
+	// TiDB/BR 8.5+ uses these global and scoped refresh protocols. Ordinary
+	// DDLs also update SchemaVersionKey; a counter change is not a restore.
 	globalRefresh := diff.Type == model.ActionNone && diff.RegenerateSchemaMap &&
 		diff.SchemaID == -1 && diff.TableID == -1
 	if !globalRefresh && diff.Type != model.ActionRefreshMeta {

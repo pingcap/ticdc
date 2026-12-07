@@ -19,13 +19,17 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"slices"
+	"time"
 
+	"github.com/pingcap/failpoint"
+	"github.com/pingcap/log"
 	"github.com/pingcap/ticdc/pkg/common"
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/filter"
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
+	"go.uber.org/zap"
 )
 
 // reloadCatalog reads exactly the metadata at the refresh transaction's commit.
@@ -50,6 +54,9 @@ func (p *persistentStorage) reloadCatalogWithAdmission(
 		return &raw, nil
 	}
 	p.mu.RUnlock()
+	failpoint.Inject("failCatalogSnapshotRead", func() {
+		failpoint.Return(nil, errors.ErrMetaOpFailed.GenWithStack("injected catalog snapshot read failure"))
+	})
 	reader := getSnapshotMeta(p.kvStorage, ts)
 	catalogs, foundSchema, foundTable, err := readCatalogScope(ctx, reader, schemaID, tableID)
 	if err != nil {
@@ -134,6 +141,10 @@ func (p *persistentStorage) reloadCatalogWithAdmission(
 	if err := writePersistedDDLEventWithEncryption(p.db, raw, p.encryptionManager, p.keyspaceID); err != nil {
 		return nil, errors.WrapError(errors.ErrMarshalFailed, err)
 	}
+	failpoint.Inject("pauseAfterPersistingCatalog", func(milliseconds failpoint.Value) {
+		log.Info("catalog refresh paused after persistence", zap.Uint64("commitTs", ts))
+		time.Sleep(time.Duration(milliseconds.(int)) * time.Millisecond)
+	})
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.tableTriggerDDLHistory = updateDDLHistoryForCatalog(updateDDLHistoryFuncArgs{
@@ -357,7 +368,8 @@ func buildDDLEventForCatalog(raw *PersistedDDLEvent, f filter.Filter, tableID in
 // pre-DDL snapshot so the pending DDL can still be applied exactly once.
 // It cannot replace the earlier restore signal or invent a new start boundary.
 func (s *keyspaceSchemaStore) recoverMissingDDLMetadata(job *model.Job) error {
-	if job.Type == model.ActionCreateSchema || job.Type == model.ActionRefreshMeta || job.SchemaID <= 0 {
+	if job.Type == model.ActionCreateSchema || job.Type == model.ActionRefreshMeta ||
+		job.Type == model.ActionAlterTableMode || job.SchemaID <= 0 {
 		return nil
 	}
 	p := s.dataStorage

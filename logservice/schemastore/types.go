@@ -86,6 +86,7 @@ type PersistedDDLEvent struct {
 	// - for ExchangeTablePartition, it is the the info of the normal table before exchange
 	//   and we derive the normal table info after exchange from this field(by clone it with a different table id)
 	// - for TableLostReplicationKey, it is the table info before losing the key
+	// - for keyless index/FK repair, it is the last eligible schema used only for DDL filtering
 	ExtraTableInfo      *common.TableInfo `msg:"-"`
 	ExtraTableInfoValue []byte            `msg:"extra_table_info_value"`
 	// the following fields are just used for CreateTables and RenameTables

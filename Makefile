@@ -3,7 +3,7 @@
 .PHONY: clean fmt check check-static local-static-check tidy \
 	check-go-version \
 	generate-protobuf generate_mock \
-	cdc consumer filter_helper kafka_auth_server \
+	cdc consumer filter_helper kafka_auth_server br \
 	prepare_test_binaries \
 	unit_test_in_verify_ci integration_test_build integration_test_build_fast integration_test_mysql integration_test_kafka integration_test_storage integration_test_pulsar \
 	generate-next-gen-grafana check-next-gen-grafana
@@ -213,7 +213,10 @@ check_third_party_binary:
 kafka_auth_server:
 	$(GOBUILD) -o bin/kafka_auth_server ./tests/integration_tests/changefeed_update_config/kafka_auth_server
 
-integration_test_build: check_failpoint_ctl consumer oauth2_server kafka_auth_server
+br:
+	$(GOBUILD) -o bin/br github.com/pingcap/tidb/br/cmd/br
+
+integration_test_build: check_failpoint_ctl consumer oauth2_server kafka_auth_server br
 	$(FAILPOINT_ENABLE)
 	$(GOTEST) -ldflags '$(LDFLAGS)' -c -cover -covermode=atomic \
 		-coverpkg=github.com/pingcap/ticdc/... \
@@ -223,7 +226,7 @@ integration_test_build: check_failpoint_ctl consumer oauth2_server kafka_auth_se
 	|| { $(FAILPOINT_DISABLE); exit 1; }
 	$(FAILPOINT_DISABLE)
 
-integration_test_build_fast: consumer oauth2_server kafka_auth_server
+integration_test_build_fast: consumer oauth2_server kafka_auth_server br
 	$(FAILPOINT_ENABLE)
 	$(GOTEST) -ldflags '$(LDFLAGS)' -c -cover -covermode=atomic \
 		-coverpkg=github.com/pingcap/ticdc/... \

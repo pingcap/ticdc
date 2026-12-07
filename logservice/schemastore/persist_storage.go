@@ -853,6 +853,7 @@ func (p *persistentStorage) handleDDLJobWithRestore(job *model.Job, snapshotDDL 
 			return err
 		}
 	}
+	p.enrichKeylessRepairDDL(&ddlEvent)
 	failpoint.Inject("beforePersistingDDL", func() {
 		failpoint.Call("github.com/pingcap/ticdc/logservice/schemastore/beforePersistingDDL")
 	})
@@ -952,6 +953,9 @@ func shouldSkipDDL(job *model.Job, tableMap map[int64]*BasicTableInfo) bool {
 	// DDLs ignored
 	case model.ActionLockTable,
 		model.ActionUnlockTable,
+		// BR changes the upstream table's write mode during restore. It does
+		// not change the row schema or the downstream table's write mode.
+		model.ActionAlterTableMode,
 		model.ActionRepairTable,
 		model.ActionSetTiFlashReplica,
 		model.ActionUpdateTiFlashReplicaStatus,

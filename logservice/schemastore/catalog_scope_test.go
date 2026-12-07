@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/pingcap/failpoint"
 	"github.com/pingcap/ticdc/pkg/common"
 	"github.com/pingcap/ticdc/pkg/config"
 	"github.com/pingcap/ticdc/pkg/errors"
@@ -156,4 +157,48 @@ func TestPitrRefreshFailureReportsWithoutRegistry(t *testing.T) {
 	included, err := filter.NewFilter(&config.FilterConfig{Rules: []string{"shop.*"}}, "", false, false)
 	require.NoError(t, err)
 	require.Error(t, local.waitResolvedTs(context.Background(), 0, 102, 0, included))
+}
+
+func TestPitrSnapshotReadRetryKeepsBoundary(t *testing.T) {
+	ctx := context.Background()
+	kvStore, err := mockstore.NewMockStore()
+	require.NoError(t, err)
+	defer kvStore.Close()
+	txn, err := kvStore.Begin()
+	require.NoError(t, err)
+	m := meta.NewMutator(txn)
+	require.NoError(t, m.CreateDatabase(&model.DBInfo{ID: 100, Name: ast.NewCIStr("shop")}))
+	require.NoError(t, m.CreateTableOrView(100, newEligibleTableInfoForTest(101, "late")))
+	require.NoError(t, txn.Commit(ctx))
+	boundary, err := kvStore.CurrentVersion(kv.GlobalTxnScope)
+	require.NoError(t, err)
+	p := newPersistentStorageForTest(t.TempDir(), nil)
+	defer p.close()
+	p.kvStorage = kvStore
+	s := &keyspaceSchemaStore{ctx: ctx, pdClock: pdutil.NewClock4Test(), dataStorage: p, unsortedCache: newDDLCache()}
+	s.resolvedTs.Store(boundary.Ver - 1)
+	s.pendingResolvedTs.Store(boundary.Ver + 1)
+	s.unsortedCache.addDDLEvent(DDLJobWithCommitTs{CommitTs: boundary.Ver, Job: &model.Job{
+		Type: model.ActionRefreshMeta, SchemaID: 100,
+		BinlogInfo: &model.HistoryInfo{FinishedTS: boundary.Ver, SchemaVersion: 1},
+	}})
+	const name = "github.com/pingcap/ticdc/logservice/schemastore/failCatalogSnapshotRead"
+	require.NoError(t, failpoint.Enable(name, "1*return(true)"))
+	t.Cleanup(func() { require.NoError(t, failpoint.Disable(name)) })
+	s.tryUpdateResolvedTs()
+	require.Equal(t, boundary.Ver-1, s.resolvedTs.Load())
+	require.Empty(t, p.tableMap)
+	require.Empty(t, s.schemaErrors) // A transient read must not fail the feed permanently.
+	s.tryUpdateResolvedTs()
+	require.Equal(t, boundary.Ver+1, s.resolvedTs.Load())
+	require.Equal(t, []uint64{boundary.Ver}, p.tableTriggerDDLHistory)
+	snap := p.db.NewSnapshot()
+	defer snap.Close()
+	raw := readPersistedDDLEvent(snap, boundary.Ver)
+	ddl, ok, err := buildDDLEvent(&raw, nil, nil, common.DDLSpanTableID)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, boundary.Ver, ddl.FinishedTs)
+	require.Len(t, ddl.NeedAddedTables, 1)
+	require.True(t, ddl.NeedAddedTables[0].Restored)
 }
