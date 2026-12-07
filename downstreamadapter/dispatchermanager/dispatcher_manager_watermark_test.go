@@ -170,7 +170,7 @@ func TestMergeRollbackKeepsRetryJournal(t *testing.T) {
 				DispatcherIDs:      []*heartbeatpb.DispatcherID{ids[0].ToPB(), ids[1].ToPB()},
 				MergedDispatcherID: mergedID.ToPB(), Mode: mode, MaintainerEpoch: 1,
 			}
-			originalOperator := manager.TrackMergeOperator(req)
+			originalOperator := manager.trackMergeOperator(req)
 			task := manager.MergeDispatcher(ids, mergedID, mode)
 			require.NotNil(t, task)
 			task.Cancel()
@@ -201,7 +201,7 @@ func TestMergeRollbackKeepsRetryJournal(t *testing.T) {
 				require.Nil(t, retry)
 				require.Equal(t, heartbeatpb.ComponentState_Working, source1.GetComponentStatus())
 				req.MaintainerEpoch = 2
-				manager.TrackMergeOperator(req)
+				manager.trackMergeOperator(req)
 				retry = manager.MergeDispatcher(ids, mergedID, mode)
 				require.NotNil(t, retry)
 				retry.Cancel()
@@ -228,6 +228,135 @@ func TestMergeRollbackKeepsRetryJournal(t *testing.T) {
 			manager.maybeCleanupMergeOperator(originalOperator)
 			check()
 		})
+	}
+}
+
+func TestTrackMergeOperatorForRemovingTarget(t *testing.T) {
+	for _, mode := range []int64{common.DefaultMode, common.RedoMode} {
+		for _, state := range []heartbeatpb.ComponentState{
+			heartbeatpb.ComponentState_Preparing, heartbeatpb.ComponentState_MergeReady,
+			heartbeatpb.ComponentState_Initializing, heartbeatpb.ComponentState_Working,
+		} {
+			t.Run(common.StringMode(mode)+"/"+state.String(), func(t *testing.T) {
+				manager := newWatermarkTestManager(t, mode)
+				span := common.TableIDToComparableSpan(1, 1)
+				target := addWatermarkTestDispatcher(manager, mode, &span, 100)
+				target.SetComponentStatus(state)
+				req := &heartbeatpb.MergeDispatcherRequest{
+					ChangefeedID:       manager.changefeedID.ToPB(),
+					MergedDispatcherID: target.GetId().ToPB(), Mode: mode, MaintainerEpoch: 1,
+				}
+				manager.trackMergeOperator(req)
+				target.SetTryRemoving()
+				req.MaintainerEpoch = 2
+				operator := manager.trackMergeOperator(req)
+				operators := manager.GetMergeOperators()
+				require.Len(t, operators, 1)
+				if state == heartbeatpb.ComponentState_Preparing || state == heartbeatpb.ComponentState_MergeReady {
+					require.Nil(t, operator)
+					require.Equal(t, uint64(1), operators[0].MaintainerEpoch, "keep existing evidence until rollback completes")
+				} else {
+					require.NotNil(t, operator)
+					require.Equal(t, uint64(2), operators[0].MaintainerEpoch, "committed merge evidence must remain trackable")
+				}
+			})
+		}
+	}
+}
+
+func TestMergeRollbackDoesNotRecreateJournal(t *testing.T) {
+	for _, mode := range []int64{common.DefaultMode, common.RedoMode} {
+		for _, state := range []heartbeatpb.ComponentState{heartbeatpb.ComponentState_Preparing, heartbeatpb.ComponentState_MergeReady} {
+			for _, removeDuringRequest := range []bool{false, true} {
+				phase := "targetVisible"
+				if removeDuringRequest {
+					phase = "targetCleanedDuringRequest"
+				}
+				t.Run(common.StringMode(mode)+"/"+state.String()+"/"+phase, func(t *testing.T) {
+					manager := newWatermarkTestManager(t, mode)
+					require.True(t, manager.TryUpdateMaintainer("maintainer", 1))
+					span := common.TableIDToComparableSpan(1, 1)
+					middle := append(append([]byte(nil), span.StartKey...), 0x80)
+					left, right := span, span
+					left.EndKey, right.StartKey = middle, middle
+					source1 := addWatermarkTestDispatcher(manager, mode, &left, 300)
+					source2 := addWatermarkTestDispatcher(manager, mode, &right, 200)
+					mergedID := common.NewDispatcherID()
+					ids := []common.DispatcherID{source1.GetId(), source2.GetId()}
+					req := &heartbeatpb.MergeDispatcherRequest{
+						ChangefeedID:       manager.changefeedID.ToPB(),
+						DispatcherIDs:      []*heartbeatpb.DispatcherID{ids[0].ToPB(), ids[1].ToPB()},
+						MergedDispatcherID: mergedID.ToPB(), Mode: mode, MaintainerEpoch: 1,
+					}
+					manager.trackMergeOperator(req)
+					task := manager.MergeDispatcher(ids, mergedID, mode)
+					require.NotNil(t, task)
+					task.Cancel()
+					target := task.mergedDispatcher
+					target.SetComponentStatus(state)
+					getTarget := func() (dispatcher.Dispatcher, bool) {
+						if common.IsRedoMode(mode) {
+							return manager.redoDispatcherMap.Get(mergedID)
+						}
+						return manager.dispatcherMap.Get(mergedID)
+					}
+					ec := appcontext.GetService[*eventcollector.EventCollector](appcontext.EventCollector)
+					t.Cleanup(func() {
+						manager.closed.Store(true)
+						items := []dispatcher.Dispatcher{source1, source2, target}
+						if current, exists := getTarget(); exists && current != target {
+							items = append(items, current)
+						}
+						for _, d := range items {
+							ec.RemoveDispatcher(d)
+							d.Remove()
+						}
+					})
+					if removeDuringRequest {
+						target.SetTryRemoving()
+						const trackPoint = "github.com/pingcap/ticdc/downstreamadapter/dispatchermanager/afterTrackMergeOperator"
+						require.NoError(t, failpoint.EnableCall(trackPoint, func(operator *mergeOperator) {
+							if operator == nil {
+								ec.RemoveDispatcher(target)
+								target.Remove()
+								manager.aggregateDispatcherHeartbeats(false)
+							}
+						}))
+						t.Cleanup(func() { require.NoError(t, failpoint.Disable(trackPoint)) })
+					}
+					injected := false
+					const point = "github.com/pingcap/ticdc/downstreamadapter/dispatchermanager/afterRestoreMergeSources"
+					require.NoError(t, failpoint.EnableCall(point, func(d dispatcher.Dispatcher) {
+						injected = true
+						current, exists := getTarget()
+						require.True(t, exists)
+						require.Same(t, d, current)
+						require.Equal(t, heartbeatpb.ComponentState_Working, source1.GetComponentStatus())
+						handler := &MergeDispatcherRequestHandler{}
+						handler.Handle(manager, NewMergeDispatcherRequest("maintainer", req))
+						require.Empty(t, manager.GetMergeOperators(), "a duplicate request must not revive an aborted journal")
+						if removeDuringRequest {
+							_, exists = getTarget()
+							require.False(t, exists, "rejected tracking must not create an unjournaled retry")
+						}
+					}))
+					t.Cleanup(func() { require.NoError(t, failpoint.Disable(point)) })
+					if common.IsRedoMode(mode) {
+						abortMerge(task, manager.redoDispatcherMap, manager.redoSink.SinkType(), "test_duplicate")
+					} else {
+						abortMerge(task, manager.dispatcherMap, manager.sink.SinkType(), "test_duplicate")
+					}
+					if !injected {
+						t.Skip("requires failpoint instrumentation")
+					}
+					target.Remove()
+					manager.aggregateDispatcherHeartbeats(false)
+					manager.aggregateDispatcherHeartbeats(false)
+					require.Empty(t, manager.GetMergeOperators())
+					require.Equal(t, heartbeatpb.ComponentState_Working, source1.GetComponentStatus())
+				})
+			}
+		}
 	}
 }
 

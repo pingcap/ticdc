@@ -29,8 +29,8 @@ type mergeOperator struct {
 	target  dispatcher.Dispatcher
 }
 
-// TrackMergeOperator records an in-flight merge request so bootstrap can restore it after maintainer failover.
-func (e *DispatcherManager) TrackMergeOperator(req *heartbeatpb.MergeDispatcherRequest) *mergeOperator {
+// trackMergeOperator records an in-flight merge request so bootstrap can restore it after maintainer failover.
+func (e *DispatcherManager) trackMergeOperator(req *heartbeatpb.MergeDispatcherRequest) *mergeOperator {
 	if req == nil || req.MergedDispatcherID == nil {
 		return nil
 	}
@@ -45,6 +45,12 @@ func (e *DispatcherManager) TrackMergeOperator(req *heartbeatpb.MergeDispatcherR
 	e.writePathMu.Lock()
 	defer e.writePathMu.Unlock()
 	operator.target = e.getMergedDispatcher(req)
+	if target := operator.target; target != nil && isProvisionalState(target.GetComponentStatus()) &&
+		(target.GetTryRemoving() || target.GetRemovingStatus()) {
+		// An uncommitted target being removed cannot accept another merge intent.
+		// Keep any existing evidence until its task completes rollback.
+		return nil
+	}
 	e.mergeOperatorMap.Store(mergedID.String(), operator)
 	return operator
 }

@@ -1145,7 +1145,7 @@ func TestDoMergeKeepsMergeJournalUntilSourcesAreCleaned(t *testing.T) {
 		MergedDispatcherID: mergedID.ToPB(),
 		Mode:               common.DefaultMode,
 	}
-	manager.TrackMergeOperator(mergeReq)
+	manager.trackMergeOperator(mergeReq)
 	task := manager.mergeEventDispatcher([]common.DispatcherID{
 		dispatcher1.GetId(),
 		dispatcher2.GetId(),
@@ -1221,7 +1221,7 @@ func TestTrackMergeOperatorClonesRequest(t *testing.T) {
 		MaintainerEpoch:    7,
 	}
 
-	manager.TrackMergeOperator(mergeReq)
+	manager.trackMergeOperator(mergeReq)
 	mergeReq.MaintainerEpoch = 8
 	mergeReq.DispatcherIDs[0].Low ^= 1
 
@@ -1243,7 +1243,7 @@ func TestTrackMergeOperatorClonesRequest(t *testing.T) {
 // zero-value map key or appear in later bootstrap responses.
 func TestTrackMergeOperatorRejectsZeroMergedDispatcherID(t *testing.T) {
 	manager := createTestManager(t)
-	manager.TrackMergeOperator(&heartbeatpb.MergeDispatcherRequest{
+	manager.trackMergeOperator(&heartbeatpb.MergeDispatcherRequest{
 		ChangefeedID:       manager.changefeedID.ToPB(),
 		DispatcherIDs:      []*heartbeatpb.DispatcherID{common.NewDispatcherID().ToPB(), common.NewDispatcherID().ToPB()},
 		MergedDispatcherID: (&common.DispatcherID{}).ToPB(),

@@ -207,7 +207,8 @@ func abortMerge[T dispatcher.Dispatcher](t *MergeCheckTask, dispatcherMap *Dispa
 	// Serialize the source recheck and registration with removal and write-path fencing.
 	t.manager.writePathMu.Lock()
 	mergedID := t.mergedDispatcher.GetId()
-	if current, ok := dispatcherMap.Get(mergedID); ok && any(current) != t.mergedDispatcher {
+	current, targetExists := dispatcherMap.Get(mergedID)
+	if targetExists && any(current) != t.mergedDispatcher {
 		t.manager.writePathMu.Unlock()
 		return
 	}
@@ -242,7 +243,12 @@ func abortMerge[T dispatcher.Dispatcher](t *MergeCheckTask, dispatcherMap *Dispa
 			}
 		}
 	}
-	// Retire only this attempt's evidence before a retry can register its target.
+	// Publish removal intent before retiring the journal, so duplicate requests
+	// cannot recreate evidence for this aborted target after the lock is released.
+	removeTarget := targetExists && !t.mergedDispatcher.GetTryRemoving() && !t.mergedDispatcher.GetRemovingStatus()
+	if removeTarget {
+		t.mergedDispatcher.SetTryRemoving()
+	}
 	if operator != nil && operator.target == t.mergedDispatcher {
 		t.manager.mergeOperatorMap.CompareAndDelete(mergedID.String(), operator)
 	}
@@ -251,8 +257,8 @@ func abortMerge[T dispatcher.Dispatcher](t *MergeCheckTask, dispatcherMap *Dispa
 	failpoint.Inject("afterRestoreMergeSources", func() {
 		failpoint.Call("github.com/pingcap/ticdc/downstreamadapter/dispatchermanager/afterRestoreMergeSources", t.mergedDispatcher)
 	})
-	if !t.mergedDispatcher.GetTryRemoving() && !t.mergedDispatcher.GetRemovingStatus() {
-		removeDispatcherIfMatch(t.manager, mergedID, dispatcherMap, sinkType, t.mergedDispatcher)
+	if removeTarget && !t.mergedDispatcher.GetRemovingStatus() {
+		removeDispatcherAfterMark(t.manager, t.mergedDispatcher, sinkType)
 	}
 }
 
