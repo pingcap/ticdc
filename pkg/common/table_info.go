@@ -155,9 +155,10 @@ func (ti *TableInfo) initPreSQLs() {
 		return
 	}
 
-	ti.preSQLs.m[preSQLInsert] = fmt.Sprintf(ti.columnSchema.PreSQLs[preSQLInsert], ti.TableName.QuoteTargetString())
-	ti.preSQLs.m[preSQLReplace] = fmt.Sprintf(ti.columnSchema.PreSQLs[preSQLReplace], ti.TableName.QuoteTargetString())
-	ti.preSQLs.m[preSQLUpdate] = fmt.Sprintf(ti.columnSchema.PreSQLs[preSQLUpdate], ti.TableName.QuoteTargetString())
+	target := ti.TableName.QuoteTargetString()
+	ti.preSQLs.m[preSQLInsert] = strings.Replace(ti.columnSchema.PreSQLs[preSQLInsert], "%s", target, 1)
+	ti.preSQLs.m[preSQLReplace] = strings.Replace(ti.columnSchema.PreSQLs[preSQLReplace], "%s", target, 1)
+	ti.preSQLs.m[preSQLUpdate] = strings.Replace(ti.columnSchema.PreSQLs[preSQLUpdate], "%s", target, 1)
 
 	ti.preSQLs.isInitialized.Store(true)
 }

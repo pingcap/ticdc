@@ -18,6 +18,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"strings"
+	"sync"
 	"time"
 
 	dmysql "github.com/go-sql-driver/mysql"
@@ -206,9 +207,16 @@ func (w *Writer) sequenceExecute(
 	return nil
 }
 
-// Cap retained args at 65536 (~2.5 MiB per writer at 40 B per driver.NamedValue),
-// covering ~256 rows x 256 cols or maxMaxTxnRow (2048) x 32 cols without pinning spikes.
-const maxRetainedMultiStmtArgsCap = 65536
+// Cap pooled args at 16384 (~640 KiB at 40 B per driver.NamedValue) so oversized
+// wide-table spikes are GC'd while sync.Pool shares common buffers across writers and frees them when idle.
+const maxRetainedMultiStmtArgsCap = 16384
+
+var multiStmtArgsPool = sync.Pool{
+	New: func() any {
+		buf := make([]driver.NamedValue, 0, 256)
+		return &buf
+	},
+}
 
 func buildMultiStmtTxnSQL(sqls []string) string {
 	sqlLen := len("BEGIN;") + len(";COMMIT;")
@@ -240,16 +248,17 @@ func (w *Writer) multiStmtExecute(
 	for _, values := range dmls.values {
 		totalArgs += len(values)
 	}
-	multiStmtArgs := w.multiStmtArgsBuf[:0]
-	if cap(w.multiStmtArgsBuf) < totalArgs {
+	argsBufPtr := multiStmtArgsPool.Get().(*[]driver.NamedValue)
+	multiStmtArgs := (*argsBufPtr)[:0]
+	if cap(multiStmtArgs) < totalArgs {
 		multiStmtArgs = make([]driver.NamedValue, 0, totalArgs)
 	}
 	defer func() {
 		clear(multiStmtArgs)
-		w.multiStmtArgsBuf = nil
 		if cap(multiStmtArgs) <= maxRetainedMultiStmtArgsCap {
-			w.multiStmtArgsBuf = multiStmtArgs[:0]
+			*argsBufPtr = multiStmtArgs[:0]
 		}
+		multiStmtArgsPool.Put(argsBufPtr)
 	}()
 	for _, values := range dmls.values {
 		for _, value := range values {

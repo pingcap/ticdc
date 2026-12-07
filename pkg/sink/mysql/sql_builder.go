@@ -86,9 +86,9 @@ func (d *preparedDMLs) RowsAffected() int64 {
 	return count
 }
 
-// Cap pooled slice retention at 8x initial dmlsPool capacity (128) so outlier large
-// batches are GC'd instead of staying pinned in sync.Pool.
-const maxRetainedPreparedDMLCap = 1024
+// Cap pooled slice retention at maxMaxTxnRow (2048) to cover all normal
+// batch-dml-enable=false flush sizes while preventing outlier batches from pinning sync.Pool.
+const maxRetainedPreparedDMLCap = maxMaxTxnRow
 
 var dmlsPool = sync.Pool{
 	New: func() interface{} {

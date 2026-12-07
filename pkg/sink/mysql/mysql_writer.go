@@ -16,7 +16,6 @@ package mysql
 import (
 	"context"
 	"database/sql"
-	"database/sql/driver"
 	"strings"
 	"sync"
 	"time"
@@ -101,8 +100,6 @@ type Writer struct {
 
 	writeGate *writelease.Gate
 
-	// multiStmtArgsBuf reuses NamedValue argument buffers across multiStmtExecute calls.
-	multiStmtArgsBuf []driver.NamedValue
 	// batchScratch holds reused scratch buffers for single-goroutine DML batch generation.
 	batchScratch dmlBatchScratch
 }
