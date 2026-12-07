@@ -114,6 +114,123 @@ func TestFullHeartbeatWatermarkCoversWorkingDispatchers(t *testing.T) {
 	}
 }
 
+func TestFullHeartbeatWatermarkCoversDispatcherAddedDuringScan(t *testing.T) {
+	for _, mode := range []int64{common.DefaultMode, common.RedoMode} {
+		t.Run(common.StringMode(mode), func(t *testing.T) {
+			manager := newWatermarkTestManager(t, mode)
+			span := common.TableIDToComparableSpan(1, 1)
+			first := addWatermarkTestDispatcher(manager, mode, &span, 500)
+			manager.aggregateDispatcherHeartbeats(false)
+			var joined dispatcher.Dispatcher
+			const point = "github.com/pingcap/ticdc/downstreamadapter/dispatchermanager/afterReadDispatcherHeartbeat"
+			require.NoError(t, failpoint.EnableCall(point, func(observed dispatcher.Dispatcher) {
+				if observed == first && joined == nil {
+					joined = addWatermarkTestDispatcher(manager, mode, &span, 100)
+				}
+			}))
+			t.Cleanup(func() { require.NoError(t, failpoint.Disable(point)) })
+			request := manager.aggregateDispatcherHeartbeats(true)
+			if joined == nil {
+				t.Skip("requires failpoint instrumentation")
+			}
+			watermark := request.Watermark
+			if common.IsRedoMode(mode) {
+				watermark = request.RedoWatermark
+			}
+			require.Equal(t, uint64(2), watermark.Seq)
+			require.Equal(t, uint64(100), watermark.CheckpointTs)
+			// Range may see or miss an entry added during iteration. Either outcome
+			// must cover its initial progress; the next full heartbeat must report it.
+			found := false
+			for _, status := range manager.aggregateDispatcherHeartbeats(true).Statuses {
+				if common.NewDispatcherIDFromPB(status.ID) == joined.GetId() {
+					require.Equal(t, heartbeatpb.ComponentState_Working, status.ComponentStatus)
+					found = true
+				}
+			}
+			require.True(t, found)
+		})
+	}
+}
+
+func TestMergeRollbackKeepsRetryJournal(t *testing.T) {
+	for _, mode := range []int64{common.DefaultMode, common.RedoMode} {
+		t.Run(common.StringMode(mode), func(t *testing.T) {
+			manager := newWatermarkTestManager(t, mode)
+			span := common.TableIDToComparableSpan(1, 1)
+			middle := append(append([]byte(nil), span.StartKey...), 0x80)
+			left, right := span, span
+			left.EndKey, right.StartKey = middle, middle
+			source1 := addWatermarkTestDispatcher(manager, mode, &left, 300)
+			source2 := addWatermarkTestDispatcher(manager, mode, &right, 200)
+			ids := []common.DispatcherID{source1.GetId(), source2.GetId()}
+			mergedID := common.NewDispatcherID()
+			req := &heartbeatpb.MergeDispatcherRequest{
+				ChangefeedID:       manager.changefeedID.ToPB(),
+				DispatcherIDs:      []*heartbeatpb.DispatcherID{ids[0].ToPB(), ids[1].ToPB()},
+				MergedDispatcherID: mergedID.ToPB(), Mode: mode, MaintainerEpoch: 1,
+			}
+			originalOperator := manager.TrackMergeOperator(req)
+			task := manager.MergeDispatcher(ids, mergedID, mode)
+			require.NotNil(t, task)
+			task.Cancel()
+			target := task.mergedDispatcher
+			ec := appcontext.GetService[*eventcollector.EventCollector](appcontext.EventCollector)
+			abort := func() { abortMerge(task, manager.dispatcherMap, manager.sink.SinkType(), "test_retry") }
+			if common.IsRedoMode(mode) {
+				abort = func() { abortMerge(task, manager.redoDispatcherMap, manager.redoSink.SinkType(), "test_retry") }
+			}
+			target.SetTryRemoving()
+			ec.RemoveDispatcher(target)
+			target.Remove()
+			manager.aggregateDispatcherHeartbeats(false)
+			var retry *MergeCheckTask
+			t.Cleanup(func() {
+				items := []dispatcher.Dispatcher{source1, source2, target}
+				if retry != nil {
+					items = append(items, retry.mergedDispatcher)
+				}
+				for _, d := range items {
+					ec.RemoveDispatcher(d)
+					d.Remove()
+				}
+			})
+			const point = "github.com/pingcap/ticdc/downstreamadapter/dispatchermanager/afterRestoreMergeSources"
+			require.NoError(t, failpoint.EnableCall(point, func(d dispatcher.Dispatcher) {
+				require.Same(t, target, d)
+				require.Nil(t, retry)
+				require.Equal(t, heartbeatpb.ComponentState_Working, source1.GetComponentStatus())
+				req.MaintainerEpoch = 2
+				manager.TrackMergeOperator(req)
+				retry = manager.MergeDispatcher(ids, mergedID, mode)
+				require.NotNil(t, retry)
+				retry.Cancel()
+			}))
+			t.Cleanup(func() { require.NoError(t, failpoint.Disable(point)) })
+			abort()
+			if retry == nil {
+				t.Skip("requires failpoint instrumentation")
+			}
+			check := func() {
+				operators := manager.GetMergeOperators()
+				require.Len(t, operators, 1, "old rollback must keep the retry's bootstrap evidence")
+				require.Equal(t, uint64(2), operators[0].MaintainerEpoch)
+				require.Equal(t, heartbeatpb.ComponentState_WaitingMerge, source1.GetComponentStatus())
+			}
+			check()
+			abort() // A stale execution must not restore sources owned by the retry.
+			check()
+			ec.RemoveDispatcher(retry.mergedDispatcher)
+			retry.mergedDispatcher.SetTryRemoving()
+			retry.mergedDispatcher.Remove()
+			manager.aggregateDispatcherHeartbeats(false)
+			abort() // The journal still identifies the retry after its target disappears.
+			manager.maybeCleanupMergeOperator(originalOperator)
+			check()
+		})
+	}
+}
+
 func TestMergeActivationDoesNotResurrectRemovedDispatcher(t *testing.T) {
 	for _, mode := range []int64{common.DefaultMode, common.RedoMode} {
 		for _, removalCompleted := range []bool{false, true} {
@@ -149,7 +266,7 @@ func TestMergeActivationDoesNotResurrectRemovedDispatcher(t *testing.T) {
 					task = manager.mergeEventDispatcher(ids, mergedID)
 				}
 				require.NotNil(t, task)
-				t.Cleanup(task.Cancel)
+				task.Cancel()
 				target := task.mergedDispatcher
 				generation := getSeq()
 				ec := appcontext.GetService[*eventcollector.EventCollector](appcontext.EventCollector)
@@ -292,7 +409,7 @@ func TestAbortMergeDoesNotRestoreRemovedSource(t *testing.T) {
 					task = manager.mergeEventDispatcher(ids, mergedID)
 				}
 				require.NotNil(t, task)
-				t.Cleanup(task.Cancel)
+				task.Cancel()
 				target := task.mergedDispatcher
 				// The target is already being removed; rollback only needs to restore sources.
 				target.SetTryRemoving()

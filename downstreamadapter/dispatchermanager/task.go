@@ -175,6 +175,9 @@ func shouldAbortMerge[T dispatcher.Dispatcher](t *MergeCheckTask, dispatcherMap 
 	if !ok {
 		return true, "merged_dispatcher_missing"
 	}
+	if any(mergedDispatcher) != t.mergedDispatcher {
+		return true, "merged_dispatcher_replaced"
+	}
 	if mergedDispatcher.GetTryRemoving() || mergedDispatcher.GetRemovingStatus() {
 		return true, "merged_dispatcher_removing"
 	}
@@ -211,6 +214,20 @@ func abortMerge[T dispatcher.Dispatcher](t *MergeCheckTask, dispatcherMap *Dispa
 
 	// Serialize the source recheck and registration with removal and write-path fencing.
 	t.manager.writePathMu.Lock()
+	mergedID := t.mergedDispatcher.GetId()
+	if current, ok := dispatcherMap.Get(mergedID); ok && any(current) != t.mergedDispatcher {
+		t.manager.writePathMu.Unlock()
+		return
+	}
+	value, hasOperator := t.manager.mergeOperatorMap.Load(mergedID.String())
+	var operator *mergeOperator
+	if hasOperator {
+		operator = value.(*mergeOperator)
+		if operator.target != nil && operator.target != t.mergedDispatcher {
+			t.manager.writePathMu.Unlock()
+			return
+		}
+	}
 	if !t.manager.writePathClosed.Load() {
 		for _, id := range t.dispatcherIDs {
 			dispatcherItem, ok := dispatcherMap.Get(id)
@@ -233,12 +250,18 @@ func abortMerge[T dispatcher.Dispatcher](t *MergeCheckTask, dispatcherMap *Dispa
 			}
 		}
 	}
+	// Retire only this attempt's evidence before a retry can register its target.
+	if operator != nil && operator.target == t.mergedDispatcher {
+		t.manager.mergeOperatorMap.CompareAndDelete(mergedID.String(), operator)
+	}
 	t.manager.writePathMu.Unlock()
 
+	failpoint.Inject("afterRestoreMergeSources", func() {
+		failpoint.Call("github.com/pingcap/ticdc/downstreamadapter/dispatchermanager/afterRestoreMergeSources", t.mergedDispatcher)
+	})
 	if !t.mergedDispatcher.GetTryRemoving() && !t.mergedDispatcher.GetRemovingStatus() {
-		removeDispatcher(t.manager, t.mergedDispatcher.GetId(), dispatcherMap, sinkType)
+		removeDispatcherIfMatch(t.manager, mergedID, dispatcherMap, sinkType, t.mergedDispatcher)
 	}
-	t.manager.RemoveMergeOperator(t.mergedDispatcher.GetId())
 }
 
 func doMerge[T dispatcher.Dispatcher](t *MergeCheckTask, dispatcherMap *DispatcherMap[T]) {
