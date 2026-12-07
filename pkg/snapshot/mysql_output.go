@@ -213,7 +213,7 @@ func (canonicalDDLVisitor) Enter(node ast.Node) (ast.Node, bool) {
 	switch n := node.(type) {
 	case *ast.ColumnDef:
 		if parsermysql.IsIntegerType(n.Tp.GetType()) && !parsermysql.HasZerofillFlag(n.Tp.GetFlag()) &&
-			!(n.Tp.GetType() == parsermysql.TypeTiny && n.Tp.GetFlen() == 1) {
+			(n.Tp.GetType() != parsermysql.TypeTiny || n.Tp.GetFlen() != 1) {
 			n.Tp.SetFlen(types.UnspecifiedLength)
 		}
 	case ast.ValueExpr:
