@@ -206,7 +206,30 @@ func (w *Writer) sequenceExecute(
 	return nil
 }
 
+// Cap retained args at 65536 (~2.5 MiB per writer at 40 B per driver.NamedValue),
+// covering ~256 rows x 256 cols or maxMaxTxnRow (2048) x 32 cols without pinning spikes.
 const maxRetainedMultiStmtArgsCap = 65536
+
+func buildMultiStmtTxnSQL(sqls []string) string {
+	sqlLen := len("BEGIN;") + len(";COMMIT;")
+	if len(sqls) > 1 {
+		sqlLen += len(sqls) - 1
+	}
+	for _, sqlStr := range sqls {
+		sqlLen += len(sqlStr)
+	}
+	var sqlBuilder strings.Builder
+	sqlBuilder.Grow(sqlLen)
+	sqlBuilder.WriteString("BEGIN;")
+	for i, sqlStr := range sqls {
+		if i > 0 {
+			sqlBuilder.WriteByte(';')
+		}
+		sqlBuilder.WriteString(sqlStr)
+	}
+	sqlBuilder.WriteString(";COMMIT;")
+	return sqlBuilder.String()
+}
 
 // multiStmtExecute runs SQLs using the multi-statements protocol with an implicit transaction.
 func (w *Writer) multiStmtExecute(
@@ -234,24 +257,7 @@ func (w *Writer) multiStmtExecute(
 		}
 	}
 
-	sqlLen := len("BEGIN;") + len(";COMMIT;")
-	if len(dmls.sqls) > 1 {
-		sqlLen += len(dmls.sqls) - 1
-	}
-	for _, sqlStr := range dmls.sqls {
-		sqlLen += len(sqlStr)
-	}
-	var sqlBuilder strings.Builder
-	sqlBuilder.Grow(sqlLen)
-	sqlBuilder.WriteString("BEGIN;")
-	for i, sqlStr := range dmls.sqls {
-		if i > 0 {
-			sqlBuilder.WriteByte(';')
-		}
-		sqlBuilder.WriteString(sqlStr)
-	}
-	sqlBuilder.WriteString(";COMMIT;")
-	multiStmtSQLWithTxn := sqlBuilder.String()
+	multiStmtSQLWithTxn := buildMultiStmtTxnSQL(dmls.sqls)
 
 	ctx, cancel := context.WithTimeout(w.ctx, writeTimeout)
 	defer cancel()

@@ -235,11 +235,11 @@ func (w *Writer) buildRowChangesForUnSafeBatch(
 				commitTs:  event.CommitTs,
 			}
 			if !row.Row.IsEmpty() {
-				_, keys := genKeyAndHash(&row.Row, tableInfo)
+				_, keys := genKeyAndHash(nil, &row.Row, tableInfo)
 				rowChangeWithKeys.rowKeys = keys
 			}
 			if !row.PreRow.IsEmpty() {
-				_, keys := genKeyAndHash(&row.PreRow, tableInfo)
+				_, keys := genKeyAndHash(nil, &row.PreRow, tableInfo)
 				rowChangeWithKeys.preRowKeys = keys
 			}
 			rowLists = append(rowLists, rowChangeWithKeys)
@@ -404,7 +404,10 @@ func (w *Writer) generateBatchSQLInUnSafeMode(events []*commonEvent.DMLEvent) ([
 }
 
 const (
-	maxRetainedSafeModeEntries  = 4096
+	// Cap retained scratch entries at 2x maxMaxTxnRow (2048) so outlier batches
+	// do not stay pinned across up to 64+ per-worker writers.
+	maxRetainedSafeModeEntries = 4096
+	// Pair 4096 keys at ~64 B/key (256 KiB) to bound per-writer key arena retention.
 	maxRetainedSafeModeKeyArena = 256 << 10
 )
 
@@ -465,19 +468,15 @@ func (w *Writer) generateBatchSQLInSafeMode(events []*commonEvent.DMLEvent) ([]s
 
 	var keyScratch [128]byte
 	addRowToMap := func(event *commonEvent.DMLEvent, rowVal commonEvent.RowChange, rowData *chunk.Row) bool {
-		keyValue, keyOK := appendKeyList(keyScratch[:0], rowData, tableInfo)
-		if !keyOK || len(keyValue) == 0 {
-			log.Panic("the table has no primary key or not-null unique key", zap.Any("tableInfo", tableInfo))
-		}
-		hashValue := fnv32aBytes(keyValue)
+		hashValue, key := genKeyAndHash(keyScratch[:0], rowData, tableInfo)
 		idx, exists := w.batchScratch.safeModeIndex[hashValue]
 		if !exists {
 			off := len(arena)
-			arena = append(arena, keyValue...)
+			arena = append(arena, key...)
 			w.batchScratch.safeModeIndex[hashValue] = len(entries)
 			entries = append(entries, safeModeEntry{
 				keyOff: off,
-				keyLen: len(keyValue),
+				keyLen: len(key),
 				last:   rowVal,
 			})
 			return true
@@ -485,7 +484,7 @@ func (w *Writer) generateBatchSQLInSafeMode(events []*commonEvent.DMLEvent) ([]s
 
 		entry := &entries[idx]
 		entryKey := arena[entry.keyOff : entry.keyOff+entry.keyLen]
-		if !compareKeys(entryKey, keyValue) {
+		if !compareKeys(entryKey, key) {
 			log.Warn("the key hash is equal, but the keys is not the same; so we don't use batch generate sql, but use the normal generated sql instead",
 				zap.String("keyspace", w.ChangefeedID.Keyspace()),
 				zap.String("changefeedID", w.ChangefeedID.Name()),

@@ -262,7 +262,7 @@ func (w *Writer) Flush(events []*commonEvent.DMLEvent) error {
 
 	dmls, err := w.prepareDMLs(events)
 	defer func() {
-		putPreparedDMLs(dmls) // Return dmls to pool after use
+		putPreparedDMLs(dmls)
 	}()
 	if err != nil {
 		return errors.Trace(err)
@@ -290,7 +290,6 @@ func (w *Writer) Flush(events []*commonEvent.DMLEvent) error {
 				event.Rewind()
 			}
 			putPreparedDMLs(dmls)
-			dmls = nil
 			dmls, err = w.prepareDMLs(events)
 			if err != nil {
 				return errors.Trace(err)

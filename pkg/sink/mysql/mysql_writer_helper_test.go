@@ -137,7 +137,7 @@ func TestAppendKeyListMatchesLegacyExtractAndFNV(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, uint64(h.Sum32()), fnv32aBytes(keyBytes))
 
-	gotHash, gotKey := genKeyAndHash(&row0, tableInfo)
+	gotHash, gotKey := genKeyAndHash(nil, &row0, tableInfo)
 	require.Equal(t, uint64(h.Sum32()), gotHash)
 	require.Equal(t, keyBytes, gotKey)
 	require.Contains(t, string(gotKey), "abcd")
