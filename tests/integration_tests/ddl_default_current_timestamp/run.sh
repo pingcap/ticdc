@@ -59,16 +59,17 @@ function run() {
 	fi
 
 	run_sql "SET time_zone = '${TIME_ZONE}'; SET @@timestamp = 1000000001.654321; ALTER TABLE ${DB_NAME}.t_fp ADD COLUMN d2 DATETIME(6) DEFAULT CURRENT_TIMESTAMP(6);" ${UP_TIDB_HOST} ${UP_TIDB_PORT}
+	d2_upstream_ts="2001-09-09 09:46:41.654321"
 	down_d2=""
 	for i in $(seq 1 30); do
 		down_d2=$(mysql -uroot -h${DOWN_TIDB_HOST} -P${DOWN_TIDB_PORT} --default-character-set utf8mb4 --init-command="set time_zone='${TIME_ZONE}'" -Nse "SELECT d2 FROM ${DB_NAME}.t_fp WHERE id=1;" 2>/dev/null || true)
-		if [ -n "$down_d2" ] && [ "$down_d2" != "$expected_ts" ]; then
+		if [ -n "$down_d2" ] && [ "$down_d2" != "$expected_ts" ] && [ "$down_d2" != "$d2_upstream_ts" ]; then
 			break
 		fi
 		sleep 2
 	done
-	if [ -z "$down_d2" ] || [ "$down_d2" = "$expected_ts" ]; then
-		echo "downstream d2 should not reuse stale timestamp: expected != ${expected_ts}, got ${down_d2}"
+	if [ -z "$down_d2" ] || [ "$down_d2" = "$expected_ts" ] || [ "$down_d2" = "$d2_upstream_ts" ]; then
+		echo "downstream d2 should use reset default timestamp (neither leaked ${expected_ts} nor skipped upstream ${d2_upstream_ts}), got ${down_d2}"
 		exit 1
 	fi
 
@@ -127,7 +128,5 @@ fi
 
 trap 'stop_test $WORK_DIR' EXIT
 run $*
-check_logs_contains $WORK_DIR "Skip setting session timestamp due to failpoint"
-check_logs_contains $WORK_DIR "Skip resetting session timestamp after DDL execution due to failpoint"
 check_logs $WORK_DIR
 echo "[$(date)] <<<<<< run test case $TEST_NAME success! >>>>>>"

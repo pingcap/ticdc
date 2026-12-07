@@ -37,7 +37,6 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	ptypes "github.com/pingcap/tidb/pkg/parser/types"
 	"github.com/pingcap/tidb/pkg/types"
-	"github.com/pingcap/tidb/pkg/util/chunk"
 	"go.uber.org/zap"
 )
 
@@ -192,28 +191,31 @@ func (d *decoder) assembleDMLEventFromPayload(
 		// message does not stop production consumption.
 		startTs = commitTs
 	}
+	before, ok1 := valuePayload["before"].(map[string]any)
+	after, ok2 := valuePayload["after"].(map[string]any)
+	rowCap := 1
+	if ok1 && ok2 {
+		rowCap = 2
+	}
+	rows, release := common.NewRowsChunk(tableInfo.GetFieldSlice(), rowCap)
 	event := &commonEvent.DMLEvent{
-		Rows:            chunk.NewChunkFromPoolWithCapacity(tableInfo.GetFieldSlice(), chunk.InitialCapacity),
+		Rows:            rows,
 		StartTs:         startTs,
 		CommitTs:        commitTs,
 		TableInfo:       tableInfo,
 		PhysicalTableID: tableInfo.TableName.TableID,
 		Length:          1,
 	}
-	event.AddPostFlushFunc(func() {
-		event.Rows.Destroy(chunk.InitialCapacity, tableInfo.GetFieldSlice())
-	})
+	event.AddPostFlushFunc(release)
 	columns := tableInfo.GetColumns()
 	binaryHandlingMode := d.config.DebeziumBinaryHandlingMode
 	if d.config.Protocol == config.ProtocolDebeziumAvro {
 		binaryHandlingMode = common.BinaryHandlingModeBase64
 	}
-	before, ok1 := valuePayload["before"].(map[string]any)
 	if ok1 {
 		data := assembleColumnData(before, columns, d.config.TimeZone, binaryHandlingMode)
 		common.AppendRow2Chunk(data, columns, event.Rows)
 	}
-	after, ok2 := valuePayload["after"].(map[string]any)
 	if ok2 {
 		data := assembleColumnData(after, columns, d.config.TimeZone, binaryHandlingMode)
 		common.AppendRow2Chunk(data, columns, event.Rows)
