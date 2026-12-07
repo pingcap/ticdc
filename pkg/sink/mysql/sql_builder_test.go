@@ -385,18 +385,23 @@ func TestPutPreparedDMLs(t *testing.T) {
 	putPreparedDMLs(nil)
 
 	normal := &preparedDMLs{
-		sqls:     []string{"INSERT INTO t VALUES (?)"},
-		values:   [][]any{{1}},
-		rowTypes: []common.RowType{common.RowTypeInsert},
-		tsPairs:  []tsPair{{startTs: 1, commitTs: 2}},
+		sqls:            []string{"INSERT INTO t VALUES (?)"},
+		values:          [][]any{{1}},
+		rowTypes:        []common.RowType{common.RowTypeInsert},
+		tsPairs:         []tsPair{{startTs: 1, commitTs: 2}},
+		rowCount:        1,
+		approximateSize: 64,
 	}
-	putPreparedDMLs(normal)
+	normal.reset()
 	require.Empty(t, normal.sqls)
 	require.Empty(t, normal.values)
 	require.Empty(t, normal.rowTypes)
 	require.Empty(t, normal.tsPairs)
+	require.Zero(t, normal.rowCount)
+	require.Zero(t, normal.approximateSize)
 	require.Empty(t, normal.sqls[:1][0])
 	require.Nil(t, normal.values[:1][0])
+	putPreparedDMLs(normal)
 
 	oversized := &preparedDMLs{
 		sqls:   make([]string, 1, maxRetainedPreparedDMLCap+1),
