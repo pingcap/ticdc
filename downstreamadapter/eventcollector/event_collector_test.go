@@ -20,6 +20,11 @@ import (
 	"testing"
 	"time"
 
+<<<<<<< HEAD
+=======
+	"github.com/golang/mock/gomock"
+	"github.com/pingcap/failpoint"
+>>>>>>> 2755defa8 (dispatcher: prevent premature checkpoint advancement (#7031))
 	"github.com/pingcap/ticdc/downstreamadapter/dispatcher"
 	"github.com/pingcap/ticdc/eventpb"
 	"github.com/pingcap/ticdc/heartbeatpb"
@@ -285,6 +290,7 @@ func TestRemoveLastDispatcher(t *testing.T) {
 	require.True(t, ok, "changefeedStat for cfID2 should not be affected")
 }
 
+<<<<<<< HEAD
 func TestNewCongestionControlMessagesSendZeroAvailable(t *testing.T) {
 	localServerID := node.NewID()
 	remoteID := node.ID("remote-event-service")
@@ -361,6 +367,77 @@ func TestNewCongestionControlMessagesSendZeroAvailable(t *testing.T) {
 	dispatcherAvailable, ok := message.GetAvailables()[0].DispatcherAvailable[dispatcherID]
 	require.True(t, ok)
 	require.Greater(t, dispatcherAvailable, uint64(0))
+=======
+func TestConcurrentRemoveDispatcher(t *testing.T) {
+	for _, mode := range []int64{common.DefaultMode, common.RedoMode} {
+		t.Run(common.StringMode(mode), func(t *testing.T) {
+			ctx := context.Background()
+			nodeInfo := node.NewInfo("127.0.0.1:0", "")
+			mc := messaging.NewMessageCenter(ctx, nodeInfo.ID, config.NewDefaultMessageCenterConfig(nodeInfo.AdvertiseAddr), nil)
+			mc.Run(ctx)
+			defer mc.Close()
+			appcontext.SetService(appcontext.MessageCenter, mc)
+			c := New(nodeInfo.ID)
+			c.Run(ctx)
+			defer c.Close()
+			cfID := common.NewChangefeedID(common.DefaultKeyspaceName)
+			d1 := &mockEventDispatcher{id: common.NewDispatcherID(), tableSpan: &heartbeatpb.TableSpan{TableID: 1}, changefeedID: cfID, mode: mode}
+			d2 := &mockEventDispatcher{id: common.NewDispatcherID(), tableSpan: &heartbeatpb.TableSpan{TableID: 2}, changefeedID: cfID, mode: mode}
+			c.AddDispatcher(d1, 1024)
+			c.AddDispatcher(d2, 1024)
+			loaded := make(chan struct{})
+			release := make(chan struct{})
+			var entered atomic.Int32
+			const point = "github.com/pingcap/ticdc/downstreamadapter/eventcollector/afterLoadDispatcherForRemoval"
+			require.NoError(t, failpoint.EnableCall(point, func(target dispatcher.DispatcherService) {
+				if target != d1 {
+					return
+				}
+				if entered.Add(1) == 2 {
+					close(loaded)
+				}
+				<-release
+			}))
+			t.Cleanup(func() { require.NoError(t, failpoint.Disable(point)) })
+			var workers sync.WaitGroup
+			workers.Add(2)
+			for range 2 {
+				go func() {
+					defer workers.Done()
+					c.RemoveDispatcher(d1)
+				}()
+			}
+			done := make(chan struct{})
+			go func() { workers.Wait(); close(done) }()
+			select {
+			case <-loaded:
+			case <-done:
+				close(release)
+				t.Skip("requires failpoint instrumentation")
+			case <-time.After(5 * time.Second):
+				close(release)
+				t.Fatal("removal calls did not both load the entry")
+			}
+			close(release)
+			<-done
+			value, exists := c.changefeedMap.Load(cfID.ID())
+			require.True(t, exists, "a surviving dispatcher must keep changefeed statistics")
+			require.Equal(t, int32(1), value.(*changefeedStat).dispatcherCount.Load())
+			require.True(t, c.HasDispatcher(d2.id))
+			// A late removal from an older dispatcher instance must not detach a
+			// replacement registered with the same ID.
+			replacement := *d1
+			c.AddDispatcher(&replacement, 1024)
+			c.RemoveDispatcher(d1)
+			require.True(t, c.HasDispatcher(d1.id))
+			require.Equal(t, int32(2), value.(*changefeedStat).dispatcherCount.Load())
+			c.RemoveDispatcher(&replacement)
+			c.RemoveDispatcher(d2)
+			_, exists = c.changefeedMap.Load(cfID.ID())
+			require.False(t, exists)
+		})
+	}
+>>>>>>> 2755defa8 (dispatcher: prevent premature checkpoint advancement (#7031))
 }
 
 func TestGroupHeartbeatUsesEpochAndClamp(t *testing.T) {

@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pingcap/failpoint"
 	"github.com/pingcap/log"
 	"github.com/pingcap/ticdc/heartbeatpb"
 	"github.com/pingcap/ticdc/maintainer/operator"
@@ -750,6 +751,82 @@ func TestMaintainerCalCheckpointTsSkipsInvalidGlobalCheckpoint(t *testing.T) {
 
 	cancel()
 	wg.Wait()
+}
+
+func TestMaintainerHeartbeatWatermarkGenerationOrdering(t *testing.T) {
+	for _, mode := range []int64{common.DefaultMode, common.RedoMode} {
+		t.Run(common.StringMode(mode), func(t *testing.T) {
+			m, captureID := newMaintainerForRedoCheckpointCalculationTest(t)
+			m.initialized.Store(true)
+			nodeManager := appcontext.GetService[*watcher.NodeManager](watcher.NodeManagerName)
+			nodeManager.GetAliveNodes()[captureID] = &node.Info{ID: captureID}
+			spans := m.controller.getSpanController(mode)
+			operators := m.controller.getOperatorController(mode)
+			watermarks := m.checkpointTsByCapture
+			calculate := m.calculateNewCheckpointTs
+			if common.IsRedoMode(mode) {
+				watermarks = m.redoTsByCapture
+				calculate = m.calculateNewRedoCheckpointTs
+			}
+			id := common.NewDispatcherID()
+			replicaSet := replica.NewSpanReplication(m.changefeedID, id, 1, testutil.GetTableSpanByID(101), 100, mode, false)
+			spans.AddAbsentReplicaSet(replicaSet)
+			op := operator.NewAddDispatcherOperator(spans, replicaSet, captureID, heartbeatpb.OperatorType_O_Add, 1)
+			require.True(t, operators.AddOperator(op))
+			send := func(seq, checkpoint uint64, statuses ...*heartbeatpb.TableSpanStatus) {
+				watermark := &heartbeatpb.Watermark{Seq: seq, CheckpointTs: checkpoint, ResolvedTs: checkpoint}
+				req := &heartbeatpb.HeartBeatRequest{ChangefeedID: m.changefeedID.ToPB(), Statuses: statuses}
+				if common.IsRedoMode(mode) {
+					req.RedoWatermark = watermark
+				} else {
+					req.Watermark = watermark
+				}
+				m.onHeartbeatRequest(&messaging.TargetMessage{
+					From: captureID, Type: messaging.TypeHeartBeatRequest, Message: []messaging.IOTypeT{req},
+				})
+			}
+			check := func(seq, checkpoint, globalCheckpoint uint64) {
+				watermark, ok := watermarks.Get(captureID)
+				require.True(t, ok)
+				require.Equal(t, seq, watermark.Seq)
+				require.Equal(t, checkpoint, watermark.CheckpointTs)
+				global, ok := calculate()
+				require.True(t, ok)
+				require.Equal(t, globalCheckpoint, global.CheckpointTs)
+			}
+			send(1, 500)
+			check(1, 500, 100) // The pending add still constrains global progress.
+			require.False(t, op.IsFinished())
+			observed := false
+			const point = "github.com/pingcap/ticdc/maintainer/beforeHandleHeartbeatStatuses"
+			require.NoError(t, failpoint.EnableCall(point, func(req *heartbeatpb.HeartBeatRequest) {
+				if len(req.Statuses) == 0 {
+					return
+				}
+				observed = true
+				check(2, 100, 100)
+				require.False(t, op.IsFinished(), "the new watermark must be installed before Working finishes the operator")
+			}))
+			t.Cleanup(func() { require.NoError(t, failpoint.Disable(point)) })
+			send(2, 100, &heartbeatpb.TableSpanStatus{
+				ID: id.ToPB(), ComponentStatus: heartbeatpb.ComponentState_Working, CheckpointTs: 100, Mode: mode,
+			})
+			require.True(t, op.IsFinished())
+			require.Equal(t, heartbeatpb.ComponentState_Working, replicaSet.GetStatus().ComponentStatus)
+			operators.Execute() // Finish scheduling and release the operator's checkpoint constraint.
+			require.Zero(t, operators.OperatorSize())
+			check(2, 100, 100)
+			send(1, 500)
+			check(2, 100, 100)
+			send(2, 200)
+			check(2, 200, 200)
+			send(2, 100)
+			check(2, 200, 200)
+			if !observed {
+				t.Skip("requires failpoint instrumentation")
+			}
+		})
+	}
 }
 
 func TestMaintainerCheckpointUpdateNotification(t *testing.T) {

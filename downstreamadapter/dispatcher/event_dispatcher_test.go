@@ -161,7 +161,13 @@ func newTestSharedInfo(
 		0,
 		0,
 		routing.Router{},
+<<<<<<< HEAD
 		make(chan TableSpanStatusWithSeq, 128),
+=======
+		0,
+		0,
+		make(chan *heartbeatpb.TableSpanStatus, 128),
+>>>>>>> 2755defa8 (dispatcher: prevent premature checkpoint advancement (#7031))
 		128,
 		make(chan error, 1),
 	)
