@@ -34,6 +34,7 @@ import (
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/config"
 	"github.com/pingcap/ticdc/pkg/errors"
+	"github.com/pingcap/ticdc/pkg/metering"
 	"github.com/pingcap/ticdc/pkg/node"
 	"github.com/pingcap/ticdc/pkg/pdutil"
 	"github.com/pingcap/ticdc/pkg/routing"
@@ -360,8 +361,7 @@ func NewDispatcherManager(
 		blockStatusBufferSize,
 		make(chan error, 1),
 	)
-	if serverCfg := config.GetGlobalServerConfig(); serverCfg != nil &&
-		serverCfg.Metering != nil && serverCfg.Metering.Type != "" {
+	if serverCfg := config.GetGlobalServerConfig(); serverCfg != nil && metering.IsEnabled(serverCfg.Metering) {
 		var meteringSelectorFn func(*common.TableInfo) commonEvent.Selector
 		meteringSelectorFn, err = newMeteringColumnSelector(sinkType, manager.config)
 		if err != nil {

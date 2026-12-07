@@ -254,6 +254,10 @@ func TestReporterUploadFailuresAndExists(t *testing.T) {
 				require.ErrorContains(t, err, "injected upload failure")
 				require.Len(t, gotPaths, 3, "report must terminate after the configured retry budget")
 				require.True(t, reporter.HasUncertainUpload())
+				require.ErrorIs(t, reporter.Report(t.Context(), ts+60, []metering.Record{
+					{KeyspaceName: "tenant-a", ChangefeedName: "payments", EffectiveBytes: 1},
+				}), errors.ErrMeteringInvalidBatch)
+				require.True(t, reporter.HasUncertainUpload())
 				persisted, probeErr := reporter.ResolveUncertainUpload(t.Context())
 				require.NoError(t, probeErr)
 				require.Equal(t, tc.persistOnPutN > 0, persisted)

@@ -152,6 +152,9 @@ func (m *meteringCollector) OnHeartbeat(
 	if m.roundBlockedLocked(now) {
 		return meteringHeartbeatResult{}
 	}
+	if m.roundStartedAt.IsZero() {
+		m.roundStartedAt = now
+	}
 	if m.tryCompleteRoundLocked(activeNodes) {
 		return meteringHeartbeatResult{roundCompleted: true}
 	}

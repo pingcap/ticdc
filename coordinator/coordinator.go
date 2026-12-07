@@ -223,7 +223,7 @@ func (c *coordinator) Run(ctx context.Context) error {
 
 func createMeteringReporter() *metering.Reporter {
 	serverCfg := config.GetGlobalServerConfig()
-	if serverCfg == nil || serverCfg.Metering == nil || serverCfg.Metering.Type == "" {
+	if serverCfg == nil || !metering.IsEnabled(serverCfg.Metering) {
 		return nil
 	}
 	reporter, err := metering.NewReporter(serverCfg.Metering, serverCfg.ClusterID)

@@ -779,7 +779,7 @@ func (c *Controller) acceptMeteringStatus(
 	from node.ID,
 	status *heartbeatpb.MaintainerStatus,
 ) {
-	if c.metering == nil || c.version == 0 ||
+	if c.metering == nil || c.version <= 0 ||
 		status.MeteringEpoch != uint64(c.version) || status.MeteringSeq == 0 {
 		return
 	}

@@ -22,7 +22,6 @@ import (
 	"github.com/pingcap/ticdc/pkg/common"
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/config"
-	"github.com/pingcap/ticdc/pkg/errors"
 )
 
 // meteringSealer manages node-local traffic byte accumulation and monotonic
@@ -83,7 +82,7 @@ func newMeteringColumnSelector(
 	}
 	selectors, err := columnselector.New(cfConfig.SinkConfig, cfConfig.CaseSensitive)
 	if err != nil {
-		return nil, errors.Trace(err)
+		return nil, err
 	}
 	return func(tableInfo *common.TableInfo) commonEvent.Selector {
 		return selectors.GetForTableInfo(tableInfo)

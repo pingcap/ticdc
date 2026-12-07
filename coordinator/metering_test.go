@@ -470,12 +470,29 @@ func TestCoordinatorMeteringResolvesUncertainUpload(t *testing.T) {
 					}
 				case http.MethodPut:
 					body, err := io.ReadAll(r.Body)
-					require.NoError(t, err)
+					if err != nil {
+						t.Errorf("read upload: %v", err)
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
 					gz, err := gzip.NewReader(bytes.NewReader(body))
-					require.NoError(t, err)
+					if err != nil {
+						t.Errorf("gzip reader: %v", err)
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
 					var payload decodedMeteringFile
-					require.NoError(t, json.NewDecoder(gz).Decode(&payload))
-					require.NoError(t, gz.Close())
+					if err := json.NewDecoder(gz).Decode(&payload); err != nil {
+						t.Errorf("decode upload: %v", err)
+						_ = gz.Close()
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					if err := gz.Close(); err != nil {
+						t.Errorf("close gzip: %v", err)
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
 
 					if strings.Contains(r.URL.Path, t1Seg) {
 						t1PutCount++

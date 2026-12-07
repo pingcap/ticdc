@@ -64,6 +64,8 @@ type Reporter struct {
 	closed        bool
 }
 
+// uploadTracker records the storage object path passed to Upload. It relies on
+// pagination remaining disabled so each Report attempt targets at most one object.
 type uploadTracker struct {
 	storage.ObjectStorageProvider
 	lastUploadPath string
@@ -79,7 +81,7 @@ func (u *uploadTracker) Upload(ctx context.Context, path string, data io.Reader)
 // protect per-minute delta objects. The owner must call Close after all Report
 // calls return.
 func NewReporter(c *config.MeteringConfig, clusterID string) (*Reporter, error) {
-	if c == nil || c.Type == "" {
+	if !IsEnabled(c) {
 		return nil, errors.ErrInvalidServerOption.GenWithStack("metering: destination is required")
 	}
 	if err := ValidateConfig(c); err != nil {
@@ -110,6 +112,9 @@ func (r *Reporter) Report(ctx context.Context, timestamp int64, records []Record
 	defer r.mu.Unlock()
 	if r.closed {
 		return errors.ErrMeteringReporterClosed.GenWithStackByArgs()
+	}
+	if r.uncertainPath != "" {
+		return errors.ErrMeteringInvalidBatch.GenWithStackByArgs("previous uncertain upload must be resolved before reporting")
 	}
 	if len(records) == 0 {
 		return nil

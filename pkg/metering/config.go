@@ -15,7 +15,6 @@
 package metering
 
 import (
-	"fmt"
 	"net/url"
 	"strings"
 
@@ -24,10 +23,15 @@ import (
 	"github.com/pingcap/ticdc/pkg/errors"
 )
 
+// IsEnabled reports whether traffic metering is configured with a non-empty storage destination.
+func IsEnabled(c *config.MeteringConfig) bool {
+	return c != nil && c.Type != ""
+}
+
 // ValidateConfig performs local static validation of metering configuration
 // without creating directories or dialing external storage endpoints.
 func ValidateConfig(c *config.MeteringConfig) error {
-	if c == nil || c.Type == "" {
+	if !IsEnabled(c) {
 		return nil
 	}
 	if c.SharedPoolID != "" &&
@@ -44,10 +48,10 @@ func ValidateConfig(c *config.MeteringConfig) error {
 	switch c.Type {
 	case storage.ProviderTypeS3, storage.ProviderTypeOSS, storage.ProviderTypeCOS:
 		if strings.TrimSpace(c.Bucket) == "" {
-			return errors.ErrInvalidServerOption.GenWithStack(fmt.Sprintf("metering: bucket is required for %s storage", c.Type))
+			return errors.ErrInvalidServerOption.GenWithStack("metering: bucket is required for %s storage", c.Type)
 		}
 		if strings.TrimSpace(c.Region) == "" {
-			return errors.ErrInvalidServerOption.GenWithStack(fmt.Sprintf("metering: region is required for %s storage", c.Type))
+			return errors.ErrInvalidServerOption.GenWithStack("metering: region is required for %s storage", c.Type)
 		}
 	case storage.ProviderTypeAzure:
 		if strings.TrimSpace(c.Bucket) == "" {
@@ -61,7 +65,7 @@ func ValidateConfig(c *config.MeteringConfig) error {
 			return errors.ErrInvalidServerOption.GenWithStack("metering: localfs base-path is required for localfs storage")
 		}
 	default:
-		return errors.ErrInvalidServerOption.GenWithStack(fmt.Sprintf("metering: unsupported storage type %q", c.Type))
+		return errors.ErrInvalidServerOption.GenWithStack("metering: unsupported storage type %q", c.Type)
 	}
 	return nil
 }

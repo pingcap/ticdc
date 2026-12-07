@@ -340,10 +340,12 @@ func (d *BasicDispatcher) attachTrafficMeteringCallbacks(events []*commonEvent.D
 	}
 	addBytes := d.sharedInfo.addMeteredBytes
 	selectorFn := d.sharedInfo.meteringColumnSelector
+	var lastTableInfo *common.TableInfo
+	var selector commonEvent.Selector
 	for _, event := range events {
-		var selector commonEvent.Selector
-		if selectorFn != nil {
-			selector = selectorFn(event.TableInfo)
+		if selectorFn != nil && event.TableInfo != lastTableInfo {
+			lastTableInfo = event.TableInfo
+			selector = selectorFn(lastTableInfo)
 		}
 		bytes, err := measureDMLEventV1(event, selector)
 		if err != nil {

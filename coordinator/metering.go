@@ -137,6 +137,13 @@ func (m *meteringAccumulator) Commit(records []metering.Record) uint64 {
 	return remaining
 }
 
+// HasPending reports whether any unreported traffic delta remains buffered in memory.
+func (m *meteringAccumulator) HasPending() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.pending) > 0
+}
+
 // meteringReporter schedules per-minute delta uploads and shutdown flush for one coordinator term.
 type meteringReporter struct {
 	reporter         *metering.Reporter
@@ -244,8 +251,7 @@ func (r *meteringReporter) reportAt(ctx context.Context, reportTime time.Time) e
 }
 
 func (r *meteringReporter) FlushOnShutdown() {
-	records, _ := r.accumulator.Snapshot()
-	if len(records) == 0 && len(r.uncertainRecords) == 0 {
+	if !r.accumulator.HasPending() && len(r.uncertainRecords) == 0 {
 		return
 	}
 	flushTS := time.Now().Truncate(time.Minute).Add(time.Minute)

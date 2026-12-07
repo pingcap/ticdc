@@ -194,3 +194,28 @@ func TestMeteringCollectorOnAckClearsPartialRound(t *testing.T) {
 	require.Equal(t, uint64(7), seq)
 	require.Equal(t, uint64(300), bytes)
 }
+
+func TestMeteringCollectorConcurrentSetEpochDuringHeartbeat(t *testing.T) {
+	var mc meteringCollector
+	mc.SetInitialState(10, 0)
+
+	n1 := node.ID("node-1")
+	n2 := node.ID("node-2")
+	mc.MarkNodeSupported(n1)
+	mc.MarkNodeSupported(n2)
+
+	now := time.Now()
+	switched := false
+	res := mc.OnHeartbeat(n1, true, 10, 1, 100, func() []node.ID {
+		if !switched {
+			switched = true
+			mc.SetEpoch(11)
+		}
+		return []node.ID{n1, n2}
+	}, now)
+	require.False(t, res.roundCompleted)
+	require.Zero(t, res.stalledFor)
+	require.Empty(t, res.missingNodes)
+	require.Equal(t, uint64(11), res.cmdEpoch)
+	require.Equal(t, uint64(1), res.cmdSeq)
+}
