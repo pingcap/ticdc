@@ -951,6 +951,9 @@ func (m *Maintainer) onHeartbeatRequest(msg *messaging.TargetMessage) {
 	// Process operator status updates AFTER checkpointTsByCapture is updated
 	// This ensures when operators complete, checkpointTsByCapture already contains the complete heartbeat
 	// Works with calCheckpointTs constraint ordering to prevent checkpoint advancing past new dispatcher startTs
+	failpoint.Inject("beforeHandleHeartbeatStatuses", func() {
+		failpoint.Call("github.com/pingcap/ticdc/maintainer/beforeHandleHeartbeatStatuses", req)
+	})
 	if m.removing.Load() {
 		// Once RemoveMaintainer starts, we still need status updates for the close flow itself
 		// (for example DDL-trigger close operators reaching terminal states), but we must not run
