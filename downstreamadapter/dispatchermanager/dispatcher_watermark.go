@@ -22,23 +22,39 @@ import (
 // getStatusWatermark combines the periodic aggregate with progress bounds for
 // newly added/activated dispatchers. Both the generation and its bounds must be
 // read together before Working statuses can release scheduling constraints.
-// A nil result rejects a status whose generation was not allocated by this map.
 func getStatusWatermark[T dispatcher.Dispatcher](
-	cached *Watermark, dispatchers *DispatcherMap[T], requiredSeq uint64,
+	cached *Watermark, dispatchers *DispatcherMap[T],
 ) *heartbeatpb.Watermark {
 	if dispatchers == nil {
-		watermark := cached.Get()
-		if requiredSeq > watermark.Seq {
-			return nil
-		}
-		return watermark
+		return cached.Get()
 	}
 	dispatchers.watermarkMu.Lock()
 	defer dispatchers.watermarkMu.Unlock()
-	if requiredSeq > dispatchers.seq.Load() {
-		return nil
-	}
 	return dispatchers.mergePendingWatermark(cached.Get())
+}
+
+// initializeWatermark replaces the initial zero checkpoint before the first
+// registration. Once dispatchers have been registered, a zero cache must keep
+// constraining progress until a periodic scan refreshes it.
+// startTsList must contain the batch's actual start positions after recovery.
+func (d *DispatcherMap[T]) initializeWatermark(cached *Watermark, startTsList []int64) {
+	d.watermarkMu.Lock()
+	defer d.watermarkMu.Unlock()
+	if d.seq.Load() != 0 || cached.Get().CheckpointTs != 0 {
+		return
+	}
+	smallestStartTs := startTsList[0]
+	for _, startTs := range startTsList[1:] {
+		smallestStartTs = min(smallestStartTs, startTs)
+	}
+	cached.Set(&heartbeatpb.Watermark{
+		CheckpointTs: uint64(smallestStartTs),
+		ResolvedTs:   uint64(smallestStartTs),
+	})
+}
+
+func isProvisionalState(state heartbeatpb.ComponentState) bool {
+	return state == heartbeatpb.ComponentState_Preparing || state == heartbeatpb.ComponentState_MergeReady
 }
 
 // mergePendingWatermark returns an immutable snapshot and requires watermarkMu.

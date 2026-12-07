@@ -77,7 +77,7 @@ func TestFullHeartbeatWatermarkCoversWorkingDispatchers(t *testing.T) {
 			cached.Set(&heartbeatpb.Watermark{Seq: 1, CheckpointTs: 500, ResolvedTs: 500})
 			var joined dispatcher.Dispatcher
 			scans := 0
-			const point = "github.com/pingcap/ticdc/downstreamadapter/dispatchermanager/afterReadDispatcherMapSeq"
+			const point = "github.com/pingcap/ticdc/downstreamadapter/dispatchermanager/beforeDispatcherMapScan"
 			require.NoError(t, failpoint.EnableCall(point, func(observed any) {
 				if observed != targetMap {
 					return
