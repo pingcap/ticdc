@@ -512,7 +512,7 @@ func (s *schemaStore) RegisterTable(ctx context.Context, keyspaceMeta common.Key
 		var safePoint uint64
 		if kerneltype.IsClassic() {
 			// Zero reads PD's monotonic GC safepoint without advancing it.
-			safePoint, err = s.pdCli.UpdateGCSafePoint(ctx, 0)
+			safePoint, err = s.pdCli.UpdateGCSafePoint(ctx, 0) //nolint:staticcheck // Required for TiDB 8.5 compatibility.
 		} else {
 			state, gcErr := s.pdCli.GetGCStatesClient(keyspaceMeta.ID).GetGCState(ctx)
 			err = gcErr

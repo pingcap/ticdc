@@ -39,11 +39,11 @@ func TestPitrSnapshotCreateIsMetadataOnly(t *testing.T) {
 		{"repair_fk", model.ActionAddForeignKey, "/*from(br)*/ALTER TABLE a ADD CONSTRAINT f FOREIGN KEY(v) REFERENCES b(id)", "pitr_exp"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			job := *base
+			job := base.Clone()
 			job.Type = tc.kind
 			job.Query = tc.query
 			job.SchemaName = tc.schema
-			require.False(t, local.isRestoreSnapshotDDL(&job))
+			require.False(t, local.isRestoreSnapshotDDL(job))
 		})
 	}
 	path := t.TempDir()
@@ -90,8 +90,10 @@ func TestPitrTableModeDoesNotChangeReplication(t *testing.T) {
 	job.BinlogInfo.TableInfo = info
 	require.NoError(t, p.handleDDLJob(job))
 	for i, mode := range []model.TableMode{model.TableModeRestore, model.TableModeNormal} {
-		job := &model.Job{Type: model.ActionAlterTableMode, SchemaID: 100, TableID: 200,
-			BinlogInfo: &model.HistoryInfo{FinishedTS: uint64(300 + i), SchemaVersion: int64(3 + i), TableInfo: info.Clone()}}
+		job := &model.Job{
+			Type: model.ActionAlterTableMode, SchemaID: 100, TableID: 200,
+			BinlogInfo: &model.HistoryInfo{FinishedTS: uint64(300 + i), SchemaVersion: int64(3 + i), TableInfo: info.Clone()},
+		}
 		job.BinlogInfo.TableInfo.Mode = mode
 		require.True(t, shouldSkipDDL(job, p.tableMap))
 		require.NoError(t, p.handleDDLJob(job))

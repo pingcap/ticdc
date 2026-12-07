@@ -92,7 +92,7 @@ func (z *PersistedDDLEvent) DecodeMsg(dc *msgp.Reader) (err error) {
 				return
 			}
 			if cap(z.SchemaIDs) >= int(zb0002) {
-				z.SchemaIDs = z.SchemaIDs[:zb0002]
+				z.SchemaIDs = (z.SchemaIDs)[:zb0002]
 			} else {
 				z.SchemaIDs = make([]int64, zb0002)
 			}
@@ -111,7 +111,7 @@ func (z *PersistedDDLEvent) DecodeMsg(dc *msgp.Reader) (err error) {
 				return
 			}
 			if cap(z.SchemaNames) >= int(zb0003) {
-				z.SchemaNames = z.SchemaNames[:zb0003]
+				z.SchemaNames = (z.SchemaNames)[:zb0003]
 			} else {
 				z.SchemaNames = make([]string, zb0003)
 			}
@@ -130,7 +130,7 @@ func (z *PersistedDDLEvent) DecodeMsg(dc *msgp.Reader) (err error) {
 				return
 			}
 			if cap(z.ExtraSchemaIDs) >= int(zb0004) {
-				z.ExtraSchemaIDs = z.ExtraSchemaIDs[:zb0004]
+				z.ExtraSchemaIDs = (z.ExtraSchemaIDs)[:zb0004]
 			} else {
 				z.ExtraSchemaIDs = make([]int64, zb0004)
 			}
@@ -149,7 +149,7 @@ func (z *PersistedDDLEvent) DecodeMsg(dc *msgp.Reader) (err error) {
 				return
 			}
 			if cap(z.ExtraSchemaNames) >= int(zb0005) {
-				z.ExtraSchemaNames = z.ExtraSchemaNames[:zb0005]
+				z.ExtraSchemaNames = (z.ExtraSchemaNames)[:zb0005]
 			} else {
 				z.ExtraSchemaNames = make([]string, zb0005)
 			}
@@ -168,7 +168,7 @@ func (z *PersistedDDLEvent) DecodeMsg(dc *msgp.Reader) (err error) {
 				return
 			}
 			if cap(z.ExtraTableNames) >= int(zb0006) {
-				z.ExtraTableNames = z.ExtraTableNames[:zb0006]
+				z.ExtraTableNames = (z.ExtraTableNames)[:zb0006]
 			} else {
 				z.ExtraTableNames = make([]string, zb0006)
 			}
@@ -187,7 +187,7 @@ func (z *PersistedDDLEvent) DecodeMsg(dc *msgp.Reader) (err error) {
 				return
 			}
 			if cap(z.PrevPartitions) >= int(zb0007) {
-				z.PrevPartitions = z.PrevPartitions[:zb0007]
+				z.PrevPartitions = (z.PrevPartitions)[:zb0007]
 			} else {
 				z.PrevPartitions = make([]int64, zb0007)
 			}
@@ -206,7 +206,7 @@ func (z *PersistedDDLEvent) DecodeMsg(dc *msgp.Reader) (err error) {
 				return
 			}
 			if cap(z.ReferTablePartitionIDs) >= int(zb0008) {
-				z.ReferTablePartitionIDs = z.ReferTablePartitionIDs[:zb0008]
+				z.ReferTablePartitionIDs = (z.ReferTablePartitionIDs)[:zb0008]
 			} else {
 				z.ReferTablePartitionIDs = make([]int64, zb0008)
 			}
@@ -237,7 +237,7 @@ func (z *PersistedDDLEvent) DecodeMsg(dc *msgp.Reader) (err error) {
 				return
 			}
 			if cap(z.OriginalQueries) >= int(zb0009) {
-				z.OriginalQueries = z.OriginalQueries[:zb0009]
+				z.OriginalQueries = (z.OriginalQueries)[:zb0009]
 			} else {
 				z.OriginalQueries = make([]string, zb0009)
 			}
@@ -286,7 +286,7 @@ func (z *PersistedDDLEvent) DecodeMsg(dc *msgp.Reader) (err error) {
 				return
 			}
 			if cap(z.MultipleTableInfosValue) >= int(zb0010) {
-				z.MultipleTableInfosValue = z.MultipleTableInfosValue[:zb0010]
+				z.MultipleTableInfosValue = (z.MultipleTableInfosValue)[:zb0010]
 			} else {
 				z.MultipleTableInfosValue = make([][]byte, zb0010)
 			}
@@ -317,7 +317,7 @@ func (z *PersistedDDLEvent) DecodeMsg(dc *msgp.Reader) (err error) {
 				return
 			}
 			if cap(z.IndexIDs) >= int(zb0011) {
-				z.IndexIDs = z.IndexIDs[:zb0011]
+				z.IndexIDs = (z.IndexIDs)[:zb0011]
 			} else {
 				z.IndexIDs = make([]int64, zb0011)
 			}
@@ -348,7 +348,7 @@ func (z *PersistedDDLEvent) DecodeMsg(dc *msgp.Reader) (err error) {
 				return
 			}
 			if cap(z.Catalog) >= int(zb0012) {
-				z.Catalog = z.Catalog[:zb0012]
+				z.Catalog = (z.Catalog)[:zb0012]
 			} else {
 				z.Catalog = make([]SchemaCatalog, zb0012)
 			}
@@ -367,7 +367,7 @@ func (z *PersistedDDLEvent) DecodeMsg(dc *msgp.Reader) (err error) {
 				return
 			}
 			if cap(z.CatalogBefore) >= int(zb0013) {
-				z.CatalogBefore = z.CatalogBefore[:zb0013]
+				z.CatalogBefore = (z.CatalogBefore)[:zb0013]
 			} else {
 				z.CatalogBefore = make([]SchemaCatalog, zb0013)
 			}
@@ -386,7 +386,7 @@ func (z *PersistedDDLEvent) DecodeMsg(dc *msgp.Reader) (err error) {
 				return
 			}
 			if cap(z.CatalogDroppedSchemas) >= int(zb0014) {
-				z.CatalogDroppedSchemas = z.CatalogDroppedSchemas[:zb0014]
+				z.CatalogDroppedSchemas = (z.CatalogDroppedSchemas)[:zb0014]
 			} else {
 				z.CatalogDroppedSchemas = make([]int64, zb0014)
 			}
@@ -1125,7 +1125,7 @@ func (z *PersistedDDLEvent) UnmarshalMsg(bts []byte) (o []byte, err error) {
 				return
 			}
 			if cap(z.SchemaIDs) >= int(zb0002) {
-				z.SchemaIDs = z.SchemaIDs[:zb0002]
+				z.SchemaIDs = (z.SchemaIDs)[:zb0002]
 			} else {
 				z.SchemaIDs = make([]int64, zb0002)
 			}
@@ -1144,7 +1144,7 @@ func (z *PersistedDDLEvent) UnmarshalMsg(bts []byte) (o []byte, err error) {
 				return
 			}
 			if cap(z.SchemaNames) >= int(zb0003) {
-				z.SchemaNames = z.SchemaNames[:zb0003]
+				z.SchemaNames = (z.SchemaNames)[:zb0003]
 			} else {
 				z.SchemaNames = make([]string, zb0003)
 			}
@@ -1163,7 +1163,7 @@ func (z *PersistedDDLEvent) UnmarshalMsg(bts []byte) (o []byte, err error) {
 				return
 			}
 			if cap(z.ExtraSchemaIDs) >= int(zb0004) {
-				z.ExtraSchemaIDs = z.ExtraSchemaIDs[:zb0004]
+				z.ExtraSchemaIDs = (z.ExtraSchemaIDs)[:zb0004]
 			} else {
 				z.ExtraSchemaIDs = make([]int64, zb0004)
 			}
@@ -1182,7 +1182,7 @@ func (z *PersistedDDLEvent) UnmarshalMsg(bts []byte) (o []byte, err error) {
 				return
 			}
 			if cap(z.ExtraSchemaNames) >= int(zb0005) {
-				z.ExtraSchemaNames = z.ExtraSchemaNames[:zb0005]
+				z.ExtraSchemaNames = (z.ExtraSchemaNames)[:zb0005]
 			} else {
 				z.ExtraSchemaNames = make([]string, zb0005)
 			}
@@ -1201,7 +1201,7 @@ func (z *PersistedDDLEvent) UnmarshalMsg(bts []byte) (o []byte, err error) {
 				return
 			}
 			if cap(z.ExtraTableNames) >= int(zb0006) {
-				z.ExtraTableNames = z.ExtraTableNames[:zb0006]
+				z.ExtraTableNames = (z.ExtraTableNames)[:zb0006]
 			} else {
 				z.ExtraTableNames = make([]string, zb0006)
 			}
@@ -1220,7 +1220,7 @@ func (z *PersistedDDLEvent) UnmarshalMsg(bts []byte) (o []byte, err error) {
 				return
 			}
 			if cap(z.PrevPartitions) >= int(zb0007) {
-				z.PrevPartitions = z.PrevPartitions[:zb0007]
+				z.PrevPartitions = (z.PrevPartitions)[:zb0007]
 			} else {
 				z.PrevPartitions = make([]int64, zb0007)
 			}
@@ -1239,7 +1239,7 @@ func (z *PersistedDDLEvent) UnmarshalMsg(bts []byte) (o []byte, err error) {
 				return
 			}
 			if cap(z.ReferTablePartitionIDs) >= int(zb0008) {
-				z.ReferTablePartitionIDs = z.ReferTablePartitionIDs[:zb0008]
+				z.ReferTablePartitionIDs = (z.ReferTablePartitionIDs)[:zb0008]
 			} else {
 				z.ReferTablePartitionIDs = make([]int64, zb0008)
 			}
@@ -1270,7 +1270,7 @@ func (z *PersistedDDLEvent) UnmarshalMsg(bts []byte) (o []byte, err error) {
 				return
 			}
 			if cap(z.OriginalQueries) >= int(zb0009) {
-				z.OriginalQueries = z.OriginalQueries[:zb0009]
+				z.OriginalQueries = (z.OriginalQueries)[:zb0009]
 			} else {
 				z.OriginalQueries = make([]string, zb0009)
 			}
@@ -1319,7 +1319,7 @@ func (z *PersistedDDLEvent) UnmarshalMsg(bts []byte) (o []byte, err error) {
 				return
 			}
 			if cap(z.MultipleTableInfosValue) >= int(zb0010) {
-				z.MultipleTableInfosValue = z.MultipleTableInfosValue[:zb0010]
+				z.MultipleTableInfosValue = (z.MultipleTableInfosValue)[:zb0010]
 			} else {
 				z.MultipleTableInfosValue = make([][]byte, zb0010)
 			}
@@ -1350,7 +1350,7 @@ func (z *PersistedDDLEvent) UnmarshalMsg(bts []byte) (o []byte, err error) {
 				return
 			}
 			if cap(z.IndexIDs) >= int(zb0011) {
-				z.IndexIDs = z.IndexIDs[:zb0011]
+				z.IndexIDs = (z.IndexIDs)[:zb0011]
 			} else {
 				z.IndexIDs = make([]int64, zb0011)
 			}
@@ -1381,7 +1381,7 @@ func (z *PersistedDDLEvent) UnmarshalMsg(bts []byte) (o []byte, err error) {
 				return
 			}
 			if cap(z.Catalog) >= int(zb0012) {
-				z.Catalog = z.Catalog[:zb0012]
+				z.Catalog = (z.Catalog)[:zb0012]
 			} else {
 				z.Catalog = make([]SchemaCatalog, zb0012)
 			}
@@ -1400,7 +1400,7 @@ func (z *PersistedDDLEvent) UnmarshalMsg(bts []byte) (o []byte, err error) {
 				return
 			}
 			if cap(z.CatalogBefore) >= int(zb0013) {
-				z.CatalogBefore = z.CatalogBefore[:zb0013]
+				z.CatalogBefore = (z.CatalogBefore)[:zb0013]
 			} else {
 				z.CatalogBefore = make([]SchemaCatalog, zb0013)
 			}
@@ -1419,7 +1419,7 @@ func (z *PersistedDDLEvent) UnmarshalMsg(bts []byte) (o []byte, err error) {
 				return
 			}
 			if cap(z.CatalogDroppedSchemas) >= int(zb0014) {
-				z.CatalogDroppedSchemas = z.CatalogDroppedSchemas[:zb0014]
+				z.CatalogDroppedSchemas = (z.CatalogDroppedSchemas)[:zb0014]
 			} else {
 				z.CatalogDroppedSchemas = make([]int64, zb0014)
 			}
@@ -1456,11 +1456,11 @@ func (z *PersistedDDLEvent) UnmarshalMsg(bts []byte) (o []byte, err error) {
 
 // Msgsize returns an upper bound estimate of the number of bytes occupied by the serialized message
 func (z *PersistedDDLEvent) Msgsize() (s int) {
-	s = 3 + 3 + msgp.Int64Size + 5 + msgp.ByteSize + 10 + msgp.Int64Size + 9 + msgp.Int64Size + 12 + msgp.StringPrefixSize + len(z.SchemaName) + 11 + msgp.StringPrefixSize + len(z.TableName) + 16 + msgp.Int64Size + 15 + msgp.Int64Size + 18 + msgp.StringPrefixSize + len(z.ExtraSchemaName) + 17 + msgp.StringPrefixSize + len(z.ExtraTableName) + 11 + msgp.ArrayHeaderSize + (len(z.SchemaIDs) * msgp.Int64Size) + 13 + msgp.ArrayHeaderSize
+	s = 3 + 3 + msgp.Int64Size + 5 + msgp.ByteSize + 10 + msgp.Int64Size + 9 + msgp.Int64Size + 12 + msgp.StringPrefixSize + len(z.SchemaName) + 11 + msgp.StringPrefixSize + len(z.TableName) + 16 + msgp.Int64Size + 15 + msgp.Int64Size + 18 + msgp.StringPrefixSize + len(z.ExtraSchemaName) + 17 + msgp.StringPrefixSize + len(z.ExtraTableName) + 11 + msgp.ArrayHeaderSize + (len(z.SchemaIDs) * (msgp.Int64Size)) + 13 + msgp.ArrayHeaderSize
 	for za0002 := range z.SchemaNames {
 		s += msgp.StringPrefixSize + len(z.SchemaNames[za0002])
 	}
-	s += 17 + msgp.ArrayHeaderSize + (len(z.ExtraSchemaIDs) * msgp.Int64Size) + 19 + msgp.ArrayHeaderSize
+	s += 17 + msgp.ArrayHeaderSize + (len(z.ExtraSchemaIDs) * (msgp.Int64Size)) + 19 + msgp.ArrayHeaderSize
 	for za0004 := range z.ExtraSchemaNames {
 		s += msgp.StringPrefixSize + len(z.ExtraSchemaNames[za0004])
 	}
@@ -1468,7 +1468,7 @@ func (z *PersistedDDLEvent) Msgsize() (s int) {
 	for za0005 := range z.ExtraTableNames {
 		s += msgp.StringPrefixSize + len(z.ExtraTableNames[za0005])
 	}
-	s += 16 + msgp.ArrayHeaderSize + (len(z.PrevPartitions) * msgp.Int64Size) + 23 + msgp.ArrayHeaderSize + (len(z.ReferTablePartitionIDs) * msgp.Int64Size) + 6 + msgp.StringPrefixSize + len(z.Query) + 15 + msgp.StringPrefixSize + len(z.OriginalQuery) + 17 + msgp.ArrayHeaderSize
+	s += 16 + msgp.ArrayHeaderSize + (len(z.PrevPartitions) * (msgp.Int64Size)) + 23 + msgp.ArrayHeaderSize + (len(z.ReferTablePartitionIDs) * (msgp.Int64Size)) + 6 + msgp.StringPrefixSize + len(z.Query) + 15 + msgp.StringPrefixSize + len(z.OriginalQuery) + 17 + msgp.ArrayHeaderSize
 	for za0008 := range z.OriginalQueries {
 		s += msgp.StringPrefixSize + len(z.OriginalQueries[za0008])
 	}
@@ -1476,7 +1476,7 @@ func (z *PersistedDDLEvent) Msgsize() (s int) {
 	for za0009 := range z.MultipleTableInfosValue {
 		s += msgp.BytesPrefixSize + len(z.MultipleTableInfosValue[za0009])
 	}
-	s += 9 + msgp.StringPrefixSize + len(z.BDRRole) + 17 + msgp.Uint64Size + 10 + msgp.ArrayHeaderSize + (len(z.IndexIDs) * msgp.Int64Size) + 22 + msgp.BoolSize + 27 + msgp.BoolSize + 8 + msgp.ArrayHeaderSize
+	s += 9 + msgp.StringPrefixSize + len(z.BDRRole) + 17 + msgp.Uint64Size + 10 + msgp.ArrayHeaderSize + (len(z.IndexIDs) * (msgp.Int64Size)) + 22 + msgp.BoolSize + 27 + msgp.BoolSize + 8 + msgp.ArrayHeaderSize
 	for za0011 := range z.Catalog {
 		s += z.Catalog[za0011].Msgsize()
 	}
@@ -1484,7 +1484,7 @@ func (z *PersistedDDLEvent) Msgsize() (s int) {
 	for za0012 := range z.CatalogBefore {
 		s += z.CatalogBefore[za0012].Msgsize()
 	}
-	s += 24 + msgp.ArrayHeaderSize + (len(z.CatalogDroppedSchemas) * msgp.Int64Size) + 18 + msgp.BoolSize + 21 + msgp.BoolSize
+	s += 24 + msgp.ArrayHeaderSize + (len(z.CatalogDroppedSchemas) * (msgp.Int64Size)) + 18 + msgp.BoolSize + 21 + msgp.BoolSize
 	return
 }
 
@@ -1679,7 +1679,7 @@ func (z *SchemaCatalog) DecodeMsg(dc *msgp.Reader) (err error) {
 				return
 			}
 			if cap(z.TableValues) >= int(zb0002) {
-				z.TableValues = z.TableValues[:zb0002]
+				z.TableValues = (z.TableValues)[:zb0002]
 			} else {
 				z.TableValues = make([][]byte, zb0002)
 			}
@@ -1698,7 +1698,7 @@ func (z *SchemaCatalog) DecodeMsg(dc *msgp.Reader) (err error) {
 				return
 			}
 			if cap(z.NewTableIDs) >= int(zb0003) {
-				z.NewTableIDs = z.NewTableIDs[:zb0003]
+				z.NewTableIDs = (z.NewTableIDs)[:zb0003]
 			} else {
 				z.NewTableIDs = make([]int64, zb0003)
 			}
@@ -1843,7 +1843,7 @@ func (z *SchemaCatalog) UnmarshalMsg(bts []byte) (o []byte, err error) {
 				return
 			}
 			if cap(z.TableValues) >= int(zb0002) {
-				z.TableValues = z.TableValues[:zb0002]
+				z.TableValues = (z.TableValues)[:zb0002]
 			} else {
 				z.TableValues = make([][]byte, zb0002)
 			}
@@ -1862,7 +1862,7 @@ func (z *SchemaCatalog) UnmarshalMsg(bts []byte) (o []byte, err error) {
 				return
 			}
 			if cap(z.NewTableIDs) >= int(zb0003) {
-				z.NewTableIDs = z.NewTableIDs[:zb0003]
+				z.NewTableIDs = (z.NewTableIDs)[:zb0003]
 			} else {
 				z.NewTableIDs = make([]int64, zb0003)
 			}
@@ -1891,7 +1891,7 @@ func (z *SchemaCatalog) Msgsize() (s int) {
 	for za0001 := range z.TableValues {
 		s += msgp.BytesPrefixSize + len(z.TableValues[za0001])
 	}
-	s += 14 + msgp.ArrayHeaderSize + (len(z.NewTableIDs) * msgp.Int64Size)
+	s += 14 + msgp.ArrayHeaderSize + (len(z.NewTableIDs) * (msgp.Int64Size))
 	return
 }
 

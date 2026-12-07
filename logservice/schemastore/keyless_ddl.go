@@ -54,9 +54,9 @@ func (p *persistentStorage) enrichKeylessRepairDDL(event *PersistedDDLEvent) {
 	history := slices.Clone(p.tablesDDLHistory[id])
 	snap := p.db.NewSnapshot()
 	p.mu.RUnlock()
-	defer snap.Close()
-	for i := len(history) - 1; i >= 0; i-- {
-		previous := readPersistedDDLEventWithEncryption(snap, history[i], p.encryptionManager, p.keyspaceID)
+	defer func() { _ = snap.Close() }()
+	for _, ts := range slices.Backward(history) {
+		previous := readPersistedDDLEventWithEncryption(snap, ts, p.encryptionManager, p.keyspaceID)
 		if previous.TableLostReplicationKey || previous.isKeylessRepairDDL() {
 			event.ExtraTableInfo = previous.ExtraTableInfo
 			return

@@ -129,5 +129,5 @@ func (m *MockPDClient) UpdateGCSafePoint(ctx context.Context, safePoint uint64) 
 	if m.UpdateGCSafePointFunc != nil {
 		return m.UpdateGCSafePointFunc(ctx, safePoint)
 	}
-	return m.Client.UpdateGCSafePoint(ctx, safePoint)
+	return m.Client.UpdateGCSafePoint(ctx, safePoint) //nolint:staticcheck // Required for TiDB 8.5 compatibility.
 }

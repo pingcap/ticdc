@@ -18,6 +18,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"maps"
 	"slices"
 	"time"
 
@@ -46,7 +47,7 @@ func (p *persistentStorage) reloadCatalogWithAdmission(
 	if slices.Contains(p.tableTriggerDDLHistory, ts) {
 		snap := p.db.NewSnapshot()
 		p.mu.RUnlock()
-		defer snap.Close()
+		defer func() { _ = snap.Close() }()
 		raw := readPersistedDDLEventWithEncryption(snap, ts, p.encryptionManager, p.keyspaceID)
 		if model.ActionType(raw.Type) != model.ActionRefreshMeta {
 			return nil, errors.ErrChangefeedUnretryable.GenWithStack("catalog refresh collides with DDL at %d", ts)
@@ -143,7 +144,8 @@ func (p *persistentStorage) reloadCatalogWithAdmission(
 	}
 	failpoint.Inject("pauseAfterPersistingCatalog", func(milliseconds failpoint.Value) {
 		log.Info("catalog refresh paused after persistence", zap.Uint64("commitTs", ts))
-		time.Sleep(time.Duration(milliseconds.(int)) * time.Millisecond)
+		delayMillis := milliseconds.(int)
+		time.Sleep(time.Duration(delayMillis) * time.Millisecond)
 	})
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -173,9 +175,7 @@ func (p *persistentStorage) reloadCatalogWithAdmission(
 				delete(p.catalogFingerprints, info.ID)
 			}
 		}
-		for id, fingerprint := range fingerprints {
-			p.catalogFingerprints[id] = fingerprint
-		}
+		maps.Copy(p.catalogFingerprints, fingerprints)
 	}
 	return raw, nil
 }
@@ -423,7 +423,7 @@ func (p *persistentStorage) isCatalogAdmissionAt(tableID int64, ts uint64) bool 
 	}
 	snap := p.db.NewSnapshot()
 	p.mu.RUnlock()
-	defer snap.Close()
+	defer func() { _ = snap.Close() }()
 	raw := readPersistedDDLEventWithEncryption(snap, ts, p.encryptionManager, p.keyspaceID)
 	return model.ActionType(raw.Type) == model.ActionRefreshMeta && raw.CatalogAdmission
 }
