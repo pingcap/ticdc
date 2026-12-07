@@ -121,6 +121,40 @@ func TestPitrCatalogPointReadsAndCoveredRefresh(t *testing.T) {
 	require.NotNil(t, afterDDL)
 }
 
+func TestIgnoredControlDDLDoesNotBlockHistoricalRecovery(t *testing.T) {
+	p := newPersistentStorageForTest(t.TempDir(), nil)
+	defer p.close()
+	local := &keyspaceSchemaStore{ctx: context.Background(), pdClock: pdutil.NewClock4Test(), dataStorage: p, unsortedCache: newDDLCache()}
+	local.resolvedTs.Store(90)
+	local.pendingResolvedTs.Store(160)
+	for i, kind := range []model.ActionType{
+		model.ActionCreateResourceGroup, model.ActionAlterResourceGroup, model.ActionDropResourceGroup,
+		model.ActionCreateSequence, model.ActionAlterSequence, model.ActionDropSequence,
+		model.ActionCreatePlacementPolicy, model.ActionAlterPlacementPolicy, model.ActionDropPlacementPolicy,
+		model.ActionAlterTableMode, model.ActionType(255),
+	} {
+		// Resource-group IDs occupy SchemaID but are not database IDs. A nil
+		// KV store ensures ignored DDLs never attempt historical catalog reads.
+		ts := uint64(100 + i)
+		local.unsortedCache.addDDLEvent(DDLJobWithCommitTs{
+			Job: &model.Job{
+				Type: kind, SchemaID: 1,
+				BinlogInfo: &model.HistoryInfo{FinishedTS: ts, SchemaVersion: int64(i + 1)},
+			},
+			CommitTs: ts,
+		})
+	}
+	create := buildCreateSchemaJobForTest(100, "after_control_ddl", 150)
+	create.BinlogInfo.SchemaVersion = 12
+	local.unsortedCache.addDDLEvent(DDLJobWithCommitTs{Job: create, CommitTs: 150})
+	local.tryUpdateResolvedTs()
+	require.Equal(t, uint64(160), local.resolvedTs.Load())
+	require.Equal(t, uint64(150), local.finishedDDLTs)
+	require.Empty(t, local.schemaErrors)
+	require.Contains(t, p.databaseMap, int64(100))
+	require.Equal(t, []uint64{150}, p.tableTriggerDDLHistory)
+}
+
 func TestPitrRefreshFailureReportsWithoutRegistry(t *testing.T) {
 	p := newPersistentStorageForTest(t.TempDir(), nil)
 	defer p.close()

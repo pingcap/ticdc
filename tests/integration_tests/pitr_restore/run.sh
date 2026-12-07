@@ -66,6 +66,10 @@ function normal_arrived() {
 function main() {
 	rm -rf "$WORK_DIR"
 	mkdir -p "$WORK_DIR"
+	# Shared CI bundles may contain CDC without its newly added BR dependency.
+	if ! command -v br >/dev/null 2>&1; then
+		make -C "$CUR/../../.." br
+	fi
 	command -v br
 	start_tidb_cluster --workdir "$WORK_DIR" --tikv-config "$CUR/conf/tikv.toml"
 

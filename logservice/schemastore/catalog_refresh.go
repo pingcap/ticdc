@@ -369,7 +369,9 @@ func buildDDLEventForCatalog(raw *PersistedDDLEvent, f filter.Filter, tableID in
 // It cannot replace the earlier restore signal or invent a new start boundary.
 func (s *keyspaceSchemaStore) recoverMissingDDLMetadata(job *model.Job) error {
 	if job.Type == model.ActionCreateSchema || job.Type == model.ActionRefreshMeta ||
-		job.Type == model.ActionAlterTableMode || job.SchemaID <= 0 {
+		job.SchemaID <= 0 || allDDLHandlers[job.Type] == nil {
+		// Ignored control DDLs can reuse SchemaID for a resource group or
+		// another object. Only handled catalog DDLs need historical repair.
 		return nil
 	}
 	p := s.dataStorage
