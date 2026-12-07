@@ -15,7 +15,6 @@ package dispatchermanager
 
 import (
 	"context"
-	"math"
 	"time"
 
 	"github.com/pingcap/failpoint"
@@ -183,19 +182,7 @@ func (e *DispatcherManager) newRedoDispatchers(infos map[common.DispatcherID]dis
 		return nil
 	}
 
-	if e.latestRedoWatermark.Get().CheckpointTs == 0 {
-		// If the checkpointTs is 0, means there is no dispatchers before. So we need to init it with the smallest startTs of these dispatchers
-		smallestStartTs := int64(math.MaxInt64)
-		for _, startTs := range startTsList {
-			if startTs < smallestStartTs {
-				smallestStartTs = startTs
-			}
-		}
-		e.latestRedoWatermark.Set(&heartbeatpb.Watermark{
-			CheckpointTs: uint64(smallestStartTs),
-			ResolvedTs:   uint64(smallestStartTs),
-		})
-	}
+	e.redoDispatcherMap.initializeWatermark(&e.latestRedoWatermark, startTsList)
 
 	for idx, id := range dispatcherIds {
 		rd := dispatcher.NewRedoDispatcher(

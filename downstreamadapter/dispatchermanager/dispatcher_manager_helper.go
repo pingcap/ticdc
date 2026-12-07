@@ -31,8 +31,7 @@ import (
 func getDispatcherStatus(id common.DispatcherID, dispatcherItem dispatcher.Dispatcher, needCompleteStatus bool) (*heartbeatpb.TableSpanStatus, *cleanMap, *heartbeatpb.Watermark) {
 	heartBeatInfo := &dispatcher.HeartBeatInfo{}
 	dispatcherItem.GetHeartBeatInfo(heartBeatInfo)
-	provisional := heartBeatInfo.ComponentStatus == heartbeatpb.ComponentState_Preparing ||
-		heartBeatInfo.ComponentStatus == heartbeatpb.ComponentState_MergeReady
+	provisional := isProvisionalState(heartBeatInfo.ComponentStatus)
 	// If the dispatcher is in removing state, we need to check if it's closed successfully.
 	// If it's closed successfully, we could clean it up.
 	// TODO: we need to consider how to deal with the checkpointTs of the removed dispatcher if the message will be discarded.
@@ -116,7 +115,7 @@ func prepareMergeDispatcher[T dispatcher.Dispatcher](changefeedID common.ChangeF
 	dispatcherIDs []common.DispatcherID,
 	dispatcherMap *DispatcherMap[T],
 	mergedDispatcherID common.DispatcherID,
-	statusesChan chan dispatcher.TableSpanStatusWithSeq,
+	statusesChan chan *heartbeatpb.TableSpanStatus,
 ) bool {
 	if len(dispatcherIDs) < 2 {
 		log.Error("merge dispatcher failed, invalid dispatcherIDs",
@@ -127,14 +126,11 @@ func prepareMergeDispatcher[T dispatcher.Dispatcher](changefeedID common.ChangeF
 	if dispatcherItem, ok := dispatcherMap.Get(mergedDispatcherID); ok {
 		// if the status is working, means the mergeDispatcher is outdated, return the latest status info
 		if dispatcherItem.GetComponentStatus() == heartbeatpb.ComponentState_Working {
-			statusesChan <- dispatcher.TableSpanStatusWithSeq{
-				TableSpanStatus: &heartbeatpb.TableSpanStatus{
-					ID:              mergedDispatcherID.ToPB(),
-					CheckpointTs:    dispatcherItem.GetCheckpointTs(),
-					ComponentStatus: heartbeatpb.ComponentState_Working,
-					Mode:            dispatcherItem.GetMode(),
-				},
-				Seq: dispatcherMap.GetSeq(),
+			statusesChan <- &heartbeatpb.TableSpanStatus{
+				ID:              mergedDispatcherID.ToPB(),
+				CheckpointTs:    dispatcherItem.GetCheckpointTs(),
+				ComponentStatus: heartbeatpb.ComponentState_Working,
+				Mode:            dispatcherItem.GetMode(),
 			}
 		}
 		// otherwise, merge is in process, just return.
@@ -281,14 +277,11 @@ func removeDispatcher[T dispatcher.Dispatcher](e *DispatcherManager,
 			zap.Stringer("changefeedID", changefeedID),
 			zap.Stringer("dispatcherID", id))
 	} else {
-		statusesChan <- dispatcher.TableSpanStatusWithSeq{
-			TableSpanStatus: &heartbeatpb.TableSpanStatus{
-				ID:              id.ToPB(),
-				ComponentStatus: heartbeatpb.ComponentState_Stopped,
-				// If the dispatcherItem is not existed, we use sinkType to check
-				Mode: common.GetModeBySinkType(sinkType),
-			},
-			Seq: dispatcherMap.GetSeq(),
+		statusesChan <- &heartbeatpb.TableSpanStatus{
+			ID:              id.ToPB(),
+			ComponentStatus: heartbeatpb.ComponentState_Stopped,
+			// If the dispatcherItem is not existed, we use sinkType to check
+			Mode: common.GetModeBySinkType(sinkType),
 		}
 	}
 }

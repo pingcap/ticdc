@@ -68,7 +68,6 @@ type Dispatcher interface {
 	GetSchemaID() int64
 	HandleDispatcherStatus(*heartbeatpb.DispatcherStatus) (await bool)
 	HandleError(err error)
-	SetSeq(seq uint64)
 	SetStartTs(startTs uint64)
 	SetCurrentPDTs(currentPDTs uint64)
 	SetSkipSyncpointAtStartTs(skipSyncpointAtStartTs bool)
@@ -228,7 +227,6 @@ type BasicDispatcher struct {
 	// In this corner case, `tableProgress` might be empty, which could lead to the dispatcher being removed prematurely.
 	duringHandleEvents atomic.Bool
 
-	seq  uint64
 	mode int64
 
 	BootstrapState bootstrapState
@@ -552,14 +550,11 @@ func (d *BasicDispatcher) updateDispatcherStatusToWorking() {
 	addToStatusDynamicStream(d)
 	// set the dispatcher to working status
 	d.componentStatus.Set(heartbeatpb.ComponentState_Working)
-	d.sharedInfo.statusesChan <- TableSpanStatusWithSeq{
-		TableSpanStatus: &heartbeatpb.TableSpanStatus{
-			ID:              d.id.ToPB(),
-			ComponentStatus: heartbeatpb.ComponentState_Working,
-			CheckpointTs:    d.GetCheckpointTs(),
-			Mode:            d.GetMode(),
-		},
-		Seq: d.seq,
+	d.sharedInfo.statusesChan <- &heartbeatpb.TableSpanStatus{
+		ID:              d.id.ToPB(),
+		ComponentStatus: heartbeatpb.ComponentState_Working,
+		CheckpointTs:    d.GetCheckpointTs(),
+		Mode:            d.GetMode(),
 	}
 }
 

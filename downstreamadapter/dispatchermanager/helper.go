@@ -79,45 +79,40 @@ func (d *DispatcherMap[T]) Delete(id common.DispatcherID) {
 	d.m.Delete(id)
 }
 
-func (d *DispatcherMap[T]) Set(id common.DispatcherID, dispatcher T) uint64 {
+func (d *DispatcherMap[T]) Set(id common.DispatcherID, dispatcher T) {
 	d.watermarkMu.Lock()
 	defer d.watermarkMu.Unlock()
 	d.m.Store(id, dispatcher)
-	return d.recordDispatcher(dispatcher)
+	d.recordDispatcher(dispatcher)
 }
 
 // Activate records an existing merge target's final progress without storing it
 // again. The caller serializes activation against removal with writePathMu.
-func (d *DispatcherMap[T]) Activate(dispatcher dispatcher.Dispatcher) uint64 {
+func (d *DispatcherMap[T]) Activate(dispatcher dispatcher.Dispatcher) {
 	d.watermarkMu.Lock()
 	defer d.watermarkMu.Unlock()
-	return d.recordDispatcher(dispatcher)
+	d.recordDispatcher(dispatcher)
 }
 
 // recordDispatcher must be called with watermarkMu held, before event delivery.
-func (d *DispatcherMap[T]) recordDispatcher(dispatcher dispatcher.Dispatcher) uint64 {
-	status := dispatcher.GetComponentStatus()
-	if status != heartbeatpb.ComponentState_Preparing && status != heartbeatpb.ComponentState_MergeReady {
+func (d *DispatcherMap[T]) recordDispatcher(dispatcher dispatcher.Dispatcher) {
+	if !isProvisionalState(dispatcher.GetComponentStatus()) {
 		d.pendingWatermark.UpdateMin(heartbeatpb.Watermark{
 			CheckpointTs: dispatcher.GetCheckpointTs(),
 			ResolvedTs:   dispatcher.GetResolvedTs(),
 		})
 	}
-	seq := d.seq.Add(1)
-	dispatcher.SetSeq(seq)
-	return seq
+	d.seq.Add(1)
 }
 
-func (d *DispatcherMap[T]) ForEach(fn func(id common.DispatcherID, dispatcher T)) uint64 {
-	seq := d.seq.Load()
-	failpoint.Inject("afterReadDispatcherMapSeq", func() {
-		failpoint.Call("github.com/pingcap/ticdc/downstreamadapter/dispatchermanager/afterReadDispatcherMapSeq", d)
+func (d *DispatcherMap[T]) ForEach(fn func(id common.DispatcherID, dispatcher T)) {
+	failpoint.Inject("beforeDispatcherMapScan", func() {
+		failpoint.Call("github.com/pingcap/ticdc/downstreamadapter/dispatchermanager/beforeDispatcherMapScan", d)
 	})
 	d.m.Range(func(key, value interface{}) bool {
 		fn(key.(common.DispatcherID), value.(T))
 		return true
 	})
-	return seq
 }
 
 func toFilterConfigPB(filter *config.FilterConfig) *eventpb.InnerFilterConfig {
