@@ -73,22 +73,13 @@ func (w *Writer) prepareDMLs(events []*commonEvent.DMLEvent) (*preparedDMLs, err
 
 	// Calculate metrics and check whether all events belong to the same table and schema version.
 	sameGroup := len(events) > 0
-	var (
-		firstTableID  int64
-		firstUpdateTS uint64
-	)
-	for i, event := range events {
+	for _, event := range events {
 		dmls.rowCount += int(event.Len())
 		if len(dmls.tsPairs) == 0 || dmls.tsPairs[len(dmls.tsPairs)-1].startTs != event.StartTs {
 			dmls.tsPairs = append(dmls.tsPairs, tsPair{startTs: event.StartTs, commitTs: event.CommitTs})
 		}
 		dmls.approximateSize += event.GetSize()
-		if i == 0 {
-			firstTableID = event.GetTableID()
-			firstUpdateTS = event.TableInfo.GetUpdateTS()
-			continue
-		}
-		if sameGroup && (event.GetTableID() != firstTableID || event.TableInfo.GetUpdateTS() != firstUpdateTS) {
+		if sameGroup && (event.GetTableID() != events[0].GetTableID() || event.TableInfo.GetUpdateTS() != events[0].TableInfo.GetUpdateTS()) {
 			sameGroup = false
 		}
 	}

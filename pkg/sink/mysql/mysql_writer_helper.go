@@ -64,10 +64,9 @@ func appendKeyList(dst []byte, row *chunk.Row, tableInfo *common.TableInfo) ([]b
 		switch info.GetType() {
 		case mysql.TypeTiny, mysql.TypeShort, mysql.TypeInt24, mysql.TypeLong, mysql.TypeLonglong:
 			var num []byte
-			switch {
-			case mysql.HasUnsignedFlag(info.GetFlag()):
+			if mysql.HasUnsignedFlag(info.GetFlag()) {
 				num = strconv.AppendUint(numBuf[:0], row.GetUint64(schemaIdx), 10)
-			default:
+			} else {
 				num = strconv.AppendInt(numBuf[:0], row.GetInt64(schemaIdx), 10)
 			}
 			dst = binary.AppendUvarint(dst, uint64(len(num)))

@@ -219,10 +219,7 @@ var multiStmtArgsPool = sync.Pool{
 }
 
 func buildMultiStmtTxnSQL(sqls []string) string {
-	sqlLen := len("BEGIN;") + len(";COMMIT;")
-	if len(sqls) > 1 {
-		sqlLen += len(sqls) - 1
-	}
+	sqlLen := len("BEGIN;") + len(";COMMIT;") + max(len(sqls)-1, 0)
 	for _, sqlStr := range sqls {
 		sqlLen += len(sqlStr)
 	}

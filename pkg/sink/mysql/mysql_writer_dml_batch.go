@@ -14,6 +14,7 @@
 package mysql
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/pingcap/log"
@@ -527,10 +528,10 @@ func (w *Writer) generateBatchSQLInSafeMode(events []*commonEvent.DMLEvent) ([]s
 	}()
 
 	var (
-		sqls        []string
-		values      [][]any
-		rowTypes    []common.RowType
-		deleteChunk []*sqlmodel.RowChange
+		sqls       []string
+		values     [][]any
+		rowTypes   []common.RowType
+		deleteRows []*sqlmodel.RowChange
 	)
 	for i := range entries {
 		row := &entries[i].last
@@ -538,19 +539,11 @@ func (w *Writer) generateBatchSQLInSafeMode(events []*commonEvent.DMLEvent) ([]s
 		case common.RowTypeInsert:
 			insertRows = append(insertRows, *row)
 		case common.RowTypeDelete:
-			deleteChunk = append(deleteChunk, newDeleteSQLRow(&row.PreRow, tableInfo))
-			if len(deleteChunk) >= w.cfg.MaxTxnRow {
-				sql, value := sqlmodel.GenDeleteSQL(w.cfg.whereClause, deleteChunk...)
-				sqls = append(sqls, sql)
-				values = append(values, value)
-				rowTypes = append(rowTypes, common.RowTypeDelete)
-				clear(deleteChunk)
-				deleteChunk = deleteChunk[:0]
-			}
+			deleteRows = append(deleteRows, newDeleteSQLRow(&row.PreRow, tableInfo))
 		}
 	}
-	if len(deleteChunk) > 0 {
-		sql, value := sqlmodel.GenDeleteSQL(w.cfg.whereClause, deleteChunk...)
+	for chunkRows := range slices.Chunk(deleteRows, max(w.cfg.MaxTxnRow, 1)) {
+		sql, value := sqlmodel.GenDeleteSQL(w.cfg.whereClause, chunkRows...)
 		sqls = append(sqls, sql)
 		values = append(values, value)
 		rowTypes = append(rowTypes, common.RowTypeDelete)
@@ -576,13 +569,8 @@ func (w *Writer) emitInsertRows(
 	values [][]any,
 	rowTypes []common.RowType,
 ) ([]string, [][]any, []common.RowType) {
-	if len(insertRows) == 0 {
-		return sqls, values, rowTypes
-	}
-	step := max(w.cfg.MaxTxnRow, 1)
-	for start := 0; start < len(insertRows); start += step {
-		end := min(start+step, len(insertRows))
-		sql, value := w.genInsertSQLFromRows(insertRows[start:end], tableInfo, inSafeMode)
+	for batch := range slices.Chunk(insertRows, max(w.cfg.MaxTxnRow, 1)) {
+		sql, value := w.genInsertSQLFromRows(batch, tableInfo, inSafeMode)
 		sqls = append(sqls, sql)
 		values = append(values, value)
 		rowTypes = append(rowTypes, common.RowTypeInsert)
@@ -640,10 +628,8 @@ func (w *Writer) batchSingleTxnRowChanges(
 	}()
 
 	var (
-		deleteChunks [][]*sqlmodel.RowChange
-		deleteChunk  []*sqlmodel.RowChange
-		updateChunks [][]*sqlmodel.RowChange
-		updateChunk  []*sqlmodel.RowChange
+		deleteRows []*sqlmodel.RowChange
+		updateRows []*sqlmodel.RowChange
 	)
 
 	for i := range rows {
@@ -666,28 +652,14 @@ func (w *Writer) batchSingleTxnRowChanges(
 				approximateSize += int64(len(row.PreRow.GetRaw(j)) + len(row.Row.GetRaw(j)))
 			}
 			newUpdateRow.SetApproximateDataSize(approximateSize)
-			updateChunk = append(updateChunk, newUpdateRow)
-			if len(updateChunk) >= w.cfg.MaxMultiUpdateRowCount {
-				updateChunks = append(updateChunks, updateChunk)
-				updateChunk = nil
-			}
+			updateRows = append(updateRows, newUpdateRow)
 		case common.RowTypeDelete:
-			deleteChunk = append(deleteChunk, newDeleteSQLRow(&row.PreRow, tableInfo))
-			if len(deleteChunk) >= w.cfg.MaxTxnRow {
-				deleteChunks = append(deleteChunks, deleteChunk)
-				deleteChunk = nil
-			}
+			deleteRows = append(deleteRows, newDeleteSQLRow(&row.PreRow, tableInfo))
 		}
-	}
-	if len(updateChunk) > 0 {
-		updateChunks = append(updateChunks, updateChunk)
-	}
-	if len(deleteChunk) > 0 {
-		deleteChunks = append(deleteChunks, deleteChunk)
 	}
 
 	// Emit deletes, updates, then inserts in the exact same order as legacy batchSingleTxnDmls.
-	for _, chunkRows := range deleteChunks {
+	for chunkRows := range slices.Chunk(deleteRows, max(w.cfg.MaxTxnRow, 1)) {
 		sql, value := sqlmodel.GenDeleteSQL(w.cfg.whereClause, chunkRows...)
 		sqls = append(sqls, sql)
 		values = append(values, value)
@@ -697,22 +669,19 @@ func (w *Writer) batchSingleTxnRowChanges(
 	// The behavior of update statement differs between TiDB and MySQL.
 	// So we don't use batch update statement when downstream is MySQL.
 	// Ref:https://docs.pingcap.com/tidb/stable/sql-statement-update#mysql-compatibility
-	switch {
-	case w.cfg.IsTiDB:
-		for _, chunkRows := range updateChunks {
+	if w.cfg.IsTiDB {
+		for chunkRows := range slices.Chunk(updateRows, max(w.cfg.MaxMultiUpdateRowCount, 1)) {
 			s, v, rowType := w.genUpdateSQL(chunkRows...)
 			sqls = append(sqls, s...)
 			values = append(values, v...)
 			rowTypes = append(rowTypes, rowType...)
 		}
-	default:
-		for _, chunkRows := range updateChunks {
-			for _, row := range chunkRows {
-				sql, value := row.GenSQL(sqlmodel.DMLUpdate)
-				sqls = append(sqls, sql)
-				values = append(values, value)
-				rowTypes = append(rowTypes, common.RowTypeUpdate)
-			}
+	} else {
+		for _, row := range updateRows {
+			sql, value := row.GenSQL(sqlmodel.DMLUpdate)
+			sqls = append(sqls, sql)
+			values = append(values, value)
+			rowTypes = append(rowTypes, common.RowTypeUpdate)
 		}
 	}
 
