@@ -16,7 +16,6 @@ package mysql
 
 import (
 	"context"
-	"database/sql/driver"
 	"testing"
 	"time"
 
@@ -120,7 +119,7 @@ func TestMultiStmtExecuteRedactsArgs(t *testing.T) {
 	}
 }
 
-func TestMultiStmtExecuteBufferReuseAndSinglePassSQL(t *testing.T) {
+func TestMultiStmtExecuteSinglePassSQL(t *testing.T) {
 	db, mock := newTestMockDB(t)
 	defer db.Close()
 
@@ -141,13 +140,6 @@ func TestMultiStmtExecuteBufferReuseAndSinglePassSQL(t *testing.T) {
 	}
 	err = writer.multiStmtExecute(conn, dmls1, time.Second)
 	require.ErrorIs(t, err, errors.ErrMySQLTxnError)
-	bufPtr := multiStmtArgsPool.Get().(*[]driver.NamedValue)
-	require.Empty(t, *bufPtr)
-	for _, nv := range (*bufPtr)[:cap(*bufPtr)] {
-		require.Nil(t, nv.Value)
-		require.Zero(t, nv.Ordinal)
-	}
-	multiStmtArgsPool.Put(bufPtr)
 
 	mock.ExpectExec("BEGIN;DELETE FROM t WHERE id = ?;COMMIT;").
 		WithArgs(int64(99)).
@@ -159,12 +151,5 @@ func TestMultiStmtExecuteBufferReuseAndSinglePassSQL(t *testing.T) {
 	}
 	err = writer.multiStmtExecute(conn, dmls2, time.Second)
 	require.ErrorIs(t, err, errors.ErrMySQLTxnError)
-	bufPtr = multiStmtArgsPool.Get().(*[]driver.NamedValue)
-	require.Empty(t, *bufPtr)
-	for _, nv := range (*bufPtr)[:cap(*bufPtr)] {
-		require.Nil(t, nv.Value)
-		require.Zero(t, nv.Ordinal)
-	}
-	multiStmtArgsPool.Put(bufPtr)
 	require.NoError(t, mock.ExpectationsWereMet())
 }

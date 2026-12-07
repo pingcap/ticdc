@@ -378,3 +378,33 @@ func TestBuildUpdate(t *testing.T) {
 	require.Len(t, args, 5)
 	require.Equal(t, expectedArgs, args)
 }
+
+func TestPutPreparedDMLs(t *testing.T) {
+	t.Parallel()
+
+	putPreparedDMLs(nil)
+
+	normal := &preparedDMLs{
+		sqls:     []string{"INSERT INTO t VALUES (?)"},
+		values:   [][]any{{1}},
+		rowTypes: []common.RowType{common.RowTypeInsert},
+		tsPairs:  []tsPair{{startTs: 1, commitTs: 2}},
+	}
+	putPreparedDMLs(normal)
+	require.Empty(t, normal.sqls)
+	require.Empty(t, normal.values)
+	require.Empty(t, normal.rowTypes)
+	require.Empty(t, normal.tsPairs)
+	require.Empty(t, normal.sqls[:1][0])
+	require.Nil(t, normal.values[:1][0])
+
+	oversized := &preparedDMLs{
+		sqls:   make([]string, 1, maxRetainedPreparedDMLCap+1),
+		values: [][]any{{1}},
+	}
+	oversized.sqls[0] = "keep"
+	putPreparedDMLs(oversized)
+	require.Len(t, oversized.sqls, 1)
+	require.Equal(t, "keep", oversized.sqls[0])
+	require.Len(t, oversized.values, 1)
+}

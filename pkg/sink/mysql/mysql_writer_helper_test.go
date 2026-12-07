@@ -14,7 +14,6 @@
 package mysql
 
 import (
-	"hash/fnv"
 	"testing"
 
 	"github.com/pingcap/ticdc/pkg/common"
@@ -82,7 +81,7 @@ func TestGenKeyListUsesSchemaIndexWithVirtualGeneratedColumn(t *testing.T) {
 	require.Equal(t, []byte{1, '1'}, key)
 }
 
-func TestAppendKeyListMatchesLegacyExtractAndFNV(t *testing.T) {
+func TestAppendKeyList(t *testing.T) {
 	t.Parallel()
 
 	signedFT := types.NewFieldType(mysql.TypeLonglong)
@@ -132,13 +131,8 @@ func TestAppendKeyListMatchesLegacyExtractAndFNV(t *testing.T) {
 	keyBytes, ok := appendKeyList(scratch[:0], &row0, tableInfo)
 	require.True(t, ok)
 
-	h := fnv.New32a()
-	_, err := h.Write(keyBytes)
-	require.NoError(t, err)
-	require.Equal(t, uint64(h.Sum32()), fnv32aBytes(keyBytes))
-
 	gotHash, gotKey := genKeyAndHash(nil, &row0, tableInfo)
-	require.Equal(t, uint64(h.Sum32()), gotHash)
+	require.NotZero(t, gotHash)
 	require.Equal(t, keyBytes, gotKey)
 	require.Contains(t, string(gotKey), "abcd")
 

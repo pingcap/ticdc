@@ -31,19 +31,15 @@ func compareKeys(firstKey, secondKey []byte) bool {
 	return bytes.Equal(firstKey, secondKey)
 }
 
-func fnv32aBytes(b []byte) uint64 {
-	h := fnv.New32a()
-	_, _ = h.Write(b)
-	return uint64(h.Sum32())
-}
-
 func genKeyAndHash(dst []byte, row *chunk.Row, tableInfo *common.TableInfo) (uint64, []byte) {
 	key, ok := appendKeyList(dst, row, tableInfo)
 	if !ok || len(key) == 0 {
 		log.Panic("the table has no primary key or not-null unique key", zap.Any("tableInfo", tableInfo))
 	}
 
-	return fnv32aBytes(key), key
+	h := fnv.New32a()
+	_, _ = h.Write(key)
+	return uint64(h.Sum32()), key
 }
 
 func appendKeyList(dst []byte, row *chunk.Row, tableInfo *common.TableInfo) ([]byte, bool) {
