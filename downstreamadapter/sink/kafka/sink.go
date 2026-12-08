@@ -151,6 +151,16 @@ func Verify(ctx context.Context, changefeedID common.ChangeFeedID, uri *url.URL,
 	return nil
 }
 
+func resolveDDLDispatchRule(protocol config.Protocol, sinkConfig *config.SinkConfig) helper.DDLDispatchRule {
+	if sinkConfig.DDLDispatchRule == nil {
+		return helper.GetDDLDispatchRule(protocol)
+	}
+	if *sinkConfig.DDLDispatchRule == config.DDLDispatchRulePartitionAll {
+		return helper.PartitionAll
+	}
+	return helper.PartitionZero
+}
+
 func New(
 	ctx context.Context, changefeedID common.ChangeFeedID, sinkURI *url.URL, sinkConfig *config.SinkConfig, caseSensitive bool, keyspaceID uint32,
 ) (*sink, error) {
@@ -160,10 +170,7 @@ func New(
 		stats.Close()
 		return nil, err
 	}
-	partitionRule := helper.GetDDLDispatchRule(protocol)
-	if sinkConfig.DDLDispatchRule != nil {
-		partitionRule = helper.DDLDispatchRule(*sinkConfig.DDLDispatchRule)
-	}
+	partitionRule := resolveDDLDispatchRule(protocol, sinkConfig)
 	return newWithComponents(ctx, changefeedID, stats, protocol, partitionRule, comp)
 }
 
@@ -508,6 +515,7 @@ func (s *sink) sendDDLEvent(event *commonEvent.DDLEvent) error {
 		log.Info("kafka ddl event sent",
 			zap.String("keyspace", s.changefeedID.Keyspace()), zap.String("changefeed", s.changefeedID.Name()),
 			zap.Uint64("startTs", e.GetStartTs()), zap.Uint64("commitTs", e.GetCommitTs()),
+			zap.String("partitionRule", s.partitionRule.String()), zap.Int32("partitionNum", partitionNum),
 			zap.String("query", e.GetDDLQuery()))
 	}
 	return nil

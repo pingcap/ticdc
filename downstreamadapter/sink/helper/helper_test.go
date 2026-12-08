@@ -51,4 +51,7 @@ func TestGetDDLDispatchRule(t *testing.T) {
 			require.Equal(t, tc.expected, GetDDLDispatchRule(tc.protocol))
 		})
 	}
+
+	require.Equal(t, "partition-zero", PartitionZero.String())
+	require.Equal(t, "partition-all", PartitionAll.String())
 }

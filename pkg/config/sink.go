@@ -155,8 +155,8 @@ type SinkConfig struct {
 	// Protocol is NOT available when the downstream is DB.
 	Protocol *string `toml:"protocol" json:"protocol,omitempty"`
 	// DDLDispatchRule controls how DDL events are dispatched for Kafka sinks.
-	// It is only supported for canal and canal-json protocols. When unset, the
-	// protocol-specific default is used.
+	// It is only supported for canal and canal-json protocols. When unset or
+	// empty, the protocol-specific default is used.
 	DDLDispatchRule *string `toml:"ddl-dispatch-rule" json:"ddl-dispatch-rule,omitempty"`
 
 	DispatchRules []*DispatchRule `toml:"dispatchers" json:"dispatchers,omitempty"`
@@ -971,11 +971,14 @@ func (s *SinkConfig) validateTableRoute() error {
 
 // validateDDLDispatchRule validates the DDL dispatch rule against the sink scheme and protocol.
 func (s *SinkConfig) validateDDLDispatchRule(sinkURI *url.URL) error {
+	if s.DDLDispatchRule != nil && *s.DDLDispatchRule == "" {
+		s.DDLDispatchRule = nil
+	}
 	if s.DDLDispatchRule == nil {
 		return nil
 	}
 
-	rule := util.GetOrZero(s.DDLDispatchRule)
+	rule := *s.DDLDispatchRule
 	if rule != DDLDispatchRulePartitionZero && rule != DDLDispatchRulePartitionAll {
 		return errors.ErrSinkInvalidConfig.GenWithStack(
 			"invalid %s %q, expected %q or %q",
@@ -987,11 +990,7 @@ func (s *SinkConfig) validateDDLDispatchRule(sinkURI *url.URL) error {
 			"%s is only supported for Kafka sink", DDLDispatchRuleKey)
 	}
 
-	protocol, err := ParseSinkProtocolFromString(util.GetOrZero(s.Protocol))
-	if err != nil {
-		return errors.ErrSinkInvalidConfig.GenWithStack(
-			"%s requires a valid protocol: %s", DDLDispatchRuleKey, err)
-	}
+	protocol, _ := ParseSinkProtocolFromString(util.GetOrZero(s.Protocol))
 	if protocol != ProtocolCanal && protocol != ProtocolCanalJSON {
 		return errors.ErrSinkInvalidConfig.GenWithStack(
 			"%s is only supported for canal and canal-json, got %q",
@@ -1024,7 +1023,8 @@ func (s *SinkConfig) validateAndAdjustSinkURI(sinkURI *url.URL) error {
 
 	log.Info("succeed to parse parameter from sink uri",
 		zap.String("protocol", util.GetOrZero(s.Protocol)),
-		zap.String("txnAtomicity", string(util.GetOrZero(s.TxnAtomicity))))
+		zap.String("txnAtomicity", string(util.GetOrZero(s.TxnAtomicity))),
+		zap.String("ddlDispatchRule", util.GetOrZero(s.DDLDispatchRule)))
 
 	// Check that protocol config is compatible with the scheme.
 	if IsMySQLCompatibleScheme(sinkURI.Scheme) && s.Protocol != nil {
@@ -1114,7 +1114,7 @@ func (s *SinkConfig) applyParameterBySinkURI(sinkURI *url.URL) error {
 	}
 
 	ddlDispatchRuleFromURI := params.Get(DDLDispatchRuleKey)
-	if ddlDispatchRuleFromURI != "" {
+	if params.Has(DDLDispatchRuleKey) {
 		if s.DDLDispatchRule != nil && util.GetOrZero(s.DDLDispatchRule) != ddlDispatchRuleFromURI {
 			cfgInSinkURI[DDLDispatchRuleKey] = ddlDispatchRuleFromURI
 			cfgInFile[DDLDispatchRuleKey] = util.GetOrZero(s.DDLDispatchRule)
@@ -1183,17 +1183,8 @@ func (s *SinkConfig) CheckCompatibilityWithSinkURI(
 		return *newVal != *oldVal
 	}
 
-	ddlDispatchRuleChanged := func() bool {
-		newVal, oldVal := s.DDLDispatchRule, oldSinkConfig.DDLDispatchRule
-		if newVal == nil || oldVal == nil {
-			return newVal != oldVal
-		}
-		return *newVal != *oldVal
-	}()
-
 	cfgParamsChanged := s.Protocol != oldSinkConfig.Protocol ||
 		s.TxnAtomicity != oldSinkConfig.TxnAtomicity ||
-		ddlDispatchRuleChanged ||
 		useTableIDAsPathChanged()
 
 	isURIParamsChanged := func(oldCfg SinkConfig) bool {

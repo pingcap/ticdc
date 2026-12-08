@@ -50,6 +50,10 @@ function run() {
 	# sync_diff can't check non-exist table, so we check expected tables are created in downstream first
 	run_sql "CREATE TABLE test.finish_mark1 (a int primary key);" ${UP_TIDB_HOST} ${UP_TIDB_PORT}
 	check_table_exists test.finish_mark1 ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT} 200
+	if [ "$SINK_TYPE" == "kafka" ]; then
+		kafka_dump --topic "$TOPIC_NAME" --timeout 90s --until-table finish_mark1 \
+			--require-all-partitions --min-partitions 2 >"$WORK_DIR/ddl_partitions.jsonl"
+	fi
 	check_sync_diff $WORK_DIR $CUR/conf/diff_config.toml
 
 	run_sql_file $CUR/data/data_gbk.sql ${UP_TIDB_HOST} ${UP_TIDB_PORT}

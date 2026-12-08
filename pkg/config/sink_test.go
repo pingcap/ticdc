@@ -395,6 +395,24 @@ func TestValidateDDLDispatchRule(t *testing.T) {
 			rule:     "all",
 			wantErr:  "invalid ddl-dispatch-rule",
 		},
+		{
+			name:    "invalid uri value rejected",
+			sinkURI: "kafka://127.0.0.1:9092?protocol=canal-json&ddl-dispatch-rule=invalid",
+			wantErr: "invalid ddl-dispatch-rule",
+		},
+		{
+			name:    "mysql rejected",
+			sinkURI: "mysql://127.0.0.1:3306/test",
+			rule:    DDLDispatchRulePartitionAll,
+			wantErr: "incompatible with mysql scheme",
+		},
+		{
+			name:     "storage rejected",
+			sinkURI:  "s3://bucket/test?protocol=canal-json",
+			protocol: "canal-json",
+			rule:     DDLDispatchRulePartitionAll,
+			wantErr:  "only supported for Kafka",
+		},
 	}
 
 	for _, tc := range testCases {
@@ -437,6 +455,29 @@ func TestApplyDDLDispatchRule(t *testing.T) {
 	err = conflict.applyParameterBySinkURI(sinkURI)
 	require.ErrorContains(t, err, "incompatible configuration in sink uri")
 	require.Equal(t, util.AddressOf(DDLDispatchRulePartitionAll), conflict.DDLDispatchRule)
+}
+
+func TestEmptyDDLDispatchRuleResets(t *testing.T) {
+	t.Parallel()
+
+	var cfg SinkConfig
+	_, err := toml.Decode("ddl-dispatch-rule = \"\"", &cfg)
+	require.NoError(t, err)
+	require.Equal(t, util.AddressOf(""), cfg.DDLDispatchRule)
+
+	sinkURI, err := url.Parse("kafka://127.0.0.1:9092?protocol=canal-json")
+	require.NoError(t, err)
+	require.NoError(t, cfg.validateAndAdjust(sinkURI))
+	require.Nil(t, cfg.DDLDispatchRule)
+
+	cfg = SinkConfig{
+		Protocol:        util.AddressOf("canal-json"),
+		DDLDispatchRule: util.AddressOf(DDLDispatchRulePartitionAll),
+	}
+	sinkURI, err = url.Parse("kafka://127.0.0.1:9092?protocol=canal-json&ddl-dispatch-rule=")
+	require.NoError(t, err)
+	require.NoError(t, cfg.validateAndAdjust(sinkURI))
+	require.Nil(t, cfg.DDLDispatchRule)
 }
 
 func TestCheckCompatibilityWithSinkURI(t *testing.T) {
