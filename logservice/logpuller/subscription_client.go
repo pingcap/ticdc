@@ -366,6 +366,29 @@ func (s *subscriptionClient) removeLogicalSubscription(span *subscribedSpan) {
 	}
 }
 
+// activateSubscription registers the spans that will pull Region events. A
+// single span keeps the caller's ID; multiple spans each receive an internal ID.
+// Activation and cancellation share sub.mu so a stopped subscription cannot
+// register paths and cancellation always sees the complete registered set.
+func (s *subscriptionClient) activateSubscription(sub *logicalSubscription, spans []heartbeatpb.TableSpan) []*subscribedSpan {
+	sub.mu.Lock()
+	defer sub.mu.Unlock()
+	if sub.span.stopped.Load() {
+		return nil
+	}
+	var subscriptions []*subscribedSpan
+	if len(spans) == 1 {
+		s.spanRegistry.Add(sub.span)
+		s.eventSink.AddPath(sub.span)
+		subscriptions = []*subscribedSpan{sub.span}
+	} else {
+		sub.split = newSplitSubscription(s, sub.span)
+		subscriptions = sub.split.prepare(spans)
+	}
+	sub.active = true
+	return subscriptions
+}
+
 // handleSubscriptions initializes new subscriptions with bounded concurrency
 // and submits their Region scheduling tasks. Each initializer returns the full
 // set of registered spans before the client queues any of their range tasks.
@@ -381,7 +404,7 @@ func (s *subscriptionClient) handleSubscriptions(ctx context.Context) error {
 			return ctx.Err()
 		case sub := <-s.subscriptionCh:
 			g.Go(func() error {
-				spans, err := sub.initialize(ctx, s)
+				spans, err := sub.initialize(ctx, s.splitConfig, s)
 				if err != nil {
 					return err
 				}
@@ -428,7 +451,7 @@ func (s *subscriptionClient) divideSpanAndScheduleRegionRequests(
 	task rangeTask,
 ) error {
 	subscribedSpan := task.subscribedSpan
-	return s.forEachRegion(ctx, task.span, subscribedSpan, func(regionMeta *metapb.Region) {
+	return s.forEachRegionInRange(ctx, task.span, subscribedSpan, func(regionMeta *metapb.Region) {
 		regionSpan := heartbeatpb.TableSpan{
 			StartKey:   regionMeta.StartKey,
 			EndKey:     regionMeta.EndKey,
@@ -449,14 +472,24 @@ func (s *subscriptionClient) divideSpanAndScheduleRegionRequests(
 	})
 }
 
-// forEachRegion calls visit for the Regions covering span, in key order. It
+// forEachRegion visits the Regions covering the entire subscribed span. The
+// subscription supplies both the key range and the cancellation/logging identity.
+func (s *subscriptionClient) forEachRegion(
+	ctx context.Context,
+	subscribedSpan *subscribedSpan,
+	visit func(*metapb.Region),
+) error {
+	return s.forEachRegionInRange(ctx, subscribedSpan.span, subscribedSpan, visit)
+}
+
+// forEachRegionInRange calls visit for the Regions covering span, in key order. It
 // loads metadata in batches and retries gaps before visiting later ranges, so
 // the callbacks cover a continuous range from span.StartKey to span.EndKey.
-// Split planning uses visit to count Regions and record boundaries; subscription
-// and retry tasks use it to schedule Region requests. Cancellation of
-// subscribedSpan stops the walk and returns nil; context cancellation returns
-// the context error.
-func (s *subscriptionClient) forEachRegion(
+// span may be a subrange of subscribedSpan.span when retrying Region requests;
+// subscribedSpan supplies the owning subscription's ID and stopped flag.
+// Stopping the subscription ends the walk with nil; context cancellation
+// returns the context error.
+func (s *subscriptionClient) forEachRegionInRange(
 	ctx context.Context,
 	span heartbeatpb.TableSpan,
 	subscribedSpan *subscribedSpan,

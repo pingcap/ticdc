@@ -119,13 +119,17 @@ is asynchronous for both enabled and disabled configurations. `subscriptionCh`
 has capacity 1024, and `handleSubscriptions` limits concurrent initialization to
 1024 tasks. A full queue applies backpressure to Subscribe.
 
-Once initialization has selected the spans, `activate` registers all their event
-paths and Region tracking before any initial Region task is submitted. Each
+Once initialization has selected the spans, `subscriptionClient.activateSubscription`
+registers all their event paths and Region tracking before any initial Region
+task is submitted. Each
 child inherits the original startTs, BDR filtering, base scan priority,
 resolved-ts advance interval, and priority-policy lag threshold.
 
 `logicalSubscription.initialize` returns the full set of activated spans without
-submitting scheduling tasks. `handleSubscriptions` converts each returned span
+submitting scheduling tasks. It receives the split configuration by value and a
+`subscriptionInitializer` interface limited to Region enumeration and activation.
+The client implements these operations; its queues and scheduler are not exposed
+through the interface. `handleSubscriptions` converts each returned span
 to an ordinary `rangeTask` and submits it to the client queue. Queue backpressure
 and task construction therefore stay in the client. `handleRangeTasks` only
 discovers Regions and schedules requests for these concrete ranges. It has no
@@ -134,9 +138,13 @@ Its existing concurrency limit is independent of the initialization limit.
 
 ### Region enumeration and boundary selection
 
-`forEachRegion` uses `RegionCache.BatchLoadRegionsWithKeyRange` with a batch
-limit of 1024. It visits a contiguous cover in key order, retries gaps and load
-errors, and observes context cancellation and the subscription's stopped flag.
+`forEachRegion` takes a subscribed span and visits its full range, obtaining the
+range, subscription ID, and stopped flag from that object. Scheduling and retry
+tasks use `forEachRegionInRange` with explicit bounds, which may cover only part
+of the owning span. Both use `RegionCache.BatchLoadRegionsWithKeyRange` with a
+batch limit of 1024. The traversal visits a contiguous cover in key order,
+retries gaps and load errors, and observes context cancellation and the
+subscription's stopped flag.
 Planning uses the visitor to count Regions; scheduling uses it to create
 Region requests.
 
@@ -339,9 +347,9 @@ traffic, and dynamic child resizing remain outside this implementation.
 
 | File | Role |
 | --- | --- |
-| [`logical_subscription.go`](../../logservice/logpuller/logical_subscription.go) | Split planning, activation, and cancellation. |
+| [`logical_subscription.go`](../../logservice/logpuller/logical_subscription.go) | Logical subscription state, split planning, and cancellation. |
 | [`split_subscription.go`](../../logservice/logpuller/split_subscription.go) | Boundary planning, child creation, forwarding, progress aggregation, and group cleanup. |
-| [`subscription_client.go`](../../logservice/logpuller/subscription_client.go) | Subscribe/Unsubscribe entry points, initialization queue processing, Region discovery/scheduling, and drain callbacks. |
+| [`subscription_client.go`](../../logservice/logpuller/subscription_client.go) | Subscribe/Unsubscribe entry points, initialization queue processing, span activation, Region discovery/scheduling, and drain callbacks. |
 | [`debug.go`](../../logservice/logpuller/debug.go) | Child-to-parent debug identity. |
 
 Focused unit tests cover configuration validation, threshold boundaries,

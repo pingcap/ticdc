@@ -18,10 +18,20 @@ import (
 	"context"
 	"sync"
 
+	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/log"
 	"github.com/pingcap/ticdc/heartbeatpb"
+	"github.com/pingcap/ticdc/pkg/config"
 	"go.uber.org/zap"
 )
+
+// subscriptionInitializer provides the Region discovery and activation needed
+// to initialize a logical subscription. It does not expose client queues or
+// the Region request scheduler.
+type subscriptionInitializer interface {
+	forEachRegion(context.Context, *subscribedSpan, func(*metapb.Region)) error
+	activateSubscription(*logicalSubscription, []heartbeatpb.TableSpan) []*subscribedSpan
+}
 
 // logicalSubscription represents one Subscribe call: a table key range, its
 // caller-assigned subscription ID, and the callbacks that receive its events
@@ -50,23 +60,27 @@ type logicalSubscription struct {
 // paths. Splitting is decided once from the initial Region count when enabled;
 // otherwise the original span is used without a planning pass. It returns all
 // activated spans for the client to schedule, or no spans if already unsubscribed.
-func (s *logicalSubscription) initialize(ctx context.Context, client *subscriptionClient) ([]*subscribedSpan, error) {
+func (s *logicalSubscription) initialize(
+	ctx context.Context,
+	splitConfig config.PullerSplitConfig,
+	initializer subscriptionInitializer,
+) ([]*subscribedSpan, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	plan := spanSplitPlan{
 		originalSpan: s.span.span,
-		config:       client.splitConfig,
+		config:       splitConfig,
 		startKey:     s.span.span.StartKey,
 	}
 	spans := []heartbeatpb.TableSpan{s.span.span}
-	if client.splitConfig.EnableSpanSplit {
-		if err := client.forEachRegion(ctx, s.span.span, s.span, plan.addRegion); err != nil {
+	if splitConfig.EnableSpanSplit {
+		if err := initializer.forEachRegion(ctx, s.span, plan.addRegion); err != nil {
 			return nil, err
 		}
 		spans = plan.finish()
 	}
-	subscriptions := s.activate(client, spans)
+	subscriptions := initializer.activateSubscription(s, spans)
 	if len(subscriptions) > 1 {
 		log.Info("split upstream subscription into internal spans",
 			zap.Uint64("subscriptionID", uint64(s.span.subID)),
@@ -75,29 +89,6 @@ func (s *logicalSubscription) initialize(ctx context.Context, client *subscripti
 			zap.Int("spanCount", len(subscriptions)))
 	}
 	return subscriptions, nil
-}
-
-// activate registers the spans that will pull Region events. A single span
-// keeps the caller's ID; multiple spans each receive a new internal ID while
-// the caller's ID continues to identify this logicalSubscription.
-// It returns no spans if Unsubscribe has already canceled the subscription.
-func (s *logicalSubscription) activate(client *subscriptionClient, spans []heartbeatpb.TableSpan) []*subscribedSpan {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.span.stopped.Load() {
-		return nil
-	}
-	var subscriptions []*subscribedSpan
-	if len(spans) == 1 {
-		client.spanRegistry.Add(s.span)
-		client.eventSink.AddPath(s.span)
-		subscriptions = []*subscribedSpan{s.span}
-	} else {
-		s.split = newSplitSubscription(client, s.span)
-		subscriptions = s.split.prepare(spans)
-	}
-	s.active = true
-	return subscriptions
 }
 
 // stop cancels planning or stops every registered span. Before activation there

@@ -69,7 +69,7 @@ func TestSplitSubscriptionDiscovery(t *testing.T) {
 				// Disabled splitting must initialize without loading Region metadata.
 				client.upstream.regionCache = nil
 			}
-			subscriptions, err := owner.initialize(client.ctx, client)
+			subscriptions, err := owner.initialize(client.ctx, client.splitConfig, client)
 			require.NoError(t, err)
 			client.upstream.regionCache = cache
 			require.Empty(t, client.rangeTaskCh, "initialization must not submit range tasks")
@@ -156,7 +156,7 @@ func TestSubscriptionCanceledBeforePlanning(t *testing.T) {
 			require.True(t, owner.span.stopped.Load())
 			_, exists := client.logicalSubscriptions.Load(parent.subID)
 			require.False(t, exists)
-			subscriptions, err := owner.initialize(client.ctx, client)
+			subscriptions, err := owner.initialize(client.ctx, client.splitConfig, client)
 			require.NoError(t, err)
 			require.Empty(t, subscriptions)
 			_, exists = client.logicalSubscriptions.Load(parent.subID)
@@ -212,7 +212,7 @@ func TestSubscriptionCancelAfterActivation(t *testing.T) {
 					{TableID: 1, StartKey: []byte("m"), EndKey: []byte("z")},
 				}
 			}
-			subscriptions := owner.activate(client, spans)
+			subscriptions := client.activateSubscription(owner, spans)
 			require.Len(t, subscriptions, len(spans))
 			value, exists := client.logicalSubscriptions.Load(parent.subID)
 			require.True(t, exists)
@@ -247,7 +247,7 @@ func TestSubscriptionConcurrentActivationAndCancel(t *testing.T) {
 				var wg sync.WaitGroup
 				wg.Go(func() {
 					<-start
-					owner.activate(client, spans)
+					client.activateSubscription(owner, spans)
 				})
 				wg.Go(func() {
 					<-start
@@ -259,7 +259,7 @@ func TestSubscriptionConcurrentActivationAndCancel(t *testing.T) {
 				// A queued initialization task can still hold the logicalSubscription
 				// after Unsubscribe removes it from the map. Running that task
 				// must leave both the original span and child spans unregistered.
-				subscriptions, err := owner.initialize(client.ctx, client)
+				subscriptions, err := owner.initialize(client.ctx, client.splitConfig, client)
 				require.NoError(t, err)
 				require.Empty(t, subscriptions)
 				_, exists := client.logicalSubscriptions.Load(parent.subID)
