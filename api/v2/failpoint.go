@@ -70,7 +70,10 @@ func (r *failpointRegistry) snapshot() map[string]string {
 
 var failpointState = newFailpointRegistry()
 
-// EnableFailpoint enables a failpoint dynamically.
+// EnableFailpoint enables a failpoint dynamically for testing.
+// Production binaries are built without failpoint-ctl instrumentation, so all
+// failpoint.Inject sites are compiled out as no-ops and this endpoint has no
+// runtime injection effect in production.
 func (h *OpenAPIV2) EnableFailpoint(c *gin.Context) {
 	req := &FailpointRequest{}
 	if err := c.BindJSON(req); err != nil {

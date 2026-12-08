@@ -23,7 +23,6 @@ import (
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/sink/codec/common"
 	"github.com/pingcap/ticdc/pkg/util"
-	"github.com/pingcap/tidb/pkg/util/chunk"
 	canal "github.com/pingcap/tiflow/proto/canal"
 	"go.uber.org/zap"
 )
@@ -103,7 +102,7 @@ func (d *txnDecoder) HasNext() (common.MessageType, bool) {
 	return d.msg.messageType(), true
 }
 
-func (d *txnDecoder) NextDMLMessage() *common.DMLMessage {
+func (d *txnDecoder) NextDMLEvent() *commonEvent.DMLEvent {
 	if d.msg == nil || d.msg.messageType() != common.MessageTypeRow {
 		messageType := common.MessageTypeUnknown
 		if d.msg != nil {
@@ -112,28 +111,9 @@ func (d *txnDecoder) NextDMLMessage() *common.DMLMessage {
 		log.Panic("message type is not row changed",
 			zap.Any("messageType", messageType), zap.Any("msg", d.msg))
 	}
-
 	msg := d.msg
 	d.msg = nil
-	schemaName := *msg.getSchema()
-	tableName := *msg.getTable()
-	tableID := d.cache.AllocateTableID(schemaName, tableName)
-
-	var rowType commonType.RowType
-	switch msg.eventType() {
-	case canal.EventType_DELETE:
-		rowType = commonType.RowTypeDelete
-	case canal.EventType_INSERT:
-		rowType = commonType.RowTypeInsert
-	case canal.EventType_UPDATE:
-		rowType = commonType.RowTypeUpdate
-	default:
-		log.Panic("unknown event type for the DML event", zap.Any("eventType", msg.eventType()))
-	}
-
-	return common.NewDMLMessage(tableID, schemaName, tableName, msg.getCommitTs(), rowType, func() *commonEvent.DMLEvent {
-		return d.canalJSONMessage2RowChange(msg)
-	})
+	return d.canalJSONMessage2RowChange(msg)
 }
 
 func (d *txnDecoder) canalJSONMessage2RowChange(msg canalJSONMessageInterface) *commonEvent.DMLEvent {
@@ -155,10 +135,12 @@ func (d *txnDecoder) canalJSONMessage2RowChange(msg canalJSONMessageInterface) *
 	result.CommitTs = msg.getCommitTs()
 	result.TableInfo = tableInfo
 
-	chk := chunk.NewChunkFromPoolWithCapacity(tableInfo.GetFieldSlice(), chunk.InitialCapacity)
-	result.AddPostFlushFunc(func() {
-		chk.Destroy(chunk.InitialCapacity, tableInfo.GetFieldSlice())
-	})
+	rowCap := 1
+	if msg.eventType() == canal.EventType_UPDATE {
+		rowCap = 2
+	}
+	chk, release := common.NewRowsChunk(tableInfo.GetFieldSlice(), rowCap)
+	result.AddPostFlushFunc(release)
 
 	columns := tableInfo.GetColumns()
 	switch msg.eventType() {

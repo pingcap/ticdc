@@ -14,7 +14,6 @@
 package simple
 
 import (
-	"container/list"
 	"context"
 	"database/sql"
 	"encoding/base64"
@@ -36,7 +35,6 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	ptypes "github.com/pingcap/tidb/pkg/parser/types"
 	"github.com/pingcap/tidb/pkg/types"
-	"github.com/pingcap/tidb/pkg/util/chunk"
 	"go.uber.org/zap"
 )
 
@@ -49,25 +47,18 @@ type Decoder struct {
 	upstreamTiDB *sql.DB
 	storage      storeapi.Storage
 
-	value []byte
-	msg   *message
-	memo  *common.TableInfoProvider
-
-	// cachedMessages is used to store the messages which does not have received corresponding table info yet.
-	cachedMessages *list.List
-	// CachedDMLMessages are messages just released from the cachedMessages.
-	CachedDMLMessages []*common.DMLMessage
+	value      []byte
+	valueBytes int64
+	msg        *message
+	memo       *common.TableInfoProvider
 }
 
-// NewDecoder returns a simple decoder.
+// NewDecoder returns a simple decoder, reusing storage when provided.
 func NewDecoder(
-	ctx context.Context, config *common.Config, db *sql.DB,
+	ctx context.Context, config *common.Config, db *sql.DB, storage storeapi.Storage,
 ) (common.EventDecoder, error) {
-	var (
-		storage storeapi.Storage
-		err     error
-	)
-	if config.LargeMessageHandle.EnableClaimCheck() {
+	var err error
+	if storage == nil && config.LargeMessageHandle.EnableClaimCheck() {
 		storageURI := config.LargeMessageHandle.ClaimCheckStorageURI
 		storage, err = util.GetExternalStorageWithDefaultTimeout(ctx, storageURI)
 		if err != nil {
@@ -88,8 +79,7 @@ func NewDecoder(
 		storage:      storage,
 		upstreamTiDB: db,
 
-		memo:           common.NewTableInfoProvider(),
-		cachedMessages: list.New(),
+		memo: common.NewTableInfoProvider(),
 	}, errors.Trace(err)
 }
 
@@ -111,6 +101,7 @@ func (d *Decoder) AddKeyValue(_, value []byte) {
 			zap.Error(err))
 	}
 	d.value = value
+	d.valueBytes = int64(len(value))
 }
 
 // HasNext returns whether there is any event need to be consumed
@@ -149,8 +140,8 @@ func (d *Decoder) NextResolvedEvent() uint64 {
 	return ts
 }
 
-// NextDMLMessage returns the next dml message if exists
-func (d *Decoder) NextDMLMessage() *common.DMLMessage {
+// NextDMLEvent returns the next dml event if exists
+func (d *Decoder) NextDMLEvent() *commonEvent.DMLEvent {
 	if d.msg == nil || (d.msg.Data == nil && d.msg.Old == nil) {
 		log.Panic("invalid data for the DML event", zap.String("message", util.RedactAny(d.msg)))
 	}
@@ -164,37 +155,11 @@ func (d *Decoder) NextDMLMessage() *common.DMLMessage {
 
 	tableInfo := d.memo.Read(msg.Schema, msg.Table, msg.SchemaVersion)
 	if tableInfo == nil {
-		log.Debug("table info not found for the message, "+
-			"the consumer should cache this message temporarily, and update the tableInfo after it's received",
-			zap.String("schema", msg.Schema),
-			zap.String("table", msg.Table),
-			zap.Uint64("version", msg.SchemaVersion))
-		d.cachedMessages.PushBack(msg)
 		return nil
 	}
 
-	return d.newDMLMessage(msg, tableInfo)
-}
-
-func (d *Decoder) newDMLMessage(msg *message, tableInfo *commonType.TableInfo) *common.DMLMessage {
 	d.memo.AddBlockTableID(msg.Schema, msg.Table, msg.TableID)
-	return common.NewDMLMessage(msg.TableID, msg.Schema, msg.Table, msg.CommitTs, rowTypeFromMessageType(msg.Type), func() *commonEvent.DMLEvent {
-		return d.assembleDMLEvent(msg, tableInfo)
-	})
-}
-
-func rowTypeFromMessageType(tp MessageType) commonType.RowType {
-	switch tp {
-	case DMLTypeInsert:
-		return commonType.RowTypeInsert
-	case DMLTypeUpdate:
-		return commonType.RowTypeUpdate
-	case DMLTypeDelete:
-		return commonType.RowTypeDelete
-	default:
-		log.Panic("unknown row type for the DML message", zap.Any("type", tp))
-	}
-	return commonType.RowTypeInsert
+	return d.assembleDMLEvent(msg, tableInfo)
 }
 
 func (d *Decoder) assembleDMLEvent(msg *message, tableInfo *commonType.TableInfo) *commonEvent.DMLEvent {
@@ -318,25 +283,7 @@ func (d *Decoder) NextDDLEvent() *commonEvent.DDLEvent {
 	}
 	d.memo.WriteTableInfo(ddl.TableInfo, effectiveTs)
 	d.memo.WriteTableInfo(ddl.MultipleTableInfos[1], 0)
-
-	for ele := d.cachedMessages.Front(); ele != nil; {
-		msg := ele.Value.(*message)
-		next := ele.Next()
-		tableInfo := d.memo.Read(msg.Schema, msg.Table, msg.SchemaVersion)
-		if tableInfo != nil {
-			d.CachedDMLMessages = append(d.CachedDMLMessages, d.newDMLMessage(msg, tableInfo))
-			d.cachedMessages.Remove(ele)
-		}
-		ele = next
-	}
 	return ddl
-}
-
-// GetCachedMessages returns the cached messages.
-func (d *Decoder) GetCachedMessages() []*common.DMLMessage {
-	result := d.CachedDMLMessages
-	d.CachedDMLMessages = nil
-	return result
 }
 
 // PendingMessage holds a parsed Simple DML message awaiting its table schema.
@@ -345,7 +292,9 @@ type PendingMessage struct {
 	Table         string
 	SchemaVersion uint64
 	CommitTs      uint64
-	msg           *message
+	// Bytes records the decompressed payload length before JSON/Avro unmarshaling.
+	Bytes int64
+	msg   *message
 }
 
 // TakePendingDML detaches the current DML message so the caller can decode it
@@ -355,12 +304,15 @@ func (d *Decoder) TakePendingDML() *PendingMessage {
 		log.Panic("invalid data for the DML event", zap.String("message", util.RedactAny(d.msg)))
 	}
 	msg := d.msg
+	valueBytes := d.valueBytes
 	d.msg = nil
+	d.valueBytes = 0
 	return &PendingMessage{
 		Schema:        msg.Schema,
 		Table:         msg.Table,
 		SchemaVersion: msg.SchemaVersion,
 		CommitTs:      msg.CommitTs,
+		Bytes:         valueBytes,
 		msg:           msg,
 	}
 }
@@ -369,19 +321,6 @@ func (d *Decoder) TakePendingDML() *PendingMessage {
 func (d *Decoder) DecodeDMLWithInfo(pending *PendingMessage, tableInfo *commonType.TableInfo) *commonEvent.DMLEvent {
 	d.memo.AddBlockTableID(pending.msg.Schema, pending.msg.Table, pending.msg.TableID)
 	return d.assembleDMLEvent(pending.msg, tableInfo)
-}
-
-// DecodeDDLEvent builds the current DDL or Bootstrap event without mutating memo.
-func (d *Decoder) DecodeDDLEvent() *commonEvent.DDLEvent {
-	if d.msg == nil {
-		log.Panic("msg is not set when parse the DDL event")
-	}
-	ddl := d.buildDDLEvent(d.msg)
-	d.msg = nil
-	if ddl.Query != "" {
-		ddl.BlockedTables = common.GetBlockedTables(d.memo, ddl)
-	}
-	return ddl
 }
 
 // newTiColumnInfo uses columnSchema and IndexSchema to construct a tidb column info.
@@ -610,10 +549,12 @@ func buildDMLEvent(msg *message, tableInfo *commonType.TableInfo, enableRowCheck
 		Length:          1,
 	}
 
-	chk := chunk.NewChunkFromPoolWithCapacity(tableInfo.GetFieldSlice(), chunk.InitialCapacity)
-	result.AddPostFlushFunc(func() {
-		chk.Destroy(chunk.InitialCapacity, tableInfo.GetFieldSlice())
-	})
+	rowCap := 1
+	if msg.Type == DMLTypeUpdate {
+		rowCap = 2
+	}
+	chk, release := common.NewRowsChunk(tableInfo.GetFieldSlice(), rowCap)
+	result.AddPostFlushFunc(release)
 	columns := tableInfo.GetColumns()
 	switch msg.Type {
 	case DMLTypeDelete:

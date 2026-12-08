@@ -25,6 +25,12 @@ import (
 	timodel "github.com/pingcap/tidb/pkg/meta/model"
 )
 
+// accessKey identifies a table by its original name, so T and t stay distinct.
+type accessKey struct {
+	schema string
+	table  string
+}
+
 // TableInfoProvider keeps the TableInfo of every table version. Decoders may
 // share one provider: a decoder that lags behind still reads the version its
 // message asks for, and versions are released once the watermark passes them.
@@ -70,17 +76,23 @@ func (c *TableInfoProvider) WriteTableInfo(info *common.TableInfo, effectiveTs u
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.table(schema, table).set(info.GetUpdateTS(), effectiveTs, info)
+	c.table(schema, table).set(info.GetUpdateTS(), effectiveTs, info, nil)
 }
 
 // Write stores the table info under the version the message belongs to.
 func (c *TableInfoProvider) Write(schema, table string, version uint64, info *common.TableInfo) {
+	c.WriteWithMeta(schema, table, version, info, nil)
+}
+
+// WriteWithMeta stores the table info and protocol-specific layout metadata
+// under the version the message belongs to.
+func (c *TableInfoProvider) WriteWithMeta(schema, table string, version uint64, info *common.TableInfo, meta any) {
 	if schema == "" || table == "" || info == nil {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.table(schema, table).set(version, version, info)
+	c.table(schema, table).set(version, version, info, meta)
 }
 
 // Read returns the table info of exactly the requested version.
@@ -94,13 +106,20 @@ func (c *TableInfoProvider) Read(schema, table string, version uint64) *common.T
 // version it belongs to. A row at a DDL commit ts still reads the previous
 // version: it is flushed before that DDL.
 func (c *TableInfoProvider) ReadAt(schema, table string, commitTs uint64) (uint64, *common.TableInfo) {
+	version, info, _ := c.ReadAtWithMeta(schema, table, commitTs)
+	return version, info
+}
+
+// ReadAtWithMeta returns the table info and its layout metadata in effect for
+// commitTs, together with the version it belongs to.
+func (c *TableInfoProvider) ReadAtWithMeta(schema, table string, commitTs uint64) (uint64, *common.TableInfo, any) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	version, info := c.tables[accessKey{schema, table}].at(commitTs)
+	version, info, meta := c.tables[accessKey{schema, table}].at(commitTs)
 	if invalidated := c.lastInvalidation(commitTs); invalidated > version {
-		return invalidated, nil
+		return invalidated, nil, nil
 	}
-	return version, info
+	return version, info, meta
 }
 
 // lastInvalidation returns the newest commit ts of a DDL that invalidated the
@@ -124,7 +143,7 @@ func (c *TableInfoProvider) AddDDL(schema, table string, ts uint64) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.table(schema, table).set(ts, ts, nil)
+	c.table(schema, table).set(ts, ts, nil, nil)
 }
 
 // InvalidateAll records a DDL after which every cached table info is rebuilt:
@@ -239,22 +258,24 @@ type entry struct {
 	version     uint64
 	effectiveTs uint64
 	info        *common.TableInfo
+	meta        any
 }
 
-// at returns the version in effect at the commit ts: the newest one below it.
-// A version without table info is a boundary the decoder has not filled in yet.
-func (t *tableVersions) at(commitTs uint64) (uint64, *common.TableInfo) {
+// at returns the version and metadata in effect at the commit ts: the newest
+// one below it. A version without table info is a boundary the decoder has not
+// filled in yet.
+func (t *tableVersions) at(commitTs uint64) (uint64, *common.TableInfo, any) {
 	if t == nil {
-		return 0, nil
+		return 0, nil, nil
 	}
 	i := sort.Search(len(t.entries), func(i int) bool {
 		return t.entries[i].version >= commitTs
 	})
 	if i == 0 {
-		return 0, nil
+		return 0, nil, nil
 	}
 	entry := t.entries[i-1]
-	return entry.version, entry.info
+	return entry.version, entry.info, entry.meta
 }
 
 func (t *tableVersions) get(version uint64) *common.TableInfo {
@@ -270,7 +291,7 @@ func (t *tableVersions) get(version uint64) *common.TableInfo {
 	return t.entries[i].info
 }
 
-func (t *tableVersions) set(version, effectiveTs uint64, info *common.TableInfo) {
+func (t *tableVersions) set(version, effectiveTs uint64, info *common.TableInfo, meta any) {
 	i := sort.Search(len(t.entries), func(i int) bool {
 		return t.entries[i].version >= version
 	})
@@ -278,10 +299,11 @@ func (t *tableVersions) set(version, effectiveTs uint64, info *common.TableInfo)
 		t.entries[i].effectiveTs = max(t.entries[i].effectiveTs, effectiveTs)
 		if info != nil {
 			t.entries[i].info = info
+			t.entries[i].meta = meta
 		}
 		return
 	}
-	t.entries = slices.Insert(t.entries, i, entry{version: version, effectiveTs: effectiveTs, info: info})
+	t.entries = slices.Insert(t.entries, i, entry{version: version, effectiveTs: effectiveTs, info: info, meta: meta})
 }
 
 func (t *tableVersions) releaseBefore(watermark uint64) {

@@ -33,38 +33,20 @@ import (
 
 type DispatcherMap[T dispatcher.Dispatcher] struct {
 	m sync.Map
-	// sequence number is increasing when dispatcher is added.
-	//
-	// Seq is a generation marker for heartbeat reordering/deduplication only. It is NOT correlated with
-	// checkpointTs/resolvedTs progress: a larger Seq does not imply a larger checkpointTs.
-	//
-	// Seq is used to prevent the fallback of changefeed's checkpointTs.
-	// When some new dispatcher(table) is being added, the maintainer will block the forward of changefeed's checkpointTs
-	// until the maintainer receive the message that the new dispatcher's component status change to working.
-	//
-	// Besides, heartbeat messages and table status messages have no strict order.
-	// After dispatcher A is created, the event dispatcher manager may first send
-	// a table status message showing the new dispatcher is working, and then send
-	// a heartbeat with the current watermark calculated without the new dispatcher.
-	// If that watermark checkpointTs is larger than the new dispatcher's startTs,
-	// the next heartbeat calculated with the new dispatcher can be lower and cause
-	// the changefeed checkpointTs to fall back.
-	// To avoid fallback, each heartbeat carries a seq number collected from
-	// collectComponentStatusWhenChanged and aggregateDispatcherHeartbeats. When a
-	// table is added, the seq number increases, so the maintainer can ignore
-	// outdated heartbeat messages.
-	// In this way, even the above case happens, the changefeed's checkpointTs will not fallback.
-	//
-	// Here we don't need to make seq changes always atomic with the map changes.
-	// Our target is only that the seq from ForEach is smaller than the seq from
-	// Set when ForEach does not access the newly added dispatcher.
-	// So we add seq after the dispatcher is add in the m for Set, and get the seq before do range for ForRange.
+	// Seq identifies membership generations, not timestamp progress. Adding or
+	// activating a dispatcher can increase Seq while lowering the node watermark.
 	seq atomic.Uint64
+	// watermarkMu makes generation changes and their progress bounds atomic
+	// with watermark publication. pendingWatermark covers additions/activations
+	// since the last publication, so status heartbeats never need a full scan.
+	watermarkMu      sync.Mutex
+	pendingWatermark heartbeatpb.Watermark
 }
 
 func newDispatcherMap[T dispatcher.Dispatcher]() *DispatcherMap[T] {
 	dispatcherMap := &DispatcherMap[T]{
-		m: sync.Map{},
+		m:                sync.Map{},
+		pendingWatermark: *heartbeatpb.NewMaxWatermark(),
 	}
 	dispatcherMap.seq.Store(0)
 	return dispatcherMap
@@ -91,23 +73,46 @@ func (d *DispatcherMap[T]) GetSeq() uint64 {
 	return d.seq.Load()
 }
 
+// Delete is used by periodic heartbeat cleanup after publishing final progress.
+// Asynchronous removal must leave the entry visible until that cleanup pass.
 func (d *DispatcherMap[T]) Delete(id common.DispatcherID) {
 	d.m.Delete(id)
 }
 
-func (d *DispatcherMap[T]) Set(id common.DispatcherID, dispatcher T) uint64 {
+func (d *DispatcherMap[T]) Set(id common.DispatcherID, dispatcher T) {
+	d.watermarkMu.Lock()
+	defer d.watermarkMu.Unlock()
 	d.m.Store(id, dispatcher)
-	d.seq.Add(1)
-	return d.seq.Load()
+	d.recordDispatcher(dispatcher)
 }
 
-func (d *DispatcherMap[T]) ForEach(fn func(id common.DispatcherID, dispatcher T)) uint64 {
-	seq := d.seq.Load()
+// Activate records an existing merge target's final progress without storing it
+// again. The caller serializes activation against removal with writePathMu.
+func (d *DispatcherMap[T]) Activate(dispatcher dispatcher.Dispatcher) {
+	d.watermarkMu.Lock()
+	defer d.watermarkMu.Unlock()
+	d.recordDispatcher(dispatcher)
+}
+
+// recordDispatcher must be called with watermarkMu held, before event delivery.
+func (d *DispatcherMap[T]) recordDispatcher(dispatcher dispatcher.Dispatcher) {
+	if !isProvisionalState(dispatcher.GetComponentStatus()) {
+		d.pendingWatermark.UpdateMin(heartbeatpb.Watermark{
+			CheckpointTs: dispatcher.GetCheckpointTs(),
+			ResolvedTs:   dispatcher.GetResolvedTs(),
+		})
+	}
+	d.seq.Add(1)
+}
+
+func (d *DispatcherMap[T]) ForEach(fn func(id common.DispatcherID, dispatcher T)) {
+	failpoint.Inject("beforeDispatcherMapScan", func() {
+		failpoint.Call("github.com/pingcap/ticdc/downstreamadapter/dispatchermanager/beforeDispatcherMapScan", d)
+	})
 	d.m.Range(func(key, value interface{}) bool {
 		fn(key.(common.DispatcherID), value.(T))
 		return true
 	})
-	return seq
 }
 
 func toFilterConfigPB(filter *config.FilterConfig) *eventpb.InnerFilterConfig {
@@ -239,7 +244,7 @@ func (h *SchedulerDispatcherRequestHandler) Handle(dispatcherManager *Dispatcher
 			// The remove operator will be deleted after the dispatcher is removed from dispatcherMap.
 			handleScheduleRemove(dispatcherManager, req, dispatcherID)
 		default:
-			log.Panic("unknown schedule action", zap.Int("action", int(req.ScheduleAction)))
+			log.Warn("ignore unknown schedule action", zap.Int32("action", int32(req.ScheduleAction)))
 		}
 	}
 
@@ -263,9 +268,17 @@ func (h *SchedulerDispatcherRequestHandler) Handle(dispatcherManager *Dispatcher
 // Note: Remove requests are allowed to proceed even if the dispatcher doesn't exist (we still want to emit a
 // terminal status to the maintainer), but we must be careful not to store such requests (see handleScheduleRemove),
 // otherwise the operator entry would never be cleaned up.
+func isValidScheduleAction(action heartbeatpb.ScheduleAction) bool {
+	return action == heartbeatpb.ScheduleAction_Create || action == heartbeatpb.ScheduleAction_Remove
+}
+
 func preCheckForSchedulerHandler(req SchedulerDispatcherRequest, dispatcherManager *DispatcherManager) (common.DispatcherID, bool) {
 	if req.ScheduleDispatcherRequest == nil {
 		log.Warn("scheduleDispatcherRequest is nil, skip")
+		return common.DispatcherID{}, false
+	}
+	if !isValidScheduleAction(req.ScheduleAction) {
+		log.Warn("ignore unknown schedule action", zap.Int32("action", int32(req.ScheduleAction)))
 		return common.DispatcherID{}, false
 	}
 	if req.Config == nil {
@@ -464,7 +477,7 @@ func (h *SchedulerDispatcherRequestHandler) GetType(event SchedulerDispatcherReq
 	case heartbeatpb.ScheduleAction_Remove:
 		return dynstream.EventType{DataGroup: 2, Property: dynstream.NonBatchable}
 	default:
-		log.Panic("unknown schedule action", zap.Int("action", int(event.ScheduleAction)))
+		log.Warn("ignore unknown schedule action", zap.Int32("action", int32(event.ScheduleAction)))
 	}
 	return dynstream.DefaultEventType
 }
@@ -595,11 +608,14 @@ func newCheckpointTsMessageDynamicStream() dynstream.DynamicStream[int, common.G
 }
 
 type CheckpointTsMessage struct {
+	From node.ID
 	*heartbeatpb.CheckpointTsMessage
 }
 
-func NewCheckpointTsMessage(msg *heartbeatpb.CheckpointTsMessage) CheckpointTsMessage {
-	return CheckpointTsMessage{msg}
+// NewCheckpointTsMessage carries the sender node with persisted checkpoint
+// updates so stale maintainers cannot advance downstream sink watermarks.
+func NewCheckpointTsMessage(from node.ID, msg *heartbeatpb.CheckpointTsMessage) CheckpointTsMessage {
+	return CheckpointTsMessage{From: from, CheckpointTsMessage: msg}
 }
 
 type CheckpointTsMessageHandler struct{}
@@ -613,10 +629,20 @@ func (h *CheckpointTsMessageHandler) Handle(dispatcherManager *DispatcherManager
 		// TODO: Support batch
 		panic("invalid message count")
 	}
-	if dispatcherManager.GetTableTriggerEventDispatcher() != nil {
-		checkpointTsMessage := messages[0]
-		dispatcherManager.addCheckpointTs(checkpointTsMessage.CheckpointTs)
+	checkpointTsMessage := messages[0]
+	dispatcherManager.MaintainerFenceMu.Lock()
+	defer dispatcherManager.MaintainerFenceMu.Unlock()
+	if !isMaintainerControlMessageAllowed(
+		dispatcherManager,
+		"drop stale checkpoint ts message",
+		"requestMaintainerEpoch",
+		checkpointTsMessage.ChangefeedID,
+		checkpointTsMessage.From,
+		checkpointTsMessage.MaintainerEpoch,
+	) {
+		return false
 	}
+	dispatcherManager.addCheckpointTs(checkpointTsMessage.CheckpointTs)
 	return false
 }
 
@@ -888,7 +914,13 @@ func (h *MergeDispatcherRequestHandler) Handle(dispatcherManager *DispatcherMana
 	) {
 		return false
 	}
-	dispatcherManager.TrackMergeOperator(mergeDispatcherRequest.MergeDispatcherRequest)
+	operator := dispatcherManager.trackMergeOperator(mergeDispatcherRequest.MergeDispatcherRequest)
+	failpoint.Inject("afterTrackMergeOperator", func() {
+		failpoint.Call("github.com/pingcap/ticdc/downstreamadapter/dispatchermanager/afterTrackMergeOperator", operator)
+	})
+	if operator == nil {
+		return false
+	}
 	dispatcherIDs := make([]common.DispatcherID, 0, len(mergeDispatcherRequest.DispatcherIDs))
 	for _, id := range mergeDispatcherRequest.DispatcherIDs {
 		dispatcherIDs = append(dispatcherIDs, common.NewDispatcherIDFromPB(id))
@@ -899,7 +931,7 @@ func (h *MergeDispatcherRequestHandler) Handle(dispatcherManager *DispatcherMana
 		mergeDispatcherRequest.Mode,
 	)
 	if task == nil {
-		dispatcherManager.MaybeCleanupMergeOperator(mergeDispatcherRequest.MergeDispatcherRequest)
+		dispatcherManager.maybeCleanupMergeOperator(operator)
 	}
 	return false
 }

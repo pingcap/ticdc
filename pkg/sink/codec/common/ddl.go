@@ -157,7 +157,7 @@ func GetDDLActionType(query string) timodel.ActionType {
 }
 
 func GetBlockedTables(
-	accessor blockedTableProvider,
+	accessor *TableInfoProvider,
 	ddl *commonEvent.DDLEvent,
 ) *commonEvent.InfluencedTables {
 	action := timodel.ActionType(ddl.Type)
@@ -234,7 +234,7 @@ func GetBlockedTables(
 }
 
 func appendBlockedTableIDs(
-	accessor blockedTableProvider,
+	accessor *TableInfoProvider,
 	dst []int64,
 	defaultSchema string,
 	table *ast.TableName,

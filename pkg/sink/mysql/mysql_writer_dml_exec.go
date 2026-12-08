@@ -17,19 +17,24 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
-	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	dmysql "github.com/go-sql-driver/mysql"
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/log"
+	"github.com/pingcap/ticdc/pkg/common"
 	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/retry"
 	"github.com/pingcap/ticdc/pkg/util"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"go.uber.org/zap"
 )
+
+// Cap pooled args at 16384 (~640 KiB at 40 B per driver.NamedValue) so oversized
+// wide-table spikes are GC'd while sync.Pool shares common buffers across writers and frees them when idle.
+const maxRetainedMultiStmtArgsCap = 16384
 
 // execDMLWithMaxRetries executes prepared DMLs with retry/backoff handling.
 func (w *Writer) execDMLWithMaxRetries(dmls *preparedDMLs) error {
@@ -49,11 +54,6 @@ func (w *Writer) execDMLWithMaxRetries(dmls *preparedDMLs) error {
 
 	tryExec := func() error {
 		start := time.Now()
-		defer func() {
-			if time.Since(start) > w.cfg.SlowQuery {
-				log.Info("Slow Query", zap.Any("sql", dmls.LogWithoutValues()), zap.Any("writerID", w.id))
-			}
-		}()
 		for {
 			var admissionStarted time.Time
 			if w.snapshotSQL != nil {
@@ -93,9 +93,11 @@ func (w *Writer) execDMLWithMaxRetries(dmls *preparedDMLs) error {
 				// use multi stmt way to execute the dmls
 				if err := w.multiStmtExecute(conn, dmls, writeTimeout); err != nil {
 					log.Warn("multiStmtExecute failed, fallback to sequence way",
-						zap.Error(err),
-						zap.Any("sql", dmls.LogWithoutValues()),
-						zap.Int("writerID", w.id))
+						zap.String("keyspace", w.ChangefeedID.Keyspace()),
+						zap.String("changefeedID", w.ChangefeedID.Name()),
+						zap.Int("writerID", w.id),
+						zap.String("sql", dmls.LogWithoutValues()),
+						zap.Error(err))
 					fallbackToSeqWay = true
 					return err
 				}
@@ -105,16 +107,27 @@ func (w *Writer) execDMLWithMaxRetries(dmls *preparedDMLs) error {
 				return err
 			}
 			if admitted {
+				duration := time.Since(start)
+				if duration > w.cfg.SlowQuery {
+					log.Info("slow query",
+						zap.String("keyspace", w.ChangefeedID.Keyspace()),
+						zap.String("changefeedID", w.ChangefeedID.Name()),
+						zap.Int("writerID", w.id),
+						zap.Duration("duration", duration),
+						zap.String("sql", dmls.LogWithoutValues()))
+				}
 				w.statistics.RecordDMLBatch(dmls.rowCount, dmls.approximateSize)
 				return nil
 			}
 		}
 	}
+	attempt := 0
 	err := retry.Do(w.ctx, func() error {
+		attempt++
 		failpoint.Inject("MySQLSinkTxnRandomError", func() {
 			log.Warn("inject MySQLSinkTxnRandomError")
 			err := errors.Trace(driver.ErrBadConn)
-			err = w.logDMLTxnErr(err, time.Now(), w.ChangefeedID.String(), dmls)
+			err = w.logDMLTxnErr(err, time.Now(), w.ChangefeedID, dmls, attempt)
 			failpoint.Return(err)
 		})
 
@@ -129,13 +142,13 @@ func (w *Writer) execDMLWithMaxRetries(dmls *preparedDMLs) error {
 				Number:  uint16(mysql.ErrDupEntry),
 				Message: "Duplicate entry",
 			})
-			err = w.logDMLTxnErr(err, time.Now(), w.ChangefeedID.String(), dmls)
+			err = w.logDMLTxnErr(err, time.Now(), w.ChangefeedID, dmls, attempt)
 			failpoint.Return(err)
 		})
 
 		err := tryExec()
 		if err != nil {
-			return errors.Trace(w.logDMLTxnErr(err, time.Now(), w.ChangefeedID.String(), dmls))
+			return w.logDMLTxnErr(err, time.Now(), w.ChangefeedID, dmls, attempt)
 		}
 		return nil
 	}, retry.WithBackoffBaseDelay(BackoffBaseDelay.Milliseconds()),
@@ -182,17 +195,24 @@ func (w *Writer) sequenceExecute(
 		}
 
 		if execError != nil {
-			log.Error("ExecContext", zap.Error(execError), zap.Any("dmls", dmls), zap.Int("writerID", w.id))
 			if rbErr := tx.Rollback(); rbErr != nil {
 				if !errors.Is(errors.Cause(rbErr), context.Canceled) {
-					log.Warn("failed to rollback txn", zap.Error(rbErr), zap.Int("writerID", w.id))
+					log.Warn("rollback txn failed",
+						zap.String("keyspace", w.ChangefeedID.Keyspace()),
+						zap.String("changefeedID", w.ChangefeedID.Name()),
+						zap.Int("writerID", w.id),
+						zap.Error(rbErr))
 				}
 			}
 			cancelFunc()
-			return errors.WrapError(errors.ErrMySQLTxnError, errors.WithMessage(execError, fmt.Sprintf("Failed to execute DMLs, query info:%s, args:%v; ", query, util.RedactArgs(args))))
+			return errors.WrapError(errors.ErrMySQLTxnError, execError)
 		}
 		if rowsAffected, err := res.RowsAffected(); err != nil {
-			log.Warn("get rows affected rows failed", zap.Error(err))
+			log.Warn("get rows affected failed",
+				zap.String("keyspace", w.ChangefeedID.Keyspace()),
+				zap.String("changefeedID", w.ChangefeedID.Name()),
+				zap.Int("writerID", w.id),
+				zap.Error(err))
 		} else {
 			w.recordRowsAffected(rowsAffected, dmls.rowTypes[i])
 		}
@@ -201,20 +221,59 @@ func (w *Writer) sequenceExecute(
 	return nil
 }
 
+var multiStmtArgsPool = sync.Pool{
+	New: func() any {
+		buf := make([]driver.NamedValue, 0, 256)
+		return &buf
+	},
+}
+
+func buildMultiStmtTxnSQL(sqls []string) string {
+	sqlLen := len("BEGIN;") + len(";COMMIT;") + max(len(sqls)-1, 0)
+	for _, sqlStr := range sqls {
+		sqlLen += len(sqlStr)
+	}
+	var sqlBuilder strings.Builder
+	sqlBuilder.Grow(sqlLen)
+	sqlBuilder.WriteString("BEGIN;")
+	for i, sqlStr := range sqls {
+		if i > 0 {
+			sqlBuilder.WriteByte(';')
+		}
+		sqlBuilder.WriteString(sqlStr)
+	}
+	sqlBuilder.WriteString(";COMMIT;")
+	return sqlBuilder.String()
+}
+
 // multiStmtExecute runs SQLs using the multi-statements protocol with an implicit transaction.
 func (w *Writer) multiStmtExecute(
 	conn *sql.Conn,
 	dmls *preparedDMLs, writeTimeout time.Duration,
 ) error {
-	var multiStmtArgs []driver.NamedValue
+	totalArgs := 0
+	for _, values := range dmls.values {
+		totalArgs += len(values)
+	}
+	argsBufPtr := multiStmtArgsPool.Get().(*[]driver.NamedValue)
+	multiStmtArgs := (*argsBufPtr)[:0]
+	if cap(multiStmtArgs) < totalArgs {
+		multiStmtArgs = make([]driver.NamedValue, 0, totalArgs)
+	}
+	defer func() {
+		clear(multiStmtArgs)
+		if cap(multiStmtArgs) <= maxRetainedMultiStmtArgsCap {
+			*argsBufPtr = multiStmtArgs[:0]
+		}
+		multiStmtArgsPool.Put(argsBufPtr)
+	}()
 	for _, values := range dmls.values {
 		for _, value := range values {
 			multiStmtArgs = append(multiStmtArgs, driver.NamedValue{Ordinal: len(multiStmtArgs) + 1, Value: value})
 		}
 	}
-	multiStmtSQL := strings.Join(dmls.sqls, ";")
-	// we use BEGIN and COMMIT to ensure the transaction is atomic.
-	multiStmtSQLWithTxn := "BEGIN;" + multiStmtSQL + ";COMMIT;"
+
+	multiStmtSQLWithTxn := buildMultiStmtTxnSQL(dmls.sqls)
 
 	ctx, cancel := context.WithTimeout(w.ctx, writeTimeout)
 	defer cancel()
@@ -242,15 +301,13 @@ func (w *Writer) multiStmtExecute(
 			_, rbErr := execer.ExecContext(rbCtx, "ROLLBACK", nil)
 			rbCancel()
 			if rbErr != nil {
-				log.Info("failed to rollback after multi statement exec error",
+				log.Warn("rollback after multi statement exec error failed",
+					zap.String("keyspace", w.ChangefeedID.Keyspace()),
+					zap.String("changefeedID", w.ChangefeedID.Name()),
 					zap.Int("writerID", w.id),
 					zap.Error(rbErr))
 			}
-			args := make([]any, len(multiStmtArgs))
-			for i, arg := range multiStmtArgs {
-				args[i] = arg.Value
-			}
-			return errors.WrapError(errors.ErrMySQLTxnError, errors.WithMessage(err, fmt.Sprintf("Failed to execute DMLs, query info:%s, args:%v; ", multiStmtSQLWithTxn, util.RedactArgs(args))))
+			return errors.WrapError(errors.ErrMySQLTxnError, err)
 		}
 		var rowsAffected int64
 		for _, affected := range res.(dmysql.Result).AllRowsAffected() {
@@ -261,31 +318,39 @@ func (w *Writer) multiStmtExecute(
 	})
 }
 
-// logDMLTxnErr prints retryable/irretryable errors with contextual information.
+// logDMLTxnErr prints retryable/non-retryable DML execution errors with contextual information.
+// sequenceExecute and multiStmtExecute intentionally omit raw SQL and arguments from returned errors
+// so that DML SQL and redacted values appear only in this log.
 func (w *Writer) logDMLTxnErr(
-	err error, start time.Time, changefeed string,
-	dmls *preparedDMLs,
+	err error, start time.Time, changefeed common.ChangeFeedID,
+	dmls *preparedDMLs, attempt int,
 ) error {
 	if isRetryableDMLError(err) {
+		dmlSummary := dmls.LogWithoutValues()
+		if attempt <= 1 || uint64(attempt) >= w.cfg.DMLMaxRetry {
+			dmlSummary = dmls.String()
+		}
 		log.Warn("execute DMLs with error, retry later",
-			zap.String("changefeed", changefeed),
+			zap.String("keyspace", changefeed.Keyspace()),
+			zap.String("changefeedID", changefeed.Name()),
+			zap.Int("attempt", attempt),
 			zap.Duration("duration", time.Since(start)),
-			zap.Any("tsPairs", dmls.tsPairs),
 			zap.Int("count", dmls.rowCount),
-			zap.String("dmls", dmls.String()),
+			zap.String("dmls", dmlSummary),
 			zap.Int("writerID", w.id),
 			zap.Error(err))
 	} else {
 		if !w.checkIsDuplicateEntryError(err) {
 			log.Error("execute DMLs with error, can not retry",
-				zap.String("changefeed", changefeed),
+				zap.String("keyspace", changefeed.Keyspace()),
+				zap.String("changefeedID", changefeed.Name()),
+				zap.Int("attempt", attempt),
 				zap.Duration("duration", time.Since(start)),
-				zap.Any("tsPairs", dmls.tsPairs),
 				zap.Int("count", dmls.rowCount),
 				zap.String("dmls", dmls.String()),
 				zap.Int("writerID", w.id),
 				zap.Error(err))
 		}
 	}
-	return errors.WithMessage(err, fmt.Sprintf("Failed query info: %s; ", dmls.String()))
+	return err
 }

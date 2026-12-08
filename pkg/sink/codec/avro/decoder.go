@@ -18,7 +18,6 @@ import (
 	"database/sql"
 	"encoding/binary"
 	"encoding/json"
-	"maps"
 	"math"
 	"math/big"
 	"strconv"
@@ -38,7 +37,6 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/types"
-	"github.com/pingcap/tidb/pkg/util/chunk"
 	"go.uber.org/zap"
 )
 
@@ -52,9 +50,6 @@ type decoder struct {
 
 	upstreamTiDB *sql.DB
 	cache        *common.TableInfoProvider
-
-	// valueSchemas supplies the column layout for subsequent key-only deletes.
-	valueSchemas map[[2]string]map[string]any
 
 	schemaM schemamanager.SchemaManager
 	codecs  *lru.Cache
@@ -78,7 +73,6 @@ func NewDecoder(
 		codecs:       codecs,
 		upstreamTiDB: db,
 		cache:        common.NewTableInfoProvider(),
-		valueSchemas: make(map[[2]string]map[string]any),
 	}
 }
 
@@ -130,24 +124,10 @@ func (d *decoder) NextResolvedEvent() uint64 {
 	return ts
 }
 
-// NextDMLMessage returns the next row changed message if exists
-func (d *decoder) NextDMLMessage() *common.DMLMessage {
+// NextDMLEvent returns the next row changed event if exists
+func (d *decoder) NextDMLEvent() *commonEvent.DMLEvent {
 	keyMap, valueMap, valueSchema, isDelete, hasValue, deleteCommitTs := d.decodeDMLPayload()
-	schemaName, tableName := schemaAndTableName(valueSchema)
-	commitTs := deleteCommitTs
-	if hasValue {
-		commitTs = uint64(valueMap[tidbCommitTs].(int64))
-	}
-	rowType := commonType.RowTypeInsert
-	if isDelete {
-		rowType = commonType.RowTypeDelete
-	} else if operation, ok := valueMap[tidbOp]; ok && operation == updateOperation {
-		rowType = commonType.RowTypeUpdate
-	}
-	tableID := d.cache.AllocateTableID(schemaName, tableName)
-	return common.NewDMLMessage(tableID, schemaName, tableName, commitTs, rowType, func() *commonEvent.DMLEvent {
-		return d.assembleDMLEventFromDecoded(keyMap, valueMap, valueSchema, isDelete, hasValue, deleteCommitTs)
-	})
+	return d.assembleDMLEventFromDecoded(keyMap, valueMap, valueSchema, isDelete, hasValue, deleteCommitTs)
 }
 
 func (d *decoder) decodeDMLPayload() (
@@ -174,33 +154,17 @@ func (d *decoder) decodeDMLPayload() (
 	isDelete = !hasValue
 	if !hasValue {
 		// Legacy delete event only has the key payload or a delete marker value.
-		// Reuse the last value schema to preserve the full column layout.
+		// Its full column layout is resolved from the shared TableInfoProvider.
 		if isDeleteValue {
 			deleteCommitTs = d.decodeDeleteCommitTs()
 		}
 		valueMap = keyMap
 		valueSchema = keySchema
-		schemaName, tableName := schemaAndTableName(keySchema)
-		if cached := d.valueSchemas[[2]string{schemaName, tableName}]; cached != nil {
-			valueSchema = cached
-			valueMap = maps.Clone(keyMap)
-			for _, field := range cached["fields"].([]any) {
-				name := field.(map[string]any)["name"].(string)
-				if isAvroExtensionField(name) {
-					break
-				}
-				if _, ok := valueMap[name]; !ok {
-					valueMap[name] = nil
-				}
-			}
-		}
 	} else {
 		valueMap, valueSchema, err = d.decodeValue(ctx)
 		if err != nil {
 			log.Panic("decode value failed", zap.Error(err))
 		}
-		schemaName, tableName := schemaAndTableName(valueSchema)
-		d.valueSchemas[[2]string{schemaName, tableName}] = valueSchema
 		if operation, ok := valueMap[tidbOp]; ok {
 			isDelete = operation == deleteOperation
 		}
@@ -292,7 +256,7 @@ func (d *decoder) decodeDeleteCommitTs() uint64 {
 // assembleEvent return a row changed event
 // keyMap hold primary key or unique key columns
 // valueMap holds all columns for insert/update and before-value delete.
-// Legacy deletes use key values with NULLs for non-key columns from the cached schema.
+// Legacy deletes pass key columns and resolve the full layout from TableInfoProvider.
 // schema is corresponding to the valueMap, it can be used to decode the valueMap to construct columns.
 func assembleEvent(
 	cache *common.TableInfoProvider, keyMap, valueMap, schema map[string]any,
@@ -303,7 +267,7 @@ func assembleEvent(
 		return nil, errors.ErrCodecDecode.GenWithStack("schema fields should be a map")
 	}
 
-	columns, data, precise, err := avroData2Columns(valueMap, fields)
+	columns, data, err := avroData2Columns(valueMap, fields)
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
@@ -314,7 +278,7 @@ func assembleEvent(
 	}
 	var beforeData map[string]any
 	if hasBefore {
-		_, beforeData, _, err = avroData2Columns(beforeMap, fields)
+		_, beforeData, err = avroData2Columns(beforeMap, fields)
 		if err != nil {
 			return nil, errors.Trace(err)
 		}
@@ -347,7 +311,7 @@ func assembleEvent(
 	}
 
 	schemaName, tableName := schemaAndTableName(schema)
-
+	event := new(commonEvent.DMLEvent)
 	var commitTs int64
 	if hasValue {
 		o, ok := valueMap[tidbCommitTs]
@@ -355,27 +319,28 @@ func assembleEvent(
 			return nil, errors.ErrCodecDecode.GenWithStack("commit ts not found")
 		}
 		commitTs = o.(int64)
+		event.TableInfo = queryTableInfo(cache, schemaName, tableName, uint64(commitTs), columns, keyMap, data, beforeData)
 	}
-
 	if !hasValue {
 		commitTs = int64(deleteCommitTs)
+		lookupTs := uint64(commitTs)
+		if lookupTs == 0 {
+			// Legacy tombstones without watermark carry no commit-ts; use the
+			// newest active layout if no subsequent DDL invalidated it.
+			lookupTs = math.MaxUint64
+		}
+		event.TableInfo = lookupCachedTableInfo(cache, schemaName, tableName, lookupTs, columns, keyMap)
 	}
-
-	lookupTs := uint64(commitTs)
-	if !hasValue && lookupTs == 0 {
-		// Legacy tombstones without watermark carry no commit-ts; use the
-		// newest active layout if no subsequent DDL invalidated it.
-		lookupTs = math.MaxUint64
-	}
-	event := new(commonEvent.DMLEvent)
-	event.TableInfo = queryTableInfo(cache, schemaName, tableName, lookupTs, columns, keyMap, hasValue && precise)
 	event.StartTs = uint64(commitTs)
 	event.CommitTs = uint64(commitTs)
 	event.PhysicalTableID = event.TableInfo.TableName.TableID
-	event.Rows = chunk.NewChunkFromPoolWithCapacity(event.TableInfo.GetFieldSlice(), chunk.InitialCapacity)
-	event.AddPostFlushFunc(func() {
-		event.Rows.Destroy(chunk.InitialCapacity, event.TableInfo.GetFieldSlice())
-	})
+	rowCap := 1
+	if !isDelete && (hasBefore || updateWithoutBefore) {
+		rowCap = 2
+	}
+	var release func()
+	event.Rows, release = common.NewRowsChunk(event.TableInfo.GetFieldSlice(), rowCap)
+	event.AddPostFlushFunc(release)
 	event.Length++
 	if isDelete {
 		if hasValue {
@@ -438,8 +403,7 @@ func extractBeforeValueMap(valueMap map[string]any) (map[string]any, bool, error
 
 func avroData2Columns(
 	valueMap map[string]any, fields []any,
-) ([]*timodel.ColumnInfo, map[string]any, bool, error) {
-	precise := true
+) ([]*timodel.ColumnInfo, map[string]any, error) {
 	columns := make([]*timodel.ColumnInfo, 0, len(valueMap))
 	data := make(map[string]any, 0)
 	// fields is ordered by the column id, so iterate over it to build columns
@@ -447,7 +411,7 @@ func avroData2Columns(
 	for idx, item := range fields {
 		field, ok := item.(map[string]any)
 		if !ok {
-			return nil, nil, false, errors.ErrCodecDecode.GenWithStack("schema field should be a map")
+			return nil, nil, errors.ErrCodecDecode.GenWithStack("schema field should be a map")
 		}
 		// Extension fields are not real columns, so break here.
 		colName := field["name"].(string)
@@ -475,11 +439,11 @@ func avroData2Columns(
 		flag := flagFromTiDBType(tidbType)
 		value, ok := valueMap[colName]
 		if !ok {
-			return nil, nil, false, errors.ErrCodecDecode.GenWithStack("value not found")
+			return nil, nil, errors.ErrCodecDecode.GenWithStack("value not found")
 		}
 		value, err := getColumnValue(value, holder, mysqlType, flag)
 		if err != nil {
-			return nil, nil, false, errors.Trace(err)
+			return nil, nil, errors.Trace(err)
 		}
 		data[colName] = value
 
@@ -502,12 +466,11 @@ func avroData2Columns(
 				// digits are zeros, so the written value stays the same. Leave
 				// the layout uncached: only a value reveals the precision.
 				tiCol.SetDecimal(types.MaxFsp)
-				precise = false
 			}
 		}
 		columns = append(columns, tiCol)
 	}
-	return columns, data, precise, nil
+	return columns, data, nil
 }
 
 func schemaAndTableName(schema map[string]any) (string, string) {
@@ -519,21 +482,78 @@ func schemaAndTableName(schema map[string]any) (string, string) {
 	return parts[1], schema["name"].(string)
 }
 
+func hasKnownDuration(colName string, data, beforeData map[string]any) bool {
+	if _, ok := data[colName].(types.Duration); ok {
+		return true
+	}
+	_, ok := beforeData[colName].(types.Duration)
+	return ok
+}
+
+func hasAllDurationPrecisions(columns []*timodel.ColumnInfo, data, beforeData map[string]any) bool {
+	for _, col := range columns {
+		if col.GetType() == mysql.TypeDuration && !hasKnownDuration(col.Name.O, data, beforeData) {
+			return false
+		}
+	}
+	return true
+}
+
+func lookupCachedTableInfo(
+	cache *common.TableInfoProvider, schemaName, tableName string, commitTs uint64,
+	columns []*timodel.ColumnInfo, keyMap map[string]any,
+) *commonType.TableInfo {
+	if _, cached := cache.ReadAt(schemaName, tableName, commitTs); cached != nil {
+		return cached
+	}
+	return newTableInfo(cache, schemaName, tableName, columns, keyMap)
+}
+
 func queryTableInfo(
 	cache *common.TableInfoProvider, schemaName, tableName string, commitTs uint64,
-	columns []*timodel.ColumnInfo, keyMap map[string]any, cacheable bool,
+	columns []*timodel.ColumnInfo, keyMap, data, beforeData map[string]any,
 ) *commonType.TableInfo {
-	version, tableInfo := cache.ReadAt(schemaName, tableName, commitTs)
-	if tableInfo != nil {
-		return tableInfo
+	version, cached := cache.ReadAt(schemaName, tableName, commitTs)
+	if cached != nil && tableInfoMatchesColumns(cached, columns, keyMap, data, beforeData) {
+		return cached
 	}
-	tableInfo = newTableInfo(cache, schemaName, tableName, columns, keyMap)
-	// A key-only delete has the handle columns alone, and a NULL time column
-	// has no decimal yet; neither may define the layout of later rows.
-	if cacheable {
+	tableInfo := newTableInfo(cache, schemaName, tableName, columns, keyMap)
+	// A NULL TIME column carries no decimal yet and must not define the layout
+	// of later rows. When a cached entry already exists for this version with a
+	// different column layout (for example, decoders straddling an unrecorded
+	// DDL), rebuild for this event without overwriting the entry needed by
+	// lagging decoders.
+	if cached == nil && hasAllDurationPrecisions(columns, data, beforeData) {
 		cache.Write(schemaName, tableName, version, tableInfo)
 	}
 	return tableInfo
+}
+
+func tableInfoMatchesColumns(
+	tableInfo *commonType.TableInfo, columns []*timodel.ColumnInfo, keyMap, data, beforeData map[string]any,
+) bool {
+	cachedCols := tableInfo.GetColumns()
+	if len(cachedCols) != len(columns) {
+		return false
+	}
+	for i, col := range columns {
+		cachedCol := cachedCols[i]
+		if cachedCol.Name.O != col.Name.O || cachedCol.GetType() != col.GetType() {
+			return false
+		}
+		if col.GetType() == mysql.TypeDuration && hasKnownDuration(col.Name.O, data, beforeData) &&
+			cachedCol.GetDecimal() != col.GetDecimal() {
+			return false
+		}
+		if (cachedCol.GetFlag() &^ mysql.PriKeyFlag) != (col.GetFlag() &^ mysql.PriKeyFlag) {
+			return false
+		}
+		_, inKey := keyMap[col.Name.O]
+		if inKey != mysql.HasPriKeyFlag(cachedCol.GetFlag()) {
+			return false
+		}
+	}
+	return true
 }
 
 func newTableInfo(cache *common.TableInfoProvider, schemaName, tableName string, columns []*timodel.ColumnInfo, keyMap map[string]any) *commonType.TableInfo {

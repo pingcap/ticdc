@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/golang/mock/gomock"
+	"github.com/pingcap/failpoint"
 	"github.com/pingcap/ticdc/downstreamadapter/dispatcher"
 	"github.com/pingcap/ticdc/downstreamadapter/eventcollector"
 	"github.com/pingcap/ticdc/downstreamadapter/sink"
@@ -134,7 +135,7 @@ func createTestManager(t *testing.T) *DispatcherManager {
 		routing.Router{},
 		0,
 		0,
-		make(chan dispatcher.TableSpanStatusWithSeq, 8192),
+		make(chan *heartbeatpb.TableSpanStatus, 8192),
 		blockStatusBufferSize,
 		make(chan error, 1),
 	)
@@ -277,69 +278,162 @@ func (s *bootstrapSchemaStoreForTest) RegisterKeyspace(
 	return nil
 }
 
-func TestCollectComponentStatusWhenChangedWatermarkSeqNoFallback(t *testing.T) {
-	manager := createTestManager(t)
+func TestCollectComponentStatusWhenChangedIncludesNewDispatchers(t *testing.T) {
+	for _, mode := range []int64{common.DefaultMode, common.RedoMode} {
+		t.Run(common.StringMode(mode), func(t *testing.T) {
+			manager := newWatermarkTestManager(t, mode)
+			cached := &manager.latestWatermark
+			if common.IsRedoMode(mode) {
+				cached = &manager.latestRedoWatermark
+			}
+			cached.Set(&heartbeatpb.Watermark{CheckpointTs: 500, ResolvedTs: 500})
 
-	manager.latestWatermark.Set(&heartbeatpb.Watermark{
-		CheckpointTs: 1000,
-		ResolvedTs:   1000,
-		Seq:          100,
-	})
-	manager.latestRedoWatermark.Set(&heartbeatpb.Watermark{
-		CheckpointTs: 1000,
-		ResolvedTs:   1000,
-		Seq:          200,
-	})
+			addDispatcher := func(tableID int64, startTs uint64, state heartbeatpb.ComponentState) *dispatcher.BasicDispatcher {
+				id := common.NewDispatcherID()
+				span := common.TableIDToComparableSpan(1, tableID)
+				if common.IsRedoMode(mode) {
+					d := dispatcher.NewRedoDispatcher(id, &span,
+						startTs, 0, manager.redoSchemaIDToDispatchers, false, false, 0, 0,
+						manager.sink, manager.sharedInfo)
+					d.SetComponentStatus(state)
+					manager.redoDispatcherMap.Set(id, d)
+					return d.BasicDispatcher
+				}
+				d := dispatcher.NewEventDispatcher(id, &span, startTs, 0,
+					manager.schemaIDToDispatchers, false, false, 0,
+					manager.sink, manager.sharedInfo, false, nil)
+				d.SetComponentStatus(state)
+				manager.dispatcherMap.Set(id, d)
+				return d.BasicDispatcher
+			}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() {
-		manager.collectComponentStatusWhenChanged(ctx)
-		close(done)
-	}()
-	defer func() {
-		cancel()
-		<-done
-	}()
+			// The cached aggregate predates both new dispatchers. The moved table
+			// still has an unflushed DML, even though it has received a later resolved ts.
+			moved := addDispatcher(1, 100, heartbeatpb.ComponentState_Working)
+			pending := &event.DMLEvent{StartTs: 90, CommitTs: 101}
+			require.True(t, moved.AddDMLEventsToSink([]*event.DMLEvent{pending}, func() {}))
+			moved.SetStartTs(800)
+			preparing := addDispatcher(3, 0, heartbeatpb.ComponentState_Preparing)
+			other := addDispatcher(2, 900, heartbeatpb.ComponentState_Working)
+			seq := uint64(3)
 
-	statusesChan := manager.sharedInfo.GetStatusesChan()
-	statusesChan <- dispatcher.TableSpanStatusWithSeq{
-		TableSpanStatus: &heartbeatpb.TableSpanStatus{
-			ID:              common.NewDispatcherID().ToPB(),
-			ComponentStatus: heartbeatpb.ComponentState_Working,
-			CheckpointTs:    900,
-			Mode:            common.DefaultMode,
-		},
-		Seq: 10,
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				manager.collectComponentStatusWhenChanged(ctx)
+			}()
+			defer func() {
+				cancel()
+				<-done
+			}()
+
+			collect := func() *heartbeatpb.HeartBeatRequest {
+				manager.sharedInfo.GetStatusesChan() <- &heartbeatpb.TableSpanStatus{
+					ID: other.GetId().ToPB(), ComponentStatus: heartbeatpb.ComponentState_Working,
+					CheckpointTs: other.GetCheckpointTs(), Mode: mode,
+				}
+				dequeueCtx, cancelDequeue := context.WithTimeout(ctx, time.Second)
+				defer cancelDequeue()
+				request := manager.heartbeatRequestQueue.Dequeue(dequeueCtx)
+				require.NotNil(t, request)
+				require.Len(t, request.Request.Statuses, 1)
+				return request.Request
+			}
+			watermark := func(request *heartbeatpb.HeartBeatRequest) *heartbeatpb.Watermark {
+				if common.IsRedoMode(mode) {
+					return request.RedoWatermark
+				}
+				return request.Watermark
+			}
+
+			got := watermark(collect())
+			require.Equal(t, seq, got.Seq)
+			require.Equal(t, uint64(100), got.CheckpointTs)
+			require.Equal(t, uint64(100), got.ResolvedTs)
+
+			// Status heartbeats retain conservative registration bounds until the
+			// periodic scan refreshes progress, even after the DML is acknowledged.
+			preparing.SetComponentStatus(heartbeatpb.ComponentState_MergeReady)
+			pending.PostFlush()
+			got = watermark(collect())
+			require.Equal(t, seq, got.Seq)
+			require.Equal(t, uint64(100), got.CheckpointTs)
+
+			// A periodic aggregate covering this generation can be reused unchanged,
+			// including its last-synced timestamp.
+			periodic := watermark(manager.aggregateDispatcherHeartbeats(false))
+			got = watermark(collect())
+			require.Equal(t, periodic, got)
+			require.Equal(t, seq, got.Seq)
+			require.Equal(t, uint64(800), got.CheckpointTs)
+			if common.IsDefaultMode(mode) {
+				require.Equal(t, uint64(101), got.LastSyncedTs)
+			}
+		})
 	}
+}
 
-	dequeueCtx, cancelDequeue := context.WithTimeout(context.Background(), time.Second)
-	req := manager.heartbeatRequestQueue.Dequeue(dequeueCtx)
-	cancelDequeue()
+func TestDispatcherRegisteredBeforeReceivingEvents(t *testing.T) {
+	for _, mode := range []int64{common.DefaultMode, common.RedoMode} {
+		for _, initial := range []struct {
+			name       string
+			checkpoint uint64
+		}{{"empty", 0}, {"cached", 500}} {
+			t.Run(common.StringMode(mode)+"/"+initial.name, func(t *testing.T) {
+				manager := newWatermarkTestManager(t, mode)
+				manager.metricCreateDispatcherDuration = createDispatcherDuration.WithLabelValues("default", "test", "eventDispatcher")
+				manager.metricRedoCreateDispatcherDuration = createDispatcherDuration.WithLabelValues("default", "test", "redoDispatcher")
+				manager.latestWatermark = NewWatermark(initial.checkpoint)
+				manager.latestRedoWatermark = NewWatermark(initial.checkpoint)
 
-	require.NotNil(t, req)
-	require.NotNil(t, req.Request)
-	require.NotNil(t, req.Request.Watermark)
-	require.Equal(t, uint64(100), req.Request.Watermark.Seq)
-
-	statusesChan <- dispatcher.TableSpanStatusWithSeq{
-		TableSpanStatus: &heartbeatpb.TableSpanStatus{
-			ID:              common.NewDispatcherID().ToPB(),
-			ComponentStatus: heartbeatpb.ComponentState_Working,
-			CheckpointTs:    800,
-			Mode:            common.RedoMode,
-		},
-		Seq: 20,
+				var target dispatcher.Dispatcher
+				var watermark *heartbeatpb.Watermark
+				registered := false
+				const point = "github.com/pingcap/ticdc/downstreamadapter/dispatchermanager/beforeRegisterDispatcher"
+				require.NoError(t, failpoint.EnableCall(point, func(d dispatcher.Dispatcher) {
+					target = d
+					resolved := event.NewResolvedEvent(100, d.GetId(), 0)
+					d.HandleEvents([]dispatcher.DispatcherEvent{dispatcher.NewDispatcherEvent(nil, resolved)}, func() {})
+					status := <-manager.sharedInfo.GetStatusesChan()
+					require.Equal(t, heartbeatpb.ComponentState_Working, status.ComponentStatus)
+					if common.IsRedoMode(mode) {
+						_, registered = manager.redoDispatcherMap.Get(d.GetId())
+						watermark = getStatusWatermark(&manager.latestRedoWatermark, manager.redoDispatcherMap)
+					} else {
+						_, registered = manager.dispatcherMap.Get(d.GetId())
+						watermark = getStatusWatermark(&manager.latestWatermark, manager.dispatcherMap)
+					}
+				}))
+				t.Cleanup(func() {
+					require.NoError(t, failpoint.Disable(point))
+					if manager.heartBeatTask != nil {
+						manager.heartBeatTask.Cancel()
+					}
+					if target != nil {
+						appcontext.GetService[*eventcollector.EventCollector](appcontext.EventCollector).RemoveDispatcher(target)
+						target.Remove()
+					}
+				})
+				id := common.NewDispatcherID()
+				span := common.TableIDToComparableSpan(1, 1)
+				infos := map[common.DispatcherID]dispatcherCreateInfo{
+					id: {ID: id, TableSpan: &span, StartTs: 100},
+				}
+				if common.IsRedoMode(mode) {
+					require.NoError(t, manager.newRedoDispatchers(infos, false))
+				} else {
+					require.NoError(t, manager.newEventDispatchers(infos, false))
+				}
+				if target == nil {
+					t.Skip("requires failpoint instrumentation")
+				}
+				require.Equal(t, uint64(100), watermark.CheckpointTs)
+				require.True(t, registered, "dispatcher must join checkpoint calculation before it can report Working")
+				require.Equal(t, uint64(1), watermark.Seq)
+			})
+		}
 	}
-
-	dequeueCtx, cancelDequeue = context.WithTimeout(context.Background(), time.Second)
-	req = manager.heartbeatRequestQueue.Dequeue(dequeueCtx)
-	cancelDequeue()
-
-	require.NotNil(t, req)
-	require.NotNil(t, req.Request)
-	require.NotNil(t, req.Request.RedoWatermark)
-	require.Equal(t, uint64(200), req.Request.RedoWatermark.Seq)
 }
 
 func TestCollectBlockStatusRequestSplitsOversizedMessages(t *testing.T) {
@@ -696,32 +790,12 @@ func TestCheckpointTsMessageHandlerSkipsWriteAfterLocalFence(t *testing.T) {
 	heartbeatCollector.isClosed.Store(true)
 	appcontext.SetService(appcontext.HeartbeatCollector, heartbeatCollector)
 
-	handlerStarted := make(chan struct{})
-	proceed := make(chan struct{})
-	handlerDone := make(chan struct{})
-	go func() {
-		close(handlerStarted)
-		<-proceed
-		handler := &CheckpointTsMessageHandler{}
-		handler.Handle(manager, NewCheckpointTsMessage(&heartbeatpb.CheckpointTsMessage{
-			ChangefeedID: manager.changefeedID.ToPB(),
-			CheckpointTs: 100,
-		}))
-		close(handlerDone)
-	}()
-
-	select {
-	case <-handlerStarted:
-	case <-time.After(time.Second):
-		require.FailNow(t, "handler goroutine should start")
-	}
 	manager.LocalFence()
-	close(proceed)
-	select {
-	case <-handlerDone:
-	case <-time.After(time.Second):
-		require.FailNow(t, "handler should return without writing checkpoint ts")
-	}
+	handler := &CheckpointTsMessageHandler{}
+	handler.Handle(manager, NewCheckpointTsMessage(manager.GetMaintainerID(), &heartbeatpb.CheckpointTsMessage{
+		ChangefeedID: manager.changefeedID.ToPB(),
+		CheckpointTs: 100,
+	}))
 }
 
 func TestLocalFenceWithRedoEnabledBeforeRedoSinkInitialized(t *testing.T) {
@@ -985,15 +1059,17 @@ func TestDoMerge(t *testing.T) {
 	// Add dispatchers to manager
 	manager.dispatcherMap.Set(dispatcher1.GetId(), dispatcher1)
 	manager.dispatcherMap.Set(dispatcher2.GetId(), dispatcher2)
+	other := createTestDispatcher(t, manager, common.NewDispatcherID(), 2, []byte("a"), []byte("z"))
+	other.SetStartTs(500)
+	manager.dispatcherMap.Set(other.GetId(), other)
 
 	mergedID := common.NewDispatcherID()
 	task := manager.mergeEventDispatcher([]common.DispatcherID{
 		dispatcher1.GetId(),
 		dispatcher2.GetId(),
 	}, mergedID)
-
-	// Execute DoMerge
-	doMerge(task, task.manager.dispatcherMap)
+	inFlightWatermark := getStatusWatermark(&manager.latestWatermark, manager.dispatcherMap)
+	doMerge(task, manager.dispatcherMap)
 
 	// Verify merged dispatcher state
 	mergedDispatcherAfter, exists := manager.dispatcherMap.Get(mergedID)
@@ -1008,6 +1084,15 @@ func TestDoMerge(t *testing.T) {
 	require.False(t, exists)
 	_, exists = manager.dispatcherMap.Get(dispatcher2.GetId())
 	require.False(t, exists)
+
+	t.Cleanup(mergedDispatcherAfter.Remove)
+	resolved := event.NewResolvedEvent(200, mergedID, 0)
+	mergedDispatcherAfter.HandleEvents([]dispatcher.DispatcherEvent{dispatcher.NewDispatcherEvent(nil, resolved)}, func() {})
+	status := <-manager.sharedInfo.GetStatusesChan()
+	watermark := getStatusWatermark(&manager.latestWatermark, manager.dispatcherMap)
+	require.Equal(t, uint64(200), watermark.CheckpointTs)
+	require.Equal(t, mergedID, common.NewDispatcherIDFromPB(status.ID))
+	require.Greater(t, watermark.Seq, inFlightWatermark.Seq, "activation must invalidate scans that excluded the merged dispatcher")
 }
 
 // TestDoMergeKeepsMergeJournalUntilSourcesAreCleaned covers maintainer failover between merged
@@ -1040,7 +1125,7 @@ func TestDoMergeKeepsMergeJournalUntilSourcesAreCleaned(t *testing.T) {
 		MergedDispatcherID: mergedID.ToPB(),
 		Mode:               common.DefaultMode,
 	}
-	manager.TrackMergeOperator(mergeReq)
+	manager.trackMergeOperator(mergeReq)
 	task := manager.mergeEventDispatcher([]common.DispatcherID{
 		dispatcher1.GetId(),
 		dispatcher2.GetId(),
@@ -1116,7 +1201,7 @@ func TestTrackMergeOperatorClonesRequest(t *testing.T) {
 		MaintainerEpoch:    7,
 	}
 
-	manager.TrackMergeOperator(mergeReq)
+	manager.trackMergeOperator(mergeReq)
 	mergeReq.MaintainerEpoch = 8
 	mergeReq.DispatcherIDs[0].Low ^= 1
 
@@ -1138,7 +1223,7 @@ func TestTrackMergeOperatorClonesRequest(t *testing.T) {
 // zero-value map key or appear in later bootstrap responses.
 func TestTrackMergeOperatorRejectsZeroMergedDispatcherID(t *testing.T) {
 	manager := createTestManager(t)
-	manager.TrackMergeOperator(&heartbeatpb.MergeDispatcherRequest{
+	manager.trackMergeOperator(&heartbeatpb.MergeDispatcherRequest{
 		ChangefeedID:       manager.changefeedID.ToPB(),
 		DispatcherIDs:      []*heartbeatpb.DispatcherID{common.NewDispatcherID().ToPB(), common.NewDispatcherID().ToPB()},
 		MergedDispatcherID: (&common.DispatcherID{}).ToPB(),

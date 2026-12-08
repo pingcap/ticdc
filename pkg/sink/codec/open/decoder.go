@@ -37,7 +37,6 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/types"
 	tiTypes "github.com/pingcap/tidb/pkg/types"
-	"github.com/pingcap/tidb/pkg/util/chunk"
 	"go.uber.org/zap"
 )
 
@@ -56,15 +55,12 @@ type decoder struct {
 	upstreamTiDB *sql.DB
 }
 
-// NewDecoder creates a new decoder.
+// NewDecoder creates a new decoder, reusing storage when provided.
 func NewDecoder(
-	ctx context.Context, config *common.Config, db *sql.DB,
+	ctx context.Context, config *common.Config, db *sql.DB, storage storeapi.Storage,
 ) (common.EventDecoder, error) {
-	var (
-		storage storeapi.Storage
-		err     error
-	)
-	if config.LargeMessageHandle.EnableClaimCheck() {
+	var err error
+	if storage == nil && config.LargeMessageHandle.EnableClaimCheck() {
 		storageURI := config.LargeMessageHandle.ClaimCheckStorageURI
 		storage, err = util.GetExternalStorageWithDefaultTimeout(ctx, storageURI)
 		if err != nil {
@@ -187,8 +183,8 @@ func (b *decoder) NextDDLEvent() *commonEvent.DDLEvent {
 	return result
 }
 
-// NextDMLMessage implements the Decoder interface
-func (b *decoder) NextDMLMessage() *common.DMLMessage {
+// NextDMLEvent implements the Decoder interface
+func (b *decoder) NextDMLEvent() *commonEvent.DMLEvent {
 	if b.nextKey.Type != common.MessageTypeRow {
 		log.Panic("message type is not row", zap.Any("messageType", b.nextKey.Type))
 	}
@@ -196,15 +192,7 @@ func (b *decoder) NextDMLMessage() *common.DMLMessage {
 	key := *b.nextKey
 	value := b.nextDMLValue()
 	b.nextKey = nil
-
-	rowType := commonType.RowTypeInsert
-	if key.ClaimCheckLocation == "" {
-		rowType = b.rowTypeFromDMLValue(value)
-	}
-	tableID := b.cache.AllocateTableID(key.Schema, key.Table)
-	return common.NewDMLMessage(tableID, key.Schema, key.Table, key.Ts, rowType, func() *commonEvent.DMLEvent {
-		return b.decodeDMLMessage(&key, value)
-	})
+	return b.decodeDMLMessage(&key, value)
 }
 
 func (b *decoder) nextDMLValue() []byte {
@@ -212,33 +200,6 @@ func (b *decoder) nextDMLValue() []byte {
 	value := b.valueBytes[8 : valueLen+8]
 	b.valueBytes = b.valueBytes[valueLen+8:]
 	return append([]byte(nil), value...)
-}
-
-func (b *decoder) rowTypeFromDMLValue(value []byte) commonType.RowType {
-	value, err := common.Decompress(b.config.LargeMessageHandle.LargeMessageHandleCompression, value)
-	if err != nil {
-		log.Panic("decompress failed",
-			zap.String("compression", b.config.LargeMessageHandle.LargeMessageHandleCompression),
-			zap.Any("value", util.RedactAny(value)), zap.Error(err))
-	}
-
-	nextRow := new(messageRow)
-	nextRow.decode(value)
-	return rowTypeFromMessageRow(nextRow)
-}
-
-func rowTypeFromMessageRow(row *messageRow) commonType.RowType {
-	if len(row.Delete) != 0 {
-		return commonType.RowTypeDelete
-	}
-	if len(row.Update) != 0 && len(row.PreColumns) != 0 {
-		return commonType.RowTypeUpdate
-	}
-	if len(row.Update) != 0 {
-		return commonType.RowTypeInsert
-	}
-	log.Panic("unknown event type")
-	return commonType.RowTypeInsert
 }
 
 func (b *decoder) decodeDMLMessage(key *messageKey, value []byte) *commonEvent.DMLEvent {
@@ -596,10 +557,12 @@ func (b *decoder) assembleDMLEvent(key *messageKey, value *messageRow) *commonEv
 	result.CommitTs = key.Ts
 	result.Length++
 
-	chk := chunk.NewChunkFromPoolWithCapacity(tableInfo.GetFieldSlice(), chunk.InitialCapacity)
-	result.AddPostFlushFunc(func() {
-		chk.Destroy(chunk.InitialCapacity, tableInfo.GetFieldSlice())
-	})
+	rowCap := 1
+	if len(value.Delete) == 0 && len(value.Update) != 0 && len(value.PreColumns) != 0 {
+		rowCap = 2
+	}
+	chk, release := common.NewRowsChunk(tableInfo.GetFieldSlice(), rowCap)
+	result.AddPostFlushFunc(release)
 	columns := tableInfo.GetColumns()
 	if len(value.Delete) != 0 {
 		data := collectAllColumnsValue(value.Delete, columns)

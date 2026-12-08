@@ -74,7 +74,7 @@ func TestSnapshotPreparedWideTableParameterLimit(t *testing.T) {
 	w.EnableSnapshotMode(nil)
 	dmls, err := w.prepareDMLs([]*commonEvent.DMLEvent{event})
 	require.NoError(t, err)
-	defer dmlsPool.Put(dmls)
+	defer putPreparedDMLs(dmls)
 	require.Len(t, dmls.sqls, 2)
 	total := 0
 	for i, args := range dmls.values {

@@ -16,6 +16,7 @@ package redo
 import (
 	"context"
 	"fmt"
+	"os"
 	"testing"
 
 	"github.com/google/uuid"
@@ -210,4 +211,11 @@ func TestValidateStorageWithOptionsSkipIOCheck(t *testing.T) {
 	err = ValidateStorageWithOptions(uri, StorageValidationOptions{EnableIOCheck: true})
 	require.Error(t, err)
 	require.NotContains(t, err.Error(), "redo-secret-sentinel")
+}
+
+func TestLocalStorageUsesPrivatePermissions(t *testing.T) {
+	t.Parallel()
+
+	require.Equal(t, os.FileMode(0o600), os.FileMode(DefaultFileMode))
+	require.Equal(t, os.FileMode(0o700), os.FileMode(DefaultDirMode))
 }

@@ -16,8 +16,9 @@ package main
 import (
 	"fmt"
 	"net/http"
+	"os"
 
-	"github.com/go-oauth2/oauth2/v4/errors"
+	oauth2errors "github.com/go-oauth2/oauth2/v4/errors"
 	"github.com/go-oauth2/oauth2/v4/generates"
 	"github.com/go-oauth2/oauth2/v4/manage"
 	"github.com/go-oauth2/oauth2/v4/models"
@@ -25,6 +26,7 @@ import (
 	"github.com/go-oauth2/oauth2/v4/store"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/pingcap/log"
+	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/spf13/cobra"
 	"go.uber.org/zap"
 )
@@ -100,15 +102,30 @@ func main() {
 	cmd := &cobra.Command{
 		Use: "oauth2 server",
 		Run: run,
+		PreRunE: func(_ *cobra.Command, _ []string) error {
+			switch {
+			case serverConfig.tokenSignSecret == "":
+				return errors.ErrInvalidServerOption.GenWithStack("token-secret must not be empty")
+			case serverConfig.clientID == "":
+				return errors.ErrInvalidServerOption.GenWithStack("client-id must not be empty")
+			case serverConfig.clientSecret == "":
+				return errors.ErrInvalidServerOption.GenWithStack("client-secret must not be empty")
+			}
+			return nil
+		},
 	}
 	// Flags for the root command
 	cmd.Flags().StringVar(&serverConfig.tokenSignSecret, "token-secret",
-		"SJhX36_KapYSybBtJq35lxX_Brr4LRURSkm7QmXJGmy8pUFW9EIOcVQPsykz9-jj", "Secret to sign token")
-	cmd.Flags().StringVar(&serverConfig.clientID, "client-id", "1234", "Client ID of oauth2")
-	cmd.Flags().StringVar(&serverConfig.clientSecret, "client-secret", "e0KVlA2EiBfjoN13olyZd2kv1KL", "Client secret of oauth2")
+		"", "Secret to sign token")
+	cmd.Flags().StringVar(&serverConfig.clientID, "client-id", "", "Client ID of oauth2")
+	cmd.Flags().StringVar(&serverConfig.clientSecret, "client-secret", "", "Client secret of oauth2")
 	cmd.Flags().IntVar(&serverConfig.port, "log-file", 9096, "log file path")
+	_ = cmd.MarkFlagRequired("token-secret")
+	_ = cmd.MarkFlagRequired("client-id")
+	_ = cmd.MarkFlagRequired("client-secret")
 	if err := cmd.Execute(); err != nil {
-		fmt.Println(err)
+		cmd.PrintErrln(err)
+		os.Exit(1)
 	}
 }
 
@@ -133,11 +150,11 @@ func run(_ *cobra.Command, _ []string) {
 	srv := server.NewDefaultServer(manager)
 	srv.SetAllowGetAccessRequest(true)
 	srv.SetClientInfoHandler(server.ClientFormHandler)
-	srv.SetInternalErrorHandler(func(err error) (re *errors.Response) {
+	srv.SetInternalErrorHandler(func(err error) (re *oauth2errors.Response) {
 		log.Error("Internal Error:", zap.Error(err))
 		return
 	})
-	srv.SetResponseErrorHandler(func(re *errors.Response) {
+	srv.SetResponseErrorHandler(func(re *oauth2errors.Response) {
 		log.Error("Response Error:", zap.Error(re.Error))
 	})
 	http.Handle("/authorize", logMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

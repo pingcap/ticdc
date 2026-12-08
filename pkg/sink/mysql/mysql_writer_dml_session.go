@@ -184,9 +184,9 @@ func (s *dmlSession) getOrCreateLocked(w *Writer, writeTimeout time.Duration) (*
 
 		connID, conflictSkipRows, err := queryActiveActiveSyncStats(ctx, conn)
 		if err != nil {
-			log.Info("failed to query tidb_cdc_active_active_sync_stats baseline",
+			log.Warn("query tidb_cdc_active_active_sync_stats baseline failed",
 				zap.String("keyspace", w.ChangefeedID.Keyspace()),
-				zap.String("changefeed", w.ChangefeedID.Name()),
+				zap.String("changefeedID", w.ChangefeedID.Name()),
 				zap.Int("writerID", w.id),
 				zap.Error(err))
 			return conn, nil
@@ -231,9 +231,9 @@ func (s *dmlSession) tryQueryActiveActiveSyncStatsLocked(
 
 	connID, conflictSkipRows, err := queryActiveActiveSyncStats(ctx, conn)
 	if err != nil {
-		log.Info("failed to query tidb_cdc_active_active_sync_stats",
+		log.Warn("query tidb_cdc_active_active_sync_stats failed",
 			zap.String("keyspace", w.ChangefeedID.Keyspace()),
-			zap.String("changefeed", w.ChangefeedID.Name()),
+			zap.String("changefeedID", w.ChangefeedID.Name()),
 			zap.Int("writerID", w.id),
 			zap.Error(err))
 		return

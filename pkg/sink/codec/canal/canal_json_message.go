@@ -34,6 +34,7 @@ type canalJSONMessageInterface interface {
 	messageType() common.MessageType
 	eventType() canal.EventType
 	pkNameSet() map[string]struct{}
+	getPKNames() []string
 }
 
 // JSONMessage adapted from https://github.com/alibaba/canal/blob/b54bea5e3337c9597c427a53071d214ff04628d1/protocol/src/main/java/com/alibaba/otter/canal/protocol/FlatMessage.java#L1
@@ -121,6 +122,10 @@ func (c *JSONMessage) pkNameSet() map[string]struct{} {
 		result[item] = struct{}{}
 	}
 	return result
+}
+
+func (c *JSONMessage) getPKNames() []string {
+	return c.PKNames
 }
 
 type tidbExtension struct {

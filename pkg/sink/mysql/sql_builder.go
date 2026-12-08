@@ -26,6 +26,10 @@ import (
 	"go.uber.org/zap"
 )
 
+// Cap pooled slice retention at maxMaxTxnRow (2048) to cover all normal
+// batch-dml-enable=false flush sizes while preventing outlier batches from pinning sync.Pool.
+const maxRetainedPreparedDMLCap = maxMaxTxnRow
+
 type tsPair struct {
 	startTs  uint64
 	commitTs uint64
@@ -96,10 +100,25 @@ var dmlsPool = sync.Pool{
 	},
 }
 
+func putPreparedDMLs(d *preparedDMLs) {
+	if d == nil {
+		return
+	}
+	if max(cap(d.sqls), cap(d.values), cap(d.rowTypes), cap(d.tsPairs)) > maxRetainedPreparedDMLCap {
+		return
+	}
+	d.reset()
+	dmlsPool.Put(d)
+}
+
 func (d *preparedDMLs) reset() {
+	clear(d.sqls)
 	d.sqls = d.sqls[:0]
+	clear(d.values)
 	d.values = d.values[:0]
+	clear(d.rowTypes)
 	d.rowTypes = d.rowTypes[:0]
+	clear(d.tsPairs)
 	d.tsPairs = d.tsPairs[:0]
 	d.rowCount = 0
 	d.approximateSize = 0

@@ -23,6 +23,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/common"
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/config"
+	"github.com/pingcap/ticdc/pkg/sink/sqlmodel"
 	tidbmodel "github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	tidbmysql "github.com/pingcap/tidb/pkg/parser/mysql"
@@ -737,6 +738,50 @@ func TestPrepareDMLsSafeModeBoundary(t *testing.T) {
 				}
 			}
 			require.ElementsMatch(t, [][]any{{int64(3), "new"}, {int64(2), "second"}}, rows)
+		})
+	}
+
+	upd1, _ := helper.DML2UpdateEvent("test", "t",
+		"insert into t values (4, 'old1')",
+		"update t set name = 'new1' where id = 4")
+	upd2, _ := helper.DML2UpdateEvent("test", "t",
+		"insert into t values (5, 'old2')",
+		"update t set name = 'new2' where id = 5")
+	upd1.Rows.Append(upd2.Rows, 0, upd2.Rows.NumRows())
+	upd1.RowTypes = append(upd1.RowTypes, upd2.RowTypes...)
+	upd1.Length += upd2.Length
+	upd1.CommitTs = 200
+	upd1.StartTs = 190
+	for _, mode := range []string{"unsafe", "configured", "error_caused", "replay"} {
+		t.Run("single_multi_row_update/"+mode, func(t *testing.T) {
+			cfg := New()
+			cfg.BatchDMLEnable = true
+			cfg.SafeMode = mode == "configured"
+			w := &Writer{
+				cfg:                     cfg,
+				isInErrorCausedSafeMode: mode == "error_caused",
+			}
+			upd1.ReplicatingTs = 100
+			if mode == "replay" {
+				upd1.ReplicatingTs = 200
+			}
+			upd1.Rewind()
+
+			dmls, err := w.prepareDMLs([]*commonEvent.DMLEvent{upd1})
+			require.NoError(t, err)
+			defer putPreparedDMLs(dmls)
+
+			if mode == "unsafe" {
+				require.Contains(t, dmls.rowTypes, common.RowTypeUpdate)
+				return
+			}
+			require.NotContains(t, dmls.rowTypes, common.RowTypeUpdate)
+			require.Equal(t, []common.RowType{common.RowTypeDelete, common.RowTypeInsert}, dmls.rowTypes)
+			require.Equal(t, []string{
+				"DELETE FROM `test`.`t` WHERE (`id`) IN ((?),(?))",
+				"REPLACE INTO `test`.`t` (`id`,`name`) VALUES (?,?),(?,?)",
+			}, dmls.sqls)
+			require.Equal(t, [][]any{{int64(4), int64(5)}, {int64(4), "new1", int64(5), "new2"}}, dmls.values)
 		})
 	}
 }
@@ -1657,5 +1702,61 @@ func TestPrepareDMLsCompositeKeyNUL(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+func TestGenInsertSQLFromRowsMatchesSQLModel(t *testing.T) {
+	t.Parallel()
+
+	idFT := types.NewFieldType(tidbmysql.TypeLong)
+	idFT.AddFlag(tidbmysql.PriKeyFlag | tidbmysql.NotNullFlag)
+	intFT := types.NewFieldType(tidbmysql.TypeLong)
+	varFT := types.NewFieldType(tidbmysql.TypeVarchar)
+	varFT.SetCharset("utf8mb4")
+	varFT.SetCollate("utf8mb4_bin")
+
+	tableInfo := common.WrapTableInfo("test", &tidbmodel.TableInfo{
+		ID:         300,
+		Name:       ast.NewCIStr("t_gen_ins"),
+		PKIsHandle: true,
+		Columns: []*tidbmodel.ColumnInfo{
+			{ID: 1, Offset: 0, Name: ast.NewCIStr("id"), State: tidbmodel.StatePublic, FieldType: *idFT},
+			{ID: 2, Offset: 1, Name: ast.NewCIStr("g_virt"), State: tidbmodel.StatePublic, GeneratedExprString: "id + 1", FieldType: *intFT},
+			{ID: 3, Offset: 2, Name: ast.NewCIStr("g_stored"), State: tidbmodel.StatePublic, GeneratedExprString: "id * 2", GeneratedStored: true, FieldType: *intFT},
+			{ID: 4, Offset: 3, Name: ast.NewCIStr("s"), State: tidbmodel.StatePublic, FieldType: *varFT},
+		},
+	})
+
+	chk := chunk.NewChunkWithCapacity(tableInfo.GetFieldSlice(), 2)
+	chk.AppendInt64(0, -5)
+	chk.AppendInt64(1, -4)
+	chk.AppendInt64(2, -10)
+	chk.AppendString(3, "hello")
+	chk.AppendInt64(0, 10)
+	chk.AppendInt64(1, 11)
+	chk.AppendInt64(2, 20)
+	chk.AppendNull(3)
+
+	rows := []commonEvent.RowChange{
+		{Row: chk.GetRow(0), RowType: common.RowTypeInsert},
+		{Row: chk.GetRow(1), RowType: common.RowTypeInsert},
+	}
+
+	modelChanges := make([]*sqlmodel.RowChange, 0, len(rows))
+	for i := range rows {
+		args := getArgsWithGeneratedColumn(&rows[i].Row, tableInfo)
+		modelChanges = append(modelChanges, sqlmodel.NewRowChange(&tableInfo.TableName, nil, nil, args, tableInfo, nil, nil))
+	}
+
+	w := &Writer{cfg: New()}
+	for _, inSafeMode := range []bool{false, true} {
+		tp := sqlmodel.DMLInsert
+		if inSafeMode {
+			tp = sqlmodel.DMLReplace
+		}
+		wantSQL, wantArgs := sqlmodel.GenInsertSQL(tp, modelChanges...)
+		gotSQL, gotArgs := w.genInsertSQLFromRows(rows, tableInfo, inSafeMode)
+		require.Equal(t, wantSQL, gotSQL)
+		require.Equal(t, wantArgs, gotArgs)
 	}
 }

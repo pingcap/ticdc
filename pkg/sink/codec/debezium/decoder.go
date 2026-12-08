@@ -37,7 +37,6 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	ptypes "github.com/pingcap/tidb/pkg/parser/types"
 	"github.com/pingcap/tidb/pkg/types"
-	"github.com/pingcap/tidb/pkg/util/chunk"
 	"go.uber.org/zap"
 )
 
@@ -159,8 +158,8 @@ func (d *decoder) ShareTableInfo(cache *common.TableInfoProvider) {
 	d.cache = cache
 }
 
-// NextDMLMessage returns the next dml message if exists
-func (d *decoder) NextDMLMessage() *common.DMLMessage {
+// NextDMLEvent returns the next dml event if exists
+func (d *decoder) NextDMLEvent() *commonEvent.DMLEvent {
 	if len(d.valuePayload) == 0 {
 		log.Panic("next DML message failed, since value payload is empty")
 	}
@@ -174,34 +173,8 @@ func (d *decoder) NextDMLMessage() *common.DMLMessage {
 	keyPayload := d.keyPayload
 	valuePayload := d.valuePayload
 	valueSchema := d.valueSchema
-	commitTs := getCommitTsFromPayload(valuePayload)
-	schemaName := getSchemaNameFromPayload(valuePayload)
-	tableName := getTableNameFromPayload(valuePayload)
-	rowType := rowTypeFromPayload(valuePayload)
-	tableID := d.cache.AllocateTableID(schemaName, tableName)
 	d.clear()
-
-	return common.NewDMLMessage(tableID, schemaName, tableName, commitTs, rowType, func() *commonEvent.DMLEvent {
-		return d.assembleDMLEventFromPayload(keyPayload, valuePayload, valueSchema)
-	})
-}
-
-func rowTypeFromPayload(valuePayload map[string]any) commonType.RowType {
-	op, ok := valuePayload["op"]
-	if !ok {
-		log.Panic("DML message op not found")
-	}
-	switch op {
-	case "c":
-		return commonType.RowTypeInsert
-	case "u":
-		return commonType.RowTypeUpdate
-	case "d":
-		return commonType.RowTypeDelete
-	default:
-		log.Panic("unknown op for the DML message", zap.Any("op", op))
-	}
-	return commonType.RowTypeInsert
+	return d.assembleDMLEventFromPayload(keyPayload, valuePayload, valueSchema)
 }
 
 func (d *decoder) assembleDMLEventFromPayload(
@@ -218,28 +191,31 @@ func (d *decoder) assembleDMLEventFromPayload(
 		// message does not stop production consumption.
 		startTs = commitTs
 	}
+	before, ok1 := valuePayload["before"].(map[string]any)
+	after, ok2 := valuePayload["after"].(map[string]any)
+	rowCap := 1
+	if ok1 && ok2 {
+		rowCap = 2
+	}
+	rows, release := common.NewRowsChunk(tableInfo.GetFieldSlice(), rowCap)
 	event := &commonEvent.DMLEvent{
-		Rows:            chunk.NewChunkFromPoolWithCapacity(tableInfo.GetFieldSlice(), chunk.InitialCapacity),
+		Rows:            rows,
 		StartTs:         startTs,
 		CommitTs:        commitTs,
 		TableInfo:       tableInfo,
 		PhysicalTableID: tableInfo.TableName.TableID,
 		Length:          1,
 	}
-	event.AddPostFlushFunc(func() {
-		event.Rows.Destroy(chunk.InitialCapacity, tableInfo.GetFieldSlice())
-	})
+	event.AddPostFlushFunc(release)
 	columns := tableInfo.GetColumns()
 	binaryHandlingMode := d.config.DebeziumBinaryHandlingMode
 	if d.config.Protocol == config.ProtocolDebeziumAvro {
 		binaryHandlingMode = common.BinaryHandlingModeBase64
 	}
-	before, ok1 := valuePayload["before"].(map[string]any)
 	if ok1 {
 		data := assembleColumnData(before, columns, d.config.TimeZone, binaryHandlingMode)
 		common.AppendRow2Chunk(data, columns, event.Rows)
 	}
-	after, ok2 := valuePayload["after"].(map[string]any)
 	if ok2 {
 		data := assembleColumnData(after, columns, d.config.TimeZone, binaryHandlingMode)
 		common.AppendRow2Chunk(data, columns, event.Rows)

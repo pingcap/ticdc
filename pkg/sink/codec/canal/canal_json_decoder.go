@@ -19,6 +19,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -37,7 +38,6 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/types"
 	tiTypes "github.com/pingcap/tidb/pkg/types"
-	"github.com/pingcap/tidb/pkg/util/chunk"
 	canal "github.com/pingcap/tiflow/proto/canal"
 	"go.uber.org/zap"
 	"golang.org/x/text/encoding/charmap"
@@ -89,15 +89,12 @@ type decoder struct {
 	cache        *common.TableInfoProvider
 }
 
-// NewDecoder returns a canal-json decoder.
+// NewDecoder returns a canal-json decoder, reusing storage when provided.
 func NewDecoder(
-	ctx context.Context, codecConfig *common.Config, db *sql.DB,
+	ctx context.Context, codecConfig *common.Config, db *sql.DB, storage storeapi.Storage,
 ) (common.EventDecoder, error) {
-	var (
-		storage storeapi.Storage
-		err     error
-	)
-	if codecConfig.LargeMessageHandle.EnableClaimCheck() {
+	var err error
+	if storage == nil && codecConfig.LargeMessageHandle.EnableClaimCheck() {
 		storageURI := codecConfig.LargeMessageHandle.ClaimCheckStorageURI
 		storage, err = util.GetExternalStorageWithDefaultTimeout(ctx, storageURI)
 		if err != nil {
@@ -289,9 +286,9 @@ func (d *decoder) assembleHandleKeyOnlyDMLEvent(
 	return d.canalJSONMessage2DMLEvent(result, false)
 }
 
-// NextDMLMessage implements the Decoder interface
+// NextDMLEvent implements the Decoder interface
 // `HasNext` should be called before this.
-func (d *decoder) NextDMLMessage() *common.DMLMessage {
+func (d *decoder) NextDMLEvent() *commonEvent.DMLEvent {
 	if d.msg == nil || d.msg.messageType() != common.MessageTypeRow {
 		messageType := common.MessageTypeUnknown
 		if d.msg != nil {
@@ -301,27 +298,7 @@ func (d *decoder) NextDMLMessage() *common.DMLMessage {
 			zap.Any("messageType", messageType), zap.Any("msg", d.msg))
 	}
 
-	msg := d.msg
-	schemaName := *msg.getSchema()
-	tableName := *msg.getTable()
-	tableID := d.cache.AllocateTableID(schemaName, tableName)
-	d.cache.AddBlockTableID(schemaName, tableName, tableID)
-
-	var rowType commonType.RowType
-	switch msg.eventType() {
-	case canal.EventType_DELETE:
-		rowType = commonType.RowTypeDelete
-	case canal.EventType_INSERT:
-		rowType = commonType.RowTypeInsert
-	case canal.EventType_UPDATE:
-		rowType = commonType.RowTypeUpdate
-	default:
-		log.Panic("unknown event type for the DML event", zap.Any("eventType", msg.eventType()))
-	}
-
-	return common.NewDMLMessage(tableID, schemaName, tableName, msg.getCommitTs(), rowType, func() *commonEvent.DMLEvent {
-		return d.decodeDMLMessage(msg)
-	})
+	return d.decodeDMLMessage(d.msg)
 }
 
 func (d *decoder) decodeDMLMessage(msg canalJSONMessageInterface) *commonEvent.DMLEvent {
@@ -348,10 +325,13 @@ func (d *decoder) canalJSONMessage2DMLEvent(
 	result.StartTs = msg.getCommitTs()
 	result.CommitTs = msg.getCommitTs()
 	result.PhysicalTableID = tableInfo.TableName.TableID
-	result.Rows = chunk.NewChunkFromPoolWithCapacity(tableInfo.GetFieldSlice(), chunk.InitialCapacity)
-	result.AddPostFlushFunc(func() {
-		result.Rows.Destroy(chunk.InitialCapacity, tableInfo.GetFieldSlice())
-	})
+	rowCap := 1
+	if msg.eventType() == canal.EventType_UPDATE {
+		rowCap = 2
+	}
+	var release func()
+	result.Rows, release = common.NewRowsChunk(tableInfo.GetFieldSlice(), rowCap)
+	result.AddPostFlushFunc(release)
 	result.Length++
 
 	columns := tableInfo.GetColumns()
@@ -558,6 +538,47 @@ func (d *decoder) ShareTableInfo(cache *common.TableInfoProvider) {
 	d.cache = cache
 }
 
+type canalLayout struct {
+	mysqlTypes map[string]string
+	pkNames    []string
+}
+
+func (l *canalLayout) matches(msg canalJSONMessageInterface) bool {
+	if !samePKNames(l.pkNames, msg.getPKNames()) {
+		return false
+	}
+	types := msg.getMySQLType()
+	if msg.eventType() != canal.EventType_DELETE && len(types) != len(l.mysqlTypes) {
+		return false
+	}
+	for col, typ := range types {
+		if cached, ok := l.mysqlTypes[col]; !ok || cached != typ {
+			return false
+		}
+	}
+	return true
+}
+
+func samePKNames(lhs, rhs []string) bool {
+	if len(lhs) != len(rhs) {
+		return false
+	}
+	if slices.Equal(lhs, rhs) {
+		return true
+	}
+	for _, name := range rhs {
+		if !slices.Contains(lhs, name) {
+			return false
+		}
+	}
+	for _, name := range lhs {
+		if !slices.Contains(rhs, name) {
+			return false
+		}
+	}
+	return true
+}
+
 func (d *decoder) queryTableInfo(
 	msg canalJSONMessageInterface, cacheable bool,
 ) *commonType.TableInfo {
@@ -566,18 +587,33 @@ func (d *decoder) queryTableInfo(
 
 	// A message rebuilt from a snapshot describes its own layout: the snapshot
 	// reports enum/set as labels, while the shared layout holds the wire types.
-	var version uint64
+	var (
+		version uint64
+		cached  *commonType.TableInfo
+		meta    any
+	)
 	if cacheable {
-		var tableInfo *commonType.TableInfo
-		version, tableInfo = d.cache.ReadAt(schemaName, tableName, msg.getCommitTs())
-		if tableInfo != nil {
-			return tableInfo
+		version, cached, meta = d.cache.ReadAtWithMeta(schemaName, tableName, msg.getCommitTs())
+		if layout, ok := meta.(*canalLayout); cached != nil && ok && layout.matches(msg) {
+			return cached
 		}
 	}
 	tableInfo := newTableInfo(d.cache, msg)
 	d.cache.AddBlockTableID(schemaName, tableName, tableInfo.TableName.TableID)
 	if cacheable && isCacheableCanalTableInfo(msg) {
-		d.cache.Write(schemaName, tableName, version, tableInfo)
+		writeVersion := version
+		if cached != nil {
+			commitTs := msg.getCommitTs()
+			if commitTs <= version {
+				return tableInfo
+			}
+			writeVersion = commitTs
+		}
+		layout := &canalLayout{
+			mysqlTypes: maps.Clone(msg.getMySQLType()),
+			pkNames:    slices.Clone(msg.getPKNames()),
+		}
+		d.cache.WriteWithMeta(schemaName, tableName, writeVersion, tableInfo, layout)
 	}
 	return tableInfo
 }

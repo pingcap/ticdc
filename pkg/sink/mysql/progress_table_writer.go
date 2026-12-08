@@ -43,7 +43,7 @@ type ProgressTableWriter struct {
 	db           *sql.DB
 	changefeedID common.ChangeFeedID
 
-	tableSchemaStore *event.TableSchemaStore
+	tableSchemaStore atomic.Pointer[event.TableSchemaStore]
 
 	progressUpdateInterval time.Duration
 
@@ -76,12 +76,13 @@ func NewProgressTableWriter(ctx context.Context, db *sql.DB, changefeedID common
 
 // SetTableSchemaStore injects the schema store.
 func (w *ProgressTableWriter) SetTableSchemaStore(store *event.TableSchemaStore) {
-	w.tableSchemaStore = store
+	w.tableSchemaStore.Store(store)
 }
 
 // Flush writes checkpoint info for all tracked tables.
-func (w *ProgressTableWriter) Flush(checkpoint uint64) error {
-	if w.tableSchemaStore == nil || checkpoint == 0 {
+func (w *ProgressTableWriter) Flush(ctx context.Context, checkpoint uint64) error {
+	tableSchemaStore := w.tableSchemaStore.Load()
+	if tableSchemaStore == nil || checkpoint == 0 {
 		return nil
 	}
 
@@ -94,12 +95,12 @@ func (w *ProgressTableWriter) Flush(checkpoint uint64) error {
 		return nil
 	}
 
-	tableNames := w.tableSchemaStore.GetAllTableNames(checkpoint, false)
+	tableNames := tableSchemaStore.GetAllTableNames(checkpoint, false)
 	if len(tableNames) == 0 {
 		return nil
 	}
 
-	if err := w.initProgressTable(w.ctx); err != nil {
+	if err := w.initProgressTable(ctx); err != nil {
 		return err
 	}
 
@@ -110,7 +111,7 @@ func (w *ProgressTableWriter) Flush(checkpoint uint64) error {
 		if end > len(tableNames) {
 			end = len(tableNames)
 		}
-		if err := w.flushBatch(tableNames[start:end], checkpoint, changefeed, clusterID); err != nil {
+		if err := w.flushBatch(ctx, tableNames[start:end], checkpoint, changefeed, clusterID); err != nil {
 			return errors.Trace(err)
 		}
 	}
@@ -122,6 +123,7 @@ func (w *ProgressTableWriter) Flush(checkpoint uint64) error {
 // The progress table is keyed by (changefeed_id, cluster_id, database_name, table_name),
 // so repeated writes for the same table are idempotent.
 func (w *ProgressTableWriter) flushBatch(
+	ctx context.Context,
 	tableNames []*event.SchemaTableName,
 	checkpoint uint64,
 	changefeed string,
@@ -145,7 +147,7 @@ func (w *ProgressTableWriter) flushBatch(
 
 	builder.WriteString(" ON DUPLICATE KEY UPDATE checkpoint_ts = VALUES(checkpoint_ts)")
 	query := builder.String()
-	_, err := w.db.ExecContext(w.ctx, query, args...)
+	_, err := w.db.ExecContext(ctx, query, args...)
 	if err != nil {
 		return errors.WrapError(errors.ErrMySQLTxnError, errors.WithMessage(err, fmt.Sprintf("Failed to execute query, query info:%s, args:%v; ", query, util.RedactArgs(args))))
 	}
@@ -206,9 +208,9 @@ func (w *ProgressTableWriter) RemoveTables(ddl *event.DDLEvent) error {
 				end = len(tableNameChange.DropName)
 			}
 			if err := w.removeTableBatch(changefeed, clusterID, tableNameChange.DropName[start:end]); err != nil {
-				log.Error("failed to remove dropped tables from progress table",
+				log.Error("remove dropped tables from progress table failed",
 					zap.String("keyspace", w.changefeedID.Keyspace()),
-					zap.Stringer("changefeed", w.changefeedID),
+					zap.String("changefeedID", w.changefeedID.Name()),
 					zap.Error(err))
 				return err
 			}
@@ -217,9 +219,9 @@ func (w *ProgressTableWriter) RemoveTables(ddl *event.DDLEvent) error {
 
 	if tableNameChange.DropDatabaseName != "" {
 		if err := w.removeDatabase(changefeed, clusterID, tableNameChange.DropDatabaseName); err != nil {
-			log.Error("failed to remove dropped database from progress table",
+			log.Error("remove dropped database from progress table failed",
 				zap.String("keyspace", w.changefeedID.Keyspace()),
-				zap.Stringer("changefeed", w.changefeedID),
+				zap.String("changefeedID", w.changefeedID.Name()),
 				zap.Error(err))
 			return err
 		}

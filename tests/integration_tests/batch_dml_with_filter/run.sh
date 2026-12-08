@@ -100,7 +100,7 @@ EOF
 		# Unsafe writes must reach the downstream duplicate-key retry, whose
 		# safe-mode regeneration must also handle the filtered event sequence.
 		tail -n +"$((log_start + 1))" "$WORK_DIR/cdc.log" >"$WORK_DIR/$table.retry.log"
-		grep -Fq "Meet Duplicate Entry Error, retry the dmls in safemode" "$WORK_DIR/$table.retry.log"
+		grep -Fq "meet duplicate entry error, retry the dmls in safemode" "$WORK_DIR/$table.retry.log"
 	fi
 
 	# A distinct deleted row must remain downstream, and a later update must
