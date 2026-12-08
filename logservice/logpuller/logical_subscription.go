@@ -21,7 +21,6 @@ import (
 	"github.com/pingcap/log"
 	"github.com/pingcap/ticdc/heartbeatpb"
 	"go.uber.org/zap"
-	"golang.org/x/sync/errgroup"
 )
 
 // logicalSubscription represents one Subscribe call: a table key range, its
@@ -45,25 +44,6 @@ type logicalSubscription struct {
 	active bool
 	// split is set during activation if the original range is divided into children.
 	split *splitSubscription
-}
-
-// handleSubscriptions initializes new subscriptions with bounded concurrency.
-// Initialization selects and registers their spans before submitting range tasks,
-// so the Region scheduling pipeline only receives spans ready to pull events.
-func (s *subscriptionClient) handleSubscriptions(ctx context.Context) error {
-	g, ctx := errgroup.WithContext(ctx)
-	g.SetLimit(1024)
-	for {
-		select {
-		case <-ctx.Done():
-			if err := g.Wait(); err != nil {
-				return err
-			}
-			return ctx.Err()
-		case sub := <-s.subscriptionCh:
-			g.Go(func() error { return sub.initialize(ctx, s) })
-		}
-	}
 }
 
 // initialize selects the spans for one Subscribe call and registers their event

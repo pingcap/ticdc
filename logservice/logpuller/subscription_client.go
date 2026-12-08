@@ -366,6 +366,25 @@ func (s *subscriptionClient) removeLogicalSubscription(span *subscribedSpan) {
 	}
 }
 
+// handleSubscriptions initializes new subscriptions with bounded concurrency.
+// Initialization selects and registers their spans before submitting range tasks,
+// so the Region scheduling pipeline only receives spans ready to pull events.
+func (s *subscriptionClient) handleSubscriptions(ctx context.Context) error {
+	g, ctx := errgroup.WithContext(ctx)
+	g.SetLimit(1024)
+	for {
+		select {
+		case <-ctx.Done():
+			if err := g.Wait(); err != nil {
+				return err
+			}
+			return ctx.Err()
+		case sub := <-s.subscriptionCh:
+			g.Go(func() error { return sub.initialize(ctx, s) })
+		}
+	}
+}
+
 func (s *subscriptionClient) handleRangeTasks(ctx context.Context) error {
 	g, ctx := errgroup.WithContext(ctx)
 	// Limit the concurrent number of goroutines to convert range tasks to region tasks.

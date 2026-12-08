@@ -336,9 +336,9 @@ traffic, and dynamic child resizing remain outside this implementation.
 
 | File | Role |
 | --- | --- |
-| [`logical_subscription.go`](../../logservice/logpuller/logical_subscription.go) | Initialization queue processing, activation, and cancellation. |
+| [`logical_subscription.go`](../../logservice/logpuller/logical_subscription.go) | Split planning, activation, and cancellation. |
 | [`split_subscription.go`](../../logservice/logpuller/split_subscription.go) | Boundary planning, child creation, forwarding, progress aggregation, and group cleanup. |
-| [`subscription_client.go`](../../logservice/logpuller/subscription_client.go) | Subscribe/Unsubscribe entry points, queue wiring, Region discovery, and drain callbacks. |
+| [`subscription_client.go`](../../logservice/logpuller/subscription_client.go) | Subscribe/Unsubscribe entry points, initialization queue processing, Region discovery/scheduling, and drain callbacks. |
 | [`debug.go`](../../logservice/logpuller/debug.go) | Child-to-parent debug identity. |
 
 Focused unit tests cover configuration validation, threshold boundaries,
