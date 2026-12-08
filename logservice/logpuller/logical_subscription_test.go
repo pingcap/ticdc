@@ -69,17 +69,26 @@ func TestSplitSubscriptionDiscovery(t *testing.T) {
 				// Disabled splitting must initialize without loading Region metadata.
 				client.upstream.regionCache = nil
 			}
-			require.NoError(t, owner.initialize(client.ctx, client))
+			subscriptions, err := owner.initialize(client.ctx, client)
+			require.NoError(t, err)
 			client.upstream.regionCache = cache
-			require.Zero(t, client.regionScheduler.taskQueue.Len(), "initialization must only queue range tasks")
-			expectedTasks := 1
+			require.Empty(t, client.rangeTaskCh, "initialization must not submit range tasks")
+			require.Zero(t, client.regionScheduler.taskQueue.Len(), "initialization must not schedule Region requests")
+			expectedSpans := 1
 			if test.split {
-				expectedTasks = 3
+				expectedSpans = 3
 			}
-			require.Len(t, client.rangeTaskCh, expectedTasks)
-			for range expectedTasks {
-				task := <-client.rangeTaskCh
-				require.NoError(t, client.divideSpanAndScheduleRegionRequests(client.ctx, task))
+			require.Len(t, subscriptions, expectedSpans)
+			for _, span := range subscriptions {
+				require.Same(t, span, client.spanRegistry.Get(span.subID))
+			}
+			for _, span := range subscriptions {
+				require.NoError(t, client.divideSpanAndScheduleRegionRequests(client.ctx, rangeTask{
+					span:           span.span,
+					subscribedSpan: span,
+					filterLoop:     span.filterLoop,
+					priority:       span.baseScanPriority,
+				}))
 			}
 			value, exists = client.logicalSubscriptions.Load(parent.subID)
 			require.True(t, exists)
@@ -147,7 +156,9 @@ func TestSubscriptionCanceledBeforePlanning(t *testing.T) {
 			require.True(t, owner.span.stopped.Load())
 			_, exists := client.logicalSubscriptions.Load(parent.subID)
 			require.False(t, exists)
-			require.NoError(t, owner.initialize(client.ctx, client))
+			subscriptions, err := owner.initialize(client.ctx, client)
+			require.NoError(t, err)
+			require.Empty(t, subscriptions)
 			_, exists = client.logicalSubscriptions.Load(parent.subID)
 			require.False(t, exists)
 			require.Empty(t, client.spanRegistry.spans)
@@ -160,8 +171,8 @@ func TestSubscriptionCanceledBeforePlanning(t *testing.T) {
 func TestSubscriptionInitializationCanceledWhileQueuing(t *testing.T) {
 	client, group := newSplitSubscriptionForTest(t, func([]common.RawKVEntry, func()) bool { return false }, func(uint64) {})
 	client.splitConfig.EnableSpanSplit = false
-	// Keep the Region scheduling queue blocked to exercise initialization's
-	// backpressure without starting Region requests.
+	// Keep the Region scheduling queue blocked to exercise the client's task
+	// submission backpressure without starting Region requests.
 	client.rangeTaskCh = make(chan rangeTask)
 	parent := group.parent
 	client.logicalSubscriptions.Delete(parent.subID)
@@ -248,7 +259,9 @@ func TestSubscriptionConcurrentActivationAndCancel(t *testing.T) {
 				// A queued initialization task can still hold the logicalSubscription
 				// after Unsubscribe removes it from the map. Running that task
 				// must leave both the original span and child spans unregistered.
-				require.NoError(t, owner.initialize(client.ctx, client))
+				subscriptions, err := owner.initialize(client.ctx, client)
+				require.NoError(t, err)
+				require.Empty(t, subscriptions)
 				_, exists := client.logicalSubscriptions.Load(parent.subID)
 				require.False(t, exists)
 				require.Empty(t, client.spanRegistry.spans)

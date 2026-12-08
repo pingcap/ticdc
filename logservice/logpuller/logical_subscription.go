@@ -48,11 +48,11 @@ type logicalSubscription struct {
 
 // initialize selects the spans for one Subscribe call and registers their event
 // paths. Splitting is decided once from the initial Region count when enabled;
-// otherwise the original span is used without a planning pass. It then queues
-// ordinary range tasks for Region scheduling, including for internal child spans.
-func (s *logicalSubscription) initialize(ctx context.Context, client *subscriptionClient) error {
+// otherwise the original span is used without a planning pass. It returns all
+// activated spans for the client to schedule, or no spans if already unsubscribed.
+func (s *logicalSubscription) initialize(ctx context.Context, client *subscriptionClient) ([]*subscribedSpan, error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return nil, err
 	}
 	plan := spanSplitPlan{
 		originalSpan: s.span.span,
@@ -62,7 +62,7 @@ func (s *logicalSubscription) initialize(ctx context.Context, client *subscripti
 	spans := []heartbeatpb.TableSpan{s.span.span}
 	if client.splitConfig.EnableSpanSplit {
 		if err := client.forEachRegion(ctx, s.span.span, s.span, plan.addRegion); err != nil {
-			return err
+			return nil, err
 		}
 		spans = plan.finish()
 	}
@@ -74,18 +74,7 @@ func (s *logicalSubscription) initialize(ctx context.Context, client *subscripti
 			zap.Int("regionCount", plan.regionCount),
 			zap.Int("spanCount", len(subscriptions)))
 	}
-	for _, span := range subscriptions {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		client.scheduleRangeRequest(ctx, rangeTask{
-			span:           span.span,
-			subscribedSpan: span,
-			filterLoop:     span.filterLoop,
-			priority:       span.baseScanPriority,
-		})
-	}
-	return ctx.Err()
+	return subscriptions, nil
 }
 
 // activate registers the spans that will pull Region events. A single span

@@ -124,9 +124,12 @@ paths and Region tracking before any initial Region task is submitted. Each
 child inherits the original startTs, BDR filtering, base scan priority,
 resolved-ts advance interval, and priority-policy lag threshold.
 
-The initializer emits an ordinary `rangeTask` for every registered span.
-`handleRangeTasks` only discovers Regions and schedules requests for these
-concrete ranges. It has no logical-subscription field or split-planning branch.
+`logicalSubscription.initialize` returns the full set of activated spans without
+submitting scheduling tasks. `handleSubscriptions` converts each returned span
+to an ordinary `rangeTask` and submits it to the client queue. Queue backpressure
+and task construction therefore stay in the client. `handleRangeTasks` only
+discovers Regions and schedules requests for these concrete ranges. It has no
+logical-subscription field or split-planning branch.
 Its existing concurrency limit is independent of the initialization limit.
 
 ### Region enumeration and boundary selection
