@@ -28,9 +28,11 @@ import (
 
 // TODO: add config for pebble options
 const (
-	cacheSize         = 1 << 30  // 1GB
-	memTableTotalSize = 1 << 30  // 1GB
-	memTableSize      = 64 << 20 // 64MB
+	cacheSize = 1 << 30 // 1GiB
+	// The budget is divided equally among DBs, even when only one DB is active.
+	// Allow that DB to absorb write bursts while flush and compaction catch up.
+	memTableTotalSize = 4 << 30   // 4GiB; 1GiB per DB with dbCount = 4
+	memTableSize      = 128 << 20 // 128MiB
 	maxOpenFilesPerDB = 10000
 )
 
@@ -41,7 +43,7 @@ func newPebbleOptions(dbNum int) *pebble.Options {
 
 		MaxOpenFiles: maxOpenFilesPerDB,
 
-		MaxConcurrentCompactions: func() int { return 3 },
+		MaxConcurrentCompactions: func() int { return 6 },
 
 		// Decrease compaction frequency
 		L0CompactionThreshold:     20,
