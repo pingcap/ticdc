@@ -70,7 +70,7 @@ already be a portion of a table: the policy applies to each Subscribe call.
 
 | Object | Responsibility |
 | --- | --- |
-| `logicalSubscription` | Represents one Subscribe call and coordinates initialization, activation, and cancellation under the caller's ID. |
+| `logicalSubscription` | Represents one Subscribe call, plans its ranges, and holds the activation state shared by the client's activation and cancellation paths. |
 | `subscribedSpan` | Holds a key range's Region range lock, event buffer, start timestamp, and callbacks. Registered instances receive Region events. |
 | `spanSplitPlan` | Counts Regions and retains candidate child boundaries for one original range. |
 | `splitSubscription` | Groups the children, forwards their events to the original consumer, aggregates consumed progress, and coordinates their removal. |
@@ -101,14 +101,14 @@ use the allocator rather than inventing IDs passed directly to Subscribe.
 ```mermaid
 flowchart TD
     A[Subscribe: register logical subscription] --> B[subscriptionCh]
-    B --> C[handleSubscriptions: initialize]
+    B --> C[logicalSubscription.planSpans]
     C --> D{Splitting enabled?}
     D -->|No| E[Select original span]
     D -->|Yes| F[Count Regions and record candidate boundaries]
     F --> G{Region count exceeds threshold?}
     G -->|No| E
     G -->|Yes| H[Select internal spans]
-    E --> I[Activate all selected spans]
+    E --> I[subscriptionClient: activate all selected spans]
     H --> I
     I --> J[Ordinary range tasks in rangeTaskCh]
     J --> K[Existing Region discovery and request scheduling]
@@ -121,25 +121,29 @@ has capacity 1024, and `handleSubscriptions` limits concurrent initialization to
 
 Once initialization has selected the spans, `subscriptionClient.activateSubscription`
 registers all their event paths and Region tracking before any initial Region
-task is submitted. Each
-child inherits the original startTs, BDR filtering, base scan priority,
-resolved-ts advance interval, and priority-policy lag threshold.
+task is submitted. Each child inherits the original startTs, BDR filtering,
+base scan priority, resolved-ts advance interval, and priority-policy lag threshold.
 
-`logicalSubscription.initialize` returns the full set of activated spans without
-submitting scheduling tasks. It receives the split configuration by value and a
-`subscriptionInitializer` interface limited to Region enumeration and activation.
-The client implements these operations; its queues and scheduler are not exposed
-through the interface. `handleSubscriptions` converts each returned span
-to an ordinary `rangeTask` and submits it to the client queue. Queue backpressure
-and task construction therefore stay in the client. `handleRangeTasks` only
+`logicalSubscription.planSpans` receives the Region cache and split configuration,
+and returns key ranges and the observed Region count. Planning only reads
+metadata; it does not create child subscriptions, register event paths, or submit
+tasks. `handleSubscriptions` passes the ranges to `activateSubscription`, then
+converts each activated span to an ordinary `rangeTask` and submits it to the
+client queue. Activation checks the stopped flag under the same mutex used by
+Unsubscribe, so cancellation between planning and activation registers nothing.
+The logical subscription has no dependency on `subscriptionClient` or an
+initialization interface. Resource registration, cancellation, queue backpressure,
+and task construction belong to the client. `handleRangeTasks` only
 discovers Regions and schedules requests for these concrete ranges. It has no
 logical-subscription field or split-planning branch.
 Its existing concurrency limit is independent of the initialization limit.
 
 ### Region enumeration and boundary selection
 
-`forEachRegion` takes a subscribed span and visits its full range, obtaining the
-range, subscription ID, and stopped flag from that object. Scheduling and retry
+Region enumeration lives in `region_discovery.go` as package functions with an
+explicit Region cache dependency. `forEachRegion` takes a subscribed span and
+visits its full range, obtaining the range, subscription ID, and stopped flag
+from that object. Scheduling and retry
 tasks use `forEachRegionInRange` with explicit bounds, which may cover only part
 of the owning span. Both use `RegionCache.BatchLoadRegionsWithKeyRange` with a
 batch limit of 1024. The traversal visits a contiguous cover in key order,
@@ -347,15 +351,17 @@ traffic, and dynamic child resizing remain outside this implementation.
 
 | File | Role |
 | --- | --- |
-| [`logical_subscription.go`](../../logservice/logpuller/logical_subscription.go) | Logical subscription state, split planning, and cancellation. |
+| [`logical_subscription.go`](../../logservice/logpuller/logical_subscription.go) | Logical subscription state and metadata-only range planning. |
 | [`split_subscription.go`](../../logservice/logpuller/split_subscription.go) | Boundary planning, child creation, forwarding, progress aggregation, and group cleanup. |
-| [`subscription_client.go`](../../logservice/logpuller/subscription_client.go) | Subscribe/Unsubscribe entry points, initialization queue processing, span activation, Region discovery/scheduling, and drain callbacks. |
+| [`region_discovery.go`](../../logservice/logpuller/region_discovery.go) | Batched Region enumeration and metadata retry shared by planning and request scheduling. |
+| [`subscription_client.go`](../../logservice/logpuller/subscription_client.go) | Subscribe/Unsubscribe entry points, initialization queue processing, span activation, Region request scheduling, and drain callbacks. |
 | [`debug.go`](../../logservice/logpuller/debug.go) | Child-to-parent debug identity. |
 
 Focused unit tests cover configuration validation, threshold boundaries,
 continuous range coverage, child IDs and inherited settings, cancellation
-before and after activation, concurrent activation/cancellation, blocked queue
-cancellation, asynchronous and inline completion, concurrent progress, and
+before planning, between planning and activation, and after activation;
+side-effect-free planning, retry subrange discovery, concurrent activation/cancellation,
+blocked queue cancellation, asynchronous and inline completion, concurrent progress, and
 independent dynamic-stream paths. They also simulate replacement Regions within
 a child and verify that incomplete recovery holds back the aggregate.
 The concurrent-progress test blocks the original callback while children report

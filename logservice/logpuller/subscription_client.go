@@ -29,7 +29,6 @@ import (
 	"github.com/pingcap/ticdc/pkg/config"
 	"github.com/pingcap/ticdc/pkg/pdutil"
 	"github.com/pingcap/ticdc/pkg/security"
-	"github.com/pingcap/ticdc/pkg/util"
 	"github.com/pingcap/ticdc/utils/dynstream"
 	"github.com/tikv/client-go/v2/tikv"
 	pd "github.com/tikv/pd/client"
@@ -46,7 +45,6 @@ const (
 	// don't need to force reload region anymore.
 	regionScheduleReload = false
 
-	loadRegionRetryInterval time.Duration = 100 * time.Millisecond
 	resolveLockMinInterval  time.Duration = 10 * time.Second
 	resolveLockTickInterval time.Duration = 2 * time.Second
 	resolveLockFence        time.Duration = 4 * time.Second
@@ -292,7 +290,23 @@ func (s *subscriptionClient) Unsubscribe(subID SubscriptionID) {
 		log.Warn("unknown subscription", zap.Uint64("subscriptionID", uint64(subID)))
 		return
 	}
-	value.(*logicalSubscription).stop(s)
+	sub := value.(*logicalSubscription)
+	sub.mu.Lock()
+	if !sub.active {
+		// Planning has no registered Region ranges to drain. Mark the original
+		// span stopped so a queued task or completed plan cannot activate it.
+		sub.span.stopped.Store(true)
+		s.logicalSubscriptions.CompareAndDelete(subID, sub)
+		sub.mu.Unlock()
+		return
+	}
+	split := sub.split
+	sub.mu.Unlock()
+	if split != nil {
+		split.stop()
+	} else {
+		s.setTableStopped(sub.span)
+	}
 }
 
 func (s *subscriptionClient) Run(ctx context.Context) error {
@@ -389,9 +403,9 @@ func (s *subscriptionClient) activateSubscription(sub *logicalSubscription, span
 	return subscriptions
 }
 
-// handleSubscriptions initializes new subscriptions with bounded concurrency
-// and submits their Region scheduling tasks. Each initializer returns the full
-// set of registered spans before the client queues any of their range tasks.
+// handleSubscriptions plans new subscriptions with bounded concurrency, activates
+// their selected spans, and submits Region scheduling tasks. All event paths are
+// registered before the client queues the first range task for a subscription.
 func (s *subscriptionClient) handleSubscriptions(ctx context.Context) error {
 	g, ctx := errgroup.WithContext(ctx)
 	g.SetLimit(1024)
@@ -404,11 +418,22 @@ func (s *subscriptionClient) handleSubscriptions(ctx context.Context) error {
 			return ctx.Err()
 		case sub := <-s.subscriptionCh:
 			g.Go(func() error {
-				spans, err := sub.initialize(ctx, s.splitConfig, s)
+				spans, regionCount, err := sub.planSpans(ctx, s.upstream.regionCache, s.splitConfig)
 				if err != nil {
 					return err
 				}
-				for _, span := range spans {
+				if len(spans) == 0 {
+					return nil
+				}
+				subscriptions := s.activateSubscription(sub, spans)
+				if len(subscriptions) > 1 {
+					log.Info("split upstream subscription into internal spans",
+						zap.Uint64("subscriptionID", uint64(sub.span.subID)),
+						zap.Int64("tableID", sub.span.span.TableID),
+						zap.Int("regionCount", regionCount),
+						zap.Int("spanCount", len(subscriptions)))
+				}
+				for _, span := range subscriptions {
 					if err := ctx.Err(); err != nil {
 						return err
 					}
@@ -451,7 +476,7 @@ func (s *subscriptionClient) divideSpanAndScheduleRegionRequests(
 	task rangeTask,
 ) error {
 	subscribedSpan := task.subscribedSpan
-	return s.forEachRegionInRange(ctx, task.span, subscribedSpan, func(regionMeta *metapb.Region) {
+	return forEachRegionInRange(ctx, s.upstream.regionCache, task.span, subscribedSpan, func(regionMeta *metapb.Region) {
 		regionSpan := heartbeatpb.TableSpan{
 			StartKey:   regionMeta.StartKey,
 			EndKey:     regionMeta.EndKey,
@@ -470,96 +495,6 @@ func (s *subscriptionClient) divideSpanAndScheduleRegionRequests(
 		regionInfo.scanPriority = normalizeScanPriority(task.priority)
 		s.scheduleRegionRequest(ctx, regionInfo)
 	})
-}
-
-// forEachRegion visits the Regions covering the entire subscribed span. The
-// subscription supplies both the key range and the cancellation/logging identity.
-func (s *subscriptionClient) forEachRegion(
-	ctx context.Context,
-	subscribedSpan *subscribedSpan,
-	visit func(*metapb.Region),
-) error {
-	return s.forEachRegionInRange(ctx, subscribedSpan.span, subscribedSpan, visit)
-}
-
-// forEachRegionInRange calls visit for the Regions covering span, in key order. It
-// loads metadata in batches and retries gaps before visiting later ranges, so
-// the callbacks cover a continuous range from span.StartKey to span.EndKey.
-// span may be a subrange of subscribedSpan.span when retrying Region requests;
-// subscribedSpan supplies the owning subscription's ID and stopped flag.
-// Stopping the subscription ends the walk with nil; context cancellation
-// returns the context error.
-func (s *subscriptionClient) forEachRegionInRange(
-	ctx context.Context,
-	span heartbeatpb.TableSpan,
-	subscribedSpan *subscribedSpan,
-	visit func(*metapb.Region),
-) error {
-	// Bound the metadata loaded per request, even for subscriptions that cover
-	// millions of Regions.
-	limit := 1024
-	nextSpan := span
-	backoffBeforeLoad := false
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if subscribedSpan.stopped.Load() {
-			return nil
-		}
-		if backoffBeforeLoad {
-			if err := util.Hang(ctx, loadRegionRetryInterval); err != nil {
-				return err
-			}
-			backoffBeforeLoad = false
-		}
-		log.Debug("subscription client is going to load regions",
-			zap.Uint64("subscriptionID", uint64(subscribedSpan.subID)),
-			zap.String("startKey", util.RedactKey(nextSpan.StartKey)),
-			zap.String("endKey", util.RedactKey(nextSpan.EndKey)))
-
-		backoff := tikv.NewBackoffer(ctx, tikvRequestMaxBackoff)
-		regions, err := s.upstream.regionCache.BatchLoadRegionsWithKeyRange(
-			backoff, nextSpan.StartKey, nextSpan.EndKey, limit)
-		if err != nil {
-			log.Warn("subscription client load regions failed",
-				zap.Uint64("subscriptionID", uint64(subscribedSpan.subID)),
-				zap.String("startKey", util.RedactKey(nextSpan.StartKey)),
-				zap.String("endKey", util.RedactKey(nextSpan.EndKey)),
-				zap.Error(err))
-			backoffBeforeLoad = true
-			continue
-		}
-		regionMetas := make([]*metapb.Region, 0, len(regions))
-		for _, region := range regions {
-			if meta := region.GetMeta(); meta != nil {
-				regionMetas = append(regionMetas, meta)
-			}
-		}
-		regionMetas = regionlock.CutRegionsLeftCoverSpan(regionMetas, nextSpan)
-		if len(regionMetas) == 0 {
-			log.Warn("subscription client load regions with holes",
-				zap.Uint64("subscriptionID", uint64(subscribedSpan.subID)),
-				zap.String("startKey", util.RedactKey(nextSpan.StartKey)),
-				zap.String("endKey", util.RedactKey(nextSpan.EndKey)))
-			backoffBeforeLoad = true
-			continue
-		}
-
-		for _, regionMeta := range regionMetas {
-			if subscribedSpan.stopped.Load() {
-				return nil
-			}
-			visit(regionMeta)
-
-			nextSpan.StartKey = regionMeta.EndKey
-			// The last Region may extend past the requested range. Once its end
-			// reaches span.EndKey, the full range has been visited.
-			if common.EndCompare(nextSpan.StartKey, span.EndKey) >= 0 {
-				return nil
-			}
-		}
-	}
 }
 
 // scheduleRegionRequest locks the region's range before submitting it to the

@@ -31,15 +31,17 @@ import (
 
 func TestSplitSubscriptionDiscovery(t *testing.T) {
 	for _, test := range []struct {
-		name      string
-		enabled   bool
-		threshold int
-		split     bool
+		name                string
+		enabled             bool
+		threshold           int
+		split               bool
+		cancelAfterPlanning bool
 	}{
 		{name: "disabled", threshold: 2},
 		{name: "belowThreshold", enabled: true, threshold: 4},
 		{name: "atThreshold", enabled: true, threshold: 3},
 		{name: "aboveThreshold", enabled: true, threshold: 2, split: true},
+		{name: "canceledAfterPlanning", enabled: true, threshold: 2, split: true, cancelAfterPlanning: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			client, group := newSplitSubscriptionForTest(t, func([]common.RawKVEntry, func()) bool { return false }, func(uint64) {})
@@ -69,15 +71,34 @@ func TestSplitSubscriptionDiscovery(t *testing.T) {
 				// Disabled splitting must initialize without loading Region metadata.
 				client.upstream.regionCache = nil
 			}
-			subscriptions, err := owner.initialize(client.ctx, client.splitConfig, client)
+			spans, regionCount, err := owner.planSpans(client.ctx, client.upstream.regionCache, client.splitConfig)
 			require.NoError(t, err)
 			client.upstream.regionCache = cache
-			require.Empty(t, client.rangeTaskCh, "initialization must not submit range tasks")
-			require.Zero(t, client.regionScheduler.taskQueue.Len(), "initialization must not schedule Region requests")
+			require.Empty(t, client.spanRegistry.spans, "planning must not register spans")
+			require.Nil(t, owner.split, "planning must not create a split subscription")
+			require.False(t, owner.active)
+			require.Empty(t, client.rangeTaskCh, "planning must not submit range tasks")
+			require.Zero(t, client.regionScheduler.taskQueue.Len(), "planning must not schedule Region requests")
+			if test.enabled {
+				require.Equal(t, 3, regionCount)
+			} else {
+				require.Zero(t, regionCount)
+			}
 			expectedSpans := 1
 			if test.split {
 				expectedSpans = 3
 			}
+			require.Len(t, spans, expectedSpans)
+			if test.cancelAfterPlanning {
+				client.Unsubscribe(parent.subID)
+				require.Empty(t, client.activateSubscription(owner, spans))
+				require.Empty(t, client.spanRegistry.spans)
+				require.Nil(t, owner.split)
+				_, exists = client.logicalSubscriptions.Load(parent.subID)
+				require.False(t, exists)
+				return
+			}
+			subscriptions := client.activateSubscription(owner, spans)
 			require.Len(t, subscriptions, expectedSpans)
 			for _, span := range subscriptions {
 				require.Same(t, span, client.spanRegistry.Get(span.subID))
@@ -156,9 +177,10 @@ func TestSubscriptionCanceledBeforePlanning(t *testing.T) {
 			require.True(t, owner.span.stopped.Load())
 			_, exists := client.logicalSubscriptions.Load(parent.subID)
 			require.False(t, exists)
-			subscriptions, err := owner.initialize(client.ctx, client.splitConfig, client)
+			spans, _, err := owner.planSpans(client.ctx, client.upstream.regionCache, client.splitConfig)
 			require.NoError(t, err)
-			require.Empty(t, subscriptions)
+			require.Empty(t, spans)
+			require.Empty(t, client.activateSubscription(owner, spans))
 			_, exists = client.logicalSubscriptions.Load(parent.subID)
 			require.False(t, exists)
 			require.Empty(t, client.spanRegistry.spans)
@@ -256,12 +278,12 @@ func TestSubscriptionConcurrentActivationAndCancel(t *testing.T) {
 				close(start)
 				wg.Wait()
 				require.True(t, parent.stopped.Load())
-				// A queued initialization task can still hold the logicalSubscription
-				// after Unsubscribe removes it from the map. Running that task
-				// must leave both the original span and child spans unregistered.
-				subscriptions, err := owner.initialize(client.ctx, client.splitConfig, client)
+				// A queued task can retain the logicalSubscription after Unsubscribe
+				// removes it. Planning and activation must leave it unregistered.
+				spans, _, err := owner.planSpans(client.ctx, client.upstream.regionCache, client.splitConfig)
 				require.NoError(t, err)
-				require.Empty(t, subscriptions)
+				require.Empty(t, spans)
+				require.Empty(t, client.activateSubscription(owner, spans))
 				_, exists := client.logicalSubscriptions.Load(parent.subID)
 				require.False(t, exists)
 				require.Empty(t, client.spanRegistry.spans)

@@ -18,20 +18,10 @@ import (
 	"context"
 	"sync"
 
-	"github.com/pingcap/kvproto/pkg/metapb"
-	"github.com/pingcap/log"
 	"github.com/pingcap/ticdc/heartbeatpb"
 	"github.com/pingcap/ticdc/pkg/config"
-	"go.uber.org/zap"
+	"github.com/tikv/client-go/v2/tikv"
 )
-
-// subscriptionInitializer provides the Region discovery and activation needed
-// to initialize a logical subscription. It does not expose client queues or
-// the Region request scheduler.
-type subscriptionInitializer interface {
-	forEachRegion(context.Context, *subscribedSpan, func(*metapb.Region)) error
-	activateSubscription(*logicalSubscription, []heartbeatpb.TableSpan) []*subscribedSpan
-}
 
 // logicalSubscription represents one Subscribe call: a table key range, its
 // caller-assigned subscription ID, and the callbacks that receive its events
@@ -56,58 +46,34 @@ type logicalSubscription struct {
 	split *splitSubscription
 }
 
-// initialize selects the spans for one Subscribe call and registers their event
-// paths. Splitting is decided once from the initial Region count when enabled;
-// otherwise the original span is used without a planning pass. It returns all
-// activated spans for the client to schedule, or no spans if already unsubscribed.
-func (s *logicalSubscription) initialize(
+// planSpans selects the key ranges to pull and returns the observed Region count.
+// It only reads Region metadata; the client registers and schedules the selected
+// ranges separately. Disabled splitting returns the original range and a zero
+// count without loading metadata. Cancellation returns no ranges.
+func (s *logicalSubscription) planSpans(
 	ctx context.Context,
+	regionCache *tikv.RegionCache,
 	splitConfig config.PullerSplitConfig,
-	initializer subscriptionInitializer,
-) ([]*subscribedSpan, error) {
+) ([]heartbeatpb.TableSpan, int, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, 0, err
+	}
+	if s.span.stopped.Load() {
+		return nil, 0, nil
+	}
+	if !splitConfig.EnableSpanSplit {
+		return []heartbeatpb.TableSpan{s.span.span}, 0, nil
 	}
 	plan := spanSplitPlan{
 		originalSpan: s.span.span,
 		config:       splitConfig,
 		startKey:     s.span.span.StartKey,
 	}
-	spans := []heartbeatpb.TableSpan{s.span.span}
-	if splitConfig.EnableSpanSplit {
-		if err := initializer.forEachRegion(ctx, s.span, plan.addRegion); err != nil {
-			return nil, err
-		}
-		spans = plan.finish()
+	if err := forEachRegion(ctx, regionCache, s.span, plan.addRegion); err != nil {
+		return nil, 0, err
 	}
-	subscriptions := initializer.activateSubscription(s, spans)
-	if len(subscriptions) > 1 {
-		log.Info("split upstream subscription into internal spans",
-			zap.Uint64("subscriptionID", uint64(s.span.subID)),
-			zap.Int64("tableID", s.span.span.TableID),
-			zap.Int("regionCount", plan.regionCount),
-			zap.Int("spanCount", len(subscriptions)))
+	if s.span.stopped.Load() {
+		return nil, 0, nil
 	}
-	return subscriptions, nil
-}
-
-// stop cancels planning or stops every registered span. Before activation there
-// are no Region requests to release, so the subscription can be removed at once.
-// After activation, cleanup finishes when all registered Region ranges have
-// been released (onTableDrained), including those of any internal child spans.
-func (s *logicalSubscription) stop(client *subscriptionClient) {
-	s.mu.Lock()
-	if !s.active {
-		s.span.stopped.Store(true)
-		client.logicalSubscriptions.CompareAndDelete(s.span.subID, s)
-		s.mu.Unlock()
-		return
-	}
-	split := s.split
-	s.mu.Unlock()
-	if split != nil {
-		split.stop()
-	} else {
-		client.setTableStopped(s.span)
-	}
+	return plan.finish(), plan.regionCount, nil
 }
