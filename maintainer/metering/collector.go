@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package maintainer
+package metering
 
 import (
 	"sync"
@@ -20,31 +20,32 @@ import (
 	"github.com/pingcap/ticdc/pkg/node"
 )
 
-type dmMeteringState struct {
+type dmState struct {
 	dmEpoch   uint64
 	lastTotal uint64
 }
 
-// meteringCollector aggregates monotonically increasing traffic byte totals
-// from DispatcherManagers by anchoring on bootstrap and diffing subsequent totals.
-type meteringCollector struct {
+// Collector aggregates monotonically increasing traffic byte totals from
+// DispatcherManagers by anchoring on bootstrap and diffing subsequent totals.
+type Collector struct {
 	mu         sync.Mutex
 	totalBytes uint64
-	lastByNode map[node.ID]dmMeteringState
+	lastByNode map[node.ID]dmState
 }
 
 // Anchor records the initial (dm_epoch, metering_bytes) baseline for a DM on
 // bootstrap without counting historical totals already accumulated before takeover.
-func (m *meteringCollector) Anchor(from node.ID, dmEpoch, totalBytes uint64) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.lastByNode == nil {
-		m.lastByNode = make(map[node.ID]dmMeteringState)
+func (c *Collector) Anchor(from node.ID, dmEpoch, totalBytes uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.lastByNode == nil {
+		c.lastByNode = make(map[node.ID]dmState)
 	}
-	if prev, ok := m.lastByNode[from]; ok && (prev.dmEpoch > dmEpoch || (prev.dmEpoch == dmEpoch && prev.lastTotal >= totalBytes)) {
+	if prev, ok := c.lastByNode[from]; ok &&
+		(prev.dmEpoch > dmEpoch || (prev.dmEpoch == dmEpoch && prev.lastTotal >= totalBytes)) {
 		return
 	}
-	m.lastByNode[from] = dmMeteringState{
+	c.lastByNode[from] = dmState{
 		dmEpoch:   dmEpoch,
 		lastTotal: totalBytes,
 	}
@@ -52,16 +53,16 @@ func (m *meteringCollector) Anchor(from node.ID, dmEpoch, totalBytes uint64) {
 
 // Observe processes a cumulative metering report from a DM, adding deltas for the
 // same dm_epoch or counting from 0 when a higher dm_epoch replaces an anchored DM.
-func (m *meteringCollector) Observe(from node.ID, dmEpoch, totalBytes uint64) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.lastByNode == nil {
-		m.lastByNode = make(map[node.ID]dmMeteringState)
+func (c *Collector) Observe(from node.ID, dmEpoch, totalBytes uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.lastByNode == nil {
+		c.lastByNode = make(map[node.ID]dmState)
 	}
-	state, ok := m.lastByNode[from]
+	state, ok := c.lastByNode[from]
 	if !ok {
 		// Defensively anchor unbootstrapped reports to avoid double-counting history.
-		m.lastByNode[from] = dmMeteringState{
+		c.lastByNode[from] = dmState{
 			dmEpoch:   dmEpoch,
 			lastTotal: totalBytes,
 		}
@@ -69,26 +70,28 @@ func (m *meteringCollector) Observe(from node.ID, dmEpoch, totalBytes uint64) {
 	}
 	switch {
 	case dmEpoch > state.dmEpoch:
-		m.totalBytes += totalBytes
-		m.lastByNode[from] = dmMeteringState{
+		c.totalBytes += totalBytes
+		c.lastByNode[from] = dmState{
 			dmEpoch:   dmEpoch,
 			lastTotal: totalBytes,
 		}
 	case dmEpoch == state.dmEpoch && totalBytes > state.lastTotal:
-		m.totalBytes += totalBytes - state.lastTotal
+		c.totalBytes += totalBytes - state.lastTotal
 		state.lastTotal = totalBytes
-		m.lastByNode[from] = state
+		c.lastByNode[from] = state
 	}
 }
 
-func (m *meteringCollector) TotalBytes() uint64 {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.totalBytes
+// TotalBytes returns the accumulated traffic delta observed by this maintainer term.
+func (c *Collector) TotalBytes() uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.totalBytes
 }
 
-func (m *meteringCollector) RemoveNode(id node.ID) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	delete(m.lastByNode, id)
+// RemoveNode clears the per-node metering baseline while retaining observed totals.
+func (c *Collector) RemoveNode(id node.ID) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.lastByNode, id)
 }

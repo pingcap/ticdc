@@ -18,11 +18,11 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/pingcap/ticdc/downstreamadapter/metering"
 	"github.com/pingcap/ticdc/downstreamadapter/syncpoint"
 	"github.com/pingcap/ticdc/eventpb"
 	"github.com/pingcap/ticdc/heartbeatpb"
 	"github.com/pingcap/ticdc/pkg/common"
-	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/config"
 	"github.com/pingcap/ticdc/pkg/routing"
 	"github.com/prometheus/client_golang/prometheus"
@@ -83,23 +83,17 @@ type SharedInfo struct {
 	// which includes the time of executing the DDL and waiting for the DDL to be resolved.
 	metricHandleDDLHis prometheus.Observer
 
-	meteringColumnSelector  func(*common.TableInfo) commonEvent.Selector
-	addMeteredBytes         func(uint64)
-	lastMeasureErrorLogUnix atomic.Int64
+	trafficMetering *metering.DMLMeter
 }
 
 // SetTrafficMetering configures DML traffic metering collection on SharedInfo.
-func (s *SharedInfo) SetTrafficMetering(
-	selectorFn func(*common.TableInfo) commonEvent.Selector,
-	addBytes func(uint64),
-) {
-	s.meteringColumnSelector = selectorFn
-	s.addMeteredBytes = addBytes
+func (s *SharedInfo) SetTrafficMetering(meter *metering.DMLMeter) {
+	s.trafficMetering = meter
 }
 
-// IsTrafficMeteringEnabled reports whether traffic metering collection is attached.
-func (s *SharedInfo) IsTrafficMeteringEnabled() bool {
-	return s.addMeteredBytes != nil
+// GetTrafficMetering returns the configured DML traffic meter, or nil when disabled.
+func (s *SharedInfo) GetTrafficMetering() *metering.DMLMeter {
+	return s.trafficMetering
 }
 
 // NewSharedInfo creates a new SharedInfo with the given parameters

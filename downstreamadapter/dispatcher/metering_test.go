@@ -18,6 +18,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/pingcap/ticdc/downstreamadapter/metering"
 	"github.com/pingcap/ticdc/downstreamadapter/sink/columnselector"
 	"github.com/pingcap/ticdc/pkg/common"
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
@@ -144,7 +145,7 @@ func TestDispatcherTrafficMeteringAndColumnSelectors(t *testing.T) {
 			}
 			var counter atomic.Uint64
 			sharedInfo := newTestSharedInfo(false, false, nil)
-			sharedInfo.SetTrafficMetering(selectorFn, func(n uint64) { counter.Add(n) })
+			sharedInfo.SetTrafficMetering(metering.NewDMLMeterWithSelector(sharedInfo.changefeedID, selectorFn, func(n uint64) { counter.Add(n) }))
 
 			testSink := newDispatcherTestSink(t, common.MysqlSinkType)
 			d := &BasicDispatcher{
@@ -193,7 +194,7 @@ func TestDispatcherTrafficMeteringFailOpenOnUnknownType(t *testing.T) {
 
 	var counter atomic.Uint64
 	sharedInfo := newTestSharedInfo(false, false, nil)
-	sharedInfo.SetTrafficMetering(nil, func(n uint64) { counter.Add(n) })
+	sharedInfo.SetTrafficMetering(metering.NewDMLMeterWithSelector(sharedInfo.changefeedID, nil, func(n uint64) { counter.Add(n) }))
 	testSink := newDispatcherTestSink(t, common.MysqlSinkType)
 	d := &BasicDispatcher{
 		mode:          common.DefaultMode,

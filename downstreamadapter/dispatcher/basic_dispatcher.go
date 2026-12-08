@@ -324,37 +324,14 @@ func (d *BasicDispatcher) AddDMLEventsToSink(events []*commonEvent.DMLEvent, wak
 	for _, event := range filteredEvents {
 		d.tableProgress.Add(event)
 	}
-	d.attachTrafficMeteringCallbacks(filteredEvents)
+	if !common.IsRedoMode(d.mode) {
+		d.sharedInfo.GetTrafficMetering().AttachPostFlushCallbacks(filteredEvents)
+	}
 	for _, event := range filteredEvents {
 		d.sink.AddDMLEvent(event)
 		failpoint.Inject("BlockAddDMLEvents", nil)
 	}
 	return true
-}
-
-func (d *BasicDispatcher) attachTrafficMeteringCallbacks(events []*commonEvent.DMLEvent) {
-	if common.IsRedoMode(d.mode) || !d.sharedInfo.IsTrafficMeteringEnabled() {
-		return
-	}
-	addBytes := d.sharedInfo.addMeteredBytes
-	selectorFn := d.sharedInfo.meteringColumnSelector
-	var lastTableInfo *common.TableInfo
-	var selector commonEvent.Selector
-	for _, event := range events {
-		if selectorFn != nil && event.TableInfo != lastTableInfo {
-			lastTableInfo = event.TableInfo
-			selector = selectorFn(lastTableInfo)
-		}
-		bytes, err := measureDMLEventV1(event, selector)
-		if err != nil {
-			recordMeteringMeasureError(d.sharedInfo, err)
-		}
-		if bytes > 0 {
-			event.AddPostFlushFunc(func() {
-				addBytes(bytes)
-			})
-		}
-	}
 }
 
 // InitializeTableSchemaStore initializes the tableSchemaStore for the table trigger event dispatcher.

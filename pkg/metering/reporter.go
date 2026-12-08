@@ -200,6 +200,7 @@ func (r *Reporter) write(ctx context.Context, data *common.MeteringData) (err er
 		if err = ctx.Err(); err != nil {
 			return errors.WrapError(errors.ErrExternalStorageAPI, err)
 		}
+		hadPriorUpload := r.tracker.lastUploadPath != ""
 		attemptCtx, cancel := context.WithTimeout(ctx, writeTimeout)
 		err = r.inner.Write(attemptCtx, data)
 		cancel()
@@ -212,7 +213,7 @@ func (r *Reporter) write(ctx context.Context, data *common.MeteringData) (err er
 			}
 			continue
 		}
-		if r.tracker.lastUploadPath != "" {
+		if hadPriorUpload {
 			// A prior attempt confirmed absence before calling Upload, so ErrFileExists on
 			// retry means that earlier Upload succeeded on storage.
 			return nil

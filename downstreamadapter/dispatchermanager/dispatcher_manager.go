@@ -23,6 +23,7 @@ import (
 	"github.com/pingcap/log"
 	"github.com/pingcap/ticdc/downstreamadapter/dispatcher"
 	"github.com/pingcap/ticdc/downstreamadapter/eventcollector"
+	"github.com/pingcap/ticdc/downstreamadapter/metering"
 	"github.com/pingcap/ticdc/downstreamadapter/sink"
 	"github.com/pingcap/ticdc/downstreamadapter/sink/mysql"
 	"github.com/pingcap/ticdc/downstreamadapter/syncpoint"
@@ -33,7 +34,6 @@ import (
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/config"
 	"github.com/pingcap/ticdc/pkg/errors"
-	"github.com/pingcap/ticdc/pkg/metering"
 	"github.com/pingcap/ticdc/pkg/node"
 	"github.com/pingcap/ticdc/pkg/pdutil"
 	"github.com/pingcap/ticdc/pkg/routing"
@@ -195,7 +195,7 @@ type DispatcherManager struct {
 	sharedInfo *dispatcher.SharedInfo
 
 	dmEpoch  uint64
-	metering meteringCounter
+	metering metering.Counter
 
 	metricTableTriggerEventDispatcherCount prometheus.Gauge
 	metricEventDispatcherCount             prometheus.Gauge
@@ -366,14 +366,11 @@ func NewDispatcherManager(
 		blockStatusBufferSize,
 		make(chan error, 1),
 	)
-	if serverCfg := config.GetGlobalServerConfig(); serverCfg != nil && metering.IsEnabled(serverCfg.Metering) {
-		var meteringSelectorFn func(*common.TableInfo) commonEvent.Selector
-		meteringSelectorFn, err = newMeteringColumnSelector(sinkType, manager.config)
-		if err != nil {
-			return nil, err
-		}
-		sharedInfo.SetTrafficMetering(meteringSelectorFn, manager.metering.Add)
+	dmlMeter, err := metering.NewDMLMeter(manager.changefeedID, sinkType, manager.config, manager.metering.Add)
+	if err != nil {
+		return nil, err
 	}
+	sharedInfo.SetTrafficMetering(dmlMeter)
 	manager.writePathMu.Lock()
 	if manager.writePathClosed.Load() {
 		manager.writePathMu.Unlock()
@@ -967,10 +964,7 @@ func (e *DispatcherManager) aggregateDispatcherHeartbeats(needCompleteStatus boo
 }
 
 func (e *DispatcherManager) attachMetering(message *heartbeatpb.HeartBeatRequest) {
-	message.DmEpoch = e.dmEpoch
-	bytes := e.metering.TotalBytes()
-	message.MeteringBytes = bytes
-	e.metering.MarkSent(bytes)
+	e.metering.AttachToHeartbeat(e.dmEpoch, message)
 }
 
 // GetDmEpoch returns the monotonically assigned generation identifier of this
