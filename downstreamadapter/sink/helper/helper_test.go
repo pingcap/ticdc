@@ -17,7 +17,6 @@ import (
 	"testing"
 
 	"github.com/pingcap/ticdc/pkg/config"
-	"github.com/pingcap/ticdc/pkg/util"
 	"github.com/stretchr/testify/require"
 )
 
@@ -25,50 +24,31 @@ func TestGetDDLDispatchRule(t *testing.T) {
 	t.Parallel()
 
 	testCases := []struct {
-		name       string
-		protocol   config.Protocol
-		configured *string
-		expected   DDLDispatchRule
+		name     string
+		protocol config.Protocol
+		expected DDLDispatchRule
 	}{
 		{
-			name:     "canal default",
+			name:     "canal",
 			protocol: config.ProtocolCanal,
 			expected: PartitionZero,
 		},
 		{
-			name:     "canal-json default",
+			name:     "canal-json",
 			protocol: config.ProtocolCanalJSON,
 			expected: PartitionZero,
 		},
 		{
-			name:     "open default",
+			name:     "open",
 			protocol: config.ProtocolOpen,
 			expected: PartitionAll,
-		},
-		{
-			name:       "canal configured all",
-			protocol:   config.ProtocolCanal,
-			configured: util.AddressOf(config.DDLDispatchRulePartitionAll),
-			expected:   PartitionAll,
-		},
-		{
-			name:       "canal-json configured all",
-			protocol:   config.ProtocolCanalJSON,
-			configured: util.AddressOf(config.DDLDispatchRulePartitionAll),
-			expected:   PartitionAll,
-		},
-		{
-			name:       "open configured zero",
-			protocol:   config.ProtocolOpen,
-			configured: util.AddressOf(config.DDLDispatchRulePartitionZero),
-			expected:   PartitionZero,
 		},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			require.Equal(t, tc.expected, GetDDLDispatchRule(tc.protocol, tc.configured))
+			require.Equal(t, tc.expected, GetDDLDispatchRule(tc.protocol))
 		})
 	}
 }
