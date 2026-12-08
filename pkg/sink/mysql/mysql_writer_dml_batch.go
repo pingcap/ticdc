@@ -562,8 +562,9 @@ func (w *Writer) groupRowsByType(
 	tableInfo *common.TableInfo,
 ) (insertRows, updateRows, deleteRows [][]*sqlmodel.RowChange) {
 	rowSize := len(rows)
-	if rowSize > w.cfg.MaxTxnRow {
-		rowSize = w.cfg.MaxTxnRow
+	maxInsertRows := w.maxInsertRows(tableInfo)
+	if rowSize > maxInsertRows {
+		rowSize = maxInsertRows
 	}
 
 	insertRow := make([]*sqlmodel.RowChange, 0, rowSize)
@@ -584,7 +585,7 @@ func (w *Writer) groupRowsByType(
 				nil, nil)
 
 			insertRow = append(insertRow, newInsertRow)
-			if len(insertRow) >= w.cfg.MaxTxnRow {
+			if len(insertRow) >= maxInsertRows {
 				insertRows = append(insertRows, insertRow)
 				insertRow = make([]*sqlmodel.RowChange, 0, rowSize)
 			}

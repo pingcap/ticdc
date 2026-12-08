@@ -98,7 +98,8 @@ type Writer struct {
 	// Tests lower it to avoid paying the production poll interval.
 	ddlPollInterval time.Duration
 
-	writeGate *writelease.Gate
+	writeGate   *writelease.Gate
+	snapshotSQL *snapshotSQL
 }
 
 func NewWriter(
@@ -334,6 +335,9 @@ func (w *Writer) tryDryRunBlock() {
 }
 
 func (w *Writer) Close() {
+	if w.snapshotSQL != nil {
+		w.snapshotSQL.close()
+	}
 	if w.stmtCache != nil {
 		w.stmtCache.Purge()
 	}

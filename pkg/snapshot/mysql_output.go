@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"net/url"
+	"sync"
 
 	"github.com/pingcap/ticdc/downstreamadapter/sink/statistics"
 	"github.com/pingcap/ticdc/pkg/common"
@@ -21,20 +22,101 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/types"
 )
 
-type mysqlOutput struct{ writer *mysql.Writer }
+const (
+	snapshotSQLQueueSize  = 4
+	snapshotSQLFlushBytes = 2 << 20
+)
+
+type mysqlOutput struct {
+	writer  *mysql.Writer
+	cancel  context.CancelFunc
+	queue   chan *commonEvent.DMLEvent
+	mu      sync.RWMutex
+	stopped bool
+	done    chan struct{}
+}
 
 func (o *mysqlOutput) Write(ctx context.Context, event *commonEvent.DMLEvent) error {
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+	if o.stopped {
+		return protocol.Invalid("snapshot SQL output stopped")
+	}
 	if err := ctx.Err(); err != nil {
 		return protocol.Wrap(err)
 	}
-	// Flush invokes PostFlush only after the transaction was acknowledged.
-	if err := o.writer.Flush([]*commonEvent.DMLEvent{event}); err != nil {
-		return protocol.Invalid("snapshot SQL write failed (%T)", err)
+	select {
+	case <-o.done:
+		return protocol.Invalid("snapshot SQL output stopped")
+	case <-ctx.Done():
+		return protocol.Wrap(ctx.Err())
+	case o.queue <- event:
+		return nil
 	}
-	return nil
 }
-func (o *mysqlOutput) Run(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }
-func (o *mysqlOutput) Close()                        { o.writer.Close() }
+
+func (o *mysqlOutput) Run(ctx context.Context) error {
+	// The SQL writer was constructed before Writer's child context. Bind its
+	// cancellation explicitly so shutdown interrupts an executing SQL, too.
+	stop := context.AfterFunc(ctx, o.cancel)
+	defer stop()
+	defer o.cancel()
+	defer func() {
+		// Wake blocked senders before taking the lock. Once it is acquired,
+		// no sender can race an enqueue after the final queue drain.
+		close(o.done)
+		o.mu.Lock()
+		defer o.mu.Unlock()
+		o.stopped = true
+		// Quota is released by ApplySnapshot after all outputs have stopped.
+		for {
+			select {
+			case <-o.queue:
+			default:
+				return
+			}
+		}
+	}()
+	var pending *commonEvent.DMLEvent
+	for {
+		if pending == nil {
+			select {
+			case <-ctx.Done():
+				return protocol.Wrap(ctx.Err())
+			case pending = <-o.queue:
+			}
+		}
+		events := []*commonEvent.DMLEvent{pending}
+		size := pending.ApproximateSize
+		pending = nil
+	collect:
+		for len(events) < snapshotSQLQueueSize && size < snapshotSQLFlushBytes {
+			select {
+			case next := <-o.queue:
+				// Each range has its own dispatcher identity. Never merge ranges
+				// or tables, even when a worker is reused.
+				if next.DispatcherID != events[0].DispatcherID || next.TableInfo != events[0].TableInfo {
+					pending = next
+					break collect
+				}
+				events = append(events, next)
+				size += next.ApproximateSize
+			default:
+				break collect
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return protocol.Wrap(err)
+		}
+		// One goroutine owns the writer. Flush acknowledges every constituent
+		// event only after the entire transaction succeeds; never wait to fill.
+		err := o.writer.Flush(events)
+		if err != nil {
+			return protocol.Invalid("snapshot SQL write failed (%T)", err)
+		}
+	}
+}
+func (o *mysqlOutput) Close() { o.writer.Close() }
 
 type mysqlTarget struct {
 	db   *sql.DB
@@ -82,13 +164,20 @@ func newMySQLWriter(ctx context.Context, cfg *config.ChangefeedConfig, uri *url.
 	}
 	effective.WorkerCount = workers
 	effective.SafeMode = true // Idempotent replay without changing incremental safe mode.
+	effective.BatchDMLEnable = true
+	effective.MaxTxnRow = 1024 // Snapshot-only; the SQL writer also bounds parameters.
 	dmlDB.SetMaxOpenConns(workers + 4)
 	sinkStatistics := statistics.New(cfg.ChangefeedID, 0)
 	outputs := make([]snapshotOutput, 0, workers)
 	for i := range workers {
-		writer := mysql.NewWriter(ctx, i, dmlDB, effective, cfg.ChangefeedID, sinkStatistics, nil)
+		workerCtx, cancel := context.WithCancel(ctx)
+		writer := mysql.NewWriter(workerCtx, i, dmlDB, effective, cfg.ChangefeedID, sinkStatistics, nil)
+		writer.EnableSnapshotMode()
 		writer.SetWriteGate(gate)
-		outputs = append(outputs, &mysqlOutput{writer: writer})
+		outputs = append(outputs, &mysqlOutput{
+			writer: writer, cancel: cancel,
+			queue: make(chan *commonEvent.DMLEvent, snapshotSQLQueueSize), done: make(chan struct{}),
+		})
 	}
 	writer := newWriter(ctx, outputs, cfg.Snapshot, cfg.Epoch, stats)
 	writer.cleanup = func() { closeDBs(); sinkStatistics.Close() }
@@ -97,7 +186,9 @@ func newMySQLWriter(ctx context.Context, cfg *config.ChangefeedConfig, uri *url.
 
 func (t *mysqlTarget) exists(ctx context.Context, table bootstrap.TableSchema) (bool, error) {
 	var exists bool
-	err := t.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_schema = ? AND table_name = ?)", table.Schema, table.Name).Scan(&exists)
+	err := t.db.QueryRowContext(ctx,
+		"SELECT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_schema = ? AND table_name = ?)",
+		table.Schema, table.Name).Scan(&exists)
 	if err != nil {
 		return false, protocol.Invalid("snapshot target metadata query failed (%T)", err)
 	}
@@ -155,7 +246,8 @@ func (t *mysqlTarget) prepare(ctx context.Context, bundle bootstrap.SchemaBundle
 			}
 		}
 		var name, query string
-		if err = t.db.QueryRowContext(ctx, "SHOW CREATE TABLE "+common.QuoteSchema(table.Schema, table.Name)).Scan(&name, &query); err != nil {
+		err = t.db.QueryRowContext(ctx, "SHOW CREATE TABLE "+common.QuoteSchema(table.Schema, table.Name)).Scan(&name, &query)
+		if err != nil {
 			return protocol.Invalid("snapshot target schema verification failed (%T)", err)
 		}
 		actual, err := canonicalTableDDL(query, table.Schema)

@@ -61,6 +61,9 @@ func (w *Writer) execDMLWithMaxRetries(dmls *preparedDMLs) error {
 			admitted, err := w.dmlSession.withConn(w, writeTimeout, func() bool {
 				return w.writeGate == nil || w.writeGate.IsWritable()
 			}, func(conn *sql.Conn) error {
+				if w.snapshotSQL != nil {
+					return w.snapshotExecute(conn, dmls, writeTimeout)
+				}
 				if fallbackToSeqWay || !w.cfg.MultiStmtEnable {
 					// use sequence way to execute the dmls
 					tx, err := conn.BeginTx(w.ctx, nil)

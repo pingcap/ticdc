@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"regexp"
 	"testing"
+	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/pingcap/ticdc/downstreamadapter/sink/statistics"
@@ -50,49 +51,120 @@ func TestMySQLTargetConflictAndRecovery(t *testing.T) {
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
-func TestMySQLOutputAcknowledgesOnlyCommittedRows(t *testing.T) {
+func TestMySQLOutputPipeline(t *testing.T) {
 	h := commonEvent.NewEventTestHelperWithPrivateStore(t)
 	defer h.Close()
 	job := h.DDL2Job("CREATE TABLE test.sql_ack(id int primary key, v varchar(20))")
 	table := h.GetTableInfo(job)
-	for _, failCommit := range []bool{false, true} {
-		t.Run(fmt.Sprint(failCommit), func(t *testing.T) {
+	for _, scenario := range []string{"merge", "multi statement success", "statement failure", "commit failure", "range boundary", "cancel executing"} {
+		t.Run(scenario, func(t *testing.T) {
 			db, mock, err := sqlmock.New()
 			require.NoError(t, err)
 			defer db.Close()
 			cfg := mysql.New()
-			cfg.IsTiDB, cfg.SafeMode = true, true
-			cfg.MultiStmtEnable, cfg.CachePrepStmts = false, false
-			cfg.DMLMaxRetry, cfg.MaxAllowedPacket = 1, 64<<20
+			cfg.IsTiDB, cfg.SafeMode, cfg.BatchDMLEnable = true, true, true
+			cfg.DMLMaxRetry, cfg.MaxAllowedPacket, cfg.MaxTxnRow = 1, 64<<20, 1024
+			if scenario == "commit failure" || scenario == "statement failure" || scenario == "multi statement success" {
+				cfg.MaxTxnRow = 1
+			}
 			id := common.NewChangefeedID4Test("test", "sql_ack")
 			stats := statistics.New(id, 0)
 			defer stats.Close()
-			writer := mysql.NewWriter(t.Context(), 0, db, cfg, id, stats, nil)
-			defer writer.Close()
-			output := &mysqlOutput{writer: writer}
-			event := commonEvent.NewDMLEvent(common.NewDispatcherID(), table.TableName.TableID, 0, 42, table)
-			event.Rows = chunk.NewChunkWithCapacity(table.GetFieldSlice(), 1)
-			event.Rows.AppendInt64(0, 1)
-			event.Rows.AppendString(1, "hello")
-			event.Length, event.ApproximateSize = 1, 32
-			event.RowTypes = []common.RowType{common.RowTypeInsert}
-			acked := false
-			event.AddPostFlushFunc(func() { acked = true })
-			mock.ExpectBegin()
-			mock.ExpectExec("REPLACE INTO").WithArgs(int64(1), "hello").WillReturnResult(sqlmock.NewResult(1, 1))
-			if failCommit {
-				mock.ExpectCommit().WillReturnError(fmt.Errorf("injected uncertain commit"))
-			} else {
-				mock.ExpectCommit()
+			sqlCtx, sqlCancel := context.WithCancel(t.Context())
+			writer := mysql.NewWriter(sqlCtx, 0, db, cfg, id, stats, nil)
+			writer.EnableSnapshotMode()
+			output := &mysqlOutput{writer: writer, cancel: sqlCancel, queue: make(chan *commonEvent.DMLEvent, snapshotSQLQueueSize), done: make(chan struct{})}
+			acked := make(chan struct{}, 16)
+			dispatcher := common.NewDispatcherID()
+			makeEvent := func(i int) *commonEvent.DMLEvent {
+				ev := commonEvent.NewDMLEvent(dispatcher, table.TableName.TableID, 0, 42, table)
+				ev.Rows = chunk.NewChunkWithCapacity(table.GetFieldSlice(), 1)
+				ev.Rows.AppendInt64(0, int64(i))
+				ev.Rows.AppendString(1, "hello")
+				ev.Length, ev.ApproximateSize = 1, 32
+				ev.RowTypes = []common.RowType{common.RowTypeInsert}
+				ev.AddPostFlushFunc(func() { acked <- struct{}{} })
+				return ev
 			}
-			err = output.Write(t.Context(), event)
-			if failCommit {
+			first, second := makeEvent(1), makeEvent(2)
+			if scenario == "range boundary" {
+				second.DispatcherID = common.NewDispatcherID()
+			}
+			require.NoError(t, output.Write(t.Context(), first))
+			if scenario != "cancel executing" {
+				require.NoError(t, output.Write(t.Context(), second))
+			}
+			require.Empty(t, acked, "enqueue is not a successful commit")
+			mock.ExpectExec("SET SESSION autocommit = 1").WillReturnResult(sqlmock.NewResult(0, 0))
+			switch scenario {
+			case "merge":
+				mock.ExpectPrepare("REPLACE INTO").ExpectExec().WithArgs(sqlmock.AnyArg(), "hello", sqlmock.AnyArg(), "hello").WillReturnResult(sqlmock.NewResult(0, 2))
+			case "commit failure", "statement failure", "multi statement success":
+				mock.ExpectBegin()
+				prep := mock.ExpectPrepare("REPLACE INTO")
+				prep.ExpectExec().WithArgs(sqlmock.AnyArg(), "hello").WillReturnResult(sqlmock.NewResult(0, 1))
+				if scenario == "statement failure" {
+					prep.ExpectExec().WithArgs(sqlmock.AnyArg(), "hello").WillReturnError(fmt.Errorf("injected statement failure"))
+					mock.ExpectRollback()
+				} else {
+					prep.ExpectExec().WithArgs(sqlmock.AnyArg(), "hello").WillReturnResult(sqlmock.NewResult(0, 1))
+					if scenario == "commit failure" {
+						mock.ExpectCommit().WillReturnError(fmt.Errorf("injected uncertain commit"))
+					} else {
+						mock.ExpectCommit()
+					}
+				}
+			case "range boundary":
+				prep := mock.ExpectPrepare("REPLACE INTO")
+				prep.ExpectExec().WithArgs(int64(1), "hello").WillReturnResult(sqlmock.NewResult(0, 1))
+				prep.ExpectExec().WithArgs(int64(2), "hello").WillReturnResult(sqlmock.NewResult(0, 1))
+			case "cancel executing":
+				mock.ExpectPrepare("REPLACE INTO").ExpectExec().WithArgs(int64(1), "hello").WillDelayFor(time.Hour).WillReturnResult(sqlmock.NewResult(0, 1))
+			}
+			runCtx, cancel := context.WithCancel(t.Context())
+			done := make(chan error, 1)
+			stopped := make(chan struct{})
+			go func() { defer close(stopped); done <- output.Run(runCtx) }()
+			defer func() { cancel(); <-stopped; writer.Close() }()
+			if scenario == "cancel executing" {
+				require.Eventually(t, func() bool { return mock.ExpectationsWereMet() == nil }, 5*time.Second, time.Millisecond)
+				// Fill the queue while SQL is blocked; a further producer must be woken on stop.
+				for range snapshotSQLQueueSize {
+					require.NoError(t, output.Write(t.Context(), makeEvent(3)))
+				}
+				blocked := make(chan error, 1)
+				go func() { blocked <- output.Write(context.Background(), makeEvent(4)) }()
+				select {
+				case <-blocked:
+					t.Fatal("queue did not apply backpressure")
+				default:
+				}
+				cancel()
+				select {
+				case err := <-blocked:
+					require.Error(t, err)
+				case <-time.After(5 * time.Second):
+					t.Fatal("blocked enqueue did not stop")
+				}
+			} else if scenario != "commit failure" && scenario != "statement failure" {
+				for range 2 {
+					select {
+					case <-acked:
+					case <-time.After(5 * time.Second):
+						t.Fatal("missing committed ACK")
+					}
+				}
+				cancel()
+			}
+			select {
+			case err := <-done:
 				require.Error(t, err)
-				require.False(t, acked)
-			} else {
-				require.NoError(t, err)
-				require.True(t, acked)
+			case <-time.After(5 * time.Second):
+				t.Fatal("SQL output did not stop")
 			}
+			require.Empty(t, acked, "failure or cancellation must not acknowledge abandoned rows")
+			require.Empty(t, output.queue)
+			require.Error(t, output.Write(context.Background(), makeEvent(5)))
 			require.NoError(t, mock.ExpectationsWereMet())
 		})
 	}

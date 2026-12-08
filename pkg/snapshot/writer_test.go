@@ -142,6 +142,30 @@ func TestSnapshotBatchAcksBudgetAndFence(t *testing.T) {
 	default:
 	}
 
+	// A quota smaller than a normal batch must still make progress. The
+	// partially built batch is charged and submitted before it waits on itself.
+	originalLimit, originalBudget := worker.limit, worker.budget
+	worker.limit = 0
+	for _, kv := range raw {
+		worker.limit = max(worker.limit, int64(len(kv.Key)+len(kv.Value))+snapshotRowOverhead)
+	}
+	worker.budget = semaphore.NewWeighted(worker.limit)
+	done = run(context.Background())
+	for range 3 {
+		select {
+		case ev = <-submitted:
+			require.EqualValues(t, 1, ev.Length)
+			require.False(t, worker.budget.TryAcquire(worker.limit))
+			ev.PostFlush()
+		case <-time.After(5 * time.Second):
+			t.Fatal("partial batch deadlocked on its own quota")
+		}
+	}
+	require.NoError(t, <-done)
+	require.True(t, worker.budget.TryAcquire(worker.limit))
+	worker.budget.Release(worker.limit)
+	worker.limit, worker.budget = originalLimit, originalBudget
+
 	done = run(context.Background())
 	ev = <-submitted
 	manager.writePathClosed.Store(true)
@@ -157,7 +181,12 @@ func TestSnapshotBatchAcksBudgetAndFence(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("sink failure stranded range ACK waiter")
 	}
+	// Sink failure releases the quota without an ACK. A late callback is safe.
+	require.True(t, worker.budget.TryAcquire(worker.limit))
+	worker.budget.Release(worker.limit)
 	ev.PostFlush()
+	require.True(t, worker.budget.TryAcquire(worker.limit))
+	worker.budget.Release(worker.limit)
 }
 
 func TestSnapshotAcksCancellation(t *testing.T) {

@@ -129,6 +129,14 @@ func (e *Writer) ApplySnapshot(ctx context.Context, _ common.ChangeFeedID, epoch
 		rows, err := worker.apply(ctx, e, epoch, spec, ref, ex)
 		if err != nil {
 			e.cancel()
+			if worker.hasPending() {
+				// The SQL/producer goroutines may still hold these events. Stop
+				// them before releasing abandoned memory, without success ACKs.
+				if e.sinkStopped != nil {
+					<-e.sinkStopped
+				}
+				worker.releasePending(e)
+			}
 		}
 		return rows, err
 	}
@@ -136,11 +144,54 @@ func (e *Writer) ApplySnapshot(ctx context.Context, _ common.ChangeFeedID, epoch
 
 // Each worker retains its mounter, output and private ACK budget across ranges.
 type applyWorker struct {
-	id      int
-	output  snapshotOutput
-	budget  *semaphore.Weighted
-	limit   int64
-	mounter commonEvent.Mounter
+	id        int
+	output    snapshotOutput
+	budget    *semaphore.Weighted
+	limit     int64
+	mounter   commonEvent.Mounter
+	pendingMu sync.Mutex
+	pending   map[*commonEvent.DMLEvent]int64
+}
+
+func (w *applyWorker) releaseCharge(e *Writer, charge int64) {
+	w.budget.Release(charge)
+	e.statistics.Add("inflight_bytes", -float64(charge))
+	e.statistics.WorkerInflight(w.id, -float64(charge))
+}
+
+func (w *applyWorker) track(event *commonEvent.DMLEvent, charge int64) {
+	w.pendingMu.Lock()
+	defer w.pendingMu.Unlock()
+	if w.pending == nil {
+		w.pending = make(map[*commonEvent.DMLEvent]int64)
+	}
+	w.pending[event] = charge
+}
+
+func (w *applyWorker) release(e *Writer, event *commonEvent.DMLEvent) {
+	w.pendingMu.Lock()
+	charge, exists := w.pending[event]
+	delete(w.pending, event)
+	w.pendingMu.Unlock()
+	if exists {
+		w.releaseCharge(e, charge)
+	}
+}
+
+func (w *applyWorker) hasPending() bool {
+	w.pendingMu.Lock()
+	defer w.pendingMu.Unlock()
+	return len(w.pending) != 0
+}
+
+func (w *applyWorker) releasePending(e *Writer) {
+	w.pendingMu.Lock()
+	pending := w.pending
+	w.pending = nil
+	w.pendingMu.Unlock()
+	for _, charge := range pending {
+		w.releaseCharge(e, charge)
+	}
 }
 
 func (w *applyWorker) apply(ctx context.Context, e *Writer, epoch uint64,
@@ -192,31 +243,26 @@ func (w *applyWorker) apply(ctx context.Context, e *Writer, epoch uint64,
 	dispatcherID := common.NewDispatcherID()
 	var rows uint64
 	var batch *commonEvent.DMLEvent
+	var buildingCharge int64
+	defer func() {
+		if buildingCharge != 0 {
+			w.releaseCharge(e, buildingCharge)
+		}
+	}()
 	submit := func() error {
 		if batch == nil || batch.Length == 0 {
 			return nil
 		}
-		charge := batch.ApproximateSize + int64(batch.Length)*snapshotRowOverhead
-		if charge > w.limit {
-			return protocol.Invalid("snapshot batch exceeds in-flight byte budget")
-		}
-		waitStarted := time.Now()
-		if err := w.budget.Acquire(ctx, charge); err != nil {
-			return protocol.Wrap(err)
-		}
-		e.statistics.Observe("write_budget_wait", time.Since(waitStarted))
 		if err := authorized(); err != nil {
-			w.budget.Release(charge)
 			return err
 		}
 		batchBytes, batchRows := uint64(batch.ApproximateSize), uint64(batch.Length)
 		submittedAt := time.Now()
-		e.statistics.Add("inflight_bytes", float64(charge))
-		e.statistics.WorkerInflight(w.id, float64(charge))
+		event := batch
+		w.track(event, buildingCharge)
+		buildingCharge = 0 // Ownership transfers to the queued/executing event.
 		batch.AddPostFlushFunc(acks.add(func() {
-			w.budget.Release(charge)
-			e.statistics.Add("inflight_bytes", -float64(charge))
-			e.statistics.WorkerInflight(w.id, -float64(charge))
+			w.release(e, event)
 			e.statistics.Output("apply", batchBytes, batchRows)
 			e.statistics.WorkerOutput(w.id, batchBytes)
 			e.statistics.Observe("sink_ack", time.Since(submittedAt))
@@ -244,6 +290,28 @@ func (w *applyWorker) apply(ctx context.Context, e *Writer, epoch uint64,
 			if err := authorized(); err != nil {
 				return err
 			}
+			charge := int64(len(key)+len(value)) + snapshotRowOverhead
+			if charge > w.limit {
+				return protocol.Invalid("snapshot row exceeds in-flight byte budget")
+			}
+			// Reserve before mounting: building, queued and executing batches
+			// all consume the same worker quota. Flush a partial batch before
+			// it could exhaust its own budget and deadlock waiting for itself.
+			if buildingCharge+charge > w.limit {
+				if err := submit(); err != nil {
+					return err
+				}
+			}
+			if !w.budget.TryAcquire(charge) {
+				started := time.Now()
+				if err := w.budget.Acquire(ctx, charge); err != nil {
+					return protocol.Wrap(err)
+				}
+				e.statistics.Observe("write_budget_wait", time.Since(started))
+			}
+			buildingCharge += charge
+			e.statistics.Add("inflight_bytes", float64(charge))
+			e.statistics.WorkerInflight(w.id, float64(charge))
 			if batch == nil {
 				batch = commonEvent.NewDMLEvent(dispatcherID, ex.Range.TableID, 0, spec.SnapshotTS, table)
 				batch.TableInfoVersion = spec.SnapshotTS
