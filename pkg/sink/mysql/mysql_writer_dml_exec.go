@@ -55,8 +55,15 @@ func (w *Writer) execDMLWithMaxRetries(dmls *preparedDMLs) error {
 			}
 		}()
 		for {
+			var admissionStarted time.Time
+			if w.snapshotSQL != nil {
+				admissionStarted = time.Now()
+			}
 			if !w.grantWrite() {
 				return errors.Trace(w.ctx.Err())
+			}
+			if w.snapshotSQL != nil {
+				w.snapshotSQL.observe("sql_write_gate", admissionStarted)
 			}
 			admitted, err := w.dmlSession.withConn(w, writeTimeout, func() bool {
 				return w.writeGate == nil || w.writeGate.IsWritable()

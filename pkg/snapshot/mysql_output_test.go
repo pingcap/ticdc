@@ -72,7 +72,7 @@ func TestMySQLOutputPipeline(t *testing.T) {
 			defer stats.Close()
 			sqlCtx, sqlCancel := context.WithCancel(t.Context())
 			writer := mysql.NewWriter(sqlCtx, 0, db, cfg, id, stats, nil)
-			writer.EnableSnapshotMode()
+			writer.EnableSnapshotMode(nil)
 			output := &mysqlOutput{writer: writer, cancel: sqlCancel, queue: make(chan *commonEvent.DMLEvent, snapshotSQLQueueSize), done: make(chan struct{})}
 			acked := make(chan struct{}, 16)
 			dispatcher := common.NewDispatcherID()

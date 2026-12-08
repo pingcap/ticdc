@@ -8,6 +8,7 @@ import (
 
 	"github.com/pingcap/ticdc/pkg/common"
 	"github.com/pingcap/ticdc/pkg/errors"
+	"github.com/pingcap/ticdc/pkg/metrics"
 )
 
 const snapshotStatementCacheSize = 32
@@ -17,6 +18,7 @@ const snapshotStatementCacheSize = 32
 type snapshotSQL struct {
 	conn       *sql.Conn
 	statements map[string]*sql.Stmt
+	statistics *metrics.SnapshotStatistics
 }
 
 func (s *snapshotSQL) close() {
@@ -28,8 +30,12 @@ func (s *snapshotSQL) close() {
 
 // EnableSnapshotMode opts a snapshot-owned writer into connection-local prepared
 // execution. Incremental writers retain their existing execution path.
-func (w *Writer) EnableSnapshotMode() {
-	w.snapshotSQL = &snapshotSQL{statements: make(map[string]*sql.Stmt)}
+func (w *Writer) EnableSnapshotMode(statistics *metrics.SnapshotStatistics) {
+	w.snapshotSQL = &snapshotSQL{statements: make(map[string]*sql.Stmt), statistics: statistics}
+}
+
+func (s *snapshotSQL) observe(stage string, started time.Time) {
+	s.statistics.Observe(stage, time.Since(started))
 }
 
 func (w *Writer) maxInsertRows(table *common.TableInfo) int {
@@ -45,9 +51,12 @@ func (w *Writer) maxInsertRows(table *common.TableInfo) int {
 
 func (w *Writer) snapshotExecute(conn *sql.Conn, dmls *preparedDMLs, timeout time.Duration) error {
 	s := w.snapshotSQL
+	s.statistics.Add("sql_inflight_transactions", 1)
+	defer s.statistics.Add("sql_inflight_transactions", -1)
 	ctx, cancel := context.WithTimeout(w.ctx, timeout)
 	defer cancel()
 	if s.conn != conn {
+		started := time.Now()
 		s.close()
 		// Do not depend on the server's global autocommit default. An ACK
 		// must mean this statement was committed, not left in a session txn.
@@ -55,13 +64,16 @@ func (w *Writer) snapshotExecute(conn *sql.Conn, dmls *preparedDMLs, timeout tim
 			return errors.WrapError(errors.ErrMySQLTxnError, err)
 		}
 		s.conn = conn
+		s.observe("sql_session_setup", started)
 	}
 	var tx *sql.Tx
 	// A single statement is already an atomic transaction in autocommit mode.
 	// Preserve one explicit transaction when Flush produces multiple statements.
 	if len(dmls.sqls) > 1 {
 		var err error
+		started := time.Now()
 		tx, err = conn.BeginTx(ctx, nil)
+		s.observe("sql_begin", started)
 		if err != nil {
 			return errors.WrapError(errors.ErrMySQLTxnError, err)
 		}
@@ -70,6 +82,7 @@ func (w *Writer) snapshotExecute(conn *sql.Conn, dmls *preparedDMLs, timeout tim
 	for i, query := range dmls.sqls {
 		stmt := s.statements[query]
 		if stmt == nil {
+			started := time.Now()
 			// Evict before PREPARE so the server-side count stays bounded, too.
 			if len(s.statements) >= snapshotStatementCacheSize {
 				for key, old := range s.statements {
@@ -80,6 +93,7 @@ func (w *Writer) snapshotExecute(conn *sql.Conn, dmls *preparedDMLs, timeout tim
 			}
 			var err error
 			stmt, err = conn.PrepareContext(ctx, query)
+			s.observe("sql_prepare", started)
 			if err != nil {
 				return errors.WrapError(errors.ErrMySQLTxnError, err)
 			}
@@ -88,7 +102,13 @@ func (w *Writer) snapshotExecute(conn *sql.Conn, dmls *preparedDMLs, timeout tim
 		// Statements and the transaction belong to this exact sql.Conn,
 		// serialized by dmlSession. Execute directly in its active transaction;
 		// Tx.StmtContext would re-prepare a connection-bound statement.
+		started := time.Now()
 		res, err := stmt.ExecContext(ctx, dmls.values[i]...)
+		if tx == nil {
+			s.observe("sql_exec_autocommit", started)
+		} else {
+			s.observe("sql_exec_in_tx", started)
+		}
 		if err != nil {
 			return errors.WrapError(errors.ErrMySQLTxnError, err)
 		}
@@ -97,7 +117,9 @@ func (w *Writer) snapshotExecute(conn *sql.Conn, dmls *preparedDMLs, timeout tim
 		}
 	}
 	if tx != nil {
+		started := time.Now()
 		err := tx.Commit()
+		s.observe("sql_commit", started)
 		if err != nil {
 			return errors.WrapError(errors.ErrMySQLTxnError, err)
 		}

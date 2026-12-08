@@ -252,7 +252,14 @@ func (w *Writer) FlushSyncPointEvent(event *commonEvent.SyncPointEvent) error {
 func (w *Writer) Flush(events []*commonEvent.DMLEvent) error {
 	w.updateIsInErrorCausedSafeMode()
 
+	var buildStarted time.Time
+	if w.snapshotSQL != nil {
+		buildStarted = time.Now()
+	}
 	dmls, err := w.prepareDMLs(events)
+	if w.snapshotSQL != nil {
+		w.snapshotSQL.observe("sql_build", buildStarted)
+	}
 	defer dmlsPool.Put(dmls) // Return dmls to pool after use
 	if err != nil {
 		return errors.Trace(err)

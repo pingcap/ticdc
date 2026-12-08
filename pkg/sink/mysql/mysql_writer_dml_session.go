@@ -74,10 +74,17 @@ func (s *dmlSession) withConn(
 	admit func() bool,
 	fn func(conn *sql.Conn) error,
 ) (bool, error) {
+	var started time.Time
+	if w.snapshotSQL != nil {
+		started = time.Now()
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	conn, err := s.getOrCreateLocked(w, writeTimeout)
+	if w.snapshotSQL != nil {
+		w.snapshotSQL.observe("sql_session_wait", started)
+	}
 	if err != nil {
 		return false, err
 	}

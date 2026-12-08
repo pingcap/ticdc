@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"net/url"
 	"sync"
+	"time"
 
 	"github.com/pingcap/ticdc/downstreamadapter/sink/statistics"
 	"github.com/pingcap/ticdc/pkg/common"
@@ -28,15 +29,18 @@ const (
 )
 
 type mysqlOutput struct {
-	writer  *mysql.Writer
-	cancel  context.CancelFunc
-	queue   chan *commonEvent.DMLEvent
-	mu      sync.RWMutex
-	stopped bool
-	done    chan struct{}
+	writer     *mysql.Writer
+	cancel     context.CancelFunc
+	queue      chan *commonEvent.DMLEvent
+	mu         sync.RWMutex
+	stopped    bool
+	done       chan struct{}
+	statistics *metrics.SnapshotStatistics
 }
 
 func (o *mysqlOutput) Write(ctx context.Context, event *commonEvent.DMLEvent) error {
+	started := time.Now()
+	defer func() { o.statistics.Observe("sql_enqueue_wait", time.Since(started)) }()
 	o.mu.RLock()
 	defer o.mu.RUnlock()
 	if o.stopped {
@@ -110,7 +114,11 @@ func (o *mysqlOutput) Run(ctx context.Context) error {
 		}
 		// One goroutine owns the writer. Flush acknowledges every constituent
 		// event only after the entire transaction succeeds; never wait to fill.
+		started := time.Now()
+		o.statistics.Add("sql_active_flushes", 1)
 		err := o.writer.Flush(events)
+		o.statistics.Add("sql_active_flushes", -1)
+		o.statistics.Observe("sql_flush", time.Since(started))
 		if err != nil {
 			return protocol.Invalid("snapshot SQL write failed (%T)", err)
 		}
@@ -172,11 +180,11 @@ func newMySQLWriter(ctx context.Context, cfg *config.ChangefeedConfig, uri *url.
 	for i := range workers {
 		workerCtx, cancel := context.WithCancel(ctx)
 		writer := mysql.NewWriter(workerCtx, i, dmlDB, effective, cfg.ChangefeedID, sinkStatistics, nil)
-		writer.EnableSnapshotMode()
+		writer.EnableSnapshotMode(stats)
 		writer.SetWriteGate(gate)
 		outputs = append(outputs, &mysqlOutput{
 			writer: writer, cancel: cancel,
-			queue: make(chan *commonEvent.DMLEvent, snapshotSQLQueueSize), done: make(chan struct{}),
+			queue: make(chan *commonEvent.DMLEvent, snapshotSQLQueueSize), done: make(chan struct{}), statistics: stats,
 		})
 	}
 	writer := newWriter(ctx, outputs, cfg.Snapshot, cfg.Epoch, stats)

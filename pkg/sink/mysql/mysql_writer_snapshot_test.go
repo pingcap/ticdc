@@ -18,7 +18,7 @@ import (
 func TestSnapshotPreparedSessionCache(t *testing.T) {
 	w, db, mock := newTestMysqlWriter(t)
 	defer db.Close()
-	w.EnableSnapshotMode()
+	w.EnableSnapshotMode(nil)
 	conn, err := db.Conn(context.Background())
 	require.NoError(t, err)
 	dmls := &preparedDMLs{sqls: []string{"REPLACE INTO t VALUES (?)"}, values: [][]any{{int64(1)}}, rowTypes: []common.RowType{common.RowTypeInsert}}
@@ -71,7 +71,7 @@ func TestSnapshotPreparedWideTableParameterLimit(t *testing.T) {
 	event.Length = 1024
 	w.cfg.MaxTxnRow = 1024
 	w.cfg.SafeMode = true
-	w.EnableSnapshotMode()
+	w.EnableSnapshotMode(nil)
 	dmls, err := w.prepareDMLs([]*commonEvent.DMLEvent{event})
 	require.NoError(t, err)
 	defer dmlsPool.Put(dmls)
