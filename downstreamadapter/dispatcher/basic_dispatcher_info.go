@@ -96,12 +96,8 @@ func NewSharedInfo(
 	enableSplittableCheck bool,
 	eventCollectorBatchCount int,
 	eventCollectorBatchBytes int,
-<<<<<<< HEAD
 	router routing.Router,
-	statusesChan chan TableSpanStatusWithSeq,
-=======
 	statusesChan chan *heartbeatpb.TableSpanStatus,
->>>>>>> 2755defa8 (dispatcher: prevent premature checkpoint advancement (#7031))
 	blockStatusBufferSize int,
 	errCh chan error,
 ) *SharedInfo {

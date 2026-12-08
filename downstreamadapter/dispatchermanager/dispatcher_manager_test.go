@@ -135,13 +135,7 @@ func createTestManager(t *testing.T) *DispatcherManager {
 		0,
 		0,
 		routing.Router{},
-<<<<<<< HEAD
-		make(chan dispatcher.TableSpanStatusWithSeq, 8192),
-=======
-		0,
-		0,
 		make(chan *heartbeatpb.TableSpanStatus, 8192),
->>>>>>> 2755defa8 (dispatcher: prevent premature checkpoint advancement (#7031))
 		blockStatusBufferSize,
 		make(chan error, 1),
 	)
@@ -321,7 +315,7 @@ func TestCollectComponentStatusWhenChangedIncludesNewDispatchers(t *testing.T) {
 			// still has an unflushed DML, even though it has received a later resolved ts.
 			moved := addDispatcher(1, 100, heartbeatpb.ComponentState_Working)
 			pending := &event.DMLEvent{StartTs: 90, CommitTs: 101}
-			require.True(t, moved.AddDMLEventsToSink([]*event.DMLEvent{pending}, func() {}))
+			moved.AddDMLEventsToSink([]*event.DMLEvent{pending}, func() {})
 			moved.SetStartTs(800)
 			preparing := addDispatcher(3, 0, heartbeatpb.ComponentState_Preparing)
 			other := addDispatcher(2, 900, heartbeatpb.ComponentState_Working)
@@ -392,8 +386,8 @@ func TestDispatcherRegisteredBeforeReceivingEvents(t *testing.T) {
 		}{{"empty", 0}, {"cached", 500}} {
 			t.Run(common.StringMode(mode)+"/"+initial.name, func(t *testing.T) {
 				manager := newWatermarkTestManager(t, mode)
-				manager.metricCreateDispatcherDuration = createDispatcherDuration.WithLabelValues("default", "test", "eventDispatcher")
-				manager.metricRedoCreateDispatcherDuration = createDispatcherDuration.WithLabelValues("default", "test", "redoDispatcher")
+				manager.metricCreateDispatcherDuration = metrics.CreateDispatcherDuration.WithLabelValues("default", "test", "eventDispatcher")
+				manager.metricRedoCreateDispatcherDuration = metrics.CreateDispatcherDuration.WithLabelValues("default", "test", "redoDispatcher")
 				manager.latestWatermark = NewWatermark(initial.checkpoint)
 				manager.latestRedoWatermark = NewWatermark(initial.checkpoint)
 
@@ -403,8 +397,9 @@ func TestDispatcherRegisteredBeforeReceivingEvents(t *testing.T) {
 				const point = "github.com/pingcap/ticdc/downstreamadapter/dispatchermanager/beforeRegisterDispatcher"
 				require.NoError(t, failpoint.EnableCall(point, func(d dispatcher.Dispatcher) {
 					target = d
-					resolved := event.NewResolvedEvent(100, d.GetId(), 0)
+					resolved := event.NewResolvedEvent(d.GetStartTs()+1, d.GetId(), 0)
 					d.HandleEvents([]dispatcher.DispatcherEvent{dispatcher.NewDispatcherEvent(nil, resolved)}, func() {})
+					require.Len(t, manager.sharedInfo.GetStatusesChan(), 1)
 					status := <-manager.sharedInfo.GetStatusesChan()
 					require.Equal(t, heartbeatpb.ComponentState_Working, status.ComponentStatus)
 					if common.IsRedoMode(mode) {
@@ -1125,8 +1120,9 @@ func TestDoMerge(t *testing.T) {
 	require.False(t, exists)
 
 	t.Cleanup(mergedDispatcherAfter.Remove)
-	resolved := event.NewResolvedEvent(200, mergedID, 0)
+	resolved := event.NewResolvedEvent(mergedDispatcherAfter.GetStartTs()+1, mergedID, 0)
 	mergedDispatcherAfter.HandleEvents([]dispatcher.DispatcherEvent{dispatcher.NewDispatcherEvent(nil, resolved)}, func() {})
+	require.Len(t, manager.sharedInfo.GetStatusesChan(), 1)
 	status := <-manager.sharedInfo.GetStatusesChan()
 	watermark := getStatusWatermark(&manager.latestWatermark, manager.dispatcherMap)
 	require.Equal(t, uint64(200), watermark.CheckpointTs)

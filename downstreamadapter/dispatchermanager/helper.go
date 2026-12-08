@@ -942,11 +942,8 @@ func (h *MergeDispatcherRequestHandler) Handle(dispatcherManager *DispatcherMana
 	) {
 		return false
 	}
-<<<<<<< HEAD
 	// Journal only an admitted request. Persisting a stale maintainer's merge would
 	// make the next bootstrap restore an operation that the epoch fence rejected.
-	dispatcherManager.TrackMergeOperator(mergeDispatcherRequest.MergeDispatcherRequest)
-=======
 	operator := dispatcherManager.trackMergeOperator(mergeDispatcherRequest.MergeDispatcherRequest)
 	failpoint.Inject("afterTrackMergeOperator", func() {
 		failpoint.Call("github.com/pingcap/ticdc/downstreamadapter/dispatchermanager/afterTrackMergeOperator", operator)
@@ -954,7 +951,6 @@ func (h *MergeDispatcherRequestHandler) Handle(dispatcherManager *DispatcherMana
 	if operator == nil {
 		return false
 	}
->>>>>>> 2755defa8 (dispatcher: prevent premature checkpoint advancement (#7031))
 	dispatcherIDs := make([]common.DispatcherID, 0, len(mergeDispatcherRequest.DispatcherIDs))
 	for _, id := range mergeDispatcherRequest.DispatcherIDs {
 		dispatcherIDs = append(dispatcherIDs, common.NewDispatcherIDFromPB(id))

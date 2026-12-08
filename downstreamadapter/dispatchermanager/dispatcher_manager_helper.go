@@ -259,31 +259,7 @@ func removeDispatcher[T dispatcher.Dispatcher](e *DispatcherManager,
 			return
 		}
 
-<<<<<<< HEAD
-		// Perform fast synchronous cleanup operations
-		appcontext.GetService[*eventcollector.EventCollector](appcontext.EventCollector).RemoveDispatcher(dispatcherItem)
-
-		// for non-mysql class sink, only the event dispatcher manager with table trigger event dispatcher need to receive the checkpointTs message.
-		if common.IsDefaultMode(dispatcherItem.GetMode()) && dispatcherItem.IsTableTriggerDispatcher() && sinkType != common.MysqlSinkType {
-			err := appcontext.GetService[*HeartBeatCollector](appcontext.HeartbeatCollector).RemoveCheckpointTsMessage(changefeedID)
-			if err != nil {
-				log.Error("remove checkpointTs message failed",
-					zap.Stringer("changefeedID", changefeedID),
-					zap.Error(err),
-				)
-			}
-		}
-
-		e.submitRemoveDispatcherTask(dispatcherItem)
-
-		dispatcherItem.SetTryRemoving()
-
-		log.Info("submitted async remove task",
-			zap.Stringer("changefeedID", changefeedID),
-			zap.Stringer("dispatcherID", id))
-=======
 		removeDispatcherAfterMark(e, dispatcherItem, sinkType)
->>>>>>> 2755defa8 (dispatcher: prevent premature checkpoint advancement (#7031))
 	} else {
 		statusesChan <- &heartbeatpb.TableSpanStatus{
 			ID:              id.ToPB(),
@@ -301,8 +277,7 @@ func removeDispatcherAfterMark(e *DispatcherManager, dispatcherItem dispatcher.D
 	appcontext.GetService[*eventcollector.EventCollector](appcontext.EventCollector).RemoveDispatcher(dispatcherItem)
 
 	// For non-mysql class sinks, only the table trigger dispatcher receives checkpoint updates.
-	needCheckpointUpdates := commonEvent.NeedTableNameStoreAndCheckpointTs(sinkType == common.MysqlSinkType, e.sharedInfo.EnableActiveActive())
-	if common.IsDefaultMode(dispatcherItem.GetMode()) && dispatcherItem.IsTableTriggerDispatcher() && needCheckpointUpdates {
+	if common.IsDefaultMode(dispatcherItem.GetMode()) && dispatcherItem.IsTableTriggerDispatcher() && sinkType != common.MysqlSinkType {
 		err := appcontext.GetService[*HeartBeatCollector](appcontext.HeartbeatCollector).RemoveCheckpointTsMessage(changefeedID)
 		if err != nil {
 			log.Error("remove checkpointTs message failed",

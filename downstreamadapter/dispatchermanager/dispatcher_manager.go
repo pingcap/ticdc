@@ -353,12 +353,8 @@ func NewDispatcherManager(
 		manager.config.EnableSplittableCheck,
 		batchCounts,
 		batchBytes,
-<<<<<<< HEAD
 		router,
-		make(chan dispatcher.TableSpanStatusWithSeq, 8192),
-=======
 		make(chan *heartbeatpb.TableSpanStatus, 8192),
->>>>>>> 2755defa8 (dispatcher: prevent premature checkpoint advancement (#7031))
 		blockStatusBufferSize,
 		make(chan error, 1),
 	)

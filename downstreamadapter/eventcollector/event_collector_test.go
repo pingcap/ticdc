@@ -16,15 +16,12 @@ package eventcollector
 import (
 	"context"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-<<<<<<< HEAD
-=======
-	"github.com/golang/mock/gomock"
 	"github.com/pingcap/failpoint"
->>>>>>> 2755defa8 (dispatcher: prevent premature checkpoint advancement (#7031))
 	"github.com/pingcap/ticdc/downstreamadapter/dispatcher"
 	"github.com/pingcap/ticdc/eventpb"
 	"github.com/pingcap/ticdc/heartbeatpb"
@@ -290,7 +287,6 @@ func TestRemoveLastDispatcher(t *testing.T) {
 	require.True(t, ok, "changefeedStat for cfID2 should not be affected")
 }
 
-<<<<<<< HEAD
 func TestNewCongestionControlMessagesSendZeroAvailable(t *testing.T) {
 	localServerID := node.NewID()
 	remoteID := node.ID("remote-event-service")
@@ -367,7 +363,8 @@ func TestNewCongestionControlMessagesSendZeroAvailable(t *testing.T) {
 	dispatcherAvailable, ok := message.GetAvailables()[0].DispatcherAvailable[dispatcherID]
 	require.True(t, ok)
 	require.Greater(t, dispatcherAvailable, uint64(0))
-=======
+}
+
 func TestConcurrentRemoveDispatcher(t *testing.T) {
 	for _, mode := range []int64{common.DefaultMode, common.RedoMode} {
 		t.Run(common.StringMode(mode), func(t *testing.T) {
@@ -437,7 +434,6 @@ func TestConcurrentRemoveDispatcher(t *testing.T) {
 			require.False(t, exists)
 		})
 	}
->>>>>>> 2755defa8 (dispatcher: prevent premature checkpoint advancement (#7031))
 }
 
 func TestGroupHeartbeatUsesEpochAndClamp(t *testing.T) {
