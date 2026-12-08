@@ -692,7 +692,7 @@ func newKafkaSinkForTest(
 	factory.EXPECT().MetricsCollector(nil).Return(noopMetricsCollector{})
 	factory.EXPECT().Close().AnyTimes()
 
-	partitionRule := helper.GetDDLDispatchRule(protocol, util.GetOrZero(sinkConfig.DDLDispatchRule))
+	partitionRule := helper.GetDDLDispatchRule(protocol, sinkConfig.DDLDispatchRule)
 	kafkaSink, err := newWithComponents(ctx, changefeedID, statistics.New(changefeedID, common.DefaultKeyspaceID), protocol, partitionRule, components{
 		encoderGroup:   encoderGroup,
 		encoder:        encoder,

@@ -48,12 +48,14 @@ const (
 	PartitionAll
 )
 
-func GetDDLDispatchRule(protocol config.Protocol, configured string) DDLDispatchRule {
-	switch configured {
-	case config.DDLDispatchRulePartitionZero:
-		return PartitionZero
-	case config.DDLDispatchRulePartitionAll:
-		return PartitionAll
+func GetDDLDispatchRule(protocol config.Protocol, configured *string) DDLDispatchRule {
+	if configured != nil {
+		switch *configured {
+		case config.DDLDispatchRulePartitionZero:
+			return PartitionZero
+		case config.DDLDispatchRulePartitionAll:
+			return PartitionAll
+		}
 	}
 
 	switch protocol {

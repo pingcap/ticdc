@@ -60,7 +60,7 @@ func newPulsarSinkForTest(t *testing.T) (*sink, error) {
 		rowChan:          chann.NewUnlimitedChannelDefault[*commonEvent.MQRowEvent](),
 
 		protocol:      protocol,
-		partitionRule: helper.GetDDLDispatchRule(protocol, ""),
+		partitionRule: helper.GetDDLDispatchRule(protocol, nil),
 		comp:          comp,
 
 		isNormal:   atomic.NewBool(true),

@@ -160,7 +160,7 @@ func New(
 		stats.Close()
 		return nil, err
 	}
-	partitionRule := helper.GetDDLDispatchRule(protocol, util.GetOrZero(sinkConfig.DDLDispatchRule))
+	partitionRule := helper.GetDDLDispatchRule(protocol, sinkConfig.DDLDispatchRule)
 	return newWithComponents(ctx, changefeedID, stats, protocol, partitionRule, comp)
 }
 

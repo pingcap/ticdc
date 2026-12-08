@@ -17,6 +17,7 @@ import (
 	"testing"
 
 	"github.com/pingcap/ticdc/pkg/config"
+	"github.com/pingcap/ticdc/pkg/util"
 	"github.com/stretchr/testify/require"
 )
 
@@ -26,7 +27,7 @@ func TestGetDDLDispatchRule(t *testing.T) {
 	testCases := []struct {
 		name       string
 		protocol   config.Protocol
-		configured string
+		configured *string
 		expected   DDLDispatchRule
 	}{
 		{
@@ -47,19 +48,19 @@ func TestGetDDLDispatchRule(t *testing.T) {
 		{
 			name:       "canal configured all",
 			protocol:   config.ProtocolCanal,
-			configured: config.DDLDispatchRulePartitionAll,
+			configured: util.AddressOf(config.DDLDispatchRulePartitionAll),
 			expected:   PartitionAll,
 		},
 		{
 			name:       "canal-json configured all",
 			protocol:   config.ProtocolCanalJSON,
-			configured: config.DDLDispatchRulePartitionAll,
+			configured: util.AddressOf(config.DDLDispatchRulePartitionAll),
 			expected:   PartitionAll,
 		},
 		{
 			name:       "open configured zero",
 			protocol:   config.ProtocolOpen,
-			configured: config.DDLDispatchRulePartitionZero,
+			configured: util.AddressOf(config.DDLDispatchRulePartitionZero),
 			expected:   PartitionZero,
 		},
 	}
