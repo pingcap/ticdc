@@ -23,7 +23,6 @@ import (
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/sink/codec/common"
 	"github.com/pingcap/ticdc/pkg/util"
-	"github.com/pingcap/tidb/pkg/util/chunk"
 	canal "github.com/pingcap/tiflow/proto/canal"
 	"go.uber.org/zap"
 )
@@ -136,10 +135,12 @@ func (d *txnDecoder) canalJSONMessage2RowChange(msg canalJSONMessageInterface) *
 	result.CommitTs = msg.getCommitTs()
 	result.TableInfo = tableInfo
 
-	chk := chunk.NewChunkFromPoolWithCapacity(tableInfo.GetFieldSlice(), chunk.InitialCapacity)
-	result.AddPostFlushFunc(func() {
-		chk.Destroy(chunk.InitialCapacity, tableInfo.GetFieldSlice())
-	})
+	rowCap := 1
+	if msg.eventType() == canal.EventType_UPDATE {
+		rowCap = 2
+	}
+	chk, release := common.NewRowsChunk(tableInfo.GetFieldSlice(), rowCap)
+	result.AddPostFlushFunc(release)
 
 	columns := tableInfo.GetColumns()
 	switch msg.eventType() {

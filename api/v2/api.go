@@ -58,6 +58,8 @@ func RegisterOpenAPIV2Routes(router *gin.Engine, api OpenAPIV2) {
 	debugGroup.Use(middleware.LogMiddleware())
 	debugGroup.Use(middleware.ErrorHandleMiddleware())
 	debugGroup.Use(nodeAuthenticateMiddleware, keyspaceCheckerMiddleware)
+	// Failpoints are only instrumented in test builds (via failpoint-ctl enable);
+	// production release binaries (make cdc) compile all failpoint.Inject sites out as no-ops.
 	debugGroup.POST("/failpoints", middleware.ChangefeedOperationMiddleware("enable_failpoint"), api.EnableFailpoint)
 	debugGroup.DELETE("/failpoints", middleware.ChangefeedOperationMiddleware("disable_failpoint"), api.DisableFailpoint)
 	debugGroup.GET("/failpoints", api.ListFailpoints)

@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pingcap/failpoint"
 	"github.com/pingcap/log"
 	"github.com/pingcap/ticdc/heartbeatpb"
 	"github.com/pingcap/ticdc/maintainer/operator"
@@ -325,6 +326,59 @@ func TestMaintainerCloseResponseIgnoredBeforeRemoving(t *testing.T) {
 
 	require.Empty(t, m.closedNodes)
 	require.False(t, m.removing.Load())
+}
+
+func TestMaintainerCheckpointTsMessageEpochFence(t *testing.T) {
+	t.Parallel()
+
+	mockMC := messaging.NewMockMessageCenter()
+	cfID := common.NewChangeFeedIDWithName("test", common.DefaultKeyspaceName)
+	m := &Maintainer{
+		changefeedID:  cfID,
+		selfNode:      &node.Info{ID: "self"},
+		mc:            mockMC,
+		info:          &config.ChangeFeedInfo{Epoch: 2},
+		coordinatorID: atomic.NewString("coordinator"),
+	}
+
+	cases := []struct {
+		name         string
+		from         node.ID
+		epoch        uint64
+		checkpointTs uint64
+		wantForward  bool
+	}{
+		{name: "stale non-zero epoch", from: "stale-coordinator", epoch: 1, checkpointTs: 50},
+		{name: "replaced coordinator with matching epoch", from: "old-coordinator", epoch: 2, checkpointTs: 150},
+		{name: "epoch zero compat", from: "coordinator", epoch: 0, checkpointTs: 100, wantForward: true},
+		{name: "matching epoch", from: "coordinator", epoch: 2, checkpointTs: 200, wantForward: true},
+	}
+
+	for _, tc := range cases {
+		msg := messaging.NewSingleTargetMessage(
+			node.ID("self"),
+			messaging.MaintainerManagerTopic,
+			&heartbeatpb.CheckpointTsMessage{
+				ChangefeedID:    cfID.ToPB(),
+				CheckpointTs:    tc.checkpointTs,
+				MaintainerEpoch: tc.epoch,
+			},
+		)
+		msg.From = tc.from
+		m.onMessage(msg)
+
+		if !tc.wantForward {
+			require.Empty(t, mockMC.GetMessageChannel(), tc.name)
+			continue
+		}
+		forwarded := <-mockMC.GetMessageChannel()
+		require.Equal(t, node.ID("self"), forwarded.To, tc.name)
+		require.Equal(t, messaging.HeartbeatCollectorTopic, forwarded.Topic, tc.name)
+		forwardedPB := forwarded.Message[0].(*heartbeatpb.CheckpointTsMessage)
+		require.Equal(t, tc.checkpointTs, forwardedPB.CheckpointTs, tc.name)
+		require.Equal(t, uint64(2), forwardedPB.MaintainerEpoch, tc.name)
+	}
+	require.Empty(t, mockMC.GetMessageChannel())
 }
 
 func TestMaintainerSchedule(t *testing.T) {
@@ -766,6 +820,82 @@ func TestMaintainerCalCheckpointTsSkipsInvalidGlobalCheckpoint(t *testing.T) {
 	wg.Wait()
 }
 
+func TestMaintainerHeartbeatWatermarkGenerationOrdering(t *testing.T) {
+	for _, mode := range []int64{common.DefaultMode, common.RedoMode} {
+		t.Run(common.StringMode(mode), func(t *testing.T) {
+			m, captureID := newMaintainerForRedoCheckpointCalculationTest(t)
+			m.initialized.Store(true)
+			nodeManager := appcontext.GetService[*watcher.NodeManager](watcher.NodeManagerName)
+			nodeManager.GetAliveNodes()[captureID] = &node.Info{ID: captureID}
+			spans := m.controller.getSpanController(mode)
+			operators := m.controller.getOperatorController(mode)
+			watermarks := m.checkpointTsByCapture
+			calculate := m.calculateNewCheckpointTs
+			if common.IsRedoMode(mode) {
+				watermarks = m.redoTsByCapture
+				calculate = m.calculateNewRedoCheckpointTs
+			}
+			id := common.NewDispatcherID()
+			replicaSet := replica.NewSpanReplication(m.changefeedID, id, 1, testutil.GetTableSpanByID(101), 100, mode, false)
+			spans.AddAbsentReplicaSet(replicaSet)
+			op := operator.NewAddDispatcherOperator(spans, replicaSet, captureID, heartbeatpb.OperatorType_O_Add, 1)
+			require.True(t, operators.AddOperator(op))
+			send := func(seq, checkpoint uint64, statuses ...*heartbeatpb.TableSpanStatus) {
+				watermark := &heartbeatpb.Watermark{Seq: seq, CheckpointTs: checkpoint, ResolvedTs: checkpoint}
+				req := &heartbeatpb.HeartBeatRequest{ChangefeedID: m.changefeedID.ToPB(), Statuses: statuses}
+				if common.IsRedoMode(mode) {
+					req.RedoWatermark = watermark
+				} else {
+					req.Watermark = watermark
+				}
+				m.onHeartbeatRequest(&messaging.TargetMessage{
+					From: captureID, Type: messaging.TypeHeartBeatRequest, Message: []messaging.IOTypeT{req},
+				})
+			}
+			check := func(seq, checkpoint, globalCheckpoint uint64) {
+				watermark, ok := watermarks.Get(captureID)
+				require.True(t, ok)
+				require.Equal(t, seq, watermark.Seq)
+				require.Equal(t, checkpoint, watermark.CheckpointTs)
+				global, ok := calculate()
+				require.True(t, ok)
+				require.Equal(t, globalCheckpoint, global.CheckpointTs)
+			}
+			send(1, 500)
+			check(1, 500, 100) // The pending add still constrains global progress.
+			require.False(t, op.IsFinished())
+			observed := false
+			const point = "github.com/pingcap/ticdc/maintainer/beforeHandleHeartbeatStatuses"
+			require.NoError(t, failpoint.EnableCall(point, func(req *heartbeatpb.HeartBeatRequest) {
+				if len(req.Statuses) == 0 {
+					return
+				}
+				observed = true
+				check(2, 100, 100)
+				require.False(t, op.IsFinished(), "the new watermark must be installed before Working finishes the operator")
+			}))
+			t.Cleanup(func() { require.NoError(t, failpoint.Disable(point)) })
+			send(2, 100, &heartbeatpb.TableSpanStatus{
+				ID: id.ToPB(), ComponentStatus: heartbeatpb.ComponentState_Working, CheckpointTs: 100, Mode: mode,
+			})
+			require.True(t, op.IsFinished())
+			require.Equal(t, heartbeatpb.ComponentState_Working, replicaSet.GetStatus().ComponentStatus)
+			operators.Execute() // Finish scheduling and release the operator's checkpoint constraint.
+			require.Zero(t, operators.OperatorSize())
+			check(2, 100, 100)
+			send(1, 500)
+			check(2, 100, 100)
+			send(2, 200)
+			check(2, 200, 200)
+			send(2, 100)
+			check(2, 200, 200)
+			if !observed {
+				t.Skip("requires failpoint instrumentation")
+			}
+		})
+	}
+}
+
 func TestMaintainerCheckpointUpdateNotification(t *testing.T) {
 	m := &Maintainer{
 		checkpointUpdateCh: make(chan struct{}, 1),
@@ -987,4 +1117,20 @@ func TestUpdateMetricsSyncPoint(t *testing.T) {
 	require.Equal(t, baseLag, lagSeries())
 	require.False(t, maintainerSyncPointTsGauge.DeleteLabelValues(cfID.Keyspace(), cfID.Name()))
 	require.False(t, maintainerSyncPointTsLagGauge.DeleteLabelValues(cfID.Keyspace(), cfID.Name()))
+}
+
+func TestMaintainerGetDispatcherCountAndTablesWithNilRedoController(t *testing.T) {
+	t.Parallel()
+
+	m := &Maintainer{
+		controller: &Controller{},
+	}
+	require.Equal(t, 0, m.GetDispatcherCount(common.RedoMode))
+	require.Nil(t, m.GetTables(common.RedoMode))
+	require.Equal(t, 0, m.GetDispatcherCount(common.DefaultMode))
+	require.Nil(t, m.GetTables(common.DefaultMode))
+
+	mNil := &Maintainer{}
+	require.Equal(t, 0, mNil.GetDispatcherCount(common.RedoMode))
+	require.Nil(t, mNil.GetTables(common.RedoMode))
 }

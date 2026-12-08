@@ -314,8 +314,6 @@ func TestApplyReplicationKeyLossRecovery(t *testing.T) {
 					AddRow(tableID, 120, completed, false))
 			}
 			if !completed {
-				mock.ExpectQuery("BEGIN; SET @ticdc_ts := TIDB_PARSE_TSO(@@tidb_current_ts); ROLLBACK; SELECT @ticdc_ts; SET @ticdc_ts=NULL;").
-					WillReturnRows(sqlmock.NewRows([]string{"ts"}).AddRow("2026-01-01 00:00:00"))
 				mock.ExpectBegin()
 				mock.ExpectExec("USE `test`;").WillReturnResult(sqlmock.NewResult(0, 0))
 				mock.ExpectExec("SET TIMESTAMP = DEFAULT").WillReturnResult(sqlmock.NewResult(0, 0))

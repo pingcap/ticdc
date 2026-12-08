@@ -58,12 +58,11 @@ func TestSequenceExecuteRedactsArgs(t *testing.T) {
 			}
 
 			err = writer.sequenceExecute(dmls, tx, time.Second)
-			require.Error(t, err)
+			require.ErrorIs(t, err, errors.ErrMySQLTxnError)
+			require.NotContains(t, err.Error(), rowValue)
 			if tt.containsRow {
-				require.Contains(t, err.Error(), rowValue)
+				require.Contains(t, dmls.String(), rowValue)
 			} else {
-				require.NotContains(t, err.Error(), rowValue)
-				require.Contains(t, err.Error(), "args:(?)")
 				require.NotContains(t, dmls.String(), rowValue)
 			}
 			require.NoError(t, mock.ExpectationsWereMet())
@@ -107,14 +106,29 @@ func TestMultiStmtExecuteRedactsArgs(t *testing.T) {
 			}
 
 			err = writer.multiStmtExecute(conn, dmls, time.Second)
-			require.Error(t, err)
+			require.ErrorIs(t, err, errors.ErrMySQLTxnError)
+			require.NotContains(t, err.Error(), rowValue)
 			if tt.containsRow {
-				require.Contains(t, err.Error(), rowValue)
+				require.Contains(t, dmls.String(), rowValue)
 			} else {
-				require.NotContains(t, err.Error(), rowValue)
-				require.Contains(t, err.Error(), "args:(?)")
+				require.NotContains(t, dmls.String(), rowValue)
 			}
 			require.NoError(t, mock.ExpectationsWereMet())
 		})
 	}
+}
+
+func TestBuildMultiStmtTxnSQL(t *testing.T) {
+	t.Parallel()
+
+	require.Equal(
+		t,
+		"BEGIN;DELETE FROM t WHERE id = ?;COMMIT;",
+		buildMultiStmtTxnSQL([]string{"DELETE FROM t WHERE id = ?"}),
+	)
+	require.Equal(
+		t,
+		"BEGIN;INSERT INTO t VALUES (?,?);UPDATE t SET v = ? WHERE id = ?;COMMIT;",
+		buildMultiStmtTxnSQL([]string{"INSERT INTO t VALUES (?,?)", "UPDATE t SET v = ? WHERE id = ?"}),
+	)
 }

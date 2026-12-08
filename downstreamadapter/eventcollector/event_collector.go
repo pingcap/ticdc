@@ -19,6 +19,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/pingcap/failpoint"
 	"github.com/pingcap/log"
 	"github.com/pingcap/ticdc/downstreamadapter/dispatcher"
 	"github.com/pingcap/ticdc/eventpb"
@@ -317,6 +318,20 @@ func (c *EventCollector) RemoveDispatcher(target dispatcher.DispatcherService) {
 		return
 	}
 	stat := value.(*dispatcherStat)
+	if stat.target != target {
+		return
+	}
+	failpoint.Inject("afterLoadDispatcherForRemoval", func() {
+		failpoint.Call("github.com/pingcap/ticdc/downstreamadapter/eventcollector/afterLoadDispatcherForRemoval", target)
+	})
+	stat.removeOnce.Do(func() { c.removeDispatcher(stat) })
+}
+
+func (c *EventCollector) removeDispatcher(stat *dispatcherStat) {
+	target := stat.target
+	changefeedID := target.GetChangefeedID()
+	// Keep the entry visible until all cleanup finishes, including accounting.
+	defer c.dispatcherMap.CompareAndDelete(target.GetId(), stat)
 	stat.remove()
 
 	ds := c.getDynamicStream(target.GetMode())
@@ -324,8 +339,6 @@ func (c *EventCollector) RemoveDispatcher(target dispatcher.DispatcherService) {
 	if err != nil {
 		log.Error("remove dispatcher from dynamic stream failed", zap.Error(err))
 	}
-	c.dispatcherMap.Delete(target.GetId())
-
 	v, ok := c.changefeedMap.Load(changefeedID.ID())
 	if !ok {
 		log.Warn("changefeed stat not found when removing dispatcher", zap.Stringer("changefeedID", changefeedID))

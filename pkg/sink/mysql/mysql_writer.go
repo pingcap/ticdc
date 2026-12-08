@@ -99,6 +99,9 @@ type Writer struct {
 	ddlPollInterval time.Duration
 
 	writeGate *writelease.Gate
+
+	// batchScratch holds reused scratch buffers for single-goroutine DML batch generation.
+	batchScratch dmlBatchScratch
 }
 
 func NewWriter(
@@ -211,7 +214,10 @@ func (w *Writer) FlushDDLEvent(event *commonEvent.DDLEvent) error {
 
 func (w *Writer) FlushSyncPointEvent(event *commonEvent.SyncPointEvent) error {
 	if w.cfg.DryRun {
-		log.Info("dry-run mode, skip send syncpoint event", zap.Stringer("changefeedID", w.ChangefeedID), zap.Uint64("commitTs", event.GetCommitTs()))
+		log.Info("dry run mode, skip send syncpoint event",
+			zap.String("keyspace", w.ChangefeedID.Keyspace()),
+			zap.String("changefeedID", w.ChangefeedID.Name()),
+			zap.Uint64("commitTs", event.GetCommitTs()))
 		return nil
 	}
 
@@ -252,7 +258,9 @@ func (w *Writer) Flush(events []*commonEvent.DMLEvent) error {
 	w.updateIsInErrorCausedSafeMode()
 
 	dmls, err := w.prepareDMLs(events)
-	defer dmlsPool.Put(dmls) // Return dmls to pool after use
+	defer func() {
+		putPreparedDMLs(dmls)
+	}()
 	if err != nil {
 		return errors.Trace(err)
 	}
@@ -270,10 +278,15 @@ func (w *Writer) Flush(events []*commonEvent.DMLEvent) error {
 		err = w.execDMLWithMaxRetries(dmls)
 		// If the error is a duplicate entry error, we will retry the dmls.
 		if w.checkIsDuplicateEntryError(err) {
-			log.Info("Meet Duplicate Entry Error, retry the dmls in safemode", zap.Error(err))
+			log.Info("meet duplicate entry error, retry the dmls in safemode",
+				zap.String("keyspace", w.ChangefeedID.Keyspace()),
+				zap.String("changefeedID", w.ChangefeedID.Name()),
+				zap.Int("writerID", w.id),
+				zap.Error(err))
 			for _, event := range events {
 				event.Rewind()
 			}
+			putPreparedDMLs(dmls)
 			dmls, err = w.prepareDMLs(events)
 			if err != nil {
 				return errors.Trace(err)
@@ -325,7 +338,10 @@ func (w *Writer) tryDryRunBlock() {
 	if w.blockerTicker != nil {
 		select {
 		case <-w.blockerTicker.C:
-			log.Info("dry-run mode, blocker ticker triggered, block for a while",
+			log.Info("dry run mode, blocker ticker triggered, block for a while",
+				zap.String("keyspace", w.ChangefeedID.Keyspace()),
+				zap.String("changefeedID", w.ChangefeedID.Name()),
+				zap.Int("writerID", w.id),
 				zap.Duration("duration", w.cfg.DryRunBlockInterval))
 			time.Sleep(w.cfg.DryRunBlockInterval)
 		default:
