@@ -24,7 +24,6 @@ import (
 	"github.com/golang/mock/gomock"
 	"github.com/pingcap/ticdc/downstreamadapter/sink/columnselector"
 	"github.com/pingcap/ticdc/downstreamadapter/sink/eventrouter"
-	"github.com/pingcap/ticdc/downstreamadapter/sink/helper"
 	"github.com/pingcap/ticdc/downstreamadapter/sink/statistics"
 	"github.com/pingcap/ticdc/downstreamadapter/sink/topicmanager"
 	"github.com/pingcap/ticdc/heartbeatpb"
@@ -299,7 +298,7 @@ func TestKafkaSinkConstructionAndCleanup(t *testing.T) {
 			changefeedID,
 			statistics.New(changefeedID, common.DefaultKeyspaceID),
 			config.ProtocolOpen,
-			helper.PartitionAll,
+			config.DDLDispatchRulePartitionAll,
 			components{factory: factory, adminClient: adminClient, topicManager: topicManager},
 		)
 
@@ -330,7 +329,7 @@ func TestKafkaSinkConstructionAndCleanup(t *testing.T) {
 			changefeedID,
 			statistics.New(changefeedID, common.DefaultKeyspaceID),
 			config.ProtocolOpen,
-			helper.PartitionAll,
+			config.DDLDispatchRulePartitionAll,
 			components{factory: factory, adminClient: adminClient, topicManager: topicManager},
 		)
 
@@ -364,7 +363,7 @@ func TestKafkaSinkConstructionAndCleanup(t *testing.T) {
 			changefeedID,
 			statistics.New(changefeedID, common.DefaultKeyspaceID),
 			config.ProtocolOpen,
-			helper.PartitionAll,
+			config.DDLDispatchRulePartitionAll,
 			components{factory: factory, adminClient: adminClient, topicManager: topicManager},
 		)
 
@@ -691,7 +690,7 @@ func newKafkaSinkForTest(
 	factory.EXPECT().MetricsCollector(nil).Return(noopMetricsCollector{})
 	factory.EXPECT().Close().AnyTimes()
 
-	partitionRule := resolveDDLDispatchRule(protocol, sinkConfig)
+	partitionRule := config.ResolveDDLDispatchRule(protocol, sinkConfig.DDLDispatchRule)
 	kafkaSink, err := newWithComponents(ctx, changefeedID, statistics.New(changefeedID, common.DefaultKeyspaceID), protocol, partitionRule, components{
 		encoderGroup:   encoderGroup,
 		encoder:        encoder,
@@ -704,72 +703,4 @@ func newKafkaSinkForTest(
 	t.Cleanup(kafkaSink.Close)
 
 	return kafkaSink, topicManager, asyncProducer, syncProducer
-}
-
-func TestResolveDDLDispatchRule(t *testing.T) {
-	t.Parallel()
-
-	testCases := []struct {
-		name       string
-		protocol   config.Protocol
-		sinkConfig *config.SinkConfig
-		expected   helper.DDLDispatchRule
-	}{
-		{
-			name:     "nil config canal-json",
-			protocol: config.ProtocolCanalJSON,
-			expected: helper.PartitionZero,
-		},
-		{
-			name:     "nil config open",
-			protocol: config.ProtocolOpen,
-			expected: helper.PartitionAll,
-		},
-		{
-			name:       "unset rule canal-json",
-			protocol:   config.ProtocolCanalJSON,
-			sinkConfig: &config.SinkConfig{},
-			expected:   helper.PartitionZero,
-		},
-		{
-			name:       "unset rule open",
-			protocol:   config.ProtocolOpen,
-			sinkConfig: &config.SinkConfig{},
-			expected:   helper.PartitionAll,
-		},
-		{
-			name:       "empty rule open fallback",
-			protocol:   config.ProtocolOpen,
-			sinkConfig: &config.SinkConfig{DDLDispatchRule: new("")},
-			expected:   helper.PartitionAll,
-		},
-		{
-			name:       "canal all",
-			protocol:   config.ProtocolCanal,
-			sinkConfig: &config.SinkConfig{DDLDispatchRule: new(config.DDLDispatchRulePartitionAll)},
-			expected:   helper.PartitionAll,
-		},
-		{
-			name:       "canal-json all",
-			protocol:   config.ProtocolCanalJSON,
-			sinkConfig: &config.SinkConfig{DDLDispatchRule: new(config.DDLDispatchRulePartitionAll)},
-			expected:   helper.PartitionAll,
-		},
-		{
-			name:       "canal-json zero",
-			protocol:   config.ProtocolCanalJSON,
-			sinkConfig: &config.SinkConfig{DDLDispatchRule: new(config.DDLDispatchRulePartitionZero)},
-			expected:   helper.PartitionZero,
-		},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			require.Equal(t, tc.expected, resolveDDLDispatchRule(tc.protocol, tc.sinkConfig))
-		})
-	}
-
-	require.Equal(t, config.DDLDispatchRulePartitionZero, helper.PartitionZero.String())
-	require.Equal(t, config.DDLDispatchRulePartitionAll, helper.PartitionAll.String())
 }

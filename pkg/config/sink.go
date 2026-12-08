@@ -46,10 +46,6 @@ const (
 	UseTableIDAsPathKey = "use-table-id-as-path"
 	// DDLDispatchRuleKey specifies the key of the DDL dispatch rule in the SinkURI.
 	DDLDispatchRuleKey = "ddl-dispatch-rule"
-	// DDLDispatchRulePartitionZero sends DDL only to partition 0.
-	DDLDispatchRulePartitionZero = "partition-zero"
-	// DDLDispatchRulePartitionAll broadcasts DDL to all partitions.
-	DDLDispatchRulePartitionAll = "partition-all"
 	// defaultTxnAtomicity is the default atomicity level.
 	defaultTxnAtomicity = noneTxnAtomicity
 	// unknownTxnAtomicity is an invalid atomicity level and will be treated as
@@ -149,6 +145,34 @@ func (l AtomicityLevel) validate(scheme string) error {
 	return nil
 }
 
+// DDLDispatchRule controls how DDL events are dispatched for MQ sinks.
+type DDLDispatchRule string
+
+const (
+	// DDLDispatchRulePartitionZero sends DDL only to partition 0.
+	DDLDispatchRulePartitionZero DDLDispatchRule = "partition-zero"
+	// DDLDispatchRulePartitionAll broadcasts DDL to all partitions.
+	DDLDispatchRulePartitionAll DDLDispatchRule = "partition-all"
+)
+
+// ResolveDDLDispatchRule returns the effective DDL dispatch rule for protocol,
+// falling back to the protocol-specific default when configured is nil or empty.
+func ResolveDDLDispatchRule(protocol Protocol, configured *DDLDispatchRule) DDLDispatchRule {
+	switch util.GetOrZero(configured) {
+	case DDLDispatchRulePartitionAll:
+		return DDLDispatchRulePartitionAll
+	case DDLDispatchRulePartitionZero:
+		return DDLDispatchRulePartitionZero
+	default:
+		switch protocol {
+		case ProtocolCanal, ProtocolCanalJSON:
+			return DDLDispatchRulePartitionZero
+		default:
+			return DDLDispatchRulePartitionAll
+		}
+	}
+}
+
 // SinkConfig represents sink config for a changefeed
 type SinkConfig struct {
 	TxnAtomicity *AtomicityLevel `toml:"transaction-atomicity" json:"transaction-atomicity,omitempty"`
@@ -157,7 +181,7 @@ type SinkConfig struct {
 	// DDLDispatchRule controls how DDL events are dispatched for Kafka sinks.
 	// It is only supported for canal and canal-json protocols. When unset or
 	// empty, the protocol-specific default is used.
-	DDLDispatchRule *string `toml:"ddl-dispatch-rule" json:"ddl-dispatch-rule,omitempty"`
+	DDLDispatchRule *DDLDispatchRule `toml:"ddl-dispatch-rule" json:"ddl-dispatch-rule,omitempty"`
 
 	DispatchRules []*DispatchRule `toml:"dispatchers" json:"dispatchers,omitempty"`
 
@@ -1021,11 +1045,6 @@ func (s *SinkConfig) validateAndAdjustSinkURI(sinkURI *url.URL) error {
 		return err
 	}
 
-	log.Info("succeed to parse parameter from sink uri",
-		zap.String("protocol", util.GetOrZero(s.Protocol)),
-		zap.String("txnAtomicity", string(util.GetOrZero(s.TxnAtomicity))),
-		zap.String("ddlDispatchRule", util.GetOrZero(s.DDLDispatchRule)))
-
 	// Check that protocol config is compatible with the scheme.
 	if IsMySQLCompatibleScheme(sinkURI.Scheme) && s.Protocol != nil {
 		return errors.ErrSinkURIInvalid.GenWithStackByArgs(fmt.Sprintf("protocol %s "+
@@ -1113,11 +1132,11 @@ func (s *SinkConfig) applyParameterBySinkURI(sinkURI *url.URL) error {
 		s.Protocol = util.AddressOf(protocolFromURI)
 	}
 
-	ddlDispatchRuleFromURI := params.Get(DDLDispatchRuleKey)
+	ddlDispatchRuleFromURI := DDLDispatchRule(params.Get(DDLDispatchRuleKey))
 	if params.Has(DDLDispatchRuleKey) {
 		if s.DDLDispatchRule != nil && util.GetOrZero(s.DDLDispatchRule) != ddlDispatchRuleFromURI {
-			cfgInSinkURI[DDLDispatchRuleKey] = ddlDispatchRuleFromURI
-			cfgInFile[DDLDispatchRuleKey] = util.GetOrZero(s.DDLDispatchRule)
+			cfgInSinkURI[DDLDispatchRuleKey] = string(ddlDispatchRuleFromURI)
+			cfgInFile[DDLDispatchRuleKey] = string(util.GetOrZero(s.DDLDispatchRule))
 		}
 		s.DDLDispatchRule = new(ddlDispatchRuleFromURI)
 	}

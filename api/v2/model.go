@@ -611,7 +611,6 @@ func (c *ReplicaConfig) toInternalReplicaConfigWithOriginConfig(
 		res.Sink = &config.SinkConfig{
 			DispatchRules:                    dispatchRules,
 			Protocol:                         c.Sink.Protocol,
-			DDLDispatchRule:                  c.Sink.DDLDispatchRule,
 			CSVConfig:                        csvConfig,
 			ColumnSelectors:                  columnSelectors,
 			SchemaRegistry:                   c.Sink.SchemaRegistry,
@@ -635,6 +634,9 @@ func (c *ReplicaConfig) toInternalReplicaConfigWithOriginConfig(
 
 		if c.Sink.TxnAtomicity != nil {
 			res.Sink.TxnAtomicity = util.AddressOf(config.AtomicityLevel(*c.Sink.TxnAtomicity))
+		}
+		if c.Sink.DDLDispatchRule != nil {
+			res.Sink.DDLDispatchRule = new(config.DDLDispatchRule(*c.Sink.DDLDispatchRule))
 		}
 		if c.Sink.AdvanceTimeoutInSec != nil {
 			res.Sink.AdvanceTimeoutInSec = util.AddressOf(*c.Sink.AdvanceTimeoutInSec)
@@ -1016,7 +1018,6 @@ func ToAPIReplicaConfig(c *config.ReplicaConfig) *ReplicaConfig {
 		}
 		res.Sink = &SinkConfig{
 			Protocol:                         cloned.Sink.Protocol,
-			DDLDispatchRule:                  cloned.Sink.DDLDispatchRule,
 			SchemaRegistry:                   cloned.Sink.SchemaRegistry,
 			DispatchRules:                    dispatchRules,
 			CSVConfig:                        csvConfig,
@@ -1041,6 +1042,9 @@ func ToAPIReplicaConfig(c *config.ReplicaConfig) *ReplicaConfig {
 
 		if cloned.Sink.TxnAtomicity != nil {
 			res.Sink.TxnAtomicity = util.AddressOf(string(*cloned.Sink.TxnAtomicity))
+		}
+		if cloned.Sink.DDLDispatchRule != nil {
+			res.Sink.DDLDispatchRule = new(string(*cloned.Sink.DDLDispatchRule))
 		}
 		if cloned.Sink.AdvanceTimeoutInSec != nil {
 			res.Sink.AdvanceTimeoutInSec = util.AddressOf(*cloned.Sink.AdvanceTimeoutInSec)

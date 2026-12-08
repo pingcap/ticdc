@@ -58,7 +58,7 @@ type sink struct {
 	statistics *statistics.Statistics
 
 	protocol      config.Protocol
-	partitionRule helper.DDLDispatchRule
+	partitionRule config.DDLDispatchRule
 
 	checkpointChan   chan uint64
 	tableSchemaStore *commonEvent.TableSchemaStore
@@ -151,20 +151,6 @@ func Verify(ctx context.Context, changefeedID common.ChangeFeedID, uri *url.URL,
 	return nil
 }
 
-func resolveDDLDispatchRule(protocol config.Protocol, sinkConfig *config.SinkConfig) helper.DDLDispatchRule {
-	if sinkConfig == nil {
-		return helper.GetDDLDispatchRule(protocol)
-	}
-	switch util.GetOrZero(sinkConfig.DDLDispatchRule) {
-	case config.DDLDispatchRulePartitionAll:
-		return helper.PartitionAll
-	case config.DDLDispatchRulePartitionZero:
-		return helper.PartitionZero
-	default:
-		return helper.GetDDLDispatchRule(protocol)
-	}
-}
-
 func New(
 	ctx context.Context, changefeedID common.ChangeFeedID, sinkURI *url.URL, sinkConfig *config.SinkConfig, caseSensitive bool, keyspaceID uint32,
 ) (*sink, error) {
@@ -174,7 +160,7 @@ func New(
 		stats.Close()
 		return nil, err
 	}
-	partitionRule := resolveDDLDispatchRule(protocol, sinkConfig)
+	partitionRule := config.ResolveDDLDispatchRule(protocol, sinkConfig.DDLDispatchRule)
 	return newWithComponents(ctx, changefeedID, stats, protocol, partitionRule, comp)
 }
 
@@ -183,7 +169,7 @@ func newWithComponents(
 	changefeedID common.ChangeFeedID,
 	stats *statistics.Statistics,
 	protocol config.Protocol,
-	partitionRule helper.DDLDispatchRule,
+	partitionRule config.DDLDispatchRule,
 	comp components,
 ) (*sink, error) {
 	var (
@@ -508,7 +494,7 @@ func (s *sink) sendDDLEvent(event *commonEvent.DDLEvent) error {
 			return err
 		}
 		err = s.statistics.RecordDDLExecution(e.GetDDLType().String(), func() error {
-			if s.partitionRule == helper.PartitionAll {
+			if s.partitionRule == config.DDLDispatchRulePartitionAll {
 				return s.ddlProducer.SendMessages(s.ctx, topic, partitionNum, message)
 			}
 			return s.ddlProducer.SendMessage(s.ctx, topic, 0, message)
@@ -519,7 +505,7 @@ func (s *sink) sendDDLEvent(event *commonEvent.DDLEvent) error {
 		log.Info("kafka ddl event sent",
 			zap.String("keyspace", s.changefeedID.Keyspace()), zap.String("changefeed", s.changefeedID.Name()),
 			zap.Uint64("startTs", e.GetStartTs()), zap.Uint64("commitTs", e.GetCommitTs()),
-			zap.String("partitionRule", s.partitionRule.String()), zap.Int32("partitionNum", partitionNum),
+			zap.String("partitionRule", string(s.partitionRule)), zap.Int32("partitionNum", partitionNum),
 			zap.String("query", e.GetDDLQuery()))
 	}
 	return nil
