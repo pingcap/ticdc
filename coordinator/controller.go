@@ -23,6 +23,7 @@ import (
 	"github.com/pingcap/log"
 	"github.com/pingcap/ticdc/coordinator/changefeed"
 	"github.com/pingcap/ticdc/coordinator/drain"
+	"github.com/pingcap/ticdc/coordinator/metering"
 	"github.com/pingcap/ticdc/coordinator/operator"
 	coscheduler "github.com/pingcap/ticdc/coordinator/scheduler"
 	"github.com/pingcap/ticdc/heartbeatpb"
@@ -120,7 +121,7 @@ type Controller struct {
 	// semantics so late polls still observe success instead of capture-not-exist.
 	drainCompleted *drainCompletedState
 
-	metering *meteringAccumulator
+	metering *metering.Accumulator
 }
 
 type changefeedChange struct {
@@ -150,7 +151,6 @@ func NewController(
 	batchSize int,
 	balanceInterval time.Duration,
 	pdClient pd.Client,
-	accumulator *meteringAccumulator,
 ) *Controller {
 	changefeedDB := changefeed.NewChangefeedDB(version)
 
@@ -199,9 +199,6 @@ func NewController(
 		writeLease:         newCaptureWriteLeaseController(version, selfNode.ID),
 	}
 	c.nodeChanged.changed = false
-	if accumulator != nil {
-		c.metering = accumulator
-	}
 
 	c.bootstrapper = bootstrap.NewBootstrapper[heartbeatpb.CoordinatorBootstrapResponse](
 		bootstrapperID,

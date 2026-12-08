@@ -17,6 +17,7 @@ package dispatchermanager
 import (
 	"testing"
 
+	"github.com/pingcap/ticdc/pkg/node"
 	"github.com/stretchr/testify/require"
 )
 
@@ -24,35 +25,62 @@ func TestDispatcherManagerMeteringCounter(t *testing.T) {
 	t.Parallel()
 
 	dm1 := createTestManager(t)
-	dm2 := createTestManager(t)
-	require.Greater(t, dm2.metering.dmEpoch, dm1.metering.dmEpoch)
 
-	// Without traffic metering attached on SharedInfo, GetMeteringSnapshot and
-	// heartbeats emit zeroes.
-	dm1.metering.Add(120)
-	epoch, bytes := dm1.GetMeteringSnapshot()
-	require.Zero(t, epoch)
-	require.Zero(t, bytes)
+	// Without metered traffic, DmEpoch is still emitted while MeteringBytes and
+	// HasUnsent remain zero.
+	require.Equal(t, uint64(1), dm1.GetDmEpoch())
+	require.Zero(t, dm1.GetMeteringBytes())
+	require.False(t, dm1.metering.HasUnsent())
 	req := dm1.aggregateDispatcherHeartbeats(false)
-	require.Zero(t, req.DmEpoch)
+	require.Equal(t, uint64(1), req.DmEpoch)
 	require.Zero(t, req.MeteringBytes)
 
-	// Once attached, Snapshot and aggregateDispatcherHeartbeats emit monotonic cumulative totals.
-	dm1.sharedInfo.SetTrafficMetering(nil, dm1.metering.Add)
+	// Adding flushed bytes causes GetMeteringBytes and aggregateDispatcherHeartbeats
+	// to emit monotonic cumulative totals together with DmEpoch.
+	dm1.metering.Add(120)
 	require.True(t, dm1.metering.HasUnsent())
-	epoch, bytes = dm1.GetMeteringSnapshot()
-	require.Equal(t, dm1.metering.dmEpoch, epoch)
-	require.Equal(t, uint64(120), bytes)
+	require.Equal(t, uint64(1), dm1.GetDmEpoch())
+	require.Equal(t, uint64(120), dm1.GetMeteringBytes())
 
 	req = dm1.aggregateDispatcherHeartbeats(false)
-	require.Equal(t, dm1.metering.dmEpoch, req.DmEpoch)
+	require.Equal(t, uint64(1), req.DmEpoch)
 	require.Equal(t, uint64(120), req.MeteringBytes)
 	require.False(t, dm1.metering.HasUnsent())
 
 	dm1.metering.Add(45)
 	require.True(t, dm1.metering.HasUnsent())
 	req = dm1.aggregateDispatcherHeartbeats(false)
-	require.Equal(t, dm1.metering.dmEpoch, req.DmEpoch)
+	require.Equal(t, uint64(1), req.DmEpoch)
 	require.Equal(t, uint64(165), req.MeteringBytes)
 	require.False(t, dm1.metering.HasUnsent())
+}
+
+func TestDispatcherManagerStopWritePathFlushesUnsentMetering(t *testing.T) {
+	dm := createTestManager(t)
+	require.True(t, dm.TryUpdateMaintainer(node.ID("maintainer-1"), 1))
+	dm.metering.Add(120)
+	dm.aggregateDispatcherHeartbeats(false)
+	dm.metering.Add(45)
+	require.True(t, dm.metering.HasUnsent())
+
+	dm.stopWritePath(false)
+	dm.heartbeatRequestQueue.Close()
+
+	req := dm.heartbeatRequestQueue.Dequeue(t.Context())
+	require.NotNil(t, req)
+	require.Equal(t, node.ID("maintainer-1"), req.TargetID)
+	require.Equal(t, uint64(1), req.Request.DmEpoch)
+	require.Equal(t, uint64(165), req.Request.MeteringBytes)
+	require.False(t, dm.metering.HasUnsent())
+	require.Nil(t, dm.heartbeatRequestQueue.Dequeue(t.Context()))
+
+	// Without unsent metering bytes, stopWritePath(false) must not enqueue a redundant heartbeat.
+	dm2 := createTestManager(t)
+	dm2.metering.Add(100)
+	dm2.aggregateDispatcherHeartbeats(false)
+	require.False(t, dm2.metering.HasUnsent())
+
+	dm2.stopWritePath(false)
+	dm2.heartbeatRequestQueue.Close()
+	require.Nil(t, dm2.heartbeatRequestQueue.Dequeue(t.Context()))
 }

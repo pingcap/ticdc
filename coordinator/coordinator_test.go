@@ -501,8 +501,7 @@ func TestCoordinatorScheduling(t *testing.T) {
 		}
 	}
 
-	cr, err := New(info, &mockPdClient{}, backend, "default", 100, 10000, time.Minute)
-	require.NoError(t, err)
+	cr := New(info, &mockPdClient{}, backend, "default", 100, 10000, time.Minute)
 	co := cr.(*coordinator)
 
 	ctx, cancel := context.WithCancel(ctx)
@@ -561,8 +560,7 @@ func TestScaleNode(t *testing.T) {
 	backend.EXPECT().UpdateChangefeed(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 	mockBumpChangefeedEpoch(backend, cfs)
 
-	cr, err := New(info, &mockPdClient{}, backend, serviceID, 100, 10000, time.Millisecond*1)
-	require.NoError(t, err)
+	cr := New(info, &mockPdClient{}, backend, serviceID, 100, 10000, time.Millisecond*1)
 
 	// run coordinator
 	go func() { cr.Run(ctx) }()
@@ -729,8 +727,7 @@ func TestBootstrapWithUnStoppedChangefeed(t *testing.T) {
 	}, nil).AnyTimes()
 	backend.EXPECT().DeleteChangefeed(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 	backend.EXPECT().SetChangefeedProgress(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
-	cr, err := New(info, &mockPdClient{}, backend, serviceID, 100, 10000, time.Millisecond*10)
-	require.NoError(t, err)
+	cr := New(info, &mockPdClient{}, backend, serviceID, 100, 10000, time.Millisecond*10)
 
 	// run coordinator
 	go func() { cr.Run(ctx) }()
@@ -771,8 +768,7 @@ func TestConcurrentStopAndSendEvents(t *testing.T) {
 	backend.EXPECT().GetAllChangefeeds(gomock.Any()).Return(map[common.ChangeFeedID]*changefeed.ChangefeedMetaWrapper{}, nil).AnyTimes()
 
 	// Create coordinator
-	cr, err := New(info, &mockPdClient{}, backend, "test-gc-service", 100, 10000, time.Millisecond*10)
-	require.NoError(t, err)
+	cr := New(info, &mockPdClient{}, backend, "test-gc-service", 100, 10000, time.Millisecond*10)
 	co := cr.(*coordinator)
 
 	// Number of goroutines for each operation
@@ -868,7 +864,7 @@ func TestConcurrentStopAndSendEvents(t *testing.T) {
 		Type:  messaging.TypeMaintainerHeartbeatRequest,
 	}
 
-	err = co.recvMessages(ctx, msg)
+	err := co.recvMessages(ctx, msg)
 	require.NoError(t, err)
 	require.True(t, co.closed.Load())
 }

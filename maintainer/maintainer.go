@@ -31,7 +31,6 @@ import (
 	"github.com/pingcap/ticdc/pkg/config"
 	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/messaging"
-	"github.com/pingcap/ticdc/pkg/metering"
 	"github.com/pingcap/ticdc/pkg/node"
 	"github.com/pingcap/ticdc/pkg/pdutil"
 	"github.com/pingcap/ticdc/pkg/redo"
@@ -173,8 +172,7 @@ type Maintainer struct {
 	tableCountGauge     prometheus.Gauge
 	handleEventDuration prometheus.Observer
 
-	meteringEnabled bool
-	metering        meteringCollector
+	metering meteringCollector
 
 	redoScheduledTaskGauge prometheus.Gauge
 	redoSpanCountGauge     prometheus.Gauge
@@ -211,8 +209,6 @@ func NewMaintainer(cfID common.ChangeFeedID,
 		ID:   keyspaceID,
 		Name: keyspaceName,
 	}
-	serverCfg := config.GetGlobalServerConfig()
-	meteringEnabled := serverCfg != nil && metering.IsEnabled(serverCfg.Metering)
 	m := &Maintainer{
 		changefeedID: cfID,
 		selfNode:     selfNode,
@@ -238,7 +234,6 @@ func NewMaintainer(cfID common.ChangeFeedID,
 		redoTsByCapture:       newWatermarkCaptureMap(),
 		newChangefeed:         newChangefeed,
 		enableRedo:            enableRedo,
-		meteringEnabled:       meteringEnabled,
 
 		checkpointTsGauge:    maintainerCheckpointTsGauge.WithLabelValues(keyspaceName, name),
 		checkpointTsLagGauge: maintainerCheckpointTsLagGauge.WithLabelValues(keyspaceName, name),
@@ -415,9 +410,7 @@ func (m *Maintainer) GetMaintainerStatus() *heartbeatpb.MaintainerStatus {
 		BootstrapDone:   m.initialized.Load(),
 		LastSyncedTs:    m.getWatermark().LastSyncedTs,
 		MaintainerEpoch: m.currentMaintainerEpoch(),
-	}
-	if m.meteringEnabled {
-		status.MeteringBytes = m.metering.TotalBytes()
+		MeteringBytes:   m.metering.TotalBytes(),
 	}
 	drainTarget, drainEpoch := m.controller.getDispatcherDrainTarget()
 	if !drainTarget.IsEmpty() && drainEpoch > 0 {
@@ -669,9 +662,7 @@ func (m *Maintainer) onNodeChanged() {
 		m.controller.RemoveNode(id)
 		m.checkpointTsByCapture.Delete(id)
 		m.redoTsByCapture.Delete(id)
-		if m.meteringEnabled {
-			m.metering.RemoveNode(id)
-		}
+		m.metering.RemoveNode(id)
 	}
 
 	m.sendMessages(requests)
@@ -1017,18 +1008,14 @@ func (m *Maintainer) onHeartbeatRequest(msg *messaging.TargetMessage) {
 		if watermarkUpdated {
 			m.notifyCheckpointUpdate()
 		}
-		if m.meteringEnabled {
-			m.metering.Observe(msg.From, req.DmEpoch, req.MeteringBytes)
-		}
+		m.metering.Observe(msg.From, req.DmEpoch, req.MeteringBytes)
 		return
 	}
 	m.controller.HandleStatus(msg.From, req.Statuses)
 	if watermarkUpdated {
 		m.notifyCheckpointUpdate()
 	}
-	if m.meteringEnabled {
-		m.metering.Observe(msg.From, req.DmEpoch, req.MeteringBytes)
-	}
+	m.metering.Observe(msg.From, req.DmEpoch, req.MeteringBytes)
 }
 
 func (m *Maintainer) notifyCheckpointUpdate() {
@@ -1121,9 +1108,7 @@ func (m *Maintainer) onMaintainerBootstrapResponse(msg *messaging.TargetMessage)
 		m.onError(msg.From, resp.Err)
 		return
 	}
-	if m.meteringEnabled {
-		m.metering.Anchor(msg.From, resp.DmEpoch, resp.MeteringBytes)
-	}
+	m.metering.Anchor(msg.From, resp.DmEpoch, resp.MeteringBytes)
 
 	responses := m.bootstrapper.HandleBootstrapResponse(msg.From, resp)
 	m.onBootstrapResponses(responses)
@@ -1269,9 +1254,7 @@ func (m *Maintainer) onMaintainerCloseResponse(from node.ID, response *heartbeat
 		return
 	}
 	if response.Success {
-		if m.meteringEnabled {
-			m.metering.Observe(from, response.DmEpoch, response.MeteringBytes)
-		}
+		m.metering.Observe(from, response.DmEpoch, response.MeteringBytes)
 		m.closedNodes[from] = struct{}{}
 		m.onRemoveMaintainer(m.cascadeRemoving.Load(), m.changefeedRemoved.Load())
 	}

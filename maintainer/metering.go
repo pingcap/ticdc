@@ -36,15 +36,12 @@ type meteringCollector struct {
 // Anchor records the initial (dm_epoch, metering_bytes) baseline for a DM on
 // bootstrap without counting historical totals already accumulated before takeover.
 func (m *meteringCollector) Anchor(from node.ID, dmEpoch, totalBytes uint64) {
-	if dmEpoch == 0 {
-		return
-	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.lastByNode == nil {
 		m.lastByNode = make(map[node.ID]dmMeteringState)
 	}
-	if prev, ok := m.lastByNode[from]; ok && prev.dmEpoch > dmEpoch {
+	if prev, ok := m.lastByNode[from]; ok && (prev.dmEpoch > dmEpoch || (prev.dmEpoch == dmEpoch && prev.lastTotal >= totalBytes)) {
 		return
 	}
 	m.lastByNode[from] = dmMeteringState{
@@ -56,9 +53,6 @@ func (m *meteringCollector) Anchor(from node.ID, dmEpoch, totalBytes uint64) {
 // Observe processes a cumulative metering report from a DM, adding deltas for the
 // same dm_epoch or counting from 0 when a higher dm_epoch replaces an anchored DM.
 func (m *meteringCollector) Observe(from node.ID, dmEpoch, totalBytes uint64) {
-	if dmEpoch == 0 {
-		return
-	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.lastByNode == nil {

@@ -22,13 +22,13 @@ import (
 	"github.com/pingcap/log"
 	"github.com/pingcap/ticdc/coordinator/changefeed"
 	"github.com/pingcap/ticdc/coordinator/gccleaner"
+	"github.com/pingcap/ticdc/coordinator/metering"
 	"github.com/pingcap/ticdc/pkg/common"
 	appcontext "github.com/pingcap/ticdc/pkg/common/context"
 	"github.com/pingcap/ticdc/pkg/config"
 	"github.com/pingcap/ticdc/pkg/config/kerneltype"
 	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/messaging"
-	"github.com/pingcap/ticdc/pkg/metering"
 	"github.com/pingcap/ticdc/pkg/node"
 	"github.com/pingcap/ticdc/pkg/pdutil"
 	"github.com/pingcap/ticdc/pkg/server"
@@ -87,7 +87,7 @@ type coordinator struct {
 
 	// metering belongs to this coordinator term and is never shared with
 	// followers or the next coordinator instance.
-	metering *meteringReporter
+	metering *metering.Reporter
 
 	// eventCh is used to receive the event from message center, basically these messages
 	// are from maintainer.
@@ -109,11 +109,7 @@ func New(node *node.Info,
 	version int64,
 	batchSize int,
 	balanceCheckInterval time.Duration,
-) (server.Coordinator, error) {
-	reporter, err := createMeteringReporter()
-	if err != nil {
-		return nil, err
-	}
+) server.Coordinator {
 	mc := appcontext.GetService[messaging.MessageCenter](appcontext.MessageCenter)
 	c := &coordinator{
 		version:        version,
@@ -133,10 +129,6 @@ func New(node *node.Info,
 	}
 	// handle messages from message center
 	mc.RegisterHandler(messaging.CoordinatorTopic, c.recvMessages)
-	var accumulator *meteringAccumulator
-	if reporter != nil {
-		accumulator = newMeteringAccumulator()
-	}
 	c.controller = NewController(
 		c.version,
 		c.nodeInfo,
@@ -146,11 +138,7 @@ func New(node *node.Info,
 		batchSize,
 		balanceCheckInterval,
 		c.pdClient,
-		accumulator,
 	)
-	if reporter != nil {
-		c.metering = newMeteringReporter(reporter, accumulator)
-	}
 
 	nodeManager := appcontext.GetService[*watcher.NodeManager](watcher.NodeManagerName)
 	nodeManager.RegisterOwnerChangeHandler(
@@ -164,7 +152,7 @@ func New(node *node.Info,
 			}
 		})
 
-	return c, nil
+	return c
 }
 
 func (c *coordinator) recvMessages(ctx context.Context, msg *messaging.TargetMessage) error {
@@ -189,7 +177,17 @@ func (c *coordinator) Run(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	c.cancel = cancel
 	defer cancel()
+	if c.metering == nil {
+		reporter, err := metering.New()
+		if err != nil {
+			return err
+		}
+		c.metering = reporter
+	}
 	if c.metering != nil {
+		if c.controller.metering == nil {
+			c.controller.metering = c.metering.Accumulator()
+		}
 		defer c.metering.Close()
 	}
 
@@ -218,14 +216,6 @@ func (c *coordinator) Run(ctx context.Context) error {
 		c.metering.FlushOnShutdown()
 	}
 	return err
-}
-
-func createMeteringReporter() (*metering.Reporter, error) {
-	serverCfg := config.GetGlobalServerConfig()
-	if serverCfg == nil || !metering.IsEnabled(serverCfg.Metering) {
-		return nil, nil
-	}
-	return metering.NewReporter(serverCfg.Metering, serverCfg.ClusterID)
 }
 
 // run handles the following:

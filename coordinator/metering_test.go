@@ -15,34 +15,37 @@
 package coordinator
 
 import (
-	"bytes"
 	"compress/gzip"
 	"context"
 	"encoding/json"
-	"io"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
-	"strings"
-	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/golang/mock/gomock"
 	meteringconfig "github.com/pingcap/metering_sdk/config"
 	"github.com/pingcap/ticdc/coordinator/changefeed"
+	mock_changefeed "github.com/pingcap/ticdc/coordinator/changefeed/mock"
 	"github.com/pingcap/ticdc/coordinator/gccleaner"
+	"github.com/pingcap/ticdc/coordinator/metering"
 	"github.com/pingcap/ticdc/coordinator/operator"
 	"github.com/pingcap/ticdc/heartbeatpb"
 	"github.com/pingcap/ticdc/pkg/common"
+	appcontext "github.com/pingcap/ticdc/pkg/common/context"
 	"github.com/pingcap/ticdc/pkg/config"
+	"github.com/pingcap/ticdc/pkg/eventservice"
 	"github.com/pingcap/ticdc/pkg/messaging"
-	"github.com/pingcap/ticdc/pkg/metering"
 	"github.com/pingcap/ticdc/pkg/node"
+	"github.com/pingcap/ticdc/pkg/pdutil"
+	pkgscheduler "github.com/pingcap/ticdc/pkg/scheduler"
+	"github.com/pingcap/ticdc/server/watcher"
 	"github.com/pingcap/ticdc/utils/chann"
+	"github.com/pingcap/ticdc/utils/threadpool"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/atomic"
 )
 
 type decodedMeteringFile struct {
@@ -93,9 +96,17 @@ func TestMeteringInitializationFails(t *testing.T) {
 			cfg := original.Clone()
 			cfg.Metering = tc.cfg
 			config.StoreGlobalServerConfig(cfg)
-			co, err := New(nil, nil, nil, "", 1, 1, time.Second)
+			c := &coordinator{
+				controller:         &Controller{},
+				gcCleaner:          gccleaner.New(nil, "test"),
+				eventCh:            chann.NewAutoDrainChann[*Event](),
+				changefeedChangeCh: make(chan []*changefeedChange),
+			}
+			defer c.eventCh.CloseAndDrain()
+			err := c.Run(t.Context())
 			require.Error(t, err)
-			require.Nil(t, co)
+			require.Nil(t, c.metering)
+			require.Nil(t, c.controller.metering)
 		})
 	}
 }
@@ -120,15 +131,10 @@ func TestMeteringCoordinatorTerm(t *testing.T) {
 			config.StoreGlobalServerConfig(cfg)
 			c := &coordinator{
 				gcTickInterval:     time.Hour,
-				controller:         &Controller{metering: newMeteringAccumulator()},
+				controller:         &Controller{},
 				gcCleaner:          gccleaner.New(nil, "test"),
 				eventCh:            chann.NewAutoDrainChann[*Event](),
 				changefeedChangeCh: make(chan []*changefeedChange),
-			}
-			reporter, err := createMeteringReporter()
-			require.NoError(t, err)
-			if reporter != nil {
-				c.metering = newMeteringReporter(reporter, c.controller.metering)
 			}
 			defer c.eventCh.CloseAndDrain()
 			ctx, cancel := context.WithCancel(context.Background())
@@ -153,51 +159,16 @@ func TestMeteringCoordinatorTerm(t *testing.T) {
 			}
 			if tc.cfg == nil || tc.cfg.Type == "" {
 				require.Nil(t, c.metering)
+				require.Nil(t, c.controller.metering)
 				require.NoDirExists(t, dir)
 			} else {
 				require.NotNil(t, c.metering)
+				require.NotNil(t, c.controller.metering)
 				_, err := os.Stat(dir)
 				require.NoError(t, err)
-				require.ErrorContains(t, c.metering.reporter.Report(t.Context(), 0, nil), "closed")
 			}
 		})
 	}
-}
-
-func TestMeteringAccumulatorConcurrencyAndDeletion(t *testing.T) {
-	acc := newMeteringAccumulator()
-
-	cf1 := common.NewChangeFeedIDWithName("cf-1", "ks-1")
-	acc.Anchor(cf1, 0, 0)
-
-	// Initial epoch 1 counts from 0.
-	acc.Observe(cf1, 1, 100)
-
-	// Duplicate or regressed totals in the same epoch are ignored without double-counting.
-	acc.Observe(cf1, 1, 100)
-	acc.Observe(cf1, 1, 80)
-
-	// Snapshot pending state, then concurrently observe more bytes AND delete cf1 before Commit.
-	snap, total := acc.Snapshot()
-	require.Equal(t, uint64(100), total)
-	require.Len(t, snap, 1)
-	require.Equal(t, uint64(100), snap[0].EffectiveBytes)
-
-	acc.Observe(cf1, 1, 125)
-	acc.Forget(cf1)
-
-	// Commit must deduct only the snapshotted 100 bytes, leaving 25.
-	require.Equal(t, uint64(25), acc.Commit(snap))
-
-	// Next upload commits the remaining 25 bytes and cleans up the pending entry.
-	snap, total = acc.Snapshot()
-	require.Equal(t, uint64(25), total)
-	require.Len(t, snap, 1)
-	require.Equal(t, uint64(25), snap[0].EffectiveBytes)
-	require.Zero(t, acc.Commit(snap))
-	snap, total = acc.Snapshot()
-	require.Zero(t, total)
-	require.Empty(t, snap)
 }
 
 func TestCoordinatorMeteringReportingAndShutdownFlush(t *testing.T) {
@@ -211,18 +182,18 @@ func TestCoordinatorMeteringReportingAndShutdownFlush(t *testing.T) {
 	config.StoreGlobalServerConfig(cfg)
 
 	synctest.Test(t, func(t *testing.T) {
+		reporter, err := metering.New()
+		require.NoError(t, err)
 		ctrl := &Controller{
 			changefeedDB:       changefeed.NewChangefeedDB(1),
 			operatorController: &operator.Controller{},
-			metering:           newMeteringAccumulator(),
+			metering:           reporter.Accumulator(),
 		}
 
-		reporter, err := createMeteringReporter()
-		require.NoError(t, err)
 		c := &coordinator{
 			gcTickInterval:     time.Hour,
 			controller:         ctrl,
-			metering:           newMeteringReporter(reporter, ctrl.metering),
+			metering:           reporter,
 			gcCleaner:          gccleaner.New(nil, "test"),
 			eventCh:            chann.NewAutoDrainChann[*Event](),
 			changefeedChangeCh: make(chan []*changefeedChange),
@@ -320,7 +291,7 @@ func TestControllerMeteringBootstrapAnchorAndEpochBump(t *testing.T) {
 		changefeedDB:       db,
 		messageCenter:      mc,
 		operatorController: &operator.Controller{},
-		metering:           newMeteringAccumulator(),
+		metering:           metering.NewAccumulator(),
 	}
 
 	// Surviving maintainer anchored at historical total 1000 must only bill subsequent deltas.
@@ -366,114 +337,107 @@ func TestControllerMeteringBootstrapAnchorAndEpochBump(t *testing.T) {
 	}
 }
 
-func TestCoordinatorMeteringResolvesUncertainUpload(t *testing.T) {
-	for _, tc := range []struct {
-		name            string
-		persistOnFinal  bool
-		expectedNextVal uint64
-	}{
-		{name: "persisted on final attempt commits prior batch", persistOnFinal: true, expectedNextVal: 250},
-		{name: "not persisted merges prior batch into next minute", persistOnFinal: false, expectedNextVal: 750},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t1 := time.Now().Truncate(time.Minute)
-			t2 := t1.Add(time.Minute)
-			t1Seg := "/" + strconv.FormatInt(t1.Unix(), 10) + "/"
-			t2Seg := "/" + strconv.FormatInt(t2.Unix(), 10) + "/"
+func TestControllerFinishBootstrapAnchorsRunningAndAbsentChangefeeds(t *testing.T) {
+	mockCtrl := gomock.NewController(t)
+	backend := mock_changefeed.NewMockBackend(mockCtrl)
+	mc := messaging.NewMockMessageCenter()
+	appcontext.SetService(appcontext.MessageCenter, mc)
+	appcontext.SetService(appcontext.SchemaStore, eventservice.NewMockSchemaStore())
 
-			var mu sync.Mutex
-			objects := make(map[string]decodedMeteringFile)
-			t1PutCount := 0
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				mu.Lock()
-				defer mu.Unlock()
-				switch r.Method {
-				case http.MethodHead:
-					if _, ok := objects[r.URL.Path]; ok {
-						w.WriteHeader(http.StatusOK)
-					} else {
-						w.WriteHeader(http.StatusNotFound)
-					}
-				case http.MethodPut:
-					body, err := io.ReadAll(r.Body)
-					if err != nil {
-						t.Errorf("read upload: %v", err)
-						w.WriteHeader(http.StatusBadRequest)
-						return
-					}
-					gz, err := gzip.NewReader(bytes.NewReader(body))
-					if err != nil {
-						t.Errorf("gzip reader: %v", err)
-						w.WriteHeader(http.StatusBadRequest)
-						return
-					}
-					var payload decodedMeteringFile
-					if err := json.NewDecoder(gz).Decode(&payload); err != nil {
-						t.Errorf("decode upload: %v", err)
-						_ = gz.Close()
-						w.WriteHeader(http.StatusBadRequest)
-						return
-					}
-					if err := gz.Close(); err != nil {
-						t.Errorf("close gzip: %v", err)
-						w.WriteHeader(http.StatusBadRequest)
-						return
-					}
+	nodeManager := watcher.NewNodeManager(nil, nil)
+	appcontext.SetService(watcher.NodeManagerName, nodeManager)
+	nodeA := node.ID("node-a")
+	nodeManager.GetAliveNodes()[nodeA] = &node.Info{ID: nodeA}
 
-					if strings.Contains(r.URL.Path, t1Seg) {
-						t1PutCount++
-						if tc.persistOnFinal && t1PutCount == 3 {
-							objects[r.URL.Path] = payload
-						}
-						w.WriteHeader(http.StatusBadRequest)
-						return
-					}
-					objects[r.URL.Path] = payload
-					w.WriteHeader(http.StatusOK)
-				default:
-					w.WriteHeader(http.StatusMethodNotAllowed)
-				}
-			}))
-			defer server.Close()
-
-			cfg := meteringconfig.NewMeteringConfig().WithS3("us-east-1", "bucket").WithEndpoint(server.URL).
-				WithAWSConfig(&meteringconfig.MeteringAWSConfig{AccessKey: "test", SecretAccessKey: "test", S3ForcePathStyle: true})
-			rep, err := metering.NewReporter(cfg, "cluster-1")
-			require.NoError(t, err)
-			defer rep.Close()
-
-			acc := newMeteringAccumulator()
-			mr := newMeteringReporter(rep, acc)
-			cf := common.NewChangeFeedIDWithName("cf-a", "ks-a")
-			acc.Anchor(cf, 0, 0)
-			acc.Observe(cf, 1, 500)
-
-			// All attempts fail on t1, leaving upload persistence uncertain.
-			err = mr.reportAt(t.Context(), t1)
-			require.Error(t, err)
-			require.True(t, rep.HasUncertainUpload())
-			require.Len(t, mr.uncertainRecords, 1)
-
-			// Additional bytes arrive before t2; reportAt(t2) must probe t1 first.
-			acc.Observe(cf, 1, 750)
-			require.NoError(t, mr.reportAt(t.Context(), t2))
-			require.False(t, rep.HasUncertainUpload())
-			require.Empty(t, mr.uncertainRecords)
-			_, remaining := acc.Snapshot()
-			require.Zero(t, remaining)
-
-			mu.Lock()
-			defer mu.Unlock()
-			var t2Payload *decodedMeteringFile
-			for p, f := range objects {
-				if strings.Contains(p, t2Seg) {
-					cp := f
-					t2Payload = &cp
-				}
-			}
-			require.NotNil(t, t2Payload)
-			require.Len(t, t2Payload.Data, 1)
-			require.Equal(t, tc.expectedNextVal, t2Payload.Data[0].EffectiveBytes.Value)
-		})
+	cfRunning := common.NewChangeFeedIDWithName("cf-running", common.DefaultKeyspaceName)
+	infoRunning := &config.ChangeFeedInfo{
+		ChangefeedID: cfRunning,
+		Config:       config.GetDefaultReplicaConfig(),
+		SinkURI:      "blackhole://",
+		State:        config.StateNormal,
+		Epoch:        7,
 	}
+	cfAbsent := common.NewChangeFeedIDWithName("cf-absent", common.DefaultKeyspaceName)
+	infoAbsent := &config.ChangeFeedInfo{
+		ChangefeedID: cfAbsent,
+		Config:       config.GetDefaultReplicaConfig(),
+		SinkURI:      "blackhole://",
+		State:        config.StateNormal,
+		Epoch:        1,
+	}
+
+	db := changefeed.NewChangefeedDB(1)
+	backend.EXPECT().GetAllChangefeeds(gomock.Any()).Return(map[common.ChangeFeedID]*changefeed.ChangefeedMetaWrapper{
+		cfRunning: {
+			Info:   infoRunning,
+			Status: &config.ChangeFeedStatus{CheckpointTs: 200},
+		},
+		cfAbsent: {
+			Info:   infoAbsent,
+			Status: &config.ChangeFeedStatus{CheckpointTs: 100},
+		},
+	}, nil).Times(1)
+
+	self := &node.Info{ID: node.ID("coordinator")}
+	ctrl := &Controller{
+		selfNode:     self,
+		initialized:  atomic.NewBool(false),
+		backend:      backend,
+		changefeedDB: db,
+		pdClock:      pdutil.NewClockWithValue4Test(time.UnixMilli(2000)),
+		operatorController: operator.NewOperatorController(
+			self,
+			db,
+			backend,
+			nil,
+			10,
+		),
+		nodeManager:   nodeManager,
+		taskScheduler: threadpool.NewThreadPool(1),
+		scheduler: pkgscheduler.NewController(map[string]pkgscheduler.Scheduler{
+			pkgscheduler.BasicScheduler: noopScheduler{},
+		}),
+		messageCenter: mc,
+		metering:      metering.NewAccumulator(),
+	}
+	t.Cleanup(ctrl.taskScheduler.Stop)
+
+	ctrl.finishBootstrap(context.Background(), map[common.ChangeFeedID][]remoteMaintainer{
+		cfRunning: {{
+			nodeID: nodeA,
+			status: &heartbeatpb.MaintainerStatus{
+				ChangefeedID:    cfRunning.ToPB(),
+				State:           heartbeatpb.ComponentState_Working,
+				CheckpointTs:    200,
+				BootstrapDone:   true,
+				MaintainerEpoch: 7,
+				MeteringBytes:   1000,
+			},
+		}},
+	})
+
+	// Historical 1000 bytes from the surviving maintainer must be anchored, not billed.
+	require.False(t, ctrl.metering.HasPending())
+
+	// Subsequent status on the surviving maintainer adds only delta (640).
+	_ = ctrl.handleSingleMaintainerStatus(nodeA, &heartbeatpb.MaintainerStatus{
+		ChangefeedID:    cfRunning.ToPB(),
+		MaintainerEpoch: 7,
+		CheckpointTs:    210,
+		State:           heartbeatpb.ComponentState_Working,
+		MeteringBytes:   1640,
+	}, cfRunning)
+
+	// Absent changefeed was anchored at {0, 0} and counts its newly started maintainer from 0.
+	ctrl.metering.Observe(cfAbsent, 1, 250)
+
+	snap, total := ctrl.metering.Snapshot()
+	require.Equal(t, uint64(890), total)
+	require.Len(t, snap, 2)
+	byName := make(map[string]uint64, len(snap))
+	for _, r := range snap {
+		byName[r.ChangefeedName] = r.EffectiveBytes
+	}
+	require.Equal(t, uint64(250), byName["cf-absent"])
+	require.Equal(t, uint64(640), byName["cf-running"])
 }

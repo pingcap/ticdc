@@ -59,6 +59,9 @@ type DispatcherOrchestrator struct {
 	// fenced indicates this capture has lost local liveness and must stop local
 	// downstream writes without waiting for graceful dispatcher draining.
 	fenced atomic.Bool
+	// nextDmEpoch allocates a per-node strictly increasing generation for each
+	// DispatcherManager instance created by this orchestrator.
+	nextDmEpoch atomic.Uint64
 	// msgGuardWaitGroup waits for in-flight RecvMaintainerRequest handlers before shutdown.
 	msgGuardWaitGroup util.GuardedWaitGroup
 }
@@ -247,6 +250,7 @@ func (m *DispatcherOrchestrator) handleBootstrapRequest(
 			req.StartTs,
 			from,
 			maintainerEpoch,
+			m.nextDmEpoch.Add(1),
 			req.IsNewChangefeed,
 			func(manager *dispatchermanager.DispatcherManager) bool {
 				initializingManager = manager
@@ -707,7 +711,8 @@ func (m *DispatcherOrchestrator) handleCloseRequest(
 			m.recordClosedMaintainerEpochLocked(cfId, req.MaintainerEpoch, req.Removed)
 			m.mutex.Unlock()
 			if closed := manager.TryClose(req.Removed); closed {
-				response.DmEpoch, response.MeteringBytes = manager.GetMeteringSnapshot()
+				response.DmEpoch = manager.GetDmEpoch()
+				response.MeteringBytes = manager.GetMeteringBytes()
 				m.mutex.Lock()
 				delete(m.dispatcherManagers, cfId)
 				m.mutex.Unlock()
@@ -822,13 +827,12 @@ func createBootstrapResponse(
 	manager *dispatchermanager.DispatcherManager,
 	startTs, redoStartTs uint64,
 ) *heartbeatpb.MaintainerBootstrapResponse {
-	dmEpoch, meteringBytes := manager.GetMeteringSnapshot()
 	response := &heartbeatpb.MaintainerBootstrapResponse{
 		ChangefeedID:    changefeedID,
 		Spans:           make([]*heartbeatpb.BootstrapTableSpan, 0, manager.GetDispatcherMap().Len()),
 		MaintainerEpoch: manager.GetMaintainerEpoch(),
-		DmEpoch:         dmEpoch,
-		MeteringBytes:   meteringBytes,
+		DmEpoch:         manager.GetDmEpoch(),
+		MeteringBytes:   manager.GetMeteringBytes(),
 	}
 
 	// table trigger event dispatcher startTs

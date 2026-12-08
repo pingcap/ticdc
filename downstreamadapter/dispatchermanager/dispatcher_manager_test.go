@@ -106,7 +106,7 @@ func createTestManager(t *testing.T) *DispatcherManager {
 		latestWatermark:         NewWatermark(0),
 		latestRedoWatermark:     NewWatermark(0),
 		closing:                 atomic.Bool{},
-		metering:                newMeteringCounter(),
+		dmEpoch:                 1,
 		pdClock:                 pdutil.NewClock4Test(),
 		config: &config.ChangefeedConfig{
 			BDRMode: true,
@@ -662,6 +662,7 @@ func TestNewDispatcherManagerReturnsFenceErrorWhenInitializingRegistrationReject
 		nil,
 		1,
 		node.ID("maintainer"),
+		1,
 		1,
 		true,
 		func(manager *DispatcherManager) bool {

@@ -192,6 +192,7 @@ type DispatcherManager struct {
 	// Shared info for all dispatchers
 	sharedInfo *dispatcher.SharedInfo
 
+	dmEpoch  uint64
 	metering meteringCounter
 
 	metricTableTriggerEventDispatcherCount prometheus.Gauge
@@ -219,6 +220,7 @@ func NewDispatcherManager(
 	startTs uint64,
 	maintainerID node.ID,
 	maintainerEpoch uint64,
+	dmEpoch uint64,
 	newChangefeed bool,
 	registerInitializing func(*DispatcherManager) bool,
 ) (manager *DispatcherManager, err error) {
@@ -252,7 +254,7 @@ func NewDispatcherManager(
 		schemaIDToDispatchers: dispatcher.NewSchemaIDToDispatchers(),
 		sinkQuota:             cfConfig.MemoryQuota,
 		redoEnabled:           isRedoConfigEnabled(cfConfig),
-		metering:              newMeteringCounter(),
+		dmEpoch:               dmEpoch,
 
 		metricTableTriggerEventDispatcherCount: tableTriggerEventDispatcherGauge.WithLabelValues(changefeedID.Keyspace(), changefeedID.Name(), "eventDispatcher"),
 		metricEventDispatcherCount:             eventDispatcherGauge.WithLabelValues(changefeedID.Keyspace(), changefeedID.Name(), "eventDispatcher"),
@@ -1010,22 +1012,24 @@ func (e *DispatcherManager) aggregateDispatcherHeartbeats(needCompleteStatus boo
 	e.metricCheckpointTsLag.Set(float64(oracle.GetPhysical(pdTime)-phyCheckpointTs) / 1e3)
 	e.metricResolvedTsLag.Set(float64(oracle.GetPhysical(pdTime)-phyResolvedTs) / 1e3)
 
-	if dmEpoch, bytes := e.GetMeteringSnapshot(); dmEpoch > 0 {
-		message.DmEpoch = dmEpoch
-		message.MeteringBytes = bytes
-		e.metering.MarkSent(bytes)
-	}
+	message.DmEpoch = e.dmEpoch
+	bytes := e.metering.TotalBytes()
+	message.MeteringBytes = bytes
+	e.metering.MarkSent(bytes)
 
 	return &message
 }
 
-// GetMeteringSnapshot returns (dm_epoch, metering_bytes) when traffic metering
-// is enabled on this DispatcherManager, or (0, 0) otherwise.
-func (e *DispatcherManager) GetMeteringSnapshot() (dmEpoch, totalBytes uint64) {
-	if e.sharedInfo == nil || !e.sharedInfo.IsTrafficMeteringEnabled() {
-		return 0, 0
-	}
-	return e.metering.Snapshot()
+// GetDmEpoch returns the monotonically assigned generation identifier of this
+// DispatcherManager instance.
+func (e *DispatcherManager) GetDmEpoch() uint64 {
+	return e.dmEpoch
+}
+
+// GetMeteringBytes returns the cumulative metered bytes for this DispatcherManager
+// (always 0 when traffic metering collection is disabled locally).
+func (e *DispatcherManager) GetMeteringBytes() uint64 {
+	return e.metering.TotalBytes()
 }
 
 func (e *DispatcherManager) MergeDispatcher(dispatcherIDs []common.DispatcherID, mergedDispatcherID common.DispatcherID, mode int64) *MergeCheckTask {
@@ -1171,17 +1175,16 @@ func (e *DispatcherManager) stopWritePath(cancelFirst bool) {
 		zap.Stringer("changefeedID", e.changefeedID))
 
 	if !cancelFirst && e.heartbeatRequestQueue != nil && e.metering.HasUnsent() {
-		if dmEpoch, bytes := e.GetMeteringSnapshot(); dmEpoch > 0 {
-			e.heartbeatRequestQueue.Enqueue(&HeartBeatRequestWithTargetID{
-				TargetID: e.GetMaintainerID(),
-				Request: &heartbeatpb.HeartBeatRequest{
-					ChangefeedID:  e.changefeedID.ToPB(),
-					DmEpoch:       dmEpoch,
-					MeteringBytes: bytes,
-				},
-			})
-			e.metering.MarkSent(bytes)
-		}
+		bytes := e.metering.TotalBytes()
+		e.heartbeatRequestQueue.Enqueue(&HeartBeatRequestWithTargetID{
+			TargetID: e.GetMaintainerID(),
+			Request: &heartbeatpb.HeartBeatRequest{
+				ChangefeedID:  e.changefeedID.ToPB(),
+				DmEpoch:       e.dmEpoch,
+				MeteringBytes: bytes,
+			},
+		})
+		e.metering.MarkSent(bytes)
 	}
 
 	if heartbeatCollector, ok := appcontext.TryGetService[*HeartBeatCollector](appcontext.HeartbeatCollector); ok {

@@ -10,7 +10,9 @@ TiCDC provides per-changefeed replication traffic metering to support usage acco
 **Design Goals**:
 
 - **Deterministic, protocol- and sink-independent metering**: identical logical data changes produce the same metered bytes across different encoding protocols and downstream sink types.
-- **Lightweight cross-node aggregation with clear fault boundaries**: piggyback on existing control-plane heartbeats without adding new RPCs or etcd metadata persistence overhead.
+- **Follow existing control-plane messaging patterns**: reuse existing control-plane message types, communication directions, and frequencies without adding new message types or RPCs.
+- **Non-intrusive to replication and cluster operations**: avoid becoming a replication bottleneck during normal synchronization and never block changefeed or cluster operational workflows (such as pause, resume, delete, and arbitrary-order rolling upgrades).
+- **Accurate metering with explicit fault bounds**: guarantee accurate metering during steady-state operation while bounding deviations under abnormal failures.
 - **Controlled object storage request cost**: merge per-cycle records into a single upload per minute to avoid request amplification and small-file proliferation across many keyspaces and changefeeds.
 
 The end-to-end pipeline consists of three stages (**Metering Collection → Cross-Node Aggregation → Object Storage Reporting**), illustrated below:
@@ -83,7 +85,7 @@ Coordinator maintains unreported per-changefeed traffic balances (`pendingBytes`
 
 Lifecycle semantics are as follows:
 
-- **Pause, resume, and deletion**: `Pause` and `Delete` do not block on metering I/O; closing `DispatcherManager` instances report their final `(dm_epoch, totalBytes)` on `MaintainerCloseResponse` (and graceful node drains enqueue a final non-blocking `HeartBeatRequest`), Maintainer reflects the updated total in its final `MaintainerStatus`, and Coordinator preserves unreported `pendingBytes` in memory until uploaded. Paused changefeeds with zero delta are skipped on upload; `Resume` starts subsequent instances from `0` with higher epochs.
+- **Pause, resume, and deletion**: `Pause` and `Delete` do not block on metering I/O; closing `DispatcherManager` instances report their final `(dm_epoch, totalBytes)` on `MaintainerCloseResponse` (and graceful node drains enqueue a final non-blocking `HeartBeatRequest`), Maintainer reflects the updated total in its final `MaintainerStatus`, and Coordinator preserves unreported `pendingBytes` in memory until uploaded. Paused changefeeds with zero delta are skipped on upload; `Resume` starts the newly launched Maintainer and DM from `0`, while the bumped `maintainer_epoch` lets Coordinator distinguish the resumed generation from the pre-pause baseline.
 - **Deletion tracking cleanup**: when a changefeed is deleted, baseline tracking (`lastByChangefeed`) for that instance is released while any remaining unreported `pendingBytes > 0` stays in memory to be included in the next periodic upload or shutdown flush and cleared upon commit.
 - **Existing changefeeds**: existing changefeeds automatically participate from current cumulative totals upon bootstrap anchoring without backfilling historical traffic.
 
@@ -94,27 +96,51 @@ Cross-node aggregation reuses existing upward control-plane messages without add
 - **Three-tier monotonic generation identifiers**:
   - `coordinator_version`: identifies a Coordinator election term.
   - `maintainer_epoch`: identifies a changefeed's Maintainer generation.
-  - `dm_epoch`: monotonically allocated per `DispatcherManager` instance by `DispatcherOrchestrator`, distinguishing new DM instances even when a host process does not restart and keeps its `node.ID`.
+  - `dm_epoch`: non-zero `uint64` monotonically assigned by `DispatcherOrchestrator` whenever a `DispatcherManager` instance is created on a node; paired with `node.ID` so Maintainer distinguishes rebuilt DM instances on the same node and discards stale packets.
 
 The protocol operates as follows:
 
-1. **DispatcherManager (`totalBytes`)**: each node enables metering locally from its own `[metering]` config. On `PostFlush`, bytes add monotonically into `totalBytes`. Every normal `HeartBeatRequest`, `MaintainerBootstrapResponse`, and `MaintainerCloseResponse` carries `(dm_epoch, metering_bytes)` (zero when disabled).
+1. **DispatcherManager (`dm_epoch`, `totalBytes`)**: each node enables DML byte collection locally when `[metering]` is configured (when disabled, `totalBytes` stays `0`). `DispatcherOrchestrator` assigns a non-zero `dm_epoch` on each `DispatcherManager` construction independently of `[metering]` enablement. On `PostFlush`, bytes add monotonically into `totalBytes`. Every normal `HeartBeatRequest`, `MaintainerBootstrapResponse`, and `MaintainerCloseResponse` carries `(dm_epoch, totalBytes)`.
 2. **Maintainer (Bootstrap anchoring + per-node diffing)**:
+   - Maintainer aggregates and forwards `metering_bytes` unconditionally without gating on local `[metering]` config.
    - On `MaintainerBootstrapResponse`, Maintainer anchors `lastByNode[from] = (resp.DmEpoch, resp.MeteringBytes)` without counting historical bytes already accumulated by surviving DMs; newly created DMs start at `0`.
-   - On `HeartBeatRequest` or `MaintainerCloseResponse`: skip `dm_epoch == 0` (legacy or disabled nodes); defensively anchor unbootstrapped senders without adding unknown history; add `total` directly when `dm_epoch > prev.dmEpoch`; add `total - prev.lastTotal` when `dm_epoch == prev.dmEpoch && total > prev.lastTotal`; ignore duplicate/regressed/stale packets. Maintainer makes no cross-node waiting barrier and never stalls on slow or un-upgraded peers.
+   - On `HeartBeatRequest` or `MaintainerCloseResponse`: legacy or non-metering nodes report `metering_bytes == 0` and naturally contribute zero delta; defensively anchor unbootstrapped senders without adding unknown history; add `total` directly when `dm_epoch > prev.dmEpoch`; add `total - prev.lastTotal` when `dm_epoch == prev.dmEpoch && total > prev.lastTotal`; ignore duplicate/regressed/stale packets. Maintainer makes no cross-node waiting barrier and never stalls on slow or un-upgraded peers.
 3. **Coordinator (Bootstrap anchoring + fail-fast init)**:
-   - If `[metering]` is configured, `coordinator.New` fails fast and triggers election `resign` if `Reporter` initialization fails rather than silently under-reporting.
+   - If `[metering]` is configured, `coordinator.Run` fails fast at startup and triggers election `resign` if `Reporter` initialization fails rather than silently under-reporting.
    - On `CoordinatorBootstrapResponse`, Coordinator anchors surviving Maintainers at `(status.MaintainerEpoch, status.MeteringBytes)` without double-counting history, and anchors newly created/absent changefeeds at `(0, 0)`.
    - On subsequent `MaintainerStatus`, Coordinator diffs deltas within the same `maintainer_epoch` and counts from `0` when `maintainer_epoch` increases, accumulating increments into `pendingBytes`.
 
-#### 3. Failure Recovery and Rolling Upgrade
+#### 3. Accuracy, Fault Bounds, and Rolling Upgrade
 
-- **Maintainer crash or migration (Coordinator alive)**: Coordinator increments `maintainer_epoch`; the new Maintainer anchors surviving DMs via `MaintainerBootstrapResponse` and accumulates new deltas from `0` without double-counting. Deltas flushed during the sub-second switchover window before DM anchoring are boundedly omitted.
-- **DispatcherManager node crash, restart, or drain**: a restarted node gets a new `node.ID` and `dm_epoch`. Confirmed events whose final heartbeat was not yet sent before an abrupt crash (typically `< 1s`) are omitted, while uncheckpointed events resynchronize and meter upon downstream confirmation after rescheduling; graceful node drains flush a final non-blocking `HeartBeatRequest` right before shutting down dispatchers.
-- **Transient object storage failures or object conflicts**: Coordinator retains in-memory `pendingBytes` without deducting it; if a failed write already attempted storage `PUT` with an unknown outcome, Coordinator checks the object's existence before the next upload—committing the prior batch if persisted or merging it into the next whole-minute upload otherwise—guaranteeing zero loss and preventing cross-minute duplication.
-- **Graceful shutdown and failover**: before stepping down or exiting, Coordinator flushes unreported in-memory deltas to the next unused whole minute. The new Coordinator anchors surviving Maintainers via `CoordinatorBootstrapResponse` and counts only subsequent increments, guaranteeing zero double-counting.
-- **Unexpected Coordinator crash**: an abrupt process termination or host outage loses all unreported in-memory `pendingBytes` accumulated since the last successful upload (typically `< 60` seconds under healthy object storage, or the full unuploaded window during prolonged storage outages); the newly elected Coordinator resumes after bootstrap anchoring with zero double-counting.
-- **Mixed-version rolling upgrade (arbitrary order)**: nodes act independently based on local `[metering]` config and carry no cross-version gating barriers. Legacy nodes report `dm_epoch = 0` / `metering_bytes = 0` and are naturally skipped without blocking upgraded peers, while existing etcd state remains completely untouched.
+**Exact Metering (Zero Under-Counting, Zero Over-Counting)**:
+
+- Steady-state DML replication.
+- Control-plane packet loss, timeout retries, message reordering, and reconnections after short network partitions.
+- Transient object storage retries, `ErrFileExists` deferral across whole minutes, and confirmation of prior uncertain writes.
+- Surviving-node traffic flows during `V1 -> V2` rolling upgrades.
+
+**Bounded Under-Counting Scenarios**:
+
+| Scenario | Cause of Under-Counting | Upper Bound |
+| --- | --- | --- |
+| DM node `kill -9` crash | Flushed events confirmed after the last sent heartbeat before abrupt termination | `<= 1` heartbeat interval (typically `< 1s`) |
+| `Pause` / `Delete` and graceful node drain | Majority of remaining balance sent via `MaintainerCloseResponse` or final heartbeat; async or race tail during teardown | Tiny tail or `0` |
+| Maintainer crash or migration | Delta flushed between old Maintainer's last `MaintainerStatus` and new Maintainer's bootstrap anchoring of surviving DMs | Sub-second to few-second switchover window |
+| Coordinator graceful failover (`owner_resign`) | Switchover window until new Coordinator anchors surviving Maintainers, or `FlushOnShutdown` timing out at `10s` under storage outage | Switchover delta (or un-flushed balance) |
+| Coordinator `kill -9` crash | Unreported in-memory `pendingBytes` lost since last successful upload | `< 60s` (or full unuploaded window during prolonged storage outages) |
+| Legacy (pre-metering) to new mixed-version window | Un-upgraded legacy nodes lack metering logic and report `0` | Tables hosted on legacy nodes prior to their upgrade |
+
+**Zero Over-Counting Invariants**:
+
+Measuring "effective data confirmed delivered to the downstream sink" treats at-least-once replayed writes after crashes as genuine downstream traffic rather than over-counting. Under this definition, steady-state, packet loss, migration, failover, rolling upgrade, and storage timeout scenarios incur **zero over-counting**, provided three invariants hold:
+
+- **Invariant 1 (Bootstrap First-Packet Anchoring)**: taking over surviving upstream instances via `MaintainerBootstrapResponse` or `CoordinatorBootstrapResponse` initializes the `lastTotal` baseline from the bootstrap packet so pre-takeover totals are not re-counted.
+- **Invariant 2 (Strict Generation Monotonicity)**: `lastTotal` resets from `0` only when a strictly higher `dm_epoch` or `maintainer_epoch` is observed; stale packets from lower generations are discarded.
+- **Invariant 3 (Confirm Before Re-Uploading Unknown Outcomes)**: when an object storage write ends with an uncertain persistence outcome, the next cycle confirms whether the prior object persisted before advancing—committing the balance if persisted or merging it into the retry upload otherwise—preventing cross-minute duplication.
+
+**Mixed-Version Rolling Upgrade (Arbitrary Order)**:
+
+- Nodes act independently without cross-version gating barriers; arbitrary node upgrade orders (including Coordinator-first upgrades) are non-blocking and leave existing etcd metadata untouched.
 
 ---
 
@@ -180,7 +206,7 @@ During its term, Coordinator uploads per-minute **incremental traffic deltas** f
 
 - **Whole-minute scheduling and retries**: Coordinator runs a single background reporting loop on a fixed 60-second schedule aligned to whole-minute timestamps, advancing to the next whole minute each cycle. Only changefeeds with pending delta `> 0` are included; if the entire cluster has zero pending delta, the upload is skipped. At most one upload runs at a time and missed cycles are not caught up in bursts; each upload attempt has a 10-second timeout with up to 3 total attempts (1s and 2s retry backoff).
 - **Snapshot deduction and failure retention**: before uploading, Coordinator snapshots positive `pendingBytes`; upon success, it deducts only the uploaded snapshot (preserving concurrent heartbeat increments accumulated during upload) and removes entries whose balance drops to zero. On upload failure or file conflict, in-memory `pendingBytes` is retained intact for the next cycle.
-- **Best-effort final delta on deletion**: deleting a changefeed releases its sequence state while retaining any unreported `pendingBytes` in memory without I/O, keeping external delete operations non-blocking and avoiding extra small-file writes; these balances are merged into the next whole-minute upload or shutdown flush.
+- **Best-effort final delta on deletion**: deleting a changefeed releases its baseline tracking while retaining any unreported `pendingBytes` in memory without I/O, keeping external delete operations non-blocking and avoiding extra small-file writes; these balances are merged into the next whole-minute upload or shutdown flush.
 - **Graceful shutdown budget**: on exit, Coordinator cancels any in-flight periodic upload and performs a best-effort synchronous flush of unreported `pendingBytes` to the **next unused whole-minute timestamp** under an independent 10-second timeout before closing the reporter client (advancing the minute slot on `ErrFileExists` up to 5 attempts and stopping on non-conflict errors), keeping shutdown within the global 30-second graceful shutdown budget.
 
 ---

@@ -23,28 +23,19 @@ import (
 	"github.com/pingcap/ticdc/pkg/config"
 )
 
-var nextDmEpoch atomic.Uint64
-
 // meteringCounter tracks monotonically increasing flushed traffic bytes for one
 // changefeed DispatcherManager instance.
 type meteringCounter struct {
-	dmEpoch       uint64
 	totalBytes    atomic.Uint64
 	lastSentBytes atomic.Uint64
-}
-
-func newMeteringCounter() meteringCounter {
-	return meteringCounter{
-		dmEpoch: nextDmEpoch.Add(1),
-	}
 }
 
 func (c *meteringCounter) Add(bytes uint64) {
 	c.totalBytes.Add(bytes)
 }
 
-func (c *meteringCounter) Snapshot() (dmEpoch, totalBytes uint64) {
-	return c.dmEpoch, c.totalBytes.Load()
+func (c *meteringCounter) TotalBytes() uint64 {
+	return c.totalBytes.Load()
 }
 
 func (c *meteringCounter) MarkSent(totalBytes uint64) {
