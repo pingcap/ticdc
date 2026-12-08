@@ -161,7 +161,7 @@ func newTestSharedInfo(
 		0,
 		0,
 		routing.Router{},
-		make(chan TableSpanStatusWithSeq, 128),
+		make(chan *heartbeatpb.TableSpanStatus, 128),
 		128,
 		make(chan error, 1),
 	)

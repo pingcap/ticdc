@@ -14,6 +14,7 @@
 package eventcollector
 
 import (
+	"sync"
 	"sync/atomic"
 
 	"github.com/pingcap/failpoint"
@@ -63,6 +64,8 @@ type dispatcherStat struct {
 	target         dispatcher.DispatcherService
 	eventCollector *EventCollector
 	session        *dispatcherSession
+	// removeOnce covers session cleanup, dynamic stream removal and accounting.
+	removeOnce sync.Once
 
 	currentEpoch atomic.Pointer[dispatcherEpochState]
 	// lastEventCommitTs is the commitTs of the last received DDL/DML/SyncPoint events.
