@@ -19,7 +19,17 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/pingcap/errors"
 )
+
+var errInvalidPrepareStartRow = errors.Normalize("prepare-start-row (%d) requires wide_row_churn prepare and must not exceed total-row-count (%d)")
+
+var errInvalidWriteInsertBatchSize = errors.Normalize("write-insert-batch-size (%d) requires wide_row_churn write and must be between 1 and %d")
+
+var errInvalidWriteInsertKeyMode = errors.Normalize("write-insert-key-mode (%s) requires wide_row_churn write and must be random or adjacent")
+
+var errWriteInsertRangeTooSmall = errors.Normalize("write-insert-batch-size (%d) exceeds the smallest key range with %d workers")
 
 // WorkloadConfig saves all the configurations for the workload.
 type WorkloadConfig struct {
@@ -64,7 +74,10 @@ type WorkloadConfig struct {
 	// For sysbench workload
 	RangeNum int
 	// For the wide_row_churn workload
-	PreSplitRegions int
+	PreSplitRegions      int
+	PrepareStartRow      uint64
+	WriteInsertBatchSize int
+	WriteInsertKeyMode   string
 
 	// Partition related
 	Partitioned bool
@@ -118,6 +131,9 @@ func NewWorkloadConfig() *WorkloadConfig {
 
 		// For sysbench workload
 		RangeNum: 5,
+		// For wide_row_churn workload
+		WriteInsertBatchSize: 1,
+		WriteInsertKeyMode:   churnInsertKeysRandom,
 
 		// Partition related
 		Partitioned: true,
@@ -164,6 +180,9 @@ func (c *WorkloadConfig) ParseFlags() error {
 	flag.IntVar(&c.RangeNum, "range-num", c.RangeNum, "the number of ranges for sysbench workload")
 	// For the wide_row_churn workload
 	flag.IntVar(&c.PreSplitRegions, "pre-split-regions", 0, "pre-split node_2425 record and index Regions during prepare")
+	flag.Uint64Var(&c.PrepareStartRow, "prepare-start-row", c.PrepareStartRow, "first logical row ordinal for wide_row_churn prepare; total-row-count remains the exclusive end")
+	flag.IntVar(&c.WriteInsertBatchSize, "write-insert-batch-size", c.WriteInsertBatchSize, "rows per autocommit INSERT in wide_row_churn write; preserves the DML row mix")
+	flag.StringVar(&c.WriteInsertKeyMode, "write-insert-key-mode", c.WriteInsertKeyMode, "wide_row_churn write INSERT keys: random or adjacent within each randomly placed batch")
 	// Partition related
 	flag.BoolVar(&c.Partitioned, "partitioned", c.Partitioned, "whether to create tables as partitioned tables when the workload supports it")
 	flag.BoolVar(&c.Partitioned, "bank3-partitioned", c.Partitioned, "deprecated: use -partitioned")
@@ -192,6 +211,16 @@ func (c *WorkloadConfig) ParseFlags() error {
 	// - only-ddl: force action=ddl.
 	if c.OnlyDDL {
 		c.Action = "ddl"
+	}
+
+	if c.PrepareStartRow != 0 && (c.WorkloadType != wideRowChurn || c.Action != "prepare" || c.PrepareStartRow > c.TotalRowCount) {
+		return errInvalidPrepareStartRow.FastGenByArgs(c.PrepareStartRow, c.TotalRowCount)
+	}
+	if c.WriteInsertBatchSize != 1 && (c.WorkloadType != wideRowChurn || c.Action != "write") {
+		return errInvalidWriteInsertBatchSize.FastGenByArgs(c.WriteInsertBatchSize, churnMaxInsertBatch)
+	}
+	if c.WriteInsertKeyMode != churnInsertKeysRandom && (c.WorkloadType != wideRowChurn || c.Action != "write") {
+		return errInvalidWriteInsertKeyMode.FastGenByArgs(c.WriteInsertKeyMode)
 	}
 
 	if c.WorkloadType == wideRowChurn {

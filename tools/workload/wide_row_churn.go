@@ -32,11 +32,13 @@ import (
 )
 
 const (
-	churnDefaultRowSize  = 3600
-	churnKeyspace        = uint64(1) << 62 // One logical slot per pair of signed, nonnegative BIGINTs.
-	churnMaxDeleteBatch  = 100
-	churnSamplesPerRange = 128
-	churnSampleRanges    = 4
+	churnDefaultRowSize     = 3600
+	churnKeyspace           = uint64(1) << 62 // One logical slot per pair of signed, nonnegative BIGINTs.
+	churnMaxDeleteBatch     = 100
+	churnSamplesPerRange    = 128
+	churnSampleRanges       = 4
+	churnInsertKeysRandom   = "random"
+	churnInsertKeysAdjacent = "adjacent"
 )
 
 func (c *WorkloadConfig) validateWideRowChurn() error {
@@ -51,6 +53,12 @@ func (c *WorkloadConfig) validateWideRowChurn() error {
 		return errors.New("wide_row_churn requires a positive -thread")
 	case c.Action == "prepare" && (c.BatchSize < 1 || c.BatchSize > churnMaxInsertBatch):
 		return fmt.Errorf("wide_row_churn prepare requires -batch-size between 1 and %d", churnMaxInsertBatch)
+	case c.Action == "write" && (c.WriteInsertBatchSize < 1 || c.WriteInsertBatchSize > churnMaxInsertBatch):
+		return errInvalidWriteInsertBatchSize.FastGenByArgs(c.WriteInsertBatchSize, churnMaxInsertBatch)
+	case c.Action == "write" && c.WriteInsertKeyMode != churnInsertKeysRandom && c.WriteInsertKeyMode != churnInsertKeysAdjacent:
+		return errInvalidWriteInsertKeyMode.FastGenByArgs(c.WriteInsertKeyMode)
+	case c.Action == "write" && c.WriteInsertKeyMode == churnInsertKeysAdjacent && uint64(c.WriteInsertBatchSize) > churnKeyspace/uint64(c.Thread):
+		return errWriteInsertRangeTooSmall.FastGenByArgs(c.WriteInsertBatchSize, c.Thread)
 	case c.Action == "prepare" && c.TotalRowCount > churnKeyspace:
 		return fmt.Errorf("wide_row_churn prepare supports at most %d rows", churnKeyspace)
 	case c.RowSize < churnMinRowSize || c.RowSize > churnMaxRowSize:
@@ -64,6 +72,7 @@ func (c *WorkloadConfig) validateWideRowChurn() error {
 }
 
 type churnMetrics struct {
+	prepared         atomic.Uint64
 	inserted         atomic.Uint64
 	updated          atomic.Uint64
 	deleted          atomic.Uint64
@@ -88,6 +97,7 @@ func (m *churnMetrics) report(ctx context.Context, done chan<- struct{}) {
 		elapsed := now.Sub(last).Seconds()
 		inserted, updated, deleted := m.inserted.Load(), m.updated.Load(), m.deleted.Load()
 		plog.Info("wide row churn workload progress",
+			zap.Uint64("preparedRows", m.prepared.Load()),
 			zap.Uint64("insertedRows", inserted),
 			zap.Uint64("updatedRows", updated),
 			zap.Uint64("deletedRows", deleted),
@@ -122,8 +132,16 @@ func (app *WorkloadApp) runWideRowChurn() error {
 			}
 		}
 	}
-	plog.Info("starting wide row churn workload", zap.String("action", config.Action),
-		zap.Int("workers", config.Thread), zap.Int("rowSize", config.RowSize))
+	fields := []zap.Field{
+		zap.String("action", config.Action),
+		zap.Int("workers", config.Thread), zap.Int("rowSize", config.RowSize),
+	}
+	if config.Action == "prepare" {
+		fields = append(fields, zap.Uint64("prepareStartRow", config.PrepareStartRow), zap.Uint64("prepareEndRow", config.TotalRowCount))
+	} else {
+		fields = append(fields, zap.Int("writeInsertBatchSize", config.WriteInsertBatchSize), zap.String("writeInsertKeyMode", config.WriteInsertKeyMode))
+	}
+	plog.Info("starting wide row churn workload", fields...)
 
 	metrics := &churnMetrics{}
 	reportCtx, stopReporting := context.WithCancel(context.Background())
@@ -138,7 +156,7 @@ func (app *WorkloadApp) runWideRowChurn() error {
 	if config.Action == "prepare" {
 		return prepareChurnRows(ctx, db, config, payloads, metrics)
 	}
-	return writeChurnRows(ctx, db, config.Thread, payloads, metrics)
+	return writeChurnRows(ctx, db, config.Thread, config.WriteInsertBatchSize, config.WriteInsertKeyMode, payloads, metrics)
 }
 
 func runChurnWorkers(ctx context.Context, db *sql.DB, count int, metrics *churnMetrics, work func(context.Context, int, *churnSession) error) error {
@@ -160,11 +178,13 @@ func runChurnWorkers(ctx context.Context, db *sql.DB, count int, metrics *churnM
 
 func prepareChurnRows(ctx context.Context, db *sql.DB, config *WorkloadConfig, payloads []churnPayload, metrics *churnMetrics) error {
 	count, batch := config.TotalRowCount, uint64(config.BatchSize)
+	remaining := count - config.PrepareStartRow
 	insert := churnInsertSQL(config.BatchSize, true)
-	lastInsert := churnInsertSQL(int(count%batch), true)
+	lastInsert := churnInsertSQL(int(remaining%batch), true)
 	// Use a fixed number of workers and assign batches on demand, including the final partial batch.
 	var next atomic.Uint64
-	workerCount := int(min(uint64(config.Thread), (count+batch-1)/batch))
+	next.Store(config.PrepareStartRow)
+	workerCount := int(min(uint64(config.Thread), (remaining+batch-1)/batch))
 	return runChurnWorkers(ctx, db, workerCount, metrics, func(ctx context.Context, _ int, session *churnSession) error {
 		args := make([]any, 0, config.BatchSize*churnInsertArgs)
 		keys := make([]byte, config.BatchSize*8)
@@ -190,13 +210,14 @@ func prepareChurnRows(ctx context.Context, db *sql.DB, config *WorkloadConfig, p
 			if err != nil {
 				return churnDatabaseError("prepare rows", err)
 			}
+			metrics.prepared.Add(end - start)
 			metrics.inserted.Add(n)
 		}
 		return nil
 	})
 }
 
-func writeChurnRows(stopCtx context.Context, db *sql.DB, workers int, payloads []churnPayload, metrics *churnMetrics) error {
+func writeChurnRows(stopCtx context.Context, db *sql.DB, workers, insertBatchSize int, insertKeyMode string, payloads []churnPayload, metrics *churnMetrics) error {
 	// Stop between operations so their affected rows reach the final report.
 	// Cancel in-flight SQL if a worker does not drain within five seconds.
 	ctx, cancel := context.WithCancel(context.WithoutCancel(stopCtx))
@@ -212,7 +233,8 @@ func writeChurnRows(stopCtx context.Context, db *sql.DB, workers int, payloads [
 	})
 	defer stopDrain()
 
-	insert := churnInsertSQL(1, false)
+	insert := churnInsertSQL(insertBatchSize, false)
+	operationWeight := 260 + 45*insertBatchSize
 	delete12, delete13, delete100 := churnDeleteSQL(12), churnDeleteSQL(13), churnDeleteSQL(100)
 	err := runChurnWorkers(ctx, db, workers, metrics, func(ctx context.Context, worker int, session *churnSession) error {
 		// Disjoint ranges let workers keep live candidates without sharing state or
@@ -224,13 +246,17 @@ func writeChurnRows(stopCtx context.Context, db *sql.DB, workers int, payloads [
 		}
 		rng := rand.New(rand.NewPCG(rand.Uint64(), uint64(worker)))
 		ids := make([]int64, 0, churnSampleRanges*churnSamplesPerRange)
-		args := make([]any, 0, churnMaxDeleteBatch)
-		key := make([]byte, 8)
+		args := make([]any, 0, max(churnMaxDeleteBatch, insertBatchSize*churnInsertArgs))
+		keys := make([]byte, insertBatchSize*8)
+		insertIDs := make([]int64, insertBatchSize)
 		for ctx.Err() == nil && stopCtx.Err() == nil {
-			op := churnWriteOperation(rng.IntN(305))
+			op := churnWriteOperation(rng.IntN(operationWeight), insertBatchSize)
 			if op == churnInsert {
-				id := int64((start+rng.Uint64N(end-start))<<1 | 1)
-				args = appendChurnInsertArgs(args[:0], key, id, payloads[rng.IntN(len(payloads))])
+				args = args[:0]
+				fillChurnInsertIDs(rng, insertIDs, start, end, insertKeyMode)
+				for i, id := range insertIDs {
+					args = appendChurnInsertArgs(args, keys[i*8:(i+1)*8], id, payloads[rng.IntN(len(payloads))])
+				}
 				n, err := session.exec(ctx, insert, args)
 				if churnMySQLErrorNumber(err) == 1062 {
 					// A random key can collide with a prior write or an ambiguous retry.
@@ -306,6 +332,21 @@ func writeChurnRows(stopCtx context.Context, db *sql.DB, workers int, payloads [
 	return err
 }
 
+// fillChurnInsertIDs keeps write keys odd and within the worker's logical slot
+// range. Adjacent batches use a fresh random starting slot on every INSERT.
+func fillChurnInsertIDs(rng *rand.Rand, ids []int64, start, end uint64, mode string) {
+	if mode == churnInsertKeysAdjacent {
+		first := start + rng.Uint64N(end-start-uint64(len(ids))+1)
+		for i := range ids {
+			ids[i] = int64((first+uint64(i))<<1 | 1)
+		}
+		return
+	}
+	for i := range ids {
+		ids[i] = int64((start+rng.Uint64N(end-start))<<1 | 1)
+	}
+}
+
 type churnOperation int
 
 const (
@@ -315,14 +356,15 @@ const (
 	churnUpdateHiddenAndEvents
 )
 
-func churnWriteOperation(draw int) churnOperation {
-	// 260 inserts, 19 deletes averaging 13 rows, and 13 of each point update.
+func churnWriteOperation(draw, insertBatchSize int) churnOperation {
+	// Scale non-insert statement weights by the INSERT batch size to preserve
+	// the row mix: 260 inserts, 247 deletes, and 13 of each point update.
 	switch {
 	case draw < 260:
 		return churnInsert
-	case draw < 279:
+	case draw < 260+19*insertBatchSize:
 		return churnDelete
-	case draw < 292:
+	case draw < 260+32*insertBatchSize:
 		return churnUpdateEventOnly
 	default:
 		return churnUpdateHiddenAndEvents

@@ -212,22 +212,60 @@ go build -mod=readonly -o ./bin/workload .
 ./bin/workload -workload-type wide_row_churn -action write \
     -database-host 127.0.0.1 -database-port 4000 -database-db-name node_bench \
     -thread 256
+
+# Use multi-row INSERTs to reduce the number of insert transactions.
+./bin/workload -workload-type wide_row_churn -action write \
+    -database-host 127.0.0.1 -database-port 4000 -database-db-name node_bench \
+    -thread 256 -write-insert-batch-size 16
+
+# Place each batch randomly, with adjacent keys inside the batch.
+./bin/workload -workload-type wide_row_churn -action write \
+    -database-host 127.0.0.1 -database-port 4000 -database-db-name node_bench \
+    -thread 256 -write-insert-batch-size 16 -write-insert-key-mode adjacent
 ```
 
-- Create `node_bench` before starting. Prepare uses `-thread` concurrent loaders
-  and inserts exactly `-total-row-count` rows into an empty table, including the
-  final partial batch. Re-run with the same count and `-skip-create-table` to fill
+- Create `node_bench` before starting. By default, prepare uses `-thread`
+  concurrent loaders and inserts exactly `-total-row-count` rows into an empty
+  table, including the final partial batch. Re-run with the same count and
+  `-skip-create-table` to fill
   in missing seed rows after interruption. The example seed size is for a smoke
   test. Increase it for longer runs and larger TiKV keyspaces.
+- Prepare starts at logical row ordinal zero by default. To skip a known range
+  of already attempted rows or append a disjoint range, pass
+  `-prepare-start-row N -skip-create-table`. It processes `[N, total-row-count)`;
+  `-total-row-count` is still the exclusive end, not the number of additional
+  rows. For example, `-prepare-start-row 1000000 -total-row-count 2000000`
+  processes one million ordinals. Existing rows are kept, and their no-op
+  updates do not increase `insertedRows`. `preparedRows` counts all successfully
+  processed input rows, including duplicates.
+- `-prepare-start-row` is an explicit offset, not an automatic checkpoint.
+  Lower ordinals are not checked or filled. If an interrupted run left holes
+  below the offset, re-run from zero to fill those holes. Do not infer the
+  offset from `MAX(__node_id)` or an estimated table row count: prepare
+  permutes logical ordinals across the full primary-key range.
 - `-pre-split-regions` optionally pre-splits and scatters both the record and
   unique-index ranges before loading. Use `SHOW TABLE node_2425 REGIONS` to inspect
   the distribution. Both prepare and write spread inserts over the nonnegative
   BIGINT range. [TiDB Region splitting](https://docs.pingcap.com/tidb/stable/sql-statement-split-region/)
 - Write uses one autocommit statement per operation and runs until interrupted.
-  The statement weights are 260 single-row inserts, 19 primary-key `IN` deletes,
+  `-write-insert-batch-size` controls rows per INSERT and defaults to 1; it only
+  applies to write mode. `-batch-size` controls prepare mode inserts.
+  With single-row inserts, the statement weights are 260 inserts, 19 primary-key `IN` deletes,
   13 point updates of `events`, and 13 point updates of `hidden` and `events`.
   Delete batches average 13 rows and can reach 100. At 20,000 inserted rows per
   second, the mix targets roughly 19,000 deletes and 2,000 updates per second.
+  With larger INSERT batches, the non-insert statement weights scale with the
+  insert batch size to preserve these row ratios. Updates remain single-row and
+  the delete batch distribution is unchanged.
+- `-write-insert-key-mode random` is the default: each inserted key is chosen
+  independently across the worker's range. `adjacent` chooses a fresh random
+  starting position for each batch and fills it with neighboring odd primary
+  keys, keeping all keys inside the worker's range and separate from even
+  prepare keys. This also groups unique-index keys because they encode the
+  primary key. Batches stay distributed across the table; they do not append
+  only at the end. Adjacent batches aim to involve fewer Regions per transaction,
+  but may cross Region boundaries and do not guarantee higher throughput.
+  Switching modes does not require preparing the table again.
 - Each worker samples live primary keys with bounded range reads, then uses those
   keys for deletes and updates. A seeded table keeps the hit rate high, including
   when restarting write. Worker memory for sampling is independent of table size.
