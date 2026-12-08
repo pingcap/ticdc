@@ -150,17 +150,19 @@ func TestReporterRecords(t *testing.T) {
 
 func TestReporterUploadFailuresAndExists(t *testing.T) {
 	for _, tc := range []struct {
-		name          string
-		failures      int
-		headFailures  int
-		fileExists    bool
-		putPersisted  bool
-		persistOnPutN int
-		cancelUpload  bool
+		name              string
+		failures          int
+		failureStatusCode int
+		headFailures      int
+		fileExists        bool
+		putPersisted      bool
+		persistOnPutN     int
+		cancelUpload      bool
 	}{
 		{name: "transient failure", failures: 1},
 		{name: "last attempt succeeds", failures: 2},
 		{name: "retry exhausted", failures: 3},
+		{name: "permanent forbidden error fails without retry", failures: 3, failureStatusCode: http.StatusForbidden},
 		{name: "last attempt persisted before transient error", failures: 3, persistOnPutN: 3},
 		{name: "file already exists", fileExists: true},
 		{name: "head failure before pre-existing file", headFailures: 1, fileExists: true},
@@ -209,7 +211,11 @@ func TestReporterUploadFailuresAndExists(t *testing.T) {
 						persistedOnPut = true
 					}
 					if len(paths) <= tc.failures {
-						w.WriteHeader(http.StatusBadRequest)
+						statusCode := tc.failureStatusCode
+						if statusCode == 0 {
+							statusCode = http.StatusBadRequest
+						}
+						w.WriteHeader(statusCode)
 						_, _ = io.WriteString(w, "<Error><Code>InvalidRequest</Code><Message>injected upload failure</Message></Error>")
 						return
 					}
@@ -249,6 +255,10 @@ func TestReporterUploadFailuresAndExists(t *testing.T) {
 			case tc.cancelUpload:
 				require.ErrorIs(t, err, context.Canceled)
 				require.Len(t, gotPaths, 1, "cancellation must stop further uploads")
+				require.True(t, reporter.HasUncertainUpload())
+			case tc.failureStatusCode != 0:
+				require.Error(t, err)
+				require.Len(t, gotPaths, 1, "permanent HTTP error must fail fast without retrying")
 				require.True(t, reporter.HasUncertainUpload())
 			case tc.failures == 3:
 				require.ErrorContains(t, err, "injected upload failure")

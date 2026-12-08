@@ -168,6 +168,10 @@ type ServerConfig struct {
 	Debug      *DebugConfig         `toml:"debug" json:"debug"`
 	ClusterID  string               `toml:"cluster-id" json:"cluster-id"`
 
+	// Metering intentionally reuses github.com/pingcap/metering_sdk/config.MeteringConfig
+	// so the [metering] TOML schema stays aligned with PD (see pd/server/config/config.go).
+	// Treat any metering_sdk upgrade as configuration compatibility-sensitive and audit
+	// MaskedForDisplay whenever new provider credential fields are added.
 	Metering *config.MeteringConfig `toml:"metering" json:"metering,omitempty"`
 
 	// Deprecated: we don't use this field anymore.
@@ -205,15 +209,50 @@ func (c *ServerConfig) String() string {
 }
 
 // MaskedForDisplay returns a copy suitable for logs and API responses.
-// It masks the KMS credentials and drops the metering destination, which
-// carries its own storage credentials.
+// It masks sensitive credentials inside KMS and Metering configurations while
+// retaining non-secret fields for troubleshooting.
 // It does not modify the active server configuration.
 func (c *ServerConfig) MaskedForDisplay() *ServerConfig {
 	if c == nil {
 		return nil
 	}
 	masked := *c
-	masked.Metering = nil
+	if c.Metering != nil {
+		m := *c.Metering
+		m.Endpoint = util.MaskSensitiveDataInURIForError(m.Endpoint)
+		if c.Metering.AWS != nil {
+			aws := *c.Metering.AWS
+			aws.AccessKey = maskConfiguredSecret(aws.AccessKey)
+			aws.SecretAccessKey = maskConfiguredSecret(aws.SecretAccessKey)
+			aws.SessionToken = maskConfiguredSecret(aws.SessionToken)
+			m.AWS = &aws
+		}
+		if c.Metering.OSS != nil {
+			oss := *c.Metering.OSS
+			oss.AccessKey = maskConfiguredSecret(oss.AccessKey)
+			oss.SecretAccessKey = maskConfiguredSecret(oss.SecretAccessKey)
+			oss.SessionToken = maskConfiguredSecret(oss.SessionToken)
+			m.OSS = &oss
+		}
+		if c.Metering.COS != nil {
+			cos := *c.Metering.COS
+			cos.AccessKey = maskConfiguredSecret(cos.AccessKey)
+			cos.SecretAccessKey = maskConfiguredSecret(cos.SecretAccessKey)
+			cos.SessionToken = maskConfiguredSecret(cos.SessionToken)
+			m.COS = &cos
+		}
+		if c.Metering.Azure != nil {
+			azure := *c.Metering.Azure
+			azure.AccountKey = maskConfiguredSecret(azure.AccountKey)
+			azure.SASToken = maskConfiguredSecret(azure.SASToken)
+			m.Azure = &azure
+		}
+		if c.Metering.LocalFS != nil {
+			localFS := *c.Metering.LocalFS
+			m.LocalFS = &localFS
+		}
+		masked.Metering = &m
+	}
 	if c.Encryption != nil {
 		encryption := *c.Encryption
 		masked.Encryption = &encryption

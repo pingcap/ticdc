@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/BurntSushi/toml"
+	meteringconfig "github.com/pingcap/metering_sdk/config"
 	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/stretchr/testify/require"
 )
@@ -60,9 +61,30 @@ session-token = "test-token"
 	require.Equal(t, cfg, clone)
 	clone.Metering.AWS.SecretAccessKey = "changed"
 	require.Equal(t, "test-secret", cfg.Metering.AWS.SecretAccessKey)
-	for _, secret := range []string{"test-access", "test-secret", "test-token"} {
-		require.NotContains(t, cfg.String(), secret)
+	cfg.Metering.Endpoint = "https://user:endpoint-secret@s3.us-west-2.amazonaws.com?token=url-secret&region=west"
+	cfg.Metering.Azure = &meteringconfig.MeteringAzureConfig{
+		AccountName: "azure-acct",
+		AccountKey:  "azure-key-secret",
+		SASToken:    "azure-sas-secret",
 	}
+	logged := cfg.String()
+	for _, secret := range []string{
+		"test-access", "test-secret", "test-token",
+		"endpoint-secret", "url-secret", "azure-key-secret", "azure-sas-secret",
+	} {
+		require.NotContains(t, logged, secret)
+	}
+	for _, visible := range []string{
+		`"type":"s3"`, `"region":"us-west-2"`, `"bucket":"metering-bucket"`, `"shared-pool-id":"pool1"`,
+		`"access-key":"xxxxx"`, `"secret-access-key":"xxxxx"`, `"session-token":"xxxxx"`,
+		`"account-name":"azure-acct"`, `"account-key":"xxxxx"`, `"sas-token":"xxxxx"`,
+		`token=xxxxx`, `region=west`,
+	} {
+		require.Contains(t, logged, visible)
+	}
+	require.Equal(t, "test-secret", cfg.Metering.AWS.SecretAccessKey)
+	cfg.Metering.Endpoint = ""
+	cfg.Metering.Azure = nil
 	cfg.Metering.SharedPoolID = "../pool"
 	require.Error(t, cfg.ValidateAndAdjust())
 	cfg.Metering.SharedPoolID = "pool1"

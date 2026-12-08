@@ -20,17 +20,24 @@ import (
 	"testing"
 	"time"
 
+	meteringconfig "github.com/pingcap/metering_sdk/config"
 	"github.com/pingcap/ticdc/downstreamadapter/dispatcher"
 	"github.com/pingcap/ticdc/downstreamadapter/dispatchermanager"
 	"github.com/pingcap/ticdc/downstreamadapter/eventcollector"
 	"github.com/pingcap/ticdc/heartbeatpb"
 	"github.com/pingcap/ticdc/pkg/common"
 	appcontext "github.com/pingcap/ticdc/pkg/common/context"
+	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/config"
 	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/messaging"
 	"github.com/pingcap/ticdc/pkg/node"
 	"github.com/pingcap/ticdc/pkg/pdutil"
+	"github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
+	"github.com/pingcap/tidb/pkg/types"
+	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/stretchr/testify/require"
 )
 
@@ -1377,9 +1384,15 @@ func TestHandleBootstrapRequestAssignsPerOrchestratorDmEpoch(t *testing.T) {
 	bootstrapAndCheckDmEpoch(orch2, "cf-3", 1)
 }
 
-func TestHandleCloseRequestCarriesFinalDmEpoch(t *testing.T) {
+func TestHandleCloseRequestCarriesFinalDmEpochAndMeteringBytes(t *testing.T) {
+	original := config.GetGlobalServerConfig()
+	t.Cleanup(func() { config.StoreGlobalServerConfig(original) })
+	cfg := config.GetDefaultServerConfig()
+	cfg.Metering = &meteringconfig.MeteringConfig{Type: "s3"}
+	config.StoreGlobalServerConfig(cfg)
+
 	mc := messaging.NewMockMessageCenter()
-	setupBootstrapTestServices(t, mc, false)
+	setupBootstrapTestServices(t, mc, true)
 
 	cfID := common.NewChangeFeedIDWithName("cf-close", "default")
 	configBytes, err := json.Marshal(newBootstrapResponseTestChangefeedConfig(cfID))
@@ -1388,10 +1401,11 @@ func TestHandleCloseRequestCarriesFinalDmEpoch(t *testing.T) {
 	orch := newTestDispatcherOrchestrator()
 	orch.mc = mc
 	require.NoError(t, orch.handleBootstrapRequest(node.ID("maintainer"), &heartbeatpb.MaintainerBootstrapRequest{
-		ChangefeedID:    cfID.ToPB(),
-		Config:          configBytes,
-		StartTs:         100,
-		MaintainerEpoch: 1,
+		ChangefeedID:                  cfID.ToPB(),
+		Config:                        configBytes,
+		TableTriggerEventDispatcherId: common.NewDispatcherID().ToPB(),
+		StartTs:                       100,
+		MaintainerEpoch:               1,
 	}))
 	bootMsg := requireMessage(t, mc.GetMessageChannel(), "bootstrap response was not sent")
 	bootResp := bootMsg.Message[0].(*heartbeatpb.MaintainerBootstrapResponse)
@@ -1399,6 +1413,34 @@ func TestHandleCloseRequestCarriesFinalDmEpoch(t *testing.T) {
 	manager := orch.dispatcherManagers[cfID]
 	require.NotNil(t, manager)
 	cleanupDispatcherManager(t, manager)
+
+	tableInfo := common.WrapTableInfo("test", &model.TableInfo{
+		ID:   100,
+		Name: ast.NewCIStr("t"),
+		Columns: []*model.ColumnInfo{{
+			ID:        1,
+			Name:      ast.NewCIStr("id"),
+			FieldType: *types.NewFieldType(mysql.TypeLong),
+			State:     model.StatePublic,
+		}},
+		State: model.StatePublic,
+	})
+	chk := chunk.NewChunkWithCapacity(tableInfo.GetFieldSlice(), 1)
+	chk.AppendInt64(0, 1)
+	tableTrigger := manager.GetTableTriggerEventDispatcher()
+	require.NotNil(t, tableTrigger)
+	ok := tableTrigger.AddDMLEventsToSink([]*commonEvent.DMLEvent{{
+		DispatcherID: tableTrigger.GetId(),
+		TableInfo:    tableInfo,
+		Rows:         chk,
+		RowTypes:     []common.RowType{common.RowTypeInsert},
+		Length:       1,
+		CommitTs:     101,
+	}}, func() {})
+	require.True(t, ok)
+	require.Eventually(t, func() bool {
+		return manager.GetMeteringBytes() == 4
+	}, time.Second, 10*time.Millisecond)
 
 	var closeResp *heartbeatpb.MaintainerCloseResponse
 	require.Eventually(t, func() bool {
@@ -1418,7 +1460,7 @@ func TestHandleCloseRequestCarriesFinalDmEpoch(t *testing.T) {
 	}, time.Second, 10*time.Millisecond)
 
 	require.Equal(t, uint64(1), closeResp.DmEpoch)
-	require.Zero(t, closeResp.MeteringBytes)
+	require.Equal(t, uint64(4), closeResp.MeteringBytes)
 	require.NotContains(t, orch.dispatcherManagers, cfID)
 }
 

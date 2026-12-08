@@ -17,6 +17,7 @@ package dispatchermanager
 import (
 	"testing"
 
+	"github.com/pingcap/ticdc/heartbeatpb"
 	"github.com/pingcap/ticdc/pkg/node"
 	"github.com/stretchr/testify/require"
 )
@@ -83,4 +84,27 @@ func TestDispatcherManagerStopWritePathFlushesUnsentMetering(t *testing.T) {
 	dm2.stopWritePath(false)
 	dm2.heartbeatRequestQueue.Close()
 	require.Nil(t, dm2.heartbeatRequestQueue.Dequeue(t.Context()))
+}
+
+func TestDispatcherManagerAttachMetering(t *testing.T) {
+	t.Parallel()
+
+	dm := createTestManager(t)
+	dm.metering.Add(90)
+
+	statusMsg := &heartbeatpb.HeartBeatRequest{ChangefeedID: dm.changefeedID.ToPB()}
+	dm.attachMetering(statusMsg)
+	require.Equal(t, uint64(1), statusMsg.DmEpoch)
+	require.Equal(t, uint64(90), statusMsg.MeteringBytes)
+	require.False(t, dm.metering.HasUnsent())
+
+	dm.metering.Add(30)
+	errMsg := &heartbeatpb.HeartBeatRequest{
+		ChangefeedID: dm.changefeedID.ToPB(),
+		Err:          &heartbeatpb.RunningError{Message: "boom"},
+	}
+	dm.attachMetering(errMsg)
+	require.Equal(t, uint64(1), errMsg.DmEpoch)
+	require.Equal(t, uint64(120), errMsg.MeteringBytes)
+	require.False(t, dm.metering.HasUnsent())
 }

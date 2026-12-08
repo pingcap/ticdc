@@ -19,6 +19,7 @@ package metering
 import (
 	"context"
 	"io"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
@@ -206,6 +207,9 @@ func (r *Reporter) write(ctx context.Context, data *common.MeteringData) (err er
 			return nil
 		}
 		if !errors.Is(err, writer.ErrFileExists) {
+			if ctx.Err() != nil || isPermanentUploadError(err) {
+				break
+			}
 			continue
 		}
 		if r.tracker.lastUploadPath != "" {
@@ -216,6 +220,23 @@ func (r *Reporter) write(ctx context.Context, data *common.MeteringData) (err er
 		break
 	}
 	return errors.WrapError(errors.ErrExternalStorageAPI, util.MaskSensitiveDataInURLError(err))
+}
+
+type httpStatusCoder interface {
+	HTTPStatusCode() int
+}
+
+func isPermanentUploadError(err error) bool {
+	var coder httpStatusCoder
+	if !errors.As(err, &coder) {
+		return false
+	}
+	switch coder.HTTPStatusCode() {
+	case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound:
+		return true
+	default:
+		return false
+	}
 }
 
 // Close releases the SDK writer after an in-flight Report finishes. It is idempotent.

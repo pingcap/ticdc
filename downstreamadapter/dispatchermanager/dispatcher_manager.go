@@ -749,6 +749,7 @@ func (e *DispatcherManager) collectErrors(ctx context.Context) {
 					Code:    string(errors.ErrorCode(err)),
 					Message: err.Error(),
 				}
+				e.attachMetering(&message)
 				e.heartbeatRequestQueue.Enqueue(&HeartBeatRequestWithTargetID{TargetID: e.GetMaintainerID(), Request: &message})
 
 				// resend message until the event dispatcher manager is closed
@@ -921,6 +922,7 @@ func (e *DispatcherManager) collectComponentStatusWhenChanged(ctx context.Contex
 			message.Statuses = statusMessage
 			message.Watermark = newWatermark
 			message.RedoWatermark = newRedoWatermark
+			e.attachMetering(&message)
 			e.heartbeatRequestQueue.Enqueue(&HeartBeatRequestWithTargetID{TargetID: e.GetMaintainerID(), Request: &message})
 		}
 	}
@@ -1012,12 +1014,16 @@ func (e *DispatcherManager) aggregateDispatcherHeartbeats(needCompleteStatus boo
 	e.metricCheckpointTsLag.Set(float64(oracle.GetPhysical(pdTime)-phyCheckpointTs) / 1e3)
 	e.metricResolvedTsLag.Set(float64(oracle.GetPhysical(pdTime)-phyResolvedTs) / 1e3)
 
+	e.attachMetering(&message)
+
+	return &message
+}
+
+func (e *DispatcherManager) attachMetering(message *heartbeatpb.HeartBeatRequest) {
 	message.DmEpoch = e.dmEpoch
 	bytes := e.metering.TotalBytes()
 	message.MeteringBytes = bytes
 	e.metering.MarkSent(bytes)
-
-	return &message
 }
 
 // GetDmEpoch returns the monotonically assigned generation identifier of this
@@ -1175,16 +1181,14 @@ func (e *DispatcherManager) stopWritePath(cancelFirst bool) {
 		zap.Stringer("changefeedID", e.changefeedID))
 
 	if !cancelFirst && e.heartbeatRequestQueue != nil && e.metering.HasUnsent() {
-		bytes := e.metering.TotalBytes()
+		req := &heartbeatpb.HeartBeatRequest{
+			ChangefeedID: e.changefeedID.ToPB(),
+		}
+		e.attachMetering(req)
 		e.heartbeatRequestQueue.Enqueue(&HeartBeatRequestWithTargetID{
 			TargetID: e.GetMaintainerID(),
-			Request: &heartbeatpb.HeartBeatRequest{
-				ChangefeedID:  e.changefeedID.ToPB(),
-				DmEpoch:       e.dmEpoch,
-				MeteringBytes: bytes,
-			},
+			Request:  req,
 		})
-		e.metering.MarkSent(bytes)
 	}
 
 	if heartbeatCollector, ok := appcontext.TryGetService[*HeartBeatCollector](appcontext.HeartbeatCollector); ok {
