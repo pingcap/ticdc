@@ -24,6 +24,7 @@ import (
 	"github.com/golang/mock/gomock"
 	"github.com/pingcap/ticdc/downstreamadapter/sink/columnselector"
 	"github.com/pingcap/ticdc/downstreamadapter/sink/eventrouter"
+	"github.com/pingcap/ticdc/downstreamadapter/sink/helper"
 	"github.com/pingcap/ticdc/downstreamadapter/sink/statistics"
 	"github.com/pingcap/ticdc/downstreamadapter/sink/topicmanager"
 	"github.com/pingcap/ticdc/heartbeatpb"
@@ -34,6 +35,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/sink/codec"
 	codecCommon "github.com/pingcap/ticdc/pkg/sink/codec/common"
 	"github.com/pingcap/ticdc/pkg/sink/kafka"
+	"github.com/pingcap/ticdc/pkg/util"
 	"github.com/pingcap/ticdc/pkg/writelease"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/stretchr/testify/require"
@@ -298,6 +300,7 @@ func TestKafkaSinkConstructionAndCleanup(t *testing.T) {
 			changefeedID,
 			statistics.New(changefeedID, common.DefaultKeyspaceID),
 			config.ProtocolOpen,
+			helper.PartitionAll,
 			components{factory: factory, adminClient: adminClient, topicManager: topicManager},
 		)
 
@@ -328,6 +331,7 @@ func TestKafkaSinkConstructionAndCleanup(t *testing.T) {
 			changefeedID,
 			statistics.New(changefeedID, common.DefaultKeyspaceID),
 			config.ProtocolOpen,
+			helper.PartitionAll,
 			components{factory: factory, adminClient: adminClient, topicManager: topicManager},
 		)
 
@@ -361,6 +365,7 @@ func TestKafkaSinkConstructionAndCleanup(t *testing.T) {
 			changefeedID,
 			statistics.New(changefeedID, common.DefaultKeyspaceID),
 			config.ProtocolOpen,
+			helper.PartitionAll,
 			components{factory: factory, adminClient: adminClient, topicManager: topicManager},
 		)
 
@@ -505,6 +510,21 @@ func TestKafkaSinkDDL(t *testing.T) {
 			t, t.Context(), config.ProtocolCanalJSON, &config.SinkConfig{})
 		topicManager.EXPECT().GetPartitionNum(gomock.Any(), kafkaSinkTestTopic).Return(int32(4), nil)
 		syncProducer.EXPECT().SendMessage(gomock.Any(), kafkaSinkTestTopic, int32(0), gomock.Any()).
+			DoAndReturn(func(_ context.Context, _ string, _ int32, message *codecCommon.Message) error {
+				require.NotEmpty(t, message.Value)
+				return nil
+			})
+
+		require.NoError(t, kafkaSink.sendDDLEvent(ddlEvent))
+	})
+
+	t.Run("canal-json all partitions", func(t *testing.T) {
+		kafkaSink, topicManager, _, syncProducer := newKafkaSinkForTest(
+			t, t.Context(), config.ProtocolCanalJSON, &config.SinkConfig{
+				DDLDispatchRule: util.AddressOf(config.DDLDispatchRulePartitionAll),
+			})
+		topicManager.EXPECT().GetPartitionNum(gomock.Any(), kafkaSinkTestTopic).Return(int32(4), nil)
+		syncProducer.EXPECT().SendMessages(gomock.Any(), kafkaSinkTestTopic, int32(4), gomock.Any()).
 			DoAndReturn(func(_ context.Context, _ string, _ int32, message *codecCommon.Message) error {
 				require.NotEmpty(t, message.Value)
 				return nil
@@ -672,7 +692,8 @@ func newKafkaSinkForTest(
 	factory.EXPECT().MetricsCollector(nil).Return(noopMetricsCollector{})
 	factory.EXPECT().Close().AnyTimes()
 
-	kafkaSink, err := newWithComponents(ctx, changefeedID, statistics.New(changefeedID, common.DefaultKeyspaceID), protocol, components{
+	partitionRule := helper.GetDDLDispatchRule(protocol, util.GetOrZero(sinkConfig.DDLDispatchRule))
+	kafkaSink, err := newWithComponents(ctx, changefeedID, statistics.New(changefeedID, common.DefaultKeyspaceID), protocol, partitionRule, components{
 		encoderGroup:   encoderGroup,
 		encoder:        encoder,
 		columnSelector: columnSelector,

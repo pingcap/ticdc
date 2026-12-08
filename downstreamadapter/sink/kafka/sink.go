@@ -160,7 +160,8 @@ func New(
 		stats.Close()
 		return nil, err
 	}
-	return newWithComponents(ctx, changefeedID, stats, protocol, comp)
+	partitionRule := helper.GetDDLDispatchRule(protocol, util.GetOrZero(sinkConfig.DDLDispatchRule))
+	return newWithComponents(ctx, changefeedID, stats, protocol, partitionRule, comp)
 }
 
 func newWithComponents(
@@ -168,6 +169,7 @@ func newWithComponents(
 	changefeedID common.ChangeFeedID,
 	stats *statistics.Statistics,
 	protocol config.Protocol,
+	partitionRule helper.DDLDispatchRule,
 	comp components,
 ) (*sink, error) {
 	var (
@@ -204,7 +206,7 @@ func newWithComponents(
 		ddlProducer:      syncProducer,
 		metricsCollector: comp.factory.MetricsCollector(comp.adminClient),
 
-		partitionRule: helper.GetDDLDispatchRule(protocol),
+		partitionRule: partitionRule,
 		protocol:      protocol,
 		comp:          comp,
 		statistics:    stats,

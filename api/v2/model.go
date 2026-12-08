@@ -611,6 +611,7 @@ func (c *ReplicaConfig) toInternalReplicaConfigWithOriginConfig(
 		res.Sink = &config.SinkConfig{
 			DispatchRules:                    dispatchRules,
 			Protocol:                         c.Sink.Protocol,
+			DDLDispatchRule:                  c.Sink.DDLDispatchRule,
 			CSVConfig:                        csvConfig,
 			ColumnSelectors:                  columnSelectors,
 			SchemaRegistry:                   c.Sink.SchemaRegistry,
@@ -1015,6 +1016,7 @@ func ToAPIReplicaConfig(c *config.ReplicaConfig) *ReplicaConfig {
 		}
 		res.Sink = &SinkConfig{
 			Protocol:                         cloned.Sink.Protocol,
+			DDLDispatchRule:                  cloned.Sink.DDLDispatchRule,
 			SchemaRegistry:                   cloned.Sink.SchemaRegistry,
 			DispatchRules:                    dispatchRules,
 			CSVConfig:                        csvConfig,
@@ -1280,6 +1282,7 @@ type Table struct {
 // Nil dispatchers preserve stored routes on update; an empty list clears them.
 type SinkConfig struct {
 	Protocol                 *string               `json:"protocol,omitempty" toml:"protocol,omitempty"`
+	DDLDispatchRule          *string               `json:"ddl_dispatch_rule,omitempty" toml:"ddl-dispatch-rule,omitempty"`
 	SchemaRegistry           *string               `json:"schema_registry,omitempty" toml:"schema-registry,omitempty"`
 	CSVConfig                *CSVConfig            `json:"csv,omitempty" toml:"csv,omitempty"`
 	DispatchRules            []*DispatchRule       `json:"dispatchers,omitzero" toml:"dispatchers,omitempty"`

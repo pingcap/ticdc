@@ -450,6 +450,26 @@ func TestReplicaConfigConversionMySQLAsyncDDLTimeout(t *testing.T) {
 	require.Equal(t, apiCfg.Sink.MySQLConfig.TxnOrderTables, apiCfgBack.Sink.MySQLConfig.TxnOrderTables)
 }
 
+func TestReplicaConfigDDLDispatchRuleConversion(t *testing.T) {
+	t.Parallel()
+
+	rule := "partition-all"
+	apiCfg := &ReplicaConfig{
+		Sink: &SinkConfig{
+			Protocol:        util.AddressOf("canal-json"),
+			DDLDispatchRule: util.AddressOf(rule),
+		},
+	}
+
+	internalCfg := apiCfg.ToInternalReplicaConfig()
+	require.NotNil(t, internalCfg.Sink)
+	require.Equal(t, rule, util.GetOrZero(internalCfg.Sink.DDLDispatchRule))
+
+	apiCfgBack := ToAPIReplicaConfig(internalCfg)
+	require.NotNil(t, apiCfgBack.Sink)
+	require.Equal(t, rule, util.GetOrZero(apiCfgBack.Sink.DDLDispatchRule))
+}
+
 func TestReplicaConfigCodecConfigConversion(t *testing.T) {
 	t.Parallel()
 

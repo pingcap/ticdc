@@ -44,6 +44,12 @@ const (
 	TxnAtomicityKey = "transaction-atomicity"
 	// UseTableIDAsPathKey specifies the key of the use-table-id-as-path in the SinkURI.
 	UseTableIDAsPathKey = "use-table-id-as-path"
+	// DDLDispatchRuleKey specifies the key of the DDL dispatch rule in the SinkURI.
+	DDLDispatchRuleKey = "ddl-dispatch-rule"
+	// DDLDispatchRulePartitionZero sends DDL only to partition 0.
+	DDLDispatchRulePartitionZero = "partition-zero"
+	// DDLDispatchRulePartitionAll broadcasts DDL to all partitions.
+	DDLDispatchRulePartitionAll = "partition-all"
 	// defaultTxnAtomicity is the default atomicity level.
 	defaultTxnAtomicity = noneTxnAtomicity
 	// unknownTxnAtomicity is an invalid atomicity level and will be treated as
@@ -148,6 +154,10 @@ type SinkConfig struct {
 	TxnAtomicity *AtomicityLevel `toml:"transaction-atomicity" json:"transaction-atomicity,omitempty"`
 	// Protocol is NOT available when the downstream is DB.
 	Protocol *string `toml:"protocol" json:"protocol,omitempty"`
+	// DDLDispatchRule controls how DDL events are dispatched for Kafka sinks.
+	// It is only supported for canal and canal-json protocols. When unset, the
+	// protocol-specific default is used.
+	DDLDispatchRule *string `toml:"ddl-dispatch-rule" json:"ddl-dispatch-rule,omitempty"`
 
 	DispatchRules []*DispatchRule `toml:"dispatchers" json:"dispatchers,omitempty"`
 
@@ -826,6 +836,10 @@ func (s *SinkConfig) validateAndAdjust(sinkURI *url.URL) error {
 		return err
 	}
 
+	if err := s.validateDDLDispatchRule(sinkURI); err != nil {
+		return err
+	}
+
 	if err := s.validateTableRoute(); err != nil {
 		return err
 	}
@@ -955,6 +969,37 @@ func (s *SinkConfig) validateTableRoute() error {
 	return nil
 }
 
+// validateDDLDispatchRule validates the DDL dispatch rule against the sink scheme and protocol.
+func (s *SinkConfig) validateDDLDispatchRule(sinkURI *url.URL) error {
+	if s.DDLDispatchRule == nil {
+		return nil
+	}
+
+	rule := util.GetOrZero(s.DDLDispatchRule)
+	if rule != DDLDispatchRulePartitionZero && rule != DDLDispatchRulePartitionAll {
+		return errors.ErrSinkInvalidConfig.GenWithStack(
+			"invalid %s %q, expected %q or %q",
+			DDLDispatchRuleKey, rule, DDLDispatchRulePartitionZero, DDLDispatchRulePartitionAll)
+	}
+
+	if sinkURI == nil || (sinkURI.Scheme != KafkaScheme && sinkURI.Scheme != KafkaSSLScheme) {
+		return errors.ErrSinkInvalidConfig.GenWithStack(
+			"%s is only supported for Kafka sink", DDLDispatchRuleKey)
+	}
+
+	protocol, err := ParseSinkProtocolFromString(util.GetOrZero(s.Protocol))
+	if err != nil {
+		return errors.ErrSinkInvalidConfig.GenWithStack(
+			"%s requires a valid protocol: %s", DDLDispatchRuleKey, err)
+	}
+	if protocol != ProtocolCanal && protocol != ProtocolCanalJSON {
+		return errors.ErrSinkInvalidConfig.GenWithStack(
+			"%s is only supported for canal and canal-json, got %q",
+			DDLDispatchRuleKey, util.GetOrZero(s.Protocol))
+	}
+	return nil
+}
+
 // validateAndAdjustSinkURI validate and adjust `Protocol` and `TxnAtomicity` by sinkURI.
 func (s *SinkConfig) validateAndAdjustSinkURI(sinkURI *url.URL) error {
 	if sinkURI == nil {
@@ -1068,6 +1113,15 @@ func (s *SinkConfig) applyParameterBySinkURI(sinkURI *url.URL) error {
 		s.Protocol = util.AddressOf(protocolFromURI)
 	}
 
+	ddlDispatchRuleFromURI := params.Get(DDLDispatchRuleKey)
+	if ddlDispatchRuleFromURI != "" {
+		if s.DDLDispatchRule != nil && util.GetOrZero(s.DDLDispatchRule) != ddlDispatchRuleFromURI {
+			cfgInSinkURI[DDLDispatchRuleKey] = ddlDispatchRuleFromURI
+			cfgInFile[DDLDispatchRuleKey] = util.GetOrZero(s.DDLDispatchRule)
+		}
+		s.DDLDispatchRule = util.AddressOf(ddlDispatchRuleFromURI)
+	}
+
 	getError := func() error {
 		if len(cfgInSinkURI) != len(cfgInFile) {
 			log.Panic("inconsistent configuration items in sink uri and configuration file",
@@ -1129,8 +1183,17 @@ func (s *SinkConfig) CheckCompatibilityWithSinkURI(
 		return *newVal != *oldVal
 	}
 
+	ddlDispatchRuleChanged := func() bool {
+		newVal, oldVal := s.DDLDispatchRule, oldSinkConfig.DDLDispatchRule
+		if newVal == nil || oldVal == nil {
+			return newVal != oldVal
+		}
+		return *newVal != *oldVal
+	}()
+
 	cfgParamsChanged := s.Protocol != oldSinkConfig.Protocol ||
 		s.TxnAtomicity != oldSinkConfig.TxnAtomicity ||
+		ddlDispatchRuleChanged ||
 		useTableIDAsPathChanged()
 
 	isURIParamsChanged := func(oldCfg SinkConfig) bool {

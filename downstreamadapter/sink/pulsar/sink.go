@@ -174,7 +174,7 @@ func newWithComponent(
 		rowChan:          chann.NewUnlimitedChannelDefault[*commonEvent.MQRowEvent](),
 
 		protocol:      protocol,
-		partitionRule: helper.GetDDLDispatchRule(protocol),
+		partitionRule: helper.GetDDLDispatchRule(protocol, ""),
 		comp:          comp,
 		statistics:    stats,
 		isNormal:      atomic.NewBool(true),
