@@ -55,6 +55,8 @@ type balanceScheduler struct {
 	drainBalanceBlockedUntil time.Time
 	nextBalanceCheck         time.Time
 	trafficBalance           *TrafficBalanceState
+	trafficSources           map[node.ID]trafficSourceState
+	noProgressReasons        uint8
 }
 
 func NewBalanceScheduler(
@@ -83,6 +85,7 @@ func NewBalanceScheduler(
 		mode:                 mode,
 		drainState:           drainState,
 		trafficBalance:       trafficBalance,
+		trafficSources:       make(map[node.ID]trafficSourceState),
 	}
 }
 
@@ -148,26 +151,39 @@ func (s *balanceScheduler) schedulerDefaultGroup(
 	nodes := s.nodeManager.GetAliveNodes()
 	nodes = filterAliveNodesByDrainTarget(nodes, state)
 	if len(nodes) < 2 {
+		clear(s.trafficSources)
+		s.noProgressReasons = 0
 		return 0
 	}
 	group := pkgreplica.DefaultGroupID
 	loads, latest, status := s.spanController.NodeLoadTracker().Snapshot(nodes, now)
 	if status == heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE {
+		clear(s.trafficSources)
+		s.noProgressReasons = 0
 		return 0
 	}
-	moveSize := pkgScheduler.CheckBalanceStatus(s.spanController.GetTaskSizePerNodeByGroup(group), nodes)
+	nodeTaskSizes := s.spanController.GetTaskSizePerNodeByGroup(group)
+	moveSize := pkgScheduler.CheckBalanceStatus(nodeTaskSizes, nodes)
 	var loadView *resourceLoadView
-	overloaded := false
+	trafficReady := false
 	if status == heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE {
 		loadView = newResourceLoadView(loads, latest, nodes)
-		for id := range nodes {
-			if loadView.sinkOverloaded(id) {
-				overloaded = true
-				break
+		s.trafficBalance.observe(loadView)
+		trafficReady = s.updateTrafficSources(loadView, now)
+		if trafficReady {
+			trafficReady = false
+			for id, source := range s.trafficSources {
+				if nodeTaskSizes[id] > 0 && s.trafficSourceReady(source, now) {
+					trafficReady = true
+					break
+				}
 			}
 		}
+	} else {
+		clear(s.trafficSources)
+		s.noProgressReasons = 0
 	}
-	if moveSize <= 0 && !overloaded {
+	if moveSize <= 0 && !trafficReady {
 		// The common balanced or idle case must not scan every dispatcher.
 		return 0
 	}
@@ -201,68 +217,10 @@ func (s *balanceScheduler) schedulerDefaultGroup(
 			return moved
 		}
 	}
-	if overloaded && s.balanceTraffic(nodes, replicas, loadView, now) {
-		return 1
+	if trafficReady {
+		return s.balanceTraffic(maxSize, nodes, replicas, loadView, now)
 	}
 	return 0
-}
-
-func (s *balanceScheduler) balanceTraffic(
-	nodes map[node.ID]*node.Info,
-	replicas []*replica.SpanReplication,
-	loads *resourceLoadView,
-	now time.Time,
-) bool {
-	const minAbsoluteReduction = 1 << 20 // 1 MiB/s of projected gap reduction.
-	minGapReductions := [...]float64{0.2, 0.1, 0.01, 0}
-	var candidates [len(minGapReductions)]struct {
-		replica *replica.SpanReplication
-		target  node.ID
-		count   int
-	}
-	// Keep one random pair per tier in a single scan, so relaxing the benefit
-	// threshold does not rescan dispatchers or bypass resource constraints.
-	for _, r := range replicas {
-		source := r.GetNodeID()
-		if _, alive := nodes[source]; !alive || !r.IsWorking() || !loads.sinkOverloaded(source) {
-			continue
-		}
-		rate := r.TrafficRate(now)
-		if rate <= 1 {
-			continue
-		}
-		for id := range nodes {
-			if id == source || !loads.sinkUnderloaded(id) {
-				continue
-			}
-			improvement, reduction := loads.trafficMoveImprovement(source, id, rate)
-			for i, minimum := range minGapReductions {
-				if improvement < minimum {
-					continue
-				}
-				if minimum == 0 && reduction < minAbsoluteReduction {
-					continue
-				}
-				candidate := &candidates[i]
-				candidate.count++
-				if s.random.Intn(candidate.count) == 0 {
-					candidate.replica, candidate.target = r, id
-				}
-				break // Assign each pair to its strictest matching tier.
-			}
-		}
-	}
-	for _, candidate := range candidates {
-		if candidate.count > 0 {
-			op := s.operatorController.NewMoveOperator(candidate.replica, candidate.replica.GetNodeID(), candidate.target)
-			if !s.operatorController.AddOperator(op) {
-				return false
-			}
-			s.trafficBalance.pending = op
-			return true
-		}
-	}
-	return false
 }
 
 func (s *balanceScheduler) doSplit(results pkgReplica.GroupCheckResult) int {

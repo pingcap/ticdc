@@ -90,7 +90,7 @@ func TestResourceLoadTrafficMoveImprovement(t *testing.T) {
 		rate        float64
 		improvement float64
 	}{
-		{0, 0}, {0.5, 0.01}, {2, 0.04}, {5, 0.1}, {10, 0.2}, {40, 0.8}, {89, 0.22}, {90, 0},
+		{0, 0}, {0.5, 0.01}, {2, 0.04}, {5, 0.1}, {10, 0.2}, {40, 0.8}, {50, 1}, {51, 0}, {89, 0}, {90, 0},
 	} {
 		improvement, reduction := v.trafficMoveImprovement("source", "target", tc.rate)
 		require.InDelta(t, tc.improvement, improvement, 1e-12, "dispatcher rate: %g", tc.rate)

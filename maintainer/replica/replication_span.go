@@ -61,12 +61,18 @@ type spanTraffic struct {
 // TrafficRate preserves complete traffic samples across status-only updates.
 // Zero means no recent sample; one is the dispatcher's idle sentinel.
 func (r *SpanReplication) TrafficRate(now time.Time) float64 {
+	rate, _ := r.TrafficSample(now)
+	return rate
+}
+
+// TrafficSample returns the rate and receipt time of the same complete sample.
+func (r *SpanReplication) TrafficSample(now time.Time) (float64, time.Time) {
 	r.nodeIDMutex.Lock()
 	defer r.nodeIDMutex.Unlock()
 	if now.Sub(r.traffic.updatedAt) > DispatcherTrafficStaleThreshold {
-		return 0
+		return 0, r.traffic.updatedAt
 	}
-	return r.traffic.bytesPerSecond
+	return r.traffic.bytesPerSecond, r.traffic.updatedAt
 }
 
 func NewSpanReplication(cfID common.ChangeFeedID,

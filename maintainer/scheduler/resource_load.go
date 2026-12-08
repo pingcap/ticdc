@@ -23,8 +23,9 @@ import (
 )
 
 const (
-	resourceOverloadRatio  = 1.2
-	resourceRateNoiseFloor = 1 // bytes/s
+	resourceOverloadRatio    = 1.2
+	resourceBalanceExitRatio = 1.05
+	resourceRateNoiseFloor   = 1 // bytes/s
 )
 
 // resourceLoadView owns this round's projections. Moving a dispatcher relocates
@@ -66,6 +67,12 @@ func (v *resourceLoadView) canMove(source, target node.ID, sinkRate float64) boo
 	// Membership can change before replicas on a departed source are removed.
 	// Reject missing endpoints before operator admission and projection.
 	if sourceLoad == nil || targetLoad == nil || sourceLatest == nil || targetLatest == nil {
+		return false
+	}
+	// Keep an indivisible dominant dispatcher stable. Moving the remaining work
+	// can relieve this node without transferring its main bottleneck. Use both
+	// views so a short flush spike cannot make a dominant table look small.
+	if sinkRate > min(sourceLoad[resource.Sink], sourceLatest[resource.Sink])/2 {
 		return false
 	}
 	if sinkRate > 0 && !improvesNodeLoad(sourceLoad[resource.Sink], targetLoad[resource.Sink], sinkRate) {

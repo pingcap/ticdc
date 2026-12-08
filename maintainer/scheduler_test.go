@@ -27,6 +27,7 @@ import (
 	appcontext "github.com/pingcap/ticdc/pkg/common/context"
 	"github.com/pingcap/ticdc/pkg/node"
 	pkgscheduler "github.com/pingcap/ticdc/pkg/scheduler"
+	pkgreplica "github.com/pingcap/ticdc/pkg/scheduler/replica"
 	"github.com/pingcap/ticdc/server/watcher"
 	"github.com/stretchr/testify/require"
 )
@@ -59,8 +60,22 @@ func TestScheduleControllerSharesTrafficMoveLimit(t *testing.T) {
 				}
 			}
 			sc := NewScheduleController(m.changefeedID, 10, operators[0], operators[1], controllers[0], controllers[1], time.Second, nil, nil, scheduler.NewDrainState(), 10)
-			sc.GetScheduler(names[first]).Execute()
-			require.Equal(t, 1, operators[first].OperatorSize())
+			// Drive the real qualification period at this cross-package boundary.
+			// Scheduler-local timing tests use explicit timestamps instead.
+			require.Eventually(t, func() bool {
+				tracker.Replace([]*heartbeatpb.NodeLoad{{NodeId: self.String(), BytesPerSecond: 400}, {NodeId: "target"}}, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE)
+				for _, controller := range controllers {
+					for _, r := range controller.GetReplicatingByGroup(pkgreplica.DefaultGroupID) {
+						rate := float32(100)
+						if r.GetNodeID() == "target" {
+							rate = 1
+						}
+						r.UpdateStatus(&heartbeatpb.TableSpanStatus{CheckpointTs: 1, ComponentStatus: heartbeatpb.ComponentState_Working, EventSizePerSecond: rate})
+					}
+				}
+				sc.GetScheduler(names[first]).Execute()
+				return operators[first].OperatorSize() == 1
+			}, 20*time.Second, 50*time.Millisecond)
 			sc.GetScheduler(names[1-first]).Execute()
 			require.Zero(t, operators[1-first].OperatorSize(), "normal and redo must share the in-flight traffic move limit")
 

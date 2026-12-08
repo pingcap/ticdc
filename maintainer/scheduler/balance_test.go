@@ -58,6 +58,7 @@ func TestTrafficBalanceRequiresLatestNodeWindow(t *testing.T) {
 		tracker.Replace([]*heartbeatpb.NodeLoad{source, target}, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE)
 		sc.SetNodeLoadTracker(tracker)
 		s := NewBalanceScheduler(cfID, nil, oc, sc, time.Second, common.DefaultMode, ds, 5, nil)
+		qualifyTrafficSources(s)
 		s.Execute()
 		require.Equal(t, tc.moves, oc.OperatorSize(), tc.name)
 	}
@@ -245,12 +246,14 @@ func TestBalanceSchedulerBalancesWholeTableTraffic(t *testing.T) {
 		s.trafficBalance.pending = nil
 		s.trafficBalance.notBefore = time.Time{}
 		s.nextBalanceCheck = time.Time{}
+		qualifyTrafficSources(s)
 		s.Execute()
 		if round == 0 {
 			require.Equal(t, 1, oc.OperatorSize(), "traffic balance is locally limited to one move")
+			qualifyTrafficSources(s)
 			s.Execute()
 			require.Equal(t, 1, oc.OperatorSize(), "an unfinished move blocks another round")
-			require.Same(t, oc.GetAllOperators()[0], s.trafficBalance.pending)
+			require.Same(t, oc.GetAllOperators()[0], s.trafficBalance.pending[0])
 		}
 		for _, op := range oc.GetAllOperators() {
 			if traffic[op.ID()] > 1 {
@@ -269,6 +272,7 @@ func TestBalanceSchedulerBalancesWholeTableTraffic(t *testing.T) {
 			// observe it before generating another traffic or count move.
 			before := time.Now()
 			s.nextBalanceCheck = time.Time{}
+			qualifyTrafficSources(s)
 			s.Execute()
 			require.Zero(t, oc.OperatorSize())
 			require.False(t, s.trafficBalance.notBefore.Before(before.Add(3*heartbeatpb.DispatcherTrafficSampleInterval)))
@@ -331,6 +335,7 @@ func TestBalanceSchedulerUsesNodeTotalsAcrossChangefeeds(t *testing.T) {
 	tracker.Replace([]*heartbeatpb.NodeLoad{{NodeId: self.String(), BytesPerSecond: 1500}, {NodeId: "busy", BytesPerSecond: 2000}, {NodeId: "idle", BytesPerSecond: 100}}, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE)
 	sc.SetNodeLoadTracker(tracker)
 	s := NewBalanceScheduler(cfID, nil, oc, sc, time.Second, common.DefaultMode, ds, 5, nil)
+	qualifyTrafficSources(s)
 	s.Execute()
 	require.Equal(t, 1, oc.OperatorSize())
 	op := oc.GetAllOperators()[0]
@@ -377,6 +382,7 @@ func TestBalanceSchedulerAvoidsBusyEventStoreTargets(t *testing.T) {
 			}, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE)
 			sc.SetNodeLoadTracker(tracker)
 			s := NewBalanceScheduler(cfID, nil, oc, sc, time.Second, common.DefaultMode, ds, 5, nil)
+			qualifyTrafficSources(s)
 			s.Execute()
 			require.Equal(t, 1, oc.OperatorSize())
 			op := oc.GetAllOperators()[0]
@@ -485,7 +491,7 @@ func TestTrafficBalanceSkipsTinyMoves(t *testing.T) {
 			}, nil, nm.GetAliveNodes())
 			s := NewBalanceScheduler(cfID, nil, oc, sc, time.Second, common.DefaultMode, ds, 5, nil)
 			s.random = rand.New(rand.NewSource(1))
-			require.Equal(t, withHot, s.balanceTraffic(nm.GetAliveNodes(), replicas, loads, time.Now()))
+			require.Equal(t, withHot, (s.balanceTraffic(1, nm.GetAliveNodes(), replicas, loads, time.Now()) > 0))
 			if withHot {
 				require.Len(t, oc.GetAllOperators(), 1)
 				require.Equal(t, hot.ID, oc.GetAllOperators()[0].ID())
@@ -533,7 +539,7 @@ func TestTrafficBalanceSelectsStrictestNonemptyTier(t *testing.T) {
 				}
 				s := NewBalanceScheduler(cfID, nil, oc, sc, time.Second, common.DefaultMode, ds, 5, nil)
 				s.random = rand.New(rand.NewSource(seed))
-				require.Equal(t, tc.selected >= 0, s.balanceTraffic(nm.GetAliveNodes(), replicas, loads, time.Now()), "seed: %d", seed)
+				require.Equal(t, tc.selected >= 0, (s.balanceTraffic(1, nm.GetAliveNodes(), replicas, loads, time.Now()) > 0), "seed: %d", seed)
 				if tc.selected >= 0 {
 					require.Len(t, oc.GetAllOperators(), 1)
 					require.Equal(t, expected, oc.GetAllOperators()[0].ID(), "seed: %d", seed)
@@ -563,7 +569,7 @@ func TestTrafficBalanceRandomizesWithinTier(t *testing.T) {
 			}, nil, nm.GetAliveNodes())
 			s := NewBalanceScheduler(cfID, nil, oc, sc, time.Second, common.DefaultMode, ds, 5, nil)
 			s.random = rand.New(rand.NewSource(seed))
-			require.True(t, s.balanceTraffic(nm.GetAliveNodes(), replicas, loads, time.Now()))
+			require.True(t, (s.balanceTraffic(1, nm.GetAliveNodes(), replicas, loads, time.Now()) > 0))
 			require.Len(t, oc.GetAllOperators(), 1)
 			for i, r := range replicas {
 				if r.ID == oc.GetAllOperators()[0].ID() {
@@ -593,8 +599,9 @@ func TestTrafficBalanceMovesBelowOnePercent(t *testing.T) {
 	}, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE)
 	sc.SetNodeLoadTracker(tracker)
 	s := NewBalanceScheduler(cfID, nil, oc, sc, time.Second, common.DefaultMode, ds, 5, nil)
+	qualifyTrafficSources(s)
 	s.Execute()
-	require.Equal(t, 1, oc.OperatorSize(), "a 2 MiB/s gap reduction must remain eligible despite balanced counts")
+	require.Equal(t, 5, oc.OperatorSize(), "a 2 MiB/s gap reduction must remain eligible despite balanced counts")
 }
 
 func TestCountBalanceUsesResourceCheckedBatchBeforeTraffic(t *testing.T) {
@@ -647,10 +654,11 @@ func TestTrafficBalanceRunsWhenCountMovesCannotProgress(t *testing.T) {
 	}, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE)
 	sc.SetNodeLoadTracker(tracker)
 	s := NewBalanceScheduler(cfID, nil, oc, sc, time.Second, common.DefaultMode, ds, 5, nil)
+	qualifyTrafficSources(s)
 	s.Execute()
 	require.Equal(t, 1, oc.OperatorSize())
 	require.Equal(t, hot.ID, oc.GetAllOperators()[0].ID())
-	require.Same(t, oc.GetAllOperators()[0], s.trafficBalance.pending)
+	require.Same(t, oc.GetAllOperators()[0], s.trafficBalance.pending[0])
 }
 
 func TestTrafficBalanceAbsoluteFallback(t *testing.T) {
@@ -680,11 +688,11 @@ func TestTrafficBalanceAbsoluteFallback(t *testing.T) {
 				"target": {resource.Sink: 0, resource.EventStoreRead: tc.targetRead},
 			}, nil, nm.GetAliveNodes())
 			s := NewBalanceScheduler(cfID, nil, oc, sc, time.Second, common.DefaultMode, ds, 5, nil)
-			require.Equal(t, tc.selected >= 0, s.balanceTraffic(nm.GetAliveNodes(), replicas, loads, time.Now()))
+			require.Equal(t, tc.selected >= 0, (s.balanceTraffic(1, nm.GetAliveNodes(), replicas, loads, time.Now()) > 0))
 			if tc.selected >= 0 {
 				require.Len(t, oc.GetAllOperators(), 1)
 				require.Equal(t, replicas[tc.selected].ID, oc.GetAllOperators()[0].ID())
-				require.Same(t, oc.GetAllOperators()[0], s.trafficBalance.pending)
+				require.Same(t, oc.GetAllOperators()[0], s.trafficBalance.pending[0])
 			} else {
 				require.Zero(t, oc.OperatorSize())
 			}
@@ -711,6 +719,7 @@ func TestTrafficBalanceIgnoresUnrelatedOperators(t *testing.T) {
 	tracker.Replace([]*heartbeatpb.NodeLoad{{NodeId: self.String(), BytesPerSecond: 400}, {NodeId: "target"}}, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE)
 	sc.SetNodeLoadTracker(tracker)
 	s := NewBalanceScheduler(cfID, nil, oc, sc, time.Second, common.DefaultMode, ds, 5, nil)
+	qualifyTrafficSources(s)
 	require.Equal(t, 1, s.schedulerDefaultGroup(5, ds.snapshot()))
 	move := oc.GetAllOperators()[0]
 	for _, r := range replicas {
@@ -771,7 +780,7 @@ func TestTrafficBalanceObservationStartsAfterCompletion(t *testing.T) {
 			op := oc.NewMoveOperator(r, self, "target")
 			require.True(t, oc.AddOperator(op))
 			state := NewTrafficBalanceState(interval)
-			state.pending = op
+			state.pending = append(state.pending, op)
 			now := time.Unix(100, 0)
 			require.False(t, state.ready(now))
 			// Even a long move must keep both modes blocked until completion.

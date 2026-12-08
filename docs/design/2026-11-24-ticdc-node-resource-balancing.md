@@ -284,7 +284,9 @@ discards that node's observation state.
 | Dispatcher traffic freshness | 20 s | Allows the next complete heartbeat to refresh a live dispatcher. |
 | Configured balance interval `T` | 15 s by default | Existing `check-balance-interval`. |
 | Enforced balance deadline | `T + U(0, T/2)` | Stored by each resource-aware balance scheduler; early checker calls preserve it. |
-| Post-traffic-move observation | `max(T, 30 s)` | Shared by normal and redo modes. |
+| Traffic qualification | At least 10 s | A complete dispatcher sample must also arrive after qualification. |
+| Fine refinement qualification and spacing | `max(60 s, 4*T)` | Persistent 5%–20% imbalance; successful rounds share spacing across modes. |
+| Post-traffic-plan observation | `max(T, 30 s)` | Starts after every operation in the shared batch finishes. |
 
 The Coordinator publishes only dimensions supported by every member of `P`.
 Missing metrics are unsupported, not observed zeros. The local tracker also
@@ -307,12 +309,16 @@ by 10 MB/s with a sustained rate of 100 MB/s:
 | 15 s | 23.0 | 79.9 |
 | 25 s | 14.8 | 92.6 |
 
-Smoothing attenuates short bursts but does not guarantee they are ignored.
-There is no pre-move sustained-overload check. A burst or its decaying residual
-can still satisfy the migration conditions when the latest node window also
-permits an improving move. The first valid rate has no prior smoothed value
-to damp it. Dispatcher traffic uses an independent report window, which need
-not align with node sampling.
+Smoothing attenuates short bursts. A newly observed hotspot must remain
+eligible for at least one ten-second dispatcher reporting period. A candidate
+must have a complete sample received at or after that qualification deadline;
+a retained pre-burst sample cannot enter a new small-task batch. A smaller
+persistent imbalance waits at least sixty seconds before refinement.
+
+These checks use receipt times. They do not establish exact alignment between
+node and dispatcher sampling windows, and cannot guarantee that every short
+burst is ignored. The dominant-dispatcher guard below provides an additional
+conservative boundary when a dispatcher rate and node totals disagree.
 
 For example, A drops from 100 to 20 MiB/s while B remains at 25 MiB/s. After
 ten seconds, A's EWMA is about 49.4 MiB/s. Moving A's 20 MiB/s dispatcher looks
@@ -339,7 +345,7 @@ group budget. Migration selection then requires at least two eligible nodes.
 
 | Shared-view status | Default-group balancing behavior |
 | --- | --- |
-| `LOAD_AVAILABLE` | Fill count deficits with resource-checked batches; try one traffic move only if no count move is admitted. |
+| `LOAD_AVAILABLE` | Fill count deficits with resource-checked batches; otherwise try one bounded traffic plan. |
 | `LOAD_INCOMPLETE` | Wait for a complete, fresh view; do not infer that unobserved nodes are idle. |
 | `LOAD_UNSUPPORTED` | Retain legacy count balancing without resource guards. |
 
@@ -347,38 +353,46 @@ When neither sink traffic nor dispatcher counts are imbalanced, the default
 group move path returns before retrieving and scanning every dispatcher. Other
 split-checking work remains independent of that fast path.
 
-### Traffic-initiated moves
+### Qualification and hysteresis
 
-This path runs only when counts have no deficit or count balancing cannot
-admit a move under the resource and operator constraints.
+Let `L[n,r]` be the smoothed node rate, `R[n,r]` its latest window, and
+`A[r]` the mean over eligible nodes. Ignore sink rates at or below 1 byte/s.
 
-Let `L[n,r]` be the node rate and `A[r]` the average across eligible nodes. A
-node is sink-overloaded when both conditions hold:
+| Source state | Entry and pacing | Exit |
+| --- | --- | --- |
+| Hotspot | `L[source,sink] > 1.2*A[sink]`; qualify for at least 10 s and require a subsequent complete dispatcher sample. | Clear the active state at or below `1.05*A[sink]`. |
+| Refinement | A source above `1.05*A[sink]` that has not entered the hotspot state waits `max(60 s, 4*T)`. | Clear the state at or below `1.05*A[sink]`. |
 
-```text
-L[source, sink] > 1 byte/s
-L[source, sink] > 1.2 * A[sink]
-```
+An established hotspot can continue improving below the 20% entry threshold.
+A workload initially at 17% imbalance also receives a refinement opportunity.
+Failed refinement attempts are spaced locally, and successful refinement plans
+share the same minimum spacing across normal and redo schedulers. A transition
+from refinement to hotspot restarts the ten-second qualification.
 
-The absolute noise floor prevents a decayed sink residual from triggering a
-dispatcher scan when counts are already balanced. Small rates remain visible
-in observations; they do not by themselves initiate traffic balancing.
+A stable or idle changefeed returns before dispatcher traversal when it has no
+count deficit and no qualified source holding any of its default-group tasks.
+Qualification state is removed when a source leaves or drops below the exit
+threshold. Early calls from other checker schedulers still honor the stored
+randomized deadline.
 
-The Maintainer examines its own default-group dispatchers and candidate
-destinations once. For a working dispatcher with a fresh rate `q > 1` on an
-overloaded source, a target must:
+### Migration safety
 
-1. Be an eligible node other than the source.
-2. Have sink traffic below `A[sink]`.
-3. Satisfy `0 < q < 0.9 * (L[source,sink] - L[target,sink])`.
-4. Pass every other available resource constraint.
+For a working dispatcher with a usable positive rate `q`, require:
 
-The pairwise sink condition must hold for both the smoothed rates and the
-latest node windows. This prevents a historical hotspot from moving current
-work toward a node that is already busier. It remains an estimate based on
-asynchronous reports, rather than a guarantee about future traffic.
+1. Both endpoints have records in the eligible resource view.
+2. The dispatcher is not dominant on its source:
+   `q <= min(L[source,sink], R[source,sink]) / 2`.
+3. The pair improves in both node views:
+   `q < 0.9*(L[source,sink]-L[target,sink])`, with the same condition for `R`.
+4. Every available non-sink resource passes the destination constraint.
 
-For each non-sink byte-rate resource `r`, reject the target if all conditions hold:
+A zero-cost idle count move skips the positive sink conditions. The dominance
+rule applies to both traffic and guarded count moves. It keeps a table that
+accounts for most of a source stable while other work can be evacuated. Exactly
+half is allowed, so two equal hot tables can be separated. Drain and failure
+recovery retain their existing placement paths.
+
+For each non-sink byte-rate resource `r`, reject a destination when all hold:
 
 ```text
 L[target,r] > 1 byte/s
@@ -386,60 +400,68 @@ L[target,r] > 1.2 * A[r]
 L[target,r] > L[source,r]
 ```
 
-The absolute floor prevents a decaying EWMA residual from indefinitely blocking
-moves when all current work has stopped. Rates remain unchanged in the shared
-view; the floor applies only to destination screening.
+EventStore work may be shared or remote. Its reported rates screen destinations;
+only sink traffic is projected after admission.
 
-This prevents a sink-idle node from appearing attractive while already serving
-more EventStore traffic than the source. It still permits moving toward a node
-with lower pressure when both nodes are above the average.
+The dominance rule is deliberately conservative: a majority dispatcher may
+stay even when a transfer appears beneficial. This avoids exchanging the main
+bottleneck on the strength of a mismatched rate window. It does not identify
+the exact sampling error or predict future throughput.
 
-The pairwise sink condition reduces the projected source/target gap and leaves
-headroom against moving too much traffic. For example, a 1,000-unit dispatcher
-can move from a 3,000-unit source to an idle target. A sole 1,000-unit hot
-dispatcher cannot move from a 1,000-unit source to an idle target merely to
-exchange which node is busy.
+### Single moves and small-task batches
 
-For each admissible dispatcher/target pair, calculate its fractional projected
-gap reduction:
+For each qualified source/destination pair, the planner considers admissible
+single dispatchers and a bounded collection of small dispatchers. A traffic
+plan has one source and one destination. A small-task batch obeys both bounds:
 
-- `gap = L[source,sink] - L[target,sink]`
-- `reduction = gap - abs(gap - 2*q)`
-- `improvement = reduction / gap`
+- At most `min(remaining move budget, 16)` operations.
+- Total projected sink traffic no greater than
+  `0.1*min(L[source,sink]-L[target,sink], R[source,sink]-R[target,sink])`.
 
-Choose candidates in descending preference tiers:
+Candidates are resource-checked before entering a bounded random reservoir.
+The sampled collection is packed within the byte-rate budget. Evaluate both
+the bounded batch and the available small-task collection, with the latter
+clamped to that same traffic budget. If the full collection has useful
+aggregate benefit, a bounded part can make progress even below the individual
+cutoffs. Retain that evacuation episode for the remaining collection, including
+its last partial batch; clear it when that collection finishes, the source
+exits, or no candidate traffic remains. Thus the sixteen-operation limit does
+not introduce a new permanent table-count cutoff.
+Larger individual moves retain the per-dispatcher safety checks and their
+observation period; the small-batch byte budget does not apply to them.
 
-| Tier | Minimum projected gap reduction | Used when |
-| --- | --- | --- |
-| First | 20% | At least one pair meets 20%. |
-| Second | 10% | No pair meets 20%, but at least one meets 10%. |
-| Third | 1% | Neither stricter tier has a candidate, but at least one pair meets 1%. |
-| Absolute fallback | At least 1 MiB/s absolute gap reduction | No percentage tier has a candidate. |
+For total plan traffic `Q`, calculate:
 
-Each pair is assigned to its strictest matching tier. During one scan,
-reservoir sampling retains one uniformly random pair per tier. After scanning,
-the Maintainer selects the strictest nonempty tier and attempts operator
-admission for its sampled pair. Only four candidates are stored; relaxing the
-threshold does not rescan dispatchers or destinations. Every tier retains all
-resource constraints, including the absolute EventStore noise floor.
+```text
+gap = L[source,sink] - L[target,sink]
+reduction = gap - abs(gap - 2*Q)
+improvement = reduction / gap
+```
 
-For a 100 MB/s gap, tasks with rates 40 MB/s, 6 MB/s, and 2 MB/s reduce the
-projected gap by 80%, 12%, and 4%, respectively. They belong to the first,
-second, and third tiers. If all three are present, the first tier wins; 2 MB/s
-can be selected when neither stricter tier has a candidate.
+| Preference tier | Required projected gap reduction |
+| --- | --- |
+| First | At least 20%. |
+| Second | At least 10%. |
+| Third | At least 1%. |
+| Absolute fallback | At least 1 MiB/s when no percentage tier qualifies. |
 
-The absolute fallback avoids a fixed percentage cutoff blocking substantial
-work on a large source. For example, A can have 256 dispatchers at 1 MiB/s each
-while B has 256 idle dispatchers. Moving one task reduces the gap by 2 MiB/s,
-only 0.78125% of the initial 256 MiB/s gap. Equal counts provide no count-balancing
-fallback, but this pair meets the 1 MiB/s absolute reduction threshold. A 2 B/s
-task against a 100 MB/s gap meets neither the percentage tiers nor this floor,
-so it still cannot consume a traffic move or observation window.
+A sub-threshold batch belonging to a useful collection is a final preference
+tier after the absolute fallback. Select the strictest qualifying tier, then
+the larger gap reduction per operator, then the larger total reduction. Equal
+plans are selected randomly. This avoids adding many negligible tasks to one
+useful migration merely to obtain a tiny increase in total benefit. This retains
+useful single hot-table moves while allowing many individually sub-threshold
+small tasks to form a useful batch. A collection whose total available benefit is negligible still cannot start
+an evacuation episode merely by containing many tasks.
 
-If no pair meets any percentage tier or the absolute fallback, no traffic move
-is admitted. Failed operator admission also starts no traffic cooldown. A
-successful admission records the specific move operator in shared pacing state
-and ends the traffic round; there is no Coordinator approval request.
+The planner snapshots dispatcher samples once, checks each source/destination
+pair once, and retains bounded candidate plans. It does not restart its search
+after each accepted operation. Before each admission, recheck the dispatcher's
+binding, working state, retained rate, and resource constraints. Project only
+accepted operations. Failed admission consumes neither projected traffic nor
+an in-flight slot.
+
+There is no Coordinator approval request or global capacity reservation.
 
 ### Count balancing and projection
 
@@ -447,7 +469,7 @@ When a count deficit exists, count balancing runs first. It fills
 count-underloaded nodes toward the floor of the average dispatcher count,
 within the remaining batch budget. Any accepted count move ends this
 invocation after the batch completes, without starting traffic pacing. If no
-count move is admitted, the Maintainer can try one traffic-initiated move.
+count move is admitted, the Maintainer can try one bounded traffic plan.
 With a usable resource view, both endpoints must have resource
 records in the local view; replicas left on a departed capture are rejected
 before operator admission. Each attempted move also follows these guards:
@@ -460,7 +482,8 @@ before operator admission. Each attempted move also follows these guards:
    sink views must pass, and accepted moves project into both views.
 3. For every non-sink dimension, apply the destination constraint above,
    including for zero-cost moves.
-4. Admit the operator before applying any projection.
+4. Reject positive-cost dominant dispatchers using the same half-source bound.
+5. Admit the operator before applying any projection.
 
 Count moves do not require a source above `1.2 * A[sink]` or a target below
 `A[sink]`. The improvement tiers apply only to traffic-initiated moves;
@@ -473,7 +496,7 @@ batch budget of at least 512 and fresh matching resource reports, count
 balancing admits 512 moves and projects sink traffic from `1,024 / 0` to
 `512 / 512` MiB/s. Each move passes the resource checks against the updated
 projection. A smaller budget limits the batch accordingly. This expansion
-does not enter the single-traffic-move observation window.
+does not enter the traffic-plan observation window.
 
 A resource-rejected pair does not end the round. The search checks other
 destinations, dispatchers, and sources. It ends when no pair is accepted or the move budget
@@ -502,50 +525,59 @@ EventStore rates are not subtracted from the source or added to the target, beca
 and remote service make that prediction unreliable. Subsequent samples report
 the real changes.
 
-### Shared normal/redo pacing
+### Shared normal/redo pacing and observations
 
-`NewScheduleController` creates one `TrafficBalanceState` for both normal and
-redo balance schedulers. If either admits a traffic move, both default-group
-move paths wait for that specific operator to reach a terminal state. The
-operator's synchronized `IsFinished` check is independent of unrelated work
-in its controller. The first eligible check that observes completion starts
-the shared `max(T, 30 s)` observation window, even if operator cleanup or other
-operations remain pending. A slow migration cannot consume this window before
-it finishes. Each mode still retains its own stable-controller checks.
+`NewScheduleController` creates one `TrafficBalanceState` for normal and redo
+balance schedulers. At most one traffic plan is in flight across both modes.
+It tracks the exact admitted operators and waits for all of them to finish,
+without waiting for unrelated operators in either controller. The first
+eligible check that observes completion starts the shared `max(T, 30 s)`
+observation period. A slow member of a batch cannot consume that period while
+it is still running. Each mode also retains its stable-controller checks.
 
-The one-move limit applies to traffic-initiated moves. Count balancing retains
-its configured batch behavior, and count moves do not start a traffic cooldown.
-Basic scheduling and drain operations retain their own limits and are not
-globally serialized by this state. Split-group balancing is also separate;
-default-group split checks run before the shared move-state check. The existing `balance-move-batch-size`
-defaults to 1,024 and covers split and move work for a default-group invocation.
+A single larger move and a small-task batch both receive an observation
+period, but a batch pays it once for up to sixteen operations. Count balancing
+retains its existing configured batch budget and does not start traffic pacing.
+Basic scheduling, drain, and split groups retain their existing limits.
+
+An admitted plan logs its source and destination resource vectors, latest
+vectors, dispatcher sample receipt age, moved traffic, operation count, tier,
+and rejection counters. New rejection classes are logged once per stalled
+episode, rather than per candidate or on every unchanged check. At the end of
+observation, a paired record compares expected peak relief with observed
+smoothed and latest relief, together with total cluster traffic before/after.
+Observed relief is contextual evidence: other changefeeds and asynchronous
+flushes can change it without the migration being its sole cause.
 
 ### Decision example
 
-A changefeed has three whole-table dispatchers on each of A, B, and C. A's sink
-load was 10 MB/s, then its next five one-second samples each report 100 MB/s.
-With one new report received per second, its smoothed load becomes
-`10 * exp(-5/10) + 100 * (1 - exp(-5/10)) = 45.4 MB/s`.
-Assume the following fresh view and no active operation or observation delay:
+A changefeed has fifty dispatchers on each of three nodes. Their sink rates
+are `80 / 8 / 8 MiB/s`. The hot dispatcher actually carries 72.16 MiB/s, but
+its independently sampled rate is 64 MiB/s; each background table carries
+0.16 MiB/s. Counts are balanced.
 
-| Node | Dispatcher count | Sink MB/s | EventStore write MB/s | EventStore read MB/s |
-| --- | ---: | ---: | ---: | ---: |
-| A | 3 | 45.4 | 50 | 60 |
-| B | 3 | 20 | 160 | 40 |
-| C | 3 | 10 | 30 | 10 |
+The old pairwise check admitted the hot table because `64 < 0.9*(80-8)`.
+Its predicted gap reduction was 22.22%, yet moving it would produce a real
+peak of 80.16 MiB/s. The half-source guard now rejects this dominant candidate.
 
-All resource columns are smoothed rates. The sink mean is about 25.1 MB/s,
-so A exceeds the 30.2 MB/s source threshold. For an A dispatcher with `q = 20`,
-both B and C pass the sink pairwise guard. B fails the write constraint because
-160 exceeds both `1.2 * 80 = 96` and A's 50. C remains eligible, so the Maintainer
-can create A → C without Coordinator approval.
+One background table reduces the gap by only 0.32 MiB/s, or 0.4444%, and fails
+the individual thresholds. A batch of sixteen reduces it by 5.12 MiB/s, or
+7.1111%, while moving 2.56 MiB/s within the 7.2 MiB/s budget. Its first accepted
+batch changes counts to `34 / 66 / 50`. Resource guards prevent count balancing
+from returning these active tables to the hot node.
 
-Successful execution produces counts `2 / 3 / 4`. Subsequent samples, rather
-than an immediate edit to the shared view, report the actual resource effect.
-If no traffic move were admitted in the original `3 / 3 / 3` placement, there
-would be no count deficit to fill. After traffic subsides, a later count move
-is possible only after pacing permits it and the per-move resource guards pass;
-the policy does not specifically restore the old placement.
+In the settled-input model, four bounded batches evacuate all forty-nine
+background tables. The hot table stays in place and the final sink rates are
+`72.16 / 11.84 / 12 MiB/s`, at the indivisible hot-table lower bound. Once
+traffic subsides, guarded count balancing can restore counts when the node
+resource views show that those moves are safe. It need not restore identical
+table placement.
+
+For a separate `37.1 / 32.1 / 26.5 MiB/s` view, the mean is 31.9. The highest
+node never reaches the 38.28 entry threshold, but remains above the 33.495
+refinement threshold. After qualification, moving 5.3 MiB/s can improve the
+view to `31.8 / 32.1 / 31.8`; the former 20% stopping interval no longer prevents
+that opportunity indefinitely.
 
 ## 6. Concurrency and failure boundaries
 
@@ -557,7 +589,7 @@ the policy does not specifically restore the old placement.
 | Local node resource view | `Replace` constructs fresh maps and publishes them with status/timestamp under `RWMutex`; returned snapshots are immutable by contract. |
 | Migration projection | Clones both the node map and each resource map before updates. |
 | Dispatcher node binding and retained traffic | Protected by `nodeIDMutex`; status pointers are published atomically. |
-| `TrafficBalanceState` and scheduler random generator | Confined to the schedule controller's single checker goroutine. |
+| `TrafficBalanceState`, per-source hysteresis, and scheduler random generator | Confined to the schedule controller's single checker goroutine. |
 
 Concurrent direct calls to the same scheduler are outside this execution
 contract. Adding a lock only around shared pacing state would not establish
@@ -653,11 +685,13 @@ The validation contracts follow the ownership boundaries described above:
 | Migration decisions | Whole-table hotspots, other changefeeds' node load, busy EventStore targets, alternative count-balancing candidates, and accepted-move projection. |
 | Pacing and concurrency | Shared normal/redo state, observation after operation completion, immutable snapshots, and dispatcher binding changes. |
 
-The window-rate implementation passed 160 focused tests and 589 tests across
-the scheduling and producer packages with race detection, `intest`, and
-failpoints; these runs overlap in the resource package. Protobuf regeneration
-and a main-binary build also completed. These are implementation validation
-results, not checks rerun for this documentation edit.
+The migration changes passed 735 tests across the Maintainer, Coordinator,
+and shared scheduler packages with race detection, `intest`, and failpoints,
+plus a main-binary build. Settled-input regressions evacuated 19, 49, and 99
+background tables in 2, 4, and 7 bounded batches while retaining the dominant
+hot table. A 4,500-table model evacuated 1,499 background tables in 94 batches.
+These models advance settled observations between batches; they do not measure
+live convergence time or establish the sampling inputs of archived migrations.
 
 The earlier whole-table real-chain workload predates the current collection
 and wire-rate implementation. It demonstrates the original hotspot scenario,
@@ -680,7 +714,7 @@ The implementation is organized along the following ownership boundaries:
 | Capture report/response validation | `maintainer/maintainer_manager_node.go` |
 | Coordinator samples and publication | `coordinator/node_load.go`; `coordinator/capture_write_lease.go` |
 | Shared tracker and retained dispatcher samples | `maintainer/replica/node_load.go`; `maintainer/replica/replication_span.go` |
-| Local decision and projection | `maintainer/scheduler/balance.go`; `maintainer/scheduler/resource_load.go` |
+| Local decision, plan selection, and projection | `maintainer/scheduler/balance.go`; `maintainer/scheduler/traffic_plan.go`; `maintainer/scheduler/resource_load.go` |
 | Normal/redo pacing and wiring | `maintainer/scheduler/traffic_balance.go`; `maintainer/scheduler.go` |
 | Count candidate search and checker execution | `pkg/scheduler/balance.go`; `pkg/scheduler/scheduler.go` |
 | Existing interval and batch configuration | `pkg/config/scheduler_config.go` |
