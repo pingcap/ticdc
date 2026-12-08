@@ -152,13 +152,17 @@ func Verify(ctx context.Context, changefeedID common.ChangeFeedID, uri *url.URL,
 }
 
 func resolveDDLDispatchRule(protocol config.Protocol, sinkConfig *config.SinkConfig) helper.DDLDispatchRule {
-	if sinkConfig.DDLDispatchRule == nil {
+	if sinkConfig == nil {
 		return helper.GetDDLDispatchRule(protocol)
 	}
-	if *sinkConfig.DDLDispatchRule == config.DDLDispatchRulePartitionAll {
+	switch util.GetOrZero(sinkConfig.DDLDispatchRule) {
+	case config.DDLDispatchRulePartitionAll:
 		return helper.PartitionAll
+	case config.DDLDispatchRulePartitionZero:
+		return helper.PartitionZero
+	default:
+		return helper.GetDDLDispatchRule(protocol)
 	}
-	return helper.PartitionZero
 }
 
 func New(

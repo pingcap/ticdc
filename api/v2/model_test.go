@@ -456,8 +456,8 @@ func TestReplicaConfigDDLDispatchRuleConversion(t *testing.T) {
 	rule := "partition-all"
 	apiCfg := &ReplicaConfig{
 		Sink: &SinkConfig{
-			Protocol:        util.AddressOf("canal-json"),
-			DDLDispatchRule: util.AddressOf(rule),
+			Protocol:        new("canal-json"),
+			DDLDispatchRule: new(rule),
 		},
 	}
 

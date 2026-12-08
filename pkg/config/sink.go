@@ -1119,7 +1119,7 @@ func (s *SinkConfig) applyParameterBySinkURI(sinkURI *url.URL) error {
 			cfgInSinkURI[DDLDispatchRuleKey] = ddlDispatchRuleFromURI
 			cfgInFile[DDLDispatchRuleKey] = util.GetOrZero(s.DDLDispatchRule)
 		}
-		s.DDLDispatchRule = util.AddressOf(ddlDispatchRuleFromURI)
+		s.DDLDispatchRule = new(ddlDispatchRuleFromURI)
 	}
 
 	getError := func() error {

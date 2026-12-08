@@ -35,7 +35,6 @@ import (
 	"github.com/pingcap/ticdc/pkg/sink/codec"
 	codecCommon "github.com/pingcap/ticdc/pkg/sink/codec/common"
 	"github.com/pingcap/ticdc/pkg/sink/kafka"
-	"github.com/pingcap/ticdc/pkg/util"
 	"github.com/pingcap/ticdc/pkg/writelease"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/stretchr/testify/require"
@@ -521,7 +520,7 @@ func TestKafkaSinkDDL(t *testing.T) {
 	t.Run("canal-json all partitions", func(t *testing.T) {
 		kafkaSink, topicManager, _, syncProducer := newKafkaSinkForTest(
 			t, t.Context(), config.ProtocolCanalJSON, &config.SinkConfig{
-				DDLDispatchRule: util.AddressOf(config.DDLDispatchRulePartitionAll),
+				DDLDispatchRule: new(config.DDLDispatchRulePartitionAll),
 			})
 		topicManager.EXPECT().GetPartitionNum(gomock.Any(), kafkaSinkTestTopic).Return(int32(4), nil)
 		syncProducer.EXPECT().SendMessages(gomock.Any(), kafkaSinkTestTopic, int32(4), gomock.Any()).
@@ -705,4 +704,72 @@ func newKafkaSinkForTest(
 	t.Cleanup(kafkaSink.Close)
 
 	return kafkaSink, topicManager, asyncProducer, syncProducer
+}
+
+func TestResolveDDLDispatchRule(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name       string
+		protocol   config.Protocol
+		sinkConfig *config.SinkConfig
+		expected   helper.DDLDispatchRule
+	}{
+		{
+			name:     "nil config canal-json",
+			protocol: config.ProtocolCanalJSON,
+			expected: helper.PartitionZero,
+		},
+		{
+			name:     "nil config open",
+			protocol: config.ProtocolOpen,
+			expected: helper.PartitionAll,
+		},
+		{
+			name:       "unset rule canal-json",
+			protocol:   config.ProtocolCanalJSON,
+			sinkConfig: &config.SinkConfig{},
+			expected:   helper.PartitionZero,
+		},
+		{
+			name:       "unset rule open",
+			protocol:   config.ProtocolOpen,
+			sinkConfig: &config.SinkConfig{},
+			expected:   helper.PartitionAll,
+		},
+		{
+			name:       "empty rule open fallback",
+			protocol:   config.ProtocolOpen,
+			sinkConfig: &config.SinkConfig{DDLDispatchRule: new("")},
+			expected:   helper.PartitionAll,
+		},
+		{
+			name:       "canal all",
+			protocol:   config.ProtocolCanal,
+			sinkConfig: &config.SinkConfig{DDLDispatchRule: new(config.DDLDispatchRulePartitionAll)},
+			expected:   helper.PartitionAll,
+		},
+		{
+			name:       "canal-json all",
+			protocol:   config.ProtocolCanalJSON,
+			sinkConfig: &config.SinkConfig{DDLDispatchRule: new(config.DDLDispatchRulePartitionAll)},
+			expected:   helper.PartitionAll,
+		},
+		{
+			name:       "canal-json zero",
+			protocol:   config.ProtocolCanalJSON,
+			sinkConfig: &config.SinkConfig{DDLDispatchRule: new(config.DDLDispatchRulePartitionZero)},
+			expected:   helper.PartitionZero,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, tc.expected, resolveDDLDispatchRule(tc.protocol, tc.sinkConfig))
+		})
+	}
+
+	require.Equal(t, config.DDLDispatchRulePartitionZero, helper.PartitionZero.String())
+	require.Equal(t, config.DDLDispatchRulePartitionAll, helper.PartitionAll.String())
 }

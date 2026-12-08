@@ -404,7 +404,7 @@ func TestValidateDDLDispatchRule(t *testing.T) {
 			name:    "mysql rejected",
 			sinkURI: "mysql://127.0.0.1:3306/test",
 			rule:    DDLDispatchRulePartitionAll,
-			wantErr: "incompatible with mysql scheme",
+			wantErr: "only supported for Kafka",
 		},
 		{
 			name:     "storage rejected",
@@ -418,9 +418,12 @@ func TestValidateDDLDispatchRule(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			cfg := &SinkConfig{Protocol: util.AddressOf(tc.protocol)}
+			cfg := &SinkConfig{}
+			if tc.protocol != "" {
+				cfg.Protocol = new(tc.protocol)
+			}
 			if tc.rule != "" {
-				cfg.DDLDispatchRule = util.AddressOf(tc.rule)
+				cfg.DDLDispatchRule = new(tc.rule)
 			}
 			parsedSinkURI, err := url.Parse(tc.sinkURI)
 			require.NoError(t, err)
@@ -440,44 +443,39 @@ func TestApplyDDLDispatchRule(t *testing.T) {
 	var cfg SinkConfig
 	_, err := toml.Decode("ddl-dispatch-rule = \"partition-all\"", &cfg)
 	require.NoError(t, err)
-	require.Equal(t, util.AddressOf(DDLDispatchRulePartitionAll), cfg.DDLDispatchRule)
+	require.Equal(t, new(DDLDispatchRulePartitionAll), cfg.DDLDispatchRule)
 
-	cfg = SinkConfig{Protocol: util.AddressOf("canal-json")}
+	cfg = SinkConfig{Protocol: new("canal-json")}
 	sinkURI, err := url.Parse("kafka://127.0.0.1:9092?ddl-dispatch-rule=partition-all")
 	require.NoError(t, err)
 	require.NoError(t, cfg.applyParameterBySinkURI(sinkURI))
-	require.Equal(t, util.AddressOf(DDLDispatchRulePartitionAll), cfg.DDLDispatchRule)
+	require.Equal(t, new(DDLDispatchRulePartitionAll), cfg.DDLDispatchRule)
 
 	conflict := SinkConfig{
-		Protocol:        util.AddressOf("canal-json"),
-		DDLDispatchRule: util.AddressOf(DDLDispatchRulePartitionZero),
+		Protocol:        new("canal-json"),
+		DDLDispatchRule: new(DDLDispatchRulePartitionZero),
 	}
 	err = conflict.applyParameterBySinkURI(sinkURI)
 	require.ErrorContains(t, err, "incompatible configuration in sink uri")
-	require.Equal(t, util.AddressOf(DDLDispatchRulePartitionAll), conflict.DDLDispatchRule)
-}
+	require.Equal(t, new(DDLDispatchRulePartitionAll), conflict.DDLDispatchRule)
 
-func TestEmptyDDLDispatchRuleResets(t *testing.T) {
-	t.Parallel()
-
-	var cfg SinkConfig
-	_, err := toml.Decode("ddl-dispatch-rule = \"\"", &cfg)
+	var resetCfg SinkConfig
+	_, err = toml.Decode("ddl-dispatch-rule = \"\"", &resetCfg)
 	require.NoError(t, err)
-	require.Equal(t, util.AddressOf(""), cfg.DDLDispatchRule)
-
-	sinkURI, err := url.Parse("kafka://127.0.0.1:9092?protocol=canal-json")
+	require.Equal(t, new(""), resetCfg.DDLDispatchRule)
+	canalURI, err := url.Parse("kafka://127.0.0.1:9092?protocol=canal-json")
 	require.NoError(t, err)
-	require.NoError(t, cfg.validateAndAdjust(sinkURI))
-	require.Nil(t, cfg.DDLDispatchRule)
+	require.NoError(t, resetCfg.validateAndAdjust(canalURI))
+	require.Nil(t, resetCfg.DDLDispatchRule)
 
-	cfg = SinkConfig{
-		Protocol:        util.AddressOf("canal-json"),
-		DDLDispatchRule: util.AddressOf(DDLDispatchRulePartitionAll),
+	resetCfg = SinkConfig{
+		Protocol:        new("canal-json"),
+		DDLDispatchRule: new(DDLDispatchRulePartitionAll),
 	}
-	sinkURI, err = url.Parse("kafka://127.0.0.1:9092?protocol=canal-json&ddl-dispatch-rule=")
+	emptyURI, err := url.Parse("kafka://127.0.0.1:9092?protocol=canal-json&ddl-dispatch-rule=")
 	require.NoError(t, err)
-	require.NoError(t, cfg.validateAndAdjust(sinkURI))
-	require.Nil(t, cfg.DDLDispatchRule)
+	require.NoError(t, resetCfg.validateAndAdjust(emptyURI))
+	require.Nil(t, resetCfg.DDLDispatchRule)
 }
 
 func TestCheckCompatibilityWithSinkURI(t *testing.T) {
