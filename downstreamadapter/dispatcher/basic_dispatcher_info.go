@@ -65,7 +65,7 @@ type SharedInfo struct {
 	// Shared resources
 	// statusesChan is used to store the status of dispatchers when status changed
 	// and push to heartbeatRequestQueue
-	statusesChan chan TableSpanStatusWithSeq
+	statusesChan chan *heartbeatpb.TableSpanStatus
 	// blockStatusBuffer keeps block statuses for the dispatcher manager.
 	// Identical WAITING and DONE statuses are coalesced while pending to reduce local memory amplification.
 	blockStatusBuffer *BlockStatusBuffer
@@ -97,7 +97,7 @@ func NewSharedInfo(
 	eventCollectorBatchCount int,
 	eventCollectorBatchBytes int,
 	router routing.Router,
-	statusesChan chan TableSpanStatusWithSeq,
+	statusesChan chan *heartbeatpb.TableSpanStatus,
 	blockStatusBufferSize int,
 	errCh chan error,
 ) *SharedInfo {
@@ -174,10 +174,6 @@ func (d *BasicDispatcher) SetTryRemoving() {
 
 func (d *BasicDispatcher) EnableSyncPoint() bool {
 	return d.sharedInfo.syncPointConfig != nil
-}
-
-func (d *BasicDispatcher) SetSeq(seq uint64) {
-	d.seq = seq
 }
 
 func (d *BasicDispatcher) GetBDRMode() bool {
@@ -286,7 +282,7 @@ func (s *SharedInfo) IsOutputRawChangeEvent() bool {
 	return s.outputRawChangeEvent
 }
 
-func (s *SharedInfo) GetStatusesChan() chan TableSpanStatusWithSeq {
+func (s *SharedInfo) GetStatusesChan() chan *heartbeatpb.TableSpanStatus {
 	return s.statusesChan
 }
 

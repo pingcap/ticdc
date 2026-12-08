@@ -68,7 +68,6 @@ type Dispatcher interface {
 	GetSchemaID() int64
 	HandleDispatcherStatus(*heartbeatpb.DispatcherStatus) (await bool)
 	HandleError(err error)
-	SetSeq(seq uint64)
 	SetStartTs(startTs uint64)
 	SetCurrentPDTs(currentPDTs uint64)
 	SetSkipSyncpointAtStartTs(skipSyncpointAtStartTs bool)
@@ -227,7 +226,6 @@ type BasicDispatcher struct {
 	// In this corner case, `tableProgress` might be empty, which could lead to the dispatcher being removed prematurely.
 	duringHandleEvents atomic.Bool
 
-	seq  uint64
 	mode int64
 
 	BootstrapState bootstrapState
@@ -385,13 +383,20 @@ func (d *BasicDispatcher) GetLastSyncedTs() uint64 {
 }
 
 func (d *BasicDispatcher) GetCheckpointTs() uint64 {
+	// Event handling adds DML to tableProgress before advancing resolvedTs.
+	// Read resolvedTs first so an empty progress list cannot be combined with
+	// a newer resolvedTs that includes DML added after the progress read.
+	resolvedTs := d.GetResolvedTs()
 	checkpointTs, isEmpty := d.tableProgress.GetCheckpointTs()
+	failpoint.Inject("afterReadTableProgress", func() {
+		failpoint.Call("github.com/pingcap/ticdc/downstreamadapter/dispatcher/afterReadTableProgress", d)
+	})
 	if checkpointTs == 0 {
 		// This means the dispatcher has never send events to the sink,
 		// so we use resolvedTs as checkpointTs
-		checkpointTs = d.GetResolvedTs()
+		checkpointTs = resolvedTs
 	} else if isEmpty {
-		checkpointTs = max(checkpointTs, d.GetResolvedTs())
+		checkpointTs = max(checkpointTs, resolvedTs)
 	}
 
 	if d.addTableCheckpointBlocker != nil {
@@ -413,14 +418,11 @@ func (d *BasicDispatcher) updateDispatcherStatusToWorking() {
 	addToStatusDynamicStream(d)
 	// set the dispatcher to working status
 	d.componentStatus.Set(heartbeatpb.ComponentState_Working)
-	d.sharedInfo.statusesChan <- TableSpanStatusWithSeq{
-		TableSpanStatus: &heartbeatpb.TableSpanStatus{
-			ID:              d.id.ToPB(),
-			ComponentStatus: heartbeatpb.ComponentState_Working,
-			CheckpointTs:    d.GetCheckpointTs(),
-			Mode:            d.GetMode(),
-		},
-		Seq: d.seq,
+	d.sharedInfo.statusesChan <- &heartbeatpb.TableSpanStatus{
+		ID:              d.id.ToPB(),
+		ComponentStatus: heartbeatpb.ComponentState_Working,
+		CheckpointTs:    d.GetCheckpointTs(),
+		Mode:            d.GetMode(),
 	}
 }
 
