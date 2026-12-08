@@ -23,7 +23,7 @@ function wait_ignore_sql_ddl() {
 	if [ "$SINK_TYPE" == "storage" ]; then
 		# A scan is logged before its files are applied. The next scan proves that
 		# all files in the preceding scan, including other tables, were applied.
-		ensure 20 "test \"\$(sed -n '/storage consumer scan done/s/.*checkpointTs=\([0-9]*\).*/\1/p' \
+		ensure 20 "test \"\$(sed -nE '/storage( consumer)? scan done/s/.*checkpointTs=([0-9]+).*/\1/p' \
 			'$WORK_DIR/cdc_storage_consumer.log' | tail -n 2 | sed '\$d')\" -gt '$target_ts'"
 	fi
 }
