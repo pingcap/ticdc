@@ -21,6 +21,7 @@ import (
 
 	"github.com/pingcap/ticdc/pkg/common"
 	"github.com/pingcap/ticdc/pkg/metering"
+	"github.com/prometheus/client_golang/prometheus"
 )
 
 type maintainerState struct {
@@ -28,20 +29,34 @@ type maintainerState struct {
 	lastTotal       uint64
 }
 
+type pendingDelta struct {
+	cfID  common.ChangeFeedID
+	bytes uint64
+}
+
+// Snapshot holds a deterministic batch of unreported records and the
+// per-changefeed amounts to deduct upon Commit.
+type Snapshot struct {
+	Records []metering.Record
+	Total   uint64
+	deltas  []pendingDelta
+}
+
 // Accumulator buffers unreported per-changefeed traffic deltas in memory.
-// Monotonic maintainer baselines are tracked per ChangeFeedID, while unreported byte
-// balances are keyed by DisplayName so concurrent deletions and uploads stay decoupled.
+// All per-changefeed tracking state is keyed by common.ChangeFeedID.
 type Accumulator struct {
 	mu               sync.Mutex
 	lastByChangefeed map[common.ChangeFeedID]maintainerState
-	pending          map[common.ChangeFeedDisplayName]uint64
+	pending          map[common.ChangeFeedID]uint64
+	pendingGauges    map[common.ChangeFeedID]prometheus.Gauge
 }
 
 // NewAccumulator creates an empty in-memory metering accumulator.
 func NewAccumulator() *Accumulator {
 	return &Accumulator{
 		lastByChangefeed: make(map[common.ChangeFeedID]maintainerState),
-		pending:          make(map[common.ChangeFeedDisplayName]uint64),
+		pending:          make(map[common.ChangeFeedID]uint64),
+		pendingGauges:    make(map[common.ChangeFeedID]prometheus.Gauge),
 	}
 }
 
@@ -78,16 +93,18 @@ func (m *Accumulator) Observe(cfID common.ChangeFeedID, maintainerEpoch, totalBy
 	switch {
 	case maintainerEpoch > state.maintainerEpoch:
 		if totalBytes > 0 {
-			m.pending[cfID.DisplayName] += totalBytes
+			m.pending[cfID] += totalBytes
+			m.pendingGaugeFor(cfID).Set(float64(m.pending[cfID]))
 		}
 		m.lastByChangefeed[cfID] = maintainerState{
 			maintainerEpoch: maintainerEpoch,
 			lastTotal:       totalBytes,
 		}
 	case maintainerEpoch == state.maintainerEpoch && totalBytes > state.lastTotal:
-		m.pending[cfID.DisplayName] += totalBytes - state.lastTotal
+		m.pending[cfID] += totalBytes - state.lastTotal
 		state.lastTotal = totalBytes
 		m.lastByChangefeed[cfID] = state
+		m.pendingGaugeFor(cfID).Set(float64(m.pending[cfID]))
 	}
 }
 
@@ -97,27 +114,61 @@ func (m *Accumulator) Forget(cfID common.ChangeFeedID) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	delete(m.lastByChangefeed, cfID)
+	if m.pending[cfID] == 0 {
+		m.deletePendingGauge(cfID)
+	}
+}
+
+func (m *Accumulator) pendingGaugeFor(cfID common.ChangeFeedID) prometheus.Gauge {
+	if g, ok := m.pendingGauges[cfID]; ok {
+		return g
+	}
+	g := pendingBytesGauge.WithLabelValues(cfID.Keyspace(), cfID.Name())
+	m.pendingGauges[cfID] = g
+	return g
+}
+
+func (m *Accumulator) deletePendingGauge(cfID common.ChangeFeedID) {
+	if _, ok := m.pendingGauges[cfID]; !ok {
+		return
+	}
+	delete(m.pendingGauges, cfID)
+	pendingBytesGauge.DeleteLabelValues(cfID.Keyspace(), cfID.Name())
+}
+
+func (m *Accumulator) deleteAllMetrics() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for cfID := range m.pendingGauges {
+		pendingBytesGauge.DeleteLabelValues(cfID.Keyspace(), cfID.Name())
+	}
+	clear(m.pendingGauges)
 }
 
 // Snapshot returns a deterministic batch of all positive pending balances
 // and the total buffered bytes without holding the mutex across network I/O.
-func (m *Accumulator) Snapshot() ([]metering.Record, uint64) {
+func (m *Accumulator) Snapshot() Snapshot {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	if len(m.pending) == 0 {
-		return nil, 0
+		return Snapshot{}
 	}
 	records := make([]metering.Record, 0, len(m.pending))
+	deltas := make([]pendingDelta, 0, len(m.pending))
 	var total uint64
-	for name, bytes := range m.pending {
+	for cfID, bytes := range m.pending {
 		if bytes == 0 {
 			continue
 		}
 		total += bytes
+		deltas = append(deltas, pendingDelta{
+			cfID:  cfID,
+			bytes: bytes,
+		})
 		records = append(records, metering.Record{
-			KeyspaceName:   name.Keyspace,
-			ChangefeedName: name.Name,
+			KeyspaceName:   cfID.Keyspace(),
+			ChangefeedName: cfID.Name(),
 			EffectiveBytes: bytes,
 		})
 	}
@@ -127,24 +178,34 @@ func (m *Accumulator) Snapshot() ([]metering.Record, uint64) {
 		}
 		return cmp.Compare(a.ChangefeedName, b.ChangefeedName)
 	})
-	return records, total
+	return Snapshot{
+		Records: records,
+		Total:   total,
+		deltas:  deltas,
+	}
 }
 
 // Commit deducts only the snapshotted amounts after a successful upload,
 // preserving increments received concurrently during the upload, and returns
 // the remaining buffered bytes.
-func (m *Accumulator) Commit(records []metering.Record) uint64 {
+func (m *Accumulator) Commit(snap Snapshot) uint64 {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	for _, r := range records {
-		key := common.ChangeFeedDisplayName{Keyspace: r.KeyspaceName, Name: r.ChangefeedName}
-		cur := m.pending[key]
-		if cur <= r.EffectiveBytes {
-			delete(m.pending, key)
+	for _, d := range snap.deltas {
+		cur := m.pending[d.cfID]
+		if cur <= d.bytes {
+			delete(m.pending, d.cfID)
+			if _, tracked := m.lastByChangefeed[d.cfID]; tracked {
+				m.pendingGaugeFor(d.cfID).Set(0)
+			} else {
+				m.deletePendingGauge(d.cfID)
+			}
 			continue
 		}
-		m.pending[key] = cur - r.EffectiveBytes
+		remainingForKey := cur - d.bytes
+		m.pending[d.cfID] = remainingForKey
+		m.pendingGaugeFor(d.cfID).Set(float64(remainingForKey))
 	}
 	var remaining uint64
 	for _, bytes := range m.pending {

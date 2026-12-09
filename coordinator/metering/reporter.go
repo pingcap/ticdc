@@ -106,31 +106,34 @@ func waitUntil(ctx context.Context, deadline time.Time) bool {
 }
 
 func (r *Reporter) reportAt(ctx context.Context, reportTime time.Time) error {
-	records, _ := r.accumulator.Snapshot()
-	if len(records) == 0 {
+	snap := r.accumulator.Snapshot()
+	if len(snap.Records) == 0 {
 		return nil
 	}
 	ts := reportTime.Truncate(time.Minute).Unix()
 
-	err := r.uploader.Upload(ctx, ts, records)
+	err := r.uploader.Upload(ctx, ts, snap.Records)
 	if err != nil {
 		if ctx.Err() == nil {
 			if errors.Is(err, writer.ErrFileExists) {
+				uploadConflictTotal.Inc()
 				log.Warn("traffic metering object already exists, deferring upload to next minute",
 					zap.Int64("timestamp", ts),
-					zap.Int("recordCount", len(records)),
+					zap.Int("recordCount", len(snap.Records)),
 					zap.Error(err))
 			} else {
+				uploadFailureTotal.Inc()
 				log.Error("upload traffic metering delta failed",
 					zap.Int64("timestamp", ts),
-					zap.Int("recordCount", len(records)),
+					zap.Int("recordCount", len(snap.Records)),
 					zap.Error(err))
 			}
 		}
 		return err
 	}
 
-	r.accumulator.Commit(records)
+	r.accumulator.Commit(snap)
+	uploadedBytesTotal.Add(float64(snap.Total))
 	return nil
 }
 
@@ -152,13 +155,18 @@ func (r *Reporter) flushOnShutdown() {
 		flushTS = flushTS.Add(time.Minute)
 	}
 	if err != nil {
+		if flushCtx.Err() != nil {
+			uploadFailureTotal.Inc()
+		}
 		log.Error("flush traffic metering on shutdown failed",
 			zap.Int64("timestamp", flushTS.Unix()),
 			zap.Error(err))
 	}
 }
 
-// Close releases the underlying storage uploader.
+// Close releases the underlying storage uploader and deletes per-changefeed gauges
+// tracked by this coordinator term.
 func (r *Reporter) Close() {
+	r.accumulator.deleteAllMetrics()
 	r.uploader.Close()
 }

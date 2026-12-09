@@ -210,6 +210,14 @@ During its term, Coordinator uploads per-minute **incremental traffic deltas** f
 - **Best-effort final delta on deletion**: deleting a changefeed releases its baseline tracking while retaining any unreported `pendingBytes` in memory without I/O, keeping external delete operations non-blocking and avoiding extra small-file writes; these balances are merged into the next whole-minute upload or shutdown flush.
 - **Graceful shutdown budget**: on exit, Coordinator cancels any in-flight periodic upload and performs a best-effort synchronous flush of unreported `pendingBytes` to the **next unused whole-minute timestamp** under an independent 10-second timeout before closing the reporter client (advancing the minute slot on `ErrFileExists` up to 5 attempts and stopping on non-conflict errors), keeping shutdown within the global 30-second graceful shutdown budget.
 
+#### 4. Metrics and Error Logging
+
+- **Prometheus metrics** (registered under `ticdc_metering_*` via `coordinator/metering`):
+  - `ticdc_metering_uploaded_bytes_total` (`Counter`): cluster-level cumulative effective bytes successfully uploaded.
+  - `ticdc_metering_pending_bytes{keyspace/namespace, changefeed}` (`GaugeVec`): current unreported bytes buffered in Coordinator memory per changefeed (series deleted via label removal after changefeed deletion drains to `0` and on Coordinator term close).
+  - `ticdc_metering_upload_error_total{reason}` (`CounterVec`, `reason ∈ {"conflict", "failure"}`): cluster-level counts of `ErrFileExists` deferrals and terminal upload/shutdown-flush failures.
+- **Error-only logging**: normal uploads and empty cycles emit no logs; `ErrFileExists` deferrals log `Warn`, and terminal upload or shutdown-flush errors log `Error` with sensitive URL fields masked.
+
 ---
 
 ### Benefits
