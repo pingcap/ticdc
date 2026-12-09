@@ -81,8 +81,6 @@ type Writer struct {
 	writtenRows atomic.Int64
 	// droppedRows counts cumulative rows dropped as durable or active replays.
 	droppedRows int64
-	// maxInFlightBytes overrides defaultMaxInFlightBytes in tests (0 uses the default).
-	maxInFlightBytes int64
 	// onWait is a test hook invoked right before waitUntil blocks on in-flight work.
 	onWait func()
 
@@ -356,13 +354,6 @@ func (w *Writer) Flush(ctx context.Context) error {
 	return nil
 }
 
-func (w *Writer) inFlightLimit() int64 {
-	if w.maxInFlightBytes > 0 {
-		return w.maxInFlightBytes
-	}
-	return defaultMaxInFlightBytes
-}
-
 func (w *Writer) submitPendingDML(ctx context.Context) error {
 	if len(w.pendingDML) == 0 {
 		return nil
@@ -397,13 +388,12 @@ func (w *Writer) submitPendingDML(ctx context.Context) error {
 }
 
 func (w *Writer) submitDML(ctx context.Context, dml *event.DMLEvent) error {
-	limit := w.inFlightLimit()
 	incomingBytes := dmlBytes(dml)
 	if err := w.waitUntil(ctx, func() bool {
 		table := w.inFlightTables[dml.PhysicalTableID]
 		schemaReady := table == nil || sameTableSchema(table.schema, dml.TableInfo)
 		// Allow one event when empty so a large transaction never deadlocks.
-		capacityReady := len(w.inFlight) == 0 || w.inFlightBytes+incomingBytes <= limit
+		capacityReady := len(w.inFlight) == 0 || w.inFlightBytes+incomingBytes <= defaultMaxInFlightBytes
 		return schemaReady && capacityReady
 	}); err != nil {
 		return err

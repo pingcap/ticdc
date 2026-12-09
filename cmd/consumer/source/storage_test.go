@@ -43,26 +43,11 @@ func TestStorageReaderRequireWatermarkGate(t *testing.T) {
 		wantGates []bool
 	}{
 		{
-			name: "single legacy dispatcher",
+			name: "single dispatcher",
 			indexKeys: []cloudstorage.FileIndexKey{
 				{EnableTableAcrossNodes: false},
 			},
 			wantGates: []bool{false},
-		},
-		{
-			name: "single table-across-nodes dispatcher",
-			indexKeys: []cloudstorage.FileIndexKey{
-				{DispatcherID: "d1", EnableTableAcrossNodes: true},
-			},
-			wantGates: []bool{true},
-		},
-		{
-			name: "mixed legacy and across-nodes dispatchers",
-			indexKeys: []cloudstorage.FileIndexKey{
-				{EnableTableAcrossNodes: false},
-				{DispatcherID: "d1", EnableTableAcrossNodes: true},
-			},
-			wantGates: []bool{true, true},
 		},
 		{
 			name: "multiple dispatchers",

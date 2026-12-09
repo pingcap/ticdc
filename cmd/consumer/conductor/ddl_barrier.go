@@ -17,6 +17,7 @@ package conductor
 import (
 	"cmp"
 	"slices"
+	"strings"
 
 	"github.com/pingcap/log"
 	"github.com/pingcap/ticdc/pkg/common"
@@ -151,7 +152,7 @@ func (b ddlBarrier) blocksTable(tableID int64, schemaName, tableName string) boo
 		if schemaName == "" {
 			return true
 		}
-		return schemaName == b.schema
+		return strings.EqualFold(schemaName, b.schema)
 	case ddlScopeTables:
 		if tableID != 0 && slices.Contains(b.tableIDs, tableID) {
 			return true
@@ -160,8 +161,8 @@ func (b ddlBarrier) blocksTable(tableID int64, schemaName, tableName string) boo
 			return len(b.tableIDs) == 0
 		}
 		for _, target := range b.tables {
-			if (target.SchemaName == "" || schemaName == "" || schemaName == target.SchemaName) &&
-				tableName == target.TableName {
+			if (target.SchemaName == "" || schemaName == "" || strings.EqualFold(schemaName, target.SchemaName)) &&
+				strings.EqualFold(tableName, target.TableName) {
 				return true
 			}
 		}
@@ -183,11 +184,11 @@ func isIndependentCreateDDL(ddl *event.DDLEvent) bool {
 }
 
 func ddlMatchesSchema(b ddlBarrier, schema string) bool {
-	if b.event.SchemaName != "" && b.event.SchemaName == schema {
+	if b.event.SchemaName != "" && strings.EqualFold(b.event.SchemaName, schema) {
 		return true
 	}
 	return slices.ContainsFunc(b.tables, func(t event.SchemaTableName) bool {
-		return t.SchemaName == "" || t.SchemaName == schema
+		return t.SchemaName == "" || strings.EqualFold(t.SchemaName, schema)
 	})
 }
 
@@ -197,7 +198,7 @@ func ddlBarriersConflict(earlier, later ddlBarrier) bool {
 	}
 	if later.scope == ddlScopeDB {
 		if earlier.scope == ddlScopeDB {
-			return earlier.schema == later.schema
+			return strings.EqualFold(earlier.schema, later.schema)
 		}
 		return ddlMatchesSchema(earlier, later.schema)
 	}
@@ -211,8 +212,8 @@ func ddlBarriersConflict(earlier, later ddlBarrier) bool {
 	}
 	return slices.ContainsFunc(earlier.tables, func(ta event.SchemaTableName) bool {
 		return slices.ContainsFunc(later.tables, func(tb event.SchemaTableName) bool {
-			return (ta.SchemaName == "" || tb.SchemaName == "" || ta.SchemaName == tb.SchemaName) &&
-				ta.TableName == tb.TableName
+			return (ta.SchemaName == "" || tb.SchemaName == "" || strings.EqualFold(ta.SchemaName, tb.SchemaName)) &&
+				strings.EqualFold(ta.TableName, tb.TableName)
 		})
 	})
 }

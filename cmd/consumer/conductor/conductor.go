@@ -23,6 +23,7 @@ import (
 	"maps"
 	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/pingcap/log"
@@ -566,8 +567,8 @@ func (c *Conductor) deleteTableSources(barrier ddlBarrier) {
 	}
 	maps.DeleteFunc(c.tableSources, func(_ int64, src tableSource) bool {
 		return src.name.table != "" && slices.ContainsFunc(barrier.tables, func(target event.SchemaTableName) bool {
-			return (target.SchemaName == "" || src.name.schema == "" || src.name.schema == target.SchemaName) &&
-				src.name.table == target.TableName
+			return (target.SchemaName == "" || src.name.schema == "" || strings.EqualFold(src.name.schema, target.SchemaName)) &&
+				strings.EqualFold(src.name.table, target.TableName)
 		})
 	})
 }
@@ -578,7 +579,7 @@ func (c *Conductor) deleteSchemaTableSources(schema string) {
 		return
 	}
 	maps.DeleteFunc(c.tableSources, func(_ int64, src tableSource) bool {
-		return src.name.schema == schema
+		return strings.EqualFold(src.name.schema, schema)
 	})
 }
 

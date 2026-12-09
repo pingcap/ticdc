@@ -561,7 +561,7 @@ func TestOpenFastDecodeMalformedNumbersAndEpochWrap(t *testing.T) {
 	d3.PostFlush()
 
 	// Partial-parse fallback must also clear previously parsed column token slices.
-	_, ok = dec.fast.decodeDMLEvent(wideKey, []byte(`{"u":{"id":{"t":3,"h":true,"f":11,"v":1},"a":{"t":15,"v":"partial_tok"},"b":{"t":3,"v":1}}}`), wideInfo, buildColMap(wideInfo))
+	_, ok = dec.fast.decodeDMLEvent(wideKey, []byte(`{"u":{"id":{"t":3,"h":true,"f":11,"v":1},"a":{"t":15,"v":"partial_tok"},"b":{"unknown":1}}}`), wideInfo, buildColMap(wideInfo))
 	require.False(t, ok)
 	assertFastColTokensCleared(t, dec.fast.updCols)
 	assertFastColTokensCleared(t, dec.fast.preCols)
