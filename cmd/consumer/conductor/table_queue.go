@@ -97,10 +97,6 @@ func rowTypeOrder(rt common.RowType) uint8 {
 // files. Mixed-row events or standalone UPDATE halves share order 1 and preserve
 // arrival order.
 func dmlRowOrder(dml *event.DMLEvent) uint8 {
-	if len(dml.RowTypes) == 0 {
-		return 1
-	}
-
 	first := dml.RowTypes[0]
 	for _, rt := range dml.RowTypes[1:] {
 		if rt != first {
@@ -132,8 +128,5 @@ func insertDMLEntry(entries []queuedDML, item queuedDML) ([]queuedDML, bool) {
 }
 
 func dmlMemoryBytes(item *event.DMLEvent) int64 {
-	if item.Rows == nil {
-		return dmlEventOverheadBytes
-	}
 	return dmlEventOverheadBytes + item.Rows.MemoryUsage()
 }

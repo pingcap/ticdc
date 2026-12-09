@@ -73,10 +73,6 @@ func (p *pacer) advance(id int32, ts uint64) {
 		return
 	}
 
-	if id < 0 || int(id) >= len(p.watermarks) {
-		return
-	}
-
 	if ts <= p.watermarks[id] {
 		return
 	}
@@ -122,9 +118,6 @@ func (p *pacer) partitionCount() int {
 func (p *pacer) partitionWatermark(id int32) uint64 {
 	if len(p.watermarks) == 0 {
 		return p.global
-	}
-	if id < 0 || int(id) >= len(p.watermarks) {
-		return 0
 	}
 	return p.watermarks[id]
 }

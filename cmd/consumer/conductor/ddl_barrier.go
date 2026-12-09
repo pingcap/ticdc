@@ -136,12 +136,7 @@ func newDDLBarrier(ddl *event.DDLEvent) ddlBarrier {
 }
 
 func (b ddlBarrier) blocks(tableID int64, info *common.TableInfo) bool {
-	var schemaName, tableName string
-	if info != nil {
-		schemaName = info.GetSchemaName()
-		tableName = info.GetTableName()
-	}
-	return b.blocksTable(tableID, schemaName, tableName)
+	return b.blocksTable(tableID, info.GetSchemaName(), info.GetTableName())
 }
 
 func (b ddlBarrier) blocksTable(tableID int64, schemaName, tableName string) bool {
@@ -149,19 +144,13 @@ func (b ddlBarrier) blocksTable(tableID int64, schemaName, tableName string) boo
 	case ddlScopeAll:
 		return true
 	case ddlScopeDB:
-		if schemaName == "" {
-			return true
-		}
 		return strings.EqualFold(schemaName, b.schema)
 	case ddlScopeTables:
-		if tableID != 0 && slices.Contains(b.tableIDs, tableID) {
+		if slices.Contains(b.tableIDs, tableID) {
 			return true
 		}
-		if tableName == "" {
-			return len(b.tableIDs) == 0
-		}
 		for _, target := range b.tables {
-			if (target.SchemaName == "" || schemaName == "" || strings.EqualFold(schemaName, target.SchemaName)) &&
+			if (target.SchemaName == "" || strings.EqualFold(schemaName, target.SchemaName)) &&
 				strings.EqualFold(tableName, target.TableName) {
 				return true
 			}
@@ -303,10 +292,6 @@ func ddlProcessedTables(ddlEvent *event.DDLEvent) []event.SchemaTableName {
 
 func appendDDLTableNames(names []event.SchemaTableName, defaultSchema string, tables ...*ast.TableName) []event.SchemaTableName {
 	for _, table := range tables {
-		if table == nil {
-			continue
-		}
-
 		names = append(names, event.SchemaTableName{
 			SchemaName: cmp.Or(table.Schema.O, defaultSchema),
 			TableName:  table.Name.O,

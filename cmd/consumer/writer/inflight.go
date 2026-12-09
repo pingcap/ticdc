@@ -105,10 +105,9 @@ func (w *Writer) completeInFlight(id uint64, rows int64) {
 
 		table := w.inFlightTables[item.tableID]
 		table.count--
-		if table.count <= 0 {
+		if table.count == 0 {
 			delete(w.inFlightTables, item.tableID)
-		}
-		if table.count > 0 {
+		} else {
 			table.minTs.remove(item.commitTs, table.count)
 		}
 	}

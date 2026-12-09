@@ -539,13 +539,6 @@ func (c *storageReader) Read(ctx context.Context) ([]*Payload, error) {
 			c.dispatchedFiles++
 		}
 
-		if schema == nil {
-			log.Panic("storage DML file has no matching schema",
-				zap.String("schema", key.Schema),
-				zap.String("table", key.Table),
-				zap.Uint64("tableVersion", key.TableVersion))
-		}
-
 		if key.IsSchemaFileDMLPathKey() && (schema.Query == "" || key.TableVersion <= ddlWatermark) {
 			continue
 		}
@@ -699,9 +692,6 @@ func newS3Client(ctx context.Context, uri *url.URL) *s3.Client {
 	}
 
 	s3Backend := backend.GetS3()
-	if s3Backend == nil {
-		log.Panic("storage client initialization failed", zap.String("uri", util.MaskSensitiveDataInURIForError(uri.String())))
-	}
 
 	region := s3Backend.GetRegion()
 	cfgOpts := []func(*awsconfig.LoadOptions) error{

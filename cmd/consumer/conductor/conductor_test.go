@@ -320,12 +320,13 @@ func TestConductorConfirmPositions(t *testing.T) {
 	}
 
 	// Partition 0: larger CommitTs (500) followed by smaller CommitTs (150).
-	acceptAndRecord(&event.DMLEvent{CommitTs: 500, PhysicalTableID: 1}, &source.Payload{
+	t1 := newTestTableInfo(1, "t1", 100, "id", "v")
+	acceptAndRecord(newInsertDML(t1, 500, 1, 10), &source.Payload{
 		Partition: 0,
 		Offset:    1,
 		Ack:       func(context.Context) error { acked0.Store(1); return nil },
 	})
-	acceptAndRecord(&event.DMLEvent{CommitTs: 150, PhysicalTableID: 1}, &source.Payload{
+	acceptAndRecord(newInsertDML(t1, 150, 2, 20), &source.Payload{
 		Partition: 0,
 		Offset:    2,
 		Ack:       func(context.Context) error { acked0.Store(2); return nil },

@@ -43,9 +43,6 @@ func newPulsarReader(opts Options) *pulsarReader {
 	consumerID := opts.ConsumerID
 	replicaConfig := opts.ReplicaConfig
 	topic := strings.Trim(upstreamURI.Path, "/")
-	if strings.Contains(topic, ",") {
-		log.Panic("consumer accepts one Pulsar topic", zap.String("topic", topic))
-	}
 
 	query := upstreamURI.Query()
 	pulsarConfig := config.PulsarConfig{}
@@ -56,9 +53,6 @@ func newPulsarReader(opts Options) *pulsarReader {
 	tlsTrustCerts := cmp.Or(query.Get("ca"), opts.TLS.CA, util.GetOrZero(pulsarConfig.TLSTrustCertsFilePath))
 	tlsCert := cmp.Or(query.Get("cert"), opts.TLS.Cert, util.GetOrZero(pulsarConfig.TLSCertificateFile))
 	tlsKey := cmp.Or(query.Get("key"), opts.TLS.Key, util.GetOrZero(pulsarConfig.TLSKeyFilePath))
-	if (tlsCert == "") != (tlsKey == "") {
-		log.Panic("pulsar TLS certificate and key must be configured together")
-	}
 
 	authentication, useTLS := pulsarAuthentication(query, pulsarConfig, opts.PulsarAuth)
 
@@ -211,25 +205,10 @@ func pulsarAuthentication(query url.Values, pulsarConfig config.PulsarConfig, au
 	tokenFile := cmp.Or(query.Get("token-from-file"), util.GetOrZero(pulsarConfig.TokenFromFile))
 	basicUser := cmp.Or(query.Get("basic-user-name"), util.GetOrZero(pulsarConfig.BasicUserName))
 	basicPass := cmp.Or(query.Get("basic-password"), util.GetOrZero(pulsarConfig.BasicPassword))
-	if (basicUser == "") != (basicPass == "") {
-		log.Panic("pulsar basic username and password must be configured together")
-	}
 	certificate := cmp.Or(query.Get("auth-tls-certificate-path"), authOpts.TLSCertificatePath, util.GetOrZero(pulsarConfig.AuthTLSCertificatePath))
 	key := cmp.Or(query.Get("auth-tls-private-key-path"), authOpts.TLSPrivateKeyPath, util.GetOrZero(pulsarConfig.AuthTLSPrivateKeyPath))
-	if (certificate == "") != (key == "") {
-		log.Panic("pulsar authentication certificate and key must be configured together")
-	}
 
 	useOAuth2 := cmp.Or(oauth2.OAuth2IssuerURL, oauth2.OAuth2ClientID, oauth2.OAuth2PrivateKey, oauth2.OAuth2Audience, oauth2.OAuth2Scope) != ""
-	var authCount int
-	for _, enabled := range []bool{token != "", tokenFile != "", basicUser != "", certificate != "", useOAuth2} {
-		if enabled {
-			authCount++
-		}
-	}
-	if authCount > 1 {
-		log.Panic("configure only one Pulsar authentication method")
-	}
 
 	var authCfg config.PulsarConfig
 	switch {
@@ -244,9 +223,6 @@ func pulsarAuthentication(query url.Values, pulsarConfig config.PulsarConfig, au
 		authCfg.AuthTLSCertificatePath = &certificate
 		authCfg.AuthTLSPrivateKeyPath = &key
 	case useOAuth2:
-		if oauth2.OAuth2IssuerURL == "" || oauth2.OAuth2ClientID == "" || oauth2.OAuth2PrivateKey == "" || oauth2.OAuth2Audience == "" {
-			log.Panic("pulsar OAuth2 requires issuer, client ID, private key and audience")
-		}
 		authCfg.OAuth2 = &oauth2
 	}
 

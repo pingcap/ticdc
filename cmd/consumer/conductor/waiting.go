@@ -45,9 +45,9 @@ type waitingBuffer struct {
 	tables map[event.SchemaTableName]int
 	// count totals all parked Simple row messages across all schemas.
 	count int
-	// minTs stores the earliest non-zero CommitTs across parked items to cap effectiveWatermark.
+	// minTs stores the earliest CommitTs across parked items to cap effectiveWatermark.
 	minTs uint64
-	// maxTs stores the latest non-zero CommitTs across parked items to exempt stalled partitions in pacer.
+	// maxTs stores the latest CommitTs across parked items to exempt stalled partitions in pacer.
 	maxTs uint64
 }
 
@@ -75,19 +75,17 @@ func (w *waitingBuffer) park(pending *simple.PendingMessage, partition int32, of
 	prevTableWaiting = w.tables[tk]
 	w.tables[tk] = prevTableWaiting + 1
 	w.count++
-	if pending.CommitTs != 0 {
-		if w.minTs == 0 || pending.CommitTs < w.minTs {
-			w.minTs = pending.CommitTs
-		}
-		if pending.CommitTs > w.maxTs {
-			w.maxTs = pending.CommitTs
-		}
+	if w.minTs == 0 || pending.CommitTs < w.minTs {
+		w.minTs = pending.CommitTs
+	}
+	if pending.CommitTs > w.maxTs {
+		w.maxTs = pending.CommitTs
 	}
 	return itemBytes, prevTableWaiting
 }
 
 func (w *waitingBuffer) wake(info *common.TableInfo) ([]waitingDML, int64) {
-	if info == nil || info.TableName.Schema == "" || info.TableName.Table == "" {
+	if w.count == 0 || info == nil {
 		return nil, 0
 	}
 
@@ -105,7 +103,7 @@ func (w *waitingBuffer) wake(info *common.TableInfo) ([]waitingDML, int64) {
 	tk := event.SchemaTableName{SchemaName: info.TableName.Schema, TableName: info.TableName.Table}
 	remaining := w.tables[tk] - len(items)
 	w.tables[tk] = remaining
-	if remaining <= 0 {
+	if remaining == 0 {
 		delete(w.tables, tk)
 	}
 	w.count -= len(items)
@@ -119,7 +117,7 @@ func (w *waitingBuffer) wake(info *common.TableInfo) ([]waitingDML, int64) {
 }
 
 func (w *waitingBuffer) hasTable(info *common.TableInfo) bool {
-	if w.count == 0 || info == nil {
+	if w.count == 0 {
 		return false
 	}
 	return w.tables[event.SchemaTableName{SchemaName: info.GetSchemaName(), TableName: info.GetTableName()}] > 0
@@ -130,9 +128,6 @@ func (w *waitingBuffer) recomputeBounds() {
 	for _, items := range w.items {
 		for _, item := range items {
 			ts := item.pending.CommitTs
-			if ts == 0 {
-				continue
-			}
 			if minTs == 0 || ts < minTs {
 				minTs = ts
 			}

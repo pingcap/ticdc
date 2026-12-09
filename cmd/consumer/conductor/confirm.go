@@ -62,7 +62,7 @@ func newConfirmTracker() confirmTracker {
 // record registers a confirmable source position once its decoded events have
 // been accepted and flushed.
 func (t *confirmTracker) record(marker uint64, payload *source.Payload) {
-	if payload == nil || payload.Ack == nil {
+	if payload.Ack == nil {
 		return
 	}
 
@@ -154,11 +154,11 @@ func (t *confirmTracker) dropPositions(partition int32, count int) {
 	defer t.mu.Unlock()
 
 	pending := t.positions[partition]
-	if count <= 0 || len(pending) == 0 {
+	if count <= 0 {
 		return
 	}
 
-	pending = slices.Delete(pending, 0, min(count, len(pending)))
+	pending = slices.Delete(pending, 0, count)
 	if len(pending) == 0 && cap(pending) > 1024 {
 		t.positions[partition] = nil
 		return

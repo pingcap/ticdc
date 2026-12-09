@@ -24,11 +24,7 @@ import (
 )
 
 func dmlBytes(dml *event.DMLEvent) int64 {
-	var size int64
-	if dml.Rows != nil {
-		size = dml.Rows.MemoryUsage()
-	}
-	return max(size, dml.ApproximateSize, 1)
+	return max(dml.Rows.MemoryUsage(), dml.ApproximateSize, 1)
 }
 
 func canMergeDML(prev, dml *event.DMLEvent) bool {
@@ -46,14 +42,7 @@ func canMergeDML(prev, dml *event.DMLEvent) bool {
 func mergeDMLEvent(dst, src *event.DMLEvent) {
 	dstRowTypeCount := len(dst.RowTypes)
 	srcRowTypeCount := len(src.RowTypes)
-	if src.Rows != nil && src.Rows.NumRows() > 0 {
-		switch dst.Rows {
-		case nil:
-			dst.Rows = src.Rows
-		default:
-			dst.Rows.Append(src.Rows, 0, src.Rows.NumRows())
-		}
-	}
+	dst.Rows.Append(src.Rows, 0, src.Rows.NumRows())
 	dst.RowTypes = append(dst.RowTypes, src.RowTypes...)
 	dst.RowKeys = appendOptionalDMLValues(dst.RowKeys, src.RowKeys, dstRowTypeCount, srcRowTypeCount)
 	// Checksums track logical rows (Length), whereas updates occupy two physical rows.
@@ -114,9 +103,6 @@ func sameColumnInfo(a, b *timodel.ColumnInfo) bool {
 	if a == b {
 		return true
 	}
-	if a == nil || b == nil {
-		return false
-	}
 	return a.ID == b.ID &&
 		a.Offset == b.Offset &&
 		a.State == b.State &&
@@ -136,9 +122,6 @@ func sameIndexInfo(a, b *timodel.IndexInfo) bool {
 	if a == b {
 		return true
 	}
-	if a == nil || b == nil {
-		return false
-	}
 	return a.ID == b.ID &&
 		a.Name.O == b.Name.O &&
 		a.Primary == b.Primary &&
@@ -148,9 +131,6 @@ func sameIndexInfo(a, b *timodel.IndexInfo) bool {
 			if ca == cb {
 				return true
 			}
-			if ca == nil || cb == nil {
-				return false
-			}
 			return ca.Offset == cb.Offset && ca.Length == cb.Length && ca.Name.O == cb.Name.O
 		})
 }
@@ -158,9 +138,6 @@ func sameIndexInfo(a, b *timodel.IndexInfo) bool {
 func sameTableSchema(a, b *common.TableInfo) bool {
 	if a == b {
 		return true
-	}
-	if a == nil || b == nil {
-		return false
 	}
 	return a.GetUpdateTS() == b.GetUpdateTS() &&
 		a.GetSchemaName() == b.GetSchemaName() &&

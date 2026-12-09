@@ -349,14 +349,6 @@ func (f *Future) Ready(ctx context.Context) error {
 // and validates its original partition routing. Called serially by Conductor.
 func (d *Group) DecodePending(pending *simple.PendingMessage, tableInfo *commonType.TableInfo, partition int32, offset int64) *event.DMLEvent {
 	dml := d.pendingDecoder.DecodeDMLWithInfo(pending, tableInfo)
-	if dml == nil {
-		log.Panic("consumer DML decoding failed",
-			zap.Int32("partition", partition),
-			zap.Int64("offset", offset),
-			zap.String("schema", pending.Schema),
-			zap.String("table", pending.Table),
-			zap.Uint64("tableVersion", pending.SchemaVersion))
-	}
 
 	if d.validator != nil {
 		d.validator.CheckDML(dml, partition, offset)
@@ -366,17 +358,6 @@ func (d *Group) DecodePending(pending *simple.PendingMessage, tableInfo *commonT
 }
 
 func (d *Group) addRow(f *Future, dml *event.DMLEvent) {
-	if dml == nil {
-		log.Panic("consumer DML decoding failed",
-			zap.Int32("partition", f.Payload.Partition),
-			zap.Int64("offset", f.Payload.Offset))
-	}
-	if dml.CommitTs == 0 {
-		log.Panic("consumer DML event has zero CommitTs",
-			zap.Int32("partition", f.Payload.Partition),
-			zap.Int64("offset", f.Payload.Offset))
-	}
-
 	if d.validator != nil {
 		d.validator.CheckDML(dml, f.Payload.Partition, f.Payload.Offset)
 	}
@@ -438,13 +419,7 @@ func (d *Group) decodeInput(ctx context.Context, dec common.EventDecoder, future
 				}
 			}
 
-			dml := dec.NextDMLEvent()
-			if dml == nil {
-				log.Panic("consumer DML decoding failed",
-					zap.Int32("partition", payload.Partition),
-					zap.Int64("offset", payload.Offset))
-			}
-			d.addRow(future, dml)
+			d.addRow(future, dec.NextDMLEvent())
 		case common.MessageTypeDDL:
 			ddlEvent := dec.NextDDLEvent()
 			if ddlEvent.IsBootstrap || ddlEvent.Query == "" {
@@ -515,19 +490,6 @@ func (d *Group) decodeStorage(ctx context.Context, future *Future) error {
 		}
 
 		dml := decoder.NextDMLEvent()
-		if dml == nil {
-			log.Panic("consumer DML decoding failed",
-				zap.String("schema", schema.Schema),
-				zap.String("table", schema.Table),
-				zap.Uint64("tableVersion", schema.TableVersion))
-		}
-		if dml.CommitTs == 0 {
-			log.Panic("consumer DML event has zero CommitTs",
-				zap.String("schema", schema.Schema),
-				zap.String("table", schema.Table),
-				zap.Uint64("tableVersion", schema.TableVersion))
-		}
-
 		dml.PhysicalTableID = payload.File.TableID
 		dml.TableInfo.UpdateTS = schema.TableVersion
 		future.Events = append(future.Events, dml)

@@ -23,7 +23,6 @@ import (
 	"github.com/pingcap/ticdc/cmd/consumer/source"
 	cmdutil "github.com/pingcap/ticdc/cmd/util"
 	"github.com/pingcap/ticdc/pkg/config"
-	"github.com/pingcap/ticdc/pkg/filter"
 	"github.com/pingcap/ticdc/pkg/sink/codec/common"
 	"github.com/pingcap/ticdc/pkg/util"
 	"go.uber.org/zap"
@@ -32,20 +31,12 @@ import (
 // parseRequiredURI panics with the raw URI: the consumer is an internal testing
 // tool, so keeping the original input helps analyze failures and no masking is needed.
 func parseRequiredURI(rawURI string) *url.URL {
-	if rawURI == "" {
-		log.Panic("consumer URI is required", zap.String("rawURI", rawURI))
-	}
-
 	uri, err := url.Parse(rawURI)
 	if err != nil {
 		log.Panic("consumer URI parsing failed", zap.String("rawURI", rawURI), zap.Error(err))
 	}
 
 	uri.Scheme = strings.ToLower(uri.Scheme)
-	if uri.Scheme == "" {
-		log.Panic("consumer URI must include a scheme", zap.String("rawURI", rawURI))
-	}
-
 	return uri
 }
 
@@ -105,10 +96,6 @@ func loadReplicaConfig(configFile string, upstreamURI *url.URL, opts *options) *
 		if err := cmdutil.StrictDecodeFile(configFile, "consumer", replicaConfig); err != nil {
 			log.Panic("consumer configuration loading failed", zap.String("configFile", configFile), zap.Error(err))
 		}
-
-		if _, err := filter.VerifyTableRules(replicaConfig.Filter); err != nil {
-			log.Panic("consumer filter rules are invalid", zap.Error(err))
-		}
 	}
 
 	if opts.fileIndexWidth > 0 {
@@ -161,9 +148,7 @@ func newCodecConfig(upstreamURI *url.URL, replicaConfig *config.ReplicaConfig, s
 		codecConfig.AvroConfluentSchemaRegistry = schemaRegistryURI
 	}
 
-	if replicaConfig.Integrity != nil {
-		codecConfig.EnableRowChecksum = replicaConfig.Integrity.Enabled()
-	}
+	codecConfig.EnableRowChecksum = replicaConfig.Integrity.Enabled()
 
 	// The upstream encoder only emits commit-ts, DDL and resolved events when
 	// these flags are enabled; the decoder cannot reconstruct them.

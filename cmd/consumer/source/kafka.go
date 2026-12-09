@@ -55,9 +55,6 @@ func newKafkaReader(ctx context.Context, opts Options) *kafkaReader {
 	replicaConfig := opts.ReplicaConfig
 	codecConfig := opts.CodecConfig
 	topic := strings.Trim(upstreamURI.Path, "/")
-	if strings.Contains(topic, ",") {
-		log.Panic("consumer accepts one Kafka topic", zap.String("topic", topic))
-	}
 
 	isAvroLike := codecConfig.Protocol == config.ProtocolAvro || codecConfig.Protocol == config.ProtocolDebeziumAvro
 	router, err := eventrouter.NewEventRouter(replicaConfig.Sink, util.GetOrZero(replicaConfig.CaseSensitive), topic, false, isAvroLike)
@@ -169,9 +166,6 @@ func kafkaTLSConfig(upstreamURI *url.URL, tlsOpts TLSOptions) *tls.Config {
 	key := cmp.Or(query.Get("key"), tlsOpts.Key)
 	if upstreamURI.Scheme != config.KafkaSSLScheme && cmp.Or(ca, cert, key) == "" {
 		return nil
-	}
-	if (cert == "") != (key == "") {
-		log.Panic("kafka client certificate and key must be configured together")
 	}
 	if ca != "" {
 		cfg, err := (&security.Credential{CAPath: ca, CertPath: cert, KeyPath: key}).ToTLSConfig()

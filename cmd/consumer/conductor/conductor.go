@@ -63,7 +63,7 @@ const (
 
 // tableSource tracks which single source partition a table's DMLs arrive from.
 type tableSource struct {
-	// partition holds the single-partition source index, or -1 if rows arrived from multiple partitions.
+	// partition holds the single-partition source index.
 	partition int32
 	// name stores the latest observed schema.table name for matching name-only DDLs.
 	name event.SchemaTableName
@@ -327,9 +327,6 @@ func (c *Conductor) ddlGateTargetTs() uint64 {
 
 func (c *Conductor) logProgress(w *writer.Writer, inBytes int64, lastLogTime *time.Time, lastInBytes, lastOutRows *int64) {
 	elapsed := time.Since(*lastLogTime).Seconds()
-	if elapsed <= 0 {
-		return
-	}
 
 	outRows, droppedRows := w.Stats()
 	inFlightEvents, inFlightBytes := w.InFlight()
@@ -428,8 +425,7 @@ func (c *Conductor) acceptPending(items []*simple.PendingMessage, payload *sourc
 		if c.watermarkGate == WatermarkGateNone && prevWaiting == 0 {
 			var parked []*tableQueue
 			for _, q := range c.readyHeap {
-				if info := q.entries[0].event.TableInfo; info != nil &&
-					info.GetSchemaName() == pending.Schema &&
+				if info := q.entries[0].event.TableInfo; info.GetSchemaName() == pending.Schema &&
 					info.GetTableName() == pending.Table {
 					parked = append(parked, q)
 				}
@@ -457,8 +453,7 @@ func (c *Conductor) wakeWaiting(info *common.TableInfo) {
 	}
 	if c.watermarkGate == WatermarkGateNone {
 		for _, q := range c.parkedDML {
-			if headInfo := q.entries[0].event.TableInfo; headInfo != nil &&
-				headInfo.GetSchemaName() == info.GetSchemaName() &&
+			if headInfo := q.entries[0].event.TableInfo; headInfo.GetSchemaName() == info.GetSchemaName() &&
 				headInfo.GetTableName() == info.GetTableName() {
 				c.syncTable(q)
 			}
@@ -521,35 +516,15 @@ func (c *Conductor) rowBlockedByDDL(tableID int64, entry queuedDML) bool {
 }
 
 func (c *Conductor) recordTableSource(dml *event.DMLEvent, partition int32) {
-	if c.watermarkGate == WatermarkGateGlobal || c.pacer.partitionCount() == 0 || dml.PhysicalTableID == 0 {
+	if c.watermarkGate == WatermarkGateGlobal || c.pacer.partitionCount() == 0 {
 		return
 	}
-	var name event.SchemaTableName
-	if dml.TableInfo != nil {
-		name = event.SchemaTableName{
+	c.tableSources[dml.PhysicalTableID] = tableSource{
+		partition: partition,
+		name: event.SchemaTableName{
 			SchemaName: dml.TableInfo.GetSchemaName(),
 			TableName:  dml.TableInfo.GetTableName(),
-		}
-	}
-	existing, ok := c.tableSources[dml.PhysicalTableID]
-	if !ok {
-		c.tableSources[dml.PhysicalTableID] = tableSource{
-			partition: partition,
-			name:      name,
-		}
-		return
-	}
-	changed := false
-	if existing.partition != partition && existing.partition != -1 {
-		existing.partition = -1
-		changed = true
-	}
-	if name.TableName != "" && existing.name != name {
-		existing.name = name
-		changed = true
-	}
-	if changed {
-		c.tableSources[dml.PhysicalTableID] = existing
+		},
 	}
 }
 
@@ -561,18 +536,14 @@ func (c *Conductor) deleteTableSources(barrier ddlBarrier) {
 		return
 	}
 	maps.DeleteFunc(c.tableSources, func(_ int64, src tableSource) bool {
-		return src.name.TableName != "" && slices.ContainsFunc(barrier.tables, func(target event.SchemaTableName) bool {
-			return (target.SchemaName == "" || src.name.SchemaName == "" || strings.EqualFold(src.name.SchemaName, target.SchemaName)) &&
+		return slices.ContainsFunc(barrier.tables, func(target event.SchemaTableName) bool {
+			return (target.SchemaName == "" || strings.EqualFold(src.name.SchemaName, target.SchemaName)) &&
 				strings.EqualFold(src.name.TableName, target.TableName)
 		})
 	})
 }
 
 func (c *Conductor) deleteSchemaTableSources(schema string) {
-	if schema == "" {
-		clear(c.tableSources)
-		return
-	}
 	maps.DeleteFunc(c.tableSources, func(_ int64, src tableSource) bool {
 		return strings.EqualFold(src.name.SchemaName, schema)
 	})
@@ -605,9 +576,7 @@ func (c *Conductor) syncTable(q *tableQueue) {
 		heap.Fix(&c.readyHeap, q.heapIndex)
 		return
 	}
-	if len(c.parkedDML) != 0 {
-		delete(c.parkedDML, q.tableID)
-	}
+	delete(c.parkedDML, q.tableID)
 	heap.Push(&c.readyHeap, q)
 }
 
@@ -791,9 +760,7 @@ func (c *Conductor) drainTransaction(q *tableQueue, w *writer.Writer) (int, int6
 		entry := c.popDMLEntry(q)
 		w.AddDML(entry.event)
 		rows += int(entry.event.Len())
-		if entry.event.Rows != nil {
-			bytes += entry.event.Rows.MemoryUsage()
-		}
+		bytes += entry.event.Rows.MemoryUsage()
 
 		// Keep every row of a transaction together so a large transaction can
 		// exceed roundRows/roundBytes instead of being split across flush
@@ -914,9 +881,6 @@ func (c *Conductor) advanceWriter(w *writer.Writer) {
 }
 
 func (c *Conductor) advanceTableWriter(w *writer.Writer, tableID int64, src tableSource) {
-	if src.partition < 0 {
-		return
-	}
 	tableWM := c.pacer.partitionWatermark(src.partition)
 	if c.waiting.minTs != 0 {
 		tableWM = min(tableWM, c.waiting.minTs-1)
@@ -925,7 +889,7 @@ func (c *Conductor) advanceTableWriter(w *writer.Writer, tableID int64, src tabl
 		tableWM = min(tableWM, c.ddlSourceWatermark())
 	}
 	var tablePending uint64
-	if q := c.pendingDML[tableID]; q != nil && len(q.entries) > 0 {
+	if q := c.pendingDML[tableID]; q != nil {
 		tablePending = q.entries[0].commitTs
 	}
 	if ddlTs := c.minBlockingDDLTs(tableID, src.name); ddlTs != 0 {
@@ -938,11 +902,7 @@ func (c *Conductor) confirmCheckpoint(checkpoint uint64) uint64 {
 	if len(c.pendingDDL) == 0 {
 		return checkpoint
 	}
-	ts := c.pendingDDL[0].commitTs
-	if ts == 0 {
-		return 0
-	}
-	return min(checkpoint, ts-1)
+	return min(checkpoint, c.pendingDDL[0].commitTs-1)
 }
 
 func earliest(current, ts uint64) uint64 {

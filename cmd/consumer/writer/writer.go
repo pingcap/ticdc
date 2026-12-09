@@ -19,7 +19,6 @@ package writer
 import (
 	"context"
 	"hash/maphash"
-	"net/url"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -104,17 +103,6 @@ type Writer struct {
 
 // New creates a writer targeting the configured downstream sink.
 func New(ctx context.Context, downstreamURI string, replicaConfig *config.ReplicaConfig) *Writer {
-	uri, err := url.Parse(downstreamURI)
-	if err != nil {
-		log.Panic("consumer downstream URI parsing failed", zap.Error(util.MaskSensitiveDataInURLError(err)))
-	}
-	scheme := config.GetScheme(uri)
-	switch scheme {
-	case config.MySQLScheme, config.MySQLSSLScheme, config.TiDBScheme, config.TiDBSSLScheme, config.BlackHoleScheme:
-	default:
-		log.Panic("consumer downstream scheme is unsupported", zap.String("scheme", scheme))
-	}
-
 	changefeedID := common.NewChangeFeedIDWithName("consumer", common.DefaultKeyspaceName)
 	target, err := sink.New(ctx, &config.ChangefeedConfig{
 		ChangefeedID:           changefeedID,
@@ -275,7 +263,7 @@ func (w *Writer) AddDML(dml *event.DMLEvent) {
 	// key for tables without a primary or unique key. Codecs do not carry the field,
 	// so derive a table-scoped value; otherwise same-value rows of different tables
 	// collide onto one worker.
-	if dml.DispatcherID.IsZero() && dml.PhysicalTableID != 0 {
+	if dml.DispatcherID.IsZero() {
 		dml.DispatcherID = common.DispatcherID{Low: uint64(dml.PhysicalTableID)}
 	}
 	// Scan backwards for this table's latest pending event and stop at the
