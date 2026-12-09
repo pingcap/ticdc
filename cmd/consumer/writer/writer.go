@@ -222,17 +222,9 @@ func (w *Writer) SyncCheckpoint() {
 		return
 	}
 	for _, dml := range w.pendingDML {
-		if dml.CommitTs == 0 {
-			w.mutations.advanceTableCheckpoints(globalCheckpoint, w.pendingDML, w.minInFlightCommitTsByTable)
-			return
-		}
 		through = min(through, dml.CommitTs-1)
 	}
-	if minTs, hasZero, ok := w.minInFlightCommitTs(); ok {
-		if hasZero {
-			w.mutations.advanceTableCheckpoints(globalCheckpoint, w.pendingDML, w.minInFlightCommitTsByTable)
-			return
-		}
+	if minTs, ok := w.minInFlightCommitTs(); ok {
 		through = min(through, minTs-1)
 	}
 
@@ -278,7 +270,7 @@ func (w *Writer) MutationStats() (count int, bytes int64) {
 }
 
 // AddDML queues one decoded row, merging it into the table's latest pending
-// DMLEvent when CommitTs is non-zero and canMergeDML holds.
+// DMLEvent when canMergeDML holds.
 func (w *Writer) AddDML(dml *event.DMLEvent) {
 	// The MySQL sink routes events through downstreamadapter/sink/mysql/causality,
 	// which hashes DispatcherID.GetLow() into conflict keys and uses it as the only
@@ -288,19 +280,17 @@ func (w *Writer) AddDML(dml *event.DMLEvent) {
 	if dml.DispatcherID.IsZero() && dml.PhysicalTableID != 0 {
 		dml.DispatcherID = common.DispatcherID{Low: uint64(dml.PhysicalTableID)}
 	}
-	if dml.CommitTs != 0 {
-		// Scan backwards for this table's latest pending event and stop at the
-		// first match so an older CommitTs/schema never merges past a newer one.
-		for _, prev := range slices.Backward(w.pendingDML) {
-			if prev.PhysicalTableID != dml.PhysicalTableID {
-				continue
-			}
-			if canMergeDML(prev, dml) {
-				mergeDMLEvent(prev, dml)
-				return
-			}
-			break
+	// Scan backwards for this table's latest pending event and stop at the
+	// first match so an older CommitTs/schema never merges past a newer one.
+	for _, prev := range slices.Backward(w.pendingDML) {
+		if prev.PhysicalTableID != dml.PhysicalTableID {
+			continue
 		}
+		if canMergeDML(prev, dml) {
+			mergeDMLEvent(prev, dml)
+			return
+		}
+		break
 	}
 
 	w.pendingDML = append(w.pendingDML, dml)

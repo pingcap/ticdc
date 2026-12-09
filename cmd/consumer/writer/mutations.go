@@ -52,11 +52,6 @@ type tableMutations struct {
 	checkpoint uint64
 }
 
-type tableTsBound struct {
-	minTs   uint64
-	hasZero bool
-}
-
 // mutationKey identifies one logical row mutation in the active dedup window
 // for a single table using a pointer-free 128-bit digest (with rowType folded
 // into the digest).
@@ -76,7 +71,7 @@ type mutationStore struct {
 	// bytes stores the estimated heap bytes of all retained keys and buckets.
 	bytes int64
 	// inFlightBounds is a lazy scratch map populated during per-table checkpoint pruning.
-	inFlightBounds map[int64]tableTsBound
+	inFlightBounds map[int64]uint64
 	// hashLo computes the first 64 bits of the 128-bit handle digest.
 	hashLo maphash.Hash
 	// hashHi computes the second 64 bits of the 128-bit handle digest.
@@ -123,27 +118,24 @@ func (s *mutationStore) clearTableWatermarks(globalCheckpoint uint64) {
 	}
 }
 
-func tableThroughWatermark(tm *tableMutations, pendingBound, inFlightBound tableTsBound) (uint64, bool) {
-	if pendingBound.hasZero || inFlightBound.hasZero {
-		return 0, false
-	}
+func tableThroughWatermark(tm *tableMutations, pendingMinTs, inFlightMinTs uint64) uint64 {
 	through := tm.watermark
 	if tm.pending != 0 {
 		through = min(through, tm.pending-1)
 	}
-	if pendingBound.minTs != 0 {
-		through = min(through, pendingBound.minTs-1)
+	if pendingMinTs != 0 {
+		through = min(through, pendingMinTs-1)
 	}
-	if inFlightBound.minTs != 0 {
-		through = min(through, inFlightBound.minTs-1)
+	if inFlightMinTs != 0 {
+		through = min(through, inFlightMinTs-1)
 	}
-	return through, true
+	return through
 }
 
 func (s *mutationStore) advanceTableCheckpoints(
 	globalCheckpoint uint64,
 	pendingDML []*event.DMLEvent,
-	fetchInFlightBounds func(map[int64]tableTsBound),
+	fetchInFlightBounds func(map[int64]uint64),
 ) {
 	if len(s.tables) == 0 {
 		return
@@ -158,18 +150,18 @@ func (s *mutationStore) advanceTableCheckpoints(
 	}
 
 	var (
-		pendingBounds     map[int64]tableTsBound
+		pendingBounds     map[int64]uint64
 		hasInFlightBounds bool
 	)
 	if needTableBounds {
 		if len(pendingDML) > 0 {
-			pendingBounds = make(map[int64]tableTsBound)
+			pendingBounds = make(map[int64]uint64)
 			for _, dml := range pendingDML {
-				recordTableBound(pendingBounds, dml.PhysicalTableID, dml.CommitTs)
+				recordTableMinTs(pendingBounds, dml.PhysicalTableID, dml.CommitTs)
 			}
 		}
 		if s.inFlightBounds == nil {
-			s.inFlightBounds = make(map[int64]tableTsBound)
+			s.inFlightBounds = make(map[int64]uint64)
 		}
 		fetchInFlightBounds(s.inFlightBounds)
 		hasInFlightBounds = len(s.inFlightBounds) > 0
@@ -178,16 +170,14 @@ func (s *mutationStore) advanceTableCheckpoints(
 	for tableID, tm := range s.tables {
 		through := globalCheckpoint
 		if needTableBounds && tm.watermark > max(globalCheckpoint, tm.checkpoint) {
-			var pb, ib tableTsBound
+			var pb, ib uint64
 			if pendingBounds != nil {
 				pb = pendingBounds[tableID]
 			}
 			if hasInFlightBounds {
 				ib = s.inFlightBounds[tableID]
 			}
-			if cand, ok := tableThroughWatermark(tm, pb, ib); ok {
-				through = max(through, cand)
-			}
+			through = max(through, tableThroughWatermark(tm, pb, ib))
 		}
 		tm.checkpoint = max(tm.checkpoint, through)
 		s.pruneTable(tm)
@@ -347,9 +337,6 @@ func (s *mutationStore) hashRowHandle(
 // the active window. Rows of a table without a handle cannot be matched by key
 // once past checkpoint and pass through.
 func (s *mutationStore) filterRows(dml *event.DMLEvent, globalCheckpoint uint64) (*event.DMLEvent, int64) {
-	if dml.CommitTs == 0 {
-		return dml, 0
-	}
 	tm := s.tables[dml.PhysicalTableID]
 	if dml.CommitTs <= globalCheckpoint || (tm != nil && dml.CommitTs <= tm.checkpoint) {
 		return nil, int64(dml.Len())

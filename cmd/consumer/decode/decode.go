@@ -371,6 +371,11 @@ func (d *Group) addRow(f *Future, dml *event.DMLEvent) {
 			zap.Int32("partition", f.Payload.Partition),
 			zap.Int64("offset", f.Payload.Offset))
 	}
+	if dml.CommitTs == 0 {
+		log.Panic("consumer DML event has zero CommitTs",
+			zap.Int32("partition", f.Payload.Partition),
+			zap.Int64("offset", f.Payload.Offset))
+	}
 
 	if d.validator != nil {
 		d.validator.CheckDML(dml, f.Payload.Partition, f.Payload.Offset)
@@ -512,6 +517,12 @@ func (d *Group) decodeStorage(ctx context.Context, future *Future) error {
 		dml := decoder.NextDMLEvent()
 		if dml == nil {
 			log.Panic("consumer DML decoding failed",
+				zap.String("schema", schema.Schema),
+				zap.String("table", schema.Table),
+				zap.Uint64("tableVersion", schema.TableVersion))
+		}
+		if dml.CommitTs == 0 {
+			log.Panic("consumer DML event has zero CommitTs",
 				zap.String("schema", schema.Schema),
 				zap.String("table", schema.Table),
 				zap.Uint64("tableVersion", schema.TableVersion))

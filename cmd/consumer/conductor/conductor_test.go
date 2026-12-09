@@ -706,7 +706,7 @@ func TestConductorWaitsWatermarkForOutOfOrderCreateDDLs(t *testing.T) {
 	require.Empty(t, c.pendingDDL)
 }
 
-func TestConductorFlushDrainsWholeCommitTsGroupAndPreservesRoundBoundForZeroTs(t *testing.T) {
+func TestConductorFlushDrainsWholeCommitTsGroup(t *testing.T) {
 	var flushedCount atomic.Int32
 	var mu sync.Mutex
 	var drainedOrder []int64
@@ -770,23 +770,6 @@ func TestConductorFlushDrainsWholeCommitTsGroupAndPreservesRoundBoundForZeroTs(t
 	require.Equal(t, int64(2), order[t1GroupRows])
 	require.Equal(t, int64(2), order[t1GroupRows+1])
 	require.Equal(t, int32(t1GroupRows+2), flushedCount.Load())
-
-	// CommitTs == 0 rows must drain singly inside round bounds instead of all at once.
-	flushedCount.Store(0)
-	zeroRows := roundRows + 10
-	for range zeroRows {
-		c.acceptEvent(newDML(1, t1Info, 0, common.RowTypeInsert), &source.Payload{})
-	}
-	ddlIdx, zeroFirst := c.nextReady()
-	require.Equal(t, -1, ddlIdx)
-	require.NotNil(t, zeroFirst)
-	drainedZero, _ := c.drainTransaction(zeroFirst, w)
-	require.Equal(t, 1, drainedZero)
-	require.Len(t, c.pendingDML[1].entries, zeroRows-1)
-
-	require.NoError(t, c.flush(t.Context(), w))
-	require.NoError(t, w.Drain(t.Context()))
-	require.Equal(t, int32(zeroRows), flushedCount.Load())
 }
 
 func TestConductorSimpleCrossPartitionWakeupAndPrePostSchema(t *testing.T) {

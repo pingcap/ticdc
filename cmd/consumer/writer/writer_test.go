@@ -371,16 +371,8 @@ func TestWriterAddDMLMergesSameTableCommitTsAndSetsDispatcherID(t *testing.T) {
 func TestWriterAddDMLMergeBoundaries(t *testing.T) {
 	tInfo := newTestTableInfo(1, "t", "id", "v")
 	tV2Info := newTestTableInfo(1, "t", "id", "v", "extra")
-	row0A := newInsertDML(tInfo, 0, 1, 10)
-	row0B := newInsertDML(tInfo, 0, 2, 20)
 
 	w := NewWithSink(nil)
-
-	// Zero CommitTs rows must never merge.
-	w.AddDML(row0A)
-	w.AddDML(row0B)
-	require.Len(t, w.pendingDML, 2)
-	w.pendingDML = nil
 
 	// Different CommitTs or older CommitTs arriving after newer CommitTs must not merge across it.
 	ts100A := newInsertDML(tInfo, 100, 3, 30)
@@ -856,32 +848,26 @@ func TestWriterInFlightMinCommitTsCacheAndCompositeHandleDedup(t *testing.T) {
 	w.AddDML(makeCompDML(150, common.RowTypeInsert, "ab", "c"))
 	w.AddDML(makeCompDML(150, common.RowTypeDelete, "ab", "c"))
 	w.AddDML(makeCompDML(150, common.RowTypeDelete, "ab", "c"))
-	// CommitTs==0 item blocks global checkpoint while present, then non-zero mins track out-of-order completions.
-	w.AddDML(makeCompDML(0, common.RowTypeInsert, "z", "0"))
+	// Track minimum in-flight CommitTs across out-of-order completions.
 	w.AddDML(makeCompDML(120, common.RowTypeInsert, "k", "1"))
 	w.AddDML(makeCompDML(200, common.RowTypeInsert, "k", "2"))
 	require.NoError(t, w.Flush(t.Context()))
-	require.Len(t, inflight, 4) // ("ab","c") insert+delete and ("a","bc") merge at 150; exact replays dropped
+	require.Len(t, inflight, 3) // ("ab","c") insert+delete and ("a","bc") merge at 150; exact replays dropped
 	require.Equal(t, int32(3), inflight[0].Len())
 	_, dropped := w.Stats()
 	require.Equal(t, int64(2), dropped)
 
 	w.Advance(300, 0)
 	w.SyncCheckpoint()
-	require.Zero(t, w.Checkpoint())
-
-	// Finish commitTs=0 first: min remaining is 120 -> checkpoint advances to 119.
-	inflight[1].PostFlush()
-	w.SyncCheckpoint()
 	require.Equal(t, uint64(119), w.Checkpoint())
 
-	// Finish higher commitTs=200 next: cached min 120 stays 119.
-	inflight[3].PostFlush()
+	// Finish higher commitTs=200 first: cached min 120 stays 119.
+	inflight[2].PostFlush()
 	w.SyncCheckpoint()
 	require.Equal(t, uint64(119), w.Checkpoint())
 
 	// Finish min commitTs=120: min recalculates to 150 -> checkpoint advances to 149.
-	inflight[2].PostFlush()
+	inflight[1].PostFlush()
 	w.SyncCheckpoint()
 	require.Equal(t, uint64(149), w.Checkpoint())
 

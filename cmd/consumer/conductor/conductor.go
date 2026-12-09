@@ -799,11 +799,10 @@ func (c *Conductor) drainTransaction(q *tableQueue, w *writer.Writer) (int, int6
 			bytes += entry.event.Rows.MemoryUsage()
 		}
 
-		// Keep every row of a non-zero CommitTs transaction together so a
-		// large transaction can exceed roundRows/roundBytes instead of being
-		// split across flush rounds or interleaved across tables. Zero CommitTs
-		// rows (e.g. CSV without include-commit-ts) drain singly within bounds.
-		if commitTs == 0 || len(q.entries) == 0 || q.entries[0].commitTs != commitTs {
+		// Keep every row of a transaction together so a large transaction can
+		// exceed roundRows/roundBytes instead of being split across flush
+		// rounds or interleaved across tables.
+		if len(q.entries) == 0 || q.entries[0].commitTs != commitTs {
 			return rows, bytes
 		}
 	}

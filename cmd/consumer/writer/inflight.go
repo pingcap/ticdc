@@ -36,19 +36,13 @@ type inFlightTable struct {
 	minTs  tsMinTracker
 }
 
-// tsMinTracker caches the minimum non-zero CommitTs and zero-CommitTs count
-// across active in-flight writes under Writer.mu.
+// tsMinTracker caches the minimum CommitTs across active in-flight writes under Writer.mu.
 type tsMinTracker struct {
-	zeroCount int
-	minTs     uint64
-	minValid  bool
+	minTs    uint64
+	minValid bool
 }
 
 func (t *tsMinTracker) add(ts uint64, prevCount int) {
-	if ts == 0 {
-		t.zeroCount++
-		return
-	}
 	if prevCount == 0 {
 		t.minTs = ts
 		t.minValid = true
@@ -61,16 +55,8 @@ func (t *tsMinTracker) add(ts uint64, prevCount int) {
 
 func (t *tsMinTracker) remove(ts uint64, remainingCount int) {
 	if remainingCount == 0 {
-		t.zeroCount = 0
 		t.minTs = 0
 		t.minValid = false
-		return
-	}
-	if ts == 0 {
-		t.zeroCount--
-		if t.zeroCount == 0 {
-			t.minValid = false
-		}
 		return
 	}
 	if t.minValid && ts == t.minTs {
@@ -184,18 +170,15 @@ func (w *Writer) drainInFlight(ctx context.Context) error {
 	})
 }
 
-func (w *Writer) minInFlightCommitTs() (minTs uint64, hasZero, ok bool) {
+func (w *Writer) minInFlightCommitTs() (minTs uint64, ok bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
 	if len(w.inFlight) == 0 {
-		return 0, false, false
-	}
-	if w.inFlightMin.zeroCount > 0 {
-		return 0, true, true
+		return 0, false
 	}
 	if w.inFlightMin.minValid {
-		return w.inFlightMin.minTs, false, true
+		return w.inFlightMin.minTs, true
 	}
 	for _, item := range w.inFlight {
 		if minTs == 0 || item.commitTs < minTs {
@@ -204,24 +187,16 @@ func (w *Writer) minInFlightCommitTs() (minTs uint64, hasZero, ok bool) {
 	}
 	w.inFlightMin.minTs = minTs
 	w.inFlightMin.minValid = true
-	return minTs, false, true
+	return minTs, true
 }
 
-func recordTableBound(bounds map[int64]tableTsBound, tableID int64, commitTs uint64) {
-	bound := bounds[tableID]
-	if commitTs == 0 {
-		bound.hasZero = true
-		bound.minTs = 0
-		bounds[tableID] = bound
-		return
-	}
-	if !bound.hasZero && (bound.minTs == 0 || commitTs < bound.minTs) {
-		bound.minTs = commitTs
-		bounds[tableID] = bound
+func recordTableMinTs(bounds map[int64]uint64, tableID int64, commitTs uint64) {
+	if prev := bounds[tableID]; prev == 0 || commitTs < prev {
+		bounds[tableID] = commitTs
 	}
 }
 
-func (w *Writer) minInFlightCommitTsByTable(dst map[int64]tableTsBound) {
+func (w *Writer) minInFlightCommitTsByTable(dst map[int64]uint64) {
 	clear(dst)
 
 	w.mu.Lock()
@@ -232,33 +207,26 @@ func (w *Writer) minInFlightCommitTsByTable(dst map[int64]tableTsBound) {
 	}
 	needRecompute := false
 	for _, table := range w.inFlightTables {
-		if table.minTs.zeroCount == 0 && !table.minTs.minValid {
+		if !table.minTs.minValid {
 			needRecompute = true
 			table.minTs.minTs = 0
 		}
 	}
 	if needRecompute {
 		for _, item := range w.inFlight {
-			if item.commitTs == 0 {
-				continue
-			}
 			table := w.inFlightTables[item.tableID]
-			if table.minTs.zeroCount == 0 && !table.minTs.minValid &&
+			if !table.minTs.minValid &&
 				(table.minTs.minTs == 0 || item.commitTs < table.minTs.minTs) {
 				table.minTs.minTs = item.commitTs
 			}
 		}
 		for _, table := range w.inFlightTables {
-			if table.minTs.zeroCount == 0 && !table.minTs.minValid {
+			if !table.minTs.minValid {
 				table.minTs.minValid = true
 			}
 		}
 	}
 	for tableID, table := range w.inFlightTables {
-		bound := tableTsBound{minTs: table.minTs.minTs}
-		if table.minTs.zeroCount > 0 {
-			bound = tableTsBound{hasZero: true}
-		}
-		dst[tableID] = bound
+		dst[tableID] = table.minTs.minTs
 	}
 }
