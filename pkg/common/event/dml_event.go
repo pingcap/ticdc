@@ -414,7 +414,8 @@ type DMLEvent struct {
 	// RowKeys is the keys of every row in the transaction.
 	RowKeys [][]byte `json:"row_keys"`
 	// Rows shares BatchDMLEvent rows
-	Rows *chunk.Chunk `json:"-"`
+	Rows        *chunk.Chunk `json:"-"`
+	releaseRows func()       `json:"-"`
 
 	// TableInfo is the table info of the transaction.
 	// If the DMLEvent is send from a remote eventService, the TableInfo is nil.
@@ -682,12 +683,14 @@ func (t *DMLEvent) GetStartTs() common.Ts {
 
 // PostFlush marks the transaction as flushed to downstream.
 //
-// It runs flush callbacks first, then triggers PostEnqueue. For sinks with an
-// explicit enqueue hook, PostEnqueue may already have been called before flush.
+// It runs flush callbacks first, releases decoder-allocated rows, then triggers
+// PostEnqueue. For sinks with an explicit enqueue hook, PostEnqueue may already
+// have been called before flush.
 func (t *DMLEvent) PostFlush() {
 	for _, f := range t.PostTxnFlushed {
 		f()
 	}
+	t.ReleaseRows()
 	// Keep this fallback to preserve flush-then-wake semantics for sinks without
 	// an explicit enqueue stage; CAS in PostEnqueue guarantees double-calls are no-op.
 	t.PostEnqueue()
@@ -758,6 +761,21 @@ func (t *DMLEvent) ClearPostFlushFunc() {
 // Use this when the callback depends on downstream persistence semantics.
 func (t *DMLEvent) AddPostFlushFunc(f func()) {
 	t.PostTxnFlushed = append(t.PostTxnFlushed, f)
+}
+
+// SetRowsReleaseFunc registers a one-shot cleanup callback for decoder-allocated Rows chunks.
+func (t *DMLEvent) SetRowsReleaseFunc(f func()) {
+	t.releaseRows = f
+}
+
+// ReleaseRows runs the registered Rows cleanup callback at most once.
+func (t *DMLEvent) ReleaseRows() {
+	if t.releaseRows == nil {
+		return
+	}
+	release := t.releaseRows
+	t.releaseRows = nil
+	release()
 }
 
 // ClearPostEnqueueFunc removes all registered enqueue callbacks.

@@ -207,6 +207,8 @@ func TestWriterAddDMLMerge(t *testing.T) {
 	t1Second.ApproximateSize = 18
 
 	var events []string
+	var upd1RowsReleased bool
+	upd1.SetRowsReleaseFunc(func() { upd1RowsReleased = true })
 	ins1.AddPostEnqueueFunc(func() { events = append(events, "t1-1:enq") })
 	ins1.AddPostFlushFunc(func() { events = append(events, "t1-1:flush") })
 	upd1.AddPostEnqueueFunc(func() { events = append(events, "t1-u2:enq") })
@@ -227,11 +229,13 @@ func TestWriterAddDMLMerge(t *testing.T) {
 	w := NewWithSink(target)
 	w.Advance(300, 0)
 
-	// Interleave t1 and t2 at CommitTs=300; same-table rows merge while tables stay isolated.
+	// Consecutive rows of the same table and CommitTs merge while separate tables stay isolated.
 	w.AddDML(ins1)
-	w.AddDML(t2Ins)
 	w.AddDML(upd1)
+	require.True(t, upd1RowsReleased)
+	require.Empty(t, events)
 	w.AddDML(t1Second)
+	w.AddDML(t2Ins)
 
 	require.Len(t, w.pendingDML, 2)
 	require.NoError(t, w.Flush(t.Context()))

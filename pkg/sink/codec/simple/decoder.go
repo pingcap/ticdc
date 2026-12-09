@@ -554,7 +554,7 @@ func buildDMLEvent(msg *message, tableInfo *commonType.TableInfo, enableRowCheck
 		rowCap = 2
 	}
 	chk, release := common.NewRowsChunk(tableInfo.GetFieldSlice(), rowCap)
-	result.AddPostFlushFunc(release)
+	result.SetRowsReleaseFunc(release)
 	columns := tableInfo.GetColumns()
 	switch msg.Type {
 	case DMLTypeDelete:

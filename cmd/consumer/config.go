@@ -99,7 +99,7 @@ func loadReplicaConfig(configFile string, upstreamURI *url.URL, opts *options) *
 	}
 
 	if opts.fileIndexWidth > 0 {
-		replicaConfig.Sink.FileIndexWidth = util.AddressOf(opts.fileIndexWidth)
+		replicaConfig.Sink.FileIndexWidth = new(opts.fileIndexWidth)
 	}
 	mergePulsarOAuth2(replicaConfig, upstreamURI, opts)
 

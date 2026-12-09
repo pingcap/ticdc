@@ -340,7 +340,7 @@ func assembleEvent(
 	}
 	var release func()
 	event.Rows, release = common.NewRowsChunk(event.TableInfo.GetFieldSlice(), rowCap)
-	event.AddPostFlushFunc(release)
+	event.SetRowsReleaseFunc(release)
 	event.Length++
 	if isDelete {
 		if hasValue {

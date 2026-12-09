@@ -17,7 +17,6 @@ package writer
 import (
 	"encoding/binary"
 	"hash/maphash"
-	"maps"
 
 	"github.com/pingcap/ticdc/pkg/common"
 	"github.com/pingcap/ticdc/pkg/common/event"
@@ -33,8 +32,6 @@ type mutationBucket struct {
 	minCommitTs uint64
 	// maxCommitTs tracks the latest CommitTs present in keys so expired buckets can drop whole.
 	maxCommitTs uint64
-	// peakLen records the high-water key count used to trigger shrink rehash.
-	peakLen int
 }
 
 type tableMutations struct {
@@ -69,6 +66,8 @@ type mutationStore struct {
 	count int
 	// bytes stores the estimated heap bytes of all retained keys and buckets.
 	bytes int64
+	// pendingBounds is a lazy scratch map populated during per-table checkpoint pruning.
+	pendingBounds map[int64]uint64
 	// inFlightBounds is a lazy scratch map populated during per-table checkpoint pruning.
 	inFlightBounds map[int64]uint64
 	// hashers computes a 128-bit row key digest using two independent maphash seeds.
@@ -147,15 +146,20 @@ func (s *mutationStore) advanceTableCheckpoints(
 	}
 
 	var (
-		pendingBounds     map[int64]uint64
+		hasPendingBounds  bool
 		hasInFlightBounds bool
 	)
 	if needTableBounds {
 		if len(pendingDML) > 0 {
-			pendingBounds = make(map[int64]uint64)
-			for _, dml := range pendingDML {
-				recordTableMinTs(pendingBounds, dml.PhysicalTableID, dml.CommitTs)
+			if s.pendingBounds == nil {
+				s.pendingBounds = make(map[int64]uint64)
+			} else {
+				clear(s.pendingBounds)
 			}
+			for _, dml := range pendingDML {
+				recordTableMinTs(s.pendingBounds, dml.PhysicalTableID, dml.CommitTs)
+			}
+			hasPendingBounds = true
 		}
 		if s.inFlightBounds == nil {
 			s.inFlightBounds = make(map[int64]uint64)
@@ -168,8 +172,8 @@ func (s *mutationStore) advanceTableCheckpoints(
 		through := globalCheckpoint
 		if needTableBounds && tm.watermark > max(globalCheckpoint, tm.checkpoint) {
 			var pb, ib uint64
-			if pendingBounds != nil {
-				pb = pendingBounds[tableID]
+			if hasPendingBounds {
+				pb = s.pendingBounds[tableID]
 			}
 			if hasInFlightBounds {
 				ib = s.inFlightBounds[tableID]
@@ -238,12 +242,6 @@ func (s *mutationStore) pruneBucket(tm *tableMutations, bid uint64, b *mutationB
 	}
 	b.minCommitTs = bMin
 	b.maxCommitTs = bMax
-	if b.peakLen >= mutationBucketShrinkMinPeak && len(b.keys) <= b.peakLen/4 {
-		shrunk := make(map[mutationKey]struct{}, len(b.keys))
-		maps.Copy(shrunk, b.keys)
-		b.keys = shrunk
-		b.peakLen = len(shrunk)
-	}
 	return bMin
 }
 
@@ -312,12 +310,6 @@ func (s *mutationStore) hashRowKey(
 				writeTaggedUint64(1, uint64(v))
 			case uint64:
 				writeTaggedUint64(2, v)
-			case int:
-				writeTaggedUint64(1, uint64(v))
-			case int32:
-				writeTaggedUint64(1, uint64(int64(v)))
-			case uint32:
-				writeTaggedUint64(2, uint64(v))
 			case string:
 				writeTaggedString(3, v)
 			case []byte:
@@ -431,7 +423,6 @@ func (s *mutationStore) recordKey(tm *tableMutations, bucket *mutationBucket, bi
 	bucket.keys[key] = struct{}{}
 	bucket.minCommitTs = min(bucket.minCommitTs, key.commitTs)
 	bucket.maxCommitTs = max(bucket.maxCommitTs, key.commitTs)
-	bucket.peakLen = max(bucket.peakLen, len(bucket.keys))
 	tm.count++
 	s.count++
 	s.bytes += mutationEntryOverheadBytes

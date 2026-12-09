@@ -82,23 +82,12 @@ func (p *pacer) advance(id int32, ts uint64) {
 	}
 }
 
-func (p *pacer) watermark() uint64 {
-	return p.global
-}
-
 func (p *pacer) min() (int, uint64, bool) {
 	if len(p.watermarks) == 0 {
 		return 0, 0, false
 	}
-	minIdx := 0
-	minTs := p.watermarks[0]
-	for i, resolved := range p.watermarks[1:] {
-		if resolved < minTs {
-			minIdx = i + 1
-			minTs = resolved
-		}
-	}
-	return minIdx, minTs, true
+	minTs := slices.Min(p.watermarks)
+	return slices.Index(p.watermarks, minTs), minTs, true
 }
 
 func (p *pacer) pausedCount() int {
@@ -109,10 +98,6 @@ func (p *pacer) pausedCount() int {
 		}
 	}
 	return count
-}
-
-func (p *pacer) partitionCount() int {
-	return len(p.watermarks)
 }
 
 func (p *pacer) partitionWatermark(id int32) uint64 {

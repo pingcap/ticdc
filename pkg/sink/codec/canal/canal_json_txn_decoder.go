@@ -140,7 +140,7 @@ func (d *txnDecoder) canalJSONMessage2RowChange(msg canalJSONMessageInterface) *
 		rowCap = 2
 	}
 	chk, release := common.NewRowsChunk(tableInfo.GetFieldSlice(), rowCap)
-	result.AddPostFlushFunc(release)
+	result.SetRowsReleaseFunc(release)
 
 	columns := tableInfo.GetColumns()
 	switch msg.eventType() {

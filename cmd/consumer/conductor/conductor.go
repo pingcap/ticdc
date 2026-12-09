@@ -272,7 +272,7 @@ func (c *Conductor) ddlSourceWatermark() uint64 {
 	case WatermarkGatePartitionZero:
 		wm = c.pacer.partitionWatermark(0)
 	case WatermarkGateGlobal:
-		wm = c.pacer.watermark()
+		wm = c.pacer.global
 	default:
 		return 0
 	}
@@ -344,7 +344,7 @@ func (c *Conductor) logProgress(w *writer.Writer, inBytes int64, lastLogTime *ti
 		zap.Float64("bytesPerSec", bytesPerSec),
 		zap.Int64("totalRows", outRows),
 		zap.Int64("totalBytes", inBytes),
-		zap.Uint64("watermark", c.pacer.watermark()),
+		zap.Uint64("watermark", c.pacer.global),
 		zap.Uint64("effectiveWatermark", c.effectiveWatermark()),
 		zap.Uint64("checkpoint", checkpoint),
 		zap.String("watermarkGate", c.watermarkGate.String()),
@@ -451,12 +451,10 @@ func (c *Conductor) wakeWaiting(info *common.TableInfo) {
 		c.recordTableSource(dml, item.partition)
 		c.queueDML(dml)
 	}
-	if c.watermarkGate == WatermarkGateNone {
-		for _, q := range c.parkedDML {
-			if headInfo := q.entries[0].event.TableInfo; headInfo.GetSchemaName() == info.GetSchemaName() &&
-				headInfo.GetTableName() == info.GetTableName() {
-				c.syncTable(q)
-			}
+	for _, q := range c.parkedDML {
+		if headInfo := q.entries[0].event.TableInfo; headInfo.GetSchemaName() == info.GetSchemaName() &&
+			headInfo.GetTableName() == info.GetTableName() {
+			c.syncTable(q)
 		}
 	}
 }
@@ -516,7 +514,7 @@ func (c *Conductor) rowBlockedByDDL(tableID int64, entry queuedDML) bool {
 }
 
 func (c *Conductor) recordTableSource(dml *event.DMLEvent, partition int32) {
-	if c.watermarkGate == WatermarkGateGlobal || c.pacer.partitionCount() == 0 {
+	if c.watermarkGate == WatermarkGateGlobal || len(c.pacer.watermarks) == 0 {
 		return
 	}
 	c.tableSources[dml.PhysicalTableID] = tableSource{
@@ -549,15 +547,11 @@ func (c *Conductor) deleteSchemaTableSources(schema string) {
 	})
 }
 
-func (c *Conductor) tableHasWaiting(info *common.TableInfo) bool {
-	if c.watermarkGate != WatermarkGateNone {
-		return false
-	}
-	return c.waiting.hasTable(info)
-}
-
 func (c *Conductor) rowBlocked(tableID int64, entry queuedDML) bool {
-	return c.rowBlockedByDDL(tableID, entry) || c.tableHasWaiting(entry.event.TableInfo)
+	if c.rowBlockedByDDL(tableID, entry) {
+		return true
+	}
+	return c.watermarkGate == WatermarkGateNone && c.waiting.hasTable(entry.event.TableInfo)
 }
 
 func (c *Conductor) parkQueue(q *tableQueue) {
@@ -694,21 +688,14 @@ func (c *Conductor) nextReady() (int, *tableQueue) {
 		}
 	}
 
-	return -1, c.nextDML()
-}
-
-// nextDML returns the table queue holding the earliest row that can be written.
-func (c *Conductor) nextDML() *tableQueue {
 	if len(c.readyHeap) == 0 {
-		return nil
+		return -1, nil
 	}
-
 	q := c.readyHeap[0]
 	if !c.dmlFlushAllowed(q.entries[0].commitTs) {
-		return nil
+		return -1, nil
 	}
-
-	return q
+	return -1, q
 }
 
 func (c *Conductor) popDMLEntry(q *tableQueue) queuedDML {
@@ -827,7 +814,7 @@ func (c *Conductor) flush(ctx context.Context, w *writer.Writer) error {
 }
 
 func (c *Conductor) effectiveWatermark() uint64 {
-	watermark := c.pacer.watermark()
+	watermark := c.pacer.global
 	if c.waiting.minTs != 0 {
 		return min(watermark, c.waiting.minTs-1)
 	}
@@ -872,7 +859,7 @@ func (c *Conductor) advanceWriter(w *writer.Writer) {
 
 	w.Advance(c.effectiveWatermark(), pending)
 
-	if c.watermarkGate == WatermarkGateGlobal || c.pacer.partitionCount() == 0 {
+	if c.watermarkGate == WatermarkGateGlobal || len(c.pacer.watermarks) == 0 {
 		return
 	}
 	for tableID, src := range c.tableSources {

@@ -62,6 +62,8 @@ const (
 	rowGroupDel
 )
 
+const maxFastDecodeScratchBytes = 64 << 10
+
 var (
 	rowTypesInsert = [1]commonType.RowType{commonType.RowTypeInsert}
 	rowTypesDelete = [1]commonType.RowType{commonType.RowTypeDelete}
@@ -88,13 +90,12 @@ type fastRowDecoder struct {
 	lastSchema string
 	// lastTable caches the last table name string to avoid repeated short-string copies across keys.
 	lastTable string
+	// decodeBuf is a reusable scratch buffer for base64 BLOB decoding.
+	decodeBuf []byte
 }
 
 func unsafeBytesToString(b []byte) string {
-	if len(b) == 0 {
-		return ""
-	}
-	return unsafe.String(&b[0], len(b))
+	return unsafe.String(unsafe.SliceData(b), len(b))
 }
 
 func skipWS(b []byte, i int) int {
@@ -628,7 +629,7 @@ func (f *fastRowDecoder) decodeDMLEvent(
 		rowTypes = rowTypesInsert[:1:1]
 	}
 
-	return &commonEvent.DMLEvent{
+	dml := &commonEvent.DMLEvent{
 		TableInfo:       tableInfo,
 		PhysicalTableID: tableInfo.TableName.TableID,
 		StartTs:         key.Ts,
@@ -636,8 +637,9 @@ func (f *fastRowDecoder) decodeDMLEvent(
 		Length:          1,
 		Rows:            chk,
 		RowTypes:        rowTypes,
-		PostTxnFlushed:  []func(){release},
-	}, true
+	}
+	dml.SetRowsReleaseFunc(release)
+	return dml, true
 }
 
 func parseColMap(
@@ -836,7 +838,7 @@ func (f *fastRowDecoder) appendFastCol(idx int, fc *fastCol, ft types.FieldType,
 			return true
 		}
 		if !fc.hasEscape {
-			unquoted, err := strconv.Unquote(`"` + unsafeBytesToString(fc.raw) + `"`)
+			unquoted, err := strconv.Unquote(unsafeBytesToString(fc.rawToken))
 			if err != nil {
 				return false
 			}
@@ -862,9 +864,12 @@ func (f *fastRowDecoder) appendFastCol(idx int, fc *fastCol, ft types.FieldType,
 		if fc.kind != valString || fc.hasEscape {
 			return false
 		}
-		decoded, err := base64.StdEncoding.AppendDecode(nil, fc.raw)
+		decoded, err := base64.StdEncoding.AppendDecode(f.decodeBuf[:0], fc.raw)
 		if err != nil {
 			return false
+		}
+		if cap(decoded) <= maxFastDecodeScratchBytes {
+			f.decodeBuf = decoded[:0]
 		}
 		chk.AppendBytes(idx, decoded)
 		return true

@@ -19,7 +19,6 @@ package writer
 import (
 	"context"
 	"hash/maphash"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -43,7 +42,6 @@ const (
 	// mutationBucketOverheadBytes approximates per-bucket map header + struct overhead.
 	mutationBucketOverheadBytes int64 = 256
 	mutationBucketShift               = 29 // ~2.048s per bucket in TiDB TSO (1<<18 == 1ms)
-	mutationBucketShrinkMinPeak       = 1024
 	maxMergedDMLRows                  = 4096
 	maxMergedDMLBytes                 = 4 << 20 // 4 MiB
 )
@@ -255,8 +253,8 @@ func (w *Writer) MutationStats() (count int, bytes int64) {
 	return w.mutations.count, w.mutations.bytes
 }
 
-// AddDML queues one decoded row, merging it into the table's latest pending
-// DMLEvent when canMergeDML holds.
+// AddDML queues one decoded row, merging it into the tail pending DMLEvent
+// when it belongs to the same table and canMergeDML holds.
 func (w *Writer) AddDML(dml *event.DMLEvent) {
 	// The MySQL sink routes events through downstreamadapter/sink/mysql/causality,
 	// which hashes DispatcherID.GetLow() into conflict keys and uses it as the only
@@ -266,17 +264,11 @@ func (w *Writer) AddDML(dml *event.DMLEvent) {
 	if dml.DispatcherID.IsZero() {
 		dml.DispatcherID = common.DispatcherID{Low: uint64(dml.PhysicalTableID)}
 	}
-	// Scan backwards for this table's latest pending event and stop at the
-	// first match so an older CommitTs/schema never merges past a newer one.
-	for _, prev := range slices.Backward(w.pendingDML) {
-		if prev.PhysicalTableID != dml.PhysicalTableID {
-			continue
-		}
-		if canMergeDML(prev, dml) {
+	if n := len(w.pendingDML); n != 0 {
+		if prev := w.pendingDML[n-1]; prev.PhysicalTableID == dml.PhysicalTableID && canMergeDML(prev, dml) {
 			mergeDMLEvent(prev, dml)
 			return
 		}
-		break
 	}
 
 	w.pendingDML = append(w.pendingDML, dml)

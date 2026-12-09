@@ -406,8 +406,7 @@ func (b *decoder) ShareTableInfo(cache *common.TableInfoProvider) {
 func (b *decoder) queryTableInfo(key *messageKey, value *messageRow) *commonType.TableInfo {
 	version, cached, meta := b.cache.ReadAtWithMeta(key.Schema, key.Table, key.Ts)
 	if layout, ok := meta.(*openLayout); cached != nil && ok && layout.matchesRow(value) {
-		id := cached.TableName.TableID
-		key.Partition = &id
+		key.Partition = new(cached.TableName.TableID)
 		return cached
 	}
 	info := b.newTableInfo(key, value)
@@ -600,7 +599,7 @@ func (b *decoder) assembleDMLEvent(key *messageKey, value *messageRow) *commonEv
 		rowCap = 2
 	}
 	chk, release := common.NewRowsChunk(tableInfo.GetFieldSlice(), rowCap)
-	result.AddPostFlushFunc(release)
+	result.SetRowsReleaseFunc(release)
 	columns := tableInfo.GetColumns()
 	if len(value.Delete) != 0 {
 		data := collectAllColumnsValue(value.Delete, columns)

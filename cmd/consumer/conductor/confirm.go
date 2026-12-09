@@ -159,12 +159,12 @@ func (t *confirmTracker) dropPositions(partition int32, count int) {
 	}
 
 	pending = slices.Delete(pending, 0, count)
-	if len(pending) == 0 && cap(pending) > 1024 {
-		t.positions[partition] = nil
-		return
-	}
 	if cap(pending) > 1024 && len(pending)*4 < cap(pending) {
-		pending = slices.Clone(pending)
+		if len(pending) == 0 {
+			pending = nil
+		} else {
+			pending = slices.Clone(pending)
+		}
 	}
 	t.positions[partition] = pending
 }

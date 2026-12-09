@@ -22,7 +22,7 @@ import (
 const maxPooledRowsChunkBytes int64 = 64 << 10
 
 // NewRowsChunk allocates a pooled chunk sized to capacity rows and returns its
-// matching destroy callback for DMLEvent.AddPostFlushFunc.
+// matching destroy callback for DMLEvent.SetRowsReleaseFunc.
 // Oversized or grown chunks are not returned to the small-capacity pool so
 // burst merges do not inflate pooled column slices across steady-state decodes.
 func NewRowsChunk(fields []*types.FieldType, capacity int) (*chunk.Chunk, func()) {

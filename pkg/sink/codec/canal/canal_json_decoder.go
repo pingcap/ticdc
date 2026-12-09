@@ -331,7 +331,7 @@ func (d *decoder) canalJSONMessage2DMLEvent(
 	}
 	var release func()
 	result.Rows, release = common.NewRowsChunk(tableInfo.GetFieldSlice(), rowCap)
-	result.AddPostFlushFunc(release)
+	result.SetRowsReleaseFunc(release)
 	result.Length++
 
 	columns := tableInfo.GetColumns()

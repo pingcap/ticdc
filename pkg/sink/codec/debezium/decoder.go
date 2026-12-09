@@ -206,7 +206,7 @@ func (d *decoder) assembleDMLEventFromPayload(
 		PhysicalTableID: tableInfo.TableName.TableID,
 		Length:          1,
 	}
-	event.AddPostFlushFunc(release)
+	event.SetRowsReleaseFunc(release)
 	columns := tableInfo.GetColumns()
 	binaryHandlingMode := d.config.DebeziumBinaryHandlingMode
 	if d.config.Protocol == config.ProtocolDebeziumAvro {

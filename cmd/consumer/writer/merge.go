@@ -43,14 +43,19 @@ func mergeDMLEvent(dst, src *event.DMLEvent) {
 	dstRowTypeCount := len(dst.RowTypes)
 	srcRowTypeCount := len(src.RowTypes)
 	dst.Rows.Append(src.Rows, 0, src.Rows.NumRows())
+	src.ReleaseRows()
 	dst.RowTypes = append(dst.RowTypes, src.RowTypes...)
 	dst.RowKeys = appendOptionalDMLValues(dst.RowKeys, src.RowKeys, dstRowTypeCount, srcRowTypeCount)
 	// Checksums track logical rows (Length), whereas updates occupy two physical rows.
 	dst.Checksum = appendOptionalDMLValues(dst.Checksum, src.Checksum, int(dst.Length), int(src.Length))
 	dst.Length += src.Length
 	dst.ApproximateSize += src.ApproximateSize
-	dst.PostTxnEnqueued = append(dst.PostTxnEnqueued, src.PostTxnEnqueued...)
-	dst.PostTxnFlushed = append(dst.PostTxnFlushed, src.PostTxnFlushed...)
+	if len(src.PostTxnEnqueued) != 0 {
+		dst.PostTxnEnqueued = append(dst.PostTxnEnqueued, src.PostTxnEnqueued...)
+	}
+	if len(src.PostTxnFlushed) != 0 {
+		dst.PostTxnFlushed = append(dst.PostTxnFlushed, src.PostTxnFlushed...)
+	}
 }
 
 func appendOptionalDMLValues[T any](dst, src []T, dstCount, srcCount int) []T {
@@ -71,8 +76,12 @@ func rebuildDML(dml *event.DMLEvent, keep []bool, physicalRows int) *event.DMLEv
 	filtered.Version, filtered.Seq, filtered.Epoch = dml.Version, dml.Seq, dml.Epoch
 	filtered.ReplicatingTs, filtered.TableInfoVersion, filtered.ApproximateSize = dml.ReplicatingTs, dml.TableInfoVersion, dml.ApproximateSize
 	filtered.Rows = chunk.NewChunkWithCapacity(dml.TableInfo.GetFieldSlice(), physicalRows)
-	filtered.AddPostFlushFunc(dml.PostFlush)
-	filtered.AddPostEnqueueFunc(dml.PostEnqueue)
+	if len(dml.PostTxnFlushed) != 0 {
+		filtered.AddPostFlushFunc(dml.PostFlush)
+	}
+	if len(dml.PostTxnEnqueued) != 0 {
+		filtered.AddPostEnqueueFunc(dml.PostEnqueue)
+	}
 
 	var physicalOffset int
 	for index, retain := range keep {
@@ -96,6 +105,7 @@ func rebuildDML(dml *event.DMLEvent, keep []bool, physicalRows int) *event.DMLEv
 		physicalOffset += width
 	}
 
+	dml.ReleaseRows()
 	return filtered
 }
 
