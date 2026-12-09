@@ -44,7 +44,7 @@ import (
 //     {prefix21}{finished_ddl_ts} -> ddl job
 //     NOTE: {finished_ddl_ts} must be unique
 //  3. logical table keyless repair provenance
-//     {kr_}{logical_table_id} -> last key-loss DDL, retained across schema GC
+//     {kr_}{logical_table_id}{ddl_ts} -> keyless repair state, retained across schema GC
 //  4. metadata
 //     {key31} -> {snapshot_ts}
 //     {key32} -> {max_finished_ddl_ts}{schema_version}{resolved_ts}
@@ -95,6 +95,9 @@ func keyUsesEncryptionLayer(key []byte) bool {
 		plainKeyLen = len(snapshotTableKeyPrefix) + 8 + 8
 	case bytes.HasPrefix(key, []byte(keylessRepairKeyPrefix)):
 		plainKeyLen = len(keylessRepairKeyPrefix) + 8
+		if len(key) == plainKeyLen+8+schemaStoreKeyMaskLen {
+			plainKeyLen += 8
+		}
 	case bytes.HasPrefix(key, []byte(ddlKeyPrefix)):
 		plainKeyLen = len(ddlKeyPrefix) + 8
 	default:
@@ -703,15 +706,12 @@ func writePersistedDDLEventWithEncryption(
 
 	ddlKey = keyWithMask(ddlKey, keyMask)
 	batch.Set(ddlKey, ddlValue, pebble.NoSync)
-	// Persist logical-table provenance atomically with the loss event, outside
-	// the timestamp ranges collected by schema GC.
-	repairKey := keylessRepairKey(ddlEvent.TableID)
+	// Record loss and retirement transitions atomically with the DDL. Keep
+	// history so initialization at an earlier snapshot sees the correct state.
+	repairStateChanged := ddlEvent.TableLostReplicationKey
 	if ddlEvent.TableLostReplicationKey {
-		// A later loss can be written with a different encryption setting.
-		if err := batch.Delete(keyWithMask(repairKey, keyMask^encryptionLayerKeyMask), pebble.NoSync); err != nil {
-			return errors.WrapError(errors.ErrMetaOpFailed, err)
-		}
-		if err := batch.Set(keyWithMask(repairKey, keyMask), ddlValue, pebble.NoSync); err != nil {
+		repairKey := keyWithMask(keylessRepairVersionKey(ddlEvent.TableID, ddlEvent.FinishedTs), keyMask)
+		if err := batch.Set(repairKey, ddlValue, pebble.NoSync); err != nil {
 			return errors.WrapError(errors.ErrMetaOpFailed, err)
 		}
 	} else if ddlEvent.TableAcquiredReplicationKey || model.ActionType(ddlEvent.Type) == model.ActionDropTable ||
@@ -737,13 +737,34 @@ func writePersistedDDLEventWithEncryption(
 		}
 	}
 	for _, id := range retiredTableIDs {
-		for _, mask := range []uint64{0, encryptionLayerKeyMask} {
-			if err := batch.Delete(keyWithMask(keylessRepairKey(id), mask), pebble.NoSync); err != nil {
-				return errors.WrapError(errors.ErrMetaOpFailed, err)
-			}
+		iter, err := db.NewIter(&pebble.IterOptions{LowerBound: keylessRepairKey(id), UpperBound: keylessRepairKey(id + 1)})
+		if err != nil {
+			return errors.WrapError(errors.ErrMetaOpFailed, err)
+		}
+		exists := iter.First()
+		err = iter.Error()
+		_ = iter.Close()
+		if err != nil {
+			return errors.WrapError(errors.ErrMetaOpFailed, err)
+		}
+		if !exists {
+			continue // Ordinary table retirement needs no independent repair state.
+		}
+		repairStateChanged = true
+		repairKey := keyWithMask(keylessRepairVersionKey(id, ddlEvent.FinishedTs), keyMask)
+		if err := batch.Set(repairKey, ddlValue, pebble.NoSync); err != nil {
+			return errors.WrapError(errors.ErrMetaOpFailed, err)
 		}
 	}
-	return batch.Commit(pebble.NoSync)
+	if err := batch.Commit(pebble.NoSync); err != nil {
+		return errors.WrapError(errors.ErrMetaOpFailed, err)
+	}
+	if repairStateChanged || model.ActionType(ddlEvent.Type) == model.ActionRefreshMeta {
+		// Production disables WAL for the rebuildable catalog. Repair state and
+		// restore boundaries must reach SSTs before acknowledging persistence.
+		return errors.WrapError(errors.ErrMetaOpFailed, db.Flush())
+	}
+	return nil
 }
 
 const mTablePrefix = "Table"
@@ -1063,6 +1084,9 @@ func cleanObsoleteData(db *pebble.DB, oldGcTs uint64, gcTs uint64) {
 		batch.DeleteRange(startKey, endKey, pebble.NoSync)
 	}
 
+	if err := gcKeylessRepairHistory(db, batch, gcTs); err != nil {
+		log.Fatal("clean obsolete data failed", zap.Error(err))
+	}
 	if err := batch.Commit(pebble.NoSync); err != nil {
 		log.Fatal("clean obsolete data failed", zap.Error(err))
 	}
@@ -1264,4 +1288,41 @@ func loadAllPhysicalTablesAtTs(
 	log.Info("loadAllPhysicalTablesAtTs",
 		zap.Int("tableLen", len(tables)))
 	return tables, nil
+}
+
+// Catalog snapshots and DDLs can be rebuilt from KV. Repair provenance cannot
+// be inferred from a keyless snapshot, so retain its separate key range.
+func resetSchemaCatalog(db *pebble.DB, storageID string) error {
+	batch := db.NewBatch()
+	defer batch.Close()
+	const storageKey = "keyless_repair_storage"
+	previous, closer, err := db.Get([]byte(storageKey))
+	if err != nil && !errors.Is(err, pebble.ErrNotFound) {
+		return errors.WrapError(errors.ErrMetaOpFailed, err)
+	}
+	keepProvenance := err == nil && string(previous) == storageID
+	if closer != nil {
+		_ = closer.Close()
+	}
+	if !keepProvenance {
+		if err := batch.DeleteRange([]byte(keylessRepairKeyPrefix), []byte("ks"), pebble.NoSync); err != nil {
+			return errors.WrapError(errors.ErrMetaOpFailed, err)
+		}
+	}
+	if err := batch.Set([]byte(storageKey), []byte(storageID), pebble.NoSync); err != nil {
+		return errors.WrapError(errors.ErrMetaOpFailed, err)
+	}
+	for _, prefix := range []string{snapshotSchemaKeyPrefix, snapshotTableKeyPrefix, snapshotPartitionKeyPrefix, ddlKeyPrefix} {
+		end := []byte(prefix)
+		end[len(end)-1]++
+		if err := batch.DeleteRange([]byte(prefix), end, pebble.NoSync); err != nil {
+			return errors.WrapError(errors.ErrMetaOpFailed, err)
+		}
+	}
+	for _, key := range [][]byte{gcTsKey(), upperBoundKey()} {
+		if err := batch.Delete(key, pebble.NoSync); err != nil {
+			return errors.WrapError(errors.ErrMetaOpFailed, err)
+		}
+	}
+	return errors.WrapError(errors.ErrMetaOpFailed, batch.Commit(pebble.NoSync))
 }

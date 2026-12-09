@@ -14,7 +14,9 @@
 package schemastore
 
 import (
+	"bytes"
 	"encoding/binary"
+	"math"
 	"slices"
 
 	"github.com/cockroachdb/pebble"
@@ -43,7 +45,7 @@ func isKeylessRepairType(kind model.ActionType) bool {
 func (e *PersistedDDLEvent) isKeylessRepairDDL() bool {
 	return e.hasOnlyKeylessRepairOperations() && !e.TableLostReplicationKey &&
 		e.TableInfo != nil && !common.OriginalHasPKOrNotNullUK(e.TableInfo) &&
-		e.ExtraTableInfo != nil && e.ExtraTableInfo.HasPKOrNotNullUK
+		e.ExtraTableInfo != nil && e.ExtraTableInfo.HasPKOrNotNullUK && e.repairColumnsAvailable()
 }
 
 func (p *persistentStorage) enrichKeylessRepairDDL(event *PersistedDDLEvent) error {
@@ -64,26 +66,25 @@ func (p *persistentStorage) enrichKeylessRepairDDL(event *PersistedDDLEvent) err
 	if err != nil {
 		return errors.WrapError(errors.ErrMarshalFailed, err)
 	}
-	// A later persisted DDL may already have cleared/replaced the current
-	// provenance before a crash. Reuse this event's durable decision on replay.
-	// New DDLs use the logical-table record that survives partition changes/GC.
-	for _, plainKey := range [][]byte{eventKey, keylessRepairKey(event.TableID)} {
-		value, closer, key, err := getValueWithMaskKey(snap, plainKey)
-		if err == nil {
-			value, err = decryptValueIfNeeded(key, value, p.encryptionManager, p.keyspaceID)
-			if err != nil {
-				_ = closer.Close()
-				return errors.WrapError(errors.ErrUnmarshalFailed, err)
-			}
-			previous := unmarshalPersistedDDLEvent(value)
+	// Keep an already persisted repair decision stable during DDL replay.
+	value, closer, key, err := getValueWithMaskKey(snap, eventKey)
+	if err == nil {
+		value, err = decryptValueIfNeeded(key, value, p.encryptionManager, p.keyspaceID)
+		if err != nil {
 			_ = closer.Close()
-			if previous.TableID == event.TableID && previous.FinishedTs <= event.FinishedTs && previous.ExtraTableInfo != nil {
-				event.ExtraTableInfo = previous.ExtraTableInfo
-				return nil
-			}
-		} else if !errors.Is(err, pebble.ErrNotFound) {
-			return errors.WrapError(errors.ErrMetaOpFailed, err)
+			return errors.WrapError(errors.ErrUnmarshalFailed, err)
 		}
+		previous := unmarshalPersistedDDLEvent(value)
+		_ = closer.Close()
+		if previous.TableID == event.TableID && previous.ExtraTableInfo != nil {
+			event.ExtraTableInfo = previous.ExtraTableInfo
+			return nil
+		}
+	} else if !errors.Is(err, pebble.ErrNotFound) {
+		return errors.WrapError(errors.ErrMetaOpFailed, err)
+	}
+	if found, err := p.loadKeylessRepairState(snap, event); found || err != nil {
+		return err
 	}
 	for _, ts := range slices.Backward(history) {
 		previous := readPersistedDDLEventWithEncryption(snap, ts, p.encryptionManager, p.keyspaceID)
@@ -143,4 +144,117 @@ func keylessRepairKey(tableID int64) []byte {
 	copy(key, keylessRepairKeyPrefix)
 	binary.BigEndian.PutUint64(key[len(keylessRepairKeyPrefix):], uint64(tableID))
 	return key
+}
+
+// Only reference columns proven to exist downstream. Keyless column DDLs are
+// filtered, so current upstream metadata alone cannot prove a repair is safe.
+func (e *PersistedDDLEvent) repairColumnsAvailable() bool {
+	switch model.ActionType(e.Type) {
+	case model.ActionAddIndex, model.ActionAddForeignKey, model.ActionMultiSchemaChange:
+	default:
+		return true
+	}
+	stmt, err := parser.New().ParseOneStmt(e.Query, "", "")
+	if err != nil {
+		return false
+	}
+	check := func(parts []*ast.IndexPartSpecification) bool {
+		visitor := &repairColumnVisitor{event: e, available: true}
+		for _, part := range parts {
+			if _, ok := part.Accept(visitor); !ok {
+				return false
+			}
+		}
+		return visitor.available
+	}
+	switch stmt := stmt.(type) {
+	case *ast.CreateIndexStmt:
+		return check(stmt.IndexPartSpecifications)
+	case *ast.AlterTableStmt:
+		for _, spec := range stmt.Specs {
+			if spec.Constraint != nil && !check(spec.Constraint.Keys) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+type repairColumnVisitor struct {
+	event     *PersistedDDLEvent
+	available bool
+}
+
+func (v *repairColumnVisitor) Enter(node ast.Node) (ast.Node, bool) {
+	if name, ok := node.(*ast.ColumnName); ok {
+		previous, exists := v.event.ExtraTableInfo.GetColumnInfoByName(name.Name.L)
+		current := model.FindColumnInfo(v.event.TableInfo.Columns, name.Name.L)
+		v.available = v.available && exists && current != nil && previous.ID == current.ID &&
+			previous.FieldType.Equal(&current.FieldType) && previous.GeneratedExprString == current.GeneratedExprString
+	}
+	return node, !v.available
+}
+
+func (v *repairColumnVisitor) Leave(node ast.Node) (ast.Node, bool) { return node, v.available }
+
+// A versioned state is needed because a later persisted acquisition/retirement
+// must not erase the proof at an earlier production initialization snapshot.
+func keylessRepairVersionKey(tableID int64, ts uint64) []byte {
+	key := keylessRepairKey(tableID)
+	return binary.BigEndian.AppendUint64(key, ts)
+}
+
+func (p *persistentStorage) loadKeylessRepairState(snap *pebble.Snapshot, event *PersistedDDLEvent) (bool, error) {
+	prefix := keylessRepairKey(event.TableID)
+	iter, err := snap.NewIter(&pebble.IterOptions{LowerBound: prefix, UpperBound: keylessRepairKey(event.TableID + 1)})
+	if err != nil {
+		return false, errors.WrapError(errors.ErrMetaOpFailed, err)
+	}
+	defer iter.Close()
+	seek := keyWithMask(keylessRepairVersionKey(event.TableID, event.FinishedTs), math.MaxUint64)
+	for valid := iter.SeekLT(seek); valid; valid = iter.Prev() {
+		value, err := decryptValueIfNeeded(iter.Key(), iter.Value(), p.encryptionManager, p.keyspaceID)
+		if err != nil {
+			return false, errors.WrapError(errors.ErrUnmarshalFailed, err)
+		}
+		previous := unmarshalPersistedDDLEvent(value)
+		if previous.FinishedTs > event.FinishedTs {
+			continue // Legacy unversioned records sort before versioned records.
+		}
+		if previous.TableLostReplicationKey {
+			event.ExtraTableInfo = previous.ExtraTableInfo
+		}
+		return true, nil // A non-loss record ends the previous keyless lifetime.
+	}
+	return false, errors.WrapError(errors.ErrMetaOpFailed, iter.Error())
+}
+
+// Keep the last state at GC and all later transitions, independently of DDL GC.
+func gcKeylessRepairHistory(db *pebble.DB, batch *pebble.Batch, gcTs uint64) error {
+	iter, err := db.NewIter(&pebble.IterOptions{LowerBound: []byte(keylessRepairKeyPrefix), UpperBound: []byte("ks")})
+	if err != nil {
+		return errors.WrapError(errors.ErrMetaOpFailed, err)
+	}
+	defer iter.Close()
+	var owner, anchor []byte
+	for iter.First(); iter.Valid(); iter.Next() {
+		key := iter.Key()
+		if len(key) != len(keylessRepairKeyPrefix)+16+schemaStoreKeyMaskLen {
+			continue // Preserve legacy records until a versioned state supersedes them.
+		}
+		prefix := key[:len(keylessRepairKeyPrefix)+8]
+		if !bytes.Equal(owner, prefix) {
+			owner, anchor = bytes.Clone(prefix), nil
+		}
+		if binary.BigEndian.Uint64(key[len(prefix):]) <= gcTs {
+			if anchor != nil {
+				if err := batch.Delete(anchor, pebble.NoSync); err != nil {
+					return errors.WrapError(errors.ErrMetaOpFailed, err)
+				}
+			}
+			anchor = bytes.Clone(key)
+		}
+	}
+	return errors.WrapError(errors.ErrMetaOpFailed, iter.Error())
 }

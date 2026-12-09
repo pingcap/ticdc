@@ -16,7 +16,6 @@ package schemastore
 import (
 	"context"
 	"fmt"
-	"os"
 	"slices"
 	"sort"
 	"strings"
@@ -113,18 +112,6 @@ type persistentStorage struct {
 	encryptionManager encryption.EncryptionManager
 }
 
-func exists(path string) bool {
-	_, err := os.Stat(path)
-	if err == nil {
-		return true
-	}
-	if os.IsNotExist(err) {
-		return false
-	}
-	log.Fatal("check path failed", zap.Error(err))
-	return true
-}
-
 func openDB(dbPath string) *pebble.DB {
 	opts := &pebble.Options{
 		DisableWAL:   true,
@@ -183,53 +170,19 @@ func (p *persistentStorage) getGcSafePoint(ctx context.Context) (uint64, error) 
 func (p *persistentStorage) initialize(ctx context.Context, gcSafePoint uint64) error {
 	dbPath := fmt.Sprintf("%s/%s/%d", p.rootDir, dataDir, p.keyspaceID)
 
-	// FIXME: currently we don't try to reuse data at restart, when we need, just remove the following line
-	if err := os.RemoveAll(dbPath); err != nil {
-		log.Panic("fail to remove path", zap.String("dbPath", dbPath), zap.Error(err))
-	}
-
-	isDataReusable := false
-	if exists(dbPath) {
-		isDataReusable = true
-		db := openDB(dbPath)
-		// check whether the data on disk is reusable
-		gcTs, err := readGcTs(db)
-		if err != nil {
-			isDataReusable = false
-		}
-		if gcSafePoint < gcTs {
-			_ = db.Close()
-			return errors.New(fmt.Sprintf("gc safe point %d is smaller than gcTs %d on disk", gcSafePoint, gcTs))
-		}
-		upperBound, err := readUpperBoundMeta(db)
-		if err != nil {
-			isDataReusable = false
-		}
-		if gcSafePoint >= upperBound.ResolvedTs {
-			isDataReusable = false
-		}
-
-		if isDataReusable {
-			p.db = db
-			p.gcTs = gcTs
-			p.upperBound = upperBound
-			p.initializeFromDisk()
-		} else {
-			_ = db.Close()
-		}
-	}
-	if !isDataReusable {
-		return p.initializeFromKVStorage(ctx, dbPath, gcSafePoint)
-	}
-	return nil
+	// Rebuild the catalog as before, while retaining independently persisted
+	// repair provenance needed by a snapshot taken after replication-key loss.
+	return p.initializeFromKVStorage(ctx, dbPath, gcSafePoint)
 }
 
 func (p *persistentStorage) initializeFromKVStorage(ctx context.Context, dbPath string, gcTs uint64) error {
 	now := time.Now()
-	if err := os.RemoveAll(dbPath); err != nil {
-		log.Fatal("fail to remove path in initializeFromKVStorage")
-	}
 	p.db = openDB(dbPath)
+	if err := resetSchemaCatalog(p.db, p.kvStorage.UUID()); err != nil {
+		_ = p.db.Close()
+		p.db = nil
+		return err
+	}
 
 	log.Info("schema store initialize from kv storage begin",
 		zap.Uint64("snapTs", gcTs))
