@@ -46,14 +46,15 @@ type Controller struct {
 	operators    map[common.ChangeFeedID]*operator.OperatorWithTime[common.ChangeFeedID, *heartbeatpb.MaintainerStatus]
 	// epochBumping reserves an owner-changing operator slot while its epoch bump
 	// runs outside mu, so another add or move cannot persist a newer epoch first.
-	epochBumping  map[common.ChangeFeedID]struct{}
-	runningQueue  operator.OperatorQueue[common.ChangeFeedID, *heartbeatpb.MaintainerStatus]
-	batchSize     int
-	messageCenter messaging.MessageCenter
-	selfNode      *node.Info
-	backend       changefeed.Backend
-	pdClient      pd.Client
-	nodeManger    *watcher.NodeManager
+	epochBumping        map[common.ChangeFeedID]struct{}
+	runningQueue        operator.OperatorQueue[common.ChangeFeedID, *heartbeatpb.MaintainerStatus]
+	batchSize           int
+	messageCenter       messaging.MessageCenter
+	selfNode            *node.Info
+	backend             changefeed.Backend
+	pdClient            pd.Client
+	nodeManger          *watcher.NodeManager
+	onChangefeedRemoved func(common.ChangeFeedID)
 }
 
 func NewOperatorController(
@@ -77,6 +78,13 @@ func NewOperatorController(
 		nodeManger:    appcontext.GetService[*watcher.NodeManager](watcher.NodeManagerName),
 	}
 	return oc
+}
+
+// SetOnChangefeedRemoved registers a callback invoked when a removing stop operator finishes.
+func (oc *Controller) SetOnChangefeedRemoved(fn func(common.ChangeFeedID)) {
+	oc.mu.Lock()
+	defer oc.mu.Unlock()
+	oc.onChangefeedRemoved = fn
 }
 
 // Execute periodically execute the operator
@@ -393,6 +401,7 @@ func (oc *Controller) pushStopChangefeedOperator(
 		delete(oc.operators, old.OP.ID())
 	}
 	op := NewStopChangefeedOperator(keyspaceID, cfID, nodeID, oc.selfNode.ID, oc.backend, remove, maintainerEpoch, kind)
+	op.onRemoved = oc.onChangefeedRemoved
 	oc.pushOperator(op)
 	return op
 }
@@ -425,6 +434,24 @@ func (oc *Controller) AcceptsMoveOriginStopStatus(
 	}
 	moveOp, ok := op.OP.(*MoveMaintainerOperator)
 	return ok && moveOp.acceptsOriginStopStatus(from, status)
+}
+
+// AcceptsStopStatus reports whether status is the terminal report currently
+// expected from a stopping changefeed's active maintainer placement.
+func (oc *Controller) AcceptsStopStatus(
+	id common.ChangeFeedID,
+	from node.ID,
+	status *heartbeatpb.MaintainerStatus,
+) bool {
+	oc.mu.RLock()
+	defer oc.mu.RUnlock()
+
+	op, ok := oc.operators[id]
+	if !ok {
+		return false
+	}
+	stopOp, ok := op.OP.(*StopChangefeedOperator)
+	return ok && stopOp.acceptsStopStatus(from, status)
 }
 
 // OnNodeRemoved is called when a node is offline,

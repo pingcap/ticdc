@@ -271,28 +271,44 @@ func TestCoordinatorMeteringReportingAndShutdownFlush(t *testing.T) {
 }
 
 func TestControllerMeteringBootstrapAnchorAndEpochBump(t *testing.T) {
+	mockCtrl := gomock.NewController(t)
+	backend := mock_changefeed.NewMockBackend(mockCtrl)
 	mc := messaging.NewMockMessageCenter()
-	cfID := common.NewChangeFeedIDWithName("payments", "tenant-a")
+	appcontext.SetService(appcontext.MessageCenter, mc)
+
+	nodeManager := watcher.NewNodeManager(nil, nil)
+	appcontext.SetService(watcher.NodeManagerName, nodeManager)
 	owner := node.ID("maintainer-node")
-	info := &config.ChangeFeedInfo{
-		ChangefeedID: cfID,
-		Epoch:        7,
-		SinkURI:      "blackhole://",
-		Config:       config.GetDefaultReplicaConfig(),
-	}
-	cf := changefeed.NewChangefeed(cfID, info, 100, false)
-	cf.SetNodeID(owner)
+	peer := node.ID("maintainer-peer")
+	nodeManager.GetAliveNodes()[owner] = &node.Info{ID: owner}
+	nodeManager.GetAliveNodes()[peer] = &node.Info{ID: peer}
 
 	db := changefeed.NewChangefeedDB(42)
-	db.AddReplicatingMaintainer(cf, owner)
-
+	oc := operator.NewOperatorController(&node.Info{ID: node.ID("coordinator")}, db, backend, nil, 10)
 	ctrl := &Controller{
 		version:            42,
 		changefeedDB:       db,
+		backend:            backend,
 		messageCenter:      mc,
-		operatorController: &operator.Controller{},
-		metering:           metering.NewAccumulator(),
+		operatorController: oc,
 	}
+	ctrl.setMetering(metering.NewAccumulator())
+
+	newCF := func(name, keyspace string, epoch uint64, ownerNode node.ID) (common.ChangeFeedID, *changefeed.Changefeed, *config.ChangeFeedInfo) {
+		cfID := common.NewChangeFeedIDWithName(name, keyspace)
+		info := &config.ChangeFeedInfo{
+			ChangefeedID: cfID,
+			Epoch:        epoch,
+			SinkURI:      "blackhole://",
+			Config:       config.GetDefaultReplicaConfig(),
+			State:        config.StateNormal,
+		}
+		cf := changefeed.NewChangefeed(cfID, info, 100, false)
+		db.AddReplicatingMaintainer(cf, ownerNode)
+		return cfID, cf, info
+	}
+
+	cfID, cf, info := newCF("payments", "tenant-a", 7, owner)
 
 	// Surviving maintainer anchored at historical total 1000 must only bill subsequent deltas.
 	ctrl.metering.Anchor(cfID, 7, 1000)
@@ -335,6 +351,95 @@ func TestControllerMeteringBootstrapAnchorAndEpochBump(t *testing.T) {
 		t.Fatalf("unexpected control message emitted by metering status handling: %#v", unexpected)
 	default:
 	}
+
+	// Move bumps cf epoch to 9 while old owner reports terminal status with epoch 8.
+	moveOp := operator.NewMoveMaintainerOperator(db, cf, owner, peer)
+	bumpedMoveInfo := *info
+	bumpedMoveInfo.Epoch = 9
+	cf.SetInfo(&bumpedMoveInfo)
+	require.True(t, oc.AddOperator(moveOp))
+
+	_ = ctrl.handleSingleMaintainerStatus(owner, &heartbeatpb.MaintainerStatus{
+		ChangefeedID:    cfID.ToPB(),
+		MaintainerEpoch: 8,
+		CheckpointTs:    150,
+		State:           heartbeatpb.ComponentState_Stopped,
+		MeteringBytes:   950,
+	}, cfID)
+	_, total = ctrl.metering.Snapshot()
+	require.Equal(t, uint64(1590), total)
+	// Duplicate terminal report from old owner must be ignored.
+	_ = ctrl.handleSingleMaintainerStatus(owner, &heartbeatpb.MaintainerStatus{
+		ChangefeedID:    cfID.ToPB(),
+		MaintainerEpoch: 8,
+		CheckpointTs:    150,
+		State:           heartbeatpb.ComponentState_Stopped,
+		MeteringBytes:   1200,
+	}, cfID)
+
+	// Pause clears cf.NodeID before StopChangefeedOperator finishes.
+	cfPauseID, _, _ := newCF("cf-pause", common.DefaultKeyspaceName, 3, owner)
+	ctrl.metering.Anchor(cfPauseID, 3, 200)
+	pauseOp := oc.StopChangefeed(t.Context(), cfPauseID, false)
+	_ = ctrl.handleSingleMaintainerStatus(owner, &heartbeatpb.MaintainerStatus{
+		ChangefeedID:    cfPauseID.ToPB(),
+		MaintainerEpoch: 3,
+		CheckpointTs:    160,
+		State:           heartbeatpb.ComponentState_Stopped,
+		MeteringBytes:   560,
+	}, cfPauseID)
+	require.True(t, pauseOp.IsFinished())
+	_ = ctrl.handleSingleMaintainerStatus(owner, &heartbeatpb.MaintainerStatus{
+		ChangefeedID:    cfPauseID.ToPB(),
+		MaintainerEpoch: 3,
+		CheckpointTs:    160,
+		State:           heartbeatpb.ComponentState_Stopped,
+		MeteringBytes:   999,
+	}, cfPauseID)
+
+	// Delete removes cf from ChangefeedDB immediately and calls Forget on PostFinish.
+	cfDelID, _, _ := newCF("cf-del", common.DefaultKeyspaceName, 4, owner)
+	ctrl.metering.Anchor(cfDelID, 4, 300)
+	delOp := oc.StopChangefeed(t.Context(), cfDelID, true)
+	_ = ctrl.handleSingleMaintainerStatus(owner, &heartbeatpb.MaintainerStatus{
+		ChangefeedID:    cfDelID.ToPB(),
+		MaintainerEpoch: 4,
+		CheckpointTs:    170,
+		State:           heartbeatpb.ComponentState_Stopped,
+		MeteringBytes:   750,
+	}, cfDelID)
+	require.True(t, delOp.IsFinished())
+
+	backend.EXPECT().DeleteChangefeed(gomock.Any(), cfDelID).Return(nil).Times(1)
+	delOp.PostFinish()
+
+	// Calling Observe again after PostFinish proves Forget cleared lastByChangefeed[cfDelID].
+	ctrl.metering.Observe(cfDelID, 4, 999)
+
+	// Stale-owner cleanup stop must not contribute metering deltas.
+	cfStaleID, _, _ := newCF("cf-stale", common.DefaultKeyspaceName, 2, owner)
+	ctrl.metering.Anchor(cfStaleID, 2, 100)
+	staleOp := oc.StopRemoteMaintainerWithMaintainerEpoch(cfStaleID, peer, false, 1)
+	_ = ctrl.handleSingleMaintainerStatus(peer, &heartbeatpb.MaintainerStatus{
+		ChangefeedID:    cfStaleID.ToPB(),
+		MaintainerEpoch: 1,
+		CheckpointTs:    120,
+		State:           heartbeatpb.ComponentState_Stopped,
+		MeteringBytes:   500,
+	}, cfStaleID)
+	require.True(t, staleOp.IsFinished())
+
+	snap, total := ctrl.metering.Snapshot()
+	require.Equal(t, uint64(1590+360+450), total)
+	byName := make(map[string]uint64, len(snap))
+	for _, r := range snap {
+		byName[r.ChangefeedName] = r.EffectiveBytes
+	}
+	require.Equal(t, map[string]uint64{
+		"payments": 1590,
+		"cf-pause": 360,
+		"cf-del":   450,
+	}, byName)
 }
 
 func TestControllerFinishBootstrapAnchorsRunningAndAbsentChangefeeds(t *testing.T) {

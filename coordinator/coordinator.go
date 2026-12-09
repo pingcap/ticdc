@@ -186,7 +186,7 @@ func (c *coordinator) Run(ctx context.Context) error {
 	}
 	if c.metering != nil {
 		if c.controller.metering == nil {
-			c.controller.metering = c.metering.Accumulator()
+			c.controller.setMetering(c.metering.Accumulator())
 		}
 		defer c.metering.Close()
 	}

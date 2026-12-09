@@ -346,6 +346,11 @@ func NewDispatcherManager(
 		return nil, err
 	}
 
+	dmlMeter, err := metering.NewDMLMeter(sinkType, manager.config, manager.metering.Add)
+	if err != nil {
+		return nil, err
+	}
+
 	batchCounts, batchBytes := manager.getEventCollectorBatchCountAndBytes(manager.sink)
 	// Create shared info for all dispatchers
 	sharedInfo := dispatcher.NewSharedInfo(
@@ -366,10 +371,6 @@ func NewDispatcherManager(
 		blockStatusBufferSize,
 		make(chan error, 1),
 	)
-	dmlMeter, err := metering.NewDMLMeter(sinkType, manager.config, manager.metering.Add)
-	if err != nil {
-		return nil, err
-	}
 	sharedInfo.SetTrafficMetering(dmlMeter)
 	manager.writePathMu.Lock()
 	if manager.writePathClosed.Load() {

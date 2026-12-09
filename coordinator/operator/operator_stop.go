@@ -47,6 +47,7 @@ type StopChangefeedOperator struct {
 	backend           changefeed.Backend
 	maintainerEpoch   uint64
 	kind              stopChangefeedKind
+	onRemoved         func(common.ChangeFeedID)
 }
 
 func NewStopChangefeedOperator(
@@ -80,6 +81,18 @@ func (m *StopChangefeedOperator) Check(from node.ID, status *heartbeatpb.Maintai
 			zap.Stringer("maintainer", m.cfID))
 		m.finished.Store(true)
 	}
+}
+
+func (m *StopChangefeedOperator) acceptsStopStatus(
+	from node.ID,
+	status *heartbeatpb.MaintainerStatus,
+) bool {
+	return status != nil &&
+		!m.finished.Load() &&
+		m.kind == stopChangefeedKindCurrentPlacement &&
+		from == m.nodeID &&
+		common.MaintainerEpochMatches(status.MaintainerEpoch, m.maintainerEpoch) &&
+		status.State != heartbeatpb.ComponentState_Working
 }
 
 func (m *StopChangefeedOperator) Schedule() *messaging.TargetMessage {
@@ -138,6 +151,9 @@ func (m *StopChangefeedOperator) PostFinish() {
 			log.Warn("failed to delete changefeed",
 				zap.Stringer("changefeed", m.cfID),
 				zap.Error(err))
+		}
+		if m.onRemoved != nil {
+			m.onRemoved(m.cfID)
 		}
 	} else {
 		if err := m.backend.SetChangefeedProgress(

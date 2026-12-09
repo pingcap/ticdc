@@ -198,6 +198,7 @@ func NewController(
 		drainController:    drainController,
 		writeLease:         newCaptureWriteLeaseController(version, selfNode.ID),
 	}
+	c.operatorController.SetOnChangefeedRemoved(c.forgetMetering)
 	c.nodeChanged.changed = false
 
 	c.bootstrapper = bootstrap.NewBootstrapper[heartbeatpb.CoordinatorBootstrapResponse](
@@ -420,6 +421,7 @@ func (c *Controller) checkOnNodeChanged(ctx context.Context) {
 
 	if c.nodeChanged.changed {
 		c.onNodeChanged(ctx)
+		c.operatorController.SetOnChangefeedRemoved(c.forgetMetering)
 		c.nodeChanged.changed = false
 	}
 }
@@ -732,6 +734,7 @@ func (c *Controller) handleSingleMaintainerStatus(
 		}
 	}
 	acceptMoveOriginCheckpoint := c.operatorController.AcceptsMoveOriginStopStatus(cfID, from, status)
+	acceptStopStatus := c.operatorController.AcceptsStopStatus(cfID, from, status)
 	handoffCheckpointAdvanced := false
 	if acceptMoveOriginCheckpoint &&
 		cf != nil &&
@@ -740,6 +743,11 @@ func (c *Controller) handleSingleMaintainerStatus(
 		// This prevents a concurrent Schedule from creating the target maintainer
 		// with the checkpoint that preceded the terminal origin report.
 		handoffCheckpointAdvanced = cf.AdvanceCheckpointTs(status.CheckpointTs)
+	}
+	if acceptMoveOriginCheckpoint || acceptStopStatus {
+		// Observe terminal metering before UpdateOperatorStatus can mark a
+		// removing stop operator finished and clear baseline tracking on PostFinish.
+		c.acceptMeteringStatus(cfID, status)
 	}
 
 	// Do not finish the add operator before the initial marker is persisted;
@@ -777,18 +785,31 @@ func (c *Controller) handleSingleMaintainerStatus(
 		return nil
 	}
 
-	c.acceptMeteringStatus(cf, status)
+	c.acceptMeteringStatus(cf.ID, status)
 	return c.updateChangefeedStatus(cf, cfID, status)
 }
 
+func (c *Controller) setMetering(acc *metering.Accumulator) {
+	c.metering = acc
+	if c.operatorController != nil {
+		c.operatorController.SetOnChangefeedRemoved(c.forgetMetering)
+	}
+}
+
+func (c *Controller) forgetMetering(cfID common.ChangeFeedID) {
+	if c.metering != nil {
+		c.metering.Forget(cfID)
+	}
+}
+
 func (c *Controller) acceptMeteringStatus(
-	cf *changefeed.Changefeed,
+	cfID common.ChangeFeedID,
 	status *heartbeatpb.MaintainerStatus,
 ) {
 	if c.metering == nil {
 		return
 	}
-	c.metering.Observe(cf.ID, status.MaintainerEpoch, status.MeteringBytes)
+	c.metering.Observe(cfID, status.MaintainerEpoch, status.MeteringBytes)
 }
 
 // markChangefeedBootstrapped serializes the acknowledgement with API lifecycle
@@ -1184,9 +1205,7 @@ func (c *Controller) RemoveChangefeed(ctx context.Context, id common.ChangeFeedI
 			log.Info("wait for stop changefeed operator finished", zap.Int("count", count), zap.Any("id", id))
 		}
 	}
-	if c.metering != nil {
-		c.metering.Forget(id)
-	}
+	c.forgetMetering(id)
 	return cf.GetStatus().CheckpointTs, nil
 }
 
