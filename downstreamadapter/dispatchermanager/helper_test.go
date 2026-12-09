@@ -483,8 +483,6 @@ func TestDispatcherManagerIsRedoReadyRequiresPublication(t *testing.T) {
 
 	require.True(t, dm.IsRedoReady())
 }
-<<<<<<< HEAD
-=======
 
 func TestCheckpointTsMessageHandlerMaintainerEpochFence(t *testing.T) {
 	t.Parallel()
@@ -530,42 +528,3 @@ func TestCheckpointTsMessageHandlerMaintainerEpochFence(t *testing.T) {
 	handler.Handle(compatDM, newMsg("other-maintainer", 100, 0))
 	handler.Handle(compatDM, newMsg("compat-maintainer", 250, 0))
 }
-
-func TestUnknownScheduleActionIgnored(t *testing.T) {
-	t.Parallel()
-
-	changefeedID := common.NewChangeFeedIDWithName("test-changefeed", "test-namespace")
-	dispatcherID := common.NewDispatcherID()
-	unknownReq := &heartbeatpb.ScheduleDispatcherRequest{
-		ChangefeedID: changefeedID.ToPB(),
-		Config: &heartbeatpb.DispatcherConfig{
-			DispatcherID: dispatcherID.ToPB(),
-			Mode:         common.DefaultMode,
-		},
-		ScheduleAction: heartbeatpb.ScheduleAction(99),
-	}
-
-	collector := &HeartBeatCollector{}
-	targetMsg := messaging.NewSingleTargetMessage(
-		node.ID("target"),
-		messaging.HeartbeatCollectorTopic,
-		unknownReq,
-	)
-	targetMsg.From = node.ID("maintainer")
-	require.NoError(t, collector.RecvMessages(context.Background(), targetMsg))
-
-	dm := &DispatcherManager{
-		changefeedID:  changefeedID,
-		dispatcherMap: newDispatcherMap[*dispatcher.EventDispatcher](),
-	}
-	req := NewSchedulerDispatcherRequest("maintainer", unknownReq)
-
-	_, ok := preCheckForSchedulerHandler(req, dm)
-	require.False(t, ok)
-
-	handler := &SchedulerDispatcherRequestHandler{}
-	require.Equal(t, dynstream.DefaultEventType, handler.GetType(req))
-	require.False(t, handler.Handle(dm, req))
-	require.Equal(t, 0, dm.dispatcherMap.Len())
-}
->>>>>>> 3315efd99 (maintainer,dispatcher: fence CheckpointTsMessage by maintainer epoch (#7039))

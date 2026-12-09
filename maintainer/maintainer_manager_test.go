@@ -882,15 +882,6 @@ func newMockEtcdClient(ownerID string) *mockEtcdClient {
 func (m *mockEtcdClient) GetOwnerID(ctx context.Context) (config.CaptureID, error) {
 	return config.CaptureID(m.ownerID), nil
 }
-<<<<<<< HEAD
-=======
-
-func (m *mockEtcdClient) GetOwnerRevision(_ context.Context, captureID config.CaptureID) (int64, error) {
-	if captureID != m.ownerID {
-		return 0, fmt.Errorf("capture %s is not the owner", captureID)
-	}
-	return 1, nil
-}
 
 func TestManagerBootstrapUpdatesMaintainerCoordinatorFence(t *testing.T) {
 	t.Parallel()
@@ -906,9 +897,6 @@ func TestManagerBootstrapUpdatesMaintainerCoordinatorFence(t *testing.T) {
 		node:          newManagerNodeState(&nodeLiveness),
 		maintainers:   &managerMaintainerSet{},
 		writeGate:     writelease.NewGate(),
-		verifyCoordinator: func(context.Context, node.ID, int64) error {
-			return nil
-		},
 	}
 	manager.maintainers.setCoordinatorID("coordinator-1")
 
@@ -980,4 +968,3 @@ func TestManagerBootstrapUpdatesMaintainerCoordinatorFence(t *testing.T) {
 		require.FailNow(t, "checkpoint ts message was not dispatched")
 	}
 }
->>>>>>> 3315efd99 (maintainer,dispatcher: fence CheckpointTsMessage by maintainer epoch (#7039))

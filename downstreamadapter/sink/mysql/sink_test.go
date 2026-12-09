@@ -25,7 +25,6 @@ import (
 	"github.com/DATA-DOG/go-sqlmock"
 	dmysql "github.com/go-sql-driver/mysql"
 	"github.com/golang/mock/gomock"
-	"github.com/pingcap/ticdc/heartbeatpb"
 	"github.com/pingcap/ticdc/pkg/common"
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/sink/mysql"
@@ -732,65 +731,5 @@ func TestGetTableRecoveryInfo_RemoveDDLTs(t *testing.T) {
 	sink.Close()
 
 	// Check all mock expectations were met (after closing)
-	require.NoError(t, mock.ExpectationsWereMet())
-}
-
-func TestMySQLSinkAddCheckpointTsAsyncFlush(t *testing.T) {
-	db, mock, err := sqlmock.New()
-	require.NoError(t, err)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	changefeedID := common.NewChangefeedID4Test("test", "test")
-	cfg := mysql.New()
-	cfg.WorkerCount = 1
-	cfg.DMLMaxRetry = 1
-	cfg.MaxAllowedPacket = int64(vardef.DefMaxAllowedPacket)
-	cfg.CachePrepStmts = false
-
-	sink := NewMySQLSink(ctx, changefeedID, cfg, db, false, true, time.Millisecond, common.DefaultKeyspaceID)
-	schemaStore := commonEvent.NewTableSchemaStore([]*heartbeatpb.SchemaInfo{
-		{
-			SchemaID:   1,
-			SchemaName: "db1",
-			Tables: []*heartbeatpb.TableInfo{
-				{
-					TableID:   1,
-					TableName: "t1",
-				},
-			},
-		},
-	}, common.MysqlSinkType, true)
-	sink.SetTableSchemaStore(schemaStore)
-
-	mock.ExpectExec("CREATE DATABASE IF NOT EXISTS").
-		WillDelayFor(150 * time.Millisecond).
-		WillReturnResult(sqlmock.NewResult(0, 0))
-	mock.ExpectExec("CREATE TABLE IF NOT EXISTS").
-		WillReturnResult(sqlmock.NewResult(0, 0))
-	mock.ExpectExec("INSERT INTO").
-		WithArgs(sqlmock.AnyArg(), sqlmock.AnyArg(), "db1", "t1", uint64(12345)).
-		WillReturnResult(sqlmock.NewResult(0, 1))
-
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		sink.runProgressTableWriter(ctx)
-	}()
-
-	start := time.Now()
-	sink.AddCheckpointTs(12345)
-	require.Less(t, time.Since(start), 50*time.Millisecond)
-
-	require.Eventually(t, func() bool {
-		return mock.ExpectationsWereMet() == nil
-	}, 2*time.Second, 10*time.Millisecond)
-
-	cancel()
-	<-done
-
-	mock.ExpectClose()
-	sink.Close()
 	require.NoError(t, mock.ExpectationsWereMet())
 }

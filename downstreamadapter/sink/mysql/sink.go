@@ -46,15 +46,6 @@ type Sink struct {
 
 	dmlWriter []*mysql.Writer
 	ddlWriter *mysql.Writer
-<<<<<<< HEAD
-=======
-	// progressTableWriter writes progress rows to the downstream progress table for
-	// active-active replication (hard delete safety checks). It is nil when
-	// enableActiveActive is false.
-	progressTableWriter  *mysql.ProgressTableWriter
-	latestCheckpointTs   atomic.Uint64
-	checkpointTsNotifyCh chan struct{}
->>>>>>> 3315efd99 (maintainer,dispatcher: fence CheckpointTsMessage by maintainer epoch (#7039))
 
 	// dmlDB, controlDB, and controlAsyncDB are the DB pools this sink is responsible for closing.
 	// Compatibility callers built through NewMySQLSink use one shared pool.
@@ -210,13 +201,6 @@ func newMySQLSinkWithDBs(
 	}
 	result.ddlWriter = mysql.NewWriter(ctx, len(result.dmlWriter), controlDB, cfg, changefeedID, stat)
 	result.ddlWriter.SetControlAsyncDB(controlAsyncDB)
-<<<<<<< HEAD
-=======
-	if enableActiveActive {
-		result.progressTableWriter = mysql.NewProgressTableWriter(ctx, controlDB, changefeedID, cfg.MaxTxnRow, progressInterval)
-		result.checkpointTsNotifyCh = make(chan struct{}, 1)
-	}
->>>>>>> 3315efd99 (maintainer,dispatcher: fence CheckpointTsMessage by maintainer epoch (#7039))
 	return result
 }
 
@@ -229,12 +213,6 @@ func (s *Sink) Run(ctx context.Context) error {
 		g.Go(func() error {
 			defer s.conflictDetector.CloseNotifiedNodes()
 			return s.runDMLWriter(ctx, idx)
-		})
-	}
-	if s.enableActiveActive && s.progressTableWriter != nil {
-		g.Go(func() error {
-			s.runProgressTableWriter(ctx)
-			return nil
 		})
 	}
 	err := g.Wait()
@@ -406,48 +384,7 @@ func (s *Sink) WriteBlockEvent(event commonEvent.BlockEvent) error {
 	return nil
 }
 
-<<<<<<< HEAD
 func (s *Sink) AddCheckpointTs(_ uint64) {}
-=======
-// AddCheckpointTs is invoked by dispatcher manager whenever Maintainer broadcasts a
-// new changefeed-level checkpoint. It records the latest checkpoint non-blockingly so
-// active-active progress table flushes run on the sink background loop.
-func (s *Sink) AddCheckpointTs(ts uint64) {
-	if s.progressTableWriter == nil {
-		return
-	}
-	s.latestCheckpointTs.Store(ts)
-	select {
-	case s.checkpointTsNotifyCh <- struct{}{}:
-	default:
-	}
-}
-
-func (s *Sink) runProgressTableWriter(ctx context.Context) {
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-s.checkpointTsNotifyCh:
-			ts := s.latestCheckpointTs.Load()
-			if ts == 0 {
-				continue
-			}
-			if s.writeGate != nil && !s.writeGate.IsWritable() {
-				continue
-			}
-			if err := s.progressTableWriter.Flush(ctx, ts); err != nil {
-				if ctx.Err() != nil {
-					return
-				}
-				log.Warn("failed to update active active progress table",
-					zap.String("changefeed", s.changefeedID.DisplayName.String()),
-					zap.Error(err))
-			}
-		}
-	}
-}
->>>>>>> 3315efd99 (maintainer,dispatcher: fence CheckpointTsMessage by maintainer epoch (#7039))
 
 // GetTableRecoveryInfo queries DDL crash recovery information for the given tables.
 //
