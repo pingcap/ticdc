@@ -211,11 +211,7 @@ func (c *coordinator) Run(ctx context.Context) error {
 		})
 	}
 
-	err := eg.Wait()
-	if c.metering != nil {
-		c.metering.FlushOnShutdown()
-	}
-	return err
+	return eg.Wait()
 }
 
 // run handles the following:

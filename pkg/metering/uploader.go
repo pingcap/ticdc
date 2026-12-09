@@ -57,23 +57,22 @@ type Record struct {
 // The caller retains responsibility for in-memory accumulation, scheduling, and
 // retaining deltas across unsuccessful Upload attempts.
 type Uploader struct {
-	mu            sync.Mutex
-	inner         *meteringwriter.MeteringWriter
-	tracker       *uploadTracker
-	selfID        string
-	uncertainPath string
-	closed        bool
+	mu      sync.Mutex
+	inner   *meteringwriter.MeteringWriter
+	tracker *uploadTracker
+	selfID  string
+	closed  bool
 }
 
-// uploadTracker records the storage object path passed to Upload. It relies on
-// pagination remaining disabled so each Upload attempt targets at most one object.
+// uploadTracker records whether the active write attempt invoked storage Upload so a
+// retry hitting ErrFileExists can recognize that an earlier attempt already persisted.
 type uploadTracker struct {
 	storage.ObjectStorageProvider
-	lastUploadPath string
+	uploaded bool
 }
 
 func (u *uploadTracker) Upload(ctx context.Context, path string, data io.Reader) error {
-	u.lastUploadPath = path
+	u.uploaded = true
 	return u.ObjectStorageProvider.Upload(ctx, path, data)
 }
 
@@ -114,9 +113,6 @@ func (u *Uploader) Upload(ctx context.Context, timestamp int64, records []Record
 	if u.closed {
 		return errors.ErrInternalCheckFailed.GenWithStackByArgs("metering uploader is closed")
 	}
-	if u.uncertainPath != "" {
-		return errors.ErrInternalCheckFailed.GenWithStackByArgs("previous uncertain upload must be resolved before uploading")
-	}
 	if len(records) == 0 {
 		return nil
 	}
@@ -148,45 +144,10 @@ func (u *Uploader) Upload(ctx context.Context, timestamp int64, records []Record
 	})
 }
 
-// HasUncertainUpload reports whether the last failed Upload invoked storage Upload
-// and its persistence could not be confirmed before returning an error.
-func (u *Uploader) HasUncertainUpload() bool {
-	u.mu.Lock()
-	defer u.mu.Unlock()
-	return u.uncertainPath != ""
-}
+func (u *Uploader) write(ctx context.Context, data *common.MeteringData) error {
+	u.tracker.uploaded = false
 
-// ResolveUncertainUpload checks storage to determine whether an uncertain upload
-// actually persisted. On success, it clears the pending probe path and returns
-// whether the object exists; on error, it preserves the path for a later probe.
-func (u *Uploader) ResolveUncertainUpload(ctx context.Context) (bool, error) {
-	u.mu.Lock()
-	defer u.mu.Unlock()
-	if u.uncertainPath == "" {
-		return false, nil
-	}
-	if u.closed {
-		return false, errors.ErrInternalCheckFailed.GenWithStackByArgs("metering uploader is closed")
-	}
-	probeCtx, cancel := context.WithTimeout(ctx, writeTimeout)
-	exists, err := u.tracker.Exists(probeCtx, u.uncertainPath)
-	cancel()
-	if err != nil {
-		return false, errors.WrapError(errors.ErrExternalStorageAPI, util.MaskSensitiveDataInURLError(err))
-	}
-	u.uncertainPath = ""
-	return exists, nil
-}
-
-func (u *Uploader) write(ctx context.Context, data *common.MeteringData) (err error) {
-	u.tracker.lastUploadPath = ""
-	u.uncertainPath = ""
-	defer func() {
-		if err != nil && u.tracker.lastUploadPath != "" {
-			u.uncertainPath = u.tracker.lastUploadPath
-		}
-	}()
-
+	var err error
 	for attempt := range writeAttempts {
 		if attempt > 0 {
 			timer := time.NewTimer(time.Duration(attempt) * time.Second)
@@ -200,7 +161,7 @@ func (u *Uploader) write(ctx context.Context, data *common.MeteringData) (err er
 		if err = ctx.Err(); err != nil {
 			return errors.WrapError(errors.ErrExternalStorageAPI, err)
 		}
-		hadPriorUpload := u.tracker.lastUploadPath != ""
+		hadPriorUpload := u.tracker.uploaded
 		attemptCtx, cancel := context.WithTimeout(ctx, writeTimeout)
 		err = u.inner.Write(attemptCtx, data)
 		cancel()
@@ -247,7 +208,7 @@ func (u *Uploader) Close() {
 	if !u.closed {
 		u.closed = true
 		if err := u.inner.Close(); err != nil {
-			log.Warn("metering writer close failed",
+			log.Warn("close traffic metering writer failed",
 				zap.Error(errors.WrapError(errors.ErrExternalStorageAPI, util.MaskSensitiveDataInURLError(err))))
 		}
 	}

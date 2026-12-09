@@ -117,7 +117,7 @@ The protocol operates as follows:
 
 - Steady-state DML replication.
 - Control-plane packet loss, timeout retries, message reordering, and reconnections after short network partitions.
-- Transient object storage retries, `ErrFileExists` deferral across whole minutes, and confirmation of prior uncertain writes.
+- Transient object storage retries and `ErrFileExists` deferral across whole minutes.
 - Surviving-node traffic flows during `V1 -> V2` rolling upgrades.
 
 **Bounded Under-Counting Scenarios**:
@@ -127,7 +127,7 @@ The protocol operates as follows:
 | DM node `kill -9` crash | Flushed events confirmed after the last sent heartbeat before abrupt termination | `<= 1` heartbeat interval (typically `< 1s`) |
 | `Pause` / `Delete` and graceful node drain | Majority of remaining balance sent via `MaintainerCloseResponse` or final heartbeat; async or race tail during teardown | Tiny tail or `0` |
 | Maintainer crash or migration | Delta flushed between old Maintainer's last `MaintainerStatus` and new Maintainer's bootstrap anchoring of surviving DMs | Sub-second to few-second switchover window |
-| Coordinator graceful failover (`owner_resign`) | Switchover window until new Coordinator anchors surviving Maintainers, or `FlushOnShutdown` timing out at `10s` under storage outage | Switchover delta (or un-flushed balance) |
+| Coordinator graceful failover (`owner_resign`) | Switchover window until new Coordinator anchors surviving Maintainers, or bounded `10s` shutdown flush timing out under storage outage | Switchover delta (or un-flushed balance) |
 | Coordinator `kill -9` crash | Unreported in-memory `pendingBytes` lost since last successful upload | `< 60s` (or full unuploaded window during prolonged storage outages) |
 | Legacy (pre-metering) to new mixed-version window | Un-upgraded legacy nodes lack metering logic and report `0` | Tables hosted on legacy nodes prior to their upgrade |
 
@@ -137,7 +137,7 @@ Measuring "effective data confirmed delivered to the downstream sink" treats at-
 
 - **Invariant 1 (Bootstrap First-Packet Anchoring)**: taking over surviving upstream instances via `MaintainerBootstrapResponse` or `CoordinatorBootstrapResponse` initializes the `lastTotal` baseline from the bootstrap packet so pre-takeover totals are not re-counted.
 - **Invariant 2 (Strict Generation Monotonicity)**: `lastTotal` resets from `0` only when a strictly higher `dm_epoch` or `maintainer_epoch` is observed; stale packets from lower generations are discarded.
-- **Invariant 3 (Confirm Before Re-Uploading Unknown Outcomes)**: when an object storage write ends with an uncertain persistence outcome, the next cycle confirms whether the prior object persisted before advancing—committing the balance if persisted or merging it into the retry upload otherwise—preventing cross-minute duplication.
+- **Invariant 3 (No Cross-Minute Re-Upload of Failed Writes)**: retries within one `Upload` call target the same minute object under `OverwriteExisting = false` (catching prior persisted retries via `ErrFileExists`). After per-upload retries fail, `Reporter.Run` returns an error and triggers `resign` without carrying the failed batch into a later minute object, and shutdown flush runs inside `Reporter.Run` only on cancellation.
 
 **Mixed-Version Rolling Upgrade (Arbitrary Order)**:
 

@@ -34,10 +34,8 @@ const (
 
 // Reporter schedules per-minute delta uploads and shutdown flush for one coordinator term.
 type Reporter struct {
-	uploader         *metering.Uploader
-	accumulator      *Accumulator
-	uncertainTS      int64
-	uncertainRecords []metering.Record
+	uploader    *metering.Uploader
+	accumulator *Accumulator
 }
 
 // New initializes the coordinator metering Reporter and its Accumulator from the
@@ -69,14 +67,14 @@ func (r *Reporter) Accumulator() *Accumulator {
 
 // Run periodically uploads pending traffic deltas at whole-minute boundaries until ctx is canceled.
 // ErrFileExists defers the batch to the next minute slot; any other error after exhausting
-// per-upload retries is returned so the coordinator resigns.
+// per-upload retries is returned so the coordinator resigns without running a shutdown flush.
 func (r *Reporter) Run(ctx context.Context) error {
 	next := time.Now().Truncate(reportInterval).Add(reportInterval)
 
 	for waitUntil(ctx, next) {
 		if err := r.reportAt(ctx, next); err != nil {
 			if ctx.Err() != nil {
-				return nil
+				break
 			}
 			if !errors.Is(err, writer.ErrFileExists) {
 				return err
@@ -87,6 +85,7 @@ func (r *Reporter) Run(ctx context.Context) error {
 			next = now.Truncate(reportInterval).Add(reportInterval)
 		}
 	}
+	r.flushOnShutdown()
 	return nil
 }
 
@@ -106,30 +105,7 @@ func waitUntil(ctx context.Context, deadline time.Time) bool {
 	}
 }
 
-func (r *Reporter) resolveUncertain(ctx context.Context) error {
-	if len(r.uncertainRecords) == 0 {
-		return nil
-	}
-	persisted, err := r.uploader.ResolveUncertainUpload(ctx)
-	if err != nil {
-		log.Warn("failed to verify uncertain traffic metering upload",
-			zap.Int64("timestamp", r.uncertainTS),
-			zap.Int("recordCount", len(r.uncertainRecords)),
-			zap.Error(err))
-		return err
-	}
-	if persisted {
-		r.accumulator.Commit(r.uncertainRecords)
-	}
-	r.uncertainTS = 0
-	r.uncertainRecords = nil
-	return nil
-}
-
 func (r *Reporter) reportAt(ctx context.Context, reportTime time.Time) error {
-	if err := r.resolveUncertain(ctx); err != nil {
-		return err
-	}
 	records, _ := r.accumulator.Snapshot()
 	if len(records) == 0 {
 		return nil
@@ -138,14 +114,19 @@ func (r *Reporter) reportAt(ctx context.Context, reportTime time.Time) error {
 
 	err := r.uploader.Upload(ctx, ts, records)
 	if err != nil {
-		if r.uploader.HasUncertainUpload() {
-			r.uncertainTS = ts
-			r.uncertainRecords = records
+		if ctx.Err() == nil {
+			if errors.Is(err, writer.ErrFileExists) {
+				log.Warn("traffic metering object already exists, deferring upload to next minute",
+					zap.Int64("timestamp", ts),
+					zap.Int("recordCount", len(records)),
+					zap.Error(err))
+			} else {
+				log.Error("upload traffic metering delta failed",
+					zap.Int64("timestamp", ts),
+					zap.Int("recordCount", len(records)),
+					zap.Error(err))
+			}
 		}
-		log.Warn("failed to upload traffic metering delta",
-			zap.Int64("timestamp", ts),
-			zap.Int("recordCount", len(records)),
-			zap.Error(err))
 		return err
 	}
 
@@ -153,9 +134,9 @@ func (r *Reporter) reportAt(ctx context.Context, reportTime time.Time) error {
 	return nil
 }
 
-// FlushOnShutdown performs a best-effort bounded flush of unreported pending deltas before exit.
-func (r *Reporter) FlushOnShutdown() {
-	if !r.accumulator.HasPending() && len(r.uncertainRecords) == 0 {
+// flushOnShutdown performs a best-effort bounded flush of unreported pending deltas before exit.
+func (r *Reporter) flushOnShutdown() {
+	if !r.accumulator.HasPending() {
 		return
 	}
 	flushTS := time.Now().Truncate(time.Minute).Add(time.Minute)
@@ -171,7 +152,7 @@ func (r *Reporter) FlushOnShutdown() {
 		flushTS = flushTS.Add(time.Minute)
 	}
 	if err != nil {
-		log.Warn("shutdown traffic metering flush did not complete",
+		log.Error("flush traffic metering on shutdown failed",
 			zap.Int64("timestamp", flushTS.Unix()),
 			zap.Error(err))
 	}

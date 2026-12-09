@@ -159,14 +159,12 @@ func TestUploaderUploadFailuresAndExists(t *testing.T) {
 		headFailures      int
 		fileExists        bool
 		putPersisted      bool
-		persistOnPutN     int
 		cancelUpload      bool
 	}{
 		{name: "transient failure", failures: 1},
 		{name: "last attempt succeeds", failures: 2},
 		{name: "retry exhausted", failures: 3},
 		{name: "permanent forbidden error fails without retry", failures: 3, failureStatusCode: http.StatusForbidden},
-		{name: "last attempt persisted before transient error", failures: 3, persistOnPutN: 3},
 		{name: "file already exists", fileExists: true},
 		{name: "head failure before pre-existing file", headFailures: 1, fileExists: true},
 		{name: "put persisted before transient error", failures: 1, putPersisted: true},
@@ -210,7 +208,7 @@ func TestUploaderUploadFailuresAndExists(t *testing.T) {
 						<-r.Context().Done()
 						return
 					}
-					if tc.putPersisted || (tc.persistOnPutN > 0 && len(paths) >= tc.persistOnPutN) {
+					if tc.putPersisted {
 						persistedOnPut = true
 					}
 					if len(paths) <= tc.failures {
@@ -249,38 +247,22 @@ func TestUploaderUploadFailuresAndExists(t *testing.T) {
 				require.ErrorIs(t, err, writer.ErrFileExists)
 				require.Equal(t, tc.headFailures+1, gotHeads, "ErrFileExists must not be retried")
 				require.Empty(t, gotPaths)
-				require.False(t, uploader.HasUncertainUpload())
 			case tc.putPersisted:
 				require.NoError(t, err)
 				require.Equal(t, 2, gotHeads)
 				require.Len(t, gotPaths, 1, "already-persisted batch must commit without duplicate PUT")
-				require.False(t, uploader.HasUncertainUpload())
 			case tc.cancelUpload:
 				require.ErrorIs(t, err, context.Canceled)
 				require.Len(t, gotPaths, 1, "cancellation must stop further uploads")
-				require.True(t, uploader.HasUncertainUpload())
 			case tc.failureStatusCode != 0:
 				require.Error(t, err)
 				require.Len(t, gotPaths, 1, "permanent HTTP error must fail fast without retrying")
-				require.True(t, uploader.HasUncertainUpload())
 			case tc.failures == 3:
 				require.ErrorContains(t, err, "injected upload failure")
 				require.Len(t, gotPaths, 3, "upload must terminate after the configured retry budget")
-				require.True(t, uploader.HasUncertainUpload())
-				blockedErr := uploader.Upload(t.Context(), ts+60, []metering.Record{
-					{KeyspaceName: "tenant-a", ChangefeedName: "payments", EffectiveBytes: 1},
-				})
-				require.ErrorIs(t, blockedErr, errors.ErrInternalCheckFailed)
-				require.ErrorContains(t, blockedErr, "uncertain upload")
-				require.True(t, uploader.HasUncertainUpload())
-				persisted, probeErr := uploader.ResolveUncertainUpload(t.Context())
-				require.NoError(t, probeErr)
-				require.Equal(t, tc.persistOnPutN > 0, persisted)
-				require.False(t, uploader.HasUncertainUpload())
 			default:
 				require.NoError(t, err)
 				require.Len(t, gotPaths, tc.failures+1)
-				require.False(t, uploader.HasUncertainUpload())
 			}
 			for i := 1; i < len(gotPaths); i++ {
 				require.Equal(t, gotPaths[0], gotPaths[i], "retry must retain the batch identity")
