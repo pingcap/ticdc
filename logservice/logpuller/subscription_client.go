@@ -543,7 +543,7 @@ func (s *subscriptionClient) handleResolveLockTasks(ctx context.Context) error {
 			}
 		}
 		if next := doResolve(task); next != nil {
-			admit := max(1, cap(s.resolveLockTaskCh)-ready.Length())
+			admit := max(0, cap(s.resolveLockTaskCh)-ready.Length()-1)
 			for range min(len(s.resolveLockTaskCh), admit) {
 				ready.PushBack(<-s.resolveLockTaskCh)
 			}

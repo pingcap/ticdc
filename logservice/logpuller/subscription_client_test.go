@@ -306,6 +306,97 @@ func TestRepairYieldsLivePagesToOtherRegions(t *testing.T) {
 	}
 }
 
+type funcLockResolver func(ctx context.Context, keyspaceID uint32, regionID uint64, targetTs uint64, startKey []byte) ([]byte, error)
+
+func (f funcLockResolver) ResolveDataLocks(
+	ctx context.Context,
+	keyspaceID uint32,
+	regionID uint64,
+	targetTs uint64,
+	startKey []byte,
+) ([]byte, error) {
+	return f(ctx, keyspaceID, regionID, targetTs, startKey)
+}
+
+func TestHandleResolveLockTasksBoundsReadyQueue(t *testing.T) {
+	for _, chCap := range []int{1, 2} {
+		t.Run(fmt.Sprintf("cap=%d", chCap), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+
+			const totalRegions = 6
+			state := &regionlock.LockedRangeState{}
+			state.Initialized.Store(true)
+
+			var (
+				client      *subscriptionClient
+				nextRegion  = uint64(1)
+				enqueued    int
+				completed   int
+				maxInFlight int
+				seen        = make(map[uint64]int)
+				order       []uint64
+			)
+			enqueue := func() {
+				for nextRegion <= totalRegions {
+					task := resolveLockTask{
+						keyspaceID: 1,
+						regionID:   nextRegion,
+						targetTs:   100,
+						state:      state,
+					}
+					select {
+					case client.resolveLockTaskCh <- task:
+						require.True(t, client.resolveLockRateLimiter.trySchedule(
+							resolveLockKey{keyspaceID: 1, regionID: nextRegion},
+							time.Now(),
+						))
+						nextRegion++
+						enqueued++
+					default:
+						return
+					}
+				}
+			}
+
+			client = &subscriptionClient{
+				resolveLockTaskCh:      make(chan resolveLockTask, chCap),
+				resolveLockRateLimiter: newResolveLockRateLimiter(),
+				lockResolver: funcLockResolver(func(_ context.Context, _ uint32, regionID uint64, _ uint64, _ []byte) ([]byte, error) {
+					enqueue()
+					inFlight := enqueued - len(client.resolveLockTaskCh) - completed
+					maxInFlight = max(maxInFlight, inFlight)
+					order = append(order, regionID)
+
+					seen[regionID]++
+					pages := 3
+					if regionID%2 == 0 {
+						pages = 4
+					}
+					if seen[regionID] < pages {
+						return []byte(fmt.Sprintf("k%d", seen[regionID])), nil
+					}
+					completed++
+					if completed == totalRegions {
+						cancel()
+					}
+					return nil, nil
+				}),
+			}
+			enqueue()
+
+			require.ErrorIs(t, client.handleResolveLockTasks(ctx), context.Canceled)
+			require.Equal(t, totalRegions, completed)
+			require.LessOrEqual(t, maxInFlight, chCap)
+			if chCap == 2 {
+				// Region 2 runs before region 1's second page, and region 3 is admitted
+				// ahead of region 2's final page as soon as region 1 finishes.
+				require.Equal(t, []uint64{1, 2, 1, 2, 1, 2, 3, 2}, order[:8])
+			}
+		})
+	}
+}
+
 func TestHandleResolveLockTasksMetrics(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
