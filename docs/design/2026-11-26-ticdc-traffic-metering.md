@@ -93,14 +93,14 @@ Lifecycle semantics are as follows:
 
 Cross-node aggregation reuses existing upward control-plane messages without adding new RPCs, message types, or reverse ACKs:
 
-- **Three-tier monotonic generation identifiers**:
-  - `coordinator_version`: identifies a Coordinator election term.
+- **Monotonic generation identifiers and Coordinator switchover fencing**:
   - `maintainer_epoch`: identifies a changefeed's Maintainer generation.
   - `dm_epoch`: non-zero `uint64` monotonically assigned by `DispatcherOrchestrator` whenever a `DispatcherManager` instance is created on a node; paired with `node.ID` so Maintainer distinguishes rebuilt DM instances on the same node and discards stale packets.
+  - Coordinator failover relies on the existing election `Version` check in `CoordinatorBootstrapRequest` without adding a `coordinator_version` field to metering payloads: `MaintainerManager` verifies the new Coordinator's election `Version` and updates its target `coordinatorID` before snapshotting `CoordinatorBootstrapResponse`, keeping the old and new Coordinators on disjoint byte intervals (`<= X` and `> X`).
 
 The protocol operates as follows:
 
-1. **DispatcherManager (`dm_epoch`, `totalBytes`)**: each node enables DML byte collection locally when `[metering]` is configured (when disabled, `totalBytes` stays `0`). `DispatcherOrchestrator` assigns a non-zero `dm_epoch` on each `DispatcherManager` construction independently of `[metering]` enablement. On `PostFlush`, bytes add monotonically into `totalBytes`. Every normal `HeartBeatRequest`, `MaintainerBootstrapResponse`, and `MaintainerCloseResponse` carries `(dm_epoch, totalBytes)`.
+1. **DispatcherManager (`dm_epoch`, `totalBytes`)**: each node enables DML byte collection locally when `[metering]` is configured (when disabled, `totalBytes` stays `0`). `DispatcherOrchestrator` assigns a non-zero `dm_epoch` on each `DispatcherManager` construction independently of `[metering]` enablement. On `PostFlush`, bytes add monotonically into `totalBytes`. Every `HeartBeatRequest`, `MaintainerBootstrapResponse`, and `MaintainerCloseResponse` carries `(dm_epoch, totalBytes)`.
 2. **Maintainer (Bootstrap anchoring + per-node diffing)**:
    - Maintainer aggregates and forwards `metering_bytes` unconditionally without gating on local `[metering]` config.
    - On `MaintainerBootstrapResponse`, Maintainer anchors `lastByNode[from] = (resp.DmEpoch, resp.MeteringBytes)` without counting historical bytes already accumulated by surviving DMs; newly created DMs start at `0`.
