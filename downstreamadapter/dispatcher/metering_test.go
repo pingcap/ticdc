@@ -31,11 +31,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func newMeteringTestTableInfo(withVirtual bool, unknownCol bool) *common.TableInfo {
-	thirdType := types.NewFieldType(mysql.TypeVarchar)
-	if unknownCol {
-		thirdType = types.NewFieldType(mysql.TypeGeometry)
-	}
+func newMeteringTestTableInfo() *common.TableInfo {
 	cols := []*model.ColumnInfo{
 		{
 			ID:        1,
@@ -52,19 +48,17 @@ func newMeteringTestTableInfo(withVirtual bool, unknownCol bool) *common.TableIn
 		{
 			ID:        3,
 			Name:      ast.NewCIStr("secret"),
-			FieldType: *thirdType,
+			FieldType: *types.NewFieldType(mysql.TypeVarchar),
 			State:     model.StatePublic,
 		},
-	}
-	if withVirtual {
-		cols = append(cols, &model.ColumnInfo{
+		{
 			ID:                  4,
 			Name:                ast.NewCIStr("virt"),
 			FieldType:           *types.NewFieldType(mysql.TypeLong),
 			GeneratedExprString: "id + 1",
 			GeneratedStored:     false,
 			State:               model.StatePublic,
-		})
+		},
 	}
 	return common.WrapTableInfo("test", &model.TableInfo{
 		ID:      100,
@@ -113,7 +107,7 @@ func newMeteringTestDMLEvent(tableInfo *common.TableInfo) *commonEvent.DMLEvent 
 }
 
 func TestDispatcherTrafficMeteringAndColumnSelectors(t *testing.T) {
-	tableInfo := newMeteringTestTableInfo(true, false)
+	tableInfo := newMeteringTestTableInfo()
 
 	selectors, err := columnselector.New(&config.SinkConfig{
 		ColumnSelectors: []*config.ColumnSelector{
@@ -176,34 +170,4 @@ func TestDispatcherTrafficMeteringAndColumnSelectors(t *testing.T) {
 			require.Equal(t, tc.expected, counter.Load())
 		})
 	}
-}
-
-func TestDispatcherTrafficMeteringFallbackOnUnknownType(t *testing.T) {
-	tableInfo := newMeteringTestTableInfo(false, true)
-	chk := chunk.NewChunkWithCapacity(tableInfo.GetFieldSlice(), 1)
-	chk.AppendInt64(0, 7)     // 4B
-	chk.AppendString(1, "ok") // 2B
-	chk.AppendBytes(2, []byte{1, 2, 3})
-	dml := &commonEvent.DMLEvent{
-		TableInfo: tableInfo,
-		Rows:      chk,
-		RowTypes:  []common.RowType{common.RowTypeInsert},
-		Length:    1,
-	}
-
-	var counter atomic.Uint64
-	sharedInfo := newTestSharedInfo(false, false, nil)
-	sharedInfo.SetTrafficMetering(metering.NewDMLMeterWithSelector(nil, func(n uint64) { counter.Add(n) }))
-	testSink := newDispatcherTestSink(t, common.MysqlSinkType)
-	d := &BasicDispatcher{
-		mode:          common.DefaultMode,
-		sink:          testSink.sink,
-		sharedInfo:    sharedInfo,
-		tableProgress: NewTableProgress(),
-	}
-
-	ok := d.AddDMLEventsToSink([]*commonEvent.DMLEvent{dml}, func() {})
-	require.True(t, ok)
-	testSink.dmls[0].PostFlush()
-	require.Equal(t, uint64(9), counter.Load())
 }

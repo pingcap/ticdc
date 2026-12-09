@@ -15,6 +15,9 @@
 package dispatchermanager
 
 import (
+	"context"
+	"errors"
+	"sync"
 	"testing"
 
 	"github.com/pingcap/ticdc/heartbeatpb"
@@ -90,21 +93,43 @@ func TestDispatcherManagerAttachMetering(t *testing.T) {
 	t.Parallel()
 
 	dm := createTestManager(t)
+	maintainer := node.ID("maintainer-1")
+	require.True(t, dm.TryUpdateMaintainer(maintainer, 1))
+
+	// Status-change collection attaches accumulated metering bytes onto enqueued heartbeats.
 	dm.metering.Add(90)
+	statusCtx, statusCancel := context.WithCancel(t.Context())
+	var statusWG sync.WaitGroup
+	statusWG.Go(func() { dm.collectComponentStatusWhenChanged(statusCtx) })
 
-	statusMsg := &heartbeatpb.HeartBeatRequest{ChangefeedID: dm.changefeedID.ToPB()}
-	dm.attachMetering(statusMsg)
-	require.Equal(t, uint64(1), statusMsg.DmEpoch)
-	require.Equal(t, uint64(90), statusMsg.MeteringBytes)
-	require.False(t, dm.metering.HasUnsent())
-
-	dm.metering.Add(30)
-	errMsg := &heartbeatpb.HeartBeatRequest{
-		ChangefeedID: dm.changefeedID.ToPB(),
-		Err:          &heartbeatpb.RunningError{Message: "boom"},
+	dm.sharedInfo.GetStatusesChan() <- &heartbeatpb.TableSpanStatus{
+		ComponentStatus: heartbeatpb.ComponentState_Working,
 	}
-	dm.attachMetering(errMsg)
-	require.Equal(t, uint64(1), errMsg.DmEpoch)
-	require.Equal(t, uint64(120), errMsg.MeteringBytes)
+	statusReq := dm.heartbeatRequestQueue.Dequeue(t.Context())
+	require.NotNil(t, statusReq)
+	require.Equal(t, maintainer, statusReq.TargetID)
+	require.Len(t, statusReq.Request.Statuses, 1)
+	require.Equal(t, uint64(1), statusReq.Request.DmEpoch)
+	require.Equal(t, uint64(90), statusReq.Request.MeteringBytes)
 	require.False(t, dm.metering.HasUnsent())
+	statusCancel()
+	statusWG.Wait()
+
+	// Error collection attaches monotonic metering bytes onto enqueued error heartbeats.
+	dm.metering.Add(30)
+	errCtx, errCancel := context.WithCancel(t.Context())
+	var errWG sync.WaitGroup
+	errWG.Go(func() { dm.collectErrors(errCtx) })
+
+	dm.sharedInfo.GetErrCh() <- errors.New("boom")
+	errReq := dm.heartbeatRequestQueue.Dequeue(t.Context())
+	require.NotNil(t, errReq)
+	require.Equal(t, maintainer, errReq.TargetID)
+	require.NotNil(t, errReq.Request.Err)
+	require.Equal(t, "boom", errReq.Request.Err.Message)
+	require.Equal(t, uint64(1), errReq.Request.DmEpoch)
+	require.Equal(t, uint64(120), errReq.Request.MeteringBytes)
+	require.False(t, dm.metering.HasUnsent())
+	errCancel()
+	errWG.Wait()
 }
