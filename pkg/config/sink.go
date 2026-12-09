@@ -146,6 +146,7 @@ func (l AtomicityLevel) validate(scheme string) error {
 }
 
 // DDLDispatchRule controls how DDL events are dispatched for MQ sinks.
+// It can only be configured for Kafka sinks using canal or canal-json.
 type DDLDispatchRule string
 
 const (

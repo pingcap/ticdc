@@ -26,14 +26,15 @@ function run() {
 
 	if [ "$SINK_TYPE" == "kafka" ]; then
 		SINK_URI="kafka://127.0.0.1:9092/$TOPIC_NAME?protocol=canal-json&enable-tidb-extension=true&ddl-dispatch-rule=partition-all"
+		cdc_cli_changefeed create --sink-uri="$SINK_URI" --config="$CUR/conf/changefeed.toml"
 	fi
 
 	if [ "$SINK_TYPE" == "pulsar" ]; then
 		run_pulsar_cluster $WORK_DIR normal
 		SINK_URI="pulsar://127.0.0.1:6650/$TOPIC_NAME?protocol=canal-json&enable-tidb-extension=true"
+		cdc_cli_changefeed create --sink-uri="$SINK_URI"
 	fi
 
-	cdc_cli_changefeed create --sink-uri="$SINK_URI"
 	sleep 5 # wait for changefeed to start
 	# determine the sink uri and run corresponding consumer
 	# currently only kafka and pulsar are supported
