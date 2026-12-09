@@ -50,7 +50,7 @@ func TestDecodeTimestampChecksumUsesLocalTimeZone(t *testing.T) {
 			map[string]any{"name": "ts", "type": map[string]any{"connect.parameters": map[string]any{"tidb_type": "TIMESTAMP"}}},
 		},
 	}
-	source, err := assembleEvent(key, value, schema, false)
+	source, err := assembleEvent(key, value, schema, false, true)
 	require.NoError(t, err)
 	t.Cleanup(source.PostFlush)
 	data := rowcodec.RowData{}
@@ -68,7 +68,7 @@ func TestDecodeTimestampChecksumUsesLocalTimeZone(t *testing.T) {
 	cfg := common.NewConfig(config.ProtocolAvro)
 	cfg.TimeZone = time.FixedZone("consumer", offset+3600)
 	dec := &decoder{config: cfg}
-	event := dec.assembleDMLEventFromDecoded(key, value, schema, false, 0)
+	event := dec.assembleDMLEventFromDecoded(key, value, schema, false, true, 0)
 	require.NotNil(t, event)
 	t.Cleanup(event.PostFlush)
 	row, ok := event.GetNextRow()
@@ -230,7 +230,7 @@ func TestChecksumFailureStopsDecode(t *testing.T) {
 				"fields": []any{
 					map[string]any{"name": "id", "type": map[string]any{"connect.parameters": map[string]any{"tidb_type": "INT"}}},
 				},
-			}, false, 0)
+			}, false, true, 0)
 	})
 }
 

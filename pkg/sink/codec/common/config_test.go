@@ -98,6 +98,38 @@ func TestDebeziumAvroWatermarkConfig(t *testing.T) {
 	require.Equal(t, "http://127.0.0.1:8081", cfg.AvroConfluentSchemaRegistry)
 }
 
+func TestAvroIncludeBeforeValueConfig(t *testing.T) {
+	cfg := NewConfig(config.ProtocolAvro)
+	require.False(t, cfg.AvroIncludeBeforeValue)
+
+	sinkURI, err := url.Parse("kafka://127.0.0.1:9092/topic?protocol=avro&avro-include-before-value=true")
+	require.NoError(t, err)
+
+	err = cfg.Apply(sinkURI, &config.SinkConfig{})
+	require.NoError(t, err)
+	require.False(t, cfg.EnableTiDBExtension)
+	require.True(t, cfg.AvroIncludeBeforeValue)
+	cfg.AvroConfluentSchemaRegistry = "http://127.0.0.1:8081"
+	require.NoError(t, cfg.Validate())
+}
+
+func TestAvroIncludeBeforeValueConfigFile(t *testing.T) {
+	sinkURI, err := url.Parse("kafka://127.0.0.1:9092/topic?protocol=avro")
+	require.NoError(t, err)
+
+	cfg := NewConfig(config.ProtocolAvro)
+	err = cfg.Apply(sinkURI, &config.SinkConfig{
+		KafkaConfig: &config.KafkaConfig{
+			CodecConfig: &config.CodecConfig{
+				AvroIncludeBeforeValue: util.AddressOf(true),
+			},
+		},
+	})
+	require.NoError(t, err)
+	require.False(t, cfg.EnableTiDBExtension)
+	require.True(t, cfg.AvroIncludeBeforeValue)
+}
+
 func TestApplyReturnsSinkInvalidConfigForQueryBindingError(t *testing.T) {
 	cfg := NewConfig(config.ProtocolOpen)
 	sinkURI, err := url.Parse("kafka://127.0.0.1:9092/topic?max-batch-size=invalid")
