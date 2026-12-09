@@ -15,57 +15,51 @@
 package metering
 
 import (
-	"fmt"
-
-	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 )
 
-// ErrUnsupportedSQLType indicates a column uses a SQL type without a canonical v1 size rule.
-var ErrUnsupportedSQLType = errors.NewNoStackError("unsupported traffic metering SQL type")
-
 // MeasureValueV1 returns the canonical byte count for a decoded SQL column value
 // at row[offset]. Existing v1 rules must remain stable across TiDB upgrades.
-func MeasureValueV1(row chunk.Row, offset int, typeCode byte) (uint64, error) {
+func MeasureValueV1(row chunk.Row, offset int, typeCode byte) uint64 {
 	if row.IsNull(offset) {
-		return 1, nil
+		return 1
 	}
 	switch typeCode {
 	case mysql.TypeTiny:
-		return 1, nil
+		return 1
 	case mysql.TypeShort, mysql.TypeYear:
-		return 2, nil
+		return 2
 	case mysql.TypeInt24:
-		return 3, nil
+		return 3
 	case mysql.TypeLong, mysql.TypeFloat, mysql.TypeDate, mysql.TypeNewDate:
-		return 4, nil
+		return 4
 	case mysql.TypeLonglong, mysql.TypeDouble, mysql.TypeDuration, mysql.TypeDatetime, mysql.TypeTimestamp:
-		return 8, nil
+		return 8
 	case mysql.TypeString, mysql.TypeVarString, mysql.TypeVarchar,
 		mysql.TypeTinyBlob, mysql.TypeMediumBlob, mysql.TypeLongBlob, mysql.TypeBlob:
-		return uint64(len(row.GetBytes(offset))), nil
+		return uint64(len(row.GetBytes(offset)))
 	case mysql.TypeJSON:
-		return uint64(len(row.GetJSON(offset).Value)), nil
+		return uint64(len(row.GetJSON(offset).Value))
 	case mysql.TypeNewDecimal:
 		size, err := row.GetMyDecimal(offset).HashKeySize()
 		if err != nil {
-			return 0, errors.WrapError(errors.ErrEncodeFailed, err)
+			return 0
 		}
-		return uint64(size), nil
+		return uint64(size)
 	case mysql.TypeBit:
 		value := row.GetBytes(offset)
 		for len(value) > 1 && value[0] == 0 {
 			value = value[1:]
 		}
-		return uint64(max(1, len(value))), nil
+		return uint64(max(1, len(value)))
 	case mysql.TypeEnum:
-		return uint64(len(row.GetEnum(offset).Name)), nil
+		return uint64(len(row.GetEnum(offset).Name))
 	case mysql.TypeSet:
-		return uint64(len(row.GetSet(offset).Name)), nil
+		return uint64(len(row.GetSet(offset).Name))
 	case mysql.TypeTiDBVectorFloat32:
-		return 4 * uint64(row.GetVectorFloat32(offset).Len()), nil
+		return 4 * uint64(row.GetVectorFloat32(offset).Len())
 	default:
-		return 0, errors.WrapError(errors.ErrEncodeFailed, fmt.Errorf("%w: %d", ErrUnsupportedSQLType, typeCode))
+		return uint64(max(0, row.GetRawLen(offset)))
 	}
 }

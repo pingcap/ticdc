@@ -40,7 +40,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/messaging"
 	"github.com/pingcap/ticdc/pkg/node"
 	"github.com/pingcap/ticdc/pkg/pdutil"
-	pkgscheduler "github.com/pingcap/ticdc/pkg/scheduler"
+	"github.com/pingcap/ticdc/pkg/scheduler"
 	"github.com/pingcap/ticdc/server/watcher"
 	"github.com/pingcap/ticdc/utils/chann"
 	"github.com/pingcap/ticdc/utils/threadpool"
@@ -394,8 +394,8 @@ func TestControllerFinishBootstrapAnchorsRunningAndAbsentChangefeeds(t *testing.
 		),
 		nodeManager:   nodeManager,
 		taskScheduler: threadpool.NewThreadPool(1),
-		scheduler: pkgscheduler.NewController(map[string]pkgscheduler.Scheduler{
-			pkgscheduler.BasicScheduler: noopScheduler{},
+		scheduler: scheduler.NewController(map[string]scheduler.Scheduler{
+			scheduler.BasicScheduler: noopScheduler{},
 		}),
 		messageCenter: mc,
 		metering:      metering.NewAccumulator(),

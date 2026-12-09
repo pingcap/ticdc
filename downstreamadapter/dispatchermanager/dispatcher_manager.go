@@ -366,7 +366,7 @@ func NewDispatcherManager(
 		blockStatusBufferSize,
 		make(chan error, 1),
 	)
-	dmlMeter, err := metering.NewDMLMeter(manager.changefeedID, sinkType, manager.config, manager.metering.Add)
+	dmlMeter, err := metering.NewDMLMeter(sinkType, manager.config, manager.metering.Add)
 	if err != nil {
 		return nil, err
 	}

@@ -27,9 +27,9 @@ import (
 	"testing"
 	"time"
 
-	meteringconfig "github.com/pingcap/metering_sdk/config"
+	"github.com/pingcap/metering_sdk/config"
 	"github.com/pingcap/ticdc/pkg/common"
-	pkgmetering "github.com/pingcap/ticdc/pkg/metering"
+	"github.com/pingcap/ticdc/pkg/metering"
 	"github.com/stretchr/testify/require"
 )
 
@@ -120,9 +120,9 @@ func TestReporterResolvesUncertainUploadAndClose(t *testing.T) {
 			}))
 			defer server.Close()
 
-			cfg := meteringconfig.NewMeteringConfig().WithS3("us-east-1", "bucket").WithEndpoint(server.URL).
-				WithAWSConfig(&meteringconfig.MeteringAWSConfig{AccessKey: "test", SecretAccessKey: "test", S3ForcePathStyle: true})
-			inner, err := pkgmetering.NewReporter(cfg, "cluster-1")
+			cfg := config.NewMeteringConfig().WithS3("us-east-1", "bucket").WithEndpoint(server.URL).
+				WithAWSConfig(&config.MeteringAWSConfig{AccessKey: "test", SecretAccessKey: "test", S3ForcePathStyle: true})
+			inner, err := metering.NewReporter(cfg, "cluster-1")
 			require.NoError(t, err)
 
 			acc := NewAccumulator()

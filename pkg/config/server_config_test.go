@@ -22,7 +22,7 @@ import (
 	"time"
 
 	"github.com/BurntSushi/toml"
-	meteringconfig "github.com/pingcap/metering_sdk/config"
+	"github.com/pingcap/metering_sdk/config"
 	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/stretchr/testify/require"
 )
@@ -62,7 +62,7 @@ session-token = "test-token"
 	clone.Metering.AWS.SecretAccessKey = "changed"
 	require.Equal(t, "test-secret", cfg.Metering.AWS.SecretAccessKey)
 	cfg.Metering.Endpoint = "https://user:endpoint-secret@s3.us-west-2.amazonaws.com?token=url-secret&region=west"
-	cfg.Metering.Azure = &meteringconfig.MeteringAzureConfig{
+	cfg.Metering.Azure = &config.MeteringAzureConfig{
 		AccountName: "azure-acct",
 		AccountKey:  "azure-key-secret",
 		SASToken:    "azure-sas-secret",

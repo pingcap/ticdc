@@ -60,6 +60,7 @@ Per-column byte counts are computed from decoded logical values, independent of 
 | `JSON` | Binary JSON payload length excluding the root type tag | Payload byte length |
 | `ENUM` / `SET` | UTF-8 length of the active name string; empty names count as `0` | Name byte length |
 | `VECTOR` (`float32`) | Computed by element count without dimension headers | `4 × elements` |
+| Other / unenumerated SQL types | Fallback to raw decoded chunk byte length, consistent with Sink and Codec generic fallback behavior | Raw chunk byte length |
 
 These per-value rules remain backward-stable across dependency upgrades so identical input data yields identical byte counts across versions.
 

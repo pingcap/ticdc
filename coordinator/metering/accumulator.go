@@ -20,7 +20,7 @@ import (
 	"sync"
 
 	"github.com/pingcap/ticdc/pkg/common"
-	pkgmetering "github.com/pingcap/ticdc/pkg/metering"
+	"github.com/pingcap/ticdc/pkg/metering"
 )
 
 type maintainerState struct {
@@ -101,27 +101,27 @@ func (m *Accumulator) Forget(cfID common.ChangeFeedID) {
 
 // Snapshot returns a deterministic batch of all positive pending balances
 // and the total buffered bytes without holding the mutex across network I/O.
-func (m *Accumulator) Snapshot() ([]pkgmetering.Record, uint64) {
+func (m *Accumulator) Snapshot() ([]metering.Record, uint64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	if len(m.pending) == 0 {
 		return nil, 0
 	}
-	records := make([]pkgmetering.Record, 0, len(m.pending))
+	records := make([]metering.Record, 0, len(m.pending))
 	var total uint64
 	for name, bytes := range m.pending {
 		if bytes == 0 {
 			continue
 		}
 		total += bytes
-		records = append(records, pkgmetering.Record{
+		records = append(records, metering.Record{
 			KeyspaceName:   name.Keyspace,
 			ChangefeedName: name.Name,
 			EffectiveBytes: bytes,
 		})
 	}
-	slices.SortFunc(records, func(a, b pkgmetering.Record) int {
+	slices.SortFunc(records, func(a, b metering.Record) int {
 		if c := cmp.Compare(a.KeyspaceName, b.KeyspaceName); c != 0 {
 			return c
 		}
@@ -133,7 +133,7 @@ func (m *Accumulator) Snapshot() ([]pkgmetering.Record, uint64) {
 // Commit deducts only the snapshotted amounts after a successful upload,
 // preserving increments received concurrently during the upload, and returns
 // the remaining buffered bytes.
-func (m *Accumulator) Commit(records []pkgmetering.Record) uint64 {
+func (m *Accumulator) Commit(records []metering.Record) uint64 {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 

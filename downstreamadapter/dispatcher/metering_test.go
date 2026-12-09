@@ -145,7 +145,7 @@ func TestDispatcherTrafficMeteringAndColumnSelectors(t *testing.T) {
 			}
 			var counter atomic.Uint64
 			sharedInfo := newTestSharedInfo(false, false, nil)
-			sharedInfo.SetTrafficMetering(metering.NewDMLMeterWithSelector(sharedInfo.changefeedID, selectorFn, func(n uint64) { counter.Add(n) }))
+			sharedInfo.SetTrafficMetering(metering.NewDMLMeterWithSelector(selectorFn, func(n uint64) { counter.Add(n) }))
 
 			testSink := newDispatcherTestSink(t, common.MysqlSinkType)
 			d := &BasicDispatcher{
@@ -179,7 +179,7 @@ func TestDispatcherTrafficMeteringAndColumnSelectors(t *testing.T) {
 	}
 }
 
-func TestDispatcherTrafficMeteringFailOpenOnUnknownType(t *testing.T) {
+func TestDispatcherTrafficMeteringFallbackOnUnknownType(t *testing.T) {
 	tableInfo := newMeteringTestTableInfo(false, true)
 	chk := chunk.NewChunkWithCapacity(tableInfo.GetFieldSlice(), 1)
 	chk.AppendInt64(0, 7)     // 4B
@@ -194,7 +194,7 @@ func TestDispatcherTrafficMeteringFailOpenOnUnknownType(t *testing.T) {
 
 	var counter atomic.Uint64
 	sharedInfo := newTestSharedInfo(false, false, nil)
-	sharedInfo.SetTrafficMetering(metering.NewDMLMeterWithSelector(sharedInfo.changefeedID, nil, func(n uint64) { counter.Add(n) }))
+	sharedInfo.SetTrafficMetering(metering.NewDMLMeterWithSelector(nil, func(n uint64) { counter.Add(n) }))
 	testSink := newDispatcherTestSink(t, common.MysqlSinkType)
 	d := &BasicDispatcher{
 		mode:          common.DefaultMode,
@@ -206,5 +206,5 @@ func TestDispatcherTrafficMeteringFailOpenOnUnknownType(t *testing.T) {
 	ok := d.AddDMLEventsToSink([]*commonEvent.DMLEvent{dml}, func() {})
 	require.True(t, ok)
 	testSink.dmls[0].PostFlush()
-	require.Equal(t, uint64(6), counter.Load())
+	require.Equal(t, uint64(9), counter.Load())
 }

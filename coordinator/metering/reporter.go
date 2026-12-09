@@ -22,7 +22,7 @@ import (
 	"github.com/pingcap/metering_sdk/writer"
 	"github.com/pingcap/ticdc/pkg/config"
 	"github.com/pingcap/ticdc/pkg/errors"
-	pkgmetering "github.com/pingcap/ticdc/pkg/metering"
+	"github.com/pingcap/ticdc/pkg/metering"
 	"go.uber.org/zap"
 )
 
@@ -34,20 +34,20 @@ const (
 
 // Reporter schedules per-minute delta uploads and shutdown flush for one coordinator term.
 type Reporter struct {
-	reporter         *pkgmetering.Reporter
+	reporter         *metering.Reporter
 	accumulator      *Accumulator
 	uncertainTS      int64
-	uncertainRecords []pkgmetering.Record
+	uncertainRecords []metering.Record
 }
 
 // New initializes the coordinator metering Reporter and its Accumulator from the
 // global server config. It returns (nil, nil) when metering is disabled locally.
 func New() (*Reporter, error) {
 	serverCfg := config.GetGlobalServerConfig()
-	if serverCfg == nil || !pkgmetering.IsEnabled(serverCfg.Metering) {
+	if serverCfg == nil || !metering.IsEnabled(serverCfg.Metering) {
 		return nil, nil
 	}
-	reporter, err := pkgmetering.NewReporter(serverCfg.Metering, serverCfg.ClusterID)
+	reporter, err := metering.NewReporter(serverCfg.Metering, serverCfg.ClusterID)
 	if err != nil {
 		return nil, err
 	}
@@ -55,7 +55,7 @@ func New() (*Reporter, error) {
 }
 
 // NewReporter wraps a configured storage reporter and accumulator into a scheduled Reporter.
-func NewReporter(reporter *pkgmetering.Reporter, accumulator *Accumulator) *Reporter {
+func NewReporter(reporter *metering.Reporter, accumulator *Accumulator) *Reporter {
 	return &Reporter{
 		reporter:    reporter,
 		accumulator: accumulator,

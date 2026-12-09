@@ -69,17 +69,32 @@ func TestMeasureValueV1(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			row := chunk.MutRowFromValues(tc.value).ToRow()
-			n, err := MeasureValueV1(row, 0, tc.tp)
-			require.NoError(t, err)
-			require.Equal(t, tc.bytes, n)
+			require.Equal(t, tc.bytes, MeasureValueV1(row, 0, tc.tp))
 			row = chunk.MutRowFromValues(nil).ToRow()
-			n, err = MeasureValueV1(row, 0, tc.tp)
-			require.NoError(t, err)
-			require.Equal(t, uint64(1), n)
+			require.Equal(t, uint64(1), MeasureValueV1(row, 0, tc.tp))
 		})
 	}
-	_, err = MeasureValueV1(chunk.MutRowFromValues(1).ToRow(), 0, mysql.TypeGeometry)
-	require.ErrorIs(t, err, ErrUnsupportedSQLType)
+	for _, fallbackTC := range []struct {
+		name  string
+		value any
+		bytes uint64
+	}{
+		{"geometry fixed fallback", int64(1), 8},
+		{"geometry varlen fallback", []byte{1, 2, 3}, 3},
+		{"geometry null fallback", nil, 1},
+	} {
+		t.Run(fallbackTC.name, func(t *testing.T) {
+			row := chunk.MutRowFromValues(fallbackTC.value).ToRow()
+			require.Equal(t, fallbackTC.bytes, MeasureValueV1(row, 0, mysql.TypeGeometry))
+			if _, ok := fallbackTC.value.([]byte); ok {
+				require.Zero(t, testing.AllocsPerRun(10, func() {
+					if MeasureValueV1(row, 0, mysql.TypeGeometry) != fallbackTC.bytes {
+						panic("unexpected fallback result")
+					}
+				}))
+			}
+		})
+	}
 }
 
 func TestMeasureDecimalV1(t *testing.T) {
@@ -105,13 +120,10 @@ func TestMeasureDecimalV1(t *testing.T) {
 			decimal := new(types.MyDecimal)
 			require.NoError(t, decimal.FromString([]byte(tc.value)))
 			row := chunk.MutRowFromValues(decimal).ToRow()
-			n, err := MeasureValueV1(row, 0, mysql.TypeNewDecimal)
-			require.NoError(t, err)
-			require.Equal(t, tc.bytes, n)
+			require.Equal(t, tc.bytes, MeasureValueV1(row, 0, mysql.TypeNewDecimal))
 			require.Zero(t, testing.AllocsPerRun(10, func() {
-				_, measureErr := MeasureValueV1(row, 0, mysql.TypeNewDecimal)
-				if measureErr != nil {
-					panic(measureErr)
+				if MeasureValueV1(row, 0, mysql.TypeNewDecimal) != tc.bytes {
+					panic("unexpected decimal size")
 				}
 			}))
 		})

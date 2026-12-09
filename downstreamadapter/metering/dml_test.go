@@ -81,7 +81,6 @@ func TestNewDMLMeterAndColumnSelector(t *testing.T) {
 		config.StoreGlobalServerConfig(origCfg)
 	})
 
-	cfID := common.NewChangeFeedIDWithName("cf-dml", "default")
 	cfCfg := &config.ChangefeedConfig{
 		SinkConfig: &config.SinkConfig{
 			ColumnSelectors: []*config.ColumnSelector{
@@ -97,7 +96,7 @@ func TestNewDMLMeterAndColumnSelector(t *testing.T) {
 	disabledServerCfg := config.GetDefaultServerConfig().Clone()
 	disabledServerCfg.Metering = nil
 	config.StoreGlobalServerConfig(disabledServerCfg)
-	m, err := NewDMLMeter(cfID, common.KafkaSinkType, cfCfg, func(uint64) {})
+	m, err := NewDMLMeter(common.KafkaSinkType, cfCfg, func(uint64) {})
 	require.NoError(t, err)
 	require.Nil(t, m)
 
@@ -113,7 +112,7 @@ func TestNewDMLMeterAndColumnSelector(t *testing.T) {
 	config.StoreGlobalServerConfig(enabledServerCfg)
 
 	var kafkaBytes atomic.Uint64
-	kafkaMeter, err := NewDMLMeter(cfID, common.KafkaSinkType, cfCfg, func(n uint64) { kafkaBytes.Add(n) })
+	kafkaMeter, err := NewDMLMeter(common.KafkaSinkType, cfCfg, func(n uint64) { kafkaBytes.Add(n) })
 	require.NoError(t, err)
 	require.NotNil(t, kafkaMeter)
 	kafkaEv := newTestDMLEvent(tableInfo)
@@ -122,7 +121,7 @@ func TestNewDMLMeterAndColumnSelector(t *testing.T) {
 	require.Equal(t, uint64(6), kafkaBytes.Load())
 
 	var mysqlBytes atomic.Uint64
-	mysqlMeter, err := NewDMLMeter(cfID, common.MysqlSinkType, cfCfg, func(n uint64) { mysqlBytes.Add(n) })
+	mysqlMeter, err := NewDMLMeter(common.MysqlSinkType, cfCfg, func(n uint64) { mysqlBytes.Add(n) })
 	require.NoError(t, err)
 	require.NotNil(t, mysqlMeter)
 	mysqlEv := newTestDMLEvent(tableInfo)
@@ -145,12 +144,12 @@ func TestNewDMLMeterAndColumnSelector(t *testing.T) {
 			},
 		},
 	}
-	badMeter, err := NewDMLMeter(cfID, common.KafkaSinkType, badCfg, func(uint64) {})
+	badMeter, err := NewDMLMeter(common.KafkaSinkType, badCfg, func(uint64) {})
 	require.Error(t, err)
 	require.Nil(t, badMeter)
 }
 
-func TestMeasureDMLEventV1FailOpenOnUnknownType(t *testing.T) {
+func TestMeasureDMLEventV1FallbackOnUnknownType(t *testing.T) {
 	t.Parallel()
 
 	tableInfo := newTestTableInfo(true)
@@ -166,10 +165,10 @@ func TestMeasureDMLEventV1FailOpenOnUnknownType(t *testing.T) {
 	}
 
 	var counter atomic.Uint64
-	meter := NewDMLMeterWithSelector(common.NewChangeFeedIDWithName("cf-fail-open", "default"), nil, func(n uint64) {
+	meter := NewDMLMeterWithSelector(nil, func(n uint64) {
 		counter.Add(n)
 	})
 	meter.AttachPostFlushCallbacks([]*commonEvent.DMLEvent{ev})
 	ev.PostFlush()
-	require.Equal(t, uint64(6), counter.Load())
+	require.Equal(t, uint64(9), counter.Load())
 }
