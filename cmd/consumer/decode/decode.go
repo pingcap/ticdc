@@ -46,7 +46,7 @@ import (
 )
 
 const (
-	decoderQueueSize  = 128
+	decoderQueueSize  = 32
 	decodeConcurrency = 16
 )
 
@@ -123,7 +123,8 @@ func NewGroup(ctx context.Context, opts Options) *Group {
 
 	// MQ queues single messages, whereas storage queues whole data files;
 	// cap each storage worker queue to 1 so buffered files stay bounded near decodeConcurrency.
-	outputSize, workerQueueSize := decoderQueueSize, decoderQueueSize
+	outputSize := decoderQueueSize
+	workerQueueSize := max(decoderQueueSize/decodeConcurrency, 1)
 	if kind == source.KindStorage {
 		outputSize, workerQueueSize = decodeConcurrency, 1
 	}

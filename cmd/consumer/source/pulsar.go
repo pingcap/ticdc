@@ -102,7 +102,7 @@ func newPulsarReader(opts Options) *pulsarReader {
 		SubscriptionInitialPosition:       pulsar.SubscriptionPositionEarliest,
 		ReceiverQueueSize:                 64,
 		MessageChannel:                    make(chan pulsar.ConsumerMessage, 64),
-		EnableAutoScaledReceiverQueueSize: true,
+		EnableAutoScaledReceiverQueueSize: false,
 		AckWithResponse:                   true,
 		MaxPendingChunkedMessage:          1,
 	})

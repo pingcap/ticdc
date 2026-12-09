@@ -72,6 +72,7 @@ func newKafkaReader(ctx context.Context, opts Options) *kafkaReader {
 		kgo.Balancers(kgo.RangeBalancer()),
 		kgo.FetchMaxBytes(4 << 20),
 		kgo.FetchMaxPartitionBytes(1 << 20),
+		kgo.MaxConcurrentFetches(4),
 		kgo.FetchMaxWait(100 * time.Millisecond),
 		kgo.BrokerMaxReadBytes(brokerMaxReadBytes),
 	}

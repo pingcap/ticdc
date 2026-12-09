@@ -48,10 +48,10 @@ const (
 	maxMergedDMLBytes                 = 4 << 20 // 4 MiB
 )
 
-var (
-	handleHashSeedLo = maphash.MakeSeed()
-	handleHashSeedHi = maphash.MakeSeed()
-)
+var rowHashSeeds = [2]maphash.Seed{
+	maphash.MakeSeed(),
+	maphash.MakeSeed(),
+}
 
 // Writer owns the downstream sink, async submission, de-duplication, and checkpoints.
 //
@@ -65,7 +65,7 @@ type Writer struct {
 	target sink.Sink
 	// pendingDML buffers queued DML events awaiting the next Flush, Drain, or WriteDDL.
 	pendingDML []*event.DMLEvent
-	// mutations holds active per-table handle dedup state for replay filtering.
+	// mutations holds active per-table row dedup state for replay filtering.
 	mutations mutationStore
 	// ddlWrites records DDLs already applied in-process to drop cross-partition replays.
 	ddlWrites map[ddl.Key]struct{}

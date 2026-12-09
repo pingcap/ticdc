@@ -53,12 +53,11 @@ type tableMutations struct {
 }
 
 // mutationKey identifies one logical row mutation in the active dedup window
-// for a single table using a pointer-free 128-bit digest (with rowType folded
-// into the digest).
+// for a single table using a pointer-free 128-bit maphash digest (folding
+// rowType and the row's key columns).
 type mutationKey struct {
 	commitTs uint64
-	handleLo uint64
-	handleHi uint64
+	rowHash  [2]uint64
 }
 
 // mutationStore tracks active per-table dedup windows and reuses single-goroutine
@@ -72,18 +71,16 @@ type mutationStore struct {
 	bytes int64
 	// inFlightBounds is a lazy scratch map populated during per-table checkpoint pruning.
 	inFlightBounds map[int64]uint64
-	// hashLo computes the first 64 bits of the 128-bit handle digest.
-	hashLo maphash.Hash
-	// hashHi computes the second 64 bits of the 128-bit handle digest.
-	hashHi maphash.Hash
+	// hashers computes a 128-bit row key digest using two independent maphash seeds.
+	hashers [2]maphash.Hash
 }
 
 func newMutationStore() mutationStore {
 	s := mutationStore{
 		tables: make(map[int64]*tableMutations),
 	}
-	s.hashLo.SetSeed(handleHashSeedLo)
-	s.hashHi.SetSeed(handleHashSeedHi)
+	s.hashers[0].SetSeed(rowHashSeeds[0])
+	s.hashers[1].SetSeed(rowHashSeeds[1])
 	return s
 }
 
@@ -250,65 +247,65 @@ func (s *mutationStore) pruneBucket(tm *tableMutations, bid uint64, b *mutationB
 	return bMin
 }
 
-func (s *mutationStore) hashRowHandle(
+func (s *mutationStore) hashRowKey(
 	info *common.TableInfo,
 	cols []*timodel.ColumnInfo,
-	handleIDs []int64,
+	keyColIDs []int64,
 	rowType common.RowType,
-	handleRow *chunk.Row,
-) (uint64, uint64, bool) {
-	s.hashLo.Reset()
-	s.hashHi.Reset()
+	keyRow *chunk.Row,
+) ([2]uint64, bool) {
+	s.hashers[0].Reset()
+	s.hashers[1].Reset()
 
 	var rowTypeTag [1]byte
 	rowTypeTag[0] = byte(rowType)
-	_, _ = s.hashLo.Write(rowTypeTag[:])
-	_, _ = s.hashHi.Write(rowTypeTag[:])
+	_, _ = s.hashers[0].Write(rowTypeTag[:])
+	_, _ = s.hashers[1].Write(rowTypeTag[:])
 
 	var buf [9]byte
 	writeTaggedBytes := func(tag byte, p []byte) {
 		buf[0] = tag
 		binary.LittleEndian.PutUint64(buf[1:9], uint64(len(p)))
-		_, _ = s.hashLo.Write(buf[:9])
-		_, _ = s.hashHi.Write(buf[:9])
-		_, _ = s.hashLo.Write(p)
-		_, _ = s.hashHi.Write(p)
+		_, _ = s.hashers[0].Write(buf[:9])
+		_, _ = s.hashers[1].Write(buf[:9])
+		_, _ = s.hashers[0].Write(p)
+		_, _ = s.hashers[1].Write(p)
 	}
 	writeTaggedString := func(tag byte, str string) {
 		buf[0] = tag
 		binary.LittleEndian.PutUint64(buf[1:9], uint64(len(str)))
-		_, _ = s.hashLo.Write(buf[:9])
-		_, _ = s.hashHi.Write(buf[:9])
-		_, _ = s.hashLo.WriteString(str)
-		_, _ = s.hashHi.WriteString(str)
+		_, _ = s.hashers[0].Write(buf[:9])
+		_, _ = s.hashers[1].Write(buf[:9])
+		_, _ = s.hashers[0].WriteString(str)
+		_, _ = s.hashers[1].WriteString(str)
 	}
 	writeTaggedUint64 := func(tag byte, u uint64) {
 		buf[0] = tag
 		binary.LittleEndian.PutUint64(buf[1:9], u)
-		_, _ = s.hashLo.Write(buf[:9])
-		_, _ = s.hashHi.Write(buf[:9])
+		_, _ = s.hashers[0].Write(buf[:9])
+		_, _ = s.hashers[1].Write(buf[:9])
 	}
 
-	for _, id := range handleIDs {
+	for _, id := range keyColIDs {
 		offset := info.MustGetColumnOffsetByID(id)
-		if handleRow.IsNull(offset) {
-			return 0, 0, false
+		if keyRow.IsNull(offset) {
+			return [2]uint64{}, false
 		}
 		col := cols[offset]
 		switch col.GetType() {
 		case mysql.TypeTiny, mysql.TypeShort, mysql.TypeInt24, mysql.TypeLong, mysql.TypeLonglong:
 			if mysql.HasUnsignedFlag(col.GetFlag()) {
-				writeTaggedUint64(2, handleRow.GetUint64(offset))
+				writeTaggedUint64(2, keyRow.GetUint64(offset))
 				continue
 			}
-			writeTaggedUint64(1, uint64(handleRow.GetInt64(offset)))
+			writeTaggedUint64(1, uint64(keyRow.GetInt64(offset)))
 		case mysql.TypeString, mysql.TypeVarString, mysql.TypeVarchar,
 			mysql.TypeTinyBlob, mysql.TypeMediumBlob, mysql.TypeLongBlob, mysql.TypeBlob:
-			writeTaggedBytes(3, handleRow.GetBytes(offset))
+			writeTaggedBytes(3, keyRow.GetBytes(offset))
 		default:
-			value := common.ExtractColVal(handleRow, col, offset)
+			value := common.ExtractColVal(keyRow, col, offset)
 			if value == nil {
-				return 0, 0, false
+				return [2]uint64{}, false
 			}
 			switch v := value.(type) {
 			case int64:
@@ -330,20 +327,20 @@ func (s *mutationStore) hashRowHandle(
 			}
 		}
 	}
-	return s.hashLo.Sum64(), s.hashHi.Sum64(), true
+	return [2]uint64{s.hashers[0].Sum64(), s.hashers[1].Sum64()}, true
 }
 
 // filterRows drops replays covered by durable checkpoints or already written in
-// the active window. Rows of a table without a handle cannot be matched by key
-// once past checkpoint and pass through.
+// the active window. Rows of a table without a primary or unique key cannot be
+// matched by key once past checkpoint and pass through.
 func (s *mutationStore) filterRows(dml *event.DMLEvent, globalCheckpoint uint64) (*event.DMLEvent, int64) {
 	tm := s.tables[dml.PhysicalTableID]
 	if dml.CommitTs <= globalCheckpoint || (tm != nil && dml.CommitTs <= tm.checkpoint) {
 		return nil, int64(dml.Len())
 	}
 
-	handleIDs := dml.TableInfo.GetOrderedHandleKeyColumnIDs()
-	if len(handleIDs) == 0 {
+	keyColIDs := dml.TableInfo.GetOrderedHandleKeyColumnIDs()
+	if len(keyColIDs) == 0 {
 		return dml, 0
 	}
 	cols := dml.TableInfo.GetColumns()
@@ -364,18 +361,17 @@ func (s *mutationStore) filterRows(dml *event.DMLEvent, globalCheckpoint uint64)
 	defer dml.Rewind()
 
 	for row, ok := dml.GetNextRow(); ok; row, ok = dml.GetNextRow() {
-		handleRow := row.Row
+		keyRow := row.Row
 		if row.RowType != common.RowTypeInsert {
-			handleRow = row.PreRow
+			keyRow = row.PreRow
 		}
 
-		handleLo, handleHi, hasHandle := s.hashRowHandle(dml.TableInfo, cols, handleIDs, row.RowType, &handleRow)
+		rowHash, hasKey := s.hashRowKey(dml.TableInfo, cols, keyColIDs, row.RowType, &keyRow)
 		retain := true
-		if hasHandle {
+		if hasKey {
 			key := mutationKey{
 				commitTs: dml.CommitTs,
-				handleLo: handleLo,
-				handleHi: handleHi,
+				rowHash:  rowHash,
 			}
 			retain = bucket == nil
 			if !retain {
