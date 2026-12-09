@@ -17,7 +17,6 @@ package open
 import (
 	"bytes"
 	"encoding/base64"
-	"encoding/binary"
 	json "encoding/json/v2"
 	"strconv"
 	"unsafe"
@@ -236,51 +235,17 @@ func assignCachedString(raw []byte, cached *string) string {
 	return s
 }
 
-// BatchHasDDL reports whether an Open Protocol batch key contains any DDL or
-// non-row/non-resolved control message, or cannot be validated safely.
-func BatchHasDDL(key []byte) bool {
-	const (
-		versionPrefixBytes   = 8
-		keyLengthPrefixBytes = 8
-	)
-	if len(key) < versionPrefixBytes+keyLengthPrefixBytes {
-		return true
-	}
-	if binary.BigEndian.Uint64(key[:versionPrefixBytes]) != batchVersion1 {
-		return true
-	}
-	pos := versionPrefixBytes
-	for pos < len(key) {
-		if pos+keyLengthPrefixBytes > len(key) {
-			return true
-		}
-		kLen := binary.BigEndian.Uint64(key[pos : pos+keyLengthPrefixBytes])
-		pos += keyLengthPrefixBytes
-		if kLen > uint64(len(key)-pos) {
-			return true
-		}
-		msgKey := key[pos : pos+int(kLen)]
-		pos += int(kLen)
-		var mk messageKey
-		if !tryDecodeMessageKey(msgKey, &mk, nil, nil, nil, false) ||
-			(mk.Type != common.MessageTypeRow && mk.Type != common.MessageTypeResolved) {
-			return true
-		}
-	}
-	return false
-}
-
 // decodeMessageKey decodes a JSON open-protocol key into dst without reflection
 // for the standard unescaped key shape emitted by Open Protocol encoders, falling
 // back to encoding/json on escaped strings or unexpected payloads.
 func decodeMessageKey(data []byte, dst *messageKey, ptnBuf *int64, lastSchema, lastTable *string) {
-	if !tryDecodeMessageKey(data, dst, ptnBuf, lastSchema, lastTable, true) {
+	if !tryDecodeMessageKey(data, dst, ptnBuf, lastSchema, lastTable) {
 		*dst = messageKey{}
 		dst.Decode(data)
 	}
 }
 
-func tryDecodeMessageKey(b []byte, dst *messageKey, ptnBuf *int64, lastSchema, lastTable *string, fullDecode bool) bool {
+func tryDecodeMessageKey(b []byte, dst *messageKey, ptnBuf *int64, lastSchema, lastTable *string) bool {
 	i := skipWS(b, 0)
 	if i >= len(b) || b[i] != '{' {
 		return false
@@ -308,44 +273,36 @@ func tryDecodeMessageKey(b []byte, dst *messageKey, ptnBuf *int64, lastSchema, l
 			if !nOK {
 				return false
 			}
-			if fullDecode {
-				v, uOK := parseUint64Bytes(num)
-				if !uOK {
-					return false
-				}
-				dst.Ts = v
+			v, uOK := parseUint64Bytes(num)
+			if !uOK {
+				return false
 			}
+			dst.Ts = v
 			i = nNext
 		case "scm":
 			s, sNext, sOK := parseKeyString(b, i)
 			if !sOK {
 				return false
 			}
-			if fullDecode {
-				dst.Schema = assignCachedString(s, lastSchema)
-			}
+			dst.Schema = assignCachedString(s, lastSchema)
 			i = sNext
 		case "tbl":
 			s, sNext, sOK := parseKeyString(b, i)
 			if !sOK {
 				return false
 			}
-			if fullDecode {
-				dst.Table = assignCachedString(s, lastTable)
-			}
+			dst.Table = assignCachedString(s, lastTable)
 			i = sNext
 		case "rid":
 			num, nNext, nOK := parseJSONNumber(b, i)
 			if !nOK {
 				return false
 			}
-			if fullDecode {
-				v, iOK := parseInt64Bytes(num)
-				if !iOK {
-					return false
-				}
-				dst.RowID = v
+			v, iOK := parseInt64Bytes(num)
+			if !iOK {
+				return false
 			}
+			dst.RowID = v
 			i = nNext
 		case "ptn":
 			if nextNull, nullOK := consumeJSONNull(b, i); nullOK {
@@ -357,14 +314,12 @@ func tryDecodeMessageKey(b []byte, dst *messageKey, ptnBuf *int64, lastSchema, l
 			if !nOK {
 				return false
 			}
-			if fullDecode {
-				v, iOK := parseInt64Bytes(num)
-				if !iOK {
-					return false
-				}
-				*ptnBuf = v
-				dst.Partition = ptnBuf
+			v, iOK := parseInt64Bytes(num)
+			if !iOK {
+				return false
 			}
+			*ptnBuf = v
+			dst.Partition = ptnBuf
 			i = nNext
 		case "t":
 			v, nNext, iOK := parseKeyInt(b, i)
@@ -385,9 +340,7 @@ func tryDecodeMessageKey(b []byte, dst *messageKey, ptnBuf *int64, lastSchema, l
 			if !sOK {
 				return false
 			}
-			if fullDecode {
-				dst.ClaimCheckLocation = string(s)
-			}
+			dst.ClaimCheckLocation = string(s)
 			i = sNext
 		default:
 			return false
@@ -409,13 +362,74 @@ func tryDecodeMessageKey(b []byte, dst *messageKey, ptnBuf *int64, lastSchema, l
 	}
 }
 
-func buildColMap(info *commonType.TableInfo) map[string]int {
+type openColLayout struct {
+	colType byte
+	flag    uint64
+}
+
+type openLayout struct {
+	colMap map[string]int
+	cols   []openColLayout
+}
+
+func normalizeOpenFlag(flag uint64) uint64 {
+	var normalized uint64
+	isComposite := flag&multipleKeyFlag != 0
+	if isPrimary(flag) || (isHandle(flag) && !isComposite) {
+		normalized |= primaryKeyFlag | uniqueKeyFlag
+	} else {
+		if isNullable(flag) {
+			normalized |= nullableFlag
+		}
+		if isUnique(flag) && !isComposite {
+			normalized |= uniqueKeyFlag
+		}
+	}
+	normalized |= flag & (unsignedFlag | binaryFlag | generatedColumnFlag)
+	return normalized
+}
+
+func buildOpenLayout(info *commonType.TableInfo, rawColumns map[string]column) *openLayout {
 	columns := info.GetColumns()
 	colMap := make(map[string]int, len(columns))
+	cols := make([]openColLayout, len(columns))
 	for idx, col := range columns {
-		colMap[col.Name.O] = idx
+		name := col.Name.O
+		colMap[name] = idx
+		raw := rawColumns[name]
+		cols[idx] = openColLayout{
+			colType: raw.Type,
+			flag:    normalizeOpenFlag(raw.Flag),
+		}
 	}
-	return colMap
+	return &openLayout{
+		colMap: colMap,
+		cols:   cols,
+	}
+}
+
+func (l *openLayout) matchesCols(rawColumns map[string]column) bool {
+	for name, col := range rawColumns {
+		idx, ok := l.colMap[name]
+		if !ok {
+			return false
+		}
+		expected := l.cols[idx]
+		if expected.colType != col.Type || expected.flag != normalizeOpenFlag(col.Flag) {
+			return false
+		}
+	}
+	return true
+}
+
+func (l *openLayout) matchesRow(value *messageRow) bool {
+	if value.Update != nil {
+		return len(value.Update) == len(l.cols) && l.matchesCols(value.Update) && l.matchesCols(value.PreColumns)
+	}
+	if value.Delete != nil {
+		return l.matchesCols(value.Delete)
+	}
+	return false
 }
 
 func (f *fastRowDecoder) ensureCols(n int) uint32 {
@@ -448,7 +462,7 @@ func (f *fastRowDecoder) ensureCols(n int) uint32 {
 func (f *fastRowDecoder) parseRowEnvelope(
 	data []byte,
 	columns []*timodel.ColumnInfo,
-	colMap map[string]int,
+	layout *openLayout,
 	epoch uint32,
 ) (seen, has rowGroupMask, ok bool) {
 	i := skipWS(data, 0)
@@ -496,12 +510,16 @@ func (f *fastRowDecoder) parseRowEnvelope(
 			i = nextNull
 		}
 		if !nullOK {
-			var nonEmpty, parsed bool
-			i, nonEmpty, parsed = parseColMap(data, i, columns, colMap, dstCols, dstStamp, epoch)
+			var count int
+			var parsed bool
+			i, count, parsed = parseColMap(data, i, columns, layout, dstCols, dstStamp, epoch)
 			if !parsed {
 				return seen, 0, false
 			}
-			if nonEmpty {
+			if count > 0 {
+				if bit == rowGroupUpd && count != len(columns) {
+					return seen, 0, false
+				}
 				has |= bit
 			}
 		}
@@ -545,15 +563,15 @@ func (f *fastRowDecoder) decodeDMLEvent(
 	key *messageKey,
 	data []byte,
 	tableInfo *commonType.TableInfo,
-	colMap map[string]int,
+	layout *openLayout,
 ) (*commonEvent.DMLEvent, bool) {
 	columns := tableInfo.GetColumns()
-	if colMap == nil {
-		colMap = buildColMap(tableInfo)
+	if layout == nil || len(layout.cols) != len(columns) {
+		return nil, false
 	}
 	epoch := f.ensureCols(len(columns))
 
-	seen, has, parsed := f.parseRowEnvelope(data, columns, colMap, epoch)
+	seen, has, parsed := f.parseRowEnvelope(data, columns, layout, epoch)
 	defer func() {
 		if seen&rowGroupUpd != 0 {
 			clear(f.updCols)
@@ -626,24 +644,25 @@ func parseColMap(
 	b []byte,
 	i int,
 	columns []*timodel.ColumnInfo,
-	colMap map[string]int,
+	layout *openLayout,
 	dstCols []fastCol,
 	dstStamp []uint32,
 	epoch uint32,
-) (int, bool, bool) {
+) (int, int, bool) {
 	if i >= len(b) || b[i] != '{' {
-		return 0, false, false
+		return 0, 0, false
 	}
 	i = skipWS(b, i+1)
 	if i < len(b) && b[i] == '}' {
-		return i + 1, false, true
+		return i + 1, 0, true
 	}
 
 	hintIdx := 0
+	count := 0
 	for {
 		colName, _, esc, next, ok := parseJSONString(b, i)
 		if !ok || esc {
-			return 0, false, false
+			return 0, 0, false
 		}
 		idx := -1
 		if hintIdx < len(columns) && string(colName) == columns[hintIdx].Name.O {
@@ -652,38 +671,43 @@ func parseColMap(
 		}
 		if idx < 0 {
 			var found bool
-			idx, found = colMap[string(colName)]
+			idx, found = layout.colMap[string(colName)]
 			if !found {
-				return 0, false, false
+				return 0, 0, false
 			}
 			hintIdx = idx + 1
 		}
 		i = skipWS(b, next)
 		if i >= len(b) || b[i] != ':' {
-			return 0, false, false
+			return 0, 0, false
 		}
 		i = skipWS(b, i+1)
 
 		var fc fastCol
 		i, ok = parseColObject(b, i, &fc)
 		if !ok {
-			return 0, false, false
+			return 0, 0, false
+		}
+		expected := layout.cols[idx]
+		if fc.colType != expected.colType || normalizeOpenFlag(fc.flag) != expected.flag || dstStamp[idx] == epoch {
+			return 0, 0, false
 		}
 		dstCols[idx] = fc
 		dstStamp[idx] = epoch
+		count++
 
 		i = skipWS(b, i)
 		if i >= len(b) {
-			return 0, false, false
+			return 0, 0, false
 		}
 		if b[i] == ',' {
 			i = skipWS(b, i+1)
 			continue
 		}
 		if b[i] == '}' {
-			return i + 1, true, true
+			return i + 1, count, true
 		}
-		return 0, false, false
+		return 0, 0, false
 	}
 }
 

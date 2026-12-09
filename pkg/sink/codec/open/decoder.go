@@ -234,9 +234,10 @@ func (b *decoder) decodeDMLMessage(key *messageKey, value []byte) *commonEvent.D
 
 	if key.ClaimCheckLocation == "" && !(key.OnlyHandleKey && b.upstreamTiDB != nil) && b.cache != nil {
 		if _, tableInfo, meta := b.cache.ReadAtWithMeta(key.Schema, key.Table, key.Ts); tableInfo != nil {
-			colMap, _ := meta.(map[string]int)
-			if dml, ok := b.fast.decodeDMLEvent(key, value, tableInfo, colMap); ok {
-				return dml
+			if layout, ok := meta.(*openLayout); ok {
+				if dml, ok := b.fast.decodeDMLEvent(key, value, tableInfo, layout); ok {
+					return dml
+				}
 			}
 		}
 	}
@@ -403,19 +404,26 @@ func (b *decoder) ShareTableInfo(cache *common.TableInfoProvider) {
 }
 
 func (b *decoder) queryTableInfo(key *messageKey, value *messageRow) *commonType.TableInfo {
-	version, info := b.cache.ReadAt(key.Schema, key.Table, key.Ts)
-	if info != nil {
-		id := info.TableName.TableID
+	version, cached, meta := b.cache.ReadAtWithMeta(key.Schema, key.Table, key.Ts)
+	if layout, ok := meta.(*openLayout); cached != nil && ok && layout.matchesRow(value) {
+		id := cached.TableName.TableID
 		key.Partition = &id
-		return info
+		return cached
 	}
-	info = b.newTableInfo(key, value)
+	info := b.newTableInfo(key, value)
 	// Neither a cold delete nor a handle-key-only snapshot carries the full
 	// wire protocol column layout, so do not seed the shared cache with either.
 	if value.Update == nil || key.OnlyHandleKey {
 		return info
 	}
-	b.cache.WriteWithMeta(key.Schema, key.Table, version, info, buildColMap(info))
+	writeVersion := version
+	if cached != nil {
+		if key.Ts <= version {
+			return info
+		}
+		writeVersion = key.Ts
+	}
+	b.cache.WriteWithMeta(key.Schema, key.Table, writeVersion, info, buildOpenLayout(info, value.Update))
 	return info
 }
 

@@ -286,6 +286,68 @@ func (d *decoder) clear() {
 	d.valueSchema = nil
 }
 
+type debeziumColLayout struct {
+	name     string
+	tidbType string
+	typeName string
+	allowed  string
+	optional bool
+	isPK     bool
+}
+
+type debeziumLayout struct {
+	cols []debeziumColLayout
+}
+
+func debeziumColumnsField(valueSchema map[string]any) []any {
+	fields := valueSchema["fields"].([]any)
+	after := fields[1].(map[string]any)
+	return after["fields"].([]any)
+}
+
+func extractDebeziumColLayout(keyPayload map[string]any, rawCol any) debeziumColLayout {
+	col := rawCol.(map[string]any)
+	name := col["field"].(string)
+	tidbType := col["tidb_type"].(string)
+	optional := col["optional"].(bool)
+	typeName, _ := col["name"].(string)
+	var allowed string
+	if params, ok := col["parameters"].(map[string]any); ok {
+		allowed, _ = params["allowed"].(string)
+	}
+	_, isPK := keyPayload[name]
+	return debeziumColLayout{
+		name:     name,
+		tidbType: tidbType,
+		typeName: typeName,
+		allowed:  allowed,
+		optional: optional,
+		isPK:     isPK,
+	}
+}
+
+func buildDebeziumLayout(keyPayload, valueSchema map[string]any) *debeziumLayout {
+	columnsField := debeziumColumnsField(valueSchema)
+	cols := make([]debeziumColLayout, len(columnsField))
+	for i, rawCol := range columnsField {
+		cols[i] = extractDebeziumColLayout(keyPayload, rawCol)
+	}
+	return &debeziumLayout{cols: cols}
+}
+
+func (l *debeziumLayout) matches(keyPayload, valueSchema map[string]any) bool {
+	columnsField := debeziumColumnsField(valueSchema)
+	if len(l.cols) != len(columnsField) {
+		return false
+	}
+	for i, rawCol := range columnsField {
+		if l.cols[i] != extractDebeziumColLayout(keyPayload, rawCol) {
+			return false
+		}
+	}
+	return true
+}
+
 func (d *decoder) queryTableInfoFromPayload(
 	keyPayload map[string]any,
 	valuePayload map[string]any,
@@ -293,12 +355,20 @@ func (d *decoder) queryTableInfoFromPayload(
 ) *commonType.TableInfo {
 	schemaName := getSchemaNameFromPayload(valuePayload)
 	tableName := getTableNameFromPayload(valuePayload)
-	version, tableInfo := d.cache.ReadAt(schemaName, tableName, getCommitTsFromPayload(valuePayload))
-	if tableInfo != nil {
-		return tableInfo
+	commitTs := getCommitTsFromPayload(valuePayload)
+	version, cached, meta := d.cache.ReadAtWithMeta(schemaName, tableName, commitTs)
+	if layout, ok := meta.(*debeziumLayout); cached != nil && ok && layout.matches(keyPayload, valueSchema) {
+		return cached
 	}
-	tableInfo = newTableInfoFromPayload(d.cache, schemaName, tableName, keyPayload, valueSchema)
-	d.cache.Write(schemaName, tableName, version, tableInfo)
+	tableInfo := newTableInfoFromPayload(d.cache, schemaName, tableName, keyPayload, valueSchema)
+	writeVersion := version
+	if cached != nil {
+		if commitTs <= version {
+			return tableInfo
+		}
+		writeVersion = commitTs
+	}
+	d.cache.WriteWithMeta(schemaName, tableName, writeVersion, tableInfo, buildDebeziumLayout(keyPayload, valueSchema))
 	return tableInfo
 }
 

@@ -36,7 +36,6 @@ import (
 	"github.com/pingcap/ticdc/pkg/sink/codec/canal"
 	"github.com/pingcap/ticdc/pkg/sink/codec/common"
 	"github.com/pingcap/ticdc/pkg/sink/codec/csv"
-	"github.com/pingcap/ticdc/pkg/sink/codec/open"
 	"github.com/pingcap/ticdc/pkg/sink/codec/schemamanager"
 	"github.com/pingcap/ticdc/pkg/sink/codec/simple"
 	"github.com/pingcap/ticdc/pkg/util"
@@ -74,12 +73,9 @@ type rowSkipper interface {
 	SkipDMLEvent()
 }
 
-// Group decodes inputs across concurrent decoders while preserving submission
-// order. Same-partition MQ inputs map deterministically to the same decoder,
-// and storage inputs round-robin across decoders.
+// Group decodes inputs round-robin across concurrent decoders while
+// preserving submission order.
 type Group struct {
-	// kind identifies the upstream source transport (Kafka, Pulsar, or Cloud Storage).
-	kind source.Kind
 	// codecConfig configures the downstream-protocol event decoders.
 	codecConfig *common.Config
 	// upstreamDB optionally connects to upstream TiDB for handle-key-only lookups.
@@ -99,7 +95,7 @@ type Group struct {
 	pendingDecoder *simple.Decoder
 	// schemas caches table versions shared across all decoders.
 	schemas *common.TableInfoProvider
-	// index round-robins storage and parallel open-protocol DML inputs across decoders.
+	// index round-robins payloads across decoders.
 	index int
 	// durableCheckpoint returns the writer's durable CommitTs for pre-decode replay skipping.
 	durableCheckpoint func() uint64
@@ -133,7 +129,6 @@ func NewGroup(ctx context.Context, opts Options) *Group {
 	}
 
 	group := &Group{
-		kind:        kind,
 		codecConfig: codecConfig,
 		validator:   opts.Validator,
 		schemas:     common.NewTableInfoProvider(),
@@ -231,46 +226,18 @@ func (d *Group) Close() {
 	}
 }
 
-func (d *Group) decoderIndex(item *source.Payload) int {
-	if d.kind == source.KindStorage {
-		idx := d.index % len(d.queues)
-		d.index++
-		return idx
-	}
-
-	return int(uint32(item.Partition) % uint32(len(d.queues)))
-}
-
-func (d *Group) parallelOpen() bool {
-	return d.kind != source.KindStorage &&
-		(d.codecConfig.Protocol == config.ProtocolOpen || d.codecConfig.Protocol == config.ProtocolDefault)
-}
-
-func (d *Group) dispatchTarget(item *source.Payload, parallelOpen bool) (idx int, ddlSync bool) {
-	if !parallelOpen || item.Watermark != 0 {
-		return d.decoderIndex(item), false
-	}
-	// Cheap linear key scan trades a second key pass for parallel pure-DML decoding while keeping DDL batches serialized.
-	if open.BatchHasDDL(item.Key) {
-		return 0, true
-	}
-	idx = d.index % len(d.queues)
-	d.index++
-	return idx, false
-}
-
 // Add transfers ownership of the source to the group. The reader calls it
 // serially, so output receives futures in the source's submission order even
 // though the decoders finish them in any order.
 func (d *Group) Add(ctx context.Context, payloads []*source.Payload) error {
-	parallelOpen := d.parallelOpen()
 	for _, item := range payloads {
 		f := &Future{
 			Payload: item,
 			done:    make(chan struct{}),
 		}
 
-		idx, ddlSync := d.dispatchTarget(item, parallelOpen)
+		idx := d.index % len(d.queues)
+		d.index++
 
 		select {
 		case <-ctx.Done():
@@ -282,13 +249,6 @@ func (d *Group) Add(ctx context.Context, payloads []*source.Payload) error {
 		case <-ctx.Done():
 			return context.Cause(ctx)
 		case d.output <- f:
-		}
-
-		// Block until a DDL updates shared schemas before dispatching later DML payloads.
-		if ddlSync {
-			if err := f.Ready(ctx); err != nil {
-				return err
-			}
 		}
 	}
 

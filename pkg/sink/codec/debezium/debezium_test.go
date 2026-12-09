@@ -289,6 +289,61 @@ func TestDebeziumNextDDLEventInvalidatesSharedCache(t *testing.T) {
 	require.Nil(t, afterT2)
 }
 
+func TestDebeziumLayoutMismatchAcrossUnrecordedDDL(t *testing.T) {
+	cfg := common.NewConfig(config.ProtocolDebezium)
+	cfg.EnableTiDBExtension = true
+	dec := NewDecoder(cfg, nil).(*decoder)
+
+	makeKey := func(id int64) map[string]any {
+		return map[string]any{"id": id}
+	}
+	makeVal := func(commitTs uint64) map[string]any {
+		return map[string]any{
+			"source": map[string]any{
+				"db":        "test",
+				"table":     "t1",
+				"commit_ts": json.Number(strconv.FormatUint(commitTs, 10)),
+			},
+		}
+	}
+	makeSchema := func(cols ...map[string]any) map[string]any {
+		fields := make([]any, len(cols))
+		for i, col := range cols {
+			fields[i] = col
+		}
+		return map[string]any{
+			"fields": []any{
+				map[string]any{"field": "before"},
+				map[string]any{"field": "after", "fields": fields},
+			},
+		}
+	}
+
+	colID := map[string]any{"field": "id", "tidb_type": "int", "optional": false}
+	colA := map[string]any{"field": "a", "tidb_type": "varchar", "optional": true}
+	colC := map[string]any{"field": "c", "tidb_type": "bigint", "optional": true}
+
+	base := dec.queryTableInfoFromPayload(makeKey(1), makeVal(100), makeSchema(colID, colA))
+	require.Len(t, base.GetColumns(), 2)
+	require.Same(t, base, dec.queryTableInfoFromPayload(makeKey(2), makeVal(120), makeSchema(colID, colA)))
+
+	// Post-DDL ADD COLUMN arriving concurrently before RecordDDL rebuilds without overwriting ts=150.
+	added := dec.queryTableInfoFromPayload(makeKey(3), makeVal(180), makeSchema(colID, colA, colC))
+	require.Len(t, added.GetColumns(), 3)
+	require.NotSame(t, base, added)
+	_, lagging := dec.cache.ReadAt("test", "t1", 150)
+	require.Same(t, base, lagging)
+
+	// DROP COLUMN also rebuilds cleanly.
+	dropped := dec.queryTableInfoFromPayload(makeKey(4), makeVal(190), makeSchema(colID))
+	require.Len(t, dropped.GetColumns(), 1)
+
+	// MODIFY COLUMN (type change with same column count) also rebuilds cleanly.
+	colIDBig := map[string]any{"field": "id", "tidb_type": "bigint", "optional": false}
+	modified := dec.queryTableInfoFromPayload(makeKey(5), makeVal(200), makeSchema(colIDBig))
+	require.Equal(t, mysql.TypeLonglong, modified.GetColumns()[0].GetType())
+}
+
 func TestDebeziumSuiteEnableSchema(t *testing.T) {
 	suite.Run(t, &debeziumSuite{
 		disableSchema: false,

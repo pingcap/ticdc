@@ -96,7 +96,7 @@ func TestDecodeGroupPreservesOrder(t *testing.T) {
 	}
 }
 
-func TestDecodeGroupOpenSkipAndDDLBarrier(t *testing.T) {
+func TestDecodeGroupOpenSkipAndDDLSchemaChange(t *testing.T) {
 	cfg := common.NewConfig(config.ProtocolOpen)
 	enc, err := open.NewBatchEncoder(cfg, nil)
 	require.NoError(t, err)
@@ -135,8 +135,6 @@ func TestDecodeGroupOpenSkipAndDDLBarrier(t *testing.T) {
 		Query:      "ALTER TABLE test.t1 ADD COLUMN c INT",
 	})
 	require.NoError(t, err)
-	require.True(t, open.BatchHasDDL(ddlMsg.Key))
-	require.False(t, open.BatchHasDDL(batch1[0].Key))
 
 	tInfoAfter := commonType.WrapTableInfo("test", &model.TableInfo{
 		ID:         1,
