@@ -35,6 +35,7 @@ func TestPitrSnapshotCreateIsMetadataOnly(t *testing.T) {
 	}{
 		{"business_create", model.ActionCreateTables, "CREATE TABLE a(id int);CREATE TABLE b(id int)", "pitr_exp"},
 		{"mixed_batch", model.ActionCreateTables, "/*from(br)*/CREATE TABLE a(id int);CREATE TABLE b(id int)", "pitr_exp"},
+		{"marker_in_literal", model.ActionCreateTables, "/*from(br)*/CREATE TABLE a(id int) COMMENT='/*from(br)*/';CREATE TABLE b(id int)", "pitr_exp"},
 		{"repair_index", model.ActionAddIndex, "/*from(br)*/ALTER TABLE a ADD INDEX(v)", "pitr_exp"},
 		{"repair_fk", model.ActionAddForeignKey, "/*from(br)*/ALTER TABLE a ADD CONSTRAINT f FOREIGN KEY(v) REFERENCES b(id)", "pitr_exp"},
 	} {

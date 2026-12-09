@@ -10,7 +10,7 @@ CDC_ADDR="127.0.0.1:18300"
 TASK=pitr-gate
 STARTED=$(date +%s)
 READ_FAILURE='github.com/pingcap/ticdc/logservice/schemastore/failCatalogSnapshotRead=2*return(true)'
-PERSIST_PAUSE='github.com/pingcap/ticdc/logservice/schemastore/pauseAfterPersistingCatalog=1*return(180000)'
+PERSIST_PAUSE='github.com/pingcap/ticdc/logservice/schemastore/pauseAfterPersistingCatalog=1*return(true)'
 
 # The supported first version is Classic CDC and TiDB/MySQL sink.
 if [ "$1" != "mysql" ] || [ "${NEXT_GEN:-0}" = "1" ]; then

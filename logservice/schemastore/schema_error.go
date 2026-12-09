@@ -32,7 +32,7 @@ func (s *keyspaceSchemaStore) recordSchemaError(ts uint64, schemaID, tableID int
 	failure := schemaStoreError{Ts: ts, SchemaID: schemaID, TableID: tableID, Err: errors.WrapChangefeedUnretryableErr(err)}
 	if p := s.dataStorage; p != nil {
 		p.mu.RLock()
-		if table := p.tableMap[tableID]; table != nil {
+		if table := p.logicalTableInfo(tableID); table != nil {
 			failure.SchemaID = table.SchemaID
 			failure.TableName = table.Name
 		}
@@ -69,22 +69,38 @@ func (s *keyspaceSchemaStore) schemaErrorForFilter(f filter.Filter) *schemaStore
 }
 
 func (s *keyspaceSchemaStore) schemaErrorForTable(tableID int64, ts uint64) *schemaStoreError {
+	s.schemaErrorMu.RLock()
+	defer s.schemaErrorMu.RUnlock()
+	if len(s.schemaErrors) == 0 {
+		return nil
+	}
 	var schemaID int64
 	if p := s.dataStorage; p != nil {
 		p.mu.RLock()
-		if info := p.tableMap[tableID]; info != nil {
+		if info := p.logicalTableInfo(tableID); info != nil {
 			schemaID = info.SchemaID
 		}
 		p.mu.RUnlock()
 	}
-	s.schemaErrorMu.RLock()
-	defer s.schemaErrorMu.RUnlock()
 	for _, failure := range s.schemaErrors {
 		if failure.Ts > ts {
 			continue
 		}
 		if failure.TableID == tableID || (failure.TableID == 0 && (failure.SchemaID <= 0 || failure.SchemaID == schemaID)) {
 			return &failure
+		}
+	}
+	return nil
+}
+
+// logicalTableInfo requires p.mu and resolves partition metadata to its owner.
+func (p *persistentStorage) logicalTableInfo(tableID int64) *BasicTableInfo {
+	if info := p.tableMap[tableID]; info != nil {
+		return info
+	}
+	for logicalID, partitions := range p.partitionMap {
+		if _, ok := partitions[tableID]; ok {
+			return p.tableMap[logicalID]
 		}
 	}
 	return nil

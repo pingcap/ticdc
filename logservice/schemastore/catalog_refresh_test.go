@@ -195,3 +195,16 @@ func TestPitrRegisterChecksUpstreamGC(t *testing.T) {
 	require.NoError(t, store.RegisterTable(ctx, common.DefaultKeyspace, 20, 100))
 	require.NoError(t, p.unregisterTable(20))
 }
+
+func TestPitrCatalogRepairRejectsTableOnlyDDLCollision(t *testing.T) {
+	p := newPersistentStorageForTest(t.TempDir(), nil)
+	defer p.close()
+	raw := &PersistedDDLEvent{Type: byte(model.ActionAddColumn), FinishedTs: 100, TableID: 20}
+	require.NoError(t, writePersistedDDLEvent(p.db, raw))
+	// Table-only DDLs are absent from trigger history, and KV must not be read.
+	_, err := p.reloadCatalogWithAdmission(context.Background(), 100, 1, 1, 20, false)
+	require.ErrorContains(t, err, "collides with DDL")
+	snap := p.db.NewSnapshot()
+	defer snap.Close()
+	require.Equal(t, byte(model.ActionAddColumn), readPersistedDDLEvent(snap, 100).Type)
+}

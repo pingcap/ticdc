@@ -120,7 +120,7 @@ func (p *persistentStorage) captureCatalogBefore(raw *PersistedDDLEvent, schemaI
 	return nil
 }
 
-// applyCatalogScheduling uses the existing DDL barrier only for retiring spans.
+// applyCatalogScheduling uses the existing DDL barrier for retiring or moving spans.
 // New spans join at R through the usual add-table ACK/checkpoint protection.
 func applyCatalogScheduling(raw *PersistedDDLEvent, f filter.Filter, ddl *commonEvent.DDLEvent) {
 	after := make(map[int64]int64)
@@ -171,7 +171,14 @@ func applyCatalogScheduling(raw *PersistedDDLEvent, f filter.Filter, ddl *common
 	if len(dropped) > 0 {
 		slices.Sort(dropped)
 		ddl.NeedDroppedTables = &commonEvent.InfluencedTables{InfluenceType: commonEvent.InfluenceTypeNormal, TableIDs: dropped}
-		blocked := append(append([]int64(nil), dropped...), common.DDLSpanTableID)
+	}
+	blocked := slices.Clone(dropped)
+	for _, change := range ddl.UpdatedSchemas {
+		blocked = append(blocked, change.TableID)
+	}
+	if len(blocked) > 0 {
+		slices.Sort(blocked)
+		blocked = append(blocked, common.DDLSpanTableID)
 		ddl.BlockedTables = &commonEvent.InfluencedTables{InfluenceType: commonEvent.InfluenceTypeNormal, TableIDs: blocked}
 	}
 }

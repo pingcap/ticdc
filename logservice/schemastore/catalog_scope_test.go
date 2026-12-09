@@ -209,8 +209,16 @@ func TestPitrRefreshFailureReportsWithoutRegistry(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, local.schemaErrorForFilter(excluded))
 	local.schemaErrors = nil
+	p.partitionMap[2] = BasicPartitionInfo{21: true, 22: true}
+	local.recordSchemaError(101, 0, 21, errors.ErrSnapshotLostByGC.GenWithStackByArgs(100, 101))
+	require.Nil(t, local.schemaErrorForFilter(excluded))
+	require.Equal(t, int64(21), local.schemaErrorForTable(21, 101).TableID)
+	require.Equal(t, "t", local.schemaErrorForTable(21, 101).TableName)
+	require.Nil(t, local.schemaErrorForTable(22, 101))
+	local.schemaErrors = nil
 	local.recordSchemaError(102, 1, 0, errors.ErrSnapshotSchemaNotFound.GenWithStackByArgs(1))
 	require.Error(t, local.waitResolvedTs(context.Background(), 2, 102, 0, nil))
+	require.NotNil(t, local.schemaErrorForTable(22, 102))
 	// Catalog enumeration must also observe a failure recorded while waiting.
 	included, err := filter.NewFilter(&config.FilterConfig{Rules: []string{"shop.*"}}, "", false, false)
 	require.NoError(t, err)

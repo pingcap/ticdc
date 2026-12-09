@@ -569,7 +569,12 @@ func (c *Controller) loadBootstrapAddedTables(
 			}
 			for _, table := range event.NeedAddedTables {
 				if upperTs, ok := candidates[table.TableID]; ok && event.FinishedTs <= upperTs {
-					addedTables[table.TableID] = bootstrapAddedTable{table: table, startTs: event.FinishedTs}
+					admittedTs := event.FinishedTs
+					if previous, exists := addedTables[table.TableID]; exists {
+						// A refresh of the same physical ID cannot advance missing ranges.
+						admittedTs = previous.startTs
+					}
+					addedTables[table.TableID] = bootstrapAddedTable{table: table, startTs: admittedTs}
 				}
 			}
 			for _, change := range event.UpdatedSchemas {

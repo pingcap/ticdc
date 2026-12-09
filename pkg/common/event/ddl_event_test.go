@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/pingcap/ticdc/heartbeatpb"
 	"github.com/pingcap/ticdc/pkg/common"
 	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/stretchr/testify/assert"
@@ -576,6 +577,7 @@ func TestPitrRestoredAdmissionRoundTrip(t *testing.T) {
 	wire := ToTablesPB(decoded.NeedAddedTables)[0]
 	value, err = wire.Marshal()
 	require.NoError(t, err)
-	require.NoError(t, wire.Unmarshal(value))
-	require.True(t, wire.Restored)
+	var received heartbeatpb.Table
+	require.NoError(t, received.Unmarshal(value))
+	require.True(t, received.Restored)
 }

@@ -43,7 +43,9 @@ import (
 //  2. ddl jobs
 //     {prefix21}{finished_ddl_ts} -> ddl job
 //     NOTE: {finished_ddl_ts} must be unique
-//  3. metadata
+//  3. logical table keyless repair provenance
+//     {kr_}{logical_table_id} -> last key-loss DDL, retained across schema GC
+//  4. metadata
 //     {key31} -> {snapshot_ts}
 //     {key32} -> {max_finished_ddl_ts}{schema_version}{resolved_ts}
 //     the valid data keys on disk includes snapshot data at `snapshot_ts`
@@ -91,6 +93,8 @@ func keyUsesEncryptionLayer(key []byte) bool {
 		plainKeyLen = len(snapshotSchemaKeyPrefix) + 8 + 8
 	case bytes.HasPrefix(key, []byte(snapshotTableKeyPrefix)):
 		plainKeyLen = len(snapshotTableKeyPrefix) + 8 + 8
+	case bytes.HasPrefix(key, []byte(keylessRepairKeyPrefix)):
+		plainKeyLen = len(keylessRepairKeyPrefix) + 8
 	case bytes.HasPrefix(key, []byte(ddlKeyPrefix)):
 		plainKeyLen = len(ddlKeyPrefix) + 8
 	default:
@@ -642,7 +646,9 @@ func writePersistedDDLEvent(db *pebble.DB, ddlEvent *PersistedDDLEvent) error {
 }
 
 // writePersistedDDLEventWithEncryption encrypts and writes DDL event if encryption is enabled
-func writePersistedDDLEventWithEncryption(db *pebble.DB, ddlEvent *PersistedDDLEvent, encMgr encryption.EncryptionManager, keyspaceID uint32) error {
+func writePersistedDDLEventWithEncryption(
+	db *pebble.DB, ddlEvent *PersistedDDLEvent, encMgr encryption.EncryptionManager, keyspaceID uint32, retiredTableIDs ...int64,
+) error {
 	batch := db.NewBatch()
 	ddlKey, err := ddlJobKey(ddlEvent.FinishedTs)
 	if err != nil {
@@ -697,6 +703,46 @@ func writePersistedDDLEventWithEncryption(db *pebble.DB, ddlEvent *PersistedDDLE
 
 	ddlKey = keyWithMask(ddlKey, keyMask)
 	batch.Set(ddlKey, ddlValue, pebble.NoSync)
+	// Persist logical-table provenance atomically with the loss event, outside
+	// the timestamp ranges collected by schema GC.
+	repairKey := keylessRepairKey(ddlEvent.TableID)
+	if ddlEvent.TableLostReplicationKey {
+		// A later loss can be written with a different encryption setting.
+		if err := batch.Delete(keyWithMask(repairKey, keyMask^encryptionLayerKeyMask), pebble.NoSync); err != nil {
+			return errors.WrapError(errors.ErrMetaOpFailed, err)
+		}
+		if err := batch.Set(keyWithMask(repairKey, keyMask), ddlValue, pebble.NoSync); err != nil {
+			return errors.WrapError(errors.ErrMetaOpFailed, err)
+		}
+	} else if ddlEvent.TableAcquiredReplicationKey || model.ActionType(ddlEvent.Type) == model.ActionDropTable ||
+		model.ActionType(ddlEvent.Type) == model.ActionTruncateTable {
+		retiredTableIDs = append(retiredTableIDs, ddlEvent.TableID)
+	}
+	if model.ActionType(ddlEvent.Type) == model.ActionRefreshMeta {
+		after := make(map[int64]bool)
+		for _, db := range ddlEvent.Catalog {
+			for _, info := range db.Tables {
+				after[info.ID] = true
+				if common.OriginalHasPKOrNotNullUK(info) {
+					retiredTableIDs = append(retiredTableIDs, info.ID)
+				}
+			}
+		}
+		for _, db := range ddlEvent.CatalogBefore {
+			for _, info := range db.Tables {
+				if !after[info.ID] {
+					retiredTableIDs = append(retiredTableIDs, info.ID)
+				}
+			}
+		}
+	}
+	for _, id := range retiredTableIDs {
+		for _, mask := range []uint64{0, encryptionLayerKeyMask} {
+			if err := batch.Delete(keyWithMask(keylessRepairKey(id), mask), pebble.NoSync); err != nil {
+				return errors.WrapError(errors.ErrMetaOpFailed, err)
+			}
+		}
+	}
 	return batch.Commit(pebble.NoSync)
 }
 

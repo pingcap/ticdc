@@ -74,12 +74,20 @@ func TestPitrCatalogDiskReplay(t *testing.T) {
 	info, err = p.getTableInfoAtTs(400, 1000)
 	require.NoError(t, err)
 	require.Equal(t, "other", info.GetTableName())
-	ddl, ok, err := buildDDLEventForCatalog(&raw, nil, 0)
+	snap := p.db.NewSnapshot()
+	decoded := readPersistedDDLEvent(snap, raw.FinishedTs)
+	require.NoError(t, snap.Close())
+	ddl, ok, err := buildDDLEventForCatalog(&decoded, nil, 0)
 	require.NoError(t, err)
 	require.True(t, ok)
 	require.True(t, ddl.NotSync)
 	require.True(t, ddl.NeedAddedTables[0].Restored)
 	_, err = ddl.Marshal()
 	require.NoError(t, err)
-	require.Len(t, ddl.NeedAddedTables, 4)
+	var restoredIDs []int64
+	for _, table := range ddl.NeedAddedTables {
+		require.True(t, table.Restored)
+		restoredIDs = append(restoredIDs, table.TableID)
+	}
+	require.ElementsMatch(t, []int64{300, 400, 501, 502}, restoredIDs)
 }

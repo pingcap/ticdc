@@ -181,7 +181,11 @@ func TestPitrCatalogRemovalRespectsEligibilityAndFilter(t *testing.T) {
 			require.True(t, ok)
 			if len(tc.drop) == 0 {
 				require.Nil(t, event.NeedDroppedTables)
-				require.Nil(t, event.BlockedTables)
+				if tc.move {
+					require.ElementsMatch(t, []int64{0, 20}, event.BlockedTables.TableIDs)
+				} else {
+					require.Nil(t, event.BlockedTables)
+				}
 			} else {
 				require.ElementsMatch(t, tc.drop, event.NeedDroppedTables.TableIDs)
 			}
@@ -189,4 +193,44 @@ func TestPitrCatalogRemovalRespectsEligibilityAndFilter(t *testing.T) {
 			require.Equal(t, tc.move, len(event.UpdatedSchemas) > 0)
 		})
 	}
+}
+
+func TestPitrCatalogSchemaMoveWithoutDrops(t *testing.T) {
+	raw := &PersistedDDLEvent{
+		CatalogAdmission: true, Type: byte(model.ActionRefreshMeta), FinishedTs: 100,
+		CatalogBefore: []SchemaCatalog{{SchemaID: 1, SchemaName: "a", Tables: []*model.TableInfo{newEligibleTableInfoForTest(20, "t")}}},
+		Catalog:       []SchemaCatalog{{SchemaID: 2, SchemaName: "b", Tables: []*model.TableInfo{newEligibleTableInfoForTest(20, "t")}}},
+	}
+	trigger, ok, err := buildDDLEventForCatalog(raw, nil, 0)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Nil(t, trigger.NeedDroppedTables)
+	require.ElementsMatch(t, []int64{0, 20}, trigger.BlockedTables.TableIDs)
+	require.Equal(t, []commonEvent.SchemaIDChange{{TableID: 20, OldSchemaID: 1, NewSchemaID: 2}}, trigger.UpdatedSchemas)
+	physical, ok, err := buildDDLEventForCatalog(raw, nil, 20)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, trigger.UpdatedSchemas, physical.UpdatedSchemas)
+	// An ordinary addition still needs no barrier.
+	raw.CatalogBefore = nil
+	trigger, _, err = buildDDLEventForCatalog(raw, nil, 0)
+	require.NoError(t, err)
+	require.Nil(t, trigger.BlockedTables)
+}
+
+func TestPitrCatalogTableEventsAfterWins(t *testing.T) {
+	raw := &PersistedDDLEvent{
+		FinishedTs: 100,
+		CatalogBefore: []SchemaCatalog{{SchemaID: 1, SchemaName: "a", Tables: []*model.TableInfo{
+			newEligibleTableInfoForTest(20, "old"), newEligibleTableInfoForTest(21, "gone"),
+		}}},
+		Catalog: []SchemaCatalog{{SchemaID: 2, SchemaName: "b", Tables: []*model.TableInfo{newEligibleTableInfoForTest(20, "new")}}},
+	}
+	events := catalogTableEvents(raw)
+	require.Len(t, events, 2)
+	info, deleted := extractTableInfoForCatalog(events[20], 20)
+	require.False(t, deleted)
+	require.Equal(t, "new", info.GetTableName())
+	_, deleted = extractTableInfoForCatalog(events[21], 21)
+	require.True(t, deleted)
 }

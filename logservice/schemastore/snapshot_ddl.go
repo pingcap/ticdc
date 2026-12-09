@@ -49,8 +49,16 @@ func (s *keyspaceSchemaStore) isRestoreSnapshotDDL(job *model.Job) bool {
 	if schema == "" || (job.Type != model.ActionCreateSchema && len(tables) == 0) {
 		return false
 	}
-	if strings.Count(query, marker) < max(1, len(tables)) {
-		return false
+	if job.Type == model.ActionCreateTables {
+		statements, err := parseCreateTableQueries(job)
+		if err != nil || len(statements) != len(tables) {
+			return false
+		}
+		for _, statement := range statements {
+			if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(statement.Text())), marker) {
+				return false
+			}
+		}
 	}
 	return true
 }

@@ -834,6 +834,14 @@ func (p *persistentStorage) handleDDLJobWithRestore(job *model.Job, snapshotDDL 
 		return err
 	}
 
+	var retiredTableIDs []int64
+	if job.Type == model.ActionDropSchema {
+		if db := p.databaseMap[job.SchemaID]; db != nil {
+			for id := range db.Tables {
+				retiredTableIDs = append(retiredTableIDs, id)
+			}
+		}
+	}
 	p.mu.Unlock()
 
 	ddlEvent.RestoreSnapshotDDL = snapshotDDL
@@ -853,14 +861,16 @@ func (p *persistentStorage) handleDDLJobWithRestore(job *model.Job, snapshotDDL 
 			return err
 		}
 	}
-	p.enrichKeylessRepairDDL(&ddlEvent)
+	if err := p.enrichKeylessRepairDDL(&ddlEvent); err != nil {
+		return err
+	}
 	failpoint.Inject("beforePersistingDDL", func() {
 		failpoint.Call("github.com/pingcap/ticdc/logservice/schemastore/beforePersistingDDL")
 	})
 
 	// Note: need write ddl event to disk before update ddl history,
 	// because other goroutines may read ddl events from disk according to ddl history
-	err = writePersistedDDLEventWithEncryption(p.db, &ddlEvent, p.encryptionManager, p.keyspaceID)
+	err = writePersistedDDLEventWithEncryption(p.db, &ddlEvent, p.encryptionManager, p.keyspaceID, retiredTableIDs...)
 	if err != nil {
 		return errors.Trace(err)
 	}

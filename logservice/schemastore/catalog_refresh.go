@@ -20,8 +20,8 @@ import (
 	"encoding/json"
 	"maps"
 	"slices"
-	"time"
 
+	"github.com/cockroachdb/pebble"
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/log"
 	"github.com/pingcap/ticdc/pkg/common"
@@ -43,18 +43,26 @@ func (p *persistentStorage) reloadCatalog(ctx context.Context, ts uint64, versio
 func (p *persistentStorage) reloadCatalogWithAdmission(
 	ctx context.Context, ts uint64, version, schemaID, tableID int64, admit bool,
 ) (*PersistedDDLEvent, error) {
-	p.mu.RLock()
-	if slices.Contains(p.tableTriggerDDLHistory, ts) {
-		snap := p.db.NewSnapshot()
-		p.mu.RUnlock()
-		defer func() { _ = snap.Close() }()
+	// Every DDL shares this key, including DDLs absent from trigger history.
+	key, err := ddlJobKey(ts)
+	if err != nil {
+		return nil, errors.WrapError(errors.ErrMarshalFailed, err)
+	}
+	snap := p.db.NewSnapshot()
+	_, closer, _, err := getValueWithMaskKey(snap, key)
+	if err == nil {
+		_ = closer.Close()
 		raw := readPersistedDDLEventWithEncryption(snap, ts, p.encryptionManager, p.keyspaceID)
+		_ = snap.Close()
 		if model.ActionType(raw.Type) != model.ActionRefreshMeta {
 			return nil, errors.ErrChangefeedUnretryable.GenWithStack("catalog refresh collides with DDL at %d", ts)
 		}
 		return &raw, nil
 	}
-	p.mu.RUnlock()
+	_ = snap.Close()
+	if !errors.Is(err, pebble.ErrNotFound) {
+		return nil, errors.WrapError(errors.ErrMetaOpFailed, err)
+	}
 	failpoint.Inject("failCatalogSnapshotRead", func() {
 		failpoint.Return(nil, errors.ErrMetaOpFailed.GenWithStack("injected catalog snapshot read failure"))
 	})
@@ -142,10 +150,9 @@ func (p *persistentStorage) reloadCatalogWithAdmission(
 	if err := writePersistedDDLEventWithEncryption(p.db, raw, p.encryptionManager, p.keyspaceID); err != nil {
 		return nil, errors.WrapError(errors.ErrMarshalFailed, err)
 	}
-	failpoint.Inject("pauseAfterPersistingCatalog", func(milliseconds failpoint.Value) {
+	failpoint.Inject("pauseAfterPersistingCatalog", func() {
 		log.Info("catalog refresh paused after persistence", zap.Uint64("commitTs", ts))
-		delayMillis := milliseconds.(int)
-		time.Sleep(time.Duration(delayMillis) * time.Millisecond)
+		select {} // The crash test kills this process before in-memory application.
 	})
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -153,13 +160,13 @@ func (p *persistentStorage) reloadCatalogWithAdmission(
 		ddlEvent:         raw,
 		tablesDDLHistory: p.tablesDDLHistory, tableTriggerDDLHistory: p.tableTriggerDDLHistory,
 	})
-	iterateEventTablesForCatalog(iterateEventTablesFuncArgs{event: raw, apply: func(ids ...int64) {
-		for _, id := range ids {
-			if store := p.tableInfoStoreMap[id]; store != nil {
-				store.applyDDL(raw)
-			}
+	// Narrow each version-store update once, rather than scanning the catalog
+	// again for every registered physical table while holding p.mu.
+	for id, event := range catalogTableEvents(raw) {
+		if store := p.tableInfoStoreMap[id]; store != nil {
+			store.applyDDL(event)
 		}
-	}})
+	}
 	updateSchemaMetadataForCatalog(updateSchemaMetadataFuncArgs{
 		event:       raw,
 		databaseMap: p.databaseMap, tableMap: p.tableMap, partitionMap: p.partitionMap,
@@ -430,4 +437,31 @@ func (p *persistentStorage) isCatalogAdmissionAt(tableID int64, ts uint64) bool 
 	defer func() { _ = snap.Close() }()
 	raw := readPersistedDDLEventWithEncryption(snap, ts, p.encryptionManager, p.keyspaceID)
 	return model.ActionType(raw.Type) == model.ActionRefreshMeta && raw.CatalogAdmission
+}
+
+func catalogTableEvents(raw *PersistedDDLEvent) map[int64]*PersistedDDLEvent {
+	result := make(map[int64]*PersistedDDLEvent)
+	for _, before := range []bool{true, false} {
+		catalogs := raw.Catalog
+		if before {
+			catalogs = raw.CatalogBefore
+		}
+		for _, db := range catalogs {
+			for _, info := range db.Tables {
+				event := *raw
+				event.Catalog, event.CatalogBefore = nil, nil
+				entry := []SchemaCatalog{{SchemaID: db.SchemaID, SchemaName: db.SchemaName, Tables: []*model.TableInfo{info}}}
+				if before {
+					event.CatalogBefore = entry
+				} else {
+					event.Catalog = entry
+				}
+				for _, id := range catalogPhysicalIDs(info) {
+					// The after catalog is authoritative for surviving IDs.
+					result[id] = &event
+				}
+			}
+		}
+	}
+	return result
 }
