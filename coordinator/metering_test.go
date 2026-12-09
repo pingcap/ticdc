@@ -36,6 +36,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/common"
 	appcontext "github.com/pingcap/ticdc/pkg/common/context"
 	"github.com/pingcap/ticdc/pkg/config"
+	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/eventservice"
 	"github.com/pingcap/ticdc/pkg/messaging"
 	"github.com/pingcap/ticdc/pkg/node"
@@ -137,7 +138,7 @@ func TestMeteringCoordinatorTerm(t *testing.T) {
 				changefeedChangeCh: make(chan []*changefeedChange),
 			}
 			defer c.eventCh.CloseAndDrain()
-			ctx, cancel := context.WithCancel(context.Background())
+			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			done := make(chan error, 1)
 			go func() { done <- c.Run(ctx) }()
@@ -200,7 +201,7 @@ func TestCoordinatorMeteringReportingAndShutdownFlush(t *testing.T) {
 		}
 		defer c.eventCh.CloseAndDrain()
 
-		ctx, cancel := context.WithCancel(context.Background())
+		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		done := make(chan error, 1)
 		go func() { done <- c.Run(ctx) }()
@@ -267,6 +268,54 @@ func TestCoordinatorMeteringReportingAndShutdownFlush(t *testing.T) {
 		shutdownPayload := readMeteringFile(t, shutdownPath)
 		require.Len(t, shutdownPayload.Data, 1)
 		require.Equal(t, uint64(120), shutdownPayload.Data[0].EffectiveBytes.Value)
+	})
+
+	// Non-ErrFileExists upload failures after per-upload retries must return an error from coordinator.Run.
+	failDir := t.TempDir()
+	failCfg := original.Clone()
+	failCfg.ClusterID = "cluster-1"
+	failCfg.Metering = meteringconfig.NewMeteringConfig().WithLocalFS(failDir).WithSharedPoolID("pool1")
+	config.StoreGlobalServerConfig(failCfg)
+	synctest.Test(t, func(t *testing.T) {
+		reporter, err := metering.New()
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(failDir, "metering"), []byte("blocker"), 0o644))
+
+		ctrl := &Controller{
+			changefeedDB:       changefeed.NewChangefeedDB(1),
+			operatorController: &operator.Controller{},
+			metering:           reporter.Accumulator(),
+		}
+		c := &coordinator{
+			gcTickInterval:     time.Hour,
+			controller:         ctrl,
+			metering:           reporter,
+			gcCleaner:          gccleaner.New(nil, "test"),
+			eventCh:            chann.NewAutoDrainChann[*Event](),
+			changefeedChangeCh: make(chan []*changefeedChange),
+		}
+		defer c.eventCh.CloseAndDrain()
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- c.Run(ctx) }()
+
+		select {
+		case c.changefeedChangeCh <- nil:
+		case err := <-done:
+			t.Fatalf("coordinator exited early: %v", err)
+		}
+
+		cf := common.NewChangeFeedIDWithName("cf-fail", "ks-fail")
+		ctrl.metering.Anchor(cf, 0, 0)
+		ctrl.metering.Observe(cf, 1, 250)
+
+		time.Sleep(time.Minute)
+		synctest.Wait()
+
+		err = <-done
+		require.ErrorIs(t, err, errors.ErrExternalStorageAPI)
 	})
 }
 
@@ -507,7 +556,7 @@ func TestControllerFinishBootstrapAnchorsRunningAndAbsentChangefeeds(t *testing.
 	}
 	t.Cleanup(ctrl.taskScheduler.Stop)
 
-	ctrl.finishBootstrap(context.Background(), map[common.ChangeFeedID][]remoteMaintainer{
+	ctrl.finishBootstrap(t.Context(), map[common.ChangeFeedID][]remoteMaintainer{
 		cfRunning: {{
 			nodeID: nodeA,
 			status: &heartbeatpb.MaintainerStatus{

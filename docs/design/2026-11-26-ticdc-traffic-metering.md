@@ -106,8 +106,8 @@ The protocol operates as follows:
    - Maintainer aggregates and forwards `metering_bytes` unconditionally without gating on local `[metering]` config.
    - On `MaintainerBootstrapResponse`, Maintainer anchors `lastByNode[from] = (resp.DmEpoch, resp.MeteringBytes)` without counting historical bytes already accumulated by surviving DMs; newly created DMs start at `0`.
    - On `HeartBeatRequest` or `MaintainerCloseResponse`: legacy or non-metering nodes report `metering_bytes == 0` and naturally contribute zero delta; defensively anchor unbootstrapped senders without adding unknown history; add `total` directly when `dm_epoch > prev.dmEpoch`; add `total - prev.lastTotal` when `dm_epoch == prev.dmEpoch && total > prev.lastTotal`; ignore duplicate/regressed/stale packets. Maintainer makes no cross-node waiting barrier and never stalls on slow or un-upgraded peers.
-3. **Coordinator (Bootstrap anchoring + fail-fast init)**:
-   - If `[metering]` is configured, `coordinator.Run` fails fast at startup and triggers election `resign` if `Reporter` initialization fails rather than silently under-reporting.
+3. **Coordinator (Bootstrap anchoring + fail-fast on fatal metering errors)**:
+   - If `[metering]` is configured, `coordinator.Run` returns an error and triggers election `resign` if `Reporter` initialization fails or if a periodic upload fails with a non-`ErrFileExists` error after exhausting per-upload retries, preventing silent unbilled replication.
    - On `CoordinatorBootstrapResponse`, Coordinator anchors surviving Maintainers at `(status.MaintainerEpoch, status.MeteringBytes)` without double-counting history, and anchors newly created/absent changefeeds at `(0, 0)`.
    - On subsequent `MaintainerStatus`, Coordinator diffs deltas within the same `maintainer_epoch` and counts from `0` when `maintainer_epoch` increases, accumulating increments into `pendingBytes`.
 

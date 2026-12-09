@@ -34,7 +34,7 @@ const (
 
 // Reporter schedules per-minute delta uploads and shutdown flush for one coordinator term.
 type Reporter struct {
-	reporter         *metering.Reporter
+	uploader         *metering.Uploader
 	accumulator      *Accumulator
 	uncertainTS      int64
 	uncertainRecords []metering.Record
@@ -47,17 +47,17 @@ func New() (*Reporter, error) {
 	if serverCfg == nil || !metering.IsEnabled(serverCfg.Metering) {
 		return nil, nil
 	}
-	reporter, err := metering.NewReporter(serverCfg.Metering, serverCfg.ClusterID)
+	uploader, err := metering.NewUploader(serverCfg.Metering, serverCfg.ClusterID)
 	if err != nil {
 		return nil, err
 	}
-	return NewReporter(reporter, NewAccumulator()), nil
+	return NewReporter(uploader, NewAccumulator()), nil
 }
 
-// NewReporter wraps a configured storage reporter and accumulator into a scheduled Reporter.
-func NewReporter(reporter *metering.Reporter, accumulator *Accumulator) *Reporter {
+// NewReporter wraps a configured storage uploader and accumulator into a scheduled Reporter.
+func NewReporter(uploader *metering.Uploader, accumulator *Accumulator) *Reporter {
 	return &Reporter{
-		reporter:    reporter,
+		uploader:    uploader,
 		accumulator: accumulator,
 	}
 }
@@ -68,13 +68,20 @@ func (r *Reporter) Accumulator() *Accumulator {
 }
 
 // Run periodically uploads pending traffic deltas at whole-minute boundaries until ctx is canceled.
+// ErrFileExists defers the batch to the next minute slot; any other error after exhausting
+// per-upload retries is returned so the coordinator resigns.
 func (r *Reporter) Run(ctx context.Context) error {
 	next := time.Now().Truncate(reportInterval).Add(reportInterval)
 
 	for waitUntil(ctx, next) {
-		// reportAt logs its own failures; the pending bytes stay in the accumulator
-		// and are retried on the next tick.
-		_ = r.reportAt(ctx, next)
+		if err := r.reportAt(ctx, next); err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			if !errors.Is(err, writer.ErrFileExists) {
+				return err
+			}
+		}
 		next = next.Add(reportInterval)
 		if now := time.Now(); !now.Before(next) {
 			next = now.Truncate(reportInterval).Add(reportInterval)
@@ -103,7 +110,7 @@ func (r *Reporter) resolveUncertain(ctx context.Context) error {
 	if len(r.uncertainRecords) == 0 {
 		return nil
 	}
-	persisted, err := r.reporter.ResolveUncertainUpload(ctx)
+	persisted, err := r.uploader.ResolveUncertainUpload(ctx)
 	if err != nil {
 		log.Warn("failed to verify uncertain traffic metering upload",
 			zap.Int64("timestamp", r.uncertainTS),
@@ -129,9 +136,9 @@ func (r *Reporter) reportAt(ctx context.Context, reportTime time.Time) error {
 	}
 	ts := reportTime.Truncate(time.Minute).Unix()
 
-	err := r.reporter.Report(ctx, ts, records)
+	err := r.uploader.Upload(ctx, ts, records)
 	if err != nil {
-		if r.reporter.HasUncertainUpload() {
+		if r.uploader.HasUncertainUpload() {
 			r.uncertainTS = ts
 			r.uncertainRecords = records
 		}
@@ -170,7 +177,7 @@ func (r *Reporter) FlushOnShutdown() {
 	}
 }
 
-// Close releases the underlying storage reporter.
+// Close releases the underlying storage uploader.
 func (r *Reporter) Close() {
-	r.reporter.Close()
+	r.uploader.Close()
 }

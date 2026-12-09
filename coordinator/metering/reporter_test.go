@@ -122,7 +122,7 @@ func TestReporterResolvesUncertainUploadAndClose(t *testing.T) {
 
 			cfg := config.NewMeteringConfig().WithS3("us-east-1", "bucket").WithEndpoint(server.URL).
 				WithAWSConfig(&config.MeteringAWSConfig{AccessKey: "test", SecretAccessKey: "test", S3ForcePathStyle: true})
-			inner, err := metering.NewReporter(cfg, "cluster-1")
+			inner, err := metering.NewUploader(cfg, "cluster-1")
 			require.NoError(t, err)
 
 			acc := NewAccumulator()
@@ -159,7 +159,7 @@ func TestReporterResolvesUncertainUploadAndClose(t *testing.T) {
 			require.Equal(t, tc.expectedNextVal, t2Payload.Data[0].EffectiveBytes.Value)
 
 			mr.Close()
-			require.ErrorContains(t, inner.Report(t.Context(), 0, nil), "closed")
+			require.ErrorContains(t, inner.Upload(t.Context(), 0, nil), "closed")
 		})
 	}
 }

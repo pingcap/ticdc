@@ -24,6 +24,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"sync"
 	"testing"
@@ -40,7 +41,7 @@ import (
 	"go.uber.org/goleak"
 )
 
-func TestReporterRecords(t *testing.T) {
+func TestUploaderRecords(t *testing.T) {
 	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
 	synctest.Test(t, func(t *testing.T) {
 		dir := t.TempDir()
@@ -58,12 +59,12 @@ func TestReporterRecords(t *testing.T) {
 				EffectiveBytes: 42,
 			},
 		}
-		r, err := metering.NewReporter(cfg, "cluster-a")
+		u, err := metering.NewUploader(cfg, "cluster-a")
 		require.NoError(t, err)
-		defer r.Close()
+		defer u.Close()
 
 		ts := time.Now().Truncate(time.Minute).Unix()
-		require.NoError(t, r.Report(t.Context(), ts, records))
+		require.NoError(t, u.Upload(t.Context(), ts, records))
 
 		checkRecords := func(timestamp int64, expected []metering.Record) {
 			t.Helper()
@@ -132,23 +133,25 @@ func TestReporterRecords(t *testing.T) {
 			ChangefeedName: "changefeed-1",
 			EffectiveBytes: 99,
 		}}
-		err = r.Report(t.Context(), ts, updated)
+		err = u.Upload(t.Context(), ts, updated)
 		require.ErrorIs(t, err, writer.ErrFileExists)
 		checkRecords(ts, records)
 
 		// Advancing to the next whole-minute timestamp succeeds and retains the previous object.
 		nextTS := ts + 60
-		require.NoError(t, r.Report(t.Context(), nextTS, updated))
+		require.NoError(t, u.Upload(t.Context(), nextTS, updated))
 		checkRecords(ts, records)
 		checkRecords(nextTS, updated)
 
-		r.Close()
-		r.Close()
-		require.ErrorIs(t, r.Report(t.Context(), nextTS+60, records), errors.ErrMeteringReporterClosed)
+		u.Close()
+		u.Close()
+		err = u.Upload(t.Context(), nextTS+60, records)
+		require.ErrorIs(t, err, errors.ErrInternalCheckFailed)
+		require.ErrorContains(t, err, "closed")
 	})
 }
 
-func TestReporterUploadFailuresAndExists(t *testing.T) {
+func TestUploaderUploadFailuresAndExists(t *testing.T) {
 	for _, tc := range []struct {
 		name              string
 		failures          int
@@ -228,17 +231,17 @@ func TestReporterUploadFailuresAndExists(t *testing.T) {
 			defer server.Close()
 			cfg := config.NewMeteringConfig().WithS3("us-east-1", "bucket").WithEndpoint(server.URL).
 				WithAWSConfig(&config.MeteringAWSConfig{AccessKey: "test", SecretAccessKey: "test", S3ForcePathStyle: true})
-			reporter, err := metering.NewReporter(cfg, "default")
+			uploader, err := metering.NewUploader(cfg, "default")
 			require.NoError(t, err)
-			defer reporter.Close()
+			defer uploader.Close()
 			ts := time.Now().Truncate(time.Minute).Unix()
-			err = reporter.Report(ctx, ts, []metering.Record{
+			err = uploader.Upload(ctx, ts, []metering.Record{
 				{KeyspaceName: "tenant-a", ChangefeedName: "payments", EffectiveBytes: 42},
 			})
 			mu.Lock()
 			gotHeads := heads
-			gotPaths := append([]string(nil), paths...)
-			gotPayloads := append([][]byte(nil), payloads...)
+			gotPaths := slices.Clone(paths)
+			gotPayloads := slices.Clone(payloads)
 			mu.Unlock()
 			require.Greater(t, gotHeads, 0, "OverwriteExisting = false must check object existence first")
 			switch {
@@ -246,36 +249,38 @@ func TestReporterUploadFailuresAndExists(t *testing.T) {
 				require.ErrorIs(t, err, writer.ErrFileExists)
 				require.Equal(t, tc.headFailures+1, gotHeads, "ErrFileExists must not be retried")
 				require.Empty(t, gotPaths)
-				require.False(t, reporter.HasUncertainUpload())
+				require.False(t, uploader.HasUncertainUpload())
 			case tc.putPersisted:
 				require.NoError(t, err)
 				require.Equal(t, 2, gotHeads)
 				require.Len(t, gotPaths, 1, "already-persisted batch must commit without duplicate PUT")
-				require.False(t, reporter.HasUncertainUpload())
+				require.False(t, uploader.HasUncertainUpload())
 			case tc.cancelUpload:
 				require.ErrorIs(t, err, context.Canceled)
 				require.Len(t, gotPaths, 1, "cancellation must stop further uploads")
-				require.True(t, reporter.HasUncertainUpload())
+				require.True(t, uploader.HasUncertainUpload())
 			case tc.failureStatusCode != 0:
 				require.Error(t, err)
 				require.Len(t, gotPaths, 1, "permanent HTTP error must fail fast without retrying")
-				require.True(t, reporter.HasUncertainUpload())
+				require.True(t, uploader.HasUncertainUpload())
 			case tc.failures == 3:
 				require.ErrorContains(t, err, "injected upload failure")
-				require.Len(t, gotPaths, 3, "report must terminate after the configured retry budget")
-				require.True(t, reporter.HasUncertainUpload())
-				require.ErrorIs(t, reporter.Report(t.Context(), ts+60, []metering.Record{
+				require.Len(t, gotPaths, 3, "upload must terminate after the configured retry budget")
+				require.True(t, uploader.HasUncertainUpload())
+				blockedErr := uploader.Upload(t.Context(), ts+60, []metering.Record{
 					{KeyspaceName: "tenant-a", ChangefeedName: "payments", EffectiveBytes: 1},
-				}), errors.ErrMeteringInvalidBatch)
-				require.True(t, reporter.HasUncertainUpload())
-				persisted, probeErr := reporter.ResolveUncertainUpload(t.Context())
+				})
+				require.ErrorIs(t, blockedErr, errors.ErrInternalCheckFailed)
+				require.ErrorContains(t, blockedErr, "uncertain upload")
+				require.True(t, uploader.HasUncertainUpload())
+				persisted, probeErr := uploader.ResolveUncertainUpload(t.Context())
 				require.NoError(t, probeErr)
 				require.Equal(t, tc.persistOnPutN > 0, persisted)
-				require.False(t, reporter.HasUncertainUpload())
+				require.False(t, uploader.HasUncertainUpload())
 			default:
 				require.NoError(t, err)
 				require.Len(t, gotPaths, tc.failures+1)
-				require.False(t, reporter.HasUncertainUpload())
+				require.False(t, uploader.HasUncertainUpload())
 			}
 			for i := 1; i < len(gotPaths); i++ {
 				require.Equal(t, gotPaths[0], gotPaths[i], "retry must retain the batch identity")
@@ -285,38 +290,43 @@ func TestReporterUploadFailuresAndExists(t *testing.T) {
 	}
 }
 
-func TestReporterCancellationAndValidation(t *testing.T) {
+func TestUploaderCancellationAndValidation(t *testing.T) {
 	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
 	dir := t.TempDir()
-	_, err := metering.NewReporter(config.NewMeteringConfig().WithLocalFS(dir), "   ")
+	_, err := metering.NewUploader(config.NewMeteringConfig().WithLocalFS(dir), "   ")
 	require.ErrorIs(t, err, errors.ErrInvalidServerOption)
 
-	r, err := metering.NewReporter(config.NewMeteringConfig().WithLocalFS(dir), "default")
+	u, err := metering.NewUploader(config.NewMeteringConfig().WithLocalFS(dir), "default")
 	require.NoError(t, err)
-	defer r.Close()
+	defer u.Close()
 
 	ts := time.Now().Truncate(time.Minute).Unix()
 	records := []metering.Record{{KeyspaceName: "tenant-a", ChangefeedName: "payments", EffectiveBytes: 10}}
-	require.NoError(t, r.Report(t.Context(), ts, nil))
+	require.NoError(t, u.Upload(t.Context(), ts, nil))
 
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	require.ErrorIs(t, r.Report(ctx, ts, records), context.Canceled)
+	require.ErrorIs(t, u.Upload(ctx, ts, records), context.Canceled)
 
-	require.ErrorIs(t, r.Report(t.Context(), ts, []metering.Record{{ChangefeedName: "payments"}}), errors.ErrMeteringInvalidBatch)
-	require.ErrorIs(t, r.Report(t.Context(), ts, []metering.Record{{KeyspaceName: "tenant-a"}}), errors.ErrMeteringInvalidBatch)
+	missingKeyspaceErr := u.Upload(t.Context(), ts, []metering.Record{{ChangefeedName: "payments"}})
+	require.ErrorIs(t, missingKeyspaceErr, errors.ErrInternalCheckFailed)
+	require.ErrorContains(t, missingKeyspaceErr, "keyspace")
+
+	missingChangefeedErr := u.Upload(t.Context(), ts, []metering.Record{{KeyspaceName: "tenant-a"}})
+	require.ErrorIs(t, missingChangefeedErr, errors.ErrInternalCheckFailed)
+	require.ErrorContains(t, missingChangefeedErr, "changefeed")
 
 	entries, err := os.ReadDir(dir)
 	require.NoError(t, err)
 	require.Empty(t, entries)
 }
 
-func TestReporterConcurrentCalls(t *testing.T) {
+func TestUploaderConcurrentCalls(t *testing.T) {
 	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
 	dir := t.TempDir()
-	r, err := metering.NewReporter(config.NewMeteringConfig().WithLocalFS(dir), "prod-1")
+	u, err := metering.NewUploader(config.NewMeteringConfig().WithLocalFS(dir), "prod-1")
 	require.NoError(t, err)
-	defer r.Close()
+	defer u.Close()
 	const calls = 4
 	baseTS := time.Now().Truncate(time.Minute).Unix()
 	start := make(chan struct{})
@@ -325,7 +335,7 @@ func TestReporterConcurrentCalls(t *testing.T) {
 	for i := range calls {
 		wg.Go(func() {
 			<-start
-			errCh <- r.Report(t.Context(), baseTS+int64(i)*60, []metering.Record{
+			errCh <- u.Upload(t.Context(), baseTS+int64(i)*60, []metering.Record{
 				{KeyspaceName: fmt.Sprintf("tenant-%d", i), ChangefeedName: "payments", EffectiveBytes: uint64(i + 1)},
 			})
 		})

@@ -85,12 +85,9 @@ session-token = "test-token"
 	require.Equal(t, "test-secret", cfg.Metering.AWS.SecretAccessKey)
 	cfg.Metering.Endpoint = ""
 	cfg.Metering.Azure = nil
-	cfg.Metering.SharedPoolID = "../pool"
+	cfg.Metering.Bucket = ""
 	require.Error(t, cfg.ValidateAndAdjust())
-	cfg.Metering.SharedPoolID = "pool1"
-	cfg.Metering.Endpoint = "invalid-endpoint"
-	require.Error(t, cfg.ValidateAndAdjust())
-	cfg.Metering.Endpoint = "https://s3.us-west-2.amazonaws.com"
+	cfg.Metering.Bucket = "metering-bucket"
 	require.NoError(t, cfg.ValidateAndAdjust())
 }
 

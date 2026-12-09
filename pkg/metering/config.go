@@ -15,9 +15,6 @@
 package metering
 
 import (
-	"net/url"
-	"strings"
-
 	"github.com/pingcap/metering_sdk/config"
 	"github.com/pingcap/metering_sdk/storage"
 	"github.com/pingcap/ticdc/pkg/errors"
@@ -34,34 +31,28 @@ func ValidateConfig(c *config.MeteringConfig) error {
 	if !IsEnabled(c) {
 		return nil
 	}
-	if c.SharedPoolID != "" &&
-		(c.SharedPoolID == "." || c.SharedPoolID == ".." || strings.ContainsAny(c.SharedPoolID, "/\\\x00\r\n")) {
-		return errors.ErrInvalidServerOption.GenWithStack("metering: shared-pool-id must be a single path component")
-	}
-	if c.Endpoint != "" {
-		parsed, err := url.Parse(c.Endpoint)
-		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
-			return errors.ErrInvalidServerOption.GenWithStack("metering: endpoint must be a valid http or https URL with host")
-		}
-	}
 
 	switch c.Type {
-	case storage.ProviderTypeS3, storage.ProviderTypeOSS, storage.ProviderTypeCOS:
-		if strings.TrimSpace(c.Bucket) == "" {
-			return errors.ErrInvalidServerOption.GenWithStack("metering: bucket is required for %s storage", c.Type)
-		}
-		if strings.TrimSpace(c.Region) == "" {
+	case storage.ProviderTypeS3, storage.ProviderTypeOSS:
+		if c.Region == "" {
 			return errors.ErrInvalidServerOption.GenWithStack("metering: region is required for %s storage", c.Type)
 		}
+		if c.Bucket == "" {
+			return errors.ErrInvalidServerOption.GenWithStack("metering: bucket is required for %s storage", c.Type)
+		}
+	case storage.ProviderTypeCOS:
+		if c.Region == "" && c.Endpoint == "" {
+			return errors.ErrInvalidServerOption.GenWithStack("metering: region is required for cos storage when endpoint is not set")
+		}
+		if c.Bucket == "" {
+			return errors.ErrInvalidServerOption.GenWithStack("metering: bucket is required for cos storage")
+		}
 	case storage.ProviderTypeAzure:
-		if strings.TrimSpace(c.Bucket) == "" {
+		if c.Bucket == "" {
 			return errors.ErrInvalidServerOption.GenWithStack("metering: bucket is required for azure storage")
 		}
-		if c.Azure == nil || strings.TrimSpace(c.Azure.AccountName) == "" {
-			return errors.ErrInvalidServerOption.GenWithStack("metering: azure account-name is required for azure storage")
-		}
 	case storage.ProviderTypeLocalFS:
-		if c.LocalFS == nil || strings.TrimSpace(c.LocalFS.BasePath) == "" {
+		if c.LocalFS == nil || c.LocalFS.BasePath == "" {
 			return errors.ErrInvalidServerOption.GenWithStack("metering: localfs base-path is required for localfs storage")
 		}
 	default:

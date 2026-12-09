@@ -138,9 +138,8 @@ func TestDispatcherTrafficMeteringAndColumnSelectors(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var selectorFn func(*common.TableInfo) commonEvent.Selector
 			if tc.selectors != nil {
-				selectors := tc.selectors
 				selectorFn = func(info *common.TableInfo) commonEvent.Selector {
-					return selectors.GetForTableInfo(info)
+					return tc.selectors.GetForTableInfo(info)
 				}
 			}
 			var counter atomic.Uint64

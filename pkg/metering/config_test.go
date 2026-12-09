@@ -33,16 +33,16 @@ func TestValidateConfig(t *testing.T) {
 		{"valid s3", config.NewMeteringConfig().WithS3("us-west-2", "bucket").WithEndpoint("https://s3.us-west-2.amazonaws.com").WithSharedPoolID("pool1"), true},
 		{"valid oss", config.NewMeteringConfig().WithOSS("oss-cn-beijing", "bucket"), true},
 		{"valid cos", config.NewMeteringConfig().WithCOS("ap-beijing", "bucket-123"), true},
+		{"cos with endpoint without region", (&config.MeteringConfig{Type: storage.ProviderTypeCOS, Bucket: "bucket-123", Endpoint: "cos.ap-beijing.myqcloud.com"}), true},
+		{"cos missing region and endpoint", &config.MeteringConfig{Type: storage.ProviderTypeCOS, Bucket: "bucket-123"}, false},
 		{"unsupported gcs", &config.MeteringConfig{Type: storage.ProviderTypeGCS, Bucket: "bucket"}, false},
 		{"valid azure", config.NewMeteringConfig().WithAzure("acct", "container").WithEndpoint("https://acct.blob.core.windows.net"), true},
+		{"azure missing bucket", &config.MeteringConfig{Type: storage.ProviderTypeAzure}, false},
 		{"valid localfs", config.NewMeteringConfig().WithLocalFS("/tmp/metering"), true},
 		{"unsupported type", &config.MeteringConfig{Type: "unknown"}, false},
 		{"s3 missing bucket", &config.MeteringConfig{Type: storage.ProviderTypeS3, Region: "us-west-2"}, false},
 		{"s3 missing region", &config.MeteringConfig{Type: storage.ProviderTypeS3, Bucket: "bucket"}, false},
-		{"s3 invalid endpoint", &config.MeteringConfig{Type: storage.ProviderTypeS3, Bucket: "bucket", Region: "us-west-2", Endpoint: "s3.amazonaws.com"}, false},
-		{"azure missing account name", &config.MeteringConfig{Type: storage.ProviderTypeAzure, Bucket: "container"}, false},
 		{"localfs missing base path", &config.MeteringConfig{Type: storage.ProviderTypeLocalFS}, false},
-		{"pool traversal", config.NewMeteringConfig().WithS3("us-west-2", "bucket").WithSharedPoolID("../pool"), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			err := ValidateConfig(tc.cfg)
