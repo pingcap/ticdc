@@ -164,13 +164,14 @@ func ResolveDDLDispatchRule(protocol Protocol, configured *DDLDispatchRule) DDLD
 	case DDLDispatchRulePartitionZero:
 		return DDLDispatchRulePartitionZero
 	default:
-		switch protocol {
-		case ProtocolCanal, ProtocolCanalJSON:
-			return DDLDispatchRulePartitionZero
-		default:
-			return DDLDispatchRulePartitionAll
-		}
 	}
+
+	switch protocol {
+	case ProtocolCanal, ProtocolCanalJSON:
+		return DDLDispatchRulePartitionZero
+	default:
+	}
+	return DDLDispatchRulePartitionAll
 }
 
 // SinkConfig represents sink config for a changefeed
@@ -179,8 +180,8 @@ type SinkConfig struct {
 	// Protocol is NOT available when the downstream is DB.
 	Protocol *string `toml:"protocol" json:"protocol,omitempty"`
 	// DDLDispatchRule controls how DDL events are dispatched for Kafka sinks.
-	// It is only supported for canal and canal-json protocols. When unset or
-	// empty, the protocol-specific default is used.
+	// It is only supported for canal and canal-json protocols. When unset, the
+	// protocol-specific default is used.
 	DDLDispatchRule *DDLDispatchRule `toml:"ddl-dispatch-rule" json:"ddl-dispatch-rule,omitempty"`
 
 	DispatchRules []*DispatchRule `toml:"dispatchers" json:"dispatchers,omitempty"`
@@ -995,32 +996,30 @@ func (s *SinkConfig) validateTableRoute() error {
 
 // validateDDLDispatchRule validates the DDL dispatch rule against the sink scheme and protocol.
 func (s *SinkConfig) validateDDLDispatchRule(sinkURI *url.URL) error {
-	if s.DDLDispatchRule != nil && *s.DDLDispatchRule == "" {
-		s.DDLDispatchRule = nil
-	}
 	if s.DDLDispatchRule == nil {
 		return nil
 	}
-
-	rule := *s.DDLDispatchRule
-	if rule != DDLDispatchRulePartitionZero && rule != DDLDispatchRulePartitionAll {
-		return errors.ErrSinkInvalidConfig.GenWithStack(
+	switch *s.DDLDispatchRule {
+	case DDLDispatchRulePartitionZero, DDLDispatchRulePartitionAll:
+	default:
+		return errors.ErrSinkInvalidConfig.FastGen(
 			"invalid %s %q, expected %q or %q",
-			DDLDispatchRuleKey, rule, DDLDispatchRulePartitionZero, DDLDispatchRulePartitionAll)
+			DDLDispatchRuleKey, *s.DDLDispatchRule, DDLDispatchRulePartitionZero, DDLDispatchRulePartitionAll)
 	}
 
-	if sinkURI == nil || (sinkURI.Scheme != KafkaScheme && sinkURI.Scheme != KafkaSSLScheme) {
-		return errors.ErrSinkInvalidConfig.GenWithStack(
-			"%s is only supported for Kafka sink", DDLDispatchRuleKey)
+	if sinkURI == nil || !IsKafkaScheme(sinkURI.Scheme) {
+		return errors.ErrSinkInvalidConfig.FastGen("%s is only supported for Kafka sink", DDLDispatchRuleKey)
 	}
 
 	protocol, _ := ParseSinkProtocolFromString(util.GetOrZero(s.Protocol))
-	if protocol != ProtocolCanal && protocol != ProtocolCanalJSON {
-		return errors.ErrSinkInvalidConfig.GenWithStack(
+	switch protocol {
+	case ProtocolCanal, ProtocolCanalJSON:
+		return nil
+	default:
+		return errors.ErrSinkInvalidConfig.FastGen(
 			"%s is only supported for canal and canal-json, got %q",
 			DDLDispatchRuleKey, util.GetOrZero(s.Protocol))
 	}
-	return nil
 }
 
 // validateAndAdjustSinkURI validate and adjust `Protocol` and `TxnAtomicity` by sinkURI.
@@ -1132,11 +1131,11 @@ func (s *SinkConfig) applyParameterBySinkURI(sinkURI *url.URL) error {
 		s.Protocol = util.AddressOf(protocolFromURI)
 	}
 
-	ddlDispatchRuleFromURI := DDLDispatchRule(params.Get(DDLDispatchRuleKey))
 	if params.Has(DDLDispatchRuleKey) {
-		if s.DDLDispatchRule != nil && util.GetOrZero(s.DDLDispatchRule) != ddlDispatchRuleFromURI {
+		ddlDispatchRuleFromURI := DDLDispatchRule(params.Get(DDLDispatchRuleKey))
+		if s.DDLDispatchRule != nil && *s.DDLDispatchRule != ddlDispatchRuleFromURI {
 			cfgInSinkURI[DDLDispatchRuleKey] = string(ddlDispatchRuleFromURI)
-			cfgInFile[DDLDispatchRuleKey] = string(util.GetOrZero(s.DDLDispatchRule))
+			cfgInFile[DDLDispatchRuleKey] = string(*s.DDLDispatchRule)
 		}
 		s.DDLDispatchRule = new(ddlDispatchRuleFromURI)
 	}

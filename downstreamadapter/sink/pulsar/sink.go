@@ -57,8 +57,8 @@ type sink struct {
 	comp       component
 	statistics *statistics.Statistics
 
-	protocol      config.Protocol
-	partitionRule config.DDLDispatchRule
+	protocol     config.Protocol
+	broadcastDDL bool
 
 	// isNormal indicate whether the sink is in the normal state.
 	isNormal *atomic.Bool
@@ -173,12 +173,12 @@ func newWithComponent(
 		eventChan:        chann.NewUnlimitedChannelDefault[*commonEvent.DMLEvent](),
 		rowChan:          chann.NewUnlimitedChannelDefault[*commonEvent.MQRowEvent](),
 
-		protocol:      protocol,
-		partitionRule: config.ResolveDDLDispatchRule(protocol, nil),
-		comp:          comp,
-		statistics:    stats,
-		isNormal:      atomic.NewBool(true),
-		ctx:           ctx,
+		protocol:     protocol,
+		broadcastDDL: config.ResolveDDLDispatchRule(protocol, nil) == config.DDLDispatchRulePartitionAll,
+		comp:         comp,
+		statistics:   stats,
+		isNormal:     atomic.NewBool(true),
+		ctx:          ctx,
 	}, nil
 }
 
@@ -262,7 +262,7 @@ func (s *sink) sendDDLEvent(event *commonEvent.DDLEvent) error {
 			return err
 		}
 		err = s.statistics.RecordDDLExecution(e.GetDDLType().String(), func() error {
-			if s.partitionRule == config.DDLDispatchRulePartitionAll {
+			if s.broadcastDDL {
 				return s.ddlProducer.syncBroadcastMessage(s.ctx, topic, message, common.MessageTypeDDL)
 			}
 			return s.ddlProducer.syncSendMessage(s.ctx, topic, message, common.MessageTypeDDL)

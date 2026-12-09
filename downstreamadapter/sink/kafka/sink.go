@@ -57,8 +57,8 @@ type sink struct {
 	comp       components
 	statistics *statistics.Statistics
 
-	protocol      config.Protocol
-	partitionRule config.DDLDispatchRule
+	protocol     config.Protocol
+	broadcastDDL bool
 
 	checkpointChan   chan uint64
 	tableSchemaStore *commonEvent.TableSchemaStore
@@ -160,8 +160,8 @@ func New(
 		stats.Close()
 		return nil, err
 	}
-	partitionRule := config.ResolveDDLDispatchRule(protocol, sinkConfig.DDLDispatchRule)
-	return newWithComponents(ctx, changefeedID, stats, protocol, partitionRule, comp)
+	broadcastDDL := config.ResolveDDLDispatchRule(protocol, sinkConfig.DDLDispatchRule) == config.DDLDispatchRulePartitionAll
+	return newWithComponents(ctx, changefeedID, stats, protocol, broadcastDDL, comp)
 }
 
 func newWithComponents(
@@ -169,7 +169,7 @@ func newWithComponents(
 	changefeedID common.ChangeFeedID,
 	stats *statistics.Statistics,
 	protocol config.Protocol,
-	partitionRule config.DDLDispatchRule,
+	broadcastDDL bool,
 	comp components,
 ) (*sink, error) {
 	var (
@@ -206,10 +206,10 @@ func newWithComponents(
 		ddlProducer:      syncProducer,
 		metricsCollector: comp.factory.MetricsCollector(comp.adminClient),
 
-		partitionRule: partitionRule,
-		protocol:      protocol,
-		comp:          comp,
-		statistics:    stats,
+		broadcastDDL: broadcastDDL,
+		protocol:     protocol,
+		comp:         comp,
+		statistics:   stats,
 
 		checkpointChan: make(chan uint64, 16),
 		eventChan:      chann.NewUnlimitedChannelDefault[*commonEvent.DMLEvent](),
@@ -494,7 +494,7 @@ func (s *sink) sendDDLEvent(event *commonEvent.DDLEvent) error {
 			return err
 		}
 		err = s.statistics.RecordDDLExecution(e.GetDDLType().String(), func() error {
-			if s.partitionRule == config.DDLDispatchRulePartitionAll {
+			if s.broadcastDDL {
 				return s.ddlProducer.SendMessages(s.ctx, topic, partitionNum, message)
 			}
 			return s.ddlProducer.SendMessage(s.ctx, topic, 0, message)
@@ -505,7 +505,6 @@ func (s *sink) sendDDLEvent(event *commonEvent.DDLEvent) error {
 		log.Info("kafka ddl event sent",
 			zap.String("keyspace", s.changefeedID.Keyspace()), zap.String("changefeed", s.changefeedID.Name()),
 			zap.Uint64("startTs", e.GetStartTs()), zap.Uint64("commitTs", e.GetCommitTs()),
-			zap.String("partitionRule", string(s.partitionRule)), zap.Int32("partitionNum", partitionNum),
 			zap.String("query", e.GetDDLQuery()))
 	}
 	return nil

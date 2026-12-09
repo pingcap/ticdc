@@ -58,9 +58,9 @@ func newPulsarSinkForTest(t *testing.T) (*sink, error) {
 		eventChan:        chann.NewUnlimitedChannelDefault[*commonEvent.DMLEvent](),
 		rowChan:          chann.NewUnlimitedChannelDefault[*commonEvent.MQRowEvent](),
 
-		protocol:      protocol,
-		partitionRule: config.ResolveDDLDispatchRule(protocol, nil),
-		comp:          comp,
+		protocol:     protocol,
+		broadcastDDL: config.ResolveDDLDispatchRule(protocol, nil) == config.DDLDispatchRulePartitionAll,
+		comp:         comp,
 
 		isNormal:   atomic.NewBool(true),
 		statistics: stats,

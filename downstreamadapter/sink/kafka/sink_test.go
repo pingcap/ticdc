@@ -298,7 +298,7 @@ func TestKafkaSinkConstructionAndCleanup(t *testing.T) {
 			changefeedID,
 			statistics.New(changefeedID, common.DefaultKeyspaceID),
 			config.ProtocolOpen,
-			config.DDLDispatchRulePartitionAll,
+			true,
 			components{factory: factory, adminClient: adminClient, topicManager: topicManager},
 		)
 
@@ -329,7 +329,7 @@ func TestKafkaSinkConstructionAndCleanup(t *testing.T) {
 			changefeedID,
 			statistics.New(changefeedID, common.DefaultKeyspaceID),
 			config.ProtocolOpen,
-			config.DDLDispatchRulePartitionAll,
+			true,
 			components{factory: factory, adminClient: adminClient, topicManager: topicManager},
 		)
 
@@ -363,7 +363,7 @@ func TestKafkaSinkConstructionAndCleanup(t *testing.T) {
 			changefeedID,
 			statistics.New(changefeedID, common.DefaultKeyspaceID),
 			config.ProtocolOpen,
-			config.DDLDispatchRulePartitionAll,
+			true,
 			components{factory: factory, adminClient: adminClient, topicManager: topicManager},
 		)
 
@@ -690,8 +690,8 @@ func newKafkaSinkForTest(
 	factory.EXPECT().MetricsCollector(nil).Return(noopMetricsCollector{})
 	factory.EXPECT().Close().AnyTimes()
 
-	partitionRule := config.ResolveDDLDispatchRule(protocol, sinkConfig.DDLDispatchRule)
-	kafkaSink, err := newWithComponents(ctx, changefeedID, statistics.New(changefeedID, common.DefaultKeyspaceID), protocol, partitionRule, components{
+	broadcastDDL := config.ResolveDDLDispatchRule(protocol, sinkConfig.DDLDispatchRule) == config.DDLDispatchRulePartitionAll
+	kafkaSink, err := newWithComponents(ctx, changefeedID, statistics.New(changefeedID, common.DefaultKeyspaceID), protocol, broadcastDDL, components{
 		encoderGroup:   encoderGroup,
 		encoder:        encoder,
 		columnSelector: columnSelector,

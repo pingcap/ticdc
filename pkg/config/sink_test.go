@@ -459,23 +459,21 @@ func TestApplyDDLDispatchRule(t *testing.T) {
 	require.ErrorContains(t, err, "incompatible configuration in sink uri")
 	require.Equal(t, new(DDLDispatchRulePartitionAll), conflict.DDLDispatchRule)
 
-	var resetCfg SinkConfig
-	_, err = toml.Decode("ddl-dispatch-rule = \"\"", &resetCfg)
+	var emptyCfg SinkConfig
+	_, err = toml.Decode("ddl-dispatch-rule = \"\"", &emptyCfg)
 	require.NoError(t, err)
-	require.Equal(t, new(DDLDispatchRule("")), resetCfg.DDLDispatchRule)
+	require.Equal(t, new(DDLDispatchRule("")), emptyCfg.DDLDispatchRule)
 	canalURI, err := url.Parse("kafka://127.0.0.1:9092?protocol=canal-json")
 	require.NoError(t, err)
-	require.NoError(t, resetCfg.validateAndAdjust(canalURI))
-	require.Nil(t, resetCfg.DDLDispatchRule)
+	require.ErrorContains(t, emptyCfg.validateAndAdjust(canalURI), "invalid ddl-dispatch-rule")
 
-	resetCfg = SinkConfig{
+	emptyCfg = SinkConfig{
 		Protocol:        new("canal-json"),
 		DDLDispatchRule: new(DDLDispatchRulePartitionAll),
 	}
 	emptyURI, err := url.Parse("kafka://127.0.0.1:9092?protocol=canal-json&ddl-dispatch-rule=")
 	require.NoError(t, err)
-	require.NoError(t, resetCfg.validateAndAdjust(emptyURI))
-	require.Nil(t, resetCfg.DDLDispatchRule)
+	require.ErrorContains(t, emptyCfg.validateAndAdjust(emptyURI), "invalid ddl-dispatch-rule")
 }
 
 func TestResolveDDLDispatchRule(t *testing.T) {
