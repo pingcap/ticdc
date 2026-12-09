@@ -19,16 +19,85 @@ import (
 
 	"github.com/BurntSushi/toml"
 	"github.com/pingcap/ticdc/pkg/config"
+	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/util"
 	"github.com/stretchr/testify/require"
 )
 
-<<<<<<< HEAD
 func TestDebeziumAvroSchemaRegistryConfig(t *testing.T) {
 	t.Parallel()
 
 	cfg := NewConfig(config.ProtocolDebeziumAvro)
-=======
+	cfg.AvroConfluentSchemaRegistry = "http://127.0.0.1:8081"
+	require.NoError(t, cfg.Validate())
+
+	cfg = NewConfig(config.ProtocolDebeziumAvro)
+	cfg.AvroGlueSchemaRegistry = &config.GlueSchemaRegistryConfig{
+		RegistryName: "test-registry",
+		Region:       "us-east-1",
+	}
+	require.NoError(t, cfg.Validate())
+
+	cfg = NewConfig(config.ProtocolDebeziumAvro)
+	require.ErrorContains(
+		t,
+		cfg.Validate(),
+		`Debezium Avro protocol requires parameter "schema-registry" or "glue-schema-registry"`,
+	)
+
+	cfg = NewConfig(config.ProtocolDebeziumAvro)
+	cfg.AvroGlueSchemaRegistry = &config.GlueSchemaRegistryConfig{}
+	cfg.AvroConfluentSchemaRegistry = "http://127.0.0.1:8081"
+	require.ErrorContains(
+		t,
+		cfg.Validate(),
+		`Debezium Avro protocol requires only one of "schema-registry" or "glue-schema-registry"`,
+	)
+
+	cfg = NewConfig(config.ProtocolDebezium)
+	cfg.AvroConfluentSchemaRegistry = "http://127.0.0.1:8081"
+	require.ErrorContains(t, cfg.Validate(), `Debezium protocol does not support schema registry`)
+}
+
+func TestDebeziumAvroGlueSchemaRegistryConfig(t *testing.T) {
+	t.Parallel()
+
+	cfg := NewConfig(config.ProtocolDebeziumAvro)
+	sinkURI, err := url.Parse("kafka://127.0.0.1:9092/topic?protocol=debezium-avro")
+	require.NoError(t, err)
+
+	glueSchemaRegistryConfig := &config.GlueSchemaRegistryConfig{
+		RegistryName: "test-registry",
+		Region:       "us-east-1",
+	}
+	sinkConfig := config.GetDefaultReplicaConfig().Sink
+	sinkConfig.KafkaConfig = &config.KafkaConfig{
+		GlueSchemaRegistryConfig: glueSchemaRegistryConfig,
+	}
+
+	err = cfg.Apply(sinkURI, sinkConfig)
+	require.NoError(t, err)
+	require.Same(t, glueSchemaRegistryConfig, cfg.AvroGlueSchemaRegistry)
+	require.Empty(t, cfg.AvroConfluentSchemaRegistry)
+	require.NoError(t, cfg.Validate())
+}
+
+func TestDebeziumAvroWatermarkConfig(t *testing.T) {
+	t.Parallel()
+
+	cfg := NewConfig(config.ProtocolDebeziumAvro)
+	sinkURI, err := url.Parse("kafka://127.0.0.1:9092/topic?protocol=debezium-avro&enable-tidb-extension=true&avro-enable-watermark=true")
+	require.NoError(t, err)
+
+	sinkConfig := config.GetDefaultReplicaConfig().Sink
+	sinkConfig.SchemaRegistry = util.AddressOf("http://127.0.0.1:8081")
+	err = cfg.Apply(sinkURI, sinkConfig)
+	require.NoError(t, err)
+	require.True(t, cfg.EnableTiDBExtension)
+	require.True(t, cfg.AvroEnableWatermark)
+	require.Equal(t, "http://127.0.0.1:8081", cfg.AvroConfluentSchemaRegistry)
+}
+
 func TestAvroIncludeBeforeValueConfig(t *testing.T) {
 	cfg := NewConfig(config.ProtocolAvro)
 	require.False(t, cfg.AvroIncludeBeforeValue)
@@ -40,7 +109,6 @@ func TestAvroIncludeBeforeValueConfig(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, cfg.EnableTiDBExtension)
 	require.True(t, cfg.AvroIncludeBeforeValue)
->>>>>>> 95ab232c2 (sink: add before field for avro protocol (#5154))
 	cfg.AvroConfluentSchemaRegistry = "http://127.0.0.1:8081"
 	require.NoError(t, cfg.Validate())
 }

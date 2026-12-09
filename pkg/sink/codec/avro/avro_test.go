@@ -18,7 +18,6 @@ import (
 	"testing"
 
 	"github.com/linkedin/goavro/v2"
-	"github.com/pingcap/ticdc/downstreamadapter/sink/columnselector"
 	commonType "github.com/pingcap/ticdc/pkg/common"
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/config"
@@ -27,14 +26,13 @@ import (
 	"github.com/pingcap/ticdc/pkg/sink/codec/schemamanager"
 	"github.com/pingcap/ticdc/pkg/uuid"
 	timodel "github.com/pingcap/tidb/pkg/meta/model"
-	"github.com/pingcap/tidb/pkg/parser/ast"
+	parser_model "github.com/pingcap/tidb/pkg/parser/model"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	parserTypes "github.com/pingcap/tidb/pkg/parser/types"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/stretchr/testify/require"
 )
 
-<<<<<<< HEAD
 func lookupCodecForTest(
 	t *testing.T,
 	ctx context.Context,
@@ -81,24 +79,6 @@ func TestAvroSchemaCacheIncludesRoutedTableName(t *testing.T) {
 		t, ctx, encoder.schemaM, topic, schemamanager.NewConfluentSchemaID(secondSchemaID))
 	require.Contains(t, secondCodec.Schema(), `"name":"cross_move_target_routed"`)
 	require.Contains(t, secondCodec.Schema(), `"namespace":"default.target_extra_db"`)
-=======
-func newAvroRowEventForTest(
-	tableInfo *commonType.TableInfo,
-	commitTs uint64,
-	preRow chunk.Row,
-	row chunk.Row,
-) *commonEvent.RowEvent {
-	return &commonEvent.RowEvent{
-		PhysicalTableID: tableInfo.TableName.TableID,
-		StartTs:         commitTs,
-		CommitTs:        commitTs,
-		TableInfo:       tableInfo,
-		Event: commonEvent.RowChange{
-			PreRow: preRow,
-			Row:    row,
-		},
-		ColumnSelector: columnselector.NewDefaultColumnSelector(),
-	}
 }
 
 func newAvroTableInfoForTest() *commonType.TableInfo {
@@ -108,26 +88,25 @@ func newAvroTableInfoForTest() *commonType.TableInfo {
 
 	return commonType.WrapTableInfo("test", &timodel.TableInfo{
 		ID:       20,
-		Name:     ast.NewCIStr("person"),
+		Name:     parser_model.NewCIStr("person"),
 		UpdateTS: 100,
 		Columns: []*timodel.ColumnInfo{
 			{
 				ID:        1,
-				Name:      ast.NewCIStr("id"),
+				Name:      parser_model.NewCIStr("id"),
 				FieldType: *idFieldType,
 				State:     timodel.StatePublic,
 				Offset:    0,
 			},
 			{
 				ID:        2,
-				Name:      ast.NewCIStr("age"),
+				Name:      parser_model.NewCIStr("age"),
 				FieldType: *ageFieldType,
 				State:     timodel.StatePublic,
 				Offset:    1,
 			},
 		},
 	})
->>>>>>> 95ab232c2 (sink: add before field for avro protocol (#5154))
 }
 
 func TestAvroEncode4EnableChecksum(t *testing.T) {
@@ -206,8 +185,7 @@ func TestAvroEncodeDeleteChecksum(t *testing.T) {
 	cid, data, err := extractConfluentSchemaIDAndBinaryData(bin)
 	require.NoError(t, err)
 
-	avroValueCodec, err := encoder.schemaM.Lookup(ctx, topic, schemaID{confluentSchemaID: cid})
-	require.NoError(t, err)
+	avroValueCodec := lookupCodecForTest(t, ctx, encoder.schemaM, topic, schemamanager.NewConfluentSchemaID(cid))
 
 	res, _, err := avroValueCodec.NativeFromBinary(data)
 	require.NoError(t, err)
@@ -329,8 +307,7 @@ func TestAvroEncodeIncludeBeforeValue(t *testing.T) {
 			cid, data, err := extractConfluentSchemaIDAndBinaryData(bin)
 			require.NoError(t, err)
 
-			avroValueCodec, err := encoder.schemaM.Lookup(ctx, topic, schemaID{confluentSchemaID: cid})
-			require.NoError(t, err)
+			avroValueCodec := lookupCodecForTest(t, ctx, encoder.schemaM, topic, schemamanager.NewConfluentSchemaID(cid))
 
 			res, _, err := avroValueCodec.NativeFromBinary(data)
 			require.NoError(t, err)
@@ -408,8 +385,7 @@ func TestAvroEncodeIncludeBeforeValueWithoutTiDBExtension(t *testing.T) {
 
 			cid, data, err := extractConfluentSchemaIDAndBinaryData(bin)
 			require.NoError(t, err)
-			avroValueCodec, err := encoder.schemaM.Lookup(ctx, "default", schemaID{confluentSchemaID: cid})
-			require.NoError(t, err)
+			avroValueCodec := lookupCodecForTest(t, ctx, encoder.schemaM, "default", schemamanager.NewConfluentSchemaID(cid))
 			res, _, err := avroValueCodec.NativeFromBinary(data)
 			require.NoError(t, err)
 
