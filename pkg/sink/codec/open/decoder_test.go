@@ -106,10 +106,14 @@ func TestDeleteReusesCompleteTableInfo(t *testing.T) {
 	d := &decoder{cache: common.NewTableInfoProvider()}
 	key := &messageKey{Schema: "test", Table: "t", Ts: 100}
 	handle := map[string]column{"id": {Type: mysql.TypeLong, Flag: primaryKeyFlag, Value: json.Number("1")}}
-	// A cold key-only delete does not seed the full-table cache.
+	// Neither a cold key-only delete nor a handle-key-only snapshot seeds the full-table cache.
 	cold := d.queryTableInfo(key, &messageRow{Delete: handle})
 	require.Len(t, cold.GetColumns(), 1)
 	_, cached := d.cache.ReadAt(key.Schema, key.Table, key.Ts)
+	require.Nil(t, cached)
+	ohk := d.queryTableInfo(&messageKey{Schema: "test", Table: "t", Ts: 100, OnlyHandleKey: true}, &messageRow{Update: handle})
+	require.Len(t, ohk.GetColumns(), 1)
+	_, cached = d.cache.ReadAt(key.Schema, key.Table, key.Ts)
 	require.Nil(t, cached)
 	cols := map[string]column{
 		"id": handle["id"],

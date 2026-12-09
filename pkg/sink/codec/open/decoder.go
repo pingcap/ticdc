@@ -293,7 +293,7 @@ func (b *decoder) snapshotColumns(ctx context.Context, key *messageKey, ts uint6
 	if info == nil {
 		holder := common.MustSnapshotQuery(ctx, b.upstreamTiDB, ts, schema, table, conditions)
 		columns = buildColumns(holder, columns)
-		info = b.queryTableInfo(key, &messageRow{Update: columns})
+		info = b.newTableInfo(key, &messageRow{Update: columns})
 		if !slices.ContainsFunc(info.GetColumns(), isEnumOrSet) {
 			return columns
 		}
@@ -339,7 +339,6 @@ func (b *decoder) assembleHandleKeyOnlyDMLEvent(ctx context.Context, key *messag
 	} else {
 		log.Panic("unknown event type")
 	}
-	key.OnlyHandleKey = false
 	return b.assembleDMLEvent(key, row)
 }
 
@@ -411,9 +410,9 @@ func (b *decoder) queryTableInfo(key *messageKey, value *messageRow) *commonType
 		return info
 	}
 	info = b.newTableInfo(key, value)
-	// A delete can contain only handle columns. Use a complete row to seed
-	// the cache; a cold delete must not define the layout of later inserts.
-	if value.Update == nil {
+	// Neither a cold delete nor a handle-key-only snapshot carries the full
+	// wire protocol column layout, so do not seed the shared cache with either.
+	if value.Update == nil || key.OnlyHandleKey {
 		return info
 	}
 	b.cache.WriteWithMeta(key.Schema, key.Table, version, info, buildColMap(info))
