@@ -89,7 +89,6 @@ func NewMaintainerManager(
 		node:        newManagerNodeState(nodeLiveness),
 		maintainers: newManagerMaintainerSet(conf, nodeInfo, heartbeatCh),
 		writeGate:   writeGate,
-		nodeLoads:   replica.NewNodeLoadTracker(),
 		verifyCoordinator: func(ctx context.Context, id node.ID, version int64) error {
 			nodeManager, ok := appcontext.TryGetService[*watcher.NodeManager](watcher.NodeManagerName)
 			if !ok || nodeManager == nil {
@@ -106,6 +105,11 @@ func NewMaintainerManager(
 		},
 	}
 	m.nodeStats, _ = appcontext.TryGetService[*resource.NodeStats](appcontext.NodeResourceStats)
+	// A nil tracker retains count balancing while node reports remain available
+	// to captures that have enabled traffic scheduling.
+	if config.GetGlobalServerConfig().Debug.EnableTrafficScheduling {
+		m.nodeLoads = replica.NewNodeLoadTracker()
+	}
 	m.maintainers.nodeLoads = m.nodeLoads
 
 	mc.RegisterHandler(messaging.MaintainerManagerTopic, m.recvMessages)

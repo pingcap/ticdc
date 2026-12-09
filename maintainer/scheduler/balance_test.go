@@ -296,12 +296,14 @@ func TestBalanceSchedulerBalancesWholeTableTraffic(t *testing.T) {
 func TestBalanceSchedulerRequiresReliableNodeLoad(t *testing.T) {
 	// Tracker expiry is covered at the exact time boundary by TestNodeLoadTracker.
 	for _, tc := range []struct {
-		name   string
-		status heartbeatpb.NodeLoadStatus
-		moves  bool
+		name      string
+		status    heartbeatpb.NodeLoadStatus
+		moves     bool
+		noTracker bool
 	}{
-		{"incomplete", heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE, false},
-		{"legacy count balance", heartbeatpb.NodeLoadStatus_LOAD_UNSUPPORTED, true},
+		{name: "incomplete", status: heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE},
+		{name: "legacy count balance", status: heartbeatpb.NodeLoadStatus_LOAD_UNSUPPORTED, moves: true},
+		{name: "traffic scheduling disabled", moves: true, noTracker: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfID, nm, oc, sc, ds, self := newDrainSchedulerTestHarness(t)
@@ -310,9 +312,11 @@ func TestBalanceSchedulerRequiresReliableNodeLoad(t *testing.T) {
 			for i := 1; i <= 6; i++ {
 				addReplicatingSpan(t, cfID, sc, int64(i), self)
 			}
-			tracker := replica.NewNodeLoadTracker()
-			tracker.Replace([]*heartbeatpb.NodeLoad{{NodeId: self.String(), BytesPerSecond: 300}, {NodeId: "dest"}}, tc.status)
-			sc.SetNodeLoadTracker(tracker)
+			if !tc.noTracker {
+				tracker := replica.NewNodeLoadTracker()
+				tracker.Replace([]*heartbeatpb.NodeLoad{{NodeId: self.String(), BytesPerSecond: 300}, {NodeId: "dest"}}, tc.status)
+				sc.SetNodeLoadTracker(tracker)
+			}
 			s := NewBalanceScheduler(cfID, nil, oc, sc, time.Second, common.DefaultMode, ds, 2, nil)
 			s.Execute()
 			require.Equal(t, tc.moves, oc.OperatorSize() > 0)

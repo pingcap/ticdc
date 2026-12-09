@@ -306,6 +306,12 @@ func TestCoordinatorBootstrapRequiresElectionOwner(t *testing.T) {
 }
 
 func TestNodeHeartbeatResponseRenewsP2PWriteLease(t *testing.T) {
+	oldConfig := config.GetGlobalServerConfig()
+	cfg := oldConfig.Clone()
+	cfg.Debug.EnableTrafficScheduling = true
+	config.StoreGlobalServerConfig(cfg)
+	t.Cleanup(func() { config.StoreGlobalServerConfig(oldConfig) })
+
 	mc := messaging.NewMockMessageCenter()
 	appcontext.SetService(appcontext.MessageCenter, mc)
 	gate := writelease.NewGate()

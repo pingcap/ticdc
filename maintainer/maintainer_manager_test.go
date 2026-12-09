@@ -235,6 +235,29 @@ func cleanupMaintainerMetricsForTest(t *testing.T, cfID common.ChangeFeedID) {
 	t.Cleanup(cleanup)
 }
 
+func TestMaintainerManagerTrafficSchedulingSwitch(t *testing.T) {
+	oldConfig := config.GetGlobalServerConfig()
+	t.Cleanup(func() { config.StoreGlobalServerConfig(oldConfig) })
+	appcontext.SetService(appcontext.MessageCenter, messaging.NewMockMessageCenter())
+	for _, enabled := range []bool{false, true} {
+		cfg := config.GetDefaultServerConfig()
+		cfg.Debug.EnableTrafficScheduling = enabled
+		config.StoreGlobalServerConfig(cfg)
+		var nodeLiveness liveness.Liveness
+		m := NewMaintainerManager(&node.Info{ID: "test"}, cfg.Debug.Scheduler, &nodeLiveness)
+		t.Cleanup(m.maintainers.taskScheduler.Stop)
+		if enabled {
+			require.NotNil(t, m.nodeLoads)
+			require.Same(t, m.nodeLoads, m.maintainers.nodeLoads)
+		} else {
+			require.Nil(t, m.nodeLoads)
+			require.Nil(t, m.maintainers.nodeLoads)
+			_, _, status := m.nodeLoads.Snapshot(nil, time.Now())
+			require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_UNSUPPORTED, status)
+		}
+	}
+}
+
 func TestManagerMaintainerSet_AddMaintainerRejectsLiveNewerEpoch(t *testing.T) {
 	maintainers := newManagerMaintainerSetForAddTest(t)
 	maintainers.nodeLoads = replica.NewNodeLoadTracker()
