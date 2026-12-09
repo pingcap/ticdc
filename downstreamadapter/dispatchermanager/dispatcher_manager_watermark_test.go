@@ -24,6 +24,7 @@ import (
 	"github.com/pingcap/ticdc/heartbeatpb"
 	"github.com/pingcap/ticdc/pkg/common"
 	appcontext "github.com/pingcap/ticdc/pkg/common/context"
+	"github.com/pingcap/ticdc/pkg/metrics"
 	"github.com/stretchr/testify/require"
 )
 
@@ -37,7 +38,7 @@ func newWatermarkTestManager(t *testing.T, mode int64) *DispatcherManager {
 		manager.redoQuota = manager.sinkQuota
 		manager.redoDispatcherMap = newDispatcherMap[*dispatcher.RedoDispatcher]()
 		manager.redoSchemaIDToDispatchers = dispatcher.NewSchemaIDToDispatchers()
-		manager.metricRedoEventDispatcherCount = eventDispatcherGauge.WithLabelValues("default", "test", "redoDispatcher")
+		manager.metricRedoEventDispatcherCount = metrics.EventDispatcherGauge.WithLabelValues("default", "test", "redoDispatcher")
 		manager.sink.(*mock.MockSink).EXPECT().BatchCount().Return(0).AnyTimes()
 		manager.sink.(*mock.MockSink).EXPECT().BatchBytes().Return(0).AnyTimes()
 	}

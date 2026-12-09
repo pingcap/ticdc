@@ -384,8 +384,8 @@ func TestDispatcherRegisteredBeforeReceivingEvents(t *testing.T) {
 		}{{"empty", 0}, {"cached", 500}} {
 			t.Run(common.StringMode(mode)+"/"+initial.name, func(t *testing.T) {
 				manager := newWatermarkTestManager(t, mode)
-				manager.metricCreateDispatcherDuration = createDispatcherDuration.WithLabelValues("default", "test", "eventDispatcher")
-				manager.metricRedoCreateDispatcherDuration = createDispatcherDuration.WithLabelValues("default", "test", "redoDispatcher")
+				manager.metricCreateDispatcherDuration = metrics.CreateDispatcherDuration.WithLabelValues("default", "test", "eventDispatcher")
+				manager.metricRedoCreateDispatcherDuration = metrics.CreateDispatcherDuration.WithLabelValues("default", "test", "redoDispatcher")
 				manager.latestWatermark = NewWatermark(initial.checkpoint)
 				manager.latestRedoWatermark = NewWatermark(initial.checkpoint)
 
