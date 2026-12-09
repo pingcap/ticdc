@@ -38,10 +38,13 @@ func TestCheckpointTsMessageHandlerDeadlock(t *testing.T) {
 		Name:     "test-changefeed",
 	}
 
-	checkpointTsMessage := NewCheckpointTsMessage("", &heartbeatpb.CheckpointTsMessage{
-		ChangefeedID: changefeedID,
-		CheckpointTs: 12345,
-	})
+	checkpointTsMessage := CheckpointTsMessage{
+		From: "",
+		CheckpointTsMessage: &heartbeatpb.CheckpointTsMessage{
+			ChangefeedID: changefeedID,
+			CheckpointTs: 12345,
+		},
+	}
 
 	handler := &CheckpointTsMessageHandler{}
 
@@ -286,7 +289,7 @@ func TestDispatcherManagerTryUpdateMaintainerEpoch(t *testing.T) {
 	require.Zero(t, compatDM.GetMaintainerEpoch())
 }
 
-func TestHeartBeatResponseAllowedByMaintainerEpoch(t *testing.T) {
+func TestMaintainerControlMessageAllowedByMaintainerEpoch(t *testing.T) {
 	t.Parallel()
 
 	changefeedID := common.NewChangeFeedIDWithName("test-changefeed", "test-namespace")
@@ -296,47 +299,23 @@ func TestHeartBeatResponseAllowedByMaintainerEpoch(t *testing.T) {
 	strictDM.meta.maintainerID = "current-maintainer"
 	strictDM.meta.maintainerEpoch = 2
 
-	require.False(t, isHeartBeatResponseAllowed(strictDM, NewHeartBeatResponse(
-		node.ID("old-maintainer"),
-		&heartbeatpb.HeartBeatResponse{
-			ChangefeedID:    changefeedID.ToPB(),
-			MaintainerEpoch: 1,
-			DispatcherStatuses: []*heartbeatpb.DispatcherStatus{
-				{
-					InfluencedDispatchers: &heartbeatpb.InfluencedDispatchers{
-						InfluenceType: heartbeatpb.InfluenceType_All,
-					},
-					Action: &heartbeatpb.DispatcherAction{Action: heartbeatpb.Action_Pass},
-				},
-			},
-		},
-	)))
-	require.False(t, isHeartBeatResponseAllowed(strictDM, NewHeartBeatResponse(
-		node.ID("current-maintainer"),
-		&heartbeatpb.HeartBeatResponse{
-			ChangefeedID:    changefeedID.ToPB(),
-			MaintainerEpoch: 0,
-		},
-	)))
-	require.True(t, isHeartBeatResponseAllowed(strictDM, NewHeartBeatResponse(
-		node.ID("current-maintainer"),
-		&heartbeatpb.HeartBeatResponse{
-			ChangefeedID:    changefeedID.ToPB(),
-			MaintainerEpoch: 2,
-		},
-	)))
+	require.False(t, isMaintainerControlMessageAllowed(
+		strictDM, changefeedID.ToPB(), node.ID("old-maintainer"), 1))
+	require.False(t, isMaintainerControlMessageAllowed(
+		strictDM, changefeedID.ToPB(), node.ID("current-maintainer"), 0))
+	require.False(t, isMaintainerControlMessageAllowed(
+		strictDM, changefeedID.ToPB(), node.ID("other-maintainer"), 2))
+	require.True(t, isMaintainerControlMessageAllowed(
+		strictDM, changefeedID.ToPB(), node.ID("current-maintainer"), 2))
 
 	compatDM := &DispatcherManager{
 		changefeedID: changefeedID,
 	}
 	compatDM.meta.maintainerID = "compat-maintainer"
-	require.True(t, isHeartBeatResponseAllowed(compatDM, NewHeartBeatResponse(
-		node.ID("compat-maintainer"),
-		&heartbeatpb.HeartBeatResponse{
-			ChangefeedID:    changefeedID.ToPB(),
-			MaintainerEpoch: 0,
-		},
-	)))
+	require.False(t, isMaintainerControlMessageAllowed(
+		compatDM, changefeedID.ToPB(), node.ID("other-maintainer"), 0))
+	require.True(t, isMaintainerControlMessageAllowed(
+		compatDM, changefeedID.ToPB(), node.ID("compat-maintainer"), 0))
 }
 
 func TestHeartBeatResponseHandlerDropsStaleMaintainerEpoch(t *testing.T) {
@@ -351,9 +330,9 @@ func TestHeartBeatResponseHandlerDropsStaleMaintainerEpoch(t *testing.T) {
 	dispatcherManager.meta.maintainerEpoch = 2
 
 	handler := &HeartBeatResponseHandler{}
-	staleResponse := NewHeartBeatResponse(
-		node.ID("old-maintainer"),
-		&heartbeatpb.HeartBeatResponse{
+	staleResponse := HeartBeatResponse{
+		From: node.ID("old-maintainer"),
+		HeartBeatResponse: &heartbeatpb.HeartBeatResponse{
 			ChangefeedID:    changefeedID.ToPB(),
 			MaintainerEpoch: 1,
 			DispatcherStatuses: []*heartbeatpb.DispatcherStatus{
@@ -365,49 +344,12 @@ func TestHeartBeatResponseHandlerDropsStaleMaintainerEpoch(t *testing.T) {
 					Action: &heartbeatpb.DispatcherAction{Action: heartbeatpb.Action_Pass},
 				},
 			},
-		})
+		},
+	}
 
 	require.NotPanics(t, func() {
 		require.False(t, handler.Handle(dispatcherManager, staleResponse))
 	})
-}
-
-func TestRedoControlMessagesAllowedByMaintainerEpoch(t *testing.T) {
-	t.Parallel()
-
-	changefeedID := common.NewChangeFeedIDWithName("test-changefeed", "test-namespace")
-	strictDM := &DispatcherManager{
-		changefeedID: changefeedID,
-	}
-	strictDM.meta.maintainerID = "current-maintainer"
-	strictDM.meta.maintainerEpoch = 2
-
-	newRedoMeta := func(from node.ID, epoch uint64) RedoMetaMessage {
-		return NewRedoMetaMessage(from, &heartbeatpb.RedoMetaMessage{
-			ChangefeedID:    changefeedID.ToPB(),
-			CheckpointTs:    100,
-			ResolvedTs:      200,
-			MaintainerEpoch: epoch,
-		})
-	}
-	newRedoResolved := func(from node.ID, epoch uint64) RedoResolvedTsForwardMessage {
-		return NewRedoResolvedTsForwardMessage(from, &heartbeatpb.RedoResolvedTsForwardMessage{
-			ChangefeedID:    changefeedID.ToPB(),
-			ResolvedTs:      200,
-			MaintainerEpoch: epoch,
-		})
-	}
-
-	require.False(t, isRedoMetaMessageAllowed(strictDM, newRedoMeta("old-maintainer", 1)))
-	require.True(t, isRedoMetaMessageAllowed(strictDM, newRedoMeta("current-maintainer", 2)))
-	require.False(t, isRedoResolvedTsForwardMessageAllowed(strictDM, newRedoResolved("old-maintainer", 1)))
-	require.True(t, isRedoResolvedTsForwardMessageAllowed(strictDM, newRedoResolved("current-maintainer", 2)))
-
-	compatDM := &DispatcherManager{
-		changefeedID: changefeedID,
-	}
-	compatDM.meta.maintainerID = "compat-maintainer"
-	require.True(t, isRedoMetaMessageAllowed(compatDM, newRedoMeta("compat-maintainer", 0)))
 }
 
 func TestRedoResolvedTsForwardMessageHandlerDropsStaleMaintainerEpoch(t *testing.T) {
@@ -424,11 +366,14 @@ func TestRedoResolvedTsForwardMessageHandlerDropsStaleMaintainerEpoch(t *testing
 
 	handler := &RedoResolvedTsForwardMessageHandler{}
 	newResolvedMessage := func(from node.ID, resolvedTs, epoch uint64) RedoResolvedTsForwardMessage {
-		return NewRedoResolvedTsForwardMessage(from, &heartbeatpb.RedoResolvedTsForwardMessage{
-			ChangefeedID:    changefeedID.ToPB(),
-			ResolvedTs:      resolvedTs,
-			MaintainerEpoch: epoch,
-		})
+		return RedoResolvedTsForwardMessage{
+			From: from,
+			RedoResolvedTsForwardMessage: &heartbeatpb.RedoResolvedTsForwardMessage{
+				ChangefeedID:    changefeedID.ToPB(),
+				ResolvedTs:      resolvedTs,
+				MaintainerEpoch: epoch,
+			},
+		}
 	}
 
 	require.False(t, handler.Handle(dispatcherManager, newResolvedMessage("old-maintainer", 100, 1)))
@@ -465,11 +410,14 @@ func TestCheckpointTsMessageHandlerMaintainerEpochFence(t *testing.T) {
 	handler := &CheckpointTsMessageHandler{}
 	changefeedID := common.NewChangeFeedIDWithName("test-changefeed", "test-namespace")
 	newMsg := func(from node.ID, checkpointTs, epoch uint64) CheckpointTsMessage {
-		return NewCheckpointTsMessage(from, &heartbeatpb.CheckpointTsMessage{
-			ChangefeedID:    changefeedID.ToPB(),
-			CheckpointTs:    checkpointTs,
-			MaintainerEpoch: epoch,
-		})
+		return CheckpointTsMessage{
+			From: from,
+			CheckpointTsMessage: &heartbeatpb.CheckpointTsMessage{
+				ChangefeedID:    changefeedID.ToPB(),
+				CheckpointTs:    checkpointTs,
+				MaintainerEpoch: epoch,
+			},
+		}
 	}
 
 	strictSink := mock.NewMockSink(ctrl)
@@ -537,4 +485,69 @@ func TestUnknownScheduleActionIgnored(t *testing.T) {
 	require.Equal(t, dynstream.DefaultEventType, handler.GetType(req))
 	require.False(t, handler.Handle(dm, req))
 	require.Equal(t, 0, dm.dispatcherMap.Len())
+}
+
+func TestHeartBeatCollectorRecvMessagesIgnoresMissingChangefeedID(t *testing.T) {
+	t.Parallel()
+
+	collector := &HeartBeatCollector{}
+	tests := []struct {
+		name    string
+		msgType messaging.IOType
+		payload messaging.IOTypeT
+	}{
+		{
+			name:    "heartbeat response",
+			msgType: messaging.TypeHeartBeatResponse,
+			payload: &heartbeatpb.HeartBeatResponse{},
+		},
+		{
+			name:    "schedule dispatcher request",
+			msgType: messaging.TypeScheduleDispatcherRequest,
+			payload: &heartbeatpb.ScheduleDispatcherRequest{},
+		},
+		{
+			name:    "schedule dispatcher request with unknown action",
+			msgType: messaging.TypeScheduleDispatcherRequest,
+			payload: &heartbeatpb.ScheduleDispatcherRequest{
+				ScheduleAction: heartbeatpb.ScheduleAction(99),
+			},
+		},
+		{
+			name:    "checkpoint ts message",
+			msgType: messaging.TypeCheckpointTsMessage,
+			payload: &heartbeatpb.CheckpointTsMessage{},
+		},
+		{
+			name:    "redo resolved ts forward message",
+			msgType: messaging.TypeRedoResolvedTsForwardMessage,
+			payload: &heartbeatpb.RedoResolvedTsForwardMessage{},
+		},
+		{
+			name:    "redo meta message",
+			msgType: messaging.TypeRedoMetaMessage,
+			payload: &heartbeatpb.RedoMetaMessage{},
+		},
+		{
+			name:    "merge dispatcher request",
+			msgType: messaging.TypeMergeDispatcherRequest,
+			payload: &heartbeatpb.MergeDispatcherRequest{},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			msg := messaging.NewSingleTargetMessage(
+				node.ID("target"),
+				messaging.HeartbeatCollectorTopic,
+				tt.payload,
+			)
+			msg.Type = tt.msgType
+			msg.From = node.ID("maintainer")
+
+			require.NotPanics(t, func() {
+				require.NoError(t, collector.RecvMessages(t.Context(), msg))
+			})
+		})
+	}
 }
