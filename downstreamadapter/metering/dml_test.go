@@ -165,10 +165,60 @@ func TestMeasureDMLEventV1FallbackOnUnknownType(t *testing.T) {
 	}
 
 	var counter atomic.Uint64
-	meter := NewDMLMeterWithSelector(nil, func(n uint64) {
+	meter := NewDMLMeterWithSelectors(nil, func(n uint64) {
 		counter.Add(n)
 	})
 	meter.AttachPostFlushCallbacks([]*commonEvent.DMLEvent{ev})
 	ev.PostFlush()
 	require.Equal(t, uint64(9), counter.Load())
+}
+
+func TestDMLMeterBatchOffsetAndZeroAlloc(t *testing.T) {
+	tableInfo := newTestTableInfo(false)
+	chk := chunk.NewChunkWithCapacity(tableInfo.GetFieldSlice(), 5)
+	// Row 0: Insert -> 4 + 2 + 3 = 9
+	chk.AppendInt64(0, 1)
+	chk.AppendString(1, "ab")
+	chk.AppendString(2, "xyz")
+	// Rows 1..2: Update (PreRow + Row) -> (4+1+1) + (4+4+1[null]) = 15
+	chk.AppendInt64(0, 1)
+	chk.AppendString(1, "a")
+	chk.AppendString(2, "k")
+	chk.AppendInt64(0, 1)
+	chk.AppendString(1, "abcd")
+	chk.AppendNull(2)
+	// Row 3: Delete -> 4 + 0 + 2 = 6
+	chk.AppendInt64(0, 2)
+	chk.AppendString(1, "")
+	chk.AppendString(2, "zz")
+
+	ev1 := &commonEvent.DMLEvent{
+		TableInfo: tableInfo,
+		Rows:      chk,
+		RowTypes:  []common.RowType{common.RowTypeInsert},
+		Length:    1,
+	}
+	ev2 := &commonEvent.DMLEvent{
+		TableInfo:           tableInfo,
+		Rows:                chk,
+		RowTypes:            []common.RowType{common.RowTypeUpdate, common.RowTypeUpdate, common.RowTypeDelete},
+		Length:              2,
+		PreviousTotalOffset: 1,
+	}
+
+	var counter atomic.Uint64
+	meter := NewDMLMeterWithSelectors(nil, func(n uint64) { counter.Add(n) })
+	events := []*commonEvent.DMLEvent{ev1, ev2}
+	// Warm the TableInfo plan cache, then assert AttachPostFlushCallbacks allocates 0 bytes.
+	meter.AttachPostFlushCallbacks(events)
+	allocs := testing.AllocsPerRun(10, func() {
+		ev1.ClearPostFlushFunc()
+		ev2.ClearPostFlushFunc()
+		meter.AttachPostFlushCallbacks(events)
+	})
+	require.Zero(t, allocs)
+
+	ev1.PostFlush()
+	ev2.PostFlush()
+	require.Equal(t, uint64(30), counter.Load())
 }

@@ -37,9 +37,7 @@ func (c *Counter) TotalBytes() uint64 {
 	return c.totalBytes.Load()
 }
 
-// MarkSent records that cumulative bytes up to totalBytes have been placed on a
-// heartbeat toward the maintainer.
-func (c *Counter) MarkSent(totalBytes uint64) {
+func (c *Counter) markSent(totalBytes uint64) {
 	for {
 		prev := c.lastSentBytes.Load()
 		if totalBytes <= prev {
@@ -65,5 +63,5 @@ func (c *Counter) AttachToHeartbeat(dmEpoch uint64, message *heartbeatpb.HeartBe
 	message.DmEpoch = dmEpoch
 	bytes := c.TotalBytes()
 	message.MeteringBytes = bytes
-	c.MarkSent(bytes)
+	c.markSent(bytes)
 }

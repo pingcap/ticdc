@@ -129,3 +129,63 @@ func TestMeasureDecimalV1(t *testing.T) {
 		})
 	}
 }
+
+func TestMeasureColumnV1MatchesRowMeasurement(t *testing.T) {
+	jsonValue, err := types.ParseBinaryJSONFromString(`{"a":1,"b":"xyz"}`)
+	require.NoError(t, err)
+	vector, err := types.ParseVectorFloat32("[1,2,3]")
+	require.NoError(t, err)
+	dec := new(types.MyDecimal)
+	require.NoError(t, dec.FromString([]byte("12345.6789")))
+
+	for _, tc := range []struct {
+		name string
+		tp   byte
+		vals []any
+	}{
+		{"tiny", mysql.TypeTiny, []any{int64(1), nil, int64(-5), int64(0)}},
+		{"short", mysql.TypeShort, []any{int64(1), int64(2), int64(3)}},
+		{"medium", mysql.TypeInt24, []any{int64(7), nil, int64(9)}},
+		{"long", mysql.TypeLong, []any{int64(1), int64(2), nil}},
+		{"bigint", mysql.TypeLonglong, []any{int64(1), int64(2), int64(3)}},
+		{"float", mysql.TypeFloat, []any{float32(1.5), nil, float32(2.5)}},
+		{"double", mysql.TypeDouble, []any{float64(1.5), float64(2.5), nil}},
+		{"date", mysql.TypeDate, []any{types.ZeroDate, nil, types.ZeroDate}},
+		{"datetime", mysql.TypeDatetime, []any{types.ZeroDatetime, nil}},
+		{"timestamp", mysql.TypeTimestamp, []any{types.ZeroTimestamp, types.ZeroTimestamp}},
+		{"duration", mysql.TypeDuration, []any{types.Duration{}, nil}},
+		{"year", mysql.TypeYear, []any{int64(2026), nil}},
+		{"varchar non-null", mysql.TypeVarchar, []any{"a", "hello", "你好", ""}},
+		{"varchar nullable", mysql.TypeVarchar, []any{"a", nil, "world"}},
+		{"blob", mysql.TypeBlob, []any{[]byte{1, 2, 0}, nil, []byte{}}},
+		{"json", mysql.TypeJSON, []any{jsonValue, nil, jsonValue}},
+		{"decimal", mysql.TypeNewDecimal, []any{dec, nil, dec}},
+		{"bit", mysql.TypeBit, []any{[]byte{0, 0}, []byte{0, 1, 2}, nil}},
+		{"enum", mysql.TypeEnum, []any{types.Enum{Name: "a", Value: 1}, nil, types.Enum{}}},
+		{"set", mysql.TypeSet, []any{types.Set{Name: "a,b", Value: 3}, nil, types.Set{}}},
+		{"vector", mysql.TypeTiDBVectorFloat32, []any{vector, nil, vector}},
+		{"fallback geometry", mysql.TypeGeometry, []any{[]byte{1, 2, 3, 4}, nil, []byte{9, 8}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ft := types.NewFieldType(tc.tp)
+			chk := chunk.NewChunkWithCapacity([]*types.FieldType{ft}, len(tc.vals))
+			for _, v := range tc.vals {
+				if v == nil {
+					chk.AppendNull(0)
+				} else {
+					chk.AppendRow(chunk.MutRowFromValues(v).ToRow())
+				}
+			}
+			col := chk.Column(0)
+			for start := 0; start <= len(tc.vals); start++ {
+				for end := start; end <= len(tc.vals); end++ {
+					var expected uint64
+					for r := start; r < end; r++ {
+						expected += MeasureValueV1(chk.GetRow(r), 0, tc.tp)
+					}
+					require.Equal(t, expected, MeasureColumnV1(col, start, end, tc.tp), "range [%d,%d)", start, end)
+				}
+			}
+		})
+	}
+}

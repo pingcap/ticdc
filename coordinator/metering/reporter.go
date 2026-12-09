@@ -49,15 +49,10 @@ func New() (*Reporter, error) {
 	if err != nil {
 		return nil, err
 	}
-	return NewReporter(uploader, NewAccumulator()), nil
-}
-
-// NewReporter wraps a configured storage uploader and accumulator into a scheduled Reporter.
-func NewReporter(uploader *metering.Uploader, accumulator *Accumulator) *Reporter {
 	return &Reporter{
 		uploader:    uploader,
-		accumulator: accumulator,
-	}
+		accumulator: NewAccumulator(),
+	}, nil
 }
 
 // Accumulator returns the in-memory accumulator bound to this reporter.

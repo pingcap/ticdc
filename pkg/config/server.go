@@ -248,8 +248,7 @@ func (c *ServerConfig) MaskedForDisplay() *ServerConfig {
 			m.Azure = &azure
 		}
 		if c.Metering.LocalFS != nil {
-			localFS := *c.Metering.LocalFS
-			m.LocalFS = &localFS
+			m.LocalFS = new(*c.Metering.LocalFS)
 		}
 		masked.Metering = &m
 	}

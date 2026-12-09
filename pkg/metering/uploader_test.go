@@ -17,7 +17,7 @@ package metering_test
 import (
 	"compress/gzip"
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"fmt"
 	"io"
 	"net/http"
@@ -93,9 +93,7 @@ func TestUploaderRecords(t *testing.T) {
 					} `json:"effective_bytes"`
 				} `json:"data"`
 			}
-			decoder := json.NewDecoder(gz)
-			decoder.DisallowUnknownFields()
-			require.NoError(t, decoder.Decode(&payload))
+			require.NoError(t, json.UnmarshalRead(gz, &payload, json.RejectUnknownMembers(true)))
 			require.NoError(t, gz.Close())
 			require.NoError(t, f.Close())
 			require.Equal(t, timestamp, payload.Timestamp)

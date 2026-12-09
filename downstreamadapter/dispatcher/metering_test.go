@@ -130,15 +130,9 @@ func TestDispatcherTrafficMeteringAndColumnSelectors(t *testing.T) {
 		{name: "redo excluded", mode: common.RedoMode, selectors: nil, expected: 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var selectorFn func(*common.TableInfo) commonEvent.Selector
-			if tc.selectors != nil {
-				selectorFn = func(info *common.TableInfo) commonEvent.Selector {
-					return tc.selectors.GetForTableInfo(info)
-				}
-			}
 			var counter atomic.Uint64
 			sharedInfo := newTestSharedInfo(false, false, nil)
-			sharedInfo.SetTrafficMetering(metering.NewDMLMeterWithSelector(selectorFn, func(n uint64) { counter.Add(n) }))
+			sharedInfo.SetTrafficMetering(metering.NewDMLMeterWithSelectors(tc.selectors, func(n uint64) { counter.Add(n) }))
 
 			testSink := newDispatcherTestSink(t, common.MysqlSinkType)
 			d := &BasicDispatcher{

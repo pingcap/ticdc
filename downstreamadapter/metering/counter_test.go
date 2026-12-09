@@ -45,8 +45,8 @@ func TestCounter(t *testing.T) {
 	require.Equal(t, uint64(120), req.MeteringBytes)
 	require.False(t, c.HasUnsent())
 
-	// MarkSent must ignore stale smaller totals.
-	c.MarkSent(80)
+	// markSent must ignore stale smaller totals.
+	c.markSent(80)
 	require.False(t, c.HasUnsent())
 
 	c.Add(45)

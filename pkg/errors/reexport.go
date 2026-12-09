@@ -52,3 +52,8 @@ var (
 	Unwrap           = perrors.Unwrap
 	RedactLogEnabled = &perrors.RedactLogEnabled
 )
+
+// AsType finds the first error in err's tree that matches type E.
+func AsType[E error](err error) (E, bool) {
+	return errors.AsType[E](err)
+}

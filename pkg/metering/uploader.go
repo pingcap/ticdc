@@ -185,12 +185,13 @@ func (u *Uploader) write(ctx context.Context, data *common.MeteringData) error {
 }
 
 type httpStatusCoder interface {
+	error
 	HTTPStatusCode() int
 }
 
 func isPermanentUploadError(err error) bool {
-	var coder httpStatusCoder
-	if !errors.As(err, &coder) {
+	coder, ok := errors.AsType[httpStatusCoder](err)
+	if !ok {
 		return false
 	}
 	switch coder.HTTPStatusCode() {

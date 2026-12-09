@@ -63,6 +63,9 @@ func NewAccumulator() *Accumulator {
 // Anchor records the initial (maintainer_epoch, metering_bytes) baseline for cfID
 // without adding historical totals to pending bytes.
 func (m *Accumulator) Anchor(cfID common.ChangeFeedID, maintainerEpoch, totalBytes uint64) {
+	if m == nil {
+		return
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if prev, ok := m.lastByChangefeed[cfID]; ok &&
@@ -78,6 +81,9 @@ func (m *Accumulator) Anchor(cfID common.ChangeFeedID, maintainerEpoch, totalByt
 // Observe records a cumulative metering report from a maintainer, adding deltas
 // within the same maintainer_epoch or counting from 0 on a higher maintainer_epoch.
 func (m *Accumulator) Observe(cfID common.ChangeFeedID, maintainerEpoch, totalBytes uint64) {
+	if m == nil {
+		return
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -111,6 +117,9 @@ func (m *Accumulator) Observe(cfID common.ChangeFeedID, maintainerEpoch, totalBy
 // Forget releases baseline tracking for cfID while preserving any
 // unreported pending bytes in memory until uploaded.
 func (m *Accumulator) Forget(cfID common.ChangeFeedID) {
+	if m == nil {
+		return
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	delete(m.lastByChangefeed, cfID)

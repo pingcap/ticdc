@@ -17,7 +17,7 @@ package coordinator
 import (
 	"compress/gzip"
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -75,9 +75,7 @@ func readMeteringFile(t *testing.T, path string) decodedMeteringFile {
 	require.NoError(t, err)
 	defer gz.Close()
 	var payload decodedMeteringFile
-	dec := json.NewDecoder(gz)
-	dec.DisallowUnknownFields()
-	require.NoError(t, dec.Decode(&payload))
+	require.NoError(t, json.UnmarshalRead(gz, &payload, json.RejectUnknownMembers(true)))
 	return payload
 }
 
