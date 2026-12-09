@@ -320,6 +320,9 @@ func (w *Writer) execDDLWithMaxRetries(event *commonEvent.DDLEvent) error {
 		})
 		if err != nil {
 			if errors.IsIgnorableMySQLDDLError(err) {
+				if event.RequireAllDDLChanges {
+					return errors.WrapChangefeedUnretryableErr(errors.WrapError(errors.ErrExecDDLFailed, err, event.GetDDLQuery()))
+				}
 				log.Info("execute DDL failed, but error can be ignored",
 					zap.String("keyspace", w.ChangefeedID.Keyspace()),
 					zap.String("changefeedID", w.ChangefeedID.Name()),
@@ -372,7 +375,9 @@ func (w *Writer) execDDLWithMaxRetries(event *commonEvent.DDLEvent) error {
 	}, retry.WithBackoffBaseDelay(BackoffBaseDelay.Milliseconds()),
 		retry.WithBackoffMaxDelay(BackoffMaxDelay.Milliseconds()),
 		retry.WithMaxTries(defaultDDLMaxRetry),
-		retry.WithIsRetryableErr(errors.IsRetryableDDLError))
+		retry.WithIsRetryableErr(func(err error) bool {
+			return !errors.Is(err, errors.ErrChangefeedUnretryable) && errors.IsRetryableDDLError(err)
+		}))
 }
 
 func (w *Writer) getDDLExecDB(event *commonEvent.DDLEvent) *sql.DB {

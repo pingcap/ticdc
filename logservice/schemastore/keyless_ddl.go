@@ -16,12 +16,14 @@ package schemastore
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/json"
 	"math"
 	"slices"
 
 	"github.com/cockroachdb/pebble"
 	"github.com/pingcap/ticdc/pkg/common"
 	"github.com/pingcap/ticdc/pkg/errors"
+	"github.com/pingcap/ticdc/pkg/filter"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
@@ -78,7 +80,10 @@ func (p *persistentStorage) enrichKeylessRepairDDL(event *PersistedDDLEvent) err
 		_ = closer.Close()
 		if previous.TableID == event.TableID && previous.ExtraTableInfo != nil {
 			event.ExtraTableInfo = previous.ExtraTableInfo
-			return nil
+			event.RepairBase = previous.RepairBase
+			if event.RepairBase != nil {
+				return nil
+			}
 		}
 	} else if !errors.Is(err, pebble.ErrNotFound) {
 		return errors.WrapError(errors.ErrMetaOpFailed, err)
@@ -89,7 +94,7 @@ func (p *persistentStorage) enrichKeylessRepairDDL(event *PersistedDDLEvent) err
 	for _, ts := range slices.Backward(history) {
 		previous := readPersistedDDLEventWithEncryption(snap, ts, p.encryptionManager, p.keyspaceID)
 		if previous.TableLostReplicationKey || previous.isKeylessRepairDDL() {
-			event.ExtraTableInfo = previous.ExtraTableInfo
+			setKeylessRepairBase(event, &previous)
 			return nil
 		}
 		switch model.ActionType(previous.Type) {
@@ -100,7 +105,10 @@ func (p *persistentStorage) enrichKeylessRepairDDL(event *PersistedDDLEvent) err
 			return nil
 		}
 	}
-	return nil
+	if p.kvStorage == nil {
+		return nil
+	}
+	return p.recoverKeylessRepairBase(event)
 }
 
 // Mixed ALTERs are filtered while keyless: column clauses may refer to changes
@@ -149,6 +157,29 @@ func keylessRepairKey(tableID int64) []byte {
 // Only reference columns proven to exist downstream. Keyless column DDLs are
 // filtered, so current upstream metadata alone cannot prove a repair is safe.
 func (e *PersistedDDLEvent) repairColumnsAvailable() bool {
+	if e.RepairBase != nil {
+		return e.repairColumnsAvailableIn(e.RepairBase.After)
+	}
+	return e.repairColumnsAvailableIn(e.ExtraTableInfo.ToTiDBTableInfo())
+}
+
+func (e *PersistedDDLEvent) repairColumnsAvailableForFilter(f filter.Filter) (bool, error) {
+	if e.RepairBase == nil || f == nil {
+		return e.repairColumnsAvailable(), nil
+	}
+	base := e.RepairBase
+	ignored, notSync, err := filterDDL(f, base.SchemaName, base.TableName, base.Query,
+		model.ActionType(base.Type), base.Before, base.StartTs)
+	if err != nil {
+		return false, err
+	}
+	if ignored || notSync {
+		return e.repairColumnsAvailableIn(base.Before), nil
+	}
+	return e.repairColumnsAvailableIn(base.After), nil
+}
+
+func (e *PersistedDDLEvent) repairColumnsAvailableIn(schema *model.TableInfo) bool {
 	switch model.ActionType(e.Type) {
 	case model.ActionAddIndex, model.ActionAddForeignKey, model.ActionMultiSchemaChange:
 	default:
@@ -159,7 +190,7 @@ func (e *PersistedDDLEvent) repairColumnsAvailable() bool {
 		return false
 	}
 	check := func(parts []*ast.IndexPartSpecification) bool {
-		visitor := &repairColumnVisitor{event: e, available: true}
+		visitor := &repairColumnVisitor{event: e, schema: schema, available: true}
 		for _, part := range parts {
 			if _, ok := part.Accept(visitor); !ok {
 				return false
@@ -183,14 +214,15 @@ func (e *PersistedDDLEvent) repairColumnsAvailable() bool {
 
 type repairColumnVisitor struct {
 	event     *PersistedDDLEvent
+	schema    *model.TableInfo
 	available bool
 }
 
 func (v *repairColumnVisitor) Enter(node ast.Node) (ast.Node, bool) {
 	if name, ok := node.(*ast.ColumnName); ok {
-		previous, exists := v.event.ExtraTableInfo.GetColumnInfoByName(name.Name.L)
+		previous := model.FindColumnInfo(v.schema.Columns, name.Name.L)
 		current := model.FindColumnInfo(v.event.TableInfo.Columns, name.Name.L)
-		v.available = v.available && exists && current != nil && previous.ID == current.ID &&
+		v.available = v.available && previous != nil && current != nil && previous.ID == current.ID &&
 			previous.FieldType.Equal(&current.FieldType) && previous.GeneratedExprString == current.GeneratedExprString
 	}
 	return node, !v.available
@@ -223,7 +255,9 @@ func (p *persistentStorage) loadKeylessRepairState(snap *pebble.Snapshot, event 
 			continue // Legacy unversioned records sort before versioned records.
 		}
 		if previous.TableLostReplicationKey {
-			event.ExtraTableInfo = previous.ExtraTableInfo
+			setKeylessRepairBase(event, &previous)
+		} else {
+			event.ExtraTableInfo, event.RepairBase = nil, nil
 		}
 		return true, nil // A non-loss record ends the previous keyless lifetime.
 	}
@@ -257,4 +291,32 @@ func gcKeylessRepairHistory(db *pebble.DB, batch *pebble.Batch, gcTs uint64) err
 		}
 	}
 	return errors.WrapError(errors.ErrMetaOpFailed, iter.Error())
+}
+
+// keylessRepairBase separates the eligibility witness from schemas before/after
+// the loss DDL. Event filtering decides which of those schemas was delivered.
+type keylessRepairBase struct {
+	Before, After                *model.TableInfo
+	SchemaName, TableName, Query string
+	Type                         byte
+	StartTs, FinishedTs          uint64
+}
+
+func setKeylessRepairBase(event, previous *PersistedDDLEvent) {
+	event.ExtraTableInfo = previous.ExtraTableInfo
+	if previous.RepairBase != nil {
+		event.RepairBase = previous.RepairBase
+	} else if previous.TableLostReplicationKey && previous.ExtraTableInfo != nil && previous.TableInfo != nil {
+		event.RepairBase = &keylessRepairBase{
+			Before: previous.ExtraTableInfo.ToTiDBTableInfo(), After: previous.TableInfo,
+			SchemaName: previous.SchemaName, TableName: previous.TableName,
+			Query: previous.queryForFilter(), Type: previous.Type,
+			StartTs: previous.StartTs, FinishedTs: previous.FinishedTs,
+		}
+	}
+}
+
+func marshalKeylessRepairBase(base *keylessRepairBase) ([]byte, error) {
+	value, err := json.Marshal(base)
+	return value, errors.WrapError(errors.ErrMarshalFailed, err)
 }

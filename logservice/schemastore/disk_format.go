@@ -33,6 +33,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/ordering"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/tinylib/msgp/msgp"
 	"go.uber.org/zap"
 )
 
@@ -574,6 +575,12 @@ func unmarshalPersistedDDLEvent(value []byte) PersistedDDLEvent {
 		log.Fatal("unmarshal ddl job failed", zap.Error(err))
 	}
 
+	if len(ddlEvent.RepairBaseValue) > 0 {
+		if err := json.Unmarshal(ddlEvent.RepairBaseValue, &ddlEvent.RepairBase); err != nil {
+			log.Fatal("unmarshal keyless repair base failed", zap.Error(err))
+		}
+		ddlEvent.RepairBaseValue = nil
+	}
 	ddlEvent.TableInfo = &model.TableInfo{}
 	if err := json.Unmarshal(ddlEvent.TableInfoValue, &ddlEvent.TableInfo); err != nil {
 		log.Fatal("unmarshal table info failed", zap.Error(err))
@@ -688,6 +695,12 @@ func writePersistedDDLEventWithEncryption(
 			}
 		}
 	}
+	if ddlEvent.RepairBase != nil {
+		ddlEvent.RepairBaseValue, err = marshalKeylessRepairBase(ddlEvent.RepairBase)
+		if err != nil {
+			return err
+		}
+	}
 	ddlValue, err := ddlEvent.MarshalMsg(nil)
 	if err != nil {
 		return err
@@ -736,6 +749,7 @@ func writePersistedDDLEventWithEncryption(
 			}
 		}
 	}
+	var retirementValue []byte
 	for _, id := range retiredTableIDs {
 		iter, err := db.NewIter(&pebble.IterOptions{LowerBound: keylessRepairKey(id), UpperBound: keylessRepairKey(id + 1)})
 		if err != nil {
@@ -751,8 +765,17 @@ func writePersistedDDLEventWithEncryption(
 			continue // Ordinary table retirement needs no independent repair state.
 		}
 		repairStateChanged = true
+		if retirementValue == nil {
+			retirementValue = compactKeylessRetirement(ddlEvent.FinishedTs)
+			if encMgr != nil {
+				retirementValue, err = encMgr.EncryptData(context.Background(), keyspaceID, retirementValue)
+				if err != nil {
+					return errors.WrapError(errors.ErrMarshalFailed, err)
+				}
+			}
+		}
 		repairKey := keyWithMask(keylessRepairVersionKey(id, ddlEvent.FinishedTs), keyMask)
-		if err := batch.Set(repairKey, ddlValue, pebble.NoSync); err != nil {
+		if err := batch.Set(repairKey, retirementValue, pebble.NoSync); err != nil {
 			return errors.WrapError(errors.ErrMetaOpFailed, err)
 		}
 	}
@@ -1325,4 +1348,14 @@ func resetSchemaCatalog(db *pebble.DB, storageID string) error {
 		}
 	}
 	return errors.WrapError(errors.ErrMetaOpFailed, batch.Commit(pebble.NoSync))
+}
+
+// The ordinary event decoder accepts absent fields. Keep the mandatory null
+// table payload while retirement itself needs only its timestamp and key.
+func compactKeylessRetirement(ts uint64) []byte {
+	value := msgp.AppendMapHeader(nil, 2)
+	value = msgp.AppendString(value, "finished_ts")
+	value = msgp.AppendUint64(value, ts)
+	value = msgp.AppendString(value, "table_info_value")
+	return msgp.AppendBytes(value, []byte("null"))
 }

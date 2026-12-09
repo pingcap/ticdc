@@ -2675,7 +2675,12 @@ func buildDDLEventForNormalDDLOnSingleTable(rawEvent *PersistedDDLEvent, tableFi
 			if tableID != common.DDLSpanTableID {
 				return commonEvent.DDLEvent{}, false, nil
 			}
+			available, err := rawEvent.repairColumnsAvailableForFilter(tableFilter)
+			if err != nil || !available {
+				return commonEvent.DDLEvent{}, false, err
+			}
 			event, ok, err := buildDDLEventCommon(rawEvent, tableFilter, WithoutTiDBOnly)
+			event.RequireAllDDLChanges = model.ActionType(rawEvent.Type) == model.ActionMultiSchemaChange
 			event.BlockedTables = &commonEvent.InfluencedTables{
 				InfluenceType: commonEvent.InfluenceTypeNormal, TableIDs: []int64{common.DDLSpanTableID},
 			}

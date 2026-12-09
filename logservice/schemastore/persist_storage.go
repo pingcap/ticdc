@@ -966,6 +966,11 @@ func getDDLHandler(rawEvent *PersistedDDLEvent) *persistStorageDDLHandler {
 // and eligibility-changing DDLs. Table trigger callers use common.DDLSpanTableID.
 func buildDDLEvent(rawEvent *PersistedDDLEvent, tableFilter filter.Filter, txnOrderMatcher *ordering.TxnOrderMatcher, tableID int64) (commonEvent.DDLEvent, bool, error) {
 	ddl, ok, err := getDDLHandler(rawEvent).buildDDLEventFunc(rawEvent, tableFilter, tableID)
+	if model.ActionType(rawEvent.Type) == model.ActionMultiSchemaChange && tableFilter != nil &&
+		!tableFilter.IsForceReplicateEnabled() &&
+		(rawEvent.TableLostReplicationKey || rawEvent.TableAcquiredReplicationKey || rawEvent.isKeylessRepairDDL()) {
+		ddl.RequireAllDDLChanges = true
+	}
 	if rawEvent.RestoreSnapshotDDL {
 		ddl.NotSync = true
 	}

@@ -151,6 +151,10 @@ type DDLEvent struct {
 	// are interoperable in mixed-version deployment.
 	NotSync bool `json:"not_sync"`
 
+	// RequireAllDDLChanges prevents a missing/duplicate object error in one
+	// repair clause from acknowledging other unapplied clauses in the same DDL.
+	RequireAllDDLChanges bool `json:"require_all_ddl_changes,omitempty"`
+
 	// IndexIDs store the add index ids in SQL order for add index and multi schema change DDLs.
 	// MySQL sink uses them to recover anonymous index names.
 	IndexIDs []int64 `json:"index_ids"`

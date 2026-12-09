@@ -121,6 +121,11 @@ type PersistedDDLEvent struct {
 	// The downstream already contains the final PiTR baseline. Replaying an
 	// intermediate snapshot CREATE can resurrect objects deleted in its logs.
 	RestoreSnapshotDDL bool `msg:"restore_snapshot_ddl"`
+
+	// RepairBase preserves the loss DDL before/after schemas independently of
+	// eligibility filtering. The stored payload is JSON encoded TiDB metadata.
+	RepairBase      *keylessRepairBase `msg:"-"`
+	RepairBaseValue []byte             `msg:"repair_base"`
 }
 
 type SchemaCatalog struct {

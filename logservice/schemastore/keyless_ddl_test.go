@@ -17,6 +17,7 @@ package schemastore
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/cockroachdb/pebble"
@@ -26,9 +27,11 @@ import (
 	"github.com/pingcap/ticdc/pkg/config"
 	"github.com/pingcap/ticdc/pkg/filter"
 	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
+	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/stretchr/testify/require"
 )
 
@@ -402,4 +405,169 @@ func TestKeylessRepairStateGCAndStorageScope(t *testing.T) {
 	check(103, false)
 	require.NoError(t, resetSchemaCatalog(p.db, "upstreamB"))
 	check(101, false)
+}
+
+func TestKeylessRepairDeliveredLossSchema(t *testing.T) {
+	h := commonEvent.NewEventTestHelper(t)
+	defer h.Close()
+	h.Tk().MustExec("use test")
+	create := h.DDL2Job("create table a (id int not null, v int, unique key uk(id))")
+	loss := h.DDL2Job("alter table a drop index uk, add column b int")
+	indexB := h.DDL2Job("alter table a add index idx_b(b)")
+	columnC := h.DDL2Job("alter table a add column c int")
+	indexC := h.DDL2Job("alter table a add index idx_c(c)")
+	path := t.TempDir()
+	p := newPersistentStorageForTest(path, []mockDBInfo{{dbInfo: &model.DBInfo{ID: create.SchemaID, Name: ast.NewCIStr("test")}}})
+	require.NoError(t, p.handleDDLJob(create))
+	for _, job := range []*model.Job{loss, indexB, columnC, indexC} {
+		require.NoError(t, p.handleDDLJob(job))
+	}
+	for _, replay := range []bool{false, true} {
+		if replay {
+			require.NoError(t, p.close())
+			p = loadPersistentStorageFromPathForTest(path, indexC.BinlogInfo.FinishedTS+1)
+		}
+		for _, ignoreLoss := range []bool{false, true} {
+			cfg := &config.FilterConfig{Rules: []string{"test.*"}}
+			if ignoreLoss {
+				cfg.EventFilters = []*config.EventFilterRule{{Matcher: []string{"test.a"}, IgnoreSQL: []string{"DROP INDEX.*uk"}}}
+			}
+			f, err := filter.NewFilter(cfg, "", false, false)
+			require.NoError(t, err)
+			events, err := p.fetchTableTriggerDDLEvents(f, nil, create.BinlogInfo.FinishedTS, 10)
+			require.NoError(t, err)
+			if ignoreLoss {
+				require.Len(t, events, 1)
+			} else {
+				require.Len(t, events, 2)
+				require.Equal(t, indexB.BinlogInfo.FinishedTS, events[1].FinishedTs)
+			}
+			require.Equal(t, ignoreLoss, events[0].NotSync)
+			require.True(t, events[0].RequireAllDDLChanges)
+		}
+	}
+	require.NoError(t, p.close())
+}
+
+func TestKeylessRepairFreshCapture(t *testing.T) {
+	h := commonEvent.NewEventTestHelper(t)
+	defer h.Close()
+	h.Tk().MustExec("use test")
+	h.DDL2Job("create table a (id int primary key nonclustered, v int)")
+	h.DDL2Job("create table never_eligible (id int, v int)")
+	h.DDL2Job("alter table a drop primary key")
+	boundary, err := h.Storage().CurrentVersion(kv.GlobalTxnScope)
+	require.NoError(t, err)
+	p := newPersistentStorage(context.Background(), t.TempDir(), 0, nil, h.Storage())
+	require.NoError(t, p.initialize(context.Background(), boundary.Ver))
+	defer p.close()
+	index := h.DDL2Job("alter table a add index idx_v(v)")
+	require.NoError(t, p.handleDDLJob(index))
+	f, err := filter.NewFilter(&config.FilterConfig{Rules: []string{"test.*"}}, "", false, false)
+	require.NoError(t, err)
+	events, err := p.fetchTableTriggerDDLEvents(f, nil, boundary.Ver, 10)
+	require.NoError(t, err)
+	require.Len(t, events, 1)
+	require.Equal(t, index.BinlogInfo.FinishedTS, events[0].FinishedTs)
+	never := h.DDL2Job("alter table never_eligible add index idx_v(v)")
+	require.NoError(t, p.handleDDLJob(never))
+	events, err = p.fetchTableTriggerDDLEvents(f, nil, index.BinlogInfo.FinishedTS, 10)
+	require.NoError(t, err)
+	require.Empty(t, events)
+}
+
+func TestKeylessRepairCompactRetirement(t *testing.T) {
+	for _, encrypted := range []bool{false, true} {
+		t.Run(fmt.Sprint(encrypted), func(t *testing.T) {
+			p := newPersistentStorageForTest(t.TempDir(), nil)
+			defer p.close()
+			if encrypted {
+				p.encryptionManager = &prefixEncryptionManagerForTest{}
+			}
+			catalog := &PersistedDDLEvent{Type: byte(model.ActionRefreshMeta), FinishedTs: 200, CatalogAdmission: true}
+			for id := int64(20); id < 24; id++ {
+				info := newEligibleTableInfoForTest(id, fmt.Sprint("t", id))
+				loss := &PersistedDDLEvent{
+					TableID: id, FinishedTs: 100, TableLostReplicationKey: true,
+					TableInfo: info, ExtraTableInfo: common.WrapTableInfo("test", info),
+				}
+				require.NoError(t, writePersistedDDLEventWithEncryption(p.db, loss, p.encryptionManager, 0))
+				info.Comment = strings.Repeat("x", 1<<16)
+				catalog.Catalog = append(catalog.Catalog, SchemaCatalog{SchemaID: 1, SchemaName: "test", Tables: []*model.TableInfo{info}})
+			}
+			require.NoError(t, writePersistedDDLEventWithEncryption(p.db, catalog, p.encryptionManager, 0))
+			snap := p.db.NewSnapshot()
+			defer snap.Close()
+			for id := int64(20); id < 24; id++ {
+				value, closer, key, err := getValueWithMaskKey(snap, keylessRepairVersionKey(id, 200))
+				require.NoError(t, err)
+				require.Less(t, len(value), 256, "retirement value must be independent of catalog size")
+				require.Equal(t, encrypted, keyUsesEncryptionLayer(key))
+				decoded, err := decryptValueIfNeeded(key, value, p.encryptionManager, 0)
+				require.NoError(t, err)
+				state := unmarshalPersistedDDLEvent(decoded)
+				require.Equal(t, uint64(200), state.FinishedTs)
+				require.False(t, state.TableLostReplicationKey)
+				require.NoError(t, closer.Close())
+			}
+		})
+	}
+}
+
+func TestKeylessRepairUnknownHistoryFailsExplicitly(t *testing.T) {
+	ctx := context.Background()
+	store, err := mockstore.NewMockStore()
+	require.NoError(t, err)
+	defer store.Close()
+	txn, err := store.Begin()
+	require.NoError(t, err)
+	m := meta.NewMutator(txn)
+	db := &model.DBInfo{ID: 100, Name: ast.NewCIStr("test")}
+	require.NoError(t, m.CreateDatabase(db))
+	info := newEligibleTableInfoForTest(200, "a")
+	info.PKIsHandle, info.Indices = false, nil
+	require.NoError(t, m.CreateTableOrView(100, info))
+	require.NoError(t, txn.Commit(ctx))
+	boundary, err := store.CurrentVersion(kv.GlobalTxnScope)
+	require.NoError(t, err)
+	p := newPersistentStorage(ctx, t.TempDir(), 0, nil, store)
+	require.NoError(t, p.initialize(ctx, boundary.Ver))
+	defer p.close()
+	event := &PersistedDDLEvent{
+		TableID: 200, FinishedTs: boundary.Ver + 1, Type: byte(model.ActionAddIndex),
+		SchemaName: "test", TableName: "a", TableInfo: info, Query: "alter table a add index idx_b(b)",
+	}
+	err = p.enrichKeylessRepairDDL(event)
+	require.ErrorContains(t, err, "cannot prove keyless repair history")
+	require.Nil(t, event.ExtraTableInfo)
+	require.Empty(t, p.tableTriggerDDLHistory)
+}
+
+func TestKeylessRepairRecoveredLifetimeDoesNotInheritProof(t *testing.T) {
+	h := commonEvent.NewEventTestHelper(t)
+	defer h.Close()
+	h.Tk().MustExec("use test")
+	create := h.DDL2Job("create table a (id int primary key nonclustered,v int)")
+	loss := h.DDL2Job("alter table a drop primary key")
+	txn, err := h.Storage().Begin()
+	require.NoError(t, err)
+	m := meta.NewMutator(txn)
+	id, err := m.GenGlobalID()
+	require.NoError(t, err)
+	recover := buildRecoverSchemaJobForTest(create.SchemaID, "test", []*model.TableInfo{loss.BinlogInfo.TableInfo}, txn.StartTS())
+	recover.ID, recover.State = id, model.JobStateSynced
+	require.NoError(t, m.AddHistoryDDLJob(recover, true))
+	require.NoError(t, txn.Commit(context.Background()))
+	boundary, err := h.Storage().CurrentVersion(kv.GlobalTxnScope)
+	require.NoError(t, err)
+	p := newPersistentStorage(context.Background(), t.TempDir(), 0, nil, h.Storage())
+	require.NoError(t, p.initialize(context.Background(), boundary.Ver))
+	defer p.close()
+	index := h.DDL2Job("alter table a add index idx_v(v)")
+	require.NoError(t, p.handleDDLJob(index))
+	f, err := filter.NewFilter(&config.FilterConfig{Rules: []string{"test.*"}}, "", false, false)
+	require.NoError(t, err)
+	events, err := p.fetchTableTriggerDDLEvents(f, nil, boundary.Ver, 10)
+	require.NoError(t, err)
+	require.Empty(t, events, "a recovered keyless lifetime cannot reuse pre-drop eligibility")
 }

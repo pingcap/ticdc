@@ -16,6 +16,7 @@ package mysql
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -374,4 +375,54 @@ func TestFormatQuery(t *testing.T) {
 
 	_, err = formatQuery("CREATE TABLE (invalid")
 	require.Error(t, err)
+}
+
+func TestKeylessRepairMultiAlterCompletion(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		code   uint16
+		strict bool
+		failed bool
+	}{
+		{"missing drop", 1091, true, true},
+		{"duplicate add", 1061, true, true},
+		{"valid batch", 0, true, false},
+		{"ordinary DDL compatibility", 1091, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writer, db, mock := newTestMysqlWriter(t)
+			defer db.Close()
+			writer.cfg.EnableDDLTs = false
+			event := &commonEvent.DDLEvent{
+				Version: 1, Type: byte(model.ActionMultiSchemaChange), SchemaName: "test", TableName: "a",
+				Query: "ALTER TABLE a DROP INDEX idx_b, ADD INDEX idx_v(v)",
+			}
+			if tc.strict {
+				require.NoError(t, json.Unmarshal([]byte(`{"require_all_ddl_changes":true}`), event))
+			}
+			value, err := event.Marshal()
+			require.NoError(t, err)
+			var decoded commonEvent.DDLEvent
+			require.NoError(t, decoded.Unmarshal(value))
+			mock.ExpectBegin()
+			mock.ExpectExec("USE `test`;").WillReturnResult(sqlmock.NewResult(0, 0))
+			mock.ExpectExec("SET TIMESTAMP = DEFAULT").WillReturnResult(sqlmock.NewResult(0, 0))
+			exec := mock.ExpectExec(decoded.Query)
+			if tc.code == 0 {
+				exec.WillReturnResult(sqlmock.NewResult(0, 0))
+				mock.ExpectCommit()
+			} else {
+				exec.WillReturnError(&mysql.MySQLError{Number: tc.code, Message: "dependency failure"})
+				mock.ExpectRollback()
+			}
+			err = writer.FlushDDLEvent(&decoded)
+			if tc.failed {
+				require.Error(t, err)
+				require.True(t, errors.Is(err, errors.ErrChangefeedUnretryable))
+			} else {
+				require.NoError(t, err)
+			}
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
 }
