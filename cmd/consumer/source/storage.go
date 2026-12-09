@@ -75,17 +75,10 @@ type storageRange struct {
 	requireWatermarkGate bool
 }
 
-// storageTableKey identifies one physical table/partition for synthetic TableID allocation.
-type storageTableKey struct {
-	schema    string
-	table     string
-	partition int64
-}
-
 // storageReader incrementally scans cloud-storage schema and DML index files.
 type storageReader struct {
 	// tableIDs assigns stable synthetic TableIDs per (schema, table, partition).
-	tableIDs         map[storageTableKey]int64
+	tableIDs         map[common.TableName]int64
 	nextTableID      int64
 	storage          storeapi.Storage
 	dateSeparator    config.DateSeparator
@@ -139,7 +132,7 @@ func newStorageReader(ctx context.Context, opts Options) *storageReader {
 		pathTableKeys:  make(map[string]string),
 		fileIndices:    make(map[cloudstorage.DMLPathKey]map[cloudstorage.FileIndexKey]uint64),
 		ddlWatermarks:  make(map[string]uint64),
-		tableIDs:       make(map[storageTableKey]int64),
+		tableIDs:       make(map[common.TableName]int64),
 	}
 
 	switch opts.UpstreamURI.Scheme {
@@ -571,10 +564,10 @@ func (c *storageReader) Read(ctx context.Context) ([]*Payload, error) {
 			schemaName, tableName = schema.Schema, schema.Table
 		}
 
-		idKey := storageTableKey{
-			schema:    schemaName,
-			table:     tableName,
-			partition: key.PartitionNum,
+		idKey := common.TableName{
+			Schema:  schemaName,
+			Table:   tableName,
+			TableID: key.PartitionNum,
 		}
 
 		tableID := c.tableIDs[idKey]

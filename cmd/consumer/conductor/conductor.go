@@ -61,17 +61,12 @@ const (
 	runBatchMaxFutures = 64
 )
 
-type tableNameKey struct {
-	schema string
-	table  string
-}
-
 // tableSource tracks which single source partition a table's DMLs arrive from.
 type tableSource struct {
 	// partition holds the single-partition source index, or -1 if rows arrived from multiple partitions.
 	partition int32
 	// name stores the latest observed schema.table name for matching name-only DDLs.
-	name tableNameKey
+	name event.SchemaTableName
 }
 
 // WatermarkGate controls which watermark boundary gates DMLs and independent
@@ -529,11 +524,11 @@ func (c *Conductor) recordTableSource(dml *event.DMLEvent, partition int32) {
 	if c.watermarkGate == WatermarkGateGlobal || c.pacer.partitionCount() == 0 || dml.PhysicalTableID == 0 {
 		return
 	}
-	var name tableNameKey
+	var name event.SchemaTableName
 	if dml.TableInfo != nil {
-		name = tableNameKey{
-			schema: dml.TableInfo.GetSchemaName(),
-			table:  dml.TableInfo.GetTableName(),
+		name = event.SchemaTableName{
+			SchemaName: dml.TableInfo.GetSchemaName(),
+			TableName:  dml.TableInfo.GetTableName(),
 		}
 	}
 	existing, ok := c.tableSources[dml.PhysicalTableID]
@@ -549,7 +544,7 @@ func (c *Conductor) recordTableSource(dml *event.DMLEvent, partition int32) {
 		existing.partition = -1
 		changed = true
 	}
-	if name.table != "" && existing.name != name {
+	if name.TableName != "" && existing.name != name {
 		existing.name = name
 		changed = true
 	}
@@ -566,9 +561,9 @@ func (c *Conductor) deleteTableSources(barrier ddlBarrier) {
 		return
 	}
 	maps.DeleteFunc(c.tableSources, func(_ int64, src tableSource) bool {
-		return src.name.table != "" && slices.ContainsFunc(barrier.tables, func(target event.SchemaTableName) bool {
-			return (target.SchemaName == "" || src.name.schema == "" || strings.EqualFold(src.name.schema, target.SchemaName)) &&
-				strings.EqualFold(src.name.table, target.TableName)
+		return src.name.TableName != "" && slices.ContainsFunc(barrier.tables, func(target event.SchemaTableName) bool {
+			return (target.SchemaName == "" || src.name.SchemaName == "" || strings.EqualFold(src.name.SchemaName, target.SchemaName)) &&
+				strings.EqualFold(src.name.TableName, target.TableName)
 		})
 	})
 }
@@ -579,7 +574,7 @@ func (c *Conductor) deleteSchemaTableSources(schema string) {
 		return
 	}
 	maps.DeleteFunc(c.tableSources, func(_ int64, src tableSource) bool {
-		return strings.EqualFold(src.name.schema, schema)
+		return strings.EqualFold(src.name.SchemaName, schema)
 	})
 }
 
@@ -885,9 +880,9 @@ func (c *Conductor) advanceWatermark(ts uint64, partition int32) {
 	c.releaseSchemas()
 }
 
-func (c *Conductor) minBlockingDDLTs(tableID int64, name tableNameKey) uint64 {
+func (c *Conductor) minBlockingDDLTs(tableID int64, name event.SchemaTableName) uint64 {
 	for _, ddl := range c.pendingDDL {
-		if ddl.blocksTable(tableID, name.schema, name.table) {
+		if ddl.blocksTable(tableID, name.SchemaName, name.TableName) {
 			return ddl.commitTs
 		}
 	}

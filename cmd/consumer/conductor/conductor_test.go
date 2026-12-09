@@ -394,11 +394,11 @@ func TestDDLBarrierScopeAndCaseInsensitiveMatch(t *testing.T) {
 	require.True(t, ddlBarriersConflict(createLikeBarrier, dropUpperBarrier))
 
 	c := New(newMockReader(t, 2), codecCommon.NewTableInfoProvider(), nil, 0)
-	c.tableSources[1] = tableSource{partition: 0, name: tableNameKey{schema: "test", table: "t1"}}
+	c.tableSources[1] = tableSource{partition: 0, name: event.SchemaTableName{SchemaName: "test", TableName: "t1"}}
 	c.deleteTableSources(dropUpperBarrier)
 	require.Empty(t, c.tableSources)
 
-	c.tableSources[1] = tableSource{partition: 0, name: tableNameKey{schema: "test", table: "t1"}}
+	c.tableSources[1] = tableSource{partition: 0, name: event.SchemaTableName{SchemaName: "test", TableName: "t1"}}
 	c.deleteSchemaTableSources("TEST")
 	require.Empty(t, c.tableSources)
 }

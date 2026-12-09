@@ -16,6 +16,7 @@ package conductor
 
 import (
 	"github.com/pingcap/ticdc/pkg/common"
+	"github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/sink/codec/simple"
 )
 
@@ -41,7 +42,7 @@ type waitingBuffer struct {
 	// items parks raw Simple DMLs keyed by (schema, table, TableVersion).
 	items map[waitingSchemaKey][]waitingDML
 	// tables maintains reference counts of parked rows per logical table.
-	tables map[tableNameKey]int
+	tables map[event.SchemaTableName]int
 	// count totals all parked Simple row messages across all schemas.
 	count int
 	// minTs stores the earliest non-zero CommitTs across parked items to cap effectiveWatermark.
@@ -53,7 +54,7 @@ type waitingBuffer struct {
 func newWaitingBuffer() waitingBuffer {
 	return waitingBuffer{
 		items:  make(map[waitingSchemaKey][]waitingDML),
-		tables: make(map[tableNameKey]int),
+		tables: make(map[event.SchemaTableName]int),
 	}
 }
 
@@ -70,7 +71,7 @@ func (w *waitingBuffer) park(pending *simple.PendingMessage, partition int32, of
 		offset:    offset,
 		bytes:     itemBytes,
 	})
-	tk := tableNameKey{schema: pending.Schema, table: pending.Table}
+	tk := event.SchemaTableName{SchemaName: pending.Schema, TableName: pending.Table}
 	prevTableWaiting = w.tables[tk]
 	w.tables[tk] = prevTableWaiting + 1
 	w.count++
@@ -101,7 +102,7 @@ func (w *waitingBuffer) wake(info *common.TableInfo) ([]waitingDML, int64) {
 	}
 
 	delete(w.items, key)
-	tk := tableNameKey{schema: info.TableName.Schema, table: info.TableName.Table}
+	tk := event.SchemaTableName{SchemaName: info.TableName.Schema, TableName: info.TableName.Table}
 	remaining := w.tables[tk] - len(items)
 	w.tables[tk] = remaining
 	if remaining <= 0 {
@@ -121,7 +122,7 @@ func (w *waitingBuffer) hasTable(info *common.TableInfo) bool {
 	if w.count == 0 || info == nil {
 		return false
 	}
-	return w.tables[tableNameKey{schema: info.GetSchemaName(), table: info.GetTableName()}] > 0
+	return w.tables[event.SchemaTableName{SchemaName: info.GetSchemaName(), TableName: info.GetTableName()}] > 0
 }
 
 func (w *waitingBuffer) recomputeBounds() {
