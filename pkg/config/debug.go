@@ -98,10 +98,9 @@ type PullerConfig struct {
 	// MemoryQuota is the log puller's local soft memory limit in bytes.
 	MemoryQuota uint64 `toml:"memory-quota" json:"memory_quota"`
 	// ScanBaseSize is the base memory estimate reserved for one admitted initial
-	// scan. The actual estimate grows logarithmically with scan lag, up to a
-	// bounded multiple of this value. The estimate contributes to MemoryQuota
-	// pressure and throttles new low-priority scans; it is not an actual memory
-	// allocation or a per-scan hard limit.
+	// scan. The lag-based estimate is the upper bound and the initial prediction.
+	// Observed scan write density can reduce it to half this value. The estimate
+	// contributes to MemoryQuota pressure and throttles new scans.
 	ScanBaseSize uint64 `toml:"scan-base-size" json:"scan_base_size"`
 }
 

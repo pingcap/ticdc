@@ -253,6 +253,7 @@ func (s *subscriptionClient) Subscribe(
 		time.Duration(config.GetGlobalServerConfig().Debug.Puller.OldStartTsScanLowPriorityThreshold),
 	)
 	rt.baseScanPriority = normalizeScanPriority(scanPriority)
+	s.memoryQuota.registerSpan(rt)
 	s.spanRegistry.Add(rt)
 	s.eventSink.AddPath(rt)
 
@@ -340,6 +341,7 @@ func (s *subscriptionClient) onTableDrained(rt *subscribedSpan) {
 			zap.Error(err))
 	}
 	s.spanRegistry.Remove(rt.subID)
+	s.memoryQuota.unregisterSpan(rt)
 }
 
 func (s *subscriptionClient) handleRangeTasks(ctx context.Context) error {

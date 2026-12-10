@@ -38,10 +38,11 @@ type regionReq struct {
 	controller *regionAdmissionController
 	scanBytes  uint64
 	released   atomic.Bool
+	scanObservation
 }
 
 func (r *regionReq) finish() bool {
-	if !r.release() {
+	if !r.release(true) {
 		return false
 	}
 
@@ -62,17 +63,18 @@ func (r *regionReq) finish() bool {
 }
 
 func (r *regionReq) abort() bool {
-	return r.release()
+	return r.release(false)
 }
 
 func (r *regionReq) isActive() bool {
 	return !r.released.Load()
 }
 
-func (r *regionReq) release() bool {
+func (r *regionReq) release(successful bool) bool {
 	if !r.released.CompareAndSwap(false, true) {
 		return false
 	}
+	r.completeObservation(successful)
 	r.controller.release(r.scanBytes)
 	return true
 }

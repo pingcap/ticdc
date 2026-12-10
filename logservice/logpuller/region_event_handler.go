@@ -71,16 +71,17 @@ func (event *regionEvent) getSize() int {
 		size += int(unsafe.Sizeof(*event.entries))
 		size += int(unsafe.Sizeof(*event.entries.Entries))
 		for _, row := range event.entries.Entries.GetEntries() {
-			size += int(unsafe.Sizeof(*row))
-			size += len(row.Key)
-			size += len(row.Value)
-			size += len(row.OldValue)
+			size += regionRowSize(row)
 		}
 	}
 	if len(event.states) > 0 {
 		size += len(event.states) * int(unsafe.Sizeof((*regionFeedState)(nil)))
 	}
 	return size
+}
+
+func regionRowSize(row *cdcpb.Event_Row) int {
+	return int(unsafe.Sizeof(*row)) + len(row.Key) + len(row.Value) + len(row.OldValue)
 }
 
 func (event regionEvent) mustFirstState() *regionFeedState {

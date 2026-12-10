@@ -226,19 +226,45 @@ only a fast-path hint used to avoid unnecessary broadcasts.
 ### 6.1 Scan estimate
 
 An initial scan reserves estimated memory before the Region request is sent.
-For base size `B` and resolved-ts lag `L`, the estimate is:
+For base size `B` and resolved-ts lag `L`, the initial estimate follows this formula.
 
 ```text
 lagFactor = min(16, 1 + 0.22 * log2(1 + L / 10 minutes))
-estimate  = clamp(B * lagFactor, B, 16 * B)
+lagEstimate = clamp(B * lagFactor, B, 16 * B)
 ```
 
 The logarithmic factor gives older scans a larger charge without allowing one
-Region to monopolize the entire quota. A scan with no positive lag is charged
-`B`; the maximum charge is `16B`.
+Region to monopolize the entire quota. The maximum charge is `16B`.
 
-The estimate is predictive. It is not adjusted to match the exact bytes later
-received from that Region.
+The Puller learns write density from received initial-scan rows. Each request
+records its lag immediately before sending and counts row structures, keys,
+values and old values until the first `INITIALIZED` marker. Its observed density
+is accumulated bytes divided by that lag in seconds. Rows following the marker
+are excluded, including rows in the same batch. Observations occur before
+event-memory admission so hot scans raise future estimates even while reception
+is blocked.
+
+One density value is shared by subscribed spans of each `(keyspace, table)`.
+New tables use the Puller's global density until their own observations arrive.
+Both statistics rise immediately for higher observed density. Successful scan
+completion lowers density using `D = 0.9 * D + 0.1 * observedDensity`. Partial
+and failed scans only raise density. Zero-lag requests provide no observation.
+Table statistics are removed when the last subscribed span drains. The global
+statistic remains available to subsequent subscriptions.
+
+With an observed density `D`, the reservation is computed as follows.
+
+```text
+estimate = min(lagEstimate, max(B / 2, 2 * D * L_seconds))
+```
+
+Before any successful scan completes, reservations use `lagEstimate`. The floor
+is rounded up to at least one byte. The factor of two provides prediction
+headroom. With the defaults and negligible write density, each scan reserves
+4 MiB. At the LOW-priority pause threshold, up to 39 such scans can be admitted,
+subject to worker windows and actual event memory pressure. Hot observations
+restore larger estimates for subsequent admissions. Every active request keeps
+its original reservation until completion or abort.
 
 ### 6.2 Priority and admission states
 
@@ -411,8 +437,8 @@ Operationally:
 ### 10.1 Approximate rather than exact accounting
 
 Event size is estimated from selected Go structures and payload bytes, and
-scan memory is predicted from lag. The metrics should be interpreted as Log
-Puller quota state, not exact heap usage.
+scan memory is predicted from lag and observed write density. The metrics
+describe the Log Puller quota state.
 
 ### 10.2 Progress over a strict cap
 

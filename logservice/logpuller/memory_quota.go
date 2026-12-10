@@ -135,8 +135,9 @@ func (n *eventMemoryNotifier) notify() {
 // blocks once it reaches the hard limit.
 //
 // Initial scans are charged by estimate instead of measured bytes. Each
-// admitted scan starts from scanBaseSize, grows logarithmically with scan lag,
-// and is capped at maxScanLagFactor times the base size. Scan admission
+// admitted scan uses observed write density when available, with a floor of
+// half scanBaseSize. The lag-based estimate caps the prediction and provides
+// the initial estimate until scans have completed. Scan admission
 // compares max(event used, scan used) with the soft capacity: low-priority
 // scans pause at pauseLowPriorityLimit and resume at
 // resumeLowPriorityLimit, while high-priority scans continue to make progress
@@ -152,9 +153,8 @@ type memoryQuotaController struct {
 	eventNotifier *eventMemoryNotifier
 	scanWaiters   atomic.Int64
 
-	// scanMu guards scan admission state and scanReady. Scan admission happens
-	// once per region rather than once per event batch, so it is intentionally
-	// kept simple instead of adding atomics to every field.
+	// scanMu guards scan admission state, density statistics and scanReady.
+	// Initial-scan observations also take this lock before event-memory admission.
 	scanMu sync.Mutex
 	// scanUsed tracks the estimated memory of all admitted initial scans.
 	scanUsed uint64
@@ -171,6 +171,10 @@ type memoryQuotaController struct {
 	hardLimit              uint64
 
 	scanEstimate uint64
+	// Density statistics share scanMu with admission. Table entries live for as
+	// long as at least one span of that table is subscribed.
+	scanDensity  scanWriteDensity
+	tableDensity map[scanTableKey]*tableScanDensity
 }
 
 func newMemoryQuotaController(capacity, scanBaseSize uint64) *memoryQuotaController {
@@ -197,6 +201,7 @@ func newMemoryQuotaController(capacity, scanBaseSize uint64) *memoryQuotaControl
 		scanEstimate:           scanBaseSize,
 		eventNotifier:          newEventMemoryNotifier(),
 		scanReady:              make(chan struct{}),
+		tableDensity:           make(map[scanTableKey]*tableScanDensity),
 	}
 	return c
 }
@@ -362,7 +367,20 @@ func (c *memoryQuotaController) estimateScanSizeLocked(region regionInfo, curren
 	if estimate == 0 {
 		estimate = c.scanEstimate
 	}
-	return estimate
+	density := c.scanDensity
+	if table := region.subscribedSpan.scanDensity; table != nil && table.density.observed {
+		density = table.density
+	}
+	if !density.observed {
+		return estimate
+	}
+	lag := regionScanLag(currentTs, region.resolvedTs()).Seconds()
+	predicted := math.Max(float64(max(c.scanEstimate/scanEstimateFloorDivisor, 1)),
+		scanPredictionSafetyFactor*density.bytesPerSecond*lag)
+	if predicted >= float64(estimate) {
+		return estimate
+	}
+	return uint64(math.Ceil(predicted))
 }
 
 func scanLagFactor(startTs, currentTs uint64) float64 {
