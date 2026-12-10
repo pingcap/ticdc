@@ -152,6 +152,7 @@ func TestReplicaConfigConversion(t *testing.T) {
 		BDRMode:               util.AddressOf(true),
 		AllowSameCluster:      util.AddressOf(true),
 		Sink: &SinkConfig{
+			DDLDispatchRule: new(string(config.DDLDispatchRulePartitionAll)),
 			CloudStorageConfig: &CloudStorageConfig{
 				UseTableIDAsPath: util.AddressOf(true),
 				SpoolDiskQuota:   util.AddressOf(int64(1024)),
@@ -221,6 +222,7 @@ func TestReplicaConfigConversion(t *testing.T) {
 	require.True(t, util.GetOrZero(internalCfg.EnableTableMonitor))
 	require.True(t, util.GetOrZero(internalCfg.BDRMode))
 	require.True(t, util.GetOrZero(internalCfg.AllowSameCluster))
+	require.Equal(t, config.DDLDispatchRulePartitionAll, util.GetOrZero(internalCfg.Sink.DDLDispatchRule))
 	require.True(t, util.GetOrZero(internalCfg.Sink.CloudStorageConfig.UseTableIDAsPath))
 	require.Equal(t, int64(1024), util.GetOrZero(internalCfg.Sink.CloudStorageConfig.SpoolDiskQuota))
 	require.Equal(t, "/tmp/ticdc-spool", util.GetOrZero(internalCfg.Sink.CloudStorageConfig.SpoolBaseDir))
@@ -281,6 +283,7 @@ func TestReplicaConfigConversion(t *testing.T) {
 	defaultCfg := config.GetDefaultReplicaConfig()
 	require.Equal(t, util.GetOrZero(defaultCfg.MemoryQuota), util.GetOrZero(internalCfgNil.MemoryQuota))
 	require.Equal(t, util.GetOrZero(defaultCfg.CaseSensitive), util.GetOrZero(internalCfgNil.CaseSensitive))
+	require.Nil(t, internalCfgNil.Sink.DDLDispatchRule)
 
 	// Test case 3: Conversion back to API config
 	internalCfg.Sink.DispatchRules = append(
@@ -293,6 +296,7 @@ func TestReplicaConfigConversion(t *testing.T) {
 	require.True(t, *apiCfgBack.ForceReplicate)
 	require.True(t, *apiCfgBack.AllowSameCluster)
 	require.True(t, *apiCfgBack.IgnoreIneligibleTable)
+	require.Equal(t, string(config.DDLDispatchRulePartitionAll), util.GetOrZero(apiCfgBack.Sink.DDLDispatchRule))
 	require.True(t, *apiCfgBack.Sink.CloudStorageConfig.UseTableIDAsPath)
 	require.Equal(t, int64(1024), *apiCfgBack.Sink.CloudStorageConfig.SpoolDiskQuota)
 	require.Equal(t, "/tmp/ticdc-spool", *apiCfgBack.Sink.CloudStorageConfig.SpoolBaseDir)
