@@ -246,9 +246,6 @@ func (c *ServerConfig) MaskedForDisplay() *ServerConfig {
 			azure.SASToken = maskConfiguredSecret(azure.SASToken)
 			m.Azure = &azure
 		}
-		if c.Metering.LocalFS != nil {
-			m.LocalFS = new(*c.Metering.LocalFS)
-		}
 		masked.Metering = &m
 	}
 	if c.Encryption != nil {

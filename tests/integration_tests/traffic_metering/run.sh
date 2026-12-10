@@ -119,10 +119,7 @@ function wait_for_object_totals() {
 	while [ "$i" -lt "$timeout_sec" ]; do
 		local summary count got_base got_filtered got_redo
 		summary=$(collect_object_totals)
-		count=$(echo "$summary" | jq -r '.count')
-		got_base=$(echo "$summary" | jq -r '.totals."cf-base" // 0')
-		got_filtered=$(echo "$summary" | jq -r '.totals."cf-filtered" // 0')
-		got_redo=$(echo "$summary" | jq -r '.totals."cf-redo" // 0')
+		read -r count got_base got_filtered got_redo <<<"$(jq -r '[.count, (.totals."cf-base" // 0), (.totals."cf-filtered" // 0), (.totals."cf-redo" // 0)] | @tsv' <<<"$summary")"
 		if [ "$count" -ge "$min_count" ] &&
 			[ "$got_base" -eq "$exp_base" ] &&
 			[ "$got_filtered" -eq "$exp_filtered" ] &&
@@ -164,29 +161,20 @@ function run() {
 	start_ts=$(run_cdc_cli_tso_query "${UP_PD_HOST_1}" "${UP_PD_PORT_1}")
 
 	local base_uri filtered_uri redo_uri=""
-	local exp_filtered_s1 exp_filtered_s2 exp_filtered_s3
+	local exp_filtered_s1=29 exp_filtered_s2=6 exp_filtered_s3=6
 	case "$SINK_TYPE" in
 	kafka)
 		base_uri="kafka://127.0.0.1:9092/${topic_prefix}-base?protocol=open-protocol&partition-num=4&kafka-version=${KAFKA_VERSION}&max-message-bytes=10485760"
 		filtered_uri="kafka://127.0.0.1:9092/${topic_prefix}-filtered?protocol=open-protocol&partition-num=4&kafka-version=${KAFKA_VERSION}&max-message-bytes=10485760"
-		exp_filtered_s1=29
-		exp_filtered_s2=6
-		exp_filtered_s3=6
 		;;
 	storage)
 		base_uri="file://$WORK_DIR/storage_test/${topic_prefix}-base?flush-interval=2s&protocol=canal-json&enable-tidb-extension=true"
 		filtered_uri="file://$WORK_DIR/storage_test/${topic_prefix}-filtered?flush-interval=2s&protocol=canal-json&enable-tidb-extension=true"
-		exp_filtered_s1=29
-		exp_filtered_s2=6
-		exp_filtered_s3=6
 		;;
 	pulsar)
 		run_pulsar_cluster "$WORK_DIR" normal
 		base_uri="pulsar://127.0.0.1:6650/${topic_prefix}-base?protocol=canal-json&enable-tidb-extension=true"
 		filtered_uri="pulsar://127.0.0.1:6650/${topic_prefix}-filtered?protocol=canal-json&enable-tidb-extension=true"
-		exp_filtered_s1=29
-		exp_filtered_s2=6
-		exp_filtered_s3=6
 		;;
 	mysql)
 		base_uri="mysql://normal:123456@127.0.0.1:3306/"
@@ -214,13 +202,18 @@ function run() {
 		exp_redo_s3=262
 	fi
 
+	function apply_stage_sql() {
+		local sql_file=$1 ts cf
+		run_sql_file "$sql_file" "${UP_TIDB_HOST}" "${UP_TIDB_PORT}"
+		ts=$(run_cdc_cli_tso_query "${UP_PD_HOST_1}" "${UP_PD_PORT_1}")
+		for cf in "${active_cfs[@]}"; do
+			wait_changefeed_checkpoint "$cf" "$ts"
+		done
+	}
+
 	# Stage 1: DML + column filter + real 1-minute periodic report to MinIO.
-	run_sql_file "$CUR/data/stage1.sql" "${UP_TIDB_HOST}" "${UP_TIDB_PORT}"
-	local ts1 cf stage1_count
-	ts1=$(run_cdc_cli_tso_query "${UP_PD_HOST_1}" "${UP_PD_PORT_1}")
-	for cf in "${active_cfs[@]}"; do
-		wait_changefeed_checkpoint "$cf" "$ts1"
-	done
+	apply_stage_sql "$CUR/data/stage1.sql"
+	local stage1_count
 	stage1_count=$(wait_for_object_totals 3107 "$exp_filtered_s1" "$exp_redo_s1" 1 45)
 	for _ in $(seq 1 10); do
 		[ "$(scrape_metric_sum "$coord1" "ticdc_metering_pending_bytes")" -eq 0 ] && break
@@ -231,12 +224,7 @@ function run() {
 	# Stage 2: pause/resume + Stage 2 SQL + coordinator resign flush & takeover.
 	cdc_cli_changefeed pause -c "cf-filtered" --server="http://$coord1"
 	cdc_cli_changefeed resume -c "cf-filtered" --server="http://$coord1"
-	run_sql_file "$CUR/data/stage2.sql" "${UP_TIDB_HOST}" "${UP_TIDB_PORT}"
-	local ts2
-	ts2=$(run_cdc_cli_tso_query "${UP_PD_HOST_1}" "${UP_PD_PORT_1}")
-	for cf in "${active_cfs[@]}"; do
-		wait_changefeed_checkpoint "$cf" "$ts2"
-	done
+	apply_stage_sql "$CUR/data/stage2.sql"
 
 	local s2_base=3625
 	local s2_filtered=$((exp_filtered_s1 + exp_filtered_s2))
@@ -245,24 +233,16 @@ function run() {
 	local stage2_count
 	stage2_count=$(wait_for_object_totals "$s2_base" "$s2_filtered" "$s2_redo" $((stage1_count + 1)) 20)
 
-	local coord2="" j=0
-	while [ "$j" -lt 20 ]; do
+	local coord2=""
+	for _ in $(seq 1 20); do
 		coord2=$(get_coordinator_addr || true)
-		if [ -n "$coord2" ] && [ "$coord2" != "$coord1" ]; then
-			break
-		fi
-		j=$((j + 1))
+		[ -n "$coord2" ] && [ "$coord2" != "$coord1" ] && break
 		sleep 1
 	done
 	[ -n "$coord2" ] && [ "$coord2" != "$coord1" ]
 
 	# Stage 3: new coordinator anchoring + Stage 3 SQL + second resign flush.
-	run_sql_file "$CUR/data/stage3.sql" "${UP_TIDB_HOST}" "${UP_TIDB_PORT}"
-	local ts3
-	ts3=$(run_cdc_cli_tso_query "${UP_PD_HOST_1}" "${UP_PD_PORT_1}")
-	for cf in "${active_cfs[@]}"; do
-		wait_changefeed_checkpoint "$cf" "$ts3"
-	done
+	apply_stage_sql "$CUR/data/stage3.sql"
 
 	local s3_base=3887
 	local s3_filtered=$((s2_filtered + exp_filtered_s3))

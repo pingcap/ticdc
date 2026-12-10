@@ -129,9 +129,6 @@ func (m *accumulator) snapshot() ([]metering.Record, uint64) {
 	records := make([]metering.Record, 0, len(m.pending))
 	var total uint64
 	for cfID, bytes := range m.pending {
-		if bytes == 0 {
-			continue
-		}
 		total += bytes
 		records = append(records, metering.Record{
 			ChangefeedID:   cfID,

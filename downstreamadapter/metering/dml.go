@@ -23,7 +23,6 @@ import (
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/config"
 	"github.com/pingcap/ticdc/pkg/metering"
-	"github.com/pingcap/tidb/pkg/meta/model"
 )
 
 const maxCachedTablePlans = 4096
@@ -110,16 +109,7 @@ func (m *DMLMeter) planForTableInfo(tableInfo *common.TableInfo) []measuredColum
 		selector = m.selectors.GetForTableInfo(tableInfo)
 	}
 	cols := tableInfo.GetColumns()
-	plan := appendMeasuredColumns(make([]measuredColumn, 0, len(cols)), cols, selector)
-	if m.planCount.Load() < maxCachedTablePlans {
-		if _, loaded := m.plans.LoadOrStore(tableInfo, plan); !loaded {
-			m.planCount.Add(1)
-		}
-	}
-	return plan
-}
-
-func appendMeasuredColumns(dst []measuredColumn, cols []*model.ColumnInfo, selector commonEvent.Selector) []measuredColumn {
+	plan := make([]measuredColumn, 0, len(cols))
 	for idx, col := range cols {
 		if col == nil || col.IsVirtualGenerated() {
 			continue
@@ -127,12 +117,17 @@ func appendMeasuredColumns(dst []measuredColumn, cols []*model.ColumnInfo, selec
 		if selector != nil && !selector.Select(col) {
 			continue
 		}
-		dst = append(dst, measuredColumn{
+		plan = append(plan, measuredColumn{
 			offset:   int32(idx),
 			typeCode: col.GetType(),
 		})
 	}
-	return dst
+	if m.planCount.Load() < maxCachedTablePlans {
+		if _, loaded := m.plans.LoadOrStore(tableInfo, plan); !loaded {
+			m.planCount.Add(1)
+		}
+	}
+	return plan
 }
 
 func dmlEventRowRange(event *commonEvent.DMLEvent) (start, end int) {
