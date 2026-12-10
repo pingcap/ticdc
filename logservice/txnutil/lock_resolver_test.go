@@ -26,6 +26,7 @@ import (
 	"github.com/pingcap/kvproto/pkg/keyspacepb"
 	"github.com/pingcap/kvproto/pkg/kvrpcpb"
 	appcontext "github.com/pingcap/ticdc/pkg/common/context"
+	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/keyspace"
 	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -495,4 +496,122 @@ func (c *hijackCheckClient) SendRequest(ctx context.Context, addr string, req *t
 		c.onCheck(req.CheckTxnStatus())
 	}
 	return c.Client.SendRequest(ctx, addr, req, timeout)
+}
+
+func TestResolveDataLocksCachesKeyspaceStorage(t *testing.T) {
+	wrapper := &kvrpcpb.LockInfo{LockType: kvrpcpb.Op_SharedLock}
+	for i := range scanLockLimit {
+		wrapper.SharedLockInfos = append(wrapper.SharedLockInfos, &kvrpcpb.LockInfo{
+			Key: []byte("m"), LockType: kvrpcpb.Op_Lock, LockVersion: uint64(i + 1),
+		})
+	}
+	ctx := context.Background()
+	var regionID uint64
+	var starts [][]byte
+	store, err := mockstore.NewMockStore(
+		mockstore.WithClusterInspector(func(c testutils.Cluster) { _, _, regionID = mockstore.BootstrapWithSingleStore(c) }),
+		mockstore.WithClientHijacker(func(c tikv.Client) tikv.Client {
+			return lockScanClient{c, func(scan *kvrpcpb.ScanLockRequest) []*kvrpcpb.LockInfo {
+				starts = append(starts, scan.StartKey)
+				if len(scan.StartKey) == 0 {
+					return []*kvrpcpb.LockInfo{wrapper}
+				}
+				return nil
+			}}
+		}),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+
+	meta := &keyspacepb.KeyspaceMeta{Name: "test"}
+	lookupErr := errors.New("transient pd error")
+	manager := keyspace.NewMockManager(gomock.NewController(t))
+	gomock.InOrder(
+		manager.EXPECT().GetKeyspaceByID(ctx, uint32(1)).Return(nil, lookupErr).Times(1),
+		manager.EXPECT().GetKeyspaceByID(ctx, uint32(1)).Return(meta, nil).Times(1),
+		manager.EXPECT().GetStorage(ctx, meta.Name).Return(store, nil).Times(1),
+	)
+	previous, _ := appcontext.TryGetService[keyspace.Manager](appcontext.KeyspaceManager)
+	t.Cleanup(func() { appcontext.SetService(appcontext.KeyspaceManager, previous) })
+	appcontext.SetService[keyspace.Manager](appcontext.KeyspaceManager, manager)
+
+	r := NewDataLockResolver()
+	_, err = r.ResolveDataLocks(ctx, 1, regionID, 2000, nil)
+	require.ErrorIs(t, err, lookupErr)
+
+	next, err := r.ResolveDataLocks(ctx, 1, regionID, 2000, nil)
+	require.NoError(t, err)
+	require.Equal(t, []byte{'m', 0}, next)
+
+	next, err = r.ResolveDataLocks(ctx, 1, regionID, 2000, next)
+	require.NoError(t, err)
+	require.Nil(t, next)
+	require.Len(t, starts, 2)
+}
+
+func TestResolveTailSharedLockFoundCounterNoDoubleCount(t *testing.T) {
+	ctx := context.Background()
+	pageLocks := make([]*kvrpcpb.LockInfo, 0, scanLockLimit)
+	for i := range scanLockLimit - 1 {
+		pageLocks = append(pageLocks, &kvrpcpb.LockInfo{
+			Key:         []byte(fmt.Sprintf("k%04d", i)),
+			PrimaryLock: []byte("p"),
+			LockVersion: 10,
+			LockType:    kvrpcpb.Op_Put,
+			LockTtl:     1,
+		})
+	}
+	truncatedTail := &kvrpcpb.LockInfo{
+		Key:      []byte("s"),
+		LockType: kvrpcpb.Op_SharedLock,
+		SharedLockInfos: []*kvrpcpb.LockInfo{
+			{Key: []byte("s"), PrimaryLock: []byte("ps1"), LockVersion: 20, LockType: kvrpcpb.Op_Lock, LockTtl: 1},
+		},
+	}
+	pageLocks = append(pageLocks, truncatedTail)
+	fullTail := &kvrpcpb.LockInfo{
+		Key:      []byte("s"),
+		LockType: kvrpcpb.Op_SharedLock,
+		SharedLockInfos: []*kvrpcpb.LockInfo{
+			{Key: []byte("s"), PrimaryLock: []byte("ps1"), LockVersion: 20, LockType: kvrpcpb.Op_Lock, LockTtl: 1},
+			{Key: []byte("s"), PrimaryLock: []byte("ps2"), LockVersion: 21, LockType: kvrpcpb.Op_Lock, LockTtl: 1},
+			{Key: []byte("s"), PrimaryLock: []byte("ps3"), LockVersion: 22, LockType: kvrpcpb.Op_Lock, LockTtl: 1},
+		},
+	}
+
+	var regionID uint64
+	var pageScans, pointScans int
+	store, err := mockstore.NewMockStore(
+		mockstore.WithClusterInspector(func(c testutils.Cluster) { _, _, regionID = mockstore.BootstrapWithSingleStore(c) }),
+		mockstore.WithClientHijacker(func(c tikv.Client) tikv.Client {
+			return lockScanClient{c, func(scan *kvrpcpb.ScanLockRequest) []*kvrpcpb.LockInfo {
+				if scan.Limit == 0 && bytes.Equal(scan.StartKey, []byte("s")) {
+					pointScans++
+					return []*kvrpcpb.LockInfo{fullTail}
+				}
+				pageScans++
+				if len(scan.StartKey) == 0 {
+					return pageLocks
+				}
+				return nil
+			}}
+		}),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+
+	meta := &keyspacepb.KeyspaceMeta{Name: "test"}
+	manager := keyspace.NewMockManager(gomock.NewController(t))
+	manager.EXPECT().GetKeyspaceByID(ctx, uint32(1)).Return(meta, nil).Times(1)
+	manager.EXPECT().GetStorage(ctx, meta.Name).Return(store, nil).Times(1)
+	previous, _ := appcontext.TryGetService[keyspace.Manager](appcontext.KeyspaceManager)
+	t.Cleanup(func() { appcontext.SetService(appcontext.KeyspaceManager, previous) })
+	appcontext.SetService[keyspace.Manager](appcontext.KeyspaceManager, manager)
+
+	foundBefore := testutil.ToFloat64(metricResolveLockFoundCounter)
+	err = NewLockerResolver().Resolve(ctx, 1, regionID, 2000)
+	require.NoError(t, err)
+	require.Equal(t, 2, pageScans)
+	require.Equal(t, 1, pointScans)
+	require.Equal(t, foundBefore+float64(scanLockLimit-1+len(fullTail.SharedLockInfos)), testutil.ToFloat64(metricResolveLockFoundCounter))
 }
