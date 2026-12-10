@@ -158,16 +158,19 @@ func keylessRepairKey(tableID int64) []byte {
 // filtered, so current upstream metadata alone cannot prove a repair is safe.
 func (e *PersistedDDLEvent) repairColumnsAvailable() bool {
 	if e.RepairBase != nil {
-		return e.repairColumnsAvailableIn(e.RepairBase.After)
+		return e.repairColumnsAvailableIn(e.RepairBase.Before) || e.repairColumnsAvailableIn(e.RepairBase.After)
 	}
 	return e.repairColumnsAvailableIn(e.ExtraTableInfo.ToTiDBTableInfo())
 }
 
 func (e *PersistedDDLEvent) repairColumnsAvailableForFilter(f filter.Filter) (bool, error) {
-	if e.RepairBase == nil || f == nil {
+	if e.RepairBase == nil {
 		return e.repairColumnsAvailable(), nil
 	}
 	base := e.RepairBase
+	if f == nil {
+		return e.repairColumnsAvailableIn(base.After), nil
+	}
 	ignored, notSync, err := filterDDL(f, base.SchemaName, base.TableName, base.Query,
 		model.ActionType(base.Type), base.Before, base.StartTs)
 	if err != nil {
@@ -243,7 +246,7 @@ func (p *persistentStorage) loadKeylessRepairState(snap *pebble.Snapshot, event 
 	if err != nil {
 		return false, errors.WrapError(errors.ErrMetaOpFailed, err)
 	}
-	defer iter.Close()
+	defer func() { _ = iter.Close() }()
 	seek := keyWithMask(keylessRepairVersionKey(event.TableID, event.FinishedTs), math.MaxUint64)
 	for valid := iter.SeekLT(seek); valid; valid = iter.Prev() {
 		value, err := decryptValueIfNeeded(iter.Key(), iter.Value(), p.encryptionManager, p.keyspaceID)
@@ -270,7 +273,7 @@ func gcKeylessRepairHistory(db *pebble.DB, batch *pebble.Batch, gcTs uint64) err
 	if err != nil {
 		return errors.WrapError(errors.ErrMetaOpFailed, err)
 	}
-	defer iter.Close()
+	defer func() { _ = iter.Close() }()
 	var owner, anchor []byte
 	for iter.First(); iter.Valid(); iter.Next() {
 		key := iter.Key()

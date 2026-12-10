@@ -330,6 +330,12 @@ func (z *DDLEventInRedoLog) DecodeMsg(dc *msgp.Reader) (err error) {
 					return
 				}
 			}
+		case "require-all-ddl-changes":
+			z.RequireAllDDLChanges, err = dc.ReadBool()
+			if err != nil {
+				err = msgp.WrapError(err, "RequireAllDDLChanges")
+				return
+			}
 		default:
 			err = dc.Skip()
 			if err != nil {
@@ -343,9 +349,9 @@ func (z *DDLEventInRedoLog) DecodeMsg(dc *msgp.Reader) (err error) {
 
 // EncodeMsg implements msgp.Encodable
 func (z *DDLEventInRedoLog) EncodeMsg(en *msgp.Writer) (err error) {
-	// map header, size 8
+	// map header, size 9
 	// write "start-ts"
-	err = en.Append(0x88, 0xa8, 0x73, 0x74, 0x61, 0x72, 0x74, 0x2d, 0x74, 0x73)
+	err = en.Append(0x89, 0xa8, 0x73, 0x74, 0x61, 0x72, 0x74, 0x2d, 0x74, 0x73)
 	if err != nil {
 		return
 	}
@@ -466,15 +472,25 @@ func (z *DDLEventInRedoLog) EncodeMsg(en *msgp.Writer) (err error) {
 			return
 		}
 	}
+	// write "require-all-ddl-changes"
+	err = en.Append(0xb7, 0x72, 0x65, 0x71, 0x75, 0x69, 0x72, 0x65, 0x2d, 0x61, 0x6c, 0x6c, 0x2d, 0x64, 0x64, 0x6c, 0x2d, 0x63, 0x68, 0x61, 0x6e, 0x67, 0x65, 0x73)
+	if err != nil {
+		return
+	}
+	err = en.WriteBool(z.RequireAllDDLChanges)
+	if err != nil {
+		err = msgp.WrapError(err, "RequireAllDDLChanges")
+		return
+	}
 	return
 }
 
 // MarshalMsg implements msgp.Marshaler
 func (z *DDLEventInRedoLog) MarshalMsg(b []byte) (o []byte, err error) {
 	o = msgp.Require(b, z.Msgsize())
-	// map header, size 8
+	// map header, size 9
 	// string "start-ts"
-	o = append(o, 0x88, 0xa8, 0x73, 0x74, 0x61, 0x72, 0x74, 0x2d, 0x74, 0x73)
+	o = append(o, 0x89, 0xa8, 0x73, 0x74, 0x61, 0x72, 0x74, 0x2d, 0x74, 0x73)
 	o = msgp.AppendUint64(o, z.StartTs)
 	// string "commit-ts"
 	o = append(o, 0xa9, 0x63, 0x6f, 0x6d, 0x6d, 0x69, 0x74, 0x2d, 0x74, 0x73)
@@ -538,6 +554,9 @@ func (z *DDLEventInRedoLog) MarshalMsg(b []byte) (o []byte, err error) {
 			return
 		}
 	}
+	// string "require-all-ddl-changes"
+	o = append(o, 0xb7, 0x72, 0x65, 0x71, 0x75, 0x69, 0x72, 0x65, 0x2d, 0x61, 0x6c, 0x6c, 0x2d, 0x64, 0x64, 0x6c, 0x2d, 0x63, 0x68, 0x61, 0x6e, 0x67, 0x65, 0x73)
+	o = msgp.AppendBool(o, z.RequireAllDDLChanges)
 	return
 }
 
@@ -679,6 +698,12 @@ func (z *DDLEventInRedoLog) UnmarshalMsg(bts []byte) (o []byte, err error) {
 					return
 				}
 			}
+		case "require-all-ddl-changes":
+			z.RequireAllDDLChanges, bts, err = msgp.ReadBoolBytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "RequireAllDDLChanges")
+				return
+			}
 		default:
 			bts, err = msgp.Skip(bts)
 			if err != nil {
@@ -721,6 +746,7 @@ func (z *DDLEventInRedoLog) Msgsize() (s int) {
 	for za0003 := range z.NeedAddedTables {
 		s += z.NeedAddedTables[za0003].Msgsize()
 	}
+	s += 24 + msgp.BoolSize
 	return
 }
 

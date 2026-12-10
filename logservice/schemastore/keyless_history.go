@@ -57,7 +57,6 @@ func (p *persistentStorage) recoverKeylessRepairBase(event *PersistedDDLEvent) e
 			return errors.WrapError(errors.ErrMetaOpFailed, err)
 		}
 		if len(jobs) == 0 {
-			complete = true
 			break
 		}
 		for _, job := range jobs {

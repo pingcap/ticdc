@@ -321,6 +321,13 @@ func (w *Writer) execDDLWithMaxRetries(event *commonEvent.DDLEvent) error {
 		if err != nil {
 			if errors.IsIgnorableMySQLDDLError(err) {
 				if event.RequireAllDDLChanges {
+					complete, checkErr := w.isRepairDDLComplete(event)
+					if checkErr != nil {
+						return checkErr
+					}
+					if complete {
+						return nil
+					}
 					return errors.WrapChangefeedUnretryableErr(errors.WrapError(errors.ErrExecDDLFailed, err, event.GetDDLQuery()))
 				}
 				log.Info("execute DDL failed, but error can be ignored",

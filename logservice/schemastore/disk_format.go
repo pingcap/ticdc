@@ -1317,7 +1317,7 @@ func loadAllPhysicalTablesAtTs(
 // be inferred from a keyless snapshot, so retain its separate key range.
 func resetSchemaCatalog(db *pebble.DB, storageID string) error {
 	batch := db.NewBatch()
-	defer batch.Close()
+	defer func() { _ = batch.Close() }()
 	const storageKey = "keyless_repair_storage"
 	previous, closer, err := db.Get([]byte(storageKey))
 	if err != nil && !errors.Is(err, pebble.ErrNotFound) {

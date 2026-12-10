@@ -449,6 +449,51 @@ func TestKeylessRepairDeliveredLossSchema(t *testing.T) {
 	require.NoError(t, p.close())
 }
 
+func TestKeylessRepairIgnoredLossSchema(t *testing.T) {
+	for _, tc := range []struct{ name, loss, later string }{
+		{"rename", "alter table a drop index uk, change column v w int", "alter table a change column w v int"},
+		{"type", "alter table a drop index uk, modify column v bigint", "alter table a modify column v int"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := commonEvent.NewEventTestHelper(t)
+			defer h.Close()
+			h.Tk().MustExec("use test")
+			create := h.DDL2Job("create table a (id int not null, v int, unique key uk(id))")
+			loss := h.DDL2Job(tc.loss)
+			rename := h.DDL2Job(tc.later)
+			index := h.DDL2Job("alter table a add index idx_v(v)")
+			path := t.TempDir()
+			p := newPersistentStorageForTest(path, []mockDBInfo{{dbInfo: &model.DBInfo{ID: create.SchemaID, Name: ast.NewCIStr("test")}}})
+			for _, job := range []*model.Job{create, loss, rename, index} {
+				require.NoError(t, p.handleDDLJob(job))
+			}
+			for _, replay := range []bool{false, true} {
+				if replay {
+					require.NoError(t, p.close())
+					p = loadPersistentStorageFromPathForTest(path, index.BinlogInfo.FinishedTS+1)
+				}
+				for _, ignored := range []bool{false, true} {
+					cfg := &config.FilterConfig{Rules: []string{"test.*"}}
+					if ignored {
+						cfg.EventFilters = []*config.EventFilterRule{{Matcher: []string{"test.a"}, IgnoreSQL: []string{"DROP INDEX.*uk"}}}
+					}
+					f, err := filter.NewFilter(cfg, "", false, false)
+					require.NoError(t, err)
+					events, err := p.fetchTableTriggerDDLEvents(f, nil, rename.BinlogInfo.FinishedTS, 10)
+					require.NoError(t, err)
+					if ignored {
+						require.Len(t, events, 1)
+						require.Equal(t, index.BinlogInfo.FinishedTS, events[0].FinishedTs)
+					} else {
+						require.Empty(t, events)
+					}
+				}
+			}
+			require.NoError(t, p.close())
+		})
+	}
+}
+
 func TestKeylessRepairFreshCapture(t *testing.T) {
 	h := commonEvent.NewEventTestHelper(t)
 	defer h.Close()
