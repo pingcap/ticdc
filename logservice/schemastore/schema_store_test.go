@@ -83,18 +83,6 @@ func (s *trackingSubscriptionClient) contains(subID logpuller.SubscriptionID) bo
 	return ok
 }
 
-<<<<<<< HEAD
-=======
-func (s *trackingSubscriptionClient) subscriptionPriorities() []cdcpb.ScanPriority {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	priorities := make([]cdcpb.ScanPriority, 0, len(s.priorities))
-	for _, priority := range s.priorities {
-		priorities = append(priorities, priority)
-	}
-	return priorities
-}
-
 func TestSchemaStoreCloseCancelsKeyspaceInitialization(t *testing.T) {
 	lifecycleCtx, lifecycleCancel := context.WithCancel(context.Background())
 	store := &schemaStore{
@@ -150,7 +138,6 @@ func TestSchemaStoreRejectsRegistrationAfterClose(t *testing.T) {
 	require.ErrorIs(t, store.RegisterKeyspace(context.Background(), keyspaceMeta), context.Canceled)
 }
 
->>>>>>> 8a809782a (schemastore: cancel snapshot initialization on shutdown (#6326))
 func TestRemoveTombstoneKeyspace(t *testing.T) {
 	const keyspaceID = uint32(42)
 	keyspaceMeta := common.KeyspaceMeta{ID: keyspaceID, Name: "tombstone-keyspace"}
