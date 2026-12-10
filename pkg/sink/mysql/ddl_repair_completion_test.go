@@ -69,6 +69,7 @@ func TestRepairDDLCompleteRealSchema(t *testing.T) {
 	for _, query := range []string{
 		"alter table a drop index uk, add index idx_v(v)",
 		"alter table a drop index uk, add column b int",
+		"alter table a drop index uk, add column b decimal",
 		"alter table a drop index uk, add primary key(id) nonclustered",
 		"alter table a drop index uk, add constraint fk_v foreign key(v) references p(id)",
 	} {
@@ -87,6 +88,43 @@ func TestRepairDDLCompleteRealSchema(t *testing.T) {
 			complete, err = repairDDLComplete(query, after, "test")
 			require.NoError(t, err)
 			require.True(t, complete, after)
+		})
+	}
+}
+
+func TestRepairColumnDefaults(t *testing.T) {
+	for _, tc := range []struct {
+		queryType, actualType string
+		complete              bool
+	}{
+		{"decimal", "decimal(10,0)", true},
+		{"decimal(12)", "decimal(12,0)", true},
+		{"numeric", "decimal(10,0)", true},
+		{"decimal unsigned", "decimal(10,0) unsigned", true},
+		{"decimal zerofill", "decimal(10,0) unsigned zerofill", true},
+		{"decimal zerofill", "decimal(10,0) unsigned", false},
+		{"int zerofill", "int(10) unsigned zerofill", true},
+		{"decimal", "decimal(11,0)", false},
+		{"decimal(12)", "decimal(12,2)", false},
+		{"decimal unsigned", "decimal(10,0)", false},
+		{"char", "char(1)", true},
+		{"binary", "binary(1)", true},
+		{"bit", "bit(1)", true},
+		{"datetime", "datetime(0)", true},
+		{"timestamp", "timestamp(0)", true},
+		{"time", "time(0)", true},
+		{"datetime", "datetime(3)", false},
+		{"char", "char(2)", false},
+		{"bit", "bit(2)", false},
+		{"year", "year(4)", true},
+		{"year", "int", false},
+		{"float(10,2)", "float(10,3)", false},
+	} {
+		t.Run(tc.queryType+"/"+tc.actualType, func(t *testing.T) {
+			complete, err := repairDDLComplete("alter table a drop index uk, add column b "+tc.queryType,
+				"create table a (b "+tc.actualType+")", "test")
+			require.NoError(t, err)
+			require.Equal(t, tc.complete, complete)
 		})
 	}
 }

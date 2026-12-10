@@ -206,6 +206,22 @@ func repairColumnDefinition(c *ast.ColumnDef) (string, error) {
 	if parsermysql.IsIntegerType(normalized.Tp.GetType()) {
 		normalized.Tp.SetFlen(-1)
 	}
+	// SHOW CREATE expands omitted dimensions. Fill semantic defaults only;
+	// explicitly declared lengths, precision and scale must still match.
+	switch normalized.Tp.GetType() {
+	case parsermysql.TypeNewDecimal, parsermysql.TypeString, parsermysql.TypeBit, parsermysql.TypeYear:
+		length, scale := parsermysql.GetDefaultFieldLengthAndDecimal(normalized.Tp.GetType())
+		if normalized.Tp.GetFlen() < 0 {
+			normalized.Tp.SetFlen(length)
+		}
+		if normalized.Tp.GetDecimal() < 0 {
+			normalized.Tp.SetDecimal(scale)
+		}
+	case parsermysql.TypeDatetime, parsermysql.TypeTimestamp, parsermysql.TypeDuration:
+		if normalized.Tp.GetDecimal() < 0 {
+			normalized.Tp.SetDecimal(0)
+		}
+	}
 	normalized.Options = nil
 	var options []string
 	for _, option := range c.Options {
