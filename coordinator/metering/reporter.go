@@ -31,7 +31,6 @@ import (
 const (
 	reportInterval       = time.Minute
 	shutdownFlushTimeout = 10 * time.Second
-	maxShutdownAttempts  = 5
 )
 
 // Reporter owns per-changefeed traffic aggregation and schedules per-minute delta
@@ -113,17 +112,17 @@ func (r *Reporter) handleTick(ctx context.Context, tickTime time.Time) (bool, er
 }
 
 func withShutdownGrace(parent context.Context, grace time.Duration) (context.Context, func()) {
-	uploadCtx, cancel := context.WithCancel(context.WithoutCancel(parent))
+	ctx, cancel := context.WithCancel(context.WithoutCancel(parent))
 	stop := context.AfterFunc(parent, func() {
 		timer := time.NewTimer(grace)
 		defer timer.Stop()
 		select {
 		case <-timer.C:
 			cancel()
-		case <-uploadCtx.Done():
+		case <-ctx.Done():
 		}
 	})
-	return uploadCtx, func() {
+	return ctx, func() {
 		stop()
 		cancel()
 	}
@@ -136,7 +135,9 @@ func (r *Reporter) reportAt(ctx context.Context, reportTime time.Time) error {
 	}
 	ts := reportTime.Truncate(time.Minute).Unix()
 
+	start := time.Now()
 	err := r.uploader.Upload(ctx, ts, records)
+	uploadDuration.Observe(time.Since(start).Seconds())
 	if err != nil {
 		if errors.Is(err, writer.ErrFileExists) {
 			uploadErrorTotal.WithLabelValues(uploadErrorReasonConflict).Inc()
@@ -165,10 +166,13 @@ func (r *Reporter) flushOnShutdown() {
 	ctx, cancel := context.WithTimeout(context.Background(), shutdownFlushTimeout)
 	defer cancel()
 
+	// Advance to subsequent whole-minute slots when rapid failovers or an earlier periodic upload
+	// already created the target object (writer.ErrFileExists). Up to 5 slot checks (millisecond
+	// HeadObject retries) run inside shutdownFlushTimeout (10s) to fit within the graceful shutdown budget.
 	err := retry.Do(ctx, func() error {
 		flushTS = flushTS.Add(time.Minute)
 		return r.reportAt(ctx, flushTS)
-	}, retry.WithMaxTries(maxShutdownAttempts),
+	}, retry.WithMaxTries(5),
 		retry.WithIsRetryableErr(func(err error) bool {
 			return errors.Is(err, writer.ErrFileExists)
 		}),

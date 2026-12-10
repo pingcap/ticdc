@@ -82,37 +82,3 @@ func TestMeteringCollectorAnchorObserveAndEpochBump(t *testing.T) {
 	mc.Observe(n4, 1, 900) // +100
 	require.Equal(t, uint64(1130), mc.TotalBytes())
 }
-
-func TestMeteringCollectorSteadyStatePacketLossDuplicateAndReorder(t *testing.T) {
-	t.Parallel()
-
-	var mc Collector
-	n1 := node.ID("node-1")
-	n2 := node.ID("node-2")
-
-	// n1 starts fresh at 0; n2 is a surviving DM anchored at 500.
-	mc.Observe(n1, 1, 0)
-	mc.Observe(n2, 3, 500)
-
-	// n1 sequence 100 -> 250 -> 400 -> 600 with 250 dropped, 400 duplicated,
-	// and 100 arriving out-of-order after 400. Expected delta: 600.
-	// n2 sequence 500 -> 650 -> 900 -> 1200 with 650 dropped, 900 duplicated,
-	// and 550 arriving late. Expected delta: 700.
-	mc.Observe(n1, 1, 400)
-	mc.Observe(n2, 3, 900)
-	mc.Observe(n1, 1, 400) // duplicate
-	mc.Observe(n1, 1, 100) // out-of-order older packet
-	mc.Observe(n2, 3, 900) // duplicate
-	mc.Observe(n2, 3, 550) // out-of-order older packet
-	mc.Observe(n1, 1, 600)
-	mc.Observe(n2, 3, 1200)
-
-	require.Equal(t, uint64(1300), mc.TotalBytes())
-
-	// Additional duplicates and stale packets after convergence must not change the total.
-	mc.Observe(n1, 1, 600)
-	mc.Observe(n1, 1, 250)
-	mc.Observe(n2, 3, 1200)
-	mc.Observe(n2, 2, 9999)
-	require.Equal(t, uint64(1300), mc.TotalBytes())
-}

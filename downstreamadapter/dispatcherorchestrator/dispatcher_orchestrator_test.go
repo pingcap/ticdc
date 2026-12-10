@@ -1345,46 +1345,7 @@ func TestHandleCloseRequestRecordsEpochZeroTombstoneForRemovedChangefeed(t *test
 	require.Empty(t, orchestrator.dispatcherManagers)
 }
 
-func TestHandleBootstrapRequestAssignsPerOrchestratorDmEpoch(t *testing.T) {
-	mc := messaging.NewMockMessageCenter()
-	setupBootstrapTestServices(t, mc, false)
-
-	bootstrapAndCheckDmEpoch := func(
-		orch *DispatcherOrchestrator,
-		cfName string,
-		wantDmEpoch uint64,
-	) {
-		cfID := common.NewChangeFeedIDWithName(cfName, "default")
-		configBytes, err := json.Marshal(newBootstrapResponseTestChangefeedConfig(cfID))
-		require.NoError(t, err)
-		req := &heartbeatpb.MaintainerBootstrapRequest{
-			ChangefeedID:    cfID.ToPB(),
-			Config:          configBytes,
-			StartTs:         100,
-			MaintainerEpoch: 1,
-		}
-		require.NoError(t, orch.handleBootstrapRequest(node.ID("maintainer"), req))
-		msg := requireMessage(t, mc.GetMessageChannel(), "bootstrap response was not sent")
-		resp, ok := msg.Message[0].(*heartbeatpb.MaintainerBootstrapResponse)
-		require.True(t, ok)
-		require.Equal(t, wantDmEpoch, resp.DmEpoch)
-		require.Zero(t, resp.MeteringBytes)
-		manager := orch.dispatcherManagers[cfID]
-		require.NotNil(t, manager)
-		cleanupDispatcherManager(t, manager)
-	}
-
-	orch1 := newTestDispatcherOrchestrator()
-	orch1.mc = mc
-	bootstrapAndCheckDmEpoch(orch1, "cf-1", 1)
-	bootstrapAndCheckDmEpoch(orch1, "cf-2", 2)
-
-	orch2 := newTestDispatcherOrchestrator()
-	orch2.mc = mc
-	bootstrapAndCheckDmEpoch(orch2, "cf-3", 1)
-}
-
-func TestHandleCloseRequestCarriesFinalDmEpochAndMeteringBytes(t *testing.T) {
+func TestDispatcherOrchestratorMeteringLifecycle(t *testing.T) {
 	original := config.GetGlobalServerConfig()
 	t.Cleanup(func() { config.StoreGlobalServerConfig(original) })
 	cfg := config.GetDefaultServerConfig()
@@ -1394,25 +1355,26 @@ func TestHandleCloseRequestCarriesFinalDmEpochAndMeteringBytes(t *testing.T) {
 	mc := messaging.NewMockMessageCenter()
 	setupBootstrapTestServices(t, mc, true)
 
-	cfID := common.NewChangeFeedIDWithName("cf-close", "default")
-	configBytes, err := json.Marshal(newBootstrapResponseTestChangefeedConfig(cfID))
+	cf1 := common.NewChangeFeedIDWithName("cf-1", "default")
+	configBytes1, err := json.Marshal(newBootstrapResponseTestChangefeedConfig(cf1))
 	require.NoError(t, err)
 
-	orch := newTestDispatcherOrchestrator()
-	orch.mc = mc
-	require.NoError(t, orch.handleBootstrapRequest(node.ID("maintainer"), &heartbeatpb.MaintainerBootstrapRequest{
-		ChangefeedID:                  cfID.ToPB(),
-		Config:                        configBytes,
+	orch1 := newTestDispatcherOrchestrator()
+	orch1.mc = mc
+	require.NoError(t, orch1.handleBootstrapRequest(node.ID("maintainer-1"), &heartbeatpb.MaintainerBootstrapRequest{
+		ChangefeedID:                  cf1.ToPB(),
+		Config:                        configBytes1,
 		TableTriggerEventDispatcherId: common.NewDispatcherID().ToPB(),
 		StartTs:                       100,
 		MaintainerEpoch:               1,
 	}))
-	bootMsg := requireMessage(t, mc.GetMessageChannel(), "bootstrap response was not sent")
-	bootResp := bootMsg.Message[0].(*heartbeatpb.MaintainerBootstrapResponse)
-	require.Equal(t, uint64(1), bootResp.DmEpoch)
-	manager := orch.dispatcherManagers[cfID]
-	require.NotNil(t, manager)
-	cleanupDispatcherManager(t, manager)
+	bootMsg1 := requireMessage(t, mc.GetMessageChannel(), "bootstrap response was not sent")
+	bootResp1 := bootMsg1.Message[0].(*heartbeatpb.MaintainerBootstrapResponse)
+	require.Equal(t, uint64(1), bootResp1.DmEpoch)
+	require.Zero(t, bootResp1.MeteringBytes)
+	manager1 := orch1.dispatcherManagers[cf1]
+	require.NotNil(t, manager1)
+	cleanupDispatcherManager(t, manager1)
 
 	tableInfo := common.WrapTableInfo("test", &model.TableInfo{
 		ID:   100,
@@ -1427,7 +1389,7 @@ func TestHandleCloseRequestCarriesFinalDmEpochAndMeteringBytes(t *testing.T) {
 	})
 	chk := chunk.NewChunkWithCapacity(tableInfo.GetFieldSlice(), 1)
 	chk.AppendInt64(0, 1)
-	tableTrigger := manager.GetTableTriggerEventDispatcher()
+	tableTrigger := manager1.GetTableTriggerEventDispatcher()
 	require.NotNil(t, tableTrigger)
 	ok := tableTrigger.AddDMLEventsToSink([]*commonEvent.DMLEvent{{
 		DispatcherID: tableTrigger.GetId(),
@@ -1439,83 +1401,80 @@ func TestHandleCloseRequestCarriesFinalDmEpochAndMeteringBytes(t *testing.T) {
 	}}, func() {})
 	require.True(t, ok)
 	require.Eventually(t, func() bool {
-		return manager.GetMeteringBytes() == 4
+		return manager1.GetMeteringBytes() == 4
 	}, time.Second, 10*time.Millisecond)
 
+	// Closing the DM returns the current DmEpoch and accumulated final MeteringBytes.
+	drainMessages := func() {
+		ch := mc.GetMessageChannel()
+		for {
+			select {
+			case <-ch:
+			default:
+				return
+			}
+		}
+	}
 	var closeResp *heartbeatpb.MaintainerCloseResponse
 	require.Eventually(t, func() bool {
-		if err := orch.handleCloseRequest(node.ID("maintainer"), &heartbeatpb.MaintainerCloseRequest{
-			ChangefeedID:    cfID.ToPB(),
+		if err := orch1.handleCloseRequest(node.ID("maintainer-1"), &heartbeatpb.MaintainerCloseRequest{
+			ChangefeedID:    cf1.ToPB(),
 			MaintainerEpoch: 1,
 		}); err != nil {
 			return false
 		}
-		msg := requireMessage(t, mc.GetMessageChannel(), "close response was not sent")
-		resp, ok := msg.Message[0].(*heartbeatpb.MaintainerCloseResponse)
-		if !ok || !resp.Success {
-			return false
+		for {
+			select {
+			case msg := <-mc.GetMessageChannel():
+				resp, ok := msg.Message[0].(*heartbeatpb.MaintainerCloseResponse)
+				if ok && resp.Success {
+					closeResp = resp
+					return true
+				}
+			case <-time.After(100 * time.Millisecond):
+				return false
+			}
 		}
-		closeResp = resp
-		return true
 	}, time.Second, 10*time.Millisecond)
-
 	require.Equal(t, uint64(1), closeResp.DmEpoch)
 	require.Equal(t, uint64(4), closeResp.MeteringBytes)
-	require.NotContains(t, orch.dispatcherManagers, cfID)
-}
+	require.NotContains(t, orch1.dispatcherManagers, cf1)
+	drainMessages()
 
-func TestHandleBootstrapRequestAssignsHigherDmEpochOnSameNodeRecreate(t *testing.T) {
-	mc := messaging.NewMockMessageCenter()
-	setupBootstrapTestServices(t, mc, false)
-
-	cfID := common.NewChangeFeedIDWithName("cf-recreate", "default")
-	configBytes, err := json.Marshal(newBootstrapResponseTestChangefeedConfig(cfID))
-	require.NoError(t, err)
-
-	orch := newTestDispatcherOrchestrator()
-	orch.mc = mc
-
-	// Initial creation on this node receives DmEpoch = 1.
-	require.NoError(t, orch.handleBootstrapRequest(node.ID("maintainer-1"), &heartbeatpb.MaintainerBootstrapRequest{
-		ChangefeedID:    cfID.ToPB(),
-		Config:          configBytes,
-		StartTs:         100,
-		MaintainerEpoch: 1,
-	}))
-	bootMsg1 := requireMessage(t, mc.GetMessageChannel(), "first bootstrap response was not sent")
-	bootResp1 := bootMsg1.Message[0].(*heartbeatpb.MaintainerBootstrapResponse)
-	require.Equal(t, uint64(1), bootResp1.DmEpoch)
-	manager1 := orch.dispatcherManagers[cfID]
-	require.NotNil(t, manager1)
-	cleanupDispatcherManager(t, manager1)
-
-	// Close the DM cleanly on the same node without restarting the process.
-	require.Eventually(t, func() bool {
-		if err := orch.handleCloseRequest(node.ID("maintainer-1"), &heartbeatpb.MaintainerCloseRequest{
-			ChangefeedID:    cfID.ToPB(),
-			MaintainerEpoch: 1,
-		}); err != nil {
-			return false
-		}
-		msg := requireMessage(t, mc.GetMessageChannel(), "close response was not sent")
-		resp, ok := msg.Message[0].(*heartbeatpb.MaintainerCloseResponse)
-		return ok && resp.Success
-	}, time.Second, 10*time.Millisecond)
-	require.NotContains(t, orch.dispatcherManagers, cfID)
-
-	// Recreating the same changefeed on the same DispatcherOrchestrator allocates a strictly higher DmEpoch = 2.
-	require.NoError(t, orch.handleBootstrapRequest(node.ID("maintainer-2"), &heartbeatpb.MaintainerBootstrapRequest{
-		ChangefeedID:    cfID.ToPB(),
-		Config:          configBytes,
+	// Recreating cf-1 on the same DispatcherOrchestrator allocates a strictly higher DmEpoch = 2.
+	require.NoError(t, orch1.handleBootstrapRequest(node.ID("maintainer-2"), &heartbeatpb.MaintainerBootstrapRequest{
+		ChangefeedID:    cf1.ToPB(),
+		Config:          configBytes1,
 		StartTs:         100,
 		MaintainerEpoch: 2,
 	}))
-	bootMsg2 := requireMessage(t, mc.GetMessageChannel(), "second bootstrap response was not sent")
+	bootMsg2 := requireMessage(t, mc.GetMessageChannel(), "recreate bootstrap response was not sent")
 	bootResp2 := bootMsg2.Message[0].(*heartbeatpb.MaintainerBootstrapResponse)
 	require.Equal(t, uint64(2), bootResp2.DmEpoch)
-	manager2 := orch.dispatcherManagers[cfID]
+	require.Zero(t, bootResp2.MeteringBytes)
+	manager2 := orch1.dispatcherManagers[cf1]
 	require.NotNil(t, manager2)
 	cleanupDispatcherManager(t, manager2)
+	drainMessages()
+
+	// A separate DispatcherOrchestrator allocates its own independent DmEpoch starting from 1.
+	cf2 := common.NewChangeFeedIDWithName("cf-2", "default")
+	configBytes2, err := json.Marshal(newBootstrapResponseTestChangefeedConfig(cf2))
+	require.NoError(t, err)
+	orch2 := newTestDispatcherOrchestrator()
+	orch2.mc = mc
+	require.NoError(t, orch2.handleBootstrapRequest(node.ID("maintainer-3"), &heartbeatpb.MaintainerBootstrapRequest{
+		ChangefeedID:    cf2.ToPB(),
+		Config:          configBytes2,
+		StartTs:         100,
+		MaintainerEpoch: 1,
+	}))
+	bootMsg3 := requireMessage(t, mc.GetMessageChannel(), "independent orchestrator bootstrap response was not sent")
+	bootResp3 := bootMsg3.Message[0].(*heartbeatpb.MaintainerBootstrapResponse)
+	require.Equal(t, uint64(1), bootResp3.DmEpoch)
+	manager3 := orch2.dispatcherManagers[cf2]
+	require.NotNil(t, manager3)
+	cleanupDispatcherManager(t, manager3)
 }
 
 func newBootstrapResponseTestChangefeedConfig(cfID common.ChangeFeedID) *config.ChangefeedConfig {

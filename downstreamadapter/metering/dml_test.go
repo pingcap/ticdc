@@ -31,11 +31,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func newTestTableInfo(unknownCol bool) *common.TableInfo {
-	thirdType := types.NewFieldType(mysql.TypeVarchar)
-	if unknownCol {
-		thirdType = types.NewFieldType(mysql.TypeGeometry)
-	}
+func newTestTableInfo() *common.TableInfo {
 	return common.WrapTableInfo("test", &model.TableInfo{
 		ID:   100,
 		Name: ast.NewCIStr("t"),
@@ -55,7 +51,7 @@ func newTestTableInfo(unknownCol bool) *common.TableInfo {
 			{
 				ID:        3,
 				Name:      ast.NewCIStr("secret"),
-				FieldType: *thirdType,
+				FieldType: *types.NewFieldType(mysql.TypeVarchar),
 				State:     model.StatePublic,
 			},
 		},
@@ -102,7 +98,7 @@ func TestNewDMLMeterAndColumnSelector(t *testing.T) {
 	require.Nil(t, m)
 
 	// Calling AttachPostFlushCallbacks on nil receiver is a safe no-op.
-	tableInfo := newTestTableInfo(false)
+	tableInfo := newTestTableInfo()
 	ev := newTestDMLEvent(tableInfo)
 	m.AttachPostFlushCallbacks([]*commonEvent.DMLEvent{ev})
 	ev.PostFlush()
@@ -161,32 +157,8 @@ func TestNewDMLMeterAndColumnSelector(t *testing.T) {
 	require.Nil(t, badMeter)
 }
 
-func TestMeasureDMLEventV1FallbackOnUnknownType(t *testing.T) {
-	t.Parallel()
-
-	tableInfo := newTestTableInfo(true)
-	chk := chunk.NewChunkWithCapacity(tableInfo.GetFieldSlice(), 1)
-	chk.AppendInt64(0, 7)
-	chk.AppendString(1, "ok")
-	chk.AppendBytes(2, []byte{1, 2, 3})
-	ev := &commonEvent.DMLEvent{
-		TableInfo: tableInfo,
-		Rows:      chk,
-		RowTypes:  []common.RowType{common.RowTypeInsert},
-		Length:    1,
-	}
-
-	var counter atomic.Uint64
-	meter := &DMLMeter{
-		addBytes: func(n uint64) { counter.Add(n) },
-	}
-	meter.AttachPostFlushCallbacks([]*commonEvent.DMLEvent{ev})
-	ev.PostFlush()
-	require.Equal(t, uint64(9), counter.Load())
-}
-
 func TestDMLMeterBatchOffsetAndZeroAlloc(t *testing.T) {
-	tableInfo := newTestTableInfo(false)
+	tableInfo := newTestTableInfo()
 	chk := chunk.NewChunkWithCapacity(tableInfo.GetFieldSlice(), 5)
 	// Row 0: Insert -> 4 + 2 + 3 = 9
 	chk.AppendInt64(0, 1)

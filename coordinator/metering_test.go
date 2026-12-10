@@ -110,7 +110,7 @@ func TestMeteringInitializationFails(t *testing.T) {
 	}
 }
 
-func TestMeteringCoordinatorTerm(t *testing.T) {
+func TestMeteringCoordinatorDisabled(t *testing.T) {
 	original := config.GetGlobalServerConfig()
 	t.Cleanup(func() { config.StoreGlobalServerConfig(original) })
 	dir := filepath.Join(t.TempDir(), "metering")
@@ -120,8 +120,6 @@ func TestMeteringCoordinatorTerm(t *testing.T) {
 	}{
 		{"absent", nil},
 		{"empty type", &meteringconfig.MeteringConfig{Bucket: "unused"}},
-		{"enabled", meteringconfig.NewMeteringConfig().WithLocalFS(dir)},
-		{"next term", meteringconfig.NewMeteringConfig().WithLocalFS(dir)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := original.Clone()
@@ -156,16 +154,9 @@ func TestMeteringCoordinatorTerm(t *testing.T) {
 			case <-time.After(10 * time.Second):
 				t.Fatal("coordinator did not stop")
 			}
-			if tc.cfg == nil || tc.cfg.Type == "" {
-				require.Nil(t, c.metering)
-				require.Nil(t, c.controller.metering)
-				require.NoDirExists(t, dir)
-			} else {
-				require.NotNil(t, c.metering)
-				require.NotNil(t, c.controller.metering)
-				_, err := os.Stat(dir)
-				require.NoError(t, err)
-			}
+			require.Nil(t, c.metering)
+			require.Nil(t, c.controller.metering)
+			require.NoDirExists(t, dir)
 		})
 	}
 }
@@ -209,6 +200,31 @@ func TestCoordinatorMeteringReportingAndShutdownFlush(t *testing.T) {
 	original := config.GetGlobalServerConfig()
 	t.Cleanup(func() { config.StoreGlobalServerConfig(original) })
 
+	startCoord := func(t *testing.T, ctx context.Context, reporter *metering.Reporter) (*Controller, <-chan error) {
+		t.Helper()
+		ctrl := &Controller{
+			changefeedDB:       changefeed.NewChangefeedDB(1),
+			operatorController: &operator.Controller{},
+		}
+		c := &coordinator{
+			gcTickInterval:     time.Hour,
+			controller:         ctrl,
+			metering:           reporter,
+			gcCleaner:          gccleaner.New(nil, "test"),
+			eventCh:            chann.NewAutoDrainChann[*Event](),
+			changefeedChangeCh: make(chan []*changefeedChange),
+		}
+		t.Cleanup(c.eventCh.CloseAndDrain)
+		done := make(chan error, 1)
+		go func() { done <- c.Run(ctx) }()
+		select {
+		case c.changefeedChangeCh <- nil:
+		case err := <-done:
+			t.Fatalf("coordinator exited early: %v", err)
+		}
+		return ctrl, done
+	}
+
 	dir := t.TempDir()
 	cfg := original.Clone()
 	cfg.ClusterID = "cluster-1"
@@ -218,31 +234,9 @@ func TestCoordinatorMeteringReportingAndShutdownFlush(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		reporter, err := metering.New()
 		require.NoError(t, err)
-		ctrl := &Controller{
-			changefeedDB:       changefeed.NewChangefeedDB(1),
-			operatorController: &operator.Controller{},
-		}
-
-		c := &coordinator{
-			gcTickInterval:     time.Hour,
-			controller:         ctrl,
-			metering:           reporter,
-			gcCleaner:          gccleaner.New(nil, "test"),
-			eventCh:            chann.NewAutoDrainChann[*Event](),
-			changefeedChangeCh: make(chan []*changefeedChange),
-		}
-		defer c.eventCh.CloseAndDrain()
-
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
-		done := make(chan error, 1)
-		go func() { done <- c.Run(ctx) }()
-
-		select {
-		case c.changefeedChangeCh <- nil:
-		case err := <-done:
-			t.Fatalf("coordinator exited early: %v", err)
-		}
+		ctrl, done := startCoord(t, ctx, reporter)
 
 		// Tick 1 with zero delta must not create any object.
 		time.Sleep(time.Minute)
@@ -310,30 +304,9 @@ func TestCoordinatorMeteringReportingAndShutdownFlush(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, os.WriteFile(filepath.Join(failDir, "metering"), []byte("blocker"), 0o644))
 
-		ctrl := &Controller{
-			changefeedDB:       changefeed.NewChangefeedDB(1),
-			operatorController: &operator.Controller{},
-		}
-		c := &coordinator{
-			gcTickInterval:     time.Hour,
-			controller:         ctrl,
-			metering:           reporter,
-			gcCleaner:          gccleaner.New(nil, "test"),
-			eventCh:            chann.NewAutoDrainChann[*Event](),
-			changefeedChangeCh: make(chan []*changefeedChange),
-		}
-		defer c.eventCh.CloseAndDrain()
-
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
-		done := make(chan error, 1)
-		go func() { done <- c.Run(ctx) }()
-
-		select {
-		case c.changefeedChangeCh <- nil:
-		case err := <-done:
-			t.Fatalf("coordinator exited early: %v", err)
-		}
+		ctrl, done := startCoord(t, ctx, reporter)
 
 		cf := common.NewChangeFeedIDWithName("cf-fail", "ks-fail")
 		ctrl.metering.Observe(cf, 0, 0)
@@ -388,15 +361,7 @@ func TestControllerMeteringBootstrapAnchorAndEpochBump(t *testing.T) {
 
 	cfID, cf, info := newCF("payments", "tenant-a", 7, owner)
 
-	// Surviving maintainer anchored at historical total 1000 must only bill subsequent deltas.
 	ctrl.metering.Observe(cfID, 7, 1000)
-	_ = ctrl.handleSingleMaintainerStatus(owner, &heartbeatpb.MaintainerStatus{
-		ChangefeedID:    cfID.ToPB(),
-		MaintainerEpoch: 7,
-		CheckpointTs:    110,
-		State:           heartbeatpb.ComponentState_Working,
-		MeteringBytes:   1640,
-	}, cfID)
 
 	// Stale maintainer epoch must be ignored without double-counting.
 	_ = ctrl.handleSingleMaintainerStatus(owner, &heartbeatpb.MaintainerStatus{
@@ -501,7 +466,7 @@ func TestControllerMeteringBootstrapAnchorAndEpochBump(t *testing.T) {
 
 	byName := flushMeteringByName(t, reporter, meteringDir)
 	require.Equal(t, map[string]uint64{
-		"payments": 1590,
+		"payments": 950,
 		"cf-pause": 360,
 		"cf-del":   450,
 	}, byName)

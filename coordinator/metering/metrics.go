@@ -48,6 +48,15 @@ var (
 			Name:      "upload_error_total",
 			Help:      "Total number of traffic metering upload errors by reason.",
 		}, []string{"reason"})
+
+	uploadDuration = prometheus.NewHistogram(
+		prometheus.HistogramOpts{
+			Namespace: "ticdc",
+			Subsystem: "metering",
+			Name:      "upload_duration_seconds",
+			Help:      "Bucketed histogram of traffic metering upload duration in seconds.",
+			Buckets:   prometheus.ExponentialBuckets(0.01, 2, 13),
+		})
 )
 
 // RegisterMetrics registers the metrics owned by this package.
@@ -55,4 +64,5 @@ func RegisterMetrics(registry *prometheus.Registry) {
 	registry.MustRegister(uploadedBytesTotal)
 	registry.MustRegister(pendingBytesGauge)
 	registry.MustRegister(uploadErrorTotal)
+	registry.MustRegister(uploadDuration)
 }

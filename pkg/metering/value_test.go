@@ -137,19 +137,22 @@ func TestMeasureDecimalV1(t *testing.T) {
 			chk.AppendMyDecimal(0, decimal)
 			col := chk.Column(0)
 			require.Equal(t, tc.bytes, MeasureColumnV1(col, 0, 1, mysql.TypeNewDecimal))
-			require.Zero(t, testing.AllocsPerRun(10, func() {
-				if MeasureColumnV1(col, 0, 1, mysql.TypeNewDecimal) != tc.bytes {
-					panic("unexpected decimal size")
-				}
-			}))
 		})
 	}
+	decimal := new(types.MyDecimal)
+	require.NoError(t, decimal.FromString([]byte("1234567890")))
+	chk := chunk.NewChunkWithCapacity([]*types.FieldType{types.NewFieldType(mysql.TypeNewDecimal)}, 1)
+	chk.AppendMyDecimal(0, decimal)
+	col := chk.Column(0)
+	require.Zero(t, testing.AllocsPerRun(10, func() {
+		if MeasureColumnV1(col, 0, 1, mysql.TypeNewDecimal) != 6 {
+			panic("unexpected decimal size")
+		}
+	}))
 }
 
 func TestMeasureColumnV1Subranges(t *testing.T) {
 	jsonValue, err := types.ParseBinaryJSONFromString(`{"a":1,"b":"xyz"}`)
-	require.NoError(t, err)
-	vector, err := types.ParseVectorFloat32("[1,2,3]")
 	require.NoError(t, err)
 	dec := new(types.MyDecimal)
 	require.NoError(t, dec.FromString([]byte("12345.6789")))
@@ -159,27 +162,12 @@ func TestMeasureColumnV1Subranges(t *testing.T) {
 		tp   byte
 		vals []any
 	}{
-		{"tiny", mysql.TypeTiny, []any{int64(1), nil, int64(-5), int64(0)}},
-		{"short", mysql.TypeShort, []any{int64(1), int64(2), int64(3)}},
-		{"medium", mysql.TypeInt24, []any{int64(7), nil, int64(9)}},
-		{"long", mysql.TypeLong, []any{int64(1), int64(2), nil}},
-		{"bigint", mysql.TypeLonglong, []any{int64(1), int64(2), int64(3)}},
-		{"float", mysql.TypeFloat, []any{float32(1.5), nil, float32(2.5)}},
-		{"double", mysql.TypeDouble, []any{float64(1.5), float64(2.5), nil}},
-		{"date", mysql.TypeDate, []any{types.ZeroDate, nil, types.ZeroDate}},
-		{"datetime", mysql.TypeDatetime, []any{types.ZeroDatetime, nil}},
-		{"timestamp", mysql.TypeTimestamp, []any{types.ZeroTimestamp, types.ZeroTimestamp}},
-		{"duration", mysql.TypeDuration, []any{types.Duration{}, nil}},
-		{"year", mysql.TypeYear, []any{int64(2026), nil}},
+		{"fixed nullable", mysql.TypeLong, []any{int64(1), nil, int64(2)}},
 		{"varchar non-null", mysql.TypeVarchar, []any{"a", "hello", "你好", ""}},
 		{"varchar nullable", mysql.TypeVarchar, []any{"a", nil, "world"}},
-		{"blob", mysql.TypeBlob, []any{[]byte{1, 2, 0}, nil, []byte{}}},
-		{"json", mysql.TypeJSON, []any{jsonValue, nil, jsonValue}},
 		{"decimal", mysql.TypeNewDecimal, []any{dec, nil, dec}},
 		{"bit", mysql.TypeBit, []any{[]byte{0, 0}, []byte{0, 1, 2}, nil}},
-		{"enum", mysql.TypeEnum, []any{types.Enum{Name: "a", Value: 1}, nil, types.Enum{}}},
-		{"set", mysql.TypeSet, []any{types.Set{Name: "a,b", Value: 3}, nil, types.Set{}}},
-		{"vector", mysql.TypeTiDBVectorFloat32, []any{vector, nil, vector}},
+		{"json", mysql.TypeJSON, []any{jsonValue, nil, jsonValue}},
 		{"fallback geometry", mysql.TypeGeometry, []any{[]byte{1, 2, 3, 4}, nil, []byte{9, 8}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

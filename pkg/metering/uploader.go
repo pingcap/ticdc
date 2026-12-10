@@ -25,11 +25,11 @@ import (
 	"time"
 
 	"github.com/pingcap/log"
-	sdkcommon "github.com/pingcap/metering_sdk/common"
+	meteringCommon "github.com/pingcap/metering_sdk/common"
 	"github.com/pingcap/metering_sdk/config"
 	"github.com/pingcap/metering_sdk/storage"
 	"github.com/pingcap/metering_sdk/writer"
-	"github.com/pingcap/metering_sdk/writer/metering"
+	metering "github.com/pingcap/metering_sdk/writer/metering"
 	"github.com/pingcap/ticdc/pkg/common"
 	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/retry"
@@ -57,7 +57,7 @@ type Record struct {
 // retaining deltas across unsuccessful Upload attempts.
 type Uploader struct {
 	mu      sync.Mutex
-	writer  *meteringwriter.MeteringWriter
+	writer  *metering.MeteringWriter
 	tracker *uploadTracker
 	selfID  string
 	closed  bool
@@ -95,7 +95,7 @@ func NewUploader(c *config.MeteringConfig, clusterID string) (*Uploader, error) 
 	}
 	tracker := &uploadTracker{ObjectStorageProvider: provider}
 	return &Uploader{
-		writer:  meteringwriter.NewMeteringWriterFromConfig(tracker, config.DefaultConfig().WithOverwriteExisting(false), c),
+		writer:  metering.NewMeteringWriterFromConfig(tracker, config.DefaultConfig().WithOverwriteExisting(false), c),
 		tracker: tracker,
 		selfID:  selfID,
 	}, nil
@@ -120,14 +120,14 @@ func (u *Uploader) Upload(ctx context.Context, timestamp int64, records []Record
 			"version":    RecordVersion1,
 			"cluster_id": record.ChangefeedID.Keyspace(),
 			"changefeed": record.ChangefeedID.Name(),
-			"effective_bytes": sdkcommon.MeteringValue{
+			"effective_bytes": meteringCommon.MeteringValue{
 				Value: record.EffectiveBytes,
 				Unit:  BytesUnit,
 			},
 		})
 	}
 
-	return u.write(ctx, &sdkcommon.MeteringData{
+	return u.write(ctx, &meteringCommon.MeteringData{
 		SelfID:    u.selfID,
 		Timestamp: timestamp,
 		Category:  reportCategory,
@@ -135,29 +135,29 @@ func (u *Uploader) Upload(ctx context.Context, timestamp int64, records []Record
 	})
 }
 
-func (u *Uploader) write(ctx context.Context, data *sdkcommon.MeteringData) error {
+func (u *Uploader) write(ctx context.Context, data *meteringCommon.MeteringData) error {
 	u.tracker.uploaded = false
 
-	err := retry.Do(
-		ctx,
-		func() error {
-			hadPriorUpload := u.tracker.uploaded
-			attemptCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			err := u.writer.Write(attemptCtx, data)
-			cancel()
-			if err == nil {
-				return nil
-			}
-			if errors.Is(err, writer.ErrFileExists) && hadPriorUpload {
-				// A prior attempt confirmed absence before calling Upload, so ErrFileExists on
-				// retry means that earlier Upload succeeded on storage.
-				return nil
-			}
-			return err
-		},
-		retry.WithBackoffBaseDelay(500),
-		retry.WithBackoffMaxDelay(2000),
-		retry.WithMaxTries(3),
+	// Retry transient storage/network failures so periodic uploads do not immediately fail and trigger
+	// coordinator resign (which drops unreported in-memory deltas). With 5 tries, an 8s per-attempt
+	// timeout, and 1s-5s backoff, fast failures recover over ~6s-15s while worst-case timeouts stay
+	// within the 60s reporting interval (5*8s + 15s = 55s); shutdown flushes remain capped by ctx (10s).
+	err := retry.Do(ctx, func() error {
+		ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		err := u.writer.Write(ctx, data)
+		cancel()
+		if err == nil {
+			return nil
+		}
+		if errors.Is(err, writer.ErrFileExists) && u.tracker.uploaded {
+			// A prior attempt confirmed absence before calling Upload, so ErrFileExists on
+			// retry means that earlier Upload succeeded on storage.
+			return nil
+		}
+		return err
+	}, retry.WithBackoffBaseDelay(1000),
+		retry.WithBackoffMaxDelay(5000),
+		retry.WithMaxTries(5),
 		retry.WithIsRetryableErr(isRetryableUploadError),
 	)
 	return errors.WrapError(errors.ErrExternalStorageAPI, util.MaskSensitiveDataInURLError(err))

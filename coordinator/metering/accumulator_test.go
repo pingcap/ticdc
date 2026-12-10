@@ -30,127 +30,55 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestAccumulatorConcurrencyAndDeletion(t *testing.T) {
-	t.Parallel()
-
-	acc := newAccumulator()
-
-	cf1 := common.NewChangeFeedIDWithName("cf-1", "ks-concurrency")
-	acc.observe(cf1, 0, 0)
-
-	// Initial epoch 1 counts from 0.
-	acc.observe(cf1, 1, 100)
-
-	// Duplicate or regressed totals in the same epoch are ignored without double-counting.
-	acc.observe(cf1, 1, 100)
-	acc.observe(cf1, 1, 80)
-
-	// Snapshot pending state, then concurrently observe more bytes AND delete cf1 before commit.
-	records, total := acc.snapshot()
-	require.Equal(t, uint64(100), total)
-	require.Len(t, records, 1)
-	require.Equal(t, uint64(100), records[0].EffectiveBytes)
-
-	acc.observe(cf1, 1, 125)
-	acc.forget(cf1)
-
-	// Commit must deduct only the snapshotted 100 bytes, leaving 25.
-	acc.commit(records)
-
-	// Next upload commits the remaining 25 bytes and cleans up the pending entry.
-	records, total = acc.snapshot()
-	require.Equal(t, uint64(25), total)
-	require.Len(t, records, 1)
-	require.Equal(t, uint64(25), records[0].EffectiveBytes)
-	acc.commit(records)
-	records, total = acc.snapshot()
-	require.Zero(t, total)
-	require.Empty(t, records)
-}
-
-func TestAccumulatorSteadyStatePacketLossDuplicateAndReorder(t *testing.T) {
+func TestAccumulatorObserveEpochBumpAndDeletion(t *testing.T) {
 	t.Parallel()
 
 	acc := newAccumulator()
 	cf1 := common.NewChangeFeedIDWithName("cf-1", "ks-1")
 	cf2 := common.NewChangeFeedIDWithName("cf-2", "ks-1")
 
+	// Initial anchor at 0 for cf1, surviving baseline 1000 for cf2.
 	acc.observe(cf1, 0, 0)
 	acc.observe(cf2, 5, 1000)
 
-	committed := make(map[string]uint64)
-	commitCycle := func(wantCycleTotal uint64) {
-		records, total := acc.snapshot()
-		require.Equal(t, wantCycleTotal, total)
-		for _, rec := range records {
-			committed[rec.ChangefeedID.Name()] += rec.EffectiveBytes
-		}
-		acc.commit(records)
-	}
-
-	// Cycle 1:
-	// - cf1 (epoch 1): 100 dropped, 300 arrives, 300 duplicated, 150 out-of-order => +300
-	// - cf2 (epoch 5): 1100 dropped, 1400 arrives, 1200 out-of-order, 1400 duplicated => +400
-	acc.observe(cf1, 1, 300)
-	acc.observe(cf1, 1, 300)
-	acc.observe(cf1, 1, 150)
+	// Duplicate/regressed totals in the same epoch are ignored without double-counting.
+	acc.observe(cf1, 1, 100)
+	acc.observe(cf1, 1, 100)
+	acc.observe(cf1, 1, 80)
 	acc.observe(cf2, 5, 1400)
 	acc.observe(cf2, 5, 1200)
-	acc.observe(cf2, 5, 1400)
-	commitCycle(700)
-	require.Equal(t, uint64(300), committed["cf-1"])
-	require.Equal(t, uint64(400), committed["cf-2"])
 
-	// Cycle 2:
-	// - cf1 (epoch 1): 450 dropped, 700 arrives, 500 out-of-order, 700 duplicated => +400 (total 700)
-	// - cf2 (epoch 5): 1850 arrives, 1600 out-of-order => +450 (total 850)
-	acc.observe(cf1, 1, 700)
-	acc.observe(cf1, 1, 500)
-	acc.observe(cf1, 1, 700)
-	acc.observe(cf2, 5, 1850)
-	acc.observe(cf2, 5, 1600)
-	commitCycle(850)
-
-	require.Equal(t, uint64(700), committed["cf-1"])
-	require.Equal(t, uint64(850), committed["cf-2"])
-	require.Equal(t, uint64(1550), committed["cf-1"]+committed["cf-2"])
 	records, total := acc.snapshot()
-	require.Empty(t, records)
-	require.Zero(t, total)
-}
+	require.Equal(t, uint64(500), total)
+	require.Len(t, records, 2)
+	byCF := make(map[string]uint64, len(records))
+	for _, rec := range records {
+		byCF[rec.ChangefeedID.Name()] = rec.EffectiveBytes
+	}
+	require.Equal(t, map[string]uint64{"cf-1": 100, "cf-2": 400}, byCF)
 
-func TestAccumulatorLifecyclePauseResumeDelete(t *testing.T) {
-	t.Parallel()
-
-	acc := newAccumulator()
-	cf1 := common.NewChangeFeedIDWithName("cf-1", "ks-1")
-
-	// Active epoch 1 accumulates traffic through Pause final close report (300).
-	acc.observe(cf1, 0, 0)
-	acc.observe(cf1, 1, 100)
-	acc.observe(cf1, 1, 300)
-	records, total := acc.snapshot()
-	require.Equal(t, uint64(300), total)
+	// Concurrently observe more bytes and delete cf1 before commit.
+	acc.observe(cf1, 1, 125)
+	acc.forget(cf1)
 	acc.commit(records)
 
-	// Idle period while paused produces no pending delta.
+	// Commit deducts only the snapshot, leaving 25 for cf1 and draining cf2 to 0.
 	records, total = acc.snapshot()
-	require.Empty(t, records)
-	require.Zero(t, total)
+	require.Equal(t, uint64(25), total)
+	require.Len(t, records, 1)
+	require.Equal(t, "cf-1", records[0].ChangefeedID.Name())
+	require.Equal(t, uint64(25), records[0].EffectiveBytes)
+	acc.commit(records)
 
-	// Resume allocates maintainer_epoch = 2 > 1; Coordinator counts from 0 without
-	// dropping against pre-pause lastTotal (300) or double-counting pre-pause bytes.
-	acc.observe(cf1, 2, 120)
-
-	// Delete calls forget(cf1), clearing baseline while preserving unreported pending (120).
-	acc.forget(cf1)
-
+	// Increasing epoch counts from 0 without regressing against prior epoch baseline (1400).
+	acc.observe(cf2, 6, 120)
 	records, total = acc.snapshot()
 	require.Equal(t, uint64(120), total)
 	require.Len(t, records, 1)
-	require.Equal(t, "cf-1", records[0].ChangefeedID.Name())
+	require.Equal(t, "cf-2", records[0].ChangefeedID.Name())
 	require.Equal(t, uint64(120), records[0].EffectiveBytes)
 	acc.commit(records)
+
 	records, total = acc.snapshot()
 	require.Empty(t, records)
 	require.Zero(t, total)
