@@ -289,16 +289,16 @@ function run() {
 		exp_filtered_s3=6
 		;;
 	storage)
-		base_uri="file://$WORK_DIR/storage_test/${topic_prefix}-base?flush-interval=2s&protocol=canal-json&enable-tidb-extension=true"
-		filtered_uri="file://$WORK_DIR/storage_test/${topic_prefix}-filtered?flush-interval=2s&protocol=canal-json&enable-tidb-extension=true"
+		base_uri="file://$WORK_DIR/storage_test/${topic_prefix}-base?flush-interval=2s&protocol=canal-json&enable-tidb-extension=true&content-compatible=true"
+		filtered_uri="file://$WORK_DIR/storage_test/${topic_prefix}-filtered?flush-interval=2s&protocol=canal-json&enable-tidb-extension=true&content-compatible=true"
 		exp_filtered_s1=231
 		exp_filtered_s2=6
 		exp_filtered_s3=6
 		;;
 	pulsar)
 		run_pulsar_cluster "$WORK_DIR" normal
-		base_uri="pulsar://127.0.0.1:6650/${topic_prefix}-base?protocol=canal-json&enable-tidb-extension=true"
-		filtered_uri="pulsar://127.0.0.1:6650/${topic_prefix}-filtered?protocol=canal-json&enable-tidb-extension=true"
+		base_uri="pulsar://127.0.0.1:6650/${topic_prefix}-base?protocol=canal-json&enable-tidb-extension=true&content-compatible=true"
+		filtered_uri="pulsar://127.0.0.1:6650/${topic_prefix}-filtered?protocol=canal-json&enable-tidb-extension=true&content-compatible=true"
 		exp_filtered_s1=231
 		exp_filtered_s2=6
 		exp_filtered_s3=6
