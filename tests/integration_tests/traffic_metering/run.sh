@@ -42,6 +42,25 @@ function scrape_metric_sum() {
 		'
 }
 
+function wait_coordinator_accounted() {
+	local coord_addr=$1
+	local expected_total=$2
+	local timeout_sec=$3
+	local i=0 u1 u2 p
+	while [ "$i" -lt "$timeout_sec" ]; do
+		u1=$(scrape_metric_sum "127.0.0.1:8300" "ticdc_metering_uploaded_bytes_total")
+		u2=$(scrape_metric_sum "127.0.0.1:8301" "ticdc_metering_uploaded_bytes_total")
+		p=$(scrape_metric_sum "$coord_addr" "ticdc_metering_pending_bytes")
+		if [ $((u1 + u2 + p)) -ge "$expected_total" ]; then
+			return 0
+		fi
+		i=$((i + 1))
+		sleep 1
+	done
+	echo "Timed out waiting for coordinator $coord_addr to account >= $expected_total bytes (u1=$u1 u2=$u2 pending=$p)" >&2
+	return 1
+}
+
 function wait_changefeed_checkpoint() {
 	local cf_id=$1
 	local target_ts=$2
@@ -229,6 +248,7 @@ function run() {
 	local s2_base=3625
 	local s2_filtered=$((exp_filtered_s1 + exp_filtered_s2))
 	local s2_redo=$((exp_redo_s1 + exp_redo_s2))
+	wait_coordinator_accounted "$coord1" $((s2_base + s2_filtered + s2_redo)) 30
 	curl -sSf -X POST "http://${coord1}/api/v2/owner/resign?keyspace=${KEYSPACE_NAME}" >/dev/null
 	local stage2_count
 	stage2_count=$(wait_for_object_totals "$s2_base" "$s2_filtered" "$s2_redo" $((stage1_count + 1)) 20)
@@ -247,6 +267,7 @@ function run() {
 	local s3_base=3887
 	local s3_filtered=$((s2_filtered + exp_filtered_s3))
 	local s3_redo=$((s2_redo + exp_redo_s3))
+	wait_coordinator_accounted "$coord2" $((s3_base + s3_filtered + s3_redo)) 30
 	curl -sSf -X POST "http://${coord2}/api/v2/owner/resign?keyspace=${KEYSPACE_NAME}" >/dev/null
 	wait_for_object_totals "$s3_base" "$s3_filtered" "$s3_redo" $((stage2_count + 1)) 20 >/dev/null
 

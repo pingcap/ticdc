@@ -1359,6 +1359,25 @@ func TestDispatcherOrchestratorMeteringLifecycle(t *testing.T) {
 	configBytes1, err := json.Marshal(newBootstrapResponseTestChangefeedConfig(cf1))
 	require.NoError(t, err)
 
+	waitBootstrapResponse := func(message string) *heartbeatpb.MaintainerBootstrapResponse {
+		t.Helper()
+		deadline := time.After(time.Second)
+		ch := mc.GetMessageChannel()
+		for {
+			select {
+			case msg := <-ch:
+				if len(msg.Message) == 0 {
+					continue
+				}
+				if resp, ok := msg.Message[0].(*heartbeatpb.MaintainerBootstrapResponse); ok {
+					return resp
+				}
+			case <-deadline:
+				require.FailNow(t, message)
+			}
+		}
+	}
+
 	orch1 := newTestDispatcherOrchestrator()
 	orch1.mc = mc
 	require.NoError(t, orch1.handleBootstrapRequest(node.ID("maintainer-1"), &heartbeatpb.MaintainerBootstrapRequest{
@@ -1368,8 +1387,7 @@ func TestDispatcherOrchestratorMeteringLifecycle(t *testing.T) {
 		StartTs:                       100,
 		MaintainerEpoch:               1,
 	}))
-	bootMsg1 := requireMessage(t, mc.GetMessageChannel(), "bootstrap response was not sent")
-	bootResp1 := bootMsg1.Message[0].(*heartbeatpb.MaintainerBootstrapResponse)
+	bootResp1 := waitBootstrapResponse("bootstrap response was not sent")
 	require.Equal(t, uint64(1), bootResp1.DmEpoch)
 	require.Zero(t, bootResp1.MeteringBytes)
 	manager1 := orch1.dispatcherManagers[cf1]
@@ -1446,8 +1464,7 @@ func TestDispatcherOrchestratorMeteringLifecycle(t *testing.T) {
 		StartTs:         100,
 		MaintainerEpoch: 2,
 	}))
-	bootMsg2 := requireMessage(t, mc.GetMessageChannel(), "recreate bootstrap response was not sent")
-	bootResp2 := bootMsg2.Message[0].(*heartbeatpb.MaintainerBootstrapResponse)
+	bootResp2 := waitBootstrapResponse("recreate bootstrap response was not sent")
 	require.Equal(t, uint64(2), bootResp2.DmEpoch)
 	require.Zero(t, bootResp2.MeteringBytes)
 	manager2 := orch1.dispatcherManagers[cf1]
@@ -1466,8 +1483,7 @@ func TestDispatcherOrchestratorMeteringLifecycle(t *testing.T) {
 		StartTs:         100,
 		MaintainerEpoch: 1,
 	}))
-	bootMsg3 := requireMessage(t, mc.GetMessageChannel(), "independent orchestrator bootstrap response was not sent")
-	bootResp3 := bootMsg3.Message[0].(*heartbeatpb.MaintainerBootstrapResponse)
+	bootResp3 := waitBootstrapResponse("independent orchestrator bootstrap response was not sent")
 	require.Equal(t, uint64(1), bootResp3.DmEpoch)
 	manager3 := orch2.dispatcherManagers[cf2]
 	require.NotNil(t, manager3)
