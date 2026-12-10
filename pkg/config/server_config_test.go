@@ -83,12 +83,6 @@ session-token = "test-token"
 		require.Contains(t, logged, visible)
 	}
 	require.Equal(t, "test-secret", cfg.Metering.AWS.SecretAccessKey)
-	cfg.Metering.Endpoint = ""
-	cfg.Metering.Azure = nil
-	cfg.Metering.Bucket = ""
-	require.Error(t, cfg.ValidateAndAdjust())
-	cfg.Metering.Bucket = "metering-bucket"
-	require.NoError(t, cfg.ValidateAndAdjust())
 }
 
 func TestServerConfigStringMasksKMSCredentials(t *testing.T) {

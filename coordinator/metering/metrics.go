@@ -48,9 +48,6 @@ var (
 			Name:      "upload_error_total",
 			Help:      "Total number of traffic metering upload errors by reason.",
 		}, []string{"reason"})
-
-	uploadConflictTotal = uploadErrorTotal.WithLabelValues(uploadErrorReasonConflict)
-	uploadFailureTotal  = uploadErrorTotal.WithLabelValues(uploadErrorReasonFailure)
 )
 
 // RegisterMetrics registers the metrics owned by this package.

@@ -23,6 +23,7 @@ import (
 	"github.com/pingcap/ticdc/eventpb"
 	"github.com/pingcap/ticdc/heartbeatpb"
 	"github.com/pingcap/ticdc/pkg/common"
+	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/config"
 	"github.com/pingcap/ticdc/pkg/routing"
 	"github.com/prometheus/client_golang/prometheus"
@@ -91,9 +92,9 @@ func (s *SharedInfo) SetTrafficMetering(meter *metering.DMLMeter) {
 	s.trafficMetering = meter
 }
 
-// GetTrafficMetering returns the configured DML traffic meter, or nil when disabled.
-func (s *SharedInfo) GetTrafficMetering() *metering.DMLMeter {
-	return s.trafficMetering
+// AttachTrafficMetering measures events and attaches PostFlush metering hooks when enabled.
+func (s *SharedInfo) AttachTrafficMetering(events []*commonEvent.DMLEvent) {
+	s.trafficMetering.AttachPostFlushCallbacks(events)
 }
 
 // NewSharedInfo creates a new SharedInfo with the given parameters

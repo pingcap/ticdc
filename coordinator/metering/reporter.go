@@ -20,9 +20,11 @@ import (
 
 	"github.com/pingcap/log"
 	"github.com/pingcap/metering_sdk/writer"
+	"github.com/pingcap/ticdc/pkg/common"
 	"github.com/pingcap/ticdc/pkg/config"
 	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/metering"
+	"github.com/pingcap/ticdc/pkg/retry"
 	"go.uber.org/zap"
 )
 
@@ -32,14 +34,15 @@ const (
 	maxShutdownAttempts  = 5
 )
 
-// Reporter schedules per-minute delta uploads and shutdown flush for one coordinator term.
+// Reporter owns per-changefeed traffic aggregation and schedules per-minute delta
+// uploads and shutdown flush for one coordinator term.
 type Reporter struct {
 	uploader    *metering.Uploader
-	accumulator *Accumulator
+	accumulator *accumulator
 }
 
-// New initializes the coordinator metering Reporter and its Accumulator from the
-// global server config. It returns (nil, nil) when metering is disabled locally.
+// New initializes the coordinator metering Reporter from the global server config.
+// It returns (nil, nil) when metering is disabled locally.
 func New() (*Reporter, error) {
 	serverCfg := config.GetGlobalServerConfig()
 	if serverCfg == nil || !metering.IsEnabled(serverCfg.Metering) {
@@ -51,117 +54,141 @@ func New() (*Reporter, error) {
 	}
 	return &Reporter{
 		uploader:    uploader,
-		accumulator: NewAccumulator(),
+		accumulator: newAccumulator(),
 	}, nil
 }
 
-// Accumulator returns the in-memory accumulator bound to this reporter.
-func (r *Reporter) Accumulator() *Accumulator {
-	return r.accumulator
+// New4Test creates an in-memory Reporter without an object storage uploader for unit tests.
+func New4Test() *Reporter {
+	return &Reporter{
+		accumulator: newAccumulator(),
+	}
 }
 
-// Run periodically uploads pending traffic deltas at whole-minute boundaries until ctx is canceled.
+// Anchor records the initial (maintainer_epoch, metering_bytes) baseline for cfID
+// without adding historical totals to pending bytes.
+func (r *Reporter) Anchor(cfID common.ChangeFeedID, maintainerEpoch, totalBytes uint64) {
+	if r == nil {
+		return
+	}
+	r.accumulator.anchor(cfID, maintainerEpoch, totalBytes)
+}
+
+// Observe records a cumulative metering report from a maintainer for cfID.
+func (r *Reporter) Observe(cfID common.ChangeFeedID, maintainerEpoch, totalBytes uint64) {
+	if r == nil {
+		return
+	}
+	r.accumulator.observe(cfID, maintainerEpoch, totalBytes)
+}
+
+// Forget releases baseline tracking for cfID while preserving unreported pending bytes.
+func (r *Reporter) Forget(cfID common.ChangeFeedID) {
+	if r == nil {
+		return
+	}
+	r.accumulator.forget(cfID)
+}
+
+// PendingBytes returns a sorted snapshot of unreported per-changefeed records and total bytes.
+func (r *Reporter) PendingBytes() ([]metering.Record, uint64) {
+	if r == nil {
+		return nil, 0
+	}
+	return r.accumulator.snapshot()
+}
+
+// Run periodically uploads pending traffic deltas once per minute until ctx is canceled.
 // ErrFileExists defers the batch to the next minute slot; any other error after exhausting
 // per-upload retries is returned so the coordinator resigns without running a shutdown flush.
 func (r *Reporter) Run(ctx context.Context) error {
-	next := time.Now().Truncate(reportInterval).Add(reportInterval)
+	ticker := time.NewTicker(reportInterval)
+	defer ticker.Stop()
 
-	for waitUntil(ctx, next) {
-		if err := r.reportAt(ctx, next); err != nil {
-			if ctx.Err() != nil {
-				break
-			}
-			if !errors.Is(err, writer.ErrFileExists) {
-				return err
+	for {
+		select {
+		case <-ctx.Done():
+			r.flushOnShutdown()
+			return nil
+		case tickTime := <-ticker.C:
+			if err := r.reportAt(ctx, tickTime); err != nil {
+				if ctx.Err() != nil {
+					r.flushOnShutdown()
+					return nil
+				}
+				if !errors.Is(err, writer.ErrFileExists) {
+					return err
+				}
 			}
 		}
-		next = next.Add(reportInterval)
-		if now := time.Now(); !now.Before(next) {
-			next = now.Truncate(reportInterval).Add(reportInterval)
-		}
-	}
-	r.flushOnShutdown()
-	return nil
-}
-
-// waitUntil blocks until deadline or ctx cancellation and reports whether deadline was reached.
-func waitUntil(ctx context.Context, deadline time.Time) bool {
-	wait := time.Until(deadline)
-	if wait <= 0 {
-		return ctx.Err() == nil
-	}
-	timer := time.NewTimer(wait)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return false
-	case <-timer.C:
-		return true
 	}
 }
 
 func (r *Reporter) reportAt(ctx context.Context, reportTime time.Time) error {
-	snap := r.accumulator.Snapshot()
-	if len(snap.Records) == 0 {
+	records, total := r.accumulator.snapshot()
+	if len(records) == 0 {
 		return nil
 	}
 	ts := reportTime.Truncate(time.Minute).Unix()
 
-	err := r.uploader.Upload(ctx, ts, snap.Records)
+	err := r.uploader.Upload(ctx, ts, records)
 	if err != nil {
 		if ctx.Err() == nil {
 			if errors.Is(err, writer.ErrFileExists) {
-				uploadConflictTotal.Inc()
+				uploadErrorTotal.WithLabelValues(uploadErrorReasonConflict).Inc()
 				log.Warn("traffic metering object already exists, deferring upload to next minute",
 					zap.Int64("timestamp", ts),
-					zap.Int("recordCount", len(snap.Records)),
+					zap.Int("recordCount", len(records)),
 					zap.Error(err))
 			} else {
-				uploadFailureTotal.Inc()
+				uploadErrorTotal.WithLabelValues(uploadErrorReasonFailure).Inc()
 				log.Error("upload traffic metering delta failed",
 					zap.Int64("timestamp", ts),
-					zap.Int("recordCount", len(snap.Records)),
+					zap.Int("recordCount", len(records)),
 					zap.Error(err))
 			}
 		}
 		return err
 	}
 
-	r.accumulator.Commit(snap)
-	uploadedBytesTotal.Add(float64(snap.Total))
+	r.accumulator.commit(records)
+	uploadedBytesTotal.Add(float64(total))
 	return nil
 }
 
 // flushOnShutdown performs a best-effort bounded flush of unreported pending deltas before exit.
 func (r *Reporter) flushOnShutdown() {
-	if !r.accumulator.HasPending() {
+	if !r.accumulator.hasPending() {
 		return
 	}
-	flushTS := time.Now().Truncate(time.Minute).Add(time.Minute)
-	flushCtx, cancel := context.WithTimeout(context.Background(), shutdownFlushTimeout)
+	flushTS := time.Now().Truncate(time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), shutdownFlushTimeout)
 	defer cancel()
 
-	var err error
-	for range maxShutdownAttempts {
-		err = r.reportAt(flushCtx, flushTS)
-		if err == nil || !errors.Is(err, writer.ErrFileExists) || flushCtx.Err() != nil {
-			break
-		}
+	err := retry.Do(ctx, func() error {
 		flushTS = flushTS.Add(time.Minute)
+		return r.reportAt(ctx, flushTS)
+	}, retry.WithMaxTries(maxShutdownAttempts),
+		retry.WithIsRetryableErr(func(err error) bool {
+			return errors.Is(err, writer.ErrFileExists) && ctx.Err() == nil
+		}),
+	)
+	if err == nil {
+		return
 	}
-	if err != nil {
-		if flushCtx.Err() != nil {
-			uploadFailureTotal.Inc()
-		}
-		log.Error("flush traffic metering on shutdown failed",
-			zap.Int64("timestamp", flushTS.Unix()),
-			zap.Error(err))
+	if ctx.Err() != nil {
+		uploadErrorTotal.WithLabelValues(uploadErrorReasonFailure).Inc()
 	}
+	log.Error("flush traffic metering on shutdown failed",
+		zap.Int64("timestamp", flushTS.Unix()),
+		zap.Error(err))
 }
 
 // Close releases the underlying storage uploader and deletes per-changefeed gauges
 // tracked by this coordinator term.
 func (r *Reporter) Close() {
 	r.accumulator.deleteAllMetrics()
-	r.uploader.Close()
+	if r.uploader != nil {
+		r.uploader.Close()
+	}
 }

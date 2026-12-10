@@ -325,7 +325,7 @@ func (d *BasicDispatcher) AddDMLEventsToSink(events []*commonEvent.DMLEvent, wak
 		d.tableProgress.Add(event)
 	}
 	if !common.IsRedoMode(d.mode) {
-		d.sharedInfo.GetTrafficMetering().AttachPostFlushCallbacks(filteredEvents)
+		d.sharedInfo.AttachTrafficMetering(filteredEvents)
 	}
 	for _, event := range filteredEvents {
 		d.sink.AddDMLEvent(event)

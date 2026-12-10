@@ -29,40 +29,27 @@ type maintainerState struct {
 	lastTotal       uint64
 }
 
-type pendingDelta struct {
-	cfID  common.ChangeFeedID
-	bytes uint64
-}
-
-// Snapshot holds a deterministic batch of unreported records and the
-// per-changefeed amounts to deduct upon Commit.
-type Snapshot struct {
-	Records []metering.Record
-	Total   uint64
-	deltas  []pendingDelta
-}
-
-// Accumulator buffers unreported per-changefeed traffic deltas in memory.
+// accumulator buffers unreported per-changefeed traffic deltas in memory.
 // All per-changefeed tracking state is keyed by common.ChangeFeedID.
-type Accumulator struct {
+type accumulator struct {
 	mu               sync.Mutex
 	lastByChangefeed map[common.ChangeFeedID]maintainerState
 	pending          map[common.ChangeFeedID]uint64
 	pendingGauges    map[common.ChangeFeedID]prometheus.Gauge
 }
 
-// NewAccumulator creates an empty in-memory metering accumulator.
-func NewAccumulator() *Accumulator {
-	return &Accumulator{
+// newAccumulator creates an empty in-memory metering accumulator.
+func newAccumulator() *accumulator {
+	return &accumulator{
 		lastByChangefeed: make(map[common.ChangeFeedID]maintainerState),
 		pending:          make(map[common.ChangeFeedID]uint64),
 		pendingGauges:    make(map[common.ChangeFeedID]prometheus.Gauge),
 	}
 }
 
-// Anchor records the initial (maintainer_epoch, metering_bytes) baseline for cfID
+// anchor records the initial (maintainer_epoch, metering_bytes) baseline for cfID
 // without adding historical totals to pending bytes.
-func (m *Accumulator) Anchor(cfID common.ChangeFeedID, maintainerEpoch, totalBytes uint64) {
+func (m *accumulator) anchor(cfID common.ChangeFeedID, maintainerEpoch, totalBytes uint64) {
 	if m == nil {
 		return
 	}
@@ -78,9 +65,9 @@ func (m *Accumulator) Anchor(cfID common.ChangeFeedID, maintainerEpoch, totalByt
 	}
 }
 
-// Observe records a cumulative metering report from a maintainer, adding deltas
+// observe records a cumulative metering report from a maintainer, adding deltas
 // within the same maintainer_epoch or counting from 0 on a higher maintainer_epoch.
-func (m *Accumulator) Observe(cfID common.ChangeFeedID, maintainerEpoch, totalBytes uint64) {
+func (m *accumulator) observe(cfID common.ChangeFeedID, maintainerEpoch, totalBytes uint64) {
 	if m == nil {
 		return
 	}
@@ -114,9 +101,9 @@ func (m *Accumulator) Observe(cfID common.ChangeFeedID, maintainerEpoch, totalBy
 	}
 }
 
-// Forget releases baseline tracking for cfID while preserving any
+// forget releases baseline tracking for cfID while preserving any
 // unreported pending bytes in memory until uploaded.
-func (m *Accumulator) Forget(cfID common.ChangeFeedID) {
+func (m *accumulator) forget(cfID common.ChangeFeedID) {
 	if m == nil {
 		return
 	}
@@ -128,7 +115,7 @@ func (m *Accumulator) Forget(cfID common.ChangeFeedID) {
 	}
 }
 
-func (m *Accumulator) pendingGaugeFor(cfID common.ChangeFeedID) prometheus.Gauge {
+func (m *accumulator) pendingGaugeFor(cfID common.ChangeFeedID) prometheus.Gauge {
 	if g, ok := m.pendingGauges[cfID]; ok {
 		return g
 	}
@@ -137,7 +124,7 @@ func (m *Accumulator) pendingGaugeFor(cfID common.ChangeFeedID) prometheus.Gauge
 	return g
 }
 
-func (m *Accumulator) deletePendingGauge(cfID common.ChangeFeedID) {
+func (m *accumulator) deletePendingGauge(cfID common.ChangeFeedID) {
 	if _, ok := m.pendingGauges[cfID]; !ok {
 		return
 	}
@@ -145,7 +132,7 @@ func (m *Accumulator) deletePendingGauge(cfID common.ChangeFeedID) {
 	pendingBytesGauge.DeleteLabelValues(cfID.Keyspace(), cfID.Name())
 }
 
-func (m *Accumulator) deleteAllMetrics() {
+func (m *accumulator) deleteAllMetrics() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for cfID := range m.pendingGauges {
@@ -154,67 +141,57 @@ func (m *Accumulator) deleteAllMetrics() {
 	clear(m.pendingGauges)
 }
 
-// Snapshot returns a deterministic batch of all positive pending balances
+// snapshot returns a deterministic batch of all positive pending balances
 // and the total buffered bytes without holding the mutex across network I/O.
-func (m *Accumulator) Snapshot() Snapshot {
+func (m *accumulator) snapshot() ([]metering.Record, uint64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	if len(m.pending) == 0 {
-		return Snapshot{}
+		return nil, 0
 	}
 	records := make([]metering.Record, 0, len(m.pending))
-	deltas := make([]pendingDelta, 0, len(m.pending))
 	var total uint64
 	for cfID, bytes := range m.pending {
 		if bytes == 0 {
 			continue
 		}
 		total += bytes
-		deltas = append(deltas, pendingDelta{
-			cfID:  cfID,
-			bytes: bytes,
-		})
 		records = append(records, metering.Record{
-			KeyspaceName:   cfID.Keyspace(),
-			ChangefeedName: cfID.Name(),
+			ChangefeedID:   cfID,
 			EffectiveBytes: bytes,
 		})
 	}
 	slices.SortFunc(records, func(a, b metering.Record) int {
-		if c := cmp.Compare(a.KeyspaceName, b.KeyspaceName); c != 0 {
+		if c := cmp.Compare(a.ChangefeedID.Keyspace(), b.ChangefeedID.Keyspace()); c != 0 {
 			return c
 		}
-		return cmp.Compare(a.ChangefeedName, b.ChangefeedName)
+		return cmp.Compare(a.ChangefeedID.Name(), b.ChangefeedID.Name())
 	})
-	return Snapshot{
-		Records: records,
-		Total:   total,
-		deltas:  deltas,
-	}
+	return records, total
 }
 
-// Commit deducts only the snapshotted amounts after a successful upload,
+// commit deducts only the snapshotted amounts after a successful upload,
 // preserving increments received concurrently during the upload, and returns
 // the remaining buffered bytes.
-func (m *Accumulator) Commit(snap Snapshot) uint64 {
+func (m *accumulator) commit(records []metering.Record) uint64 {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	for _, d := range snap.deltas {
-		cur := m.pending[d.cfID]
-		if cur <= d.bytes {
-			delete(m.pending, d.cfID)
-			if _, tracked := m.lastByChangefeed[d.cfID]; tracked {
-				m.pendingGaugeFor(d.cfID).Set(0)
+	for _, r := range records {
+		cur := m.pending[r.ChangefeedID]
+		if cur <= r.EffectiveBytes {
+			delete(m.pending, r.ChangefeedID)
+			if _, tracked := m.lastByChangefeed[r.ChangefeedID]; tracked {
+				m.pendingGaugeFor(r.ChangefeedID).Set(0)
 			} else {
-				m.deletePendingGauge(d.cfID)
+				m.deletePendingGauge(r.ChangefeedID)
 			}
 			continue
 		}
-		remainingForKey := cur - d.bytes
-		m.pending[d.cfID] = remainingForKey
-		m.pendingGaugeFor(d.cfID).Set(float64(remainingForKey))
+		remainingForKey := cur - r.EffectiveBytes
+		m.pending[r.ChangefeedID] = remainingForKey
+		m.pendingGaugeFor(r.ChangefeedID).Set(float64(remainingForKey))
 	}
 	var remaining uint64
 	for _, bytes := range m.pending {
@@ -223,8 +200,8 @@ func (m *Accumulator) Commit(snap Snapshot) uint64 {
 	return remaining
 }
 
-// HasPending reports whether any unreported traffic delta remains buffered in memory.
-func (m *Accumulator) HasPending() bool {
+// hasPending reports whether any unreported traffic delta remains buffered in memory.
+func (m *accumulator) hasPending() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return len(m.pending) > 0

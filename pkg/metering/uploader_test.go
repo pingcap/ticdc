@@ -35,6 +35,7 @@ import (
 	"github.com/pingcap/metering_sdk/reader/metering"
 	"github.com/pingcap/metering_sdk/storage"
 	"github.com/pingcap/metering_sdk/writer"
+	"github.com/pingcap/ticdc/pkg/common"
 	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/metering"
 	"github.com/stretchr/testify/require"
@@ -49,13 +50,11 @@ func TestUploaderRecords(t *testing.T) {
 		const total = uint64(1<<53 + 1)
 		records := []metering.Record{
 			{
-				KeyspaceName:   "12345678901234567890",
-				ChangefeedName: "changefeed-1",
+				ChangefeedID:   common.NewChangeFeedIDWithName("changefeed-1", "12345678901234567890"),
 				EffectiveBytes: total,
 			},
 			{
-				KeyspaceName:   "12345678901234567891",
-				ChangefeedName: "changefeed-2",
+				ChangefeedID:   common.NewChangeFeedIDWithName("changefeed-2", "12345678901234567891"),
 				EffectiveBytes: 42,
 			},
 		}
@@ -104,8 +103,8 @@ func TestUploaderRecords(t *testing.T) {
 			require.Len(t, payload.Data, len(expected))
 			for i, rec := range expected {
 				require.Equal(t, metering.RecordVersion1, payload.Data[i].Version)
-				require.Equal(t, rec.KeyspaceName, payload.Data[i].ClusterID)
-				require.Equal(t, rec.ChangefeedName, payload.Data[i].Changefeed)
+				require.Equal(t, rec.ChangefeedID.Keyspace(), payload.Data[i].ClusterID)
+				require.Equal(t, rec.ChangefeedID.Name(), payload.Data[i].Changefeed)
 				require.Equal(t, rec.EffectiveBytes, payload.Data[i].EffectiveBytes.Value)
 				require.Equal(t, metering.BytesUnit, payload.Data[i].EffectiveBytes.Unit)
 			}
@@ -127,8 +126,7 @@ func TestUploaderRecords(t *testing.T) {
 
 		// Same-minute overwrite must fail immediately with ErrFileExists and preserve original data.
 		updated := []metering.Record{{
-			KeyspaceName:   "12345678901234567890",
-			ChangefeedName: "changefeed-1",
+			ChangefeedID:   common.NewChangeFeedIDWithName("changefeed-1", "12345678901234567890"),
 			EffectiveBytes: 99,
 		}}
 		err = u.Upload(t.Context(), ts, updated)
@@ -232,7 +230,7 @@ func TestUploaderUploadFailuresAndExists(t *testing.T) {
 			defer uploader.Close()
 			ts := time.Now().Truncate(time.Minute).Unix()
 			err = uploader.Upload(ctx, ts, []metering.Record{
-				{KeyspaceName: "tenant-a", ChangefeedName: "payments", EffectiveBytes: 42},
+				{ChangefeedID: common.NewChangeFeedIDWithName("payments", "tenant-a"), EffectiveBytes: 42},
 			})
 			mu.Lock()
 			gotHeads := heads
@@ -281,20 +279,12 @@ func TestUploaderCancellationAndValidation(t *testing.T) {
 	defer u.Close()
 
 	ts := time.Now().Truncate(time.Minute).Unix()
-	records := []metering.Record{{KeyspaceName: "tenant-a", ChangefeedName: "payments", EffectiveBytes: 10}}
+	records := []metering.Record{{ChangefeedID: common.NewChangeFeedIDWithName("payments", "tenant-a"), EffectiveBytes: 10}}
 	require.NoError(t, u.Upload(t.Context(), ts, nil))
 
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	require.ErrorIs(t, u.Upload(ctx, ts, records), context.Canceled)
-
-	missingKeyspaceErr := u.Upload(t.Context(), ts, []metering.Record{{ChangefeedName: "payments"}})
-	require.ErrorIs(t, missingKeyspaceErr, errors.ErrInternalCheckFailed)
-	require.ErrorContains(t, missingKeyspaceErr, "keyspace")
-
-	missingChangefeedErr := u.Upload(t.Context(), ts, []metering.Record{{KeyspaceName: "tenant-a"}})
-	require.ErrorIs(t, missingChangefeedErr, errors.ErrInternalCheckFailed)
-	require.ErrorContains(t, missingChangefeedErr, "changefeed")
 
 	entries, err := os.ReadDir(dir)
 	require.NoError(t, err)
@@ -316,7 +306,7 @@ func TestUploaderConcurrentCalls(t *testing.T) {
 		wg.Go(func() {
 			<-start
 			errCh <- u.Upload(t.Context(), baseTS+int64(i)*60, []metering.Record{
-				{KeyspaceName: fmt.Sprintf("tenant-%d", i), ChangefeedName: "payments", EffectiveBytes: uint64(i + 1)},
+				{ChangefeedID: common.NewChangeFeedIDWithName("payments", fmt.Sprintf("tenant-%d", i)), EffectiveBytes: uint64(i + 1)},
 			})
 		})
 	}

@@ -121,7 +121,7 @@ type Controller struct {
 	// semantics so late polls still observe success instead of capture-not-exist.
 	drainCompleted *drainCompletedState
 
-	metering *metering.Accumulator
+	metering *metering.Reporter
 }
 
 type changefeedChange struct {
@@ -787,10 +787,10 @@ func (c *Controller) handleSingleMaintainerStatus(
 	return c.updateChangefeedStatus(cf, cfID, status)
 }
 
-func (c *Controller) setMetering(acc *metering.Accumulator) {
-	c.metering = acc
-	if c.operatorController != nil && acc != nil {
-		c.operatorController.SetOnChangefeedRemoved(acc.Forget)
+func (c *Controller) setMetering(reporter *metering.Reporter) {
+	c.metering = reporter
+	if c.operatorController != nil && reporter != nil {
+		c.operatorController.SetOnChangefeedRemoved(reporter.Forget)
 	}
 }
 

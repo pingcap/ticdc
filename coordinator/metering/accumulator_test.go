@@ -24,70 +24,70 @@ import (
 func TestAccumulatorConcurrencyAndDeletion(t *testing.T) {
 	t.Parallel()
 
-	acc := NewAccumulator()
+	acc := newAccumulator()
 
 	cf1 := common.NewChangeFeedIDWithName("cf-1", "ks-concurrency")
-	acc.Anchor(cf1, 0, 0)
+	acc.anchor(cf1, 0, 0)
 
 	// Initial epoch 1 counts from 0.
-	acc.Observe(cf1, 1, 100)
+	acc.observe(cf1, 1, 100)
 
 	// Duplicate or regressed totals in the same epoch are ignored without double-counting.
-	acc.Observe(cf1, 1, 100)
-	acc.Observe(cf1, 1, 80)
+	acc.observe(cf1, 1, 100)
+	acc.observe(cf1, 1, 80)
 
-	// Snapshot pending state, then concurrently observe more bytes AND delete cf1 before Commit.
-	snap := acc.Snapshot()
-	require.Equal(t, uint64(100), snap.Total)
-	require.Len(t, snap.Records, 1)
-	require.Equal(t, uint64(100), snap.Records[0].EffectiveBytes)
+	// Snapshot pending state, then concurrently observe more bytes AND delete cf1 before commit.
+	records, total := acc.snapshot()
+	require.Equal(t, uint64(100), total)
+	require.Len(t, records, 1)
+	require.Equal(t, uint64(100), records[0].EffectiveBytes)
 
-	acc.Observe(cf1, 1, 125)
-	acc.Forget(cf1)
+	acc.observe(cf1, 1, 125)
+	acc.forget(cf1)
 
 	// Commit must deduct only the snapshotted 100 bytes, leaving 25.
-	require.Equal(t, uint64(25), acc.Commit(snap))
+	require.Equal(t, uint64(25), acc.commit(records))
 
 	// Next upload commits the remaining 25 bytes and cleans up the pending entry.
-	snap = acc.Snapshot()
-	require.Equal(t, uint64(25), snap.Total)
-	require.Len(t, snap.Records, 1)
-	require.Equal(t, uint64(25), snap.Records[0].EffectiveBytes)
-	require.Zero(t, acc.Commit(snap))
-	snap = acc.Snapshot()
-	require.Zero(t, snap.Total)
-	require.Empty(t, snap.Records)
+	records, total = acc.snapshot()
+	require.Equal(t, uint64(25), total)
+	require.Len(t, records, 1)
+	require.Equal(t, uint64(25), records[0].EffectiveBytes)
+	require.Zero(t, acc.commit(records))
+	records, total = acc.snapshot()
+	require.Zero(t, total)
+	require.Empty(t, records)
 }
 
 func TestAccumulatorSteadyStatePacketLossDuplicateAndReorder(t *testing.T) {
 	t.Parallel()
 
-	acc := NewAccumulator()
+	acc := newAccumulator()
 	cf1 := common.NewChangeFeedIDWithName("cf-1", "ks-1")
 	cf2 := common.NewChangeFeedIDWithName("cf-2", "ks-1")
 
-	acc.Anchor(cf1, 0, 0)
-	acc.Anchor(cf2, 5, 1000)
+	acc.anchor(cf1, 0, 0)
+	acc.anchor(cf2, 5, 1000)
 
 	committed := make(map[string]uint64)
 	commitCycle := func(wantCycleTotal uint64) {
-		snap := acc.Snapshot()
-		require.Equal(t, wantCycleTotal, snap.Total)
-		for _, rec := range snap.Records {
-			committed[rec.ChangefeedName] += rec.EffectiveBytes
+		records, total := acc.snapshot()
+		require.Equal(t, wantCycleTotal, total)
+		for _, rec := range records {
+			committed[rec.ChangefeedID.Name()] += rec.EffectiveBytes
 		}
-		require.Zero(t, acc.Commit(snap))
+		require.Zero(t, acc.commit(records))
 	}
 
 	// Cycle 1:
 	// - cf1 (epoch 1): 100 dropped, 300 arrives, 300 duplicated, 150 out-of-order => +300
 	// - cf2 (epoch 5): 1100 dropped, 1400 arrives, 1200 out-of-order, 1400 duplicated => +400
-	acc.Observe(cf1, 1, 300)
-	acc.Observe(cf1, 1, 300)
-	acc.Observe(cf1, 1, 150)
-	acc.Observe(cf2, 5, 1400)
-	acc.Observe(cf2, 5, 1200)
-	acc.Observe(cf2, 5, 1400)
+	acc.observe(cf1, 1, 300)
+	acc.observe(cf1, 1, 300)
+	acc.observe(cf1, 1, 150)
+	acc.observe(cf2, 5, 1400)
+	acc.observe(cf2, 5, 1200)
+	acc.observe(cf2, 5, 1400)
 	commitCycle(700)
 	require.Equal(t, uint64(300), committed["cf-1"])
 	require.Equal(t, uint64(400), committed["cf-2"])
@@ -95,52 +95,52 @@ func TestAccumulatorSteadyStatePacketLossDuplicateAndReorder(t *testing.T) {
 	// Cycle 2:
 	// - cf1 (epoch 1): 450 dropped, 700 arrives, 500 out-of-order, 700 duplicated => +400 (total 700)
 	// - cf2 (epoch 5): 1850 arrives, 1600 out-of-order => +450 (total 850)
-	acc.Observe(cf1, 1, 700)
-	acc.Observe(cf1, 1, 500)
-	acc.Observe(cf1, 1, 700)
-	acc.Observe(cf2, 5, 1850)
-	acc.Observe(cf2, 5, 1600)
+	acc.observe(cf1, 1, 700)
+	acc.observe(cf1, 1, 500)
+	acc.observe(cf1, 1, 700)
+	acc.observe(cf2, 5, 1850)
+	acc.observe(cf2, 5, 1600)
 	commitCycle(850)
 
 	require.Equal(t, uint64(700), committed["cf-1"])
 	require.Equal(t, uint64(850), committed["cf-2"])
 	require.Equal(t, uint64(1550), committed["cf-1"]+committed["cf-2"])
-	require.False(t, acc.HasPending())
+	require.False(t, acc.hasPending())
 }
 
 func TestAccumulatorLifecyclePauseResumeDelete(t *testing.T) {
 	t.Parallel()
 
-	acc := NewAccumulator()
+	acc := newAccumulator()
 	cf1 := common.NewChangeFeedIDWithName("cf-1", "ks-1")
 
 	// Active epoch 1 accumulates traffic through Pause final close report (300).
-	acc.Anchor(cf1, 0, 0)
-	acc.Observe(cf1, 1, 100)
-	acc.Observe(cf1, 1, 300)
-	snap := acc.Snapshot()
-	require.Equal(t, uint64(300), snap.Total)
-	require.Zero(t, acc.Commit(snap))
+	acc.anchor(cf1, 0, 0)
+	acc.observe(cf1, 1, 100)
+	acc.observe(cf1, 1, 300)
+	records, total := acc.snapshot()
+	require.Equal(t, uint64(300), total)
+	require.Zero(t, acc.commit(records))
 
 	// Idle period while paused produces no pending delta.
-	require.False(t, acc.HasPending())
-	snap = acc.Snapshot()
-	require.Empty(t, snap.Records)
-	require.Zero(t, snap.Total)
+	require.False(t, acc.hasPending())
+	records, total = acc.snapshot()
+	require.Empty(t, records)
+	require.Zero(t, total)
 
 	// Resume allocates maintainer_epoch = 2 > 1; Coordinator counts from 0 without
 	// dropping against pre-pause lastTotal (300) or double-counting pre-pause bytes.
-	acc.Observe(cf1, 2, 120)
-	require.True(t, acc.HasPending())
+	acc.observe(cf1, 2, 120)
+	require.True(t, acc.hasPending())
 
-	// Delete calls Forget(cf1), clearing baseline while preserving unreported pending (120).
-	acc.Forget(cf1)
+	// Delete calls forget(cf1), clearing baseline while preserving unreported pending (120).
+	acc.forget(cf1)
 
-	snap = acc.Snapshot()
-	require.Equal(t, uint64(120), snap.Total)
-	require.Len(t, snap.Records, 1)
-	require.Equal(t, "cf-1", snap.Records[0].ChangefeedName)
-	require.Equal(t, uint64(120), snap.Records[0].EffectiveBytes)
-	require.Zero(t, acc.Commit(snap))
-	require.False(t, acc.HasPending())
+	records, total = acc.snapshot()
+	require.Equal(t, uint64(120), total)
+	require.Len(t, records, 1)
+	require.Equal(t, "cf-1", records[0].ChangefeedID.Name())
+	require.Equal(t, uint64(120), records[0].EffectiveBytes)
+	require.Zero(t, acc.commit(records))
+	require.False(t, acc.hasPending())
 }

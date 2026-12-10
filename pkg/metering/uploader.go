@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package metering provides configuration validation, canonical SQL value
-// sizing, and object-storage reporting for TiCDC changefeed traffic metering.
+// Package metering provides canonical SQL value sizing and object-storage
+// reporting for TiCDC changefeed traffic metering.
 package metering
 
 import (
@@ -25,12 +25,14 @@ import (
 	"time"
 
 	"github.com/pingcap/log"
-	"github.com/pingcap/metering_sdk/common"
+	sdkcommon "github.com/pingcap/metering_sdk/common"
 	"github.com/pingcap/metering_sdk/config"
 	"github.com/pingcap/metering_sdk/storage"
 	"github.com/pingcap/metering_sdk/writer"
 	"github.com/pingcap/metering_sdk/writer/metering"
+	"github.com/pingcap/ticdc/pkg/common"
 	"github.com/pingcap/ticdc/pkg/errors"
+	"github.com/pingcap/ticdc/pkg/retry"
 	"github.com/pingcap/ticdc/pkg/util"
 	"go.uber.org/zap"
 )
@@ -42,14 +44,11 @@ const (
 	BytesUnit = "Bytes"
 
 	reportCategory = "ticdc"
-	writeTimeout   = 10 * time.Second
-	writeAttempts  = 3
 )
 
 // Record represents one changefeed traffic delta uploaded per minute.
 type Record struct {
-	KeyspaceName   string
-	ChangefeedName string
+	ChangefeedID   common.ChangeFeedID
 	EffectiveBytes uint64
 }
 
@@ -58,7 +57,7 @@ type Record struct {
 // retaining deltas across unsuccessful Upload attempts.
 type Uploader struct {
 	mu      sync.Mutex
-	inner   *meteringwriter.MeteringWriter
+	writer  *meteringwriter.MeteringWriter
 	tracker *uploadTracker
 	selfID  string
 	closed  bool
@@ -76,16 +75,17 @@ func (u *uploadTracker) Upload(ctx context.Context, path string, data io.Reader)
 	return u.ObjectStorageProvider.Upload(ctx, path, data)
 }
 
+// IsEnabled reports whether traffic metering is configured with a non-empty storage destination.
+func IsEnabled(c *config.MeteringConfig) bool {
+	return c != nil && c.Type != ""
+}
+
 // NewUploader initializes the SDK writer without starting background goroutines.
-// It validates the config locally and configures OverwriteExisting = false to
-// protect per-minute delta objects. The owner must call Close after all Upload
-// calls return.
+// It configures OverwriteExisting = false to protect per-minute delta objects.
+// The owner must call Close after all Upload calls return.
 func NewUploader(c *config.MeteringConfig, clusterID string) (*Uploader, error) {
 	if !IsEnabled(c) {
 		return nil, errors.ErrInvalidServerOption.GenWithStack("metering: destination is required")
-	}
-	if err := ValidateConfig(c); err != nil {
-		return nil, err
 	}
 	// Replace '-' with '_' because the SDK forbids dashes in self_id path segments.
 	selfID := strings.ReplaceAll(strings.TrimSpace(clusterID), "-", "_")
@@ -98,7 +98,7 @@ func NewUploader(c *config.MeteringConfig, clusterID string) (*Uploader, error) 
 	}
 	tracker := &uploadTracker{ObjectStorageProvider: provider}
 	return &Uploader{
-		inner:   meteringwriter.NewMeteringWriterFromConfig(tracker, config.DefaultConfig().WithOverwriteExisting(false), c),
+		writer:  meteringwriter.NewMeteringWriterFromConfig(tracker, config.DefaultConfig().WithOverwriteExisting(false), c),
 		tracker: tracker,
 		selfID:  selfID,
 	}, nil
@@ -119,24 +119,18 @@ func (u *Uploader) Upload(ctx context.Context, timestamp int64, records []Record
 
 	items := make([]map[string]any, 0, len(records))
 	for _, record := range records {
-		if record.KeyspaceName == "" {
-			return errors.ErrInternalCheckFailed.GenWithStackByArgs("metering keyspace name must not be empty")
-		}
-		if record.ChangefeedName == "" {
-			return errors.ErrInternalCheckFailed.GenWithStackByArgs("metering changefeed name must not be empty")
-		}
 		items = append(items, map[string]any{
 			"version":    RecordVersion1,
-			"cluster_id": record.KeyspaceName,
-			"changefeed": record.ChangefeedName,
-			"effective_bytes": common.MeteringValue{
+			"cluster_id": record.ChangefeedID.Keyspace(),
+			"changefeed": record.ChangefeedID.Name(),
+			"effective_bytes": sdkcommon.MeteringValue{
 				Value: record.EffectiveBytes,
 				Unit:  BytesUnit,
 			},
 		})
 	}
 
-	return u.write(ctx, &common.MeteringData{
+	return u.write(ctx, &sdkcommon.MeteringData{
 		SelfID:    u.selfID,
 		Timestamp: timestamp,
 		Category:  reportCategory,
@@ -144,43 +138,33 @@ func (u *Uploader) Upload(ctx context.Context, timestamp int64, records []Record
 	})
 }
 
-func (u *Uploader) write(ctx context.Context, data *common.MeteringData) error {
+func (u *Uploader) write(ctx context.Context, data *sdkcommon.MeteringData) error {
 	u.tracker.uploaded = false
 
-	var err error
-	for attempt := range writeAttempts {
-		if attempt > 0 {
-			timer := time.NewTimer(time.Duration(attempt) * time.Second)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return errors.WrapError(errors.ErrExternalStorageAPI, ctx.Err())
-			case <-timer.C:
+	err := retry.Do(
+		ctx,
+		func() error {
+			hadPriorUpload := u.tracker.uploaded
+			attemptCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			err := u.writer.Write(attemptCtx, data)
+			cancel()
+			if err == nil {
+				return nil
 			}
-		}
-		if err = ctx.Err(); err != nil {
-			return errors.WrapError(errors.ErrExternalStorageAPI, err)
-		}
-		hadPriorUpload := u.tracker.uploaded
-		attemptCtx, cancel := context.WithTimeout(ctx, writeTimeout)
-		err = u.inner.Write(attemptCtx, data)
-		cancel()
-		if err == nil {
-			return nil
-		}
-		if !errors.Is(err, writer.ErrFileExists) {
-			if ctx.Err() != nil || isPermanentUploadError(err) {
-				break
+			if errors.Is(err, writer.ErrFileExists) && hadPriorUpload {
+				// A prior attempt confirmed absence before calling Upload, so ErrFileExists on
+				// retry means that earlier Upload succeeded on storage.
+				return nil
 			}
-			continue
-		}
-		if hadPriorUpload {
-			// A prior attempt confirmed absence before calling Upload, so ErrFileExists on
-			// retry means that earlier Upload succeeded on storage.
-			return nil
-		}
-		break
-	}
+			return err
+		},
+		retry.WithBackoffBaseDelay(500),
+		retry.WithBackoffMaxDelay(2000),
+		retry.WithMaxTries(3),
+		retry.WithIsRetryableErr(func(err error) bool {
+			return isRetryableUploadError(ctx, err)
+		}),
+	)
 	return errors.WrapError(errors.ErrExternalStorageAPI, util.MaskSensitiveDataInURLError(err))
 }
 
@@ -189,28 +173,29 @@ type httpStatusCoder interface {
 	HTTPStatusCode() int
 }
 
-func isPermanentUploadError(err error) bool {
-	coder, ok := errors.AsType[httpStatusCoder](err)
-	if !ok {
+func isRetryableUploadError(ctx context.Context, err error) bool {
+	if ctx.Err() != nil || errors.Is(err, writer.ErrFileExists) {
 		return false
 	}
-	switch coder.HTTPStatusCode() {
-	case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound:
-		return true
-	default:
-		return false
+	if coder, ok := errors.AsType[httpStatusCoder](err); ok {
+		switch coder.HTTPStatusCode() {
+		case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound:
+			return false
+		}
 	}
+	return true
 }
 
 // Close releases the SDK writer after an in-flight Upload finishes. It is idempotent.
 func (u *Uploader) Close() {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	if !u.closed {
-		u.closed = true
-		if err := u.inner.Close(); err != nil {
-			log.Warn("close traffic metering writer failed",
-				zap.Error(errors.WrapError(errors.ErrExternalStorageAPI, util.MaskSensitiveDataInURLError(err))))
-		}
+	if u.closed {
+		return
+	}
+	u.closed = true
+	if err := u.writer.Close(); err != nil {
+		log.Warn("close traffic metering writer failed",
+			zap.Error(errors.WrapError(errors.ErrExternalStorageAPI, util.MaskSensitiveDataInURLError(err))))
 	}
 }
