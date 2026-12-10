@@ -21,11 +21,14 @@ import (
 	"testing"
 
 	"github.com/cockroachdb/pebble"
+	"github.com/pingcap/failpoint"
 	bf "github.com/pingcap/ticdc/pkg/binlog-filter"
 	"github.com/pingcap/ticdc/pkg/common"
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/config"
+	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/filter"
+	"github.com/pingcap/ticdc/pkg/pdutil"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
@@ -495,6 +498,10 @@ func TestKeylessRepairIgnoredLossSchema(t *testing.T) {
 }
 
 func TestKeylessRepairFreshCapture(t *testing.T) {
+	reads := 0
+	name := "github.com/pingcap/ticdc/logservice/schemastore/observeKeylessHistoryRecovery"
+	require.NoError(t, failpoint.EnableCall(name, func(int64) { reads++ }))
+	defer failpoint.Disable(name)
 	h := commonEvent.NewEventTestHelper(t)
 	defer h.Close()
 	h.Tk().MustExec("use test")
@@ -514,6 +521,11 @@ func TestKeylessRepairFreshCapture(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, events, 1)
 	require.Equal(t, index.BinlogInfo.FinishedTS, events[0].FinishedTs)
+	require.Empty(t, events[0].Err)
+	require.Equal(t, 1, reads)
+	_, err = p.fetchTableTriggerDDLEvents(f, nil, boundary.Ver, 10)
+	require.NoError(t, err)
+	require.Equal(t, 1, reads, "proof must be cached for the same historical event")
 	never := h.DDL2Job("alter table never_eligible add index idx_v(v)")
 	require.NoError(t, p.handleDDLJob(never))
 	events, err = p.fetchTableTriggerDDLEvents(f, nil, index.BinlogInfo.FinishedTS, 10)
@@ -578,14 +590,70 @@ func TestKeylessRepairUnknownHistoryFailsExplicitly(t *testing.T) {
 	p := newPersistentStorage(ctx, t.TempDir(), 0, nil, store)
 	require.NoError(t, p.initialize(ctx, boundary.Ver))
 	defer p.close()
-	event := &PersistedDDLEvent{
-		TableID: 200, FinishedTs: boundary.Ver + 1, Type: byte(model.ActionAddIndex),
-		SchemaName: "test", TableName: "a", TableInfo: info, Query: "alter table a add index idx_b(b)",
+	reads := 0
+	name := "github.com/pingcap/ticdc/logservice/schemastore/observeKeylessHistoryRecovery"
+	require.NoError(t, failpoint.EnableCall(name, func(int64) { reads++ }))
+	defer failpoint.Disable(name)
+	local := &keyspaceSchemaStore{ctx: ctx, pdClock: pdutil.NewClock4Test(), dataStorage: p, unsortedCache: newDDLCache()}
+	local.resolvedTs.Store(boundary.Ver)
+	local.pendingResolvedTs.Store(boundary.Ver + 100)
+	local.unsortedCache.addDDLEvent(DDLJobWithCommitTs{Job: &model.Job{
+		SchemaID: 100, TableID: 200, SchemaName: "test", TableName: "a",
+		Type: model.ActionDropForeignKey, Query: "alter table a drop foreign key fk",
+		BinlogInfo: &model.HistoryInfo{SchemaVersion: 1, FinishedTS: boundary.Ver + 1, TableInfo: info},
+	}, CommitTs: boundary.Ver + 1})
+	local.tryUpdateResolvedTs()
+	require.Equal(t, boundary.Ver+100, local.resolvedTs.Load(), "unknown proof must not block ingestion")
+	require.Empty(t, local.schemaErrors)
+	require.Equal(t, 0, reads)
+	require.Len(t, p.tableTriggerDDLHistory, 1, "unknown candidates must be indexed")
+
+	schema := &schemaStore{keyspaceSchemaStoreMap: map[uint32]*keyspaceSchemaStore{0: local}}
+	for _, tc := range []struct {
+		name      string
+		rules     []string
+		force     bool
+		wantError bool
+	}{
+		{name: "excluded", rules: []string{"other.*"}},
+		{name: "force", rules: []string{"test.*"}, force: true},
+		{name: "selected", rules: []string{"test.*"}, wantError: true},
+		{name: "excluded after failure", rules: []string{"other.*"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, err := filter.NewFilter(&config.FilterConfig{Rules: tc.rules}, "", false, tc.force)
+			require.NoError(t, err)
+			before := reads
+			events, end, err := schema.FetchTableTriggerDDLEvents(common.DefaultKeyspace, common.NewDispatcherID(), f, nil, boundary.Ver, 10)
+			require.NoError(t, err)
+			if tc.wantError {
+				require.Len(t, events, 1)
+				require.Contains(t, events[0].Err, "cannot prove keyless repair history")
+				require.Equal(t, before+1, reads)
+			} else {
+				require.Empty(t, events)
+				require.Equal(t, before, reads, "unrelated feeds must not read upstream history")
+				require.Equal(t, boundary.Ver+100, end)
+			}
+			if tc.force {
+				events, err := p.fetchTableDDLEvents(common.NewDispatcherID(), 200, f, nil, boundary.Ver, boundary.Ver+100)
+				require.NoError(t, err)
+				require.Len(t, events, 1)
+				require.Empty(t, events[0].Err)
+			}
+		})
 	}
-	err = p.enrichKeylessRepairDDL(event)
-	require.ErrorContains(t, err, "cannot prove keyless repair history")
-	require.Nil(t, event.ExtraTableInfo)
-	require.Empty(t, p.tableTriggerDDLHistory)
+	failName := "github.com/pingcap/ticdc/logservice/schemastore/failKeylessHistoryRecovery"
+	require.NoError(t, failpoint.Enable(failName, "return(200)"))
+	defer failpoint.Disable(failName)
+	selected, err := filter.NewFilter(&config.FilterConfig{Rules: []string{"test.*"}}, "", false, false)
+	require.NoError(t, err)
+	events, _, err := schema.FetchTableTriggerDDLEvents(common.DefaultKeyspace, common.NewDispatcherID(), selected, nil, boundary.Ver, 10)
+	require.NoError(t, err)
+	require.Len(t, events, 1)
+	require.Contains(t, events[0].Err, "injected keyless repair history failure")
+	require.True(t, errors.ShouldFailChangefeed(events[0].GetError()))
+	require.Equal(t, boundary.Ver+100, local.resolvedTs.Load())
 }
 
 func TestKeylessRepairRecoveredLifetimeDoesNotInheritProof(t *testing.T) {
@@ -615,4 +683,51 @@ func TestKeylessRepairRecoveredLifetimeDoesNotInheritProof(t *testing.T) {
 	events, err := p.fetchTableTriggerDDLEvents(f, nil, boundary.Ver, 10)
 	require.NoError(t, err)
 	require.Empty(t, events, "a recovered keyless lifetime cannot reuse pre-drop eligibility")
+}
+
+func TestKeylessHistoryScanLimitIsChangefeedScoped(t *testing.T) {
+	ctx := context.Background()
+	store, err := mockstore.NewMockStore()
+	require.NoError(t, err)
+	defer store.Close()
+	txn, err := store.Begin()
+	require.NoError(t, err)
+	m := meta.NewMutator(txn)
+	require.NoError(t, m.CreateDatabase(&model.DBInfo{ID: 100, Name: ast.NewCIStr("test")}))
+	info := newEligibleTableInfoForTest(200, "a")
+	info.PKIsHandle, info.Indices = false, nil
+	require.NoError(t, m.CreateTableOrView(100, info))
+	require.NoError(t, m.AddHistoryDDLJob(&model.Job{
+		ID: 1, TableID: 200, SchemaID: 100, Type: model.ActionCreateTable, State: model.JobStateSynced,
+		BinlogInfo: &model.HistoryInfo{TableInfo: info, FinishedTS: 1},
+	}, true))
+	// The CREATE still exists, but other tables consume the entire scan budget.
+	for i := range maxKeylessHistoryJobs {
+		require.NoError(t, m.AddHistoryDDLJob(&model.Job{
+			ID: int64(i + 2), TableID: 300, Type: model.ActionAddIndex, State: model.JobStateSynced,
+			BinlogInfo: &model.HistoryInfo{FinishedTS: 2},
+		}, true))
+	}
+	require.NoError(t, txn.Commit(ctx))
+	boundary, err := store.CurrentVersion(kv.GlobalTxnScope)
+	require.NoError(t, err)
+	p := newPersistentStorage(ctx, t.TempDir(), 0, nil, store)
+	require.NoError(t, p.initialize(ctx, boundary.Ver))
+	defer p.close()
+	require.NoError(t, p.handleDDLJob(&model.Job{
+		SchemaID: 100, TableID: 200, Type: model.ActionDropForeignKey, Query: "alter table a drop foreign key fk",
+		BinlogInfo: &model.HistoryInfo{FinishedTS: boundary.Ver + 1, TableInfo: info},
+	}))
+	for _, rules := range [][]string{{"other.*"}, {"test.*"}, {"other.*"}} {
+		f, err := filter.NewFilter(&config.FilterConfig{Rules: rules}, "", false, false)
+		require.NoError(t, err)
+		events, err := p.fetchTableTriggerDDLEvents(f, nil, boundary.Ver, 10)
+		require.NoError(t, err)
+		if rules[0] == "test.*" {
+			require.Len(t, events, 1)
+			require.Contains(t, events[0].Err, "within 16384 retained DDL jobs")
+		} else {
+			require.Empty(t, events)
+		}
+	}
 }

@@ -157,6 +157,8 @@ function main() {
 			WHERE CONSTRAINT_SCHEMA='pitr_gate' ORDER BY CONSTRAINT_NAME" >"$WORK_DIR/constraints-$port.log"
 	done
 	diff "$WORK_DIR/constraints-$UP_TIDB_PORT.log" "$WORK_DIR/constraints-$DOWN_TIDB_PORT.log"
+	source "$CUR/keyless_history.sh"
+	test_keyless_history
 	check_logs "$WORK_DIR"
 	echo "PiTR gate passed: R=$R, two faults verified, elapsed=$(($(date +%s) - STARTED))s"
 }

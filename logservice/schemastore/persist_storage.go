@@ -101,6 +101,9 @@ type persistentStorage struct {
 	// 2. build table info store for a table
 	tableTriggerDDLHistory []uint64
 
+	// FinishedTs -> recovered proof, independent of changefeed filters.
+	keylessRepairProofs sync.Map
+
 	// tableID -> versioned store
 	// it just contains tables which is used by dispatchers
 	tableInfoStoreMap map[int64]*versionedTableInfoStore
@@ -505,6 +508,13 @@ func (p *persistentStorage) fetchTableTriggerDDLEvents(tableFilter filter.Filter
 		p.mu.RUnlock()
 		for _, ts := range allTargetTs {
 			rawEvent := readPersistedDDLEventWithEncryption(storageSnap, ts, p.encryptionManager, p.keyspaceID)
+			if err := p.resolveKeylessRepairDDL(&rawEvent, tableFilter); err != nil {
+				events = append(events, commonEvent.DDLEvent{
+					Version: commonEvent.DDLEventVersion1, FinishedTs: rawEvent.FinishedTs, Err: err.Error(),
+				})
+				_ = storageSnap.Close()
+				return events, nil //nolint:nilerr // The DDL event delivers the error only to this changefeed.
+			}
 			ddlEvent, ok, err := buildDDLEvent(&rawEvent, tableFilter, txnOrderMatcher, common.DDLSpanTableID)
 			if err != nil {
 				return nil, errors.Trace(err)
@@ -637,6 +647,12 @@ func (p *persistentStorage) cleanObsoleteDataInMemory(gcTs uint64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.gcTs = gcTs
+	p.keylessRepairProofs.Range(func(key, _ any) bool {
+		if key.(uint64) <= gcTs {
+			p.keylessRepairProofs.Delete(key)
+		}
+		return true
+	})
 
 	// clean tablesDDLHistory
 	tablesToRemove := make(map[int64]interface{})

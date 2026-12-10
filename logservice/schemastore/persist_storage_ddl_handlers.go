@@ -1481,7 +1481,7 @@ func enrichPersistedDDLEventForExchangePartition(getTableInfo func(int64, uint64
 }
 
 func updateDDLHistoryForNormalDDLOnSingleTable(args updateDDLHistoryFuncArgs) []uint64 {
-	if args.ddlEvent.TableAcquiredReplicationKey || args.ddlEvent.TableLostReplicationKey || args.ddlEvent.isKeylessRepairDDL() {
+	if args.ddlEvent.TableAcquiredReplicationKey || args.ddlEvent.TableLostReplicationKey || args.ddlEvent.isKeylessRepairCandidate() {
 		args.appendTableTriggerDDLHistory(args.ddlEvent.FinishedTs)
 	}
 	if isPartitionTable(args.ddlEvent.TableInfo) {
@@ -2670,6 +2670,12 @@ func buildDDLEventForDropTable(rawEvent *PersistedDDLEvent, tableFilter filter.F
 }
 
 func buildDDLEventForNormalDDLOnSingleTable(rawEvent *PersistedDDLEvent, tableFilter filter.Filter, tableID int64) (commonEvent.DDLEvent, bool, error) {
+	if rawEvent.isKeylessRepairCandidate() {
+		unrestricted := tableFilter == nil || tableFilter.IsForceReplicateEnabled()
+		if (unrestricted && tableID == common.DDLSpanTableID) || (!unrestricted && tableID != common.DDLSpanTableID) {
+			return commonEvent.DDLEvent{}, false, nil
+		}
+	}
 	if rawEvent.isKeylessRepairDDL() {
 		if tableFilter != nil && !tableFilter.IsForceReplicateEnabled() {
 			if tableID != common.DDLSpanTableID {

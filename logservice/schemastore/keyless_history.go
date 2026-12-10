@@ -19,10 +19,12 @@ import (
 	"encoding/json"
 	"slices"
 
-	"github.com/cockroachdb/pebble"
+	"github.com/pingcap/failpoint"
+	"github.com/pingcap/log"
 	"github.com/pingcap/ticdc/pkg/common"
 	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/tidb/pkg/meta/model"
+	"go.uber.org/zap"
 )
 
 const (
@@ -40,6 +42,16 @@ type keylessHistorySchema struct {
 // at a pre-event snapshot: a fresh capture has no local eligibility witness,
 // even when the loss DDL has already passed the upstream MVCC GC boundary.
 func (p *persistentStorage) recoverKeylessRepairBase(event *PersistedDDLEvent) error {
+	failpoint.Inject("failKeylessHistoryRecovery", func(val failpoint.Value) {
+		if id, ok := val.(int); ok && int64(id) == event.TableID {
+			failpoint.Return(errors.ErrChangefeedUnretryable.GenWithStack(
+				"injected keyless repair history failure for table %d", event.TableID))
+		}
+	})
+	failpoint.Inject("observeKeylessHistoryRecovery", func() {
+		failpoint.Call("github.com/pingcap/ticdc/logservice/schemastore/observeKeylessHistoryRecovery", event.TableID)
+		log.Info("reading keyless repair history", zap.Int64("tableID", event.TableID), zap.Uint64("commitTs", event.FinishedTs))
+	})
 	reader := getSnapshotMeta(p.kvStorage, event.FinishedTs-1)
 	iter, err := reader.GetLastHistoryDDLJobsIterator()
 	if err != nil {
@@ -146,46 +158,7 @@ func (p *persistentStorage) recoverKeylessRepairBase(event *PersistedDDLEvent) e
 		event.RepairBase = base
 		event.ExtraTableInfo = common.WrapTableInfo(base.SchemaName, base.Before)
 	}
-	return p.persistRecoveredKeylessState(event.TableID, event.FinishedTs-1, base)
-}
-
-// This writes only independent proof, never a synthetic DDL or admission event.
-func (p *persistentStorage) persistRecoveredKeylessState(tableID int64, snapshotTs uint64, base *keylessRepairBase) error {
-	value := compactKeylessRetirement(snapshotTs)
-	if base != nil {
-		before := common.WrapTableInfo(base.SchemaName, base.Before)
-		beforeValue, err := before.Marshal()
-		if err != nil {
-			return errors.WrapError(errors.ErrMarshalFailed, err)
-		}
-		afterValue, err := json.Marshal(base.After)
-		if err != nil {
-			return errors.WrapError(errors.ErrMarshalFailed, err)
-		}
-		state := PersistedDDLEvent{
-			TableID: tableID, SchemaName: base.SchemaName, TableName: base.TableName, Query: base.Query,
-			Type: base.Type, StartTs: base.StartTs, FinishedTs: base.FinishedTs,
-			TableLostReplicationKey: true, TableInfoValue: afterValue, ExtraTableInfoValue: beforeValue,
-		}
-		value, err = state.MarshalMsg(nil)
-		if err != nil {
-			return errors.WrapError(errors.ErrMarshalFailed, err)
-		}
-		snapshotTs = base.FinishedTs
-	}
-	mask := uint64(0)
-	if p.encryptionManager != nil {
-		var err error
-		value, err = p.encryptionManager.EncryptData(p.ctx, p.keyspaceID, value)
-		if err != nil {
-			return errors.WrapError(errors.ErrMarshalFailed, err)
-		}
-		mask = encryptionLayerKeyMask
-	}
-	if err := p.db.Set(keyWithMask(keylessRepairVersionKey(tableID, snapshotTs), mask), value, pebble.NoSync); err != nil {
-		return errors.WrapError(errors.ErrMetaOpFailed, err)
-	}
-	return errors.WrapError(errors.ErrMetaOpFailed, p.db.Flush())
+	return nil
 }
 
 func keylessHistoryTableInfo(job *model.Job, tableID int64) (*model.TableInfo, error) {

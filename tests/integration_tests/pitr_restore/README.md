@@ -46,3 +46,12 @@ from upstream KV. Direct disk replay is covered by schemastore unit tests; this
 case does not claim that production startup reuses the Pebble directory. It also
 does not replace BR cancellation/resume, checkpoint-overrun or large-scale
 qualification.
+
+The final phase restarts CDC into an empty data directory while auxiliary
+tables have no replication key. A test hook bypasses local proof (which an old
+GC snapshot could otherwise reconstruct), ensuring the real upstream DDL
+history reader is exercised. It checks an observed successful history read,
+delivery of the repair index, and subsequent DML after key reacquisition. A
+table-specific injected history failure must fail only its selecting feed;
+an independent control feed must continue through that failure, and a
+force-replicate feed must deliver the same keyless DDL without reading history.

@@ -13,6 +13,21 @@
 
 package schemastore
 
+// BR repairs each ingested index in its own concurrent task. DROP and ADD
+// are separate DDLs, so repairs of one table can interleave:
+//
+//   Primary-key repair A          Secondary-index repair B
+//   DROP INDEX PRIMARY
+//                                 DROP INDEX idx_v
+//                                 ADD INDEX idx_v(v)
+//   ADD PRIMARY KEY(id)
+//
+// While the last replication key is absent, downstream still needs repair
+// DDLs for a previously replicated table. A never-eligible table must remain
+// excluded. Retain key-loss provenance locally; if a fresh capture lacks it,
+// recover historical proof only after applying the changefeed's table filter.
+// Missing proof must not block shared schema ingestion or unrelated feeds.
+
 import (
 	"bytes"
 	"encoding/binary"
@@ -21,6 +36,7 @@ import (
 	"slices"
 
 	"github.com/cockroachdb/pebble"
+	"github.com/pingcap/failpoint"
 	"github.com/pingcap/ticdc/pkg/common"
 	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/filter"
@@ -50,11 +66,25 @@ func (e *PersistedDDLEvent) isKeylessRepairDDL() bool {
 		e.ExtraTableInfo != nil && e.ExtraTableInfo.HasPKOrNotNullUK && e.repairColumnsAvailable()
 }
 
+func (e *PersistedDDLEvent) isKeylessRepairCandidate() bool {
+	return isKeylessRepairType(model.ActionType(e.Type)) && e.TableInfo != nil &&
+		!common.OriginalHasPKOrNotNullUK(e.TableInfo) && !e.TableLostReplicationKey
+}
+
 func (p *persistentStorage) enrichKeylessRepairDDL(event *PersistedDDLEvent) error {
-	if !isKeylessRepairType(model.ActionType(event.Type)) || event.TableInfo == nil ||
-		common.OriginalHasPKOrNotNullUK(event.TableInfo) || event.TableLostReplicationKey {
-		return nil
+	_, err := p.loadKeylessRepairBase(event)
+	return err
+}
+
+// loadKeylessRepairBase uses only local, timestamped proof. Ingestion must
+// accept unknown candidates without depending on upstream historical reads.
+func (p *persistentStorage) loadKeylessRepairBase(event *PersistedDDLEvent) (bool, error) {
+	if !event.isKeylessRepairCandidate() {
+		return true, nil
 	}
+	failpoint.Inject("forceKeylessHistoryRecovery", func() {
+		failpoint.Return(false, nil)
+	})
 	id := event.TableID
 	if isPartitionTable(event.TableInfo) && len(event.TableInfo.Partition.Definitions) > 0 {
 		id = event.TableInfo.Partition.Definitions[0].ID
@@ -66,7 +96,7 @@ func (p *persistentStorage) enrichKeylessRepairDDL(event *PersistedDDLEvent) err
 	defer func() { _ = snap.Close() }()
 	eventKey, err := ddlJobKey(event.FinishedTs)
 	if err != nil {
-		return errors.WrapError(errors.ErrMarshalFailed, err)
+		return false, errors.WrapError(errors.ErrMarshalFailed, err)
 	}
 	// Keep an already persisted repair decision stable during DDL replay.
 	value, closer, key, err := getValueWithMaskKey(snap, eventKey)
@@ -74,7 +104,7 @@ func (p *persistentStorage) enrichKeylessRepairDDL(event *PersistedDDLEvent) err
 		value, err = decryptValueIfNeeded(key, value, p.encryptionManager, p.keyspaceID)
 		if err != nil {
 			_ = closer.Close()
-			return errors.WrapError(errors.ErrUnmarshalFailed, err)
+			return false, errors.WrapError(errors.ErrUnmarshalFailed, err)
 		}
 		previous := unmarshalPersistedDDLEvent(value)
 		_ = closer.Close()
@@ -82,33 +112,64 @@ func (p *persistentStorage) enrichKeylessRepairDDL(event *PersistedDDLEvent) err
 			event.ExtraTableInfo = previous.ExtraTableInfo
 			event.RepairBase = previous.RepairBase
 			if event.RepairBase != nil {
-				return nil
+				return true, nil
 			}
 		}
 	} else if !errors.Is(err, pebble.ErrNotFound) {
-		return errors.WrapError(errors.ErrMetaOpFailed, err)
+		return false, errors.WrapError(errors.ErrMetaOpFailed, err)
 	}
 	if found, err := p.loadKeylessRepairState(snap, event); found || err != nil {
-		return err
+		return found, err
 	}
 	for _, ts := range slices.Backward(history) {
+		if ts >= event.FinishedTs {
+			continue
+		}
 		previous := readPersistedDDLEventWithEncryption(snap, ts, p.encryptionManager, p.keyspaceID)
 		if previous.TableLostReplicationKey || previous.isKeylessRepairDDL() {
 			setKeylessRepairBase(event, &previous)
-			return nil
+			return true, nil
 		}
 		switch model.ActionType(previous.Type) {
 		case model.ActionCreateTable, model.ActionDropTable, model.ActionTruncateTable:
-			return nil
+			return true, nil
 		}
 		if previous.TableAcquiredReplicationKey {
-			return nil
+			return true, nil
 		}
 	}
-	if p.kvStorage == nil {
+	return false, nil
+}
+
+// resolveKeylessRepairDDL runs only for a selected table-trigger candidate.
+// Successful proofs (including never-eligible tables) are cached per DDL, so
+// late discovery cannot overwrite another table lifetime's persisted state.
+func (p *persistentStorage) resolveKeylessRepairDDL(event *PersistedDDLEvent, f filter.Filter) error {
+	if f == nil || f.IsForceReplicateEnabled() ||
+		f.ShouldIgnoreTable(event.SchemaName, event.TableName) ||
+		!event.isKeylessRepairCandidate() || !event.hasOnlyKeylessRepairOperations() {
 		return nil
 	}
-	return p.recoverKeylessRepairBase(event)
+	if proof, ok := p.keylessRepairProofs.Load(event.FinishedTs); ok {
+		cached := proof.(*PersistedDDLEvent)
+		event.ExtraTableInfo, event.RepairBase = cached.ExtraTableInfo, cached.RepairBase
+		return nil
+	}
+	known, err := p.loadKeylessRepairBase(event)
+	if err != nil || known || p.kvStorage == nil {
+		return err
+	}
+	if err := p.recoverKeylessRepairBase(event); err != nil {
+		return err
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if event.FinishedTs > p.gcTs {
+		p.keylessRepairProofs.Store(event.FinishedTs, &PersistedDDLEvent{
+			ExtraTableInfo: event.ExtraTableInfo, RepairBase: event.RepairBase,
+		})
+	}
+	return nil
 }
 
 // Mixed ALTERs are filtered while keyless: column clauses may refer to changes
