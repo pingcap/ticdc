@@ -45,6 +45,7 @@ var mockChangefeedID = common.NewChangeFeedIDWithName("dispatcher_stat_test", co
 type mockDispatcher struct {
 	dispatcher.EventDispatcher
 	startTs        uint64
+	targetTs       uint64
 	id             common.DispatcherID
 	changefeedID   common.ChangeFeedID
 	handleEvents   func(events []dispatcher.DispatcherEvent, wakeCallback func()) (block bool)
@@ -81,6 +82,10 @@ func newDispatcherStatForTest(target dispatcher.DispatcherService, readyCallback
 
 func (m *mockDispatcher) GetStartTs() uint64 {
 	return m.startTs
+}
+
+func (m *mockDispatcher) GetTargetTs() uint64 {
+	return m.targetTs
 }
 
 func (m *mockDispatcher) GetMode() int64 {
@@ -1596,27 +1601,46 @@ func TestHandleSingleDataEventsUpdatesDDLStateAndDedupsSameTsDDL(t *testing.T) {
 }
 
 func TestHandleDDLErrorWithTableRouting(t *testing.T) {
-	mock := newMockDispatcher(common.NewDispatcherID(), 0)
-	mock.tableSpan = &heartbeatpb.TableSpan{TableID: 1}
-	var err error
-	mock.router, err = routing.NewRouter(mock.changefeedID, false, []*config.DispatchRule{
-		{Matcher: []string{"test.*"}, TargetSchema: "destination"},
-	})
-	require.NoError(t, err)
-	mock.handleEvents = func([]dispatcher.DispatcherEvent, func()) bool { return true }
-	stat := newDispatcherStatForTest(mock, nil)
-	stat.currentEpoch.Store(newDispatcherEpochState(10, 1, 0))
-	markSessionReceiving(stat.session, node.ID("service1"))
-	stat.lastEventCommitTs.Store(100)
-	stat.tableInfoVersion.Store(90)
-	stat.gotDDLOnTs.Store(true)
-	ddl := &commonEvent.DDLEvent{Seq: 2, Epoch: 10, FinishedTs: 100, Err: "partitioned table is unsupported"}
-	require.True(t, stat.handleSingleDataEvents([]dispatcher.DispatcherEvent{
-		dispatcher.NewDispatcherEvent(createNodeID("service1"), ddl),
-	}))
-	require.Len(t, mock.events, 1)
-	require.Same(t, ddl, mock.events[0].Event)
-	require.Equal(t, uint64(90), stat.tableInfoVersion.Load())
+	for _, tc := range []struct {
+		name   string
+		typeID byte
+		ts     uint64
+		want   bool
+	}{
+		{name: "scan error beyond target", ts: 120, want: true},
+		{name: "DDL error at target", typeID: byte(model.ActionRenameTable), ts: 100, want: true},
+		{name: "DDL error beyond target", typeID: byte(model.ActionRenameTable), ts: 120},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := newMockDispatcher(common.NewDispatcherID(), 0)
+			mock.targetTs = 100
+			mock.tableSpan = &heartbeatpb.TableSpan{TableID: 1}
+			var err error
+			mock.router, err = routing.NewRouter(mock.changefeedID, false, []*config.DispatchRule{
+				{Matcher: []string{"test.*"}, TargetSchema: "destination"},
+			})
+			require.NoError(t, err)
+			mock.handleEvents = func([]dispatcher.DispatcherEvent, func()) bool { return true }
+			stat := newDispatcherStatForTest(mock, nil)
+			stat.currentEpoch.Store(newDispatcherEpochState(10, 1, 0))
+			markSessionReceiving(stat.session, node.ID("service1"))
+			stat.lastEventCommitTs.Store(100)
+			stat.tableInfoVersion.Store(90)
+			stat.gotDDLOnTs.Store(true)
+			ddl := &commonEvent.DDLEvent{Type: tc.typeID, Seq: 2, Epoch: 10, FinishedTs: tc.ts, Err: "partitioned table is unsupported"}
+			require.Equal(t, tc.want, stat.handleSingleDataEvents([]dispatcher.DispatcherEvent{
+				dispatcher.NewDispatcherEvent(createNodeID("service1"), ddl),
+			}))
+			if tc.want {
+				require.Len(t, mock.events, 1)
+				require.Same(t, ddl, mock.events[0].Event)
+			} else {
+				require.Empty(t, mock.events)
+			}
+			require.Equal(t, uint64(90), stat.tableInfoVersion.Load())
+			require.Equal(t, uint64(2), stat.loadCurrentEpochState().lastEventSeq.Load())
+		})
+	}
 }
 
 func TestHandleSingleDataEventsUpdatesSyncPointStateAndDedupsSameTsSyncPoint(t *testing.T) {

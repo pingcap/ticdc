@@ -74,6 +74,10 @@ func (m *mockEventDispatcher) GetStartTs() uint64 {
 	return 0
 }
 
+func (m *mockEventDispatcher) GetTargetTs() uint64 {
+	return 0
+}
+
 func (m *mockEventDispatcher) GetBDRMode() bool {
 	return false
 }

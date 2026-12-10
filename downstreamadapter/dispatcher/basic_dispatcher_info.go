@@ -213,6 +213,10 @@ func (d *BasicDispatcher) GetStartTs() uint64 {
 	return atomic.LoadUint64(&d.startTs)
 }
 
+func (d *BasicDispatcher) GetTargetTs() uint64 {
+	return d.sharedInfo.targetTs
+}
+
 func (d *BasicDispatcher) SetSkipSyncpointAtStartTs(skipSyncpointAtStartTs bool) {
 	d.skipSyncpointAtStartTs = skipSyncpointAtStartTs
 }

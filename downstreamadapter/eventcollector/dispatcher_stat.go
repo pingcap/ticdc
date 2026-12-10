@@ -329,6 +329,7 @@ func (d *dispatcherStat) handleBatchDataEvents(events []dispatcher.DispatcherEve
 	var validEvents []dispatcher.DispatcherEvent
 	hasDML := false
 	state := d.loadCurrentEpochState()
+	targetTs := d.target.GetTargetTs()
 	for _, event := range events {
 		if !d.isFromCurrentEpoch(event, state) {
 			if logger.IsDebugEnabled() {
@@ -348,11 +349,17 @@ func (d *dispatcherStat) handleBatchDataEvents(events []dispatcher.DispatcherEve
 		case commonEvent.TypeResolvedEvent:
 			validEvents = append(validEvents, event)
 		case commonEvent.TypeDMLEvent:
-			if d.shouldForwardEventByCommitTs(event) {
+			if (targetTs == 0 || event.GetCommitTs() <= targetTs) && d.shouldForwardEventByCommitTs(event) {
 				hasDML = true
 				validEvents = append(validEvents, event)
 			}
 		case commonEvent.TypeBatchDMLEvent:
+			batchDML := event.Event.(*commonEvent.BatchDMLEvent)
+			// Once a post-target DDL is skipped, its rows must not be decoded
+			// with the retained pre-target schema. Batches are ordered by commit-ts.
+			if targetTs != 0 && batchDML.DMLEvents[0].CommitTs > targetTs {
+				continue
+			}
 			tableInfo := d.tableInfo.Load().(*common.TableInfo)
 			if tableInfo == nil {
 				log.Panic("should not happen: table info should be set before batch DML event",
@@ -364,9 +371,11 @@ func (d *dispatcherStat) handleBatchDataEvents(events []dispatcher.DispatcherEve
 			// greater than or equal to the startTs of dispatcher.
 			// FIXME: more elegant implementation
 			tableInfoVersion := max(d.tableInfoVersion.Load(), d.target.GetStartTs())
-			batchDML := event.Event.(*commonEvent.BatchDMLEvent)
 			batchDML.AssembleRows(tableInfo)
 			for _, dml := range batchDML.DMLEvents {
+				if targetTs != 0 && dml.CommitTs > targetTs {
+					continue
+				}
 				dml.TableInfoVersion = tableInfoVersion
 				dmlEvent := dispatcher.NewDispatcherEvent(event.From, dml)
 				if d.shouldForwardEventByCommitTs(dmlEvent) {
@@ -426,6 +435,14 @@ func (d *dispatcherStat) handleSingleDataEvents(events []dispatcher.DispatcherEv
 	}
 	if !d.verifyEventSequence(events[0], state) {
 		d.session.resetCurrentEventService()
+		return false
+	}
+	if ddl, ok := events[0].Event.(*commonEvent.DDLEvent); ok && ddl.IsScanError() {
+		return d.target.HandleEvents(events, func() { d.wake() })
+	}
+	// Consume the sequence before discarding data, but do not route or apply
+	// schema changes beyond the target. Resolved events use the batch path.
+	if targetTs := d.target.GetTargetTs(); targetTs != 0 && events[0].GetCommitTs() > targetTs {
 		return false
 	}
 	// Forward dispatcher failures before routing SQL or updating the cached schema.

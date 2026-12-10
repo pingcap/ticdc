@@ -14,11 +14,14 @@
 package dispatcher
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/pingcap/ticdc/heartbeatpb"
 	"github.com/pingcap/ticdc/pkg/common"
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
+	"github.com/pingcap/ticdc/pkg/errors"
+	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/stretchr/testify/require"
 )
 
@@ -101,7 +104,7 @@ func TestDispatcherTargetTsDropsBlockEvents(t *testing.T) {
 				basic.sharedInfo.targetTs = targetTs
 				for _, event := range []commonEvent.Event{
 					newAddTableDDL(targetTs+1, 2),
-					&commonEvent.DDLEvent{FinishedTs: targetTs + 1, Err: "beyond target"},
+					&commonEvent.DDLEvent{Type: byte(model.ActionRenameTable), FinishedTs: targetTs + 1, Err: "beyond target"},
 					commonEvent.NewSyncPointEvent(d.GetId(), targetTs+1, 1, 1),
 				} {
 					require.False(t, d.HandleEvents([]DispatcherEvent{{Event: event}}, func() {
@@ -112,11 +115,57 @@ func TestDispatcherTargetTsDropsBlockEvents(t *testing.T) {
 				require.True(t, basic.tableProgress.Empty())
 				require.Nil(t, d.GetBlockEventStatus())
 				require.Zero(t, basic.sharedInfo.blockStatusBuffer.Len())
+				// A successful scan still confirms progress after the skipped DDLs.
+				require.False(t, d.HandleEvents([]DispatcherEvent{{Event: commonEvent.NewResolvedEvent(targetTs+10, d.GetId(), 1)}}, func() {}))
+				require.Equal(t, targetTs, d.GetCheckpointTs())
 				// An error at T must still be handled, rather than silently skipped.
 				require.True(t, d.HandleEvents([]DispatcherEvent{{Event: &commonEvent.DDLEvent{
-					FinishedTs: targetTs, Err: "at target",
+					Type: byte(model.ActionRenameTable), FinishedTs: targetTs, Err: "at target",
 				}}}, func() {}))
 				require.Len(t, basic.sharedInfo.errCh, 1)
+			})
+		}
+	}
+}
+
+func TestDispatcherTargetTsScanError(t *testing.T) {
+	for _, mode := range []string{"normal", "normalWithRedo", "redo"} {
+		for _, targetTs := range []uint64{0, 100} {
+			t.Run(mode+"/target="+fmt.Sprint(targetTs), func(t *testing.T) {
+				testSink := newDispatcherTestSink(t, common.MysqlSinkType)
+				var d Dispatcher
+				var basic *BasicDispatcher
+				if mode == "redo" {
+					redo := newRedoDispatcherForTest(testSink.Sink(), getUncompleteTableSpan(), 0, 0)
+					d, basic = redo, redo.BasicDispatcher
+				} else {
+					normal := newDispatcherForTest(testSink.Sink(), getUncompleteTableSpan())
+					normal.redoEnable = mode == "normalWithRedo"
+					normal.redoGlobalTs.Store(80)
+					d, basic = normal, normal.BasicDispatcher
+				}
+				t.Cleanup(d.Remove)
+				t.Cleanup(basic.sharedInfo.Close)
+				basic.sharedInfo.targetTs = targetTs
+				basic.resolvedTs.Store(80)
+				// The failing scan contains an invalid event at 90, but its
+				// error envelope is stamped with the interval's upper bound 120.
+				ddl := &commonEvent.DDLEvent{
+					Version: commonEvent.DDLEventVersion1, FinishedTs: 120,
+					Err: errors.WrapChangefeedUnretryableErr(errors.ErrInvalidReplicaConfig.GenWithStackByArgs("invalid DDL at 90")).Error(),
+				}
+				require.True(t, d.HandleEvents([]DispatcherEvent{{Event: ddl}}, func() { t.Error("unexpected wake") }))
+				require.Len(t, basic.sharedInfo.errCh, 1)
+				err := <-basic.sharedInfo.errCh
+				require.ErrorContains(t, err, "invalid DDL at 90")
+				require.True(t, errors.ShouldFailChangefeed(err))
+				require.Equal(t, uint64(80), d.GetCheckpointTs(), "a scan failure cannot prove target progress")
+				require.True(t, basic.tableProgress.Empty())
+				require.Empty(t, testSink.GetDMLs())
+				if normal, ok := d.(*EventDispatcher); ok {
+					require.Empty(t, normal.cacheEvents.events)
+					require.Zero(t, normal.cacheEvents.requiredTs.Load())
+				}
 			})
 		}
 	}

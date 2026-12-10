@@ -21,6 +21,7 @@ import (
 
 	"github.com/pingcap/ticdc/pkg/common"
 	"github.com/pingcap/ticdc/pkg/errors"
+	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -244,6 +245,29 @@ func TestDDLEventTableStateChangeJSONCompatibility(t *testing.T) {
 	var legacy legacyDDLEventJSON
 	require.NoError(t, json.Unmarshal(restData, &legacy))
 	require.Equal(t, DDLEventVersion1, legacy.Version)
+}
+
+func TestDDLEventScanError(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ddl  DDLEvent
+		want bool
+	}{
+		{name: "scan failure", ddl: DDLEvent{Err: "scan failed", FinishedTs: 120}, want: true},
+		{name: "DDL validation failure", ddl: DDLEvent{Type: byte(model.ActionRenameTable), Err: "invalid rename", FinishedTs: 90}},
+		{name: "no error", ddl: DDLEvent{FinishedTs: 120}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.ddl.Version = DDLEventVersion1
+			require.Equal(t, tc.want, tc.ddl.IsScanError())
+			encoded, err := tc.ddl.Marshal()
+			require.NoError(t, err)
+			var decoded DDLEvent
+			require.NoError(t, decoded.Unmarshal(encoded))
+			require.Equal(t, tc.want, decoded.IsScanError())
+			require.Equal(t, tc.ddl.FinishedTs, decoded.FinishedTs)
+		})
+	}
 }
 
 func TestDDLEvent(t *testing.T) {

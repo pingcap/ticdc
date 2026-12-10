@@ -40,6 +40,7 @@ type DispatcherService interface {
 	GetId() common.DispatcherID
 	GetMode() int64
 	GetStartTs() uint64
+	GetTargetTs() uint64
 	GetBDRMode() bool
 	GetChangefeedID() common.ChangeFeedID
 	IsLowLatencyMode() bool
@@ -573,6 +574,18 @@ func (d *BasicDispatcher) HandleError(err error) {
 
 func (d *BasicDispatcher) HandleEvents(dispatcherEvents []DispatcherEvent, wakeCallback func()) (block bool) {
 	log.Panic("should not call this")
+	return false
+}
+
+// handleScanError reports scan failures before target filtering or redo gating:
+// their timestamps do not identify the failing event or successful progress.
+func (d *BasicDispatcher) handleScanError(events []DispatcherEvent) bool {
+	if len(events) == 1 && !d.GetRemovingStatus() {
+		if ddl, ok := events[0].Event.(*commonEvent.DDLEvent); ok && ddl.IsScanError() {
+			d.HandleError(ddl.GetError())
+			return true
+		}
+	}
 	return false
 }
 
