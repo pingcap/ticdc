@@ -51,10 +51,8 @@ func (h *DBHelper) MustOpen(connStringPattern string, dbName string) {
 			zap.Error(err))
 	}
 	h.db = db
-	// Keep USE/time_zone and the comparison clock on the same session. Both
-	// databases must evaluate CURRENT_TIMESTAMP defaults at the same instant.
+	// Keep USE/time_zone and the per-query comparison clock on one session.
 	db.SetMaxOpenConns(1)
-	h.MustExec("SET TIMESTAMP = 1704067200")
 }
 
 func (h *DBHelper) MustExec(query string) {
