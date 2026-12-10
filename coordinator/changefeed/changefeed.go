@@ -325,8 +325,9 @@ func (c *Changefeed) NewCheckpointTsMessage(ts uint64) *messaging.TargetMessage 
 	return messaging.NewSingleTargetMessage(c.GetNodeID(),
 		messaging.MaintainerManagerTopic,
 		&heartbeatpb.CheckpointTsMessage{
-			ChangefeedID: c.ID.ToPB(),
-			CheckpointTs: ts,
+			ChangefeedID:    c.ID.ToPB(),
+			CheckpointTs:    ts,
+			MaintainerEpoch: c.GetInfo().Epoch,
 		})
 }
 
