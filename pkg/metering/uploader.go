@@ -84,9 +84,6 @@ func IsEnabled(c *config.MeteringConfig) bool {
 // It configures OverwriteExisting = false to protect per-minute delta objects.
 // The owner must call Close after all Upload calls return.
 func NewUploader(c *config.MeteringConfig, clusterID string) (*Uploader, error) {
-	if !IsEnabled(c) {
-		return nil, errors.ErrInvalidServerOption.GenWithStack("metering: destination is required")
-	}
 	// Replace '-' with '_' because the SDK forbids dashes in self_id path segments.
 	selfID := strings.ReplaceAll(strings.TrimSpace(clusterID), "-", "_")
 	if selfID == "" {

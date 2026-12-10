@@ -740,7 +740,7 @@ func (e *DispatcherManager) collectErrors(ctx context.Context) {
 					Code:    string(errors.ErrorCode(err)),
 					Message: err.Error(),
 				}
-				e.attachMetering(&message)
+				e.metering.AttachToHeartbeat(e.dmEpoch, &message)
 				e.heartbeatRequestQueue.Enqueue(&HeartBeatRequestWithTargetID{TargetID: e.GetMaintainerID(), Request: &message})
 
 				// resend message until the event dispatcher manager is closed
@@ -863,7 +863,7 @@ func (e *DispatcherManager) collectComponentStatusWhenChanged(ctx context.Contex
 			// Read them after collecting statuses so Working can safely finish operators.
 			message.Watermark = getStatusWatermark(&e.latestWatermark, e.dispatcherMap)
 			message.RedoWatermark = getStatusWatermark(&e.latestRedoWatermark, e.redoDispatcherMap)
-			e.attachMetering(&message)
+			e.metering.AttachToHeartbeat(e.dmEpoch, &message)
 			e.heartbeatRequestQueue.Enqueue(&HeartBeatRequestWithTargetID{TargetID: e.GetMaintainerID(), Request: &message})
 		}
 	}
@@ -959,13 +959,9 @@ func (e *DispatcherManager) aggregateDispatcherHeartbeats(needCompleteStatus boo
 	e.metricCheckpointTsLag.Set(float64(oracle.GetPhysical(pdTime)-phyCheckpointTs) / 1e3)
 	e.metricResolvedTsLag.Set(float64(oracle.GetPhysical(pdTime)-phyResolvedTs) / 1e3)
 
-	e.attachMetering(&message)
+	e.metering.AttachToHeartbeat(e.dmEpoch, &message)
 
 	return &message
-}
-
-func (e *DispatcherManager) attachMetering(message *heartbeatpb.HeartBeatRequest) {
-	e.metering.AttachToHeartbeat(e.dmEpoch, message)
 }
 
 // GetDmEpoch returns the monotonically assigned generation identifier of this
@@ -1127,7 +1123,7 @@ func (e *DispatcherManager) stopWritePath(cancelFirst bool) {
 		req := &heartbeatpb.HeartBeatRequest{
 			ChangefeedID: e.changefeedID.ToPB(),
 		}
-		e.attachMetering(req)
+		e.metering.AttachToHeartbeat(e.dmEpoch, req)
 		e.heartbeatRequestQueue.Enqueue(&HeartBeatRequestWithTargetID{
 			TargetID: e.GetMaintainerID(),
 			Request:  req,

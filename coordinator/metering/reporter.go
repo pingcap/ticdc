@@ -16,7 +16,6 @@ package metering
 
 import (
 	"context"
-	"sync"
 	"time"
 
 	"github.com/pingcap/log"
@@ -59,23 +58,8 @@ func New() (*Reporter, error) {
 	}, nil
 }
 
-// New4Test creates an in-memory Reporter without an object storage uploader for unit tests.
-func New4Test() *Reporter {
-	return &Reporter{
-		accumulator: newAccumulator(),
-	}
-}
-
-// Anchor records the initial (maintainer_epoch, metering_bytes) baseline for cfID
-// without adding historical totals to pending bytes.
-func (r *Reporter) Anchor(cfID common.ChangeFeedID, maintainerEpoch, totalBytes uint64) {
-	if r == nil {
-		return
-	}
-	r.accumulator.anchor(cfID, maintainerEpoch, totalBytes)
-}
-
 // Observe records a cumulative metering report from a maintainer for cfID.
+// The first report for cfID anchors its baseline without adding historical bytes.
 func (r *Reporter) Observe(cfID common.ChangeFeedID, maintainerEpoch, totalBytes uint64) {
 	if r == nil {
 		return
@@ -89,14 +73,6 @@ func (r *Reporter) Forget(cfID common.ChangeFeedID) {
 		return
 	}
 	r.accumulator.forget(cfID)
-}
-
-// PendingBytes returns a sorted snapshot of unreported per-changefeed records and total bytes.
-func (r *Reporter) PendingBytes() ([]metering.Record, uint64) {
-	if r == nil {
-		return nil, 0
-	}
-	return r.accumulator.snapshot()
 }
 
 // Run periodically uploads pending traffic deltas once per minute until ctx is canceled.
@@ -138,27 +114,19 @@ func (r *Reporter) handleTick(ctx context.Context, tickTime time.Time) (bool, er
 
 func withShutdownGrace(parent context.Context, grace time.Duration) (context.Context, func()) {
 	uploadCtx, cancel := context.WithCancel(context.WithoutCancel(parent))
-	var mu sync.Mutex
-	var timer *time.Timer
-	done := false
-	stopWatch := context.AfterFunc(parent, func() {
-		mu.Lock()
-		defer mu.Unlock()
-		if !done {
-			timer = time.AfterFunc(grace, cancel)
+	stop := context.AfterFunc(parent, func() {
+		timer := time.NewTimer(grace)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+			cancel()
+		case <-uploadCtx.Done():
 		}
 	})
-	cleanup := func() {
-		stopWatch()
-		mu.Lock()
-		done = true
-		if timer != nil {
-			timer.Stop()
-		}
-		mu.Unlock()
+	return uploadCtx, func() {
+		stop()
 		cancel()
 	}
-	return uploadCtx, cleanup
 }
 
 func (r *Reporter) reportAt(ctx context.Context, reportTime time.Time) error {
@@ -193,9 +161,6 @@ func (r *Reporter) reportAt(ctx context.Context, reportTime time.Time) error {
 
 // flushOnShutdown performs a best-effort bounded flush of unreported pending deltas before exit.
 func (r *Reporter) flushOnShutdown() {
-	if !r.accumulator.hasPending() {
-		return
-	}
 	flushTS := time.Now().Truncate(time.Minute)
 	ctx, cancel := context.WithTimeout(context.Background(), shutdownFlushTimeout)
 	defer cancel()

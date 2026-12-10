@@ -170,6 +170,41 @@ func TestMeteringCoordinatorTerm(t *testing.T) {
 	}
 }
 
+func newTestMeteringReporter(t *testing.T) (*metering.Reporter, string) {
+	t.Helper()
+	original := config.GetGlobalServerConfig()
+	t.Cleanup(func() { config.StoreGlobalServerConfig(original) })
+
+	dir := t.TempDir()
+	cfg := original.Clone()
+	cfg.ClusterID = "cluster-1"
+	cfg.Metering = meteringconfig.NewMeteringConfig().WithLocalFS(dir).WithSharedPoolID("pool1")
+	config.StoreGlobalServerConfig(cfg)
+
+	reporter, err := metering.New()
+	require.NoError(t, err)
+	t.Cleanup(reporter.Close)
+	return reporter, dir
+}
+
+func flushMeteringByName(t *testing.T, reporter *metering.Reporter, dir string) map[string]uint64 {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.NoError(t, reporter.Run(ctx))
+
+	paths, err := filepath.Glob(filepath.Join(dir, "metering/ru/*/ticdc/pool1/*.json.gz"))
+	require.NoError(t, err)
+	byName := make(map[string]uint64)
+	for _, p := range paths {
+		payload := readMeteringFile(t, p)
+		for _, item := range payload.Data {
+			byName[item.Changefeed] += item.EffectiveBytes.Value
+		}
+	}
+	return byName
+}
+
 func TestCoordinatorMeteringReportingAndShutdownFlush(t *testing.T) {
 	original := config.GetGlobalServerConfig()
 	t.Cleanup(func() { config.StoreGlobalServerConfig(original) })
@@ -223,21 +258,20 @@ func TestCoordinatorMeteringReportingAndShutdownFlush(t *testing.T) {
 		require.NoError(t, os.WriteFile(conflictPath, []byte("existing"), 0o644))
 
 		cf := common.NewChangeFeedIDWithName("cf-a", "ks-a")
-		ctrl.metering.Anchor(cf, 0, 0)
+		ctrl.metering.Observe(cf, 0, 0)
 		ctrl.metering.Observe(cf, 1, 500)
 
-		// Tick 2 hits ErrFileExists -> retains 500 bytes in memory.
+		// Tick 2 hits ErrFileExists -> leaves conflict object untouched and retains 500 bytes.
 		time.Sleep(time.Minute)
 		synctest.Wait()
-		_, total := ctrl.metering.PendingBytes()
-		require.Equal(t, uint64(500), total)
+		rawConflict, err := os.ReadFile(conflictPath)
+		require.NoError(t, err)
+		require.Equal(t, []byte("existing"), rawConflict)
 
 		// Add 250 more bytes -> next whole minute merges all 750 bytes.
 		ctrl.metering.Observe(cf, 1, 750)
 		time.Sleep(time.Minute)
 		synctest.Wait()
-		_, total = ctrl.metering.PendingBytes()
-		require.Zero(t, total)
 
 		uploadedPath := filepath.Join(dir, "metering/ru", strconv.FormatInt(nextMinute+60, 10), "ticdc/pool1/cluster_1-0.json.gz")
 		payload := readMeteringFile(t, uploadedPath)
@@ -258,8 +292,6 @@ func TestCoordinatorMeteringReportingAndShutdownFlush(t *testing.T) {
 		cancel()
 		err = <-done
 		require.ErrorIs(t, err, context.Canceled)
-		_, total = ctrl.metering.PendingBytes()
-		require.Zero(t, total)
 
 		shutdownPath := filepath.Join(dir, "metering/ru", strconv.FormatInt(nextMinute+180, 10), "ticdc/pool1/cluster_1-0.json.gz")
 		shutdownPayload := readMeteringFile(t, shutdownPath)
@@ -304,7 +336,7 @@ func TestCoordinatorMeteringReportingAndShutdownFlush(t *testing.T) {
 		}
 
 		cf := common.NewChangeFeedIDWithName("cf-fail", "ks-fail")
-		ctrl.metering.Anchor(cf, 0, 0)
+		ctrl.metering.Observe(cf, 0, 0)
 		ctrl.metering.Observe(cf, 1, 250)
 
 		time.Sleep(time.Minute)
@@ -337,7 +369,8 @@ func TestControllerMeteringBootstrapAnchorAndEpochBump(t *testing.T) {
 		messageCenter:      mc,
 		operatorController: oc,
 	}
-	ctrl.setMetering(metering.New4Test())
+	reporter, meteringDir := newTestMeteringReporter(t)
+	ctrl.setMetering(reporter)
 
 	newCF := func(name, keyspace string, epoch uint64, ownerNode node.ID) (common.ChangeFeedID, *changefeed.Changefeed, *config.ChangeFeedInfo) {
 		cfID := common.NewChangeFeedIDWithName(name, keyspace)
@@ -356,7 +389,7 @@ func TestControllerMeteringBootstrapAnchorAndEpochBump(t *testing.T) {
 	cfID, cf, info := newCF("payments", "tenant-a", 7, owner)
 
 	// Surviving maintainer anchored at historical total 1000 must only bill subsequent deltas.
-	ctrl.metering.Anchor(cfID, 7, 1000)
+	ctrl.metering.Observe(cfID, 7, 1000)
 	_ = ctrl.handleSingleMaintainerStatus(owner, &heartbeatpb.MaintainerStatus{
 		ChangefeedID:    cfID.ToPB(),
 		MaintainerEpoch: 7,
@@ -364,8 +397,6 @@ func TestControllerMeteringBootstrapAnchorAndEpochBump(t *testing.T) {
 		State:           heartbeatpb.ComponentState_Working,
 		MeteringBytes:   1640,
 	}, cfID)
-	_, total := ctrl.metering.PendingBytes()
-	require.Equal(t, uint64(640), total)
 
 	// Stale maintainer epoch must be ignored without double-counting.
 	_ = ctrl.handleSingleMaintainerStatus(owner, &heartbeatpb.MaintainerStatus{
@@ -375,8 +406,6 @@ func TestControllerMeteringBootstrapAnchorAndEpochBump(t *testing.T) {
 		State:           heartbeatpb.ComponentState_Working,
 		MeteringBytes:   999,
 	}, cfID)
-	_, total = ctrl.metering.PendingBytes()
-	require.Equal(t, uint64(640), total)
 
 	// Migrated/recreated maintainer with higher maintainer_epoch counts from 0.
 	info.Epoch = 8
@@ -387,8 +416,6 @@ func TestControllerMeteringBootstrapAnchorAndEpochBump(t *testing.T) {
 		State:           heartbeatpb.ComponentState_Working,
 		MeteringBytes:   500,
 	}, cfID)
-	_, total = ctrl.metering.PendingBytes()
-	require.Equal(t, uint64(1140), total)
 
 	// No extra metering ACK CheckpointTsMessage may be emitted.
 	select {
@@ -411,8 +438,6 @@ func TestControllerMeteringBootstrapAnchorAndEpochBump(t *testing.T) {
 		State:           heartbeatpb.ComponentState_Stopped,
 		MeteringBytes:   950,
 	}, cfID)
-	_, total = ctrl.metering.PendingBytes()
-	require.Equal(t, uint64(1590), total)
 	// Duplicate terminal report from old owner must be ignored.
 	_ = ctrl.handleSingleMaintainerStatus(owner, &heartbeatpb.MaintainerStatus{
 		ChangefeedID:    cfID.ToPB(),
@@ -424,7 +449,7 @@ func TestControllerMeteringBootstrapAnchorAndEpochBump(t *testing.T) {
 
 	// Pause clears cf.NodeID before StopChangefeedOperator finishes.
 	cfPauseID, _, _ := newCF("cf-pause", common.DefaultKeyspaceName, 3, owner)
-	ctrl.metering.Anchor(cfPauseID, 3, 200)
+	ctrl.metering.Observe(cfPauseID, 3, 200)
 	pauseOp := oc.StopChangefeed(t.Context(), cfPauseID, false)
 	_ = ctrl.handleSingleMaintainerStatus(owner, &heartbeatpb.MaintainerStatus{
 		ChangefeedID:    cfPauseID.ToPB(),
@@ -444,7 +469,7 @@ func TestControllerMeteringBootstrapAnchorAndEpochBump(t *testing.T) {
 
 	// Delete removes cf from ChangefeedDB immediately and calls Forget on PostFinish.
 	cfDelID, _, _ := newCF("cf-del", common.DefaultKeyspaceName, 4, owner)
-	ctrl.metering.Anchor(cfDelID, 4, 300)
+	ctrl.metering.Observe(cfDelID, 4, 300)
 	delOp := oc.StopChangefeed(t.Context(), cfDelID, true)
 	_ = ctrl.handleSingleMaintainerStatus(owner, &heartbeatpb.MaintainerStatus{
 		ChangefeedID:    cfDelID.ToPB(),
@@ -463,7 +488,7 @@ func TestControllerMeteringBootstrapAnchorAndEpochBump(t *testing.T) {
 
 	// Stale-owner cleanup stop must not contribute metering deltas.
 	cfStaleID, _, _ := newCF("cf-stale", common.DefaultKeyspaceName, 2, owner)
-	ctrl.metering.Anchor(cfStaleID, 2, 100)
+	ctrl.metering.Observe(cfStaleID, 2, 100)
 	staleOp := oc.StopRemoteMaintainerWithMaintainerEpoch(cfStaleID, peer, false, 1)
 	_ = ctrl.handleSingleMaintainerStatus(peer, &heartbeatpb.MaintainerStatus{
 		ChangefeedID:    cfStaleID.ToPB(),
@@ -474,12 +499,7 @@ func TestControllerMeteringBootstrapAnchorAndEpochBump(t *testing.T) {
 	}, cfStaleID)
 	require.True(t, staleOp.IsFinished())
 
-	records, total := ctrl.metering.PendingBytes()
-	require.Equal(t, uint64(1590+360+450), total)
-	byName := make(map[string]uint64, len(records))
-	for _, r := range records {
-		byName[r.ChangefeedID.Name()] = r.EffectiveBytes
-	}
+	byName := flushMeteringByName(t, reporter, meteringDir)
 	require.Equal(t, map[string]uint64{
 		"payments": 1590,
 		"cf-pause": 360,
@@ -529,6 +549,7 @@ func TestControllerFinishBootstrapAnchorsRunningAndAbsentChangefeeds(t *testing.
 	}, nil).Times(1)
 
 	self := &node.Info{ID: node.ID("coordinator")}
+	reporter, meteringDir := newTestMeteringReporter(t)
 	ctrl := &Controller{
 		selfNode:     self,
 		initialized:  atomic.NewBool(false),
@@ -548,7 +569,7 @@ func TestControllerFinishBootstrapAnchorsRunningAndAbsentChangefeeds(t *testing.
 			scheduler.BasicScheduler: noopScheduler{},
 		}),
 		messageCenter: mc,
-		metering:      metering.New4Test(),
+		metering:      reporter,
 	}
 	t.Cleanup(ctrl.taskScheduler.Stop)
 
@@ -567,8 +588,7 @@ func TestControllerFinishBootstrapAnchorsRunningAndAbsentChangefeeds(t *testing.
 	})
 
 	// Historical 1000 bytes from the surviving maintainer must be anchored, not billed.
-	_, bootstrapTotal := ctrl.metering.PendingBytes()
-	require.Zero(t, bootstrapTotal)
+	require.Empty(t, flushMeteringByName(t, reporter, meteringDir))
 
 	// Subsequent status on the surviving maintainer adds only delta (640).
 	_ = ctrl.handleSingleMaintainerStatus(nodeA, &heartbeatpb.MaintainerStatus{
@@ -582,13 +602,9 @@ func TestControllerFinishBootstrapAnchorsRunningAndAbsentChangefeeds(t *testing.
 	// Absent changefeed was anchored at {0, 0} and counts its newly started maintainer from 0.
 	ctrl.metering.Observe(cfAbsent, 1, 250)
 
-	records, total := ctrl.metering.PendingBytes()
-	require.Equal(t, uint64(890), total)
-	require.Len(t, records, 2)
-	byName := make(map[string]uint64, len(records))
-	for _, r := range records {
-		byName[r.ChangefeedID.Name()] = r.EffectiveBytes
-	}
-	require.Equal(t, uint64(250), byName["cf-absent"])
-	require.Equal(t, uint64(640), byName["cf-running"])
+	byName := flushMeteringByName(t, reporter, meteringDir)
+	require.Equal(t, map[string]uint64{
+		"cf-absent":  250,
+		"cf-running": 640,
+	}, byName)
 }

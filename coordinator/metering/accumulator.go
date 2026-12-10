@@ -47,30 +47,9 @@ func newAccumulator() *accumulator {
 	}
 }
 
-// anchor records the initial (maintainer_epoch, metering_bytes) baseline for cfID
-// without adding historical totals to pending bytes.
-func (m *accumulator) anchor(cfID common.ChangeFeedID, maintainerEpoch, totalBytes uint64) {
-	if m == nil {
-		return
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if prev, ok := m.lastByChangefeed[cfID]; ok &&
-		(prev.maintainerEpoch > maintainerEpoch || (prev.maintainerEpoch == maintainerEpoch && prev.lastTotal >= totalBytes)) {
-		return
-	}
-	m.lastByChangefeed[cfID] = maintainerState{
-		maintainerEpoch: maintainerEpoch,
-		lastTotal:       totalBytes,
-	}
-}
-
 // observe records a cumulative metering report from a maintainer, adding deltas
 // within the same maintainer_epoch or counting from 0 on a higher maintainer_epoch.
 func (m *accumulator) observe(cfID common.ChangeFeedID, maintainerEpoch, totalBytes uint64) {
-	if m == nil {
-		return
-	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -104,9 +83,6 @@ func (m *accumulator) observe(cfID common.ChangeFeedID, maintainerEpoch, totalBy
 // forget releases baseline tracking for cfID while preserving any
 // unreported pending bytes in memory until uploaded.
 func (m *accumulator) forget(cfID common.ChangeFeedID) {
-	if m == nil {
-		return
-	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	delete(m.lastByChangefeed, cfID)
@@ -172,9 +148,8 @@ func (m *accumulator) snapshot() ([]metering.Record, uint64) {
 }
 
 // commit deducts only the snapshotted amounts after a successful upload,
-// preserving increments received concurrently during the upload, and returns
-// the remaining buffered bytes.
-func (m *accumulator) commit(records []metering.Record) uint64 {
+// preserving increments received concurrently during the upload.
+func (m *accumulator) commit(records []metering.Record) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -193,16 +168,4 @@ func (m *accumulator) commit(records []metering.Record) uint64 {
 		m.pending[r.ChangefeedID] = remainingForKey
 		m.pendingGaugeFor(r.ChangefeedID).Set(float64(remainingForKey))
 	}
-	var remaining uint64
-	for _, bytes := range m.pending {
-		remaining += bytes
-	}
-	return remaining
-}
-
-// hasPending reports whether any unreported traffic delta remains buffered in memory.
-func (m *accumulator) hasPending() bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return len(m.pending) > 0
 }

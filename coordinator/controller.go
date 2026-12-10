@@ -944,7 +944,7 @@ func (c *Controller) finishBootstrap(ctx context.Context, runningChangefeeds map
 		if !ok {
 			// The changefeed is not running on other nodes, add it to changefeedDB.
 			// We will create this changefeed later.
-			c.metering.Anchor(cfID, 0, 0)
+			c.metering.Observe(cfID, 0, 0)
 			cf := changefeed.NewChangefeed(cfID, cfMeta.Info, cfMeta.Status.CheckpointTs, false)
 			if shouldRunChangefeed(cf.GetInfo().State) {
 				c.changefeedDB.AddAbsentChangefeed(cf)
@@ -956,7 +956,7 @@ func (c *Controller) finishBootstrap(ctx context.Context, runningChangefeeds map
 				zap.String("changefeed", cfID.String()),
 				zap.String("node", rm.nodeID.String()),
 				zap.String("status", common.FormatMaintainerStatus(rm.status)))
-			c.metering.Anchor(cfID, rm.status.MaintainerEpoch, rm.status.MeteringBytes)
+			c.metering.Observe(cfID, rm.status.MaintainerEpoch, rm.status.MeteringBytes)
 			cf := changefeed.NewChangefeed(cfID, cfMeta.Info, rm.status.CheckpointTs, false)
 			c.changefeedDB.AddReplicatingMaintainer(cf, rm.nodeID)
 		}
@@ -1144,7 +1144,7 @@ func (c *Controller) CreateChangefeed(ctx context.Context, info *config.ChangeFe
 		return errors.Trace(err)
 	}
 	cf := changefeed.NewChangefeed(info.ChangefeedID, info, info.StartTs, true)
-	c.metering.Anchor(info.ChangefeedID, 0, 0)
+	c.metering.Observe(info.ChangefeedID, 0, 0)
 	if info.State == config.StateStopped {
 		c.changefeedDB.AddStoppedChangefeed(cf)
 	} else {

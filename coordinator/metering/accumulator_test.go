@@ -30,7 +30,7 @@ func TestAccumulatorConcurrencyAndDeletion(t *testing.T) {
 	acc := newAccumulator()
 
 	cf1 := common.NewChangeFeedIDWithName("cf-1", "ks-concurrency")
-	acc.anchor(cf1, 0, 0)
+	acc.observe(cf1, 0, 0)
 
 	// Initial epoch 1 counts from 0.
 	acc.observe(cf1, 1, 100)
@@ -49,14 +49,14 @@ func TestAccumulatorConcurrencyAndDeletion(t *testing.T) {
 	acc.forget(cf1)
 
 	// Commit must deduct only the snapshotted 100 bytes, leaving 25.
-	require.Equal(t, uint64(25), acc.commit(records))
+	acc.commit(records)
 
 	// Next upload commits the remaining 25 bytes and cleans up the pending entry.
 	records, total = acc.snapshot()
 	require.Equal(t, uint64(25), total)
 	require.Len(t, records, 1)
 	require.Equal(t, uint64(25), records[0].EffectiveBytes)
-	require.Zero(t, acc.commit(records))
+	acc.commit(records)
 	records, total = acc.snapshot()
 	require.Zero(t, total)
 	require.Empty(t, records)
@@ -69,8 +69,8 @@ func TestAccumulatorSteadyStatePacketLossDuplicateAndReorder(t *testing.T) {
 	cf1 := common.NewChangeFeedIDWithName("cf-1", "ks-1")
 	cf2 := common.NewChangeFeedIDWithName("cf-2", "ks-1")
 
-	acc.anchor(cf1, 0, 0)
-	acc.anchor(cf2, 5, 1000)
+	acc.observe(cf1, 0, 0)
+	acc.observe(cf2, 5, 1000)
 
 	committed := make(map[string]uint64)
 	commitCycle := func(wantCycleTotal uint64) {
@@ -79,7 +79,7 @@ func TestAccumulatorSteadyStatePacketLossDuplicateAndReorder(t *testing.T) {
 		for _, rec := range records {
 			committed[rec.ChangefeedID.Name()] += rec.EffectiveBytes
 		}
-		require.Zero(t, acc.commit(records))
+		acc.commit(records)
 	}
 
 	// Cycle 1:
@@ -108,7 +108,9 @@ func TestAccumulatorSteadyStatePacketLossDuplicateAndReorder(t *testing.T) {
 	require.Equal(t, uint64(700), committed["cf-1"])
 	require.Equal(t, uint64(850), committed["cf-2"])
 	require.Equal(t, uint64(1550), committed["cf-1"]+committed["cf-2"])
-	require.False(t, acc.hasPending())
+	records, total := acc.snapshot()
+	require.Empty(t, records)
+	require.Zero(t, total)
 }
 
 func TestAccumulatorLifecyclePauseResumeDelete(t *testing.T) {
@@ -118,15 +120,14 @@ func TestAccumulatorLifecyclePauseResumeDelete(t *testing.T) {
 	cf1 := common.NewChangeFeedIDWithName("cf-1", "ks-1")
 
 	// Active epoch 1 accumulates traffic through Pause final close report (300).
-	acc.anchor(cf1, 0, 0)
+	acc.observe(cf1, 0, 0)
 	acc.observe(cf1, 1, 100)
 	acc.observe(cf1, 1, 300)
 	records, total := acc.snapshot()
 	require.Equal(t, uint64(300), total)
-	require.Zero(t, acc.commit(records))
+	acc.commit(records)
 
 	// Idle period while paused produces no pending delta.
-	require.False(t, acc.hasPending())
 	records, total = acc.snapshot()
 	require.Empty(t, records)
 	require.Zero(t, total)
@@ -134,7 +135,6 @@ func TestAccumulatorLifecyclePauseResumeDelete(t *testing.T) {
 	// Resume allocates maintainer_epoch = 2 > 1; Coordinator counts from 0 without
 	// dropping against pre-pause lastTotal (300) or double-counting pre-pause bytes.
 	acc.observe(cf1, 2, 120)
-	require.True(t, acc.hasPending())
 
 	// Delete calls forget(cf1), clearing baseline while preserving unreported pending (120).
 	acc.forget(cf1)
@@ -144,8 +144,10 @@ func TestAccumulatorLifecyclePauseResumeDelete(t *testing.T) {
 	require.Len(t, records, 1)
 	require.Equal(t, "cf-1", records[0].ChangefeedID.Name())
 	require.Equal(t, uint64(120), records[0].EffectiveBytes)
-	require.Zero(t, acc.commit(records))
-	require.False(t, acc.hasPending())
+	acc.commit(records)
+	records, total = acc.snapshot()
+	require.Empty(t, records)
+	require.Zero(t, total)
 }
 
 func TestWithShutdownGrace(t *testing.T) {

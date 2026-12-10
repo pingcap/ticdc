@@ -26,15 +26,11 @@ import (
 	"github.com/pingcap/tidb/pkg/meta/model"
 )
 
-const (
-	maxCachedTablePlans = 4096
-	stackPlanCap        = 32
-)
+const maxCachedTablePlans = 4096
 
 type measuredColumn struct {
-	offset     int32
-	typeCode   byte
-	fixedWidth uint8
+	offset   int32
+	typeCode byte
 }
 
 // DMLMeter measures canonical effective_bytes for DML events in a changefeed
@@ -61,22 +57,10 @@ func NewDMLMeter(
 	if err != nil {
 		return nil, err
 	}
-	return NewDMLMeterWithSelectors(selectors, addBytes), nil
-}
-
-// NewDMLMeterWithSelectors builds a DMLMeter with optional pre-built column selectors.
-// It returns nil when addBytes is nil.
-func NewDMLMeterWithSelectors(
-	selectors *columnselector.ColumnSelectors,
-	addBytes func(uint64),
-) *DMLMeter {
-	if addBytes == nil {
-		return nil
-	}
 	return &DMLMeter{
 		selectors: selectors,
 		addBytes:  addBytes,
-	}
+	}, nil
 }
 
 // AttachPostFlushCallbacks measures each event in events and registers a zero-allocation
@@ -118,9 +102,6 @@ func newColumnSelectors(
 }
 
 func (m *DMLMeter) planForTableInfo(tableInfo *common.TableInfo) []measuredColumn {
-	if tableInfo == nil {
-		return nil
-	}
 	if cached, ok := m.plans.Load(tableInfo); ok {
 		return cached.([]measuredColumn)
 	}
@@ -146,25 +127,12 @@ func appendMeasuredColumns(dst []measuredColumn, cols []*model.ColumnInfo, selec
 		if selector != nil && !selector.Select(col) {
 			continue
 		}
-		typeCode := col.GetType()
 		dst = append(dst, measuredColumn{
-			offset:     int32(idx),
-			typeCode:   typeCode,
-			fixedWidth: uint8(metering.FixedValueWidthV1(typeCode)),
+			offset:   int32(idx),
+			typeCode: col.GetType(),
 		})
 	}
 	return dst
-}
-
-// MeasureDMLEventV1 computes the canonical effective_bytes for all logical rows
-// in event matching selector without mutating event iteration cursors.
-func MeasureDMLEventV1(event *commonEvent.DMLEvent, selector commonEvent.Selector) uint64 {
-	if event == nil || event.TableInfo == nil || event.Rows == nil || event.Len() == 0 {
-		return 0
-	}
-	var stackBuf [stackPlanCap]measuredColumn
-	plan := appendMeasuredColumns(stackBuf[:0], event.TableInfo.GetColumns(), selector)
-	return measureEventWithPlan(event, plan)
 }
 
 func dmlEventRowRange(event *commonEvent.DMLEvent) (start, end int) {
@@ -195,29 +163,17 @@ func dmlEventRowRange(event *commonEvent.DMLEvent) (start, end int) {
 }
 
 func measureEventWithPlan(event *commonEvent.DMLEvent, plan []measuredColumn) uint64 {
-	if len(plan) == 0 {
-		return 0
-	}
 	start, end := dmlEventRowRange(event)
 	if start >= end {
 		return 0
 	}
-	rowCount := uint64(end - start)
 	numCols := event.Rows.NumCols()
 	var total uint64
 	for _, cp := range plan {
 		if int(cp.offset) >= numCols {
 			continue
 		}
-		col := event.Rows.Column(int(cp.offset))
-		if col == nil {
-			continue
-		}
-		if cp.fixedWidth > 0 && (cp.fixedWidth == 1 || !col.HasNull()) {
-			total += rowCount * uint64(cp.fixedWidth)
-			continue
-		}
-		total += metering.MeasureColumnV1(col, start, end, cp.typeCode)
+		total += metering.MeasureColumnV1(event.Rows.Column(int(cp.offset)), start, end, cp.typeCode)
 	}
 	return total
 }

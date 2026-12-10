@@ -23,7 +23,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestMeasureValueV1(t *testing.T) {
+func TestMeasureColumnV1(t *testing.T) {
 	jsonValue, err := types.ParseBinaryJSONFromString(`{"a":1}`)
 	require.NoError(t, err)
 	vector, err := types.ParseVectorFloat32("[1,2,3]")
@@ -68,27 +68,41 @@ func TestMeasureValueV1(t *testing.T) {
 		{"vector", mysql.TypeTiDBVectorFloat32, vector, 12},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			row := chunk.MutRowFromValues(tc.value).ToRow()
-			require.Equal(t, tc.bytes, MeasureValueV1(row, 0, tc.tp))
-			row = chunk.MutRowFromValues(nil).ToRow()
-			require.Equal(t, uint64(1), MeasureValueV1(row, 0, tc.tp))
+			colTP := tc.tp
+			if colTP == mysql.TypeNewDate {
+				colTP = mysql.TypeDate
+			}
+			chk := chunk.NewChunkWithCapacity([]*types.FieldType{types.NewFieldType(colTP)}, 2)
+			chk.AppendRow(chunk.MutRowFromValues(tc.value).ToRow())
+			chk.AppendNull(0)
+			col := chk.Column(0)
+			require.Equal(t, tc.bytes, MeasureColumnV1(col, 0, 1, tc.tp))
+			require.Equal(t, uint64(1), MeasureColumnV1(col, 1, 2, tc.tp))
+			require.Equal(t, tc.bytes+1, MeasureColumnV1(col, 0, 2, tc.tp))
 		})
 	}
 	for _, fallbackTC := range []struct {
 		name  string
+		colTP byte
 		value any
 		bytes uint64
 	}{
-		{"geometry fixed fallback", int64(1), 8},
-		{"geometry varlen fallback", []byte{1, 2, 3}, 3},
-		{"geometry null fallback", nil, 1},
+		{"geometry fixed fallback", mysql.TypeLonglong, int64(1), 8},
+		{"geometry varlen fallback", mysql.TypeBlob, []byte{1, 2, 3}, 3},
+		{"geometry null fallback", mysql.TypeGeometry, nil, 1},
 	} {
 		t.Run(fallbackTC.name, func(t *testing.T) {
-			row := chunk.MutRowFromValues(fallbackTC.value).ToRow()
-			require.Equal(t, fallbackTC.bytes, MeasureValueV1(row, 0, mysql.TypeGeometry))
+			chk := chunk.NewChunkWithCapacity([]*types.FieldType{types.NewFieldType(fallbackTC.colTP)}, 1)
+			if fallbackTC.value == nil {
+				chk.AppendNull(0)
+			} else {
+				chk.AppendRow(chunk.MutRowFromValues(fallbackTC.value).ToRow())
+			}
+			col := chk.Column(0)
+			require.Equal(t, fallbackTC.bytes, MeasureColumnV1(col, 0, 1, mysql.TypeGeometry))
 			if _, ok := fallbackTC.value.([]byte); ok {
 				require.Zero(t, testing.AllocsPerRun(10, func() {
-					if MeasureValueV1(row, 0, mysql.TypeGeometry) != fallbackTC.bytes {
+					if MeasureColumnV1(col, 0, 1, mysql.TypeGeometry) != fallbackTC.bytes {
 						panic("unexpected fallback result")
 					}
 				}))
@@ -119,10 +133,12 @@ func TestMeasureDecimalV1(t *testing.T) {
 		t.Run(tc.value, func(t *testing.T) {
 			decimal := new(types.MyDecimal)
 			require.NoError(t, decimal.FromString([]byte(tc.value)))
-			row := chunk.MutRowFromValues(decimal).ToRow()
-			require.Equal(t, tc.bytes, MeasureValueV1(row, 0, mysql.TypeNewDecimal))
+			chk := chunk.NewChunkWithCapacity([]*types.FieldType{types.NewFieldType(mysql.TypeNewDecimal)}, 1)
+			chk.AppendMyDecimal(0, decimal)
+			col := chk.Column(0)
+			require.Equal(t, tc.bytes, MeasureColumnV1(col, 0, 1, mysql.TypeNewDecimal))
 			require.Zero(t, testing.AllocsPerRun(10, func() {
-				if MeasureValueV1(row, 0, mysql.TypeNewDecimal) != tc.bytes {
+				if MeasureColumnV1(col, 0, 1, mysql.TypeNewDecimal) != tc.bytes {
 					panic("unexpected decimal size")
 				}
 			}))
@@ -130,7 +146,7 @@ func TestMeasureDecimalV1(t *testing.T) {
 	}
 }
 
-func TestMeasureColumnV1MatchesRowMeasurement(t *testing.T) {
+func TestMeasureColumnV1Subranges(t *testing.T) {
 	jsonValue, err := types.ParseBinaryJSONFromString(`{"a":1,"b":"xyz"}`)
 	require.NoError(t, err)
 	vector, err := types.ParseVectorFloat32("[1,2,3]")
@@ -181,7 +197,7 @@ func TestMeasureColumnV1MatchesRowMeasurement(t *testing.T) {
 				for end := start; end <= len(tc.vals); end++ {
 					var expected uint64
 					for r := start; r < end; r++ {
-						expected += MeasureValueV1(chk.GetRow(r), 0, tc.tp)
+						expected += MeasureColumnV1(col, r, r+1, tc.tp)
 					}
 					require.Equal(t, expected, MeasureColumnV1(col, start, end, tc.tp), "range [%d,%d)", start, end)
 				}

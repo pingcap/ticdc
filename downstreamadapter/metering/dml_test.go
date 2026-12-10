@@ -165,9 +165,9 @@ func TestMeasureDMLEventV1FallbackOnUnknownType(t *testing.T) {
 	}
 
 	var counter atomic.Uint64
-	meter := NewDMLMeterWithSelectors(nil, func(n uint64) {
-		counter.Add(n)
-	})
+	meter := &DMLMeter{
+		addBytes: func(n uint64) { counter.Add(n) },
+	}
 	meter.AttachPostFlushCallbacks([]*commonEvent.DMLEvent{ev})
 	ev.PostFlush()
 	require.Equal(t, uint64(9), counter.Load())
@@ -207,7 +207,7 @@ func TestDMLMeterBatchOffsetAndZeroAlloc(t *testing.T) {
 	}
 
 	var counter atomic.Uint64
-	meter := NewDMLMeterWithSelectors(nil, func(n uint64) { counter.Add(n) })
+	meter := &DMLMeter{addBytes: func(n uint64) { counter.Add(n) }}
 	events := []*commonEvent.DMLEvent{ev1, ev2}
 	// Warm the TableInfo plan cache, then assert AttachPostFlushCallbacks allocates 0 bytes.
 	meter.AttachPostFlushCallbacks(events)

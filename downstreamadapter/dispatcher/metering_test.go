@@ -18,8 +18,8 @@ import (
 	"sync/atomic"
 	"testing"
 
+	meteringconfig "github.com/pingcap/metering_sdk/config"
 	"github.com/pingcap/ticdc/downstreamadapter/metering"
-	"github.com/pingcap/ticdc/downstreamadapter/sink/columnselector"
 	"github.com/pingcap/ticdc/pkg/common"
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/config"
@@ -107,32 +107,41 @@ func newMeteringTestDMLEvent(tableInfo *common.TableInfo) *commonEvent.DMLEvent 
 }
 
 func TestDispatcherTrafficMeteringAndColumnSelectors(t *testing.T) {
-	tableInfo := newMeteringTestTableInfo()
+	original := config.GetGlobalServerConfig()
+	t.Cleanup(func() { config.StoreGlobalServerConfig(original) })
+	cfg := original.Clone()
+	cfg.Metering = meteringconfig.NewMeteringConfig().WithLocalFS(t.TempDir())
+	config.StoreGlobalServerConfig(cfg)
 
-	selectors, err := columnselector.New(&config.SinkConfig{
-		ColumnSelectors: []*config.ColumnSelector{
-			{
-				Matcher: []string{"test.t"},
-				Columns: []string{"id", "name"},
+	tableInfo := newMeteringTestTableInfo()
+	filteredCFConfig := &config.ChangefeedConfig{
+		SinkConfig: &config.SinkConfig{
+			ColumnSelectors: []*config.ColumnSelector{
+				{
+					Matcher: []string{"test.t"},
+					Columns: []string{"id", "name"},
+				},
 			},
 		},
-	}, false)
-	require.NoError(t, err)
+	}
 
 	for _, tc := range []struct {
-		name      string
-		mode      int64
-		selectors *columnselector.ColumnSelectors
-		expected  uint64
+		name     string
+		mode     int64
+		sinkType common.SinkType
+		cfConfig *config.ChangefeedConfig
+		expected uint64
 	}{
-		{name: "mysql all columns", mode: common.DefaultMode, selectors: nil, expected: 32},
-		{name: "mq filtered columns", mode: common.DefaultMode, selectors: selectors, expected: 24},
-		{name: "redo excluded", mode: common.RedoMode, selectors: nil, expected: 0},
+		{name: "mysql all columns", mode: common.DefaultMode, sinkType: common.MysqlSinkType, expected: 32},
+		{name: "mq filtered columns", mode: common.DefaultMode, sinkType: common.KafkaSinkType, cfConfig: filteredCFConfig, expected: 24},
+		{name: "redo excluded", mode: common.RedoMode, sinkType: common.MysqlSinkType, expected: 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var counter atomic.Uint64
 			sharedInfo := newTestSharedInfo(false, false, nil)
-			sharedInfo.SetTrafficMetering(metering.NewDMLMeterWithSelectors(tc.selectors, func(n uint64) { counter.Add(n) }))
+			dmlMeter, err := metering.NewDMLMeter(tc.sinkType, tc.cfConfig, func(n uint64) { counter.Add(n) })
+			require.NoError(t, err)
+			sharedInfo.SetTrafficMetering(dmlMeter)
 
 			testSink := newDispatcherTestSink(t, common.MysqlSinkType)
 			d := &BasicDispatcher{
