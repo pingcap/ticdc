@@ -33,15 +33,11 @@ const (
 	shutdownFlushTimeout = 10 * time.Second
 )
 
-// Reporter owns per-changefeed traffic aggregation and schedules per-minute delta
-// uploads and shutdown flush for one coordinator term.
 type Reporter struct {
 	uploader    *metering.Uploader
 	accumulator *accumulator
 }
 
-// New initializes the coordinator metering Reporter from the global server config.
-// It returns (nil, nil) when metering is disabled locally.
 func New() (*Reporter, error) {
 	serverCfg := config.GetGlobalServerConfig()
 	if serverCfg == nil || !metering.IsEnabled(serverCfg.Metering) {
@@ -57,8 +53,6 @@ func New() (*Reporter, error) {
 	}, nil
 }
 
-// Observe records a cumulative metering report from a maintainer for cfID.
-// The first report for cfID anchors its baseline without adding historical bytes.
 func (r *Reporter) Observe(cfID common.ChangeFeedID, maintainerEpoch, totalBytes uint64) {
 	if r == nil {
 		return
@@ -66,7 +60,6 @@ func (r *Reporter) Observe(cfID common.ChangeFeedID, maintainerEpoch, totalBytes
 	r.accumulator.observe(cfID, maintainerEpoch, totalBytes)
 }
 
-// Forget releases baseline tracking for cfID while preserving unreported pending bytes.
 func (r *Reporter) Forget(cfID common.ChangeFeedID) {
 	if r == nil {
 		return
@@ -160,7 +153,6 @@ func (r *Reporter) reportAt(ctx context.Context, reportTime time.Time) error {
 	return nil
 }
 
-// flushOnShutdown performs a best-effort bounded flush of unreported pending deltas before exit.
 func (r *Reporter) flushOnShutdown() {
 	flushTS := time.Now().Truncate(time.Minute)
 	ctx, cancel := context.WithTimeout(context.Background(), shutdownFlushTimeout)
@@ -185,8 +177,6 @@ func (r *Reporter) flushOnShutdown() {
 		zap.Error(err))
 }
 
-// Close releases the underlying storage uploader and deletes per-changefeed gauges
-// tracked by this coordinator term.
 func (r *Reporter) Close() {
 	r.accumulator.deleteAllMetrics()
 	if r.uploader != nil {

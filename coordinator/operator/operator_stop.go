@@ -47,7 +47,6 @@ type StopChangefeedOperator struct {
 	backend           changefeed.Backend
 	maintainerEpoch   uint64
 	kind              stopChangefeedKind
-	onRemoved         func(common.ChangeFeedID)
 }
 
 func NewStopChangefeedOperator(
@@ -151,9 +150,6 @@ func (m *StopChangefeedOperator) PostFinish() {
 			log.Warn("failed to delete changefeed",
 				zap.Stringer("changefeed", m.cfID),
 				zap.Error(err))
-		}
-		if m.onRemoved != nil {
-			m.onRemoved(m.cfID)
 		}
 	} else {
 		if err := m.backend.SetChangefeedProgress(

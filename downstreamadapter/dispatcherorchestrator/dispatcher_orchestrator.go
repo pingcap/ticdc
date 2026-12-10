@@ -58,9 +58,7 @@ type DispatcherOrchestrator struct {
 	closed atomic.Bool
 	// fenced indicates this capture has lost local liveness and must stop local
 	// downstream writes without waiting for graceful dispatcher draining.
-	fenced atomic.Bool
-	// nextDmEpoch allocates a per-node strictly increasing generation for each
-	// DispatcherManager instance created by this orchestrator.
+	fenced      atomic.Bool
 	nextDmEpoch atomic.Uint64
 	// msgGuardWaitGroup waits for in-flight RecvMaintainerRequest handlers before shutdown.
 	msgGuardWaitGroup util.GuardedWaitGroup

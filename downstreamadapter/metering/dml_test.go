@@ -89,7 +89,6 @@ func TestNewDMLMeterAndColumnSelector(t *testing.T) {
 		},
 	}
 
-	// Disabled global metering returns nil without error.
 	disabledServerCfg := config.GetDefaultServerConfig().Clone()
 	disabledServerCfg.Metering = nil
 	config.StoreGlobalServerConfig(disabledServerCfg)
@@ -97,14 +96,11 @@ func TestNewDMLMeterAndColumnSelector(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, m)
 
-	// Calling AttachPostFlushCallbacks on nil receiver is a safe no-op.
 	tableInfo := newTestTableInfo()
 	ev := newTestDMLEvent(tableInfo)
 	m.AttachPostFlushCallbacks([]*commonEvent.DMLEvent{ev})
 	ev.PostFlush()
 
-	// Enabled global metering applies column selectors for Kafka, Pulsar, and CloudStorage,
-	// and invalidates its cached TableInfo plan when switching tables within a single batch.
 	enabledServerCfg := config.GetDefaultServerConfig().Clone()
 	enabledServerCfg.Metering = meteringconfig.NewMeteringConfig().WithLocalFS(t.TempDir())
 	config.StoreGlobalServerConfig(enabledServerCfg)
@@ -134,14 +130,12 @@ func TestNewDMLMeterAndColumnSelector(t *testing.T) {
 	require.NotNil(t, mysqlMeter)
 	mysqlEv := newTestDMLEvent(tableInfo)
 	mysqlMeter.AttachPostFlushCallbacks([]*commonEvent.DMLEvent{mysqlEv})
-	// Measurement must rewind so sink can read the row again.
 	row, ok := mysqlEv.GetNextRow()
 	require.True(t, ok)
 	require.Equal(t, int64(1), row.Row.GetInt64(0))
 	mysqlEv.PostFlush()
 	require.Equal(t, uint64(9), mysqlBytes.Load())
 
-	// Invalid column selector propagates error for MQ sinks.
 	badCfg := &config.ChangefeedConfig{
 		SinkConfig: &config.SinkConfig{
 			ColumnSelectors: []*config.ColumnSelector{
@@ -193,7 +187,6 @@ func TestDMLMeterBatchOffsetAndZeroAlloc(t *testing.T) {
 	var counter atomic.Uint64
 	meter := &DMLMeter{addBytes: func(n uint64) { counter.Add(n) }}
 	events := []*commonEvent.DMLEvent{ev1, ev2}
-	// Warm the TableInfo plan cache, then assert AttachPostFlushCallbacks allocates 0 bytes.
 	meter.AttachPostFlushCallbacks(events)
 	allocs := testing.AllocsPerRun(10, func() {
 		ev1.ClearPostFlushFunc()

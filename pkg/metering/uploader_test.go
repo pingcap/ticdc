@@ -122,7 +122,6 @@ func TestUploaderRecords(t *testing.T) {
 	require.Len(t, data.Data, 2)
 	require.Equal(t, "12345678901234567890", data.Data[0]["cluster_id"])
 
-	// Same-minute overwrite must fail immediately with ErrFileExists and preserve original data.
 	updated := []metering.Record{{
 		ChangefeedID:   common.NewChangeFeedIDWithName("changefeed-1", "12345678901234567890"),
 		EffectiveBytes: 99,
@@ -131,7 +130,6 @@ func TestUploaderRecords(t *testing.T) {
 	require.ErrorIs(t, err, writer.ErrFileExists)
 	checkRecords(ts, records)
 
-	// Advancing to the next whole-minute timestamp succeeds and retains the previous object.
 	nextTS := ts + 60
 	require.NoError(t, u.Upload(t.Context(), nextTS, updated))
 	checkRecords(ts, records)

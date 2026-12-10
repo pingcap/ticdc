@@ -964,14 +964,10 @@ func (e *DispatcherManager) aggregateDispatcherHeartbeats(needCompleteStatus boo
 	return &message
 }
 
-// GetDmEpoch returns the monotonically assigned generation identifier of this
-// DispatcherManager instance.
 func (e *DispatcherManager) GetDmEpoch() uint64 {
 	return e.dmEpoch
 }
 
-// GetMeteringBytes returns the cumulative metered bytes for this DispatcherManager
-// (always 0 when traffic metering collection is disabled locally).
 func (e *DispatcherManager) GetMeteringBytes() uint64 {
 	return e.metering.TotalBytes()
 }

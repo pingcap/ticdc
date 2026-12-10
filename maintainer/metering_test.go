@@ -42,7 +42,6 @@ func TestMaintainerCloseResponseAbsorbsFinalMeteringBytes(t *testing.T) {
 	m.metering.Observe(nodeA, 3, 500)
 	require.Equal(t, uint64(300), m.metering.TotalBytes())
 
-	// Unsuccessful close responses do not absorb trailing metering bytes or close the node.
 	m.onMaintainerCloseResponse(nodeA, &heartbeatpb.MaintainerCloseResponse{
 		ChangefeedID:    cfID.ToPB(),
 		Success:         false,
@@ -53,7 +52,6 @@ func TestMaintainerCloseResponseAbsorbsFinalMeteringBytes(t *testing.T) {
 	require.Equal(t, uint64(300), m.metering.TotalBytes())
 	require.Empty(t, m.closedNodes)
 
-	// Stale maintainer epochs are ignored by fence validation.
 	m.onMaintainerCloseResponse(nodeA, &heartbeatpb.MaintainerCloseResponse{
 		ChangefeedID:    cfID.ToPB(),
 		Success:         true,
@@ -64,7 +62,6 @@ func TestMaintainerCloseResponseAbsorbsFinalMeteringBytes(t *testing.T) {
 	require.Equal(t, uint64(300), m.metering.TotalBytes())
 	require.Empty(t, m.closedNodes)
 
-	// Successful close absorbs the final delta cleanly.
 	m.onMaintainerCloseResponse(nodeA, &heartbeatpb.MaintainerCloseResponse{
 		ChangefeedID:    cfID.ToPB(),
 		Success:         true,
@@ -99,7 +96,6 @@ func TestMaintainerBootstrapResponseAnchorsSurvivingDM(t *testing.T) {
 		bootstrapper: bootstrapper,
 	}
 
-	// Stale maintainer epoch bootstrap responses are fenced before anchoring metering baselines.
 	m.onMaintainerBootstrapResponse(&messaging.TargetMessage{
 		From: nodeA,
 		Type: messaging.TypeMaintainerBootstrapResponse,
@@ -112,8 +108,7 @@ func TestMaintainerBootstrapResponseAnchorsSurvivingDM(t *testing.T) {
 	})
 	require.Zero(t, m.metering.TotalBytes())
 
-	// Current maintainer epoch response anchors surviving DM without double-counting history (500).
-	// If the stale response (999) had anchored, Anchor(500) would not override it and Observe(720) would add 0.
+	// If the stale 999 above had anchored, Observe(720) below would add 0 instead of 220.
 	m.onMaintainerBootstrapResponse(&messaging.TargetMessage{
 		From: nodeA,
 		Type: messaging.TypeMaintainerBootstrapResponse,
@@ -126,10 +121,6 @@ func TestMaintainerBootstrapResponseAnchorsSurvivingDM(t *testing.T) {
 	})
 	require.Zero(t, m.metering.TotalBytes())
 
-	// Normal and removing-state heartbeats route through onHeartbeatRequest:
-	// - anchored nodeA adds post-takeover increments (+220)
-	// - unbootstrapped nodeB defensively anchors on its first heartbeat (0), then adds (+80)
-	// - removing=true continues absorbing same/higher dmEpoch deltas (+90)
 	m.initialized.Store(true)
 	m.onHeartbeatRequest(&messaging.TargetMessage{
 		From: nodeA,

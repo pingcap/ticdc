@@ -37,11 +37,9 @@ func TestAccumulatorObserveEpochBumpAndDeletion(t *testing.T) {
 	cf1 := common.NewChangeFeedIDWithName("cf-1", "ks-1")
 	cf2 := common.NewChangeFeedIDWithName("cf-2", "ks-1")
 
-	// Initial anchor at 0 for cf1, surviving baseline 1000 for cf2.
 	acc.observe(cf1, 0, 0)
 	acc.observe(cf2, 5, 1000)
 
-	// Duplicate/regressed totals in the same epoch are ignored without double-counting.
 	acc.observe(cf1, 1, 100)
 	acc.observe(cf1, 1, 100)
 	acc.observe(cf1, 1, 80)
@@ -57,12 +55,11 @@ func TestAccumulatorObserveEpochBumpAndDeletion(t *testing.T) {
 	}
 	require.Equal(t, map[string]uint64{"cf-1": 100, "cf-2": 400}, byCF)
 
-	// Concurrently observe more bytes and delete cf1 before commit.
+	// Concurrently observe before commit so commit deducts only the snapshot (leaving 25 for cf1).
 	acc.observe(cf1, 1, 125)
 	acc.forget(cf1)
 	acc.commit(records)
 
-	// Commit deducts only the snapshot, leaving 25 for cf1 and draining cf2 to 0.
 	records, total = acc.snapshot()
 	require.Equal(t, uint64(25), total)
 	require.Len(t, records, 1)
@@ -70,7 +67,6 @@ func TestAccumulatorObserveEpochBumpAndDeletion(t *testing.T) {
 	require.Equal(t, uint64(25), records[0].EffectiveBytes)
 	acc.commit(records)
 
-	// Increasing epoch counts from 0 without regressing against prior epoch baseline (1400).
 	acc.observe(cf2, 6, 120)
 	records, total = acc.snapshot()
 	require.Equal(t, uint64(120), total)
@@ -89,12 +85,10 @@ func TestWithShutdownGrace(t *testing.T) {
 		parent, cancelParent := context.WithCancel(t.Context())
 		uploadCtx, cleanup := withShutdownGrace(parent, 10*time.Second)
 
-		// Canceling parent must not cancel uploadCtx immediately.
 		cancelParent()
 		synctest.Wait()
 		require.NoError(t, uploadCtx.Err())
 
-		// uploadCtx remains active until the full grace duration elapses.
 		time.Sleep(9 * time.Second)
 		synctest.Wait()
 		require.NoError(t, uploadCtx.Err())
@@ -104,7 +98,6 @@ func TestWithShutdownGrace(t *testing.T) {
 		require.ErrorIs(t, uploadCtx.Err(), context.Canceled)
 		cleanup()
 
-		// Completing before parent cancellation cancels uploadCtx immediately via cleanup.
 		parent2, cancelParent2 := context.WithCancel(t.Context())
 		defer cancelParent2()
 		uploadCtx2, cleanup2 := withShutdownGrace(parent2, 10*time.Second)

@@ -208,8 +208,6 @@ func (c *ServerConfig) String() string {
 }
 
 // MaskedForDisplay returns a copy suitable for logs and API responses.
-// It masks sensitive credentials inside KMS and Metering configurations while
-// retaining non-secret fields for troubleshooting.
 // It does not modify the active server configuration.
 func (c *ServerConfig) MaskedForDisplay() *ServerConfig {
 	if c == nil {

@@ -1404,7 +1404,6 @@ func TestDispatcherOrchestratorMeteringLifecycle(t *testing.T) {
 		return manager1.GetMeteringBytes() == 4
 	}, time.Second, 10*time.Millisecond)
 
-	// Closing the DM returns the current DmEpoch and accumulated final MeteringBytes.
 	drainMessages := func() {
 		ch := mc.GetMessageChannel()
 		for {
@@ -1441,7 +1440,6 @@ func TestDispatcherOrchestratorMeteringLifecycle(t *testing.T) {
 	require.NotContains(t, orch1.dispatcherManagers, cf1)
 	drainMessages()
 
-	// Recreating cf-1 on the same DispatcherOrchestrator allocates a strictly higher DmEpoch = 2.
 	require.NoError(t, orch1.handleBootstrapRequest(node.ID("maintainer-2"), &heartbeatpb.MaintainerBootstrapRequest{
 		ChangefeedID:    cf1.ToPB(),
 		Config:          configBytes1,
@@ -1457,7 +1455,6 @@ func TestDispatcherOrchestratorMeteringLifecycle(t *testing.T) {
 	cleanupDispatcherManager(t, manager2)
 	drainMessages()
 
-	// A separate DispatcherOrchestrator allocates its own independent DmEpoch starting from 1.
 	cf2 := common.NewChangeFeedIDWithName("cf-2", "default")
 	configBytes2, err := json.Marshal(newBootstrapResponseTestChangefeedConfig(cf2))
 	require.NoError(t, err)

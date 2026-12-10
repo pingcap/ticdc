@@ -32,8 +32,6 @@ type measuredColumn struct {
 	typeCode byte
 }
 
-// DMLMeter measures canonical effective_bytes for DML events in a changefeed
-// and attaches zero-allocation PostFlush hooks to accumulate bytes once downstream flush succeeds.
 type DMLMeter struct {
 	selectors *columnselector.ColumnSelectors
 	addBytes  func(uint64)
@@ -41,8 +39,6 @@ type DMLMeter struct {
 	planCount atomic.Int64
 }
 
-// NewDMLMeter initializes a DMLMeter for a DispatcherManager when traffic metering
-// is enabled in the global server config. It returns (nil, nil) when disabled.
 func NewDMLMeter(
 	sinkType common.SinkType,
 	cfConfig *config.ChangefeedConfig,
@@ -62,9 +58,6 @@ func NewDMLMeter(
 	}, nil
 }
 
-// AttachPostFlushCallbacks measures each event in events and registers a zero-allocation
-// PostFlush metering hook to report its effective bytes once flushed to the downstream sink.
-// Calling this on a nil DMLMeter is a safe no-op.
 func (m *DMLMeter) AttachPostFlushCallbacks(events []*commonEvent.DMLEvent) {
 	if m == nil || m.addBytes == nil || len(events) == 0 {
 		return

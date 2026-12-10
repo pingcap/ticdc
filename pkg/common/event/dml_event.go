@@ -767,7 +767,6 @@ func (t *DMLEvent) ClearPostFlushFunc() {
 	t.onMeteringFlush = nil
 }
 
-// SetPostFlushMetering registers a zero-allocation metering callback executed during PostFlush.
 func (t *DMLEvent) SetPostFlushMetering(bytes uint64, fn func(uint64)) {
 	t.meteringBytes = bytes
 	t.onMeteringFlush = fn

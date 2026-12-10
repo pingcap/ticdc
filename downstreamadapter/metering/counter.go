@@ -20,19 +20,15 @@ import (
 	"github.com/pingcap/ticdc/heartbeatpb"
 )
 
-// Counter tracks monotonically increasing flushed traffic bytes for one
-// changefeed DispatcherManager instance.
 type Counter struct {
 	totalBytes    atomic.Uint64
 	lastSentBytes atomic.Uint64
 }
 
-// Add adds flushed effective bytes to the cumulative counter.
 func (c *Counter) Add(bytes uint64) {
 	c.totalBytes.Add(bytes)
 }
 
-// TotalBytes returns the cumulative metered bytes flushed so far.
 func (c *Counter) TotalBytes() uint64 {
 	return c.totalBytes.Load()
 }
@@ -49,13 +45,10 @@ func (c *Counter) markSent(totalBytes uint64) {
 	}
 }
 
-// HasUnsent reports whether new metered bytes were flushed since the last heartbeat.
 func (c *Counter) HasUnsent() bool {
 	return c.totalBytes.Load() > c.lastSentBytes.Load()
 }
 
-// AttachToHeartbeat populates (dm_epoch, metering_bytes) on an outgoing
-// HeartBeatRequest and advances the high-water mark of sent bytes.
 func (c *Counter) AttachToHeartbeat(dmEpoch uint64, message *heartbeatpb.HeartBeatRequest) {
 	if message == nil {
 		return

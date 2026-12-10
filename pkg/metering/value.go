@@ -19,8 +19,6 @@ import (
 	"github.com/pingcap/tidb/pkg/util/chunk"
 )
 
-// fixedValueWidthV1 returns the fixed canonical byte width for scalar SQL types,
-// or 0 for variable-width types.
 func fixedValueWidthV1(typeCode byte) uint64 {
 	switch typeCode {
 	case mysql.TypeTiny:
@@ -38,7 +36,6 @@ func fixedValueWidthV1(typeCode byte) uint64 {
 	}
 }
 
-// MeasureColumnV1 returns the canonical byte count across rows [start, end) of col.
 func MeasureColumnV1(col *chunk.Column, start, end int, typeCode byte) uint64 {
 	if col == nil || start >= end {
 		return 0

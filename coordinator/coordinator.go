@@ -85,10 +85,6 @@ type coordinator struct {
 	pdClient pd.Client
 	pdClock  pdutil.Clock
 
-	// metering belongs to this coordinator term and is never shared with
-	// followers or the next coordinator instance.
-	metering *metering.Reporter
-
 	// eventCh is used to receive the event from message center, basically these messages
 	// are from maintainer.
 	eventCh *chann.DrainableChann[*Event]
@@ -177,39 +173,36 @@ func (c *coordinator) Run(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	c.cancel = cancel
 	defer cancel()
-	if c.metering == nil {
-		reporter, err := metering.New()
-		if err != nil {
-			return err
-		}
-		c.metering = reporter
-	}
-	if c.metering != nil {
-		c.controller.setMetering(c.metering)
-		defer c.metering.Close()
+
+	reporter, err := metering.New()
+	if err != nil {
+		return err
 	}
 
-	eg, ctx := errgroup.WithContext(ctx)
-	eg.Go(func() error {
-		return c.run(ctx)
-	})
-	eg.Go(func() error {
-		return c.runHandleEvent(ctx)
-	})
-	eg.Go(func() error {
-		return c.gcCleaner.Run(ctx)
-	})
-
-	eg.Go(func() error {
-		return c.controller.collectMetrics(ctx)
-	})
-	if c.metering != nil {
-		eg.Go(func() error {
-			return c.metering.Run(ctx)
+	g, ctx := errgroup.WithContext(ctx)
+	if reporter != nil {
+		c.controller.metering = reporter
+		defer reporter.Close()
+		g.Go(func() error {
+			return reporter.Run(ctx)
 		})
 	}
 
-	return eg.Wait()
+	g.Go(func() error {
+		return c.run(ctx)
+	})
+	g.Go(func() error {
+		return c.runHandleEvent(ctx)
+	})
+	g.Go(func() error {
+		return c.gcCleaner.Run(ctx)
+	})
+
+	g.Go(func() error {
+		return c.controller.collectMetrics(ctx)
+	})
+
+	return g.Wait()
 }
 
 // run handles the following:

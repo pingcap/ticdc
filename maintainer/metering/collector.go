@@ -25,19 +25,12 @@ type dmState struct {
 	lastTotal uint64
 }
 
-// Collector aggregates monotonically increasing traffic byte totals from
-// DispatcherManagers by anchoring on bootstrap and diffing subsequent totals.
 type Collector struct {
 	mu         sync.Mutex
 	totalBytes uint64
 	lastByNode map[node.ID]dmState
 }
 
-// Observe processes a cumulative metering report from a DM. The first report for
-// a node anchors its (dm_epoch, metering_bytes) baseline without counting
-// historical totals already accumulated before takeover; subsequent reports add
-// deltas for the same dm_epoch or count from 0 when a higher dm_epoch replaces
-// an anchored DM.
 func (c *Collector) Observe(from node.ID, dmEpoch, totalBytes uint64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -67,14 +60,12 @@ func (c *Collector) Observe(from node.ID, dmEpoch, totalBytes uint64) {
 	}
 }
 
-// TotalBytes returns the accumulated traffic delta observed by this maintainer term.
 func (c *Collector) TotalBytes() uint64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.totalBytes
 }
 
-// RemoveNode clears the per-node metering baseline while retaining observed totals.
 func (c *Collector) RemoveNode(id node.ID) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

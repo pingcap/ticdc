@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package metering provides canonical SQL value sizing and object-storage
-// reporting for TiCDC changefeed traffic metering.
 package metering
 
 import (
@@ -38,23 +36,17 @@ import (
 )
 
 const (
-	// RecordVersion1 identifies the flat v1 changefeed metering record format.
 	RecordVersion1 = "1"
-	// BytesUnit is the MeteringValue unit for byte-denominated traffic metrics.
-	BytesUnit = "Bytes"
+	BytesUnit      = "Bytes"
 
 	reportCategory = "ticdc"
 )
 
-// Record represents one changefeed traffic delta uploaded per minute.
 type Record struct {
 	ChangefeedID   common.ChangeFeedID
 	EffectiveBytes uint64
 }
 
-// Uploader uploads per-changefeed traffic deltas synchronously via Metering SDK.
-// The caller retains responsibility for in-memory accumulation, scheduling, and
-// retaining deltas across unsuccessful Upload attempts.
 type Uploader struct {
 	mu      sync.Mutex
 	writer  *metering.MeteringWriter
@@ -75,14 +67,10 @@ func (u *uploadTracker) Upload(ctx context.Context, path string, data io.Reader)
 	return u.ObjectStorageProvider.Upload(ctx, path, data)
 }
 
-// IsEnabled reports whether traffic metering is configured with a non-empty storage destination.
 func IsEnabled(c *config.MeteringConfig) bool {
 	return c != nil && c.Type != ""
 }
 
-// NewUploader initializes the SDK writer without starting background goroutines.
-// It configures OverwriteExisting = false to protect per-minute delta objects.
-// The owner must call Close after all Upload calls return.
 func NewUploader(c *config.MeteringConfig, clusterID string) (*Uploader, error) {
 	// Replace '-' with '_' because the SDK forbids dashes in self_id path segments.
 	selfID := strings.ReplaceAll(strings.TrimSpace(clusterID), "-", "_")
@@ -101,9 +89,6 @@ func NewUploader(c *config.MeteringConfig, clusterID string) (*Uploader, error) 
 	}, nil
 }
 
-// Upload writes all changefeed delta records for timestamp into one merged object.
-// Overwriting an existing object at the same timestamp is disabled; if the object
-// already exists on the initial attempt, Upload fails immediately with ErrFileExists.
 func (u *Uploader) Upload(ctx context.Context, timestamp int64, records []Record) error {
 	u.mu.Lock()
 	defer u.mu.Unlock()
@@ -181,7 +166,6 @@ func isRetryableUploadError(err error) bool {
 	return true
 }
 
-// Close releases the SDK writer after an in-flight Upload finishes. It is idempotent.
 func (u *Uploader) Close() {
 	u.mu.Lock()
 	defer u.mu.Unlock()

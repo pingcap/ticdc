@@ -46,15 +46,14 @@ type Controller struct {
 	operators    map[common.ChangeFeedID]*operator.OperatorWithTime[common.ChangeFeedID, *heartbeatpb.MaintainerStatus]
 	// epochBumping reserves an owner-changing operator slot while its epoch bump
 	// runs outside mu, so another add or move cannot persist a newer epoch first.
-	epochBumping        map[common.ChangeFeedID]struct{}
-	runningQueue        operator.OperatorQueue[common.ChangeFeedID, *heartbeatpb.MaintainerStatus]
-	batchSize           int
-	messageCenter       messaging.MessageCenter
-	selfNode            *node.Info
-	backend             changefeed.Backend
-	pdClient            pd.Client
-	nodeManger          *watcher.NodeManager
-	onChangefeedRemoved func(common.ChangeFeedID)
+	epochBumping  map[common.ChangeFeedID]struct{}
+	runningQueue  operator.OperatorQueue[common.ChangeFeedID, *heartbeatpb.MaintainerStatus]
+	batchSize     int
+	messageCenter messaging.MessageCenter
+	selfNode      *node.Info
+	backend       changefeed.Backend
+	pdClient      pd.Client
+	nodeManger    *watcher.NodeManager
 }
 
 func NewOperatorController(
@@ -78,13 +77,6 @@ func NewOperatorController(
 		nodeManger:    appcontext.GetService[*watcher.NodeManager](watcher.NodeManagerName),
 	}
 	return oc
-}
-
-// SetOnChangefeedRemoved registers a callback invoked when a removing stop operator finishes.
-func (oc *Controller) SetOnChangefeedRemoved(fn func(common.ChangeFeedID)) {
-	oc.mu.Lock()
-	defer oc.mu.Unlock()
-	oc.onChangefeedRemoved = fn
 }
 
 // Execute periodically execute the operator
@@ -401,7 +393,6 @@ func (oc *Controller) pushStopChangefeedOperator(
 		delete(oc.operators, old.OP.ID())
 	}
 	op := NewStopChangefeedOperator(keyspaceID, cfID, nodeID, oc.selfNode.ID, oc.backend, remove, maintainerEpoch, kind)
-	op.onRemoved = oc.onChangefeedRemoved
 	oc.pushOperator(op)
 	return op
 }

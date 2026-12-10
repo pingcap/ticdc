@@ -87,12 +87,10 @@ type SharedInfo struct {
 	trafficMetering *metering.DMLMeter
 }
 
-// SetTrafficMetering configures DML traffic metering collection on SharedInfo.
 func (s *SharedInfo) SetTrafficMetering(meter *metering.DMLMeter) {
 	s.trafficMetering = meter
 }
 
-// AttachTrafficMetering measures events and attaches PostFlush metering hooks when enabled.
 func (s *SharedInfo) AttachTrafficMetering(events []*commonEvent.DMLEvent) {
 	s.trafficMetering.AttachPostFlushCallbacks(events)
 }

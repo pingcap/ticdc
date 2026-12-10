@@ -743,8 +743,8 @@ func (c *Controller) handleSingleMaintainerStatus(
 		handoffCheckpointAdvanced = cf.AdvanceCheckpointTs(status.CheckpointTs)
 	}
 	if acceptMoveOriginCheckpoint || acceptStopStatus {
-		// Observe terminal metering before UpdateOperatorStatus can mark a
-		// removing stop operator finished and clear baseline tracking on PostFinish.
+		// Terminal statuses for move/pause/delete cannot reach the normal Observe path
+		// once the changefeed is unowned or removed from changefeedDB.
 		c.metering.Observe(cfID, status.MaintainerEpoch, status.MeteringBytes)
 	}
 
@@ -785,13 +785,6 @@ func (c *Controller) handleSingleMaintainerStatus(
 
 	c.metering.Observe(cf.ID, status.MaintainerEpoch, status.MeteringBytes)
 	return c.updateChangefeedStatus(cf, cfID, status)
-}
-
-func (c *Controller) setMetering(reporter *metering.Reporter) {
-	c.metering = reporter
-	if c.operatorController != nil && reporter != nil {
-		c.operatorController.SetOnChangefeedRemoved(reporter.Forget)
-	}
 }
 
 // markChangefeedBootstrapped serializes the acknowledgement with API lifecycle
@@ -944,6 +937,8 @@ func (c *Controller) finishBootstrap(ctx context.Context, runningChangefeeds map
 		if !ok {
 			// The changefeed is not running on other nodes, add it to changefeedDB.
 			// We will create this changefeed later.
+			// Pre-anchor (0, 0) so the first heartbeat (epoch >= 1) from the newly
+			// scheduled maintainer bills from 0 instead of being treated as a takeover anchor.
 			c.metering.Observe(cfID, 0, 0)
 			cf := changefeed.NewChangefeed(cfID, cfMeta.Info, cfMeta.Status.CheckpointTs, false)
 			if shouldRunChangefeed(cf.GetInfo().State) {
@@ -1144,6 +1139,8 @@ func (c *Controller) CreateChangefeed(ctx context.Context, info *config.ChangeFe
 		return errors.Trace(err)
 	}
 	cf := changefeed.NewChangefeed(info.ChangefeedID, info, info.StartTs, true)
+	// Pre-anchor (0, 0) so the first heartbeat (epoch >= 1) from the newly
+	// scheduled maintainer bills from 0 instead of being treated as a takeover anchor.
 	c.metering.Observe(info.ChangefeedID, 0, 0)
 	if info.State == config.StateStopped {
 		c.changefeedDB.AddStoppedChangefeed(cf)

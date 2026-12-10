@@ -29,8 +29,6 @@ type maintainerState struct {
 	lastTotal       uint64
 }
 
-// accumulator buffers unreported per-changefeed traffic deltas in memory.
-// All per-changefeed tracking state is keyed by common.ChangeFeedID.
 type accumulator struct {
 	mu               sync.Mutex
 	lastByChangefeed map[common.ChangeFeedID]maintainerState
@@ -38,7 +36,6 @@ type accumulator struct {
 	pendingGauges    map[common.ChangeFeedID]prometheus.Gauge
 }
 
-// newAccumulator creates an empty in-memory metering accumulator.
 func newAccumulator() *accumulator {
 	return &accumulator{
 		lastByChangefeed: make(map[common.ChangeFeedID]maintainerState),
@@ -47,8 +44,6 @@ func newAccumulator() *accumulator {
 	}
 }
 
-// observe records a cumulative metering report from a maintainer, adding deltas
-// within the same maintainer_epoch or counting from 0 on a higher maintainer_epoch.
 func (m *accumulator) observe(cfID common.ChangeFeedID, maintainerEpoch, totalBytes uint64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -80,8 +75,6 @@ func (m *accumulator) observe(cfID common.ChangeFeedID, maintainerEpoch, totalBy
 	}
 }
 
-// forget releases baseline tracking for cfID while preserving any
-// unreported pending bytes in memory until uploaded.
 func (m *accumulator) forget(cfID common.ChangeFeedID) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -117,8 +110,6 @@ func (m *accumulator) deleteAllMetrics() {
 	clear(m.pendingGauges)
 }
 
-// snapshot returns a deterministic batch of all positive pending balances
-// and the total buffered bytes without holding the mutex across network I/O.
 func (m *accumulator) snapshot() ([]metering.Record, uint64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -144,8 +135,6 @@ func (m *accumulator) snapshot() ([]metering.Record, uint64) {
 	return records, total
 }
 
-// commit deducts only the snapshotted amounts after a successful upload,
-// preserving increments received concurrently during the upload.
 func (m *accumulator) commit(records []metering.Record) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

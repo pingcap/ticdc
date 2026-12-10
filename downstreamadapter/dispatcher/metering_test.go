@@ -95,10 +95,8 @@ func TestDispatcherTrafficMeteringModeBoundary(t *testing.T) {
 			require.True(t, ok)
 			require.Len(t, testSink.dmls, 1)
 
-			// Counter must only increment when PostFlush runs, not before flush.
 			require.Zero(t, counter.Load())
 
-			// Sink must still see the row because measurement rewinds the event.
 			_, hasNext := testSink.dmls[0].GetNextRow()
 			require.True(t, hasNext)
 

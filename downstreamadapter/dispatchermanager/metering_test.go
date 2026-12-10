@@ -30,8 +30,6 @@ func TestDispatcherManagerMeteringCounter(t *testing.T) {
 
 	dm1 := createTestManager(t)
 
-	// Without metered traffic, DmEpoch is still emitted while MeteringBytes and
-	// HasUnsent remain zero.
 	require.Equal(t, uint64(1), dm1.GetDmEpoch())
 	require.Zero(t, dm1.GetMeteringBytes())
 	require.False(t, dm1.metering.HasUnsent())
@@ -39,8 +37,6 @@ func TestDispatcherManagerMeteringCounter(t *testing.T) {
 	require.Equal(t, uint64(1), req.DmEpoch)
 	require.Zero(t, req.MeteringBytes)
 
-	// Adding flushed bytes causes GetMeteringBytes and aggregateDispatcherHeartbeats
-	// to emit monotonic cumulative totals together with DmEpoch.
 	dm1.metering.Add(120)
 	require.True(t, dm1.metering.HasUnsent())
 	require.Equal(t, uint64(1), dm1.GetDmEpoch())
@@ -78,7 +74,6 @@ func TestDispatcherManagerStopWritePathFlushesUnsentMetering(t *testing.T) {
 	require.False(t, dm.metering.HasUnsent())
 	require.Nil(t, dm.heartbeatRequestQueue.Dequeue(t.Context()))
 
-	// Without unsent metering bytes, stopWritePath(false) must not enqueue a redundant heartbeat.
 	dm2 := createTestManager(t)
 	dm2.metering.Add(100)
 	dm2.aggregateDispatcherHeartbeats(false)
@@ -88,7 +83,6 @@ func TestDispatcherManagerStopWritePathFlushesUnsentMetering(t *testing.T) {
 	dm2.heartbeatRequestQueue.Close()
 	require.Nil(t, dm2.heartbeatRequestQueue.Dequeue(t.Context()))
 
-	// Canceled shutdown (cancelFirst = true) must not enqueue a final heartbeat even with unsent bytes.
 	dm3 := createTestManager(t)
 	require.True(t, dm3.TryUpdateMaintainer(node.ID("maintainer-1"), 1))
 	dm3.metering.Add(75)
@@ -104,7 +98,6 @@ func TestDispatcherManagerAttachMetering(t *testing.T) {
 	maintainer := node.ID("maintainer-1")
 	require.True(t, dm.TryUpdateMaintainer(maintainer, 1))
 
-	// Status-change collection attaches accumulated metering bytes onto enqueued heartbeats.
 	dm.metering.Add(90)
 	statusCtx, statusCancel := context.WithCancel(t.Context())
 	var statusWG sync.WaitGroup
@@ -123,7 +116,6 @@ func TestDispatcherManagerAttachMetering(t *testing.T) {
 	statusCancel()
 	statusWG.Wait()
 
-	// Error collection attaches monotonic metering bytes onto enqueued error heartbeats.
 	dm.metering.Add(30)
 	errCtx, errCancel := context.WithCancel(t.Context())
 	var errWG sync.WaitGroup
