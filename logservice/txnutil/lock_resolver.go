@@ -17,6 +17,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/pingcap/kvproto/pkg/kvrpcpb"
@@ -44,7 +45,10 @@ type DataLockResolver interface {
 	ResolveDataLocks(ctx context.Context, keyspaceID uint32, regionID, maxVersion uint64, startKey []byte) ([]byte, error)
 }
 
-type resolver struct{}
+type resolver struct {
+	mu       sync.RWMutex
+	storages map[uint32]tikv.Storage
+}
 
 // NewLockerResolver returns a LockResolver.
 func NewLockerResolver() LockResolver {
@@ -143,6 +147,34 @@ func locksToResolve(infos []*kvrpcpb.LockInfo, dataOnly bool) resolvedLockGroups
 	return groups
 }
 
+func (r *resolver) getStorage(ctx context.Context, keyspaceID uint32) (tikv.Storage, error) {
+	r.mu.RLock()
+	kvStorage := r.storages[keyspaceID]
+	r.mu.RUnlock()
+	if kvStorage != nil {
+		return kvStorage, nil
+	}
+
+	keyspaceManager := appcontext.GetService[keyspace.Manager](appcontext.KeyspaceManager)
+	keyspaceMeta, err := keyspaceManager.GetKeyspaceByID(ctx, keyspaceID)
+	if err != nil {
+		return nil, err
+	}
+	storage, err := keyspaceManager.GetStorage(ctx, keyspaceMeta.Name)
+	if err != nil {
+		return nil, err
+	}
+	kvStorage = storage.(tikv.Storage)
+
+	r.mu.Lock()
+	if r.storages == nil {
+		r.storages = make(map[uint32]tikv.Storage)
+	}
+	r.storages[keyspaceID] = kvStorage
+	r.mu.Unlock()
+	return kvStorage, nil
+}
+
 func (r *resolver) resolve(ctx context.Context, keyspaceID uint32, regionID, maxVersion uint64, key []byte, dataOnly bool) (_ []byte, err error) {
 	var totalLockCount int
 	var sampleLocks []string
@@ -159,16 +191,10 @@ func (r *resolver) resolve(ctx context.Context, keyspaceID uint32, regionID, max
 		}
 	}()
 
-	keyspaceManager := appcontext.GetService[keyspace.Manager](appcontext.KeyspaceManager)
-	keyspaceMeta, err := keyspaceManager.GetKeyspaceByID(ctx, keyspaceID)
+	kvStorage, err := r.getStorage(ctx, keyspaceID)
 	if err != nil {
 		return nil, err
 	}
-	storage, err := keyspaceManager.GetStorage(ctx, keyspaceMeta.Name)
-	if err != nil {
-		return nil, err
-	}
-	kvStorage := storage.(tikv.Storage)
 
 	for ctx.Err() == nil {
 		bo := tikv.NewGcResolveLockMaxBackoffer(ctx)
@@ -177,6 +203,7 @@ func (r *resolver) resolve(ctx context.Context, keyspaceID uint32, regionID, max
 		if err != nil {
 			return nil, err
 		}
+		foundCount := scannedCount
 		var nextKey []byte
 		if scannedCount >= scanLockLimit {
 			last := infos[len(infos)-1]
@@ -190,17 +217,21 @@ func (r *resolver) resolve(ctx context.Context, keyspaceID uint32, regionID, max
 				// hide later expired ones. Read just this physical key with
 				// no holder limit before advancing the manual scan.
 				point := &kvrpcpb.ScanLockRequest{StartKey: lastKey, EndKey: nextKey, MaxVersion: maxVersion}
-				holders, _, err := scanRegionLocks(bo, kvStorage, regionID, point)
+				holders, holderCount, err := scanRegionLocks(bo, kvStorage, regionID, point)
 				if err != nil {
 					return nil, err
 				}
 				if len(holders) > 0 {
+					foundCount += holderCount - len(last.GetSharedLockInfos())
 					infos = append(infos[:len(infos)-1], holders...)
 				}
 			}
 			if len(page.EndKey) > 0 && bytes.Compare(nextKey, page.EndKey) >= 0 {
 				nextKey = nil
 			}
+		}
+		if foundCount > 0 {
+			metricResolveLockFoundCounter.Add(float64(foundCount))
 		}
 
 		resolveStart := time.Now()
@@ -313,7 +344,6 @@ func scanRegionLocks(bo *tikv.Backoffer, kvStorage tikv.Storage, regionID uint64
 		for _, info := range infos {
 			scannedCount += max(1, len(info.GetSharedLockInfos()))
 		}
-		metricResolveLockFoundCounter.Add(float64(scannedCount))
 		return infos, scannedCount, nil
 	}
 }
