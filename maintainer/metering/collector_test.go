@@ -30,9 +30,9 @@ func TestMeteringCollectorAnchorObserveAndEpochBump(t *testing.T) {
 	legacyNode := node.ID("legacy-node")
 
 	// Surviving DM on n1 anchored at 500 must not count historical bytes.
-	mc.Anchor(n1, 1, 500)
+	mc.Observe(n1, 1, 500)
 	// Newly created DM on n2 anchored at 0 counts subsequent bytes from 0.
-	mc.Anchor(n2, 1, 0)
+	mc.Observe(n2, 1, 0)
 	require.Zero(t, mc.TotalBytes())
 
 	// Legacy or non-metering nodes report zero metering bytes and contribute zero delta without blocking active DMs.
@@ -63,7 +63,7 @@ func TestMeteringCollectorAnchorObserveAndEpochBump(t *testing.T) {
 
 	// A delayed MaintainerBootstrapResponse for the same dm_epoch must not regress
 	// lastTotal or cause double-counting on subsequent heartbeats.
-	mc.Anchor(n3, 4, 850)
+	mc.Observe(n3, 4, 850)
 	mc.Observe(n3, 4, 960) // +10
 	require.Equal(t, uint64(730), mc.TotalBytes())
 
@@ -71,6 +71,16 @@ func TestMeteringCollectorAnchorObserveAndEpochBump(t *testing.T) {
 	mc.RemoveNode(n3)
 	mc.Observe(n3, 4, 1000)
 	require.Equal(t, uint64(730), mc.TotalBytes())
+
+	// Repeated bootstrap responses for the same dm_epoch must count increases
+	// rather than silently advancing lastTotal.
+	n4 := node.ID("node-4")
+	mc.Observe(n4, 1, 500)
+	mc.Observe(n4, 1, 800) // +300
+	mc.Observe(n4, 1, 800) // duplicate
+	mc.Observe(n4, 1, 700) // regression ignored
+	mc.Observe(n4, 1, 900) // +100
+	require.Equal(t, uint64(1130), mc.TotalBytes())
 }
 
 func TestMeteringCollectorSteadyStatePacketLossDuplicateAndReorder(t *testing.T) {
@@ -81,8 +91,8 @@ func TestMeteringCollectorSteadyStatePacketLossDuplicateAndReorder(t *testing.T)
 	n2 := node.ID("node-2")
 
 	// n1 starts fresh at 0; n2 is a surviving DM anchored at 500.
-	mc.Anchor(n1, 1, 0)
-	mc.Anchor(n2, 3, 500)
+	mc.Observe(n1, 1, 0)
+	mc.Observe(n2, 3, 500)
 
 	// n1 sequence 100 -> 250 -> 400 -> 600 with 250 dropped, 400 duplicated,
 	// and 100 arriving out-of-order after 400. Expected delta: 600.

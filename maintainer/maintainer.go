@@ -1112,7 +1112,7 @@ func (m *Maintainer) onMaintainerBootstrapResponse(msg *messaging.TargetMessage)
 		m.onError(msg.From, resp.Err)
 		return
 	}
-	m.metering.Anchor(msg.From, resp.DmEpoch, resp.MeteringBytes)
+	m.metering.Observe(msg.From, resp.DmEpoch, resp.MeteringBytes)
 
 	responses := m.bootstrapper.HandleBootstrapResponse(msg.From, resp)
 	m.onBootstrapResponses(responses)

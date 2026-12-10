@@ -15,7 +15,10 @@
 package metering
 
 import (
+	"context"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/pingcap/ticdc/pkg/common"
 	"github.com/stretchr/testify/require"
@@ -143,4 +146,34 @@ func TestAccumulatorLifecyclePauseResumeDelete(t *testing.T) {
 	require.Equal(t, uint64(120), records[0].EffectiveBytes)
 	require.Zero(t, acc.commit(records))
 	require.False(t, acc.hasPending())
+}
+
+func TestWithShutdownGrace(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		parent, cancelParent := context.WithCancel(t.Context())
+		uploadCtx, cleanup := withShutdownGrace(parent, 10*time.Second)
+
+		// Canceling parent must not cancel uploadCtx immediately.
+		cancelParent()
+		synctest.Wait()
+		require.NoError(t, uploadCtx.Err())
+
+		// uploadCtx remains active until the full grace duration elapses.
+		time.Sleep(9 * time.Second)
+		synctest.Wait()
+		require.NoError(t, uploadCtx.Err())
+
+		time.Sleep(time.Second)
+		synctest.Wait()
+		require.ErrorIs(t, uploadCtx.Err(), context.Canceled)
+		cleanup()
+
+		// Completing before parent cancellation cancels uploadCtx immediately via cleanup.
+		parent2, cancelParent2 := context.WithCancel(t.Context())
+		defer cancelParent2()
+		uploadCtx2, cleanup2 := withShutdownGrace(parent2, 10*time.Second)
+		require.NoError(t, uploadCtx2.Err())
+		cleanup2()
+		require.ErrorIs(t, uploadCtx2.Err(), context.Canceled)
+	})
 }

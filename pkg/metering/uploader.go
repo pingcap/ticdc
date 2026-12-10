@@ -161,9 +161,7 @@ func (u *Uploader) write(ctx context.Context, data *sdkcommon.MeteringData) erro
 		retry.WithBackoffBaseDelay(500),
 		retry.WithBackoffMaxDelay(2000),
 		retry.WithMaxTries(3),
-		retry.WithIsRetryableErr(func(err error) bool {
-			return isRetryableUploadError(ctx, err)
-		}),
+		retry.WithIsRetryableErr(isRetryableUploadError),
 	)
 	return errors.WrapError(errors.ErrExternalStorageAPI, util.MaskSensitiveDataInURLError(err))
 }
@@ -173,8 +171,8 @@ type httpStatusCoder interface {
 	HTTPStatusCode() int
 }
 
-func isRetryableUploadError(ctx context.Context, err error) bool {
-	if ctx.Err() != nil || errors.Is(err, writer.ErrFileExists) {
+func isRetryableUploadError(err error) bool {
+	if errors.Is(err, context.Canceled) || errors.Is(err, writer.ErrFileExists) {
 		return false
 	}
 	if coder, ok := errors.AsType[httpStatusCoder](err); ok {

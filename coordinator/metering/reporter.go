@@ -16,6 +16,7 @@ package metering
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"github.com/pingcap/log"
@@ -111,17 +112,53 @@ func (r *Reporter) Run(ctx context.Context) error {
 			r.flushOnShutdown()
 			return nil
 		case tickTime := <-ticker.C:
-			if err := r.reportAt(ctx, tickTime); err != nil {
-				if ctx.Err() != nil {
-					r.flushOnShutdown()
-					return nil
-				}
-				if !errors.Is(err, writer.ErrFileExists) {
-					return err
-				}
+			if done, err := r.handleTick(ctx, tickTime); done || err != nil {
+				return err
 			}
 		}
 	}
+}
+
+func (r *Reporter) handleTick(ctx context.Context, tickTime time.Time) (bool, error) {
+	uploadCtx, cleanup := withShutdownGrace(ctx, shutdownFlushTimeout)
+	err := r.reportAt(uploadCtx, tickTime)
+	cleanup()
+
+	if ctx.Err() != nil {
+		if err == nil || errors.Is(err, writer.ErrFileExists) {
+			r.flushOnShutdown()
+		}
+		return true, nil
+	}
+	if err != nil && !errors.Is(err, writer.ErrFileExists) {
+		return true, err
+	}
+	return false, nil
+}
+
+func withShutdownGrace(parent context.Context, grace time.Duration) (context.Context, func()) {
+	uploadCtx, cancel := context.WithCancel(context.WithoutCancel(parent))
+	var mu sync.Mutex
+	var timer *time.Timer
+	done := false
+	stopWatch := context.AfterFunc(parent, func() {
+		mu.Lock()
+		defer mu.Unlock()
+		if !done {
+			timer = time.AfterFunc(grace, cancel)
+		}
+	})
+	cleanup := func() {
+		stopWatch()
+		mu.Lock()
+		done = true
+		if timer != nil {
+			timer.Stop()
+		}
+		mu.Unlock()
+		cancel()
+	}
+	return uploadCtx, cleanup
 }
 
 func (r *Reporter) reportAt(ctx context.Context, reportTime time.Time) error {
@@ -133,21 +170,19 @@ func (r *Reporter) reportAt(ctx context.Context, reportTime time.Time) error {
 
 	err := r.uploader.Upload(ctx, ts, records)
 	if err != nil {
-		if ctx.Err() == nil {
-			if errors.Is(err, writer.ErrFileExists) {
-				uploadErrorTotal.WithLabelValues(uploadErrorReasonConflict).Inc()
-				log.Warn("traffic metering object already exists, deferring upload to next minute",
-					zap.Int64("timestamp", ts),
-					zap.Int("recordCount", len(records)),
-					zap.Error(err))
-			} else {
-				uploadErrorTotal.WithLabelValues(uploadErrorReasonFailure).Inc()
-				log.Error("upload traffic metering delta failed",
-					zap.Int64("timestamp", ts),
-					zap.Int("recordCount", len(records)),
-					zap.Error(err))
-			}
+		if errors.Is(err, writer.ErrFileExists) {
+			uploadErrorTotal.WithLabelValues(uploadErrorReasonConflict).Inc()
+			log.Warn("traffic metering object already exists, deferring upload to next minute",
+				zap.Int64("timestamp", ts),
+				zap.Int("recordCount", len(records)),
+				zap.Error(err))
+			return err
 		}
+		uploadErrorTotal.WithLabelValues(uploadErrorReasonFailure).Inc()
+		log.Error("upload traffic metering delta failed",
+			zap.Int64("timestamp", ts),
+			zap.Int("recordCount", len(records)),
+			zap.Error(err))
 		return err
 	}
 
@@ -170,14 +205,11 @@ func (r *Reporter) flushOnShutdown() {
 		return r.reportAt(ctx, flushTS)
 	}, retry.WithMaxTries(maxShutdownAttempts),
 		retry.WithIsRetryableErr(func(err error) bool {
-			return errors.Is(err, writer.ErrFileExists) && ctx.Err() == nil
+			return errors.Is(err, writer.ErrFileExists)
 		}),
 	)
 	if err == nil {
 		return
-	}
-	if ctx.Err() != nil {
-		uploadErrorTotal.WithLabelValues(uploadErrorReasonFailure).Inc()
 	}
 	log.Error("flush traffic metering on shutdown failed",
 		zap.Int64("timestamp", flushTS.Unix()),

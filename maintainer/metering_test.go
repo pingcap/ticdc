@@ -38,7 +38,7 @@ func TestMaintainerCloseResponseAbsorbsFinalMeteringBytes(t *testing.T) {
 	}
 	m.removing.Store(true)
 
-	m.metering.Anchor(nodeA, 3, 200)
+	m.metering.Observe(nodeA, 3, 200)
 	m.metering.Observe(nodeA, 3, 500)
 	require.Equal(t, uint64(300), m.metering.TotalBytes())
 
