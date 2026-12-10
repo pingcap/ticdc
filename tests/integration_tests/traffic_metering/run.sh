@@ -9,119 +9,16 @@ WORK_DIR="$OUT_DIR/$TEST_NAME"
 CDC_BINARY=cdc.test
 SINK_TYPE=$1
 
-METERING_S3_ENDPOINT="127.0.0.1:24927"
+S3_ENDPOINT="127.0.0.1:$MINIO_API_PORT"
 METERING_BUCKET="meteringbucket"
 METERING_PREFIX="it-prefix"
 METERING_POOL_ID="pool-it-1"
 METERING_CLUSTER_ID="cdc-it-cluster"
 METERING_SELF_ID="cdc_it_cluster"
-METERING_AK="METERING_AK_SENTINEL_9X"
-METERING_SK="METERING_SK_SENTINEL_9X"
-METERING_MC_ALIAS="meteringminio"
 
-MINIO_PID=0
-
-function stop_minio() {
-	if [ "$MINIO_PID" -ne 0 ]; then
-		kill -2 "$MINIO_PID" 2>/dev/null || true
-		wait "$MINIO_PID" 2>/dev/null || true
-		MINIO_PID=0
-	fi
-}
-
-function stop() {
-	stop_minio
-	stop_test "$WORK_DIR"
-}
-
-function resolve_minio_bin() {
-	if [ -x "bin/minio" ]; then
-		echo "bin/minio"
-	elif command -v minio >/dev/null 2>&1; then
-		command -v minio
-	else
-		echo "minio binary not found in bin/minio or PATH" >&2
-		return 1
-	fi
-}
-
-function s3_mb() {
-	if command -v s3cmd >/dev/null 2>&1; then
-		s3cmd --access_key="$METERING_AK" --secret_key="$METERING_SK" \
-			--host="$METERING_S3_ENDPOINT" --host-bucket="$METERING_S3_ENDPOINT" \
-			--no-ssl mb "s3://$METERING_BUCKET"
-	elif command -v mc >/dev/null 2>&1; then
-		mc alias set "$METERING_MC_ALIAS" "http://$METERING_S3_ENDPOINT" "$METERING_AK" "$METERING_SK"
-		mc mb "$METERING_MC_ALIAS/$METERING_BUCKET"
-	elif command -v aws >/dev/null 2>&1; then
-		AWS_ACCESS_KEY_ID="$METERING_AK" AWS_SECRET_ACCESS_KEY="$METERING_SK" AWS_DEFAULT_REGION="us-east-1" \
-			aws --endpoint-url "http://$METERING_S3_ENDPOINT" s3 mb "s3://$METERING_BUCKET"
-	else
-		echo "no S3 client found (need s3cmd, mc, or aws)" >&2
-		return 1
-	fi
-}
-
-function s3_list_keys() {
-	local keys=""
-	if command -v s3cmd >/dev/null 2>&1; then
-		keys=$(s3cmd --access_key="$METERING_AK" --secret_key="$METERING_SK" \
-			--host="$METERING_S3_ENDPOINT" --host-bucket="$METERING_S3_ENDPOINT" \
-			--no-ssl ls -r "s3://$METERING_BUCKET/$METERING_PREFIX/metering/ru/" 2>/dev/null |
-			awk '{print $NF}' | sed "s#^s3://$METERING_BUCKET/##" || true)
-	elif command -v mc >/dev/null 2>&1; then
-		keys=$(mc ls --recursive "$METERING_MC_ALIAS/$METERING_BUCKET/$METERING_PREFIX/metering/ru/" 2>/dev/null |
-			awk -v prefix="$METERING_PREFIX/metering/ru/" '{print prefix $NF}' || true)
-	elif command -v aws >/dev/null 2>&1; then
-		keys=$(AWS_ACCESS_KEY_ID="$METERING_AK" AWS_SECRET_ACCESS_KEY="$METERING_SK" AWS_DEFAULT_REGION="us-east-1" \
-			aws --endpoint-url "http://$METERING_S3_ENDPOINT" \
-			s3 ls "s3://$METERING_BUCKET/$METERING_PREFIX/metering/ru/" --recursive 2>/dev/null |
-			awk '{print $NF}' || true)
-	fi
-	printf '%s\n' "$keys" | grep '\.json\.gz$' | sort || true
-}
-
-function s3_get_file() {
-	local key=$1
-	local dest=$2
-	mkdir -p "$(dirname "$dest")"
-	if command -v s3cmd >/dev/null 2>&1; then
-		s3cmd --access_key="$METERING_AK" --secret_key="$METERING_SK" \
-			--host="$METERING_S3_ENDPOINT" --host-bucket="$METERING_S3_ENDPOINT" \
-			--no-ssl get --force "s3://$METERING_BUCKET/$key" "$dest" >/dev/null
-	elif command -v mc >/dev/null 2>&1; then
-		mc cp "$METERING_MC_ALIAS/$METERING_BUCKET/$key" "$dest" >/dev/null
-	elif command -v aws >/dev/null 2>&1; then
-		AWS_ACCESS_KEY_ID="$METERING_AK" AWS_SECRET_ACCESS_KEY="$METERING_SK" AWS_DEFAULT_REGION="us-east-1" \
-			aws --endpoint-url "http://$METERING_S3_ENDPOINT" \
-			s3 cp "s3://$METERING_BUCKET/$key" "$dest" >/dev/null
-	fi
-}
-
-function start_metering_minio() {
-	local minio_bin
-	minio_bin=$(resolve_minio_bin)
-	mkdir -p "$WORK_DIR/metering_s3"
-	MINIO_ROOT_USER="$METERING_AK" \
-		MINIO_ROOT_PASSWORD="$METERING_SK" \
-		MINIO_ACCESS_KEY="$METERING_AK" \
-		MINIO_SECRET_KEY="$METERING_SK" \
-		MINIO_BROWSER=off \
-		"$minio_bin" server --address "$METERING_S3_ENDPOINT" "$WORK_DIR/metering_s3" \
-		>"$WORK_DIR/metering_minio.log" 2>&1 &
-	MINIO_PID=$!
-
-	local i=0
-	while ! curl -o /dev/null -s "http://$METERING_S3_ENDPOINT/"; do
-		i=$((i + 1))
-		if [ "$i" -gt 30 ]; then
-			echo "Failed to start metering minio" >&2
-			cat "$WORK_DIR/metering_minio.log" >&2 || true
-			return 1
-		fi
-		sleep 1
-	done
-	s3_mb
+function s3cmd_metering() {
+	s3cmd --access_key="$MINIO_ACCESS_KEY" --secret_key="$MINIO_SECRET_KEY" \
+		--host="$S3_ENDPOINT" --host-bucket="$S3_ENDPOINT" --no-ssl "$@"
 }
 
 function get_coordinator_addr() {
@@ -209,7 +106,8 @@ function inspect_metering_objects() {
 	mkdir -p "$dl_dir"
 
 	local keys
-	keys=$(s3_list_keys)
+	keys=$(s3cmd_metering ls -r "s3://$METERING_BUCKET/$METERING_PREFIX/metering/ru/" 2>/dev/null |
+		awk '{print $NF}' | sed "s#^s3://$METERING_BUCKET/##" | grep '\.json\.gz$' | sort || true)
 	if [ -z "$keys" ]; then
 		echo '{"count":0,"max_ts":0,"totals":{},"post_stage1_has_blackhole":false}'
 		return 0
@@ -230,7 +128,7 @@ function inspect_metering_objects() {
 		local dir_ts="${BASH_REMATCH[1]}"
 		local local_gz="$dl_dir/${dir_ts}_$(basename "$key")"
 		local local_json="${local_gz%.gz}"
-		s3_get_file "$key" "$local_gz"
+		s3cmd_metering get --force "s3://$METERING_BUCKET/$key" "$local_gz" >/dev/null
 		gunzip -c "$local_gz" >"$local_json"
 
 		if ! jq -e \
@@ -341,13 +239,13 @@ function verify_no_credential_leak() {
 	for addr in "127.0.0.1:8300" "127.0.0.1:8301"; do
 		local cfg
 		cfg=$(curl -sf "http://$addr/config")
-		if echo "$cfg" | grep -qE "$METERING_AK|$METERING_SK"; then
+		if echo "$cfg" | grep -qE "$MINIO_ACCESS_KEY|$MINIO_SECRET_KEY"; then
 			echo "Plaintext metering credentials leaked in http://$addr/config" >&2
 			return 1
 		fi
 	done
 
-	if grep -rnE "$METERING_AK|$METERING_SK" "$WORK_DIR"/cdc*.log "$WORK_DIR"/stdout*.log 2>/dev/null; then
+	if grep -rnE "$MINIO_ACCESS_KEY|$MINIO_SECRET_KEY" "$WORK_DIR"/cdc*.log "$WORK_DIR"/stdout*.log 2>/dev/null; then
 		echo "Plaintext metering credentials leaked in CDC logs" >&2
 		return 1
 	fi
@@ -358,7 +256,11 @@ function run() {
 	mkdir -p "$WORK_DIR"
 
 	start_tidb_cluster --workdir "$WORK_DIR"
-	start_metering_minio
+	if [ "$NEXT_GEN" != "1" ]; then
+		MINIO_BROWSER=off minio server --address "$S3_ENDPOINT" "$WORK_DIR/s3" >"$WORK_DIR/minio.log" 2>&1 &
+		check_minio "$S3_ENDPOINT"
+	fi
+	s3cmd_metering mb "s3://$METERING_BUCKET" || true
 
 	local pd_url="http://${UP_PD_HOST_1}:${UP_PD_PORT_1}"
 	run_cdc_server --workdir "$WORK_DIR" --binary "$CDC_BINARY" --logsuffix "1" \
@@ -560,7 +462,7 @@ function run() {
 	cleanup_process "$CDC_BINARY"
 }
 
-trap stop EXIT
+trap 'stop_test "$WORK_DIR"' EXIT
 run "$@"
 check_logs "$WORK_DIR"
 echo "[$(date)] <<<<<< run test case $TEST_NAME success! >>>>>>"
