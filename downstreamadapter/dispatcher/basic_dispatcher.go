@@ -576,6 +576,39 @@ func (d *BasicDispatcher) HandleEvents(dispatcherEvents []DispatcherEvent, wakeC
 	return false
 }
 
+// filterEventsByTargetTs drops data beyond the target and caps resolved events.
+// Apply it before redo gating so a batch never waits for redo progress beyond
+// the target. Preserve the input events, which may still be owned by the caller.
+func (d *BasicDispatcher) filterEventsByTargetTs(events []DispatcherEvent) []DispatcherEvent {
+	targetTs := d.sharedInfo.targetTs
+	if targetTs == 0 {
+		return events
+	}
+	var filtered []DispatcherEvent
+	for i, event := range events {
+		if event.GetCommitTs() <= targetTs {
+			if filtered != nil {
+				filtered = append(filtered, event)
+			}
+			continue
+		}
+		if filtered == nil {
+			filtered = make([]DispatcherEvent, 0, len(events))
+			filtered = append(filtered, events[:i]...)
+		}
+		if event.GetType() == commonEvent.TypeResolvedEvent {
+			resolved := event.Event.(commonEvent.ResolvedEvent)
+			resolved.ResolvedTs = targetTs
+			event.Event = resolved
+			filtered = append(filtered, event)
+		}
+	}
+	if filtered == nil {
+		return events
+	}
+	return filtered
+}
+
 // handleEvents processes one batch for one dispatcher.
 // the next batch of events can only be handled after the current batch is enqueued or flushed.
 // A batch may mix DML and resolved-ts events; Block events are expected to be handled one by one.

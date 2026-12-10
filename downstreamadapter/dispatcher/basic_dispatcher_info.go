@@ -33,6 +33,7 @@ import (
 type SharedInfo struct {
 	// Basic configuration
 	changefeedID         common.ChangeFeedID
+	targetTs             uint64
 	lowLatencyMode       bool
 	bdrMode              bool
 	enableActiveActive   bool
@@ -86,6 +87,7 @@ type SharedInfo struct {
 // NewSharedInfo creates a new SharedInfo with the given parameters
 func NewSharedInfo(
 	changefeedID common.ChangeFeedID,
+	targetTs uint64,
 	lowLatencyMode bool,
 	bdrMode bool,
 	enableActiveActive bool,
@@ -104,6 +106,7 @@ func NewSharedInfo(
 ) *SharedInfo {
 	sharedInfo := &SharedInfo{
 		changefeedID:             changefeedID,
+		targetTs:                 targetTs,
 		lowLatencyMode:           lowLatencyMode,
 		bdrMode:                  bdrMode,
 		enableActiveActive:       enableActiveActive,

@@ -75,6 +75,7 @@ func NewRedoDispatcher(
 }
 
 func (rd *RedoDispatcher) HandleEvents(dispatcherEvents []DispatcherEvent, wakeCallback func()) bool {
+	dispatcherEvents = rd.filterEventsByTargetTs(dispatcherEvents)
 	return rd.handleEvents(dispatcherEvents, wakeCallback)
 }
 
