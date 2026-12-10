@@ -220,14 +220,6 @@ func assertRowsEqual(
 	common.CompareRow(t, expected, expectedInfo, actual, actualInfo)
 }
 
-func assertFastColTokensCleared(t *testing.T, cols []fastCol) {
-	t.Helper()
-	for idx, fc := range cols {
-		require.Nil(t, fc.raw, "col %d raw not cleared", idx)
-		require.Nil(t, fc.rawToken, "col %d rawToken not cleared", idx)
-	}
-}
-
 func TestOpenFastDecodeMatchesSlowPath(t *testing.T) {
 	cfg := common.NewConfig(config.ProtocolOpen)
 	cfg.OpenOutputOldValue = true
@@ -368,9 +360,6 @@ func TestOpenFastDecodeMatchesSlowPath(t *testing.T) {
 			require.True(t, usedFast, "row %d must succeed on fast path", idx)
 			fastOnlyDML.PostFlush()
 		}
-		assertFastColTokensCleared(t, decFast.fast.updCols)
-		assertFastColTokensCleared(t, decFast.fast.preCols)
-		assertFastColTokensCleared(t, decFast.fast.delCols)
 		if idx == 1 {
 			// Verify >2^53 uint64 precision without float64 rounding in fast path.
 			row := fastRow.Row
@@ -470,9 +459,6 @@ func TestOpenFastDecodeOutOfOrderAndWhitespaceColumns(t *testing.T) {
 			if fastOnlyDML != nil {
 				fastOnlyDML.PostFlush()
 			}
-			assertFastColTokensCleared(t, decFast.fast.updCols)
-			assertFastColTokensCleared(t, decFast.fast.preCols)
-			assertFastColTokensCleared(t, decFast.fast.delCols)
 
 			var mr messageRow
 			mr.decode(tc.rawVal)
@@ -491,21 +477,19 @@ func TestOpenFastDecodeOutOfOrderAndWhitespaceColumns(t *testing.T) {
 
 func TestOpenFastDecodeMalformedNumbersAndEpochWrap(t *testing.T) {
 	// Strict JSON number grammar rejects non-standard tokens.
-	for _, raw := range [][]byte{
-		[]byte("+1"),
-		[]byte("01"),
-		[]byte(".5"),
-		[]byte("1."),
-		[]byte("1e"),
-		[]byte("1e+"),
-	} {
-		num, next, ok := parseJSONNumber(raw, 0)
-		require.False(t, ok, "expected %q to fail, got num=%q next=%d", raw, num, next)
-	}
+	var fast fastRowDecoder
 	var mk messageKey
 	var ptn int64
-	require.False(t, tryDecodeMessageKey([]byte(`{"t":+1,"ts":100}`), &mk, &ptn, nil, nil))
-	require.False(t, tryDecodeMessageKey([]byte(`{"t":01,"ts":100}`), &mk, &ptn, nil, nil))
+	for _, rawKey := range []string{
+		`{"t":+1,"ts":100}`,
+		`{"t":01,"ts":100}`,
+		`{"t":.5,"ts":100}`,
+		`{"t":1.,"ts":100}`,
+		`{"t":1e,"ts":100}`,
+		`{"t":1e+,"ts":100}`,
+	} {
+		require.False(t, fast.tryDecodeMessageKey([]byte(rawKey), &mk, &ptn), "expected %s to fail", rawKey)
+	}
 
 	// Epoch wraparound through a narrower table must still clear hidden stamp slots.
 	cfg := common.NewConfig(config.ProtocolOpen)
@@ -572,12 +556,9 @@ func TestOpenFastDecodeMalformedNumbersAndEpochWrap(t *testing.T) {
 	require.Equal(t, "u_b", r3.PreRow.GetString(2))
 	d3.PostFlush()
 
-	// Partial-parse fallback must also clear previously parsed column token slices.
+	// Partial-parse fallback must still reset cleanly and fail closed.
 	_, ok = dec.fast.decodeDMLEvent(wideKey, []byte(`{"u":{"id":{"t":3,"h":true,"f":11,"v":1},"a":{"t":15,"v":"partial_tok"},"b":{"unknown":1}}}`), wideInfo, wideLayout)
 	require.False(t, ok)
-	assertFastColTokensCleared(t, dec.fast.updCols)
-	assertFastColTokensCleared(t, dec.fast.preCols)
-	assertFastColTokensCleared(t, dec.fast.delCols)
 }
 
 func TestOpenLayoutMismatchAcrossUnrecordedDDL(t *testing.T) {

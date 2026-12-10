@@ -16,7 +16,6 @@ package canal
 import (
 	"bytes"
 	"encoding/json"
-	"maps"
 
 	"github.com/pingcap/log"
 	commonType "github.com/pingcap/ticdc/pkg/common"
@@ -30,12 +29,13 @@ import (
 type txnDecoder struct {
 	data []byte
 
-	config          *common.Config
-	msg             canalJSONMessageInterface
-	tableInfo       *commonType.TableInfo
-	tableMySQLTypes map[string]string
-	tablePKNames    map[string]struct{}
-	cache           *common.TableInfoProvider
+	config    *common.Config
+	msg       canalJSONMessageInterface
+	tableInfo *commonType.TableInfo
+	layout    *canalLayout
+	fast      canalFastDecoder
+	fastReady bool
+	cache     *common.TableInfoProvider
 }
 
 // NewTxnDecoder return a new CanalJSONTxnEventDecoder.
@@ -59,26 +59,19 @@ func (d *txnDecoder) AddKeyValue(_, value []byte) {
 	}
 	d.data = value
 	d.tableInfo = nil
-	d.tableMySQLTypes = nil
-	d.tablePKNames = nil
+	d.layout = nil
+	d.fastReady = false
+	d.msg = nil
 }
 
 // HasNext return true if there is any event can be returned.
 func (d *txnDecoder) HasNext() (common.MessageType, bool) {
+	d.fastReady = false
+	d.msg = nil
 	if d.data == nil {
 		return common.MessageTypeUnknown, false
 	}
-	var (
-		msg         canalJSONMessageInterface = &JSONMessage{}
-		encodedData []byte
-	)
-
-	if d.config.EnableTiDBExtension {
-		msg = &canalJSONMessageWithTiDBExtension{
-			JSONMessage: &JSONMessage{},
-			Extensions:  &tidbExtension{},
-		}
-	}
+	var encodedData []byte
 
 	idx := bytes.IndexAny(d.data, d.config.Terminator)
 	if idx >= 0 {
@@ -93,6 +86,27 @@ func (d *txnDecoder) HasNext() (common.MessageType, bool) {
 		return common.MessageTypeUnknown, false
 	}
 
+	if d.tableInfo != nil && d.layout != nil {
+		consumed, ok := d.fast.parseMessage(encodedData, d.config.EnableTiDBExtension, func(schema, table string, _ uint64) (*commonType.TableInfo, *canalLayout) {
+			if d.tableInfo.GetSchemaName() == schema && d.tableInfo.GetTableName() == table {
+				return d.tableInfo, d.layout
+			}
+			return nil, nil
+		})
+		if ok && len(bytes.TrimLeft(encodedData[consumed:], " \t\r\n")) == 0 {
+			d.fastReady = true
+			return common.MessageTypeRow, true
+		}
+		d.fast.trimScratch()
+	}
+
+	var msg canalJSONMessageInterface = &JSONMessage{}
+	if d.config.EnableTiDBExtension {
+		msg = &canalJSONMessageWithTiDBExtension{
+			JSONMessage: &JSONMessage{},
+			Extensions:  &tidbExtension{},
+		}
+	}
 	if err := json.Unmarshal(encodedData, msg); err != nil {
 		log.Panic("canal-json decoder unmarshal data failed",
 			zap.Error(err), zap.ByteString("data", encodedData))
@@ -103,6 +117,10 @@ func (d *txnDecoder) HasNext() (common.MessageType, bool) {
 }
 
 func (d *txnDecoder) NextDMLEvent() *commonEvent.DMLEvent {
+	if d.fastReady {
+		d.fastReady = false
+		return d.fast.buildDMLEvent()
+	}
 	if d.msg == nil || d.msg.messageType() != common.MessageTypeRow {
 		messageType := common.MessageTypeUnknown
 		if d.msg != nil {
@@ -117,16 +135,12 @@ func (d *txnDecoder) NextDMLEvent() *commonEvent.DMLEvent {
 }
 
 func (d *txnDecoder) canalJSONMessage2RowChange(msg canalJSONMessageInterface) *commonEvent.DMLEvent {
-	mysqlTypes := msg.getMySQLType()
-	pkNames := msg.pkNameSet()
-	if d.tableInfo == nil ||
+	if d.tableInfo == nil || d.layout == nil ||
 		d.tableInfo.GetSchemaName() != *msg.getSchema() ||
 		d.tableInfo.GetTableName() != *msg.getTable() ||
-		!maps.Equal(d.tableMySQLTypes, mysqlTypes) ||
-		!maps.Equal(d.tablePKNames, pkNames) {
+		!d.layout.matches(msg) {
 		d.tableInfo = newTableInfo(d.cache, msg)
-		d.tableMySQLTypes = mysqlTypes
-		d.tablePKNames = pkNames
+		d.layout = buildCanalLayout(d.tableInfo, msg.getMySQLType(), msg.getPKNames())
 	}
 	tableInfo := d.tableInfo
 	result := new(commonEvent.DMLEvent)

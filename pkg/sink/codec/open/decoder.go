@@ -125,7 +125,7 @@ func (b *decoder) HasNext() (common.MessageType, bool) {
 	keyLen := binary.BigEndian.Uint64(b.keyBytes[:8])
 	key := b.keyBytes[8 : keyLen+8]
 	b.nextKeyBuf = messageKey{}
-	decodeMessageKey(key, &b.nextKeyBuf, &b.nextKeyPtn, &b.fast.lastSchema, &b.fast.lastTable)
+	b.fast.decodeMessageKey(key, &b.nextKeyBuf, &b.nextKeyPtn)
 	b.nextKey = &b.nextKeyBuf
 	b.keyBytes = b.keyBytes[keyLen+8:]
 

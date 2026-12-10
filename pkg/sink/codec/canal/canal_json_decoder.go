@@ -19,7 +19,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
-	"maps"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -43,44 +42,13 @@ import (
 	"golang.org/x/text/encoding/charmap"
 )
 
-type bufferedJSONDecoder struct {
-	buf     *bytes.Buffer
-	decoder *json.Decoder
-}
-
-func newBufferedJSONDecoder() *bufferedJSONDecoder {
-	buf := new(bytes.Buffer)
-	decoder := json.NewDecoder(buf)
-	return &bufferedJSONDecoder{
-		buf:     buf,
-		decoder: decoder,
-	}
-}
-
-// Write writes data to the buffer.
-func (b *bufferedJSONDecoder) Write(data []byte) (n int, err error) {
-	return b.buf.Write(data)
-}
-
-// Decode decodes the buffer into the original message.
-func (b *bufferedJSONDecoder) Decode(v interface{}) error {
-	return b.decoder.Decode(v)
-}
-
-// Len returns the length of the buffer.
-func (b *bufferedJSONDecoder) Len() int {
-	return b.buf.Len()
-}
-
-// Bytes returns the buffer content.
-func (b *bufferedJSONDecoder) Bytes() []byte {
-	return b.buf.Bytes()
-}
-
 // decoder decodes the byte into the original message.
 type decoder struct {
-	msg     canalJSONMessageInterface
-	decoder *bufferedJSONDecoder
+	msg       canalJSONMessageInterface
+	buf       []byte
+	pending   []byte
+	fast      canalFastDecoder
+	fastReady bool
 
 	config *common.Config
 
@@ -110,7 +78,6 @@ func NewDecoder(
 
 	return &decoder{
 		config:       codecConfig,
-		decoder:      newBufferedJSONDecoder(),
 		storage:      storage,
 		upstreamTiDB: db,
 		cache:        common.NewTableInfoProvider(),
@@ -126,15 +93,70 @@ func (d *decoder) AddKeyValue(_, value []byte) {
 			zap.Any("value", util.RedactAny(value)),
 			zap.Error(err))
 	}
-	if _, err = d.decoder.Write(value); err != nil {
-		log.Panic("add value to the decoder failed", zap.Any("value", util.RedactAny(value)), zap.Error(err))
+	d.fastReady = false
+	if len(d.buf) == 0 {
+		if cap(d.pending) > common.MaxFastDecodeScratchBytes {
+			d.pending = nil
+		} else {
+			d.pending = d.pending[:0]
+		}
+		d.buf = value
+		return
 	}
+	if len(d.buf)+len(value) <= cap(d.pending) {
+		n := copy(d.pending[:cap(d.pending)], d.buf)
+		d.pending = append(d.pending[:n], value...)
+	} else {
+		buf := make([]byte, 0, len(d.buf)+len(value))
+		buf = append(buf, d.buf...)
+		buf = append(buf, value...)
+		d.pending = buf
+	}
+	d.buf = d.pending
 }
 
 // HasNext implements the Decoder interface
 func (d *decoder) HasNext() (common.MessageType, bool) {
-	if d.decoder.Len() == 0 {
+	d.fastReady = false
+	d.msg = nil
+
+	d.buf = bytes.TrimLeft(d.buf, " \t\r\n")
+	if len(d.buf) == 0 {
+		d.buf = nil
+		if cap(d.pending) > common.MaxFastDecodeScratchBytes {
+			d.pending = nil
+		} else {
+			d.pending = d.pending[:0]
+		}
 		return common.MessageTypeUnknown, false
+	}
+
+	consumed, ok := d.fast.parseMessage(d.buf, d.config.EnableTiDBExtension, func(schema, table string, commitTs uint64) (*commonType.TableInfo, *canalLayout) {
+		if d.cache == nil {
+			return nil, nil
+		}
+		_, tableInfo, meta := d.cache.ReadAtWithMeta(schema, table, commitTs)
+		layout, _ := meta.(*canalLayout)
+		return tableInfo, layout
+	})
+	if ok {
+		d.buf = d.buf[consumed:]
+		d.fastReady = true
+		return common.MessageTypeRow, true
+	}
+
+	var rawObj []byte
+	if consumed > 0 {
+		rawObj = d.buf[:consumed]
+	} else {
+		var err error
+		rawObj, consumed, err = d.fast.jr.ReadFirstRawValue(d.buf)
+		d.fast.jr.Clear()
+		if err != nil {
+			log.Panic("canal-json decode failed",
+				zap.ByteString("data", d.buf),
+				zap.Error(err))
+		}
 	}
 
 	var msg canalJSONMessageInterface = &JSONMessage{}
@@ -144,12 +166,12 @@ func (d *decoder) HasNext() (common.MessageType, bool) {
 			Extensions:  &tidbExtension{},
 		}
 	}
-
-	if err := d.decoder.Decode(msg); err != nil {
+	if err := json.Unmarshal(rawObj, msg); err != nil {
 		log.Panic("canal-json decode failed",
-			zap.ByteString("data", d.decoder.Bytes()),
+			zap.ByteString("data", d.buf),
 			zap.Error(err))
 	}
+	d.buf = d.buf[consumed:]
 	d.msg = msg
 	return d.msg.messageType(), true
 }
@@ -289,6 +311,10 @@ func (d *decoder) assembleHandleKeyOnlyDMLEvent(
 // NextDMLEvent implements the Decoder interface
 // `HasNext` should be called before this.
 func (d *decoder) NextDMLEvent() *commonEvent.DMLEvent {
+	if d.fastReady {
+		d.fastReady = false
+		return d.fast.buildDMLEvent()
+	}
 	if d.msg == nil || d.msg.messageType() != common.MessageTypeRow {
 		messageType := common.MessageTypeUnknown
 		if d.msg != nil {
@@ -538,47 +564,6 @@ func (d *decoder) ShareTableInfo(cache *common.TableInfoProvider) {
 	d.cache = cache
 }
 
-type canalLayout struct {
-	mysqlTypes map[string]string
-	pkNames    []string
-}
-
-func (l *canalLayout) matches(msg canalJSONMessageInterface) bool {
-	if !samePKNames(l.pkNames, msg.getPKNames()) {
-		return false
-	}
-	types := msg.getMySQLType()
-	if msg.eventType() != canal.EventType_DELETE && len(types) != len(l.mysqlTypes) {
-		return false
-	}
-	for col, typ := range types {
-		if cached, ok := l.mysqlTypes[col]; !ok || cached != typ {
-			return false
-		}
-	}
-	return true
-}
-
-func samePKNames(lhs, rhs []string) bool {
-	if len(lhs) != len(rhs) {
-		return false
-	}
-	if slices.Equal(lhs, rhs) {
-		return true
-	}
-	for _, name := range rhs {
-		if !slices.Contains(lhs, name) {
-			return false
-		}
-	}
-	for _, name := range lhs {
-		if !slices.Contains(rhs, name) {
-			return false
-		}
-	}
-	return true
-}
-
 func (d *decoder) queryTableInfo(
 	msg canalJSONMessageInterface, cacheable bool,
 ) *commonType.TableInfo {
@@ -609,10 +594,7 @@ func (d *decoder) queryTableInfo(
 			}
 			writeVersion = commitTs
 		}
-		layout := &canalLayout{
-			mysqlTypes: maps.Clone(msg.getMySQLType()),
-			pkNames:    slices.Clone(msg.getPKNames()),
-		}
+		layout := buildCanalLayout(tableInfo, msg.getMySQLType(), msg.getPKNames())
 		d.cache.WriteWithMeta(schemaName, tableName, writeVersion, tableInfo, layout)
 	}
 	return tableInfo

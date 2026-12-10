@@ -15,11 +15,9 @@
 package open
 
 import (
-	"bytes"
 	"encoding/base64"
-	json "encoding/json/v2"
+	"io"
 	"strconv"
-	"unsafe"
 
 	commonType "github.com/pingcap/ticdc/pkg/common"
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
@@ -40,18 +38,15 @@ const (
 )
 
 type fastCol struct {
-	// raw holds unquoted content bytes for valString (without quotes) or number token bytes.
-	raw []byte
-	// rawToken holds the original JSON string token including surrounding quotes for unmarshal fallback.
-	rawToken []byte
+	// off and length locate the unquoted value bytes inside fastRowDecoder.arena.
+	off    uint32
+	length uint32
 	// flag carries encoded TiCDC column flags (unsigned, binary, etc.).
 	flag uint64
 	// colType stores the MySQL field type code from the payload.
 	colType byte
 	// kind classifies the parsed JSON scalar token.
 	kind fastValKind
-	// hasEscape reports whether the string token contains backslash escape sequences.
-	hasEscape bool
 }
 
 type rowGroupMask uint8
@@ -62,22 +57,27 @@ const (
 	rowGroupDel
 )
 
-const maxFastDecodeScratchBytes = 64 << 10
-
-var (
-	rowTypesInsert = [1]commonType.RowType{commonType.RowTypeInsert}
-	rowTypesDelete = [1]commonType.RowType{commonType.RowTypeDelete}
-	rowTypesUpdate = [2]commonType.RowType{commonType.RowTypeUpdate, commonType.RowTypeUpdate}
+const (
+	keyFieldTs uint8 = 1 << iota
+	keyFieldScm
+	keyFieldTbl
+	keyFieldRid
+	keyFieldPtn
+	keyFieldType
+	keyFieldOhk
+	keyFieldCcl
 )
 
 type fastRowDecoder struct {
+	jr common.FastJSONReader
+
 	// epoch increments per decoded row so per-column stamp arrays avoid full slice clears.
 	epoch uint32
-	// updCols holds parsed current/updated column tokens for the active row.
+	// updCols holds parsed current/updated column descriptors for the active row.
 	updCols []fastCol
-	// preCols holds parsed previous column tokens for UPDATE rows.
+	// preCols holds parsed previous column descriptors for UPDATE rows.
 	preCols []fastCol
-	// delCols holds parsed deleted column tokens for DELETE rows.
+	// delCols holds parsed deleted column descriptors for DELETE rows.
 	delCols []fastCol
 	// updStamp records epoch when the corresponding updCols slot is populated.
 	updStamp []uint32
@@ -86,280 +86,165 @@ type fastRowDecoder struct {
 	// delStamp records epoch when the corresponding delCols slot is populated.
 	delStamp []uint32
 
+	// arena stores decoded column bytes contiguously so fastCol remains pointer-free.
+	arena []byte
+	// keyScratch reuses unescaped key/field name buffers across rows.
+	keyScratch []byte
+	// decodeBuf is a reusable scratch buffer for base64 BLOB decoding and binary string unquoting.
+	decodeBuf []byte
+
 	// lastSchema caches the last schema name string to avoid repeated short-string copies across keys.
 	lastSchema string
 	// lastTable caches the last table name string to avoid repeated short-string copies across keys.
 	lastTable string
-	// decodeBuf is a reusable scratch buffer for base64 BLOB decoding.
-	decodeBuf []byte
 }
 
-func unsafeBytesToString(b []byte) string {
-	return unsafe.String(unsafe.SliceData(b), len(b))
-}
-
-func skipWS(b []byte, i int) int {
-	for i < len(b) {
-		switch b[i] {
-		case ' ', '\t', '\r', '\n':
-			i++
-		default:
-			return i
-		}
+func (f *fastRowDecoder) trimScratch() {
+	f.jr.Clear()
+	if cap(f.arena) > common.MaxFastDecodeScratchBytes {
+		f.arena = nil
+	} else {
+		f.arena = f.arena[:0]
 	}
-	return i
-}
-
-// parseJSONString returns content bytes (without quotes), raw token bytes (with quotes),
-// whether any backslash escape exists, next offset after closing quote, and ok.
-func parseJSONString(b []byte, i int) (content, token []byte, hasEscape bool, next int, ok bool) {
-	if i >= len(b) || b[i] != '"' {
-		return nil, nil, false, 0, false
+	if cap(f.keyScratch) > common.MaxFastDecodeScratchBytes {
+		f.keyScratch = nil
 	}
-	start := i
-	i++
-	for i < len(b) {
-		c := b[i]
-		if c == '"' {
-			return b[start+1 : i], b[start : i+1], hasEscape, i + 1, true
-		}
-		if c == '\\' {
-			hasEscape = true
-			i += 2
-			continue
-		}
-		if c < 0x20 {
-			return nil, nil, false, 0, false
-		}
-		i++
-	}
-	return nil, nil, false, 0, false
-}
-
-func parseJSONNumber(b []byte, i int) (num []byte, next int, ok bool) {
-	start := i
-	if i < len(b) && b[i] == '-' {
-		i++
-	}
-	if i >= len(b) {
-		return nil, 0, false
-	}
-	switch {
-	case b[i] == '0':
-		i++
-		if i < len(b) && b[i] >= '0' && b[i] <= '9' {
-			return nil, 0, false
-		}
-	case b[i] >= '1' && b[i] <= '9':
-		i++
-		for i < len(b) && b[i] >= '0' && b[i] <= '9' {
-			i++
-		}
-	default:
-		return nil, 0, false
-	}
-	if i < len(b) && b[i] == '.' {
-		i++
-		if i >= len(b) || b[i] < '0' || b[i] > '9' {
-			return nil, 0, false
-		}
-		for i < len(b) && b[i] >= '0' && b[i] <= '9' {
-			i++
-		}
-	}
-	if i < len(b) && (b[i] == 'e' || b[i] == 'E') {
-		i++
-		if i < len(b) && (b[i] == '+' || b[i] == '-') {
-			i++
-		}
-		if i >= len(b) || b[i] < '0' || b[i] > '9' {
-			return nil, 0, false
-		}
-		for i < len(b) && b[i] >= '0' && b[i] <= '9' {
-			i++
-		}
-	}
-	return b[start:i], i, true
-}
-
-func parseUint64Bytes(b []byte) (uint64, bool) {
-	v, err := strconv.ParseUint(unsafeBytesToString(b), 10, 64)
-	return v, err == nil
-}
-
-func parseInt64Bytes(b []byte) (int64, bool) {
-	v, err := strconv.ParseInt(unsafeBytesToString(b), 10, 64)
-	return v, err == nil
-}
-
-func consumeJSONBool(b []byte, i int) (val bool, next int, ok bool) {
-	switch {
-	case bytes.HasPrefix(b[i:], []byte("true")):
-		return true, i + 4, true
-	case bytes.HasPrefix(b[i:], []byte("false")):
-		return false, i + 5, true
-	default:
-		return false, 0, false
+	if cap(f.decodeBuf) > common.MaxFastDecodeScratchBytes {
+		f.decodeBuf = nil
 	}
 }
 
-func consumeJSONNull(b []byte, i int) (int, bool) {
-	if bytes.HasPrefix(b[i:], []byte("null")) {
-		return i + 4, true
-	}
-	return 0, false
-}
-
-func parseKeyInt(b []byte, i int) (int64, int, bool) {
-	num, next, ok := parseJSONNumber(b, i)
-	if !ok {
-		return 0, 0, false
-	}
-	v, iOK := parseInt64Bytes(num)
-	return v, next, iOK
-}
-
-func parseKeyString(b []byte, i int) ([]byte, int, bool) {
-	s, _, esc, next, ok := parseJSONString(b, i)
-	if !ok || esc {
-		return nil, 0, false
-	}
-	return s, next, true
-}
-
-func assignCachedString(raw []byte, cached *string) string {
-	if string(raw) == *cached {
-		return *cached
-	}
-	s := string(raw)
-	*cached = s
-	return s
-}
-
-// decodeMessageKey decodes a JSON open-protocol key into dst without reflection
-// for the standard unescaped key shape emitted by Open Protocol encoders, falling
-// back to encoding/json on escaped strings or unexpected payloads.
-func decodeMessageKey(data []byte, dst *messageKey, ptnBuf *int64, lastSchema, lastTable *string) {
-	if !tryDecodeMessageKey(data, dst, ptnBuf, lastSchema, lastTable) {
+// decodeMessageKey decodes a JSON open-protocol key into dst without reflection,
+// falling back to encoding/json on unexpected payloads.
+func (f *fastRowDecoder) decodeMessageKey(data []byte, dst *messageKey, ptnBuf *int64) {
+	if !f.tryDecodeMessageKey(data, dst, ptnBuf) {
 		*dst = messageKey{}
 		dst.Decode(data)
 	}
 }
 
-func tryDecodeMessageKey(b []byte, dst *messageKey, ptnBuf *int64, lastSchema, lastTable *string) bool {
-	i := skipWS(b, 0)
-	if i >= len(b) || b[i] != '{' {
+func (f *fastRowDecoder) tryDecodeMessageKey(b []byte, dst *messageKey, ptnBuf *int64) bool {
+	f.jr.Reset(b)
+	defer f.jr.Clear()
+	if !f.jr.ExpectKind('{') {
 		return false
 	}
-	i = skipWS(b, i+1)
-	if i < len(b) && b[i] == '}' {
-		i = skipWS(b, i+1)
-		return i == len(b)
-	}
 
+	dec := f.jr.Decoder()
+	var seen uint8
 	for {
-		field, fNext, ok := parseKeyString(b, i)
+		kind := dec.PeekKind()
+		if kind == '}' {
+			if _, err := dec.ReadToken(); err != nil {
+				return false
+			}
+			_, err := dec.ReadToken()
+			return err == io.EOF
+		}
+		if kind != '"' {
+			return false
+		}
+		field, ok := f.jr.ReadStringBytes(&f.keyScratch)
 		if !ok {
 			return false
 		}
-		i = skipWS(b, fNext)
-		if i >= len(b) || b[i] != ':' {
-			return false
-		}
-		i = skipWS(b, i+1)
 
-		switch string(field) {
+		switch common.UnsafeBytesToString(field) {
 		case "ts":
-			num, nNext, nOK := parseJSONNumber(b, i)
-			if !nOK {
+			if seen&keyFieldTs != 0 {
 				return false
 			}
-			v, uOK := parseUint64Bytes(num)
-			if !uOK {
+			seen |= keyFieldTs
+			v, ok := f.jr.ReadUint64()
+			if !ok {
 				return false
 			}
 			dst.Ts = v
-			i = nNext
 		case "scm":
-			s, sNext, sOK := parseKeyString(b, i)
-			if !sOK {
+			if seen&keyFieldScm != 0 {
 				return false
 			}
-			dst.Schema = assignCachedString(s, lastSchema)
-			i = sNext
+			seen |= keyFieldScm
+			s, ok := f.jr.ReadStringBytes(&f.keyScratch)
+			if !ok {
+				return false
+			}
+			dst.Schema = common.AssignCachedString(s, &f.lastSchema)
 		case "tbl":
-			s, sNext, sOK := parseKeyString(b, i)
-			if !sOK {
+			if seen&keyFieldTbl != 0 {
 				return false
 			}
-			dst.Table = assignCachedString(s, lastTable)
-			i = sNext
+			seen |= keyFieldTbl
+			s, ok := f.jr.ReadStringBytes(&f.keyScratch)
+			if !ok {
+				return false
+			}
+			dst.Table = common.AssignCachedString(s, &f.lastTable)
 		case "rid":
-			num, nNext, nOK := parseJSONNumber(b, i)
-			if !nOK {
+			if seen&keyFieldRid != 0 {
 				return false
 			}
-			v, iOK := parseInt64Bytes(num)
-			if !iOK {
+			seen |= keyFieldRid
+			v, ok := f.jr.ReadInt64()
+			if !ok {
 				return false
 			}
 			dst.RowID = v
-			i = nNext
 		case "ptn":
-			if nextNull, nullOK := consumeJSONNull(b, i); nullOK {
+			if seen&keyFieldPtn != 0 {
+				return false
+			}
+			seen |= keyFieldPtn
+			if dec.PeekKind() == 'n' {
+				if _, err := dec.ReadToken(); err != nil {
+					return false
+				}
 				dst.Partition = nil
-				i = nextNull
 				break
 			}
-			num, nNext, nOK := parseJSONNumber(b, i)
-			if !nOK {
+			v, ok := f.jr.ReadInt64()
+			if !ok {
 				return false
 			}
-			v, iOK := parseInt64Bytes(num)
-			if !iOK {
-				return false
+			if ptnBuf != nil {
+				*ptnBuf = v
+				dst.Partition = ptnBuf
+			} else {
+				dst.Partition = new(v)
 			}
-			*ptnBuf = v
-			dst.Partition = ptnBuf
-			i = nNext
 		case "t":
-			v, nNext, iOK := parseKeyInt(b, i)
-			if !iOK {
+			if seen&keyFieldType != 0 {
+				return false
+			}
+			seen |= keyFieldType
+			v, ok := f.jr.ReadInt64()
+			if !ok {
 				return false
 			}
 			dst.Type = common.MessageType(v)
-			i = nNext
 		case "ohk":
-			v, bNext, bOK := consumeJSONBool(b, i)
-			if !bOK {
+			if seen&keyFieldOhk != 0 {
+				return false
+			}
+			seen |= keyFieldOhk
+			v, ok := f.jr.ReadBool()
+			if !ok {
 				return false
 			}
 			dst.OnlyHandleKey = v
-			i = bNext
 		case "ccl":
-			s, sNext, sOK := parseKeyString(b, i)
-			if !sOK {
+			if seen&keyFieldCcl != 0 {
+				return false
+			}
+			seen |= keyFieldCcl
+			s, ok := f.jr.ReadStringBytes(&f.keyScratch)
+			if !ok {
 				return false
 			}
 			dst.ClaimCheckLocation = string(s)
-			i = sNext
 		default:
 			return false
 		}
-
-		i = skipWS(b, i)
-		if i >= len(b) {
-			return false
-		}
-		if b[i] == ',' {
-			i = skipWS(b, i+1)
-			continue
-		}
-		if b[i] == '}' {
-			i = skipWS(b, i+1)
-			return i == len(b)
-		}
-		return false
 	}
 }
 
@@ -465,33 +350,37 @@ func (f *fastRowDecoder) parseRowEnvelope(
 	columns []*timodel.ColumnInfo,
 	layout *openLayout,
 	epoch uint32,
-) (seen, has rowGroupMask, ok bool) {
-	i := skipWS(data, 0)
-	if i >= len(data) || data[i] != '{' {
-		return 0, 0, false
-	}
-	i = skipWS(data, i+1)
-	if i < len(data) && data[i] == '}' {
-		return 0, 0, false
+) (has rowGroupMask, ok bool) {
+	f.jr.Reset(data)
+	if !f.jr.ExpectKind('{') {
+		return 0, false
 	}
 
+	dec := f.jr.Decoder()
+	var seen rowGroupMask
 	for {
-		outerKey, _, esc, next, kOK := parseJSONString(data, i)
-		if !kOK || esc {
-			return seen, 0, false
+		kind := dec.PeekKind()
+		if kind == '}' {
+			if _, err := dec.ReadToken(); err != nil {
+				return 0, false
+			}
+			_, err := dec.ReadToken()
+			return has, err == io.EOF && seen != 0
 		}
-		i = skipWS(data, next)
-		if i >= len(data) || data[i] != ':' {
-			return seen, 0, false
+		if kind != '"' {
+			return 0, false
 		}
-		i = skipWS(data, i+1)
+		outerKey, ok := f.jr.ReadStringBytes(&f.keyScratch)
+		if !ok {
+			return 0, false
+		}
 
 		var (
 			dstCols  []fastCol
 			dstStamp []uint32
 			bit      rowGroupMask
 		)
-		switch string(outerKey) {
+		switch common.UnsafeBytesToString(outerKey) {
 		case "u":
 			dstCols, dstStamp, bit = f.updCols, f.updStamp, rowGroupUpd
 		case "p":
@@ -499,45 +388,29 @@ func (f *fastRowDecoder) parseRowEnvelope(
 		case "d":
 			dstCols, dstStamp, bit = f.delCols, f.delStamp, rowGroupDel
 		default:
-			return seen, 0, false
+			return 0, false
 		}
 		if seen&bit != 0 {
-			return seen, 0, false
+			return 0, false
 		}
 		seen |= bit
 
-		nextNull, nullOK := consumeJSONNull(data, i)
-		if nullOK {
-			i = nextNull
-		}
-		if !nullOK {
-			var count int
-			var parsed bool
-			i, count, parsed = parseColMap(data, i, columns, layout, dstCols, dstStamp, epoch)
-			if !parsed {
-				return seen, 0, false
+		if dec.PeekKind() == 'n' {
+			if _, err := dec.ReadToken(); err != nil {
+				return 0, false
 			}
-			if count > 0 {
-				if bit == rowGroupUpd && count != len(columns) {
-					return seen, 0, false
-				}
-				has |= bit
-			}
-		}
-
-		i = skipWS(data, i)
-		if i >= len(data) {
-			return seen, 0, false
-		}
-		if data[i] == ',' {
-			i = skipWS(data, i+1)
 			continue
 		}
-		if data[i] == '}' {
-			i = skipWS(data, i+1)
-			return seen, has, i == len(data)
+		count, parsed := f.parseColMap(columns, layout, dstCols, dstStamp, epoch)
+		if !parsed {
+			return 0, false
 		}
-		return seen, 0, false
+		if count > 0 {
+			if bit == rowGroupUpd && count != len(columns) {
+				return 0, false
+			}
+			has |= bit
+		}
 	}
 }
 
@@ -571,19 +444,10 @@ func (f *fastRowDecoder) decodeDMLEvent(
 		return nil, false
 	}
 	epoch := f.ensureCols(len(columns))
+	f.arena = f.arena[:0]
+	defer f.trimScratch()
 
-	seen, has, parsed := f.parseRowEnvelope(data, columns, layout, epoch)
-	defer func() {
-		if seen&rowGroupUpd != 0 {
-			clear(f.updCols)
-		}
-		if seen&rowGroupPre != 0 {
-			clear(f.preCols)
-		}
-		if seen&rowGroupDel != 0 {
-			clear(f.delCols)
-		}
-	}()
+	has, parsed := f.parseRowEnvelope(data, columns, layout, epoch)
 	if !parsed || has&(rowGroupDel|rowGroupUpd) == 0 {
 		return nil, false
 	}
@@ -613,20 +477,20 @@ func (f *fastRowDecoder) decodeDMLEvent(
 			release()
 			return nil, false
 		}
-		rowTypes = rowTypesDelete[:1:1]
+		rowTypes = common.RowTypesDelete[:1:1]
 	case has&rowGroupPre != 0:
 		// Append old row first (inheriting unchanged columns from updCols), then new row.
 		if !f.appendUpdatePreRow(chk, columns, epoch) || !appendRow(f.updCols, f.updStamp) {
 			release()
 			return nil, false
 		}
-		rowTypes = rowTypesUpdate[:2:2]
+		rowTypes = common.RowTypesUpdate[:2:2]
 	default:
 		if !appendRow(f.updCols, f.updStamp) {
 			release()
 			return nil, false
 		}
-		rowTypes = rowTypesInsert[:1:1]
+		rowTypes = common.RowTypesInsert[:1:1]
 	}
 
 	dml := &commonEvent.DMLEvent{
@@ -642,180 +506,143 @@ func (f *fastRowDecoder) decodeDMLEvent(
 	return dml, true
 }
 
-func parseColMap(
-	b []byte,
-	i int,
+func (f *fastRowDecoder) parseColMap(
 	columns []*timodel.ColumnInfo,
 	layout *openLayout,
 	dstCols []fastCol,
 	dstStamp []uint32,
 	epoch uint32,
-) (int, int, bool) {
-	if i >= len(b) || b[i] != '{' {
-		return 0, 0, false
+) (int, bool) {
+	if !f.jr.ExpectKind('{') {
+		return 0, false
 	}
-	i = skipWS(b, i+1)
-	if i < len(b) && b[i] == '}' {
-		return i + 1, 0, true
-	}
-
+	dec := f.jr.Decoder()
 	hintIdx := 0
 	count := 0
 	for {
-		colName, _, esc, next, ok := parseJSONString(b, i)
-		if !ok || esc {
-			return 0, 0, false
+		kind := dec.PeekKind()
+		if kind == '}' {
+			if _, err := dec.ReadToken(); err != nil {
+				return 0, false
+			}
+			return count, true
 		}
+		if kind != '"' {
+			return 0, false
+		}
+		colName, ok := f.jr.ReadStringBytes(&f.keyScratch)
+		if !ok {
+			return 0, false
+		}
+
 		idx := -1
-		if hintIdx < len(columns) && string(colName) == columns[hintIdx].Name.O {
+		if hintIdx < len(columns) && common.UnsafeBytesToString(colName) == columns[hintIdx].Name.O {
 			idx = hintIdx
 			hintIdx++
 		}
 		if idx < 0 {
 			var found bool
-			idx, found = layout.colMap[string(colName)]
+			idx, found = layout.colMap[common.UnsafeBytesToString(colName)]
 			if !found {
-				return 0, 0, false
+				return 0, false
 			}
 			hintIdx = idx + 1
 		}
-		i = skipWS(b, next)
-		if i >= len(b) || b[i] != ':' {
-			return 0, 0, false
-		}
-		i = skipWS(b, i+1)
 
 		var fc fastCol
-		i, ok = parseColObject(b, i, &fc)
-		if !ok {
-			return 0, 0, false
+		if !f.parseColObject(&fc) {
+			return 0, false
 		}
 		expected := layout.cols[idx]
 		if fc.colType != expected.colType || normalizeOpenFlag(fc.flag) != expected.flag || dstStamp[idx] == epoch {
-			return 0, 0, false
+			return 0, false
 		}
 		dstCols[idx] = fc
 		dstStamp[idx] = epoch
 		count++
-
-		i = skipWS(b, i)
-		if i >= len(b) {
-			return 0, 0, false
-		}
-		if b[i] == ',' {
-			i = skipWS(b, i+1)
-			continue
-		}
-		if b[i] == '}' {
-			return i + 1, count, true
-		}
-		return 0, 0, false
 	}
 }
 
-func parseColObject(b []byte, i int, fc *fastCol) (int, bool) {
-	if i >= len(b) || b[i] != '{' {
-		return 0, false
+func (f *fastRowDecoder) parseColObject(fc *fastCol) bool {
+	if !f.jr.ExpectKind('{') {
+		return false
 	}
-	i = skipWS(b, i+1)
-	if i < len(b) && b[i] == '}' {
-		return i + 1, true
-	}
-
+	dec := f.jr.Decoder()
+	var seenFields uint8
 	for {
-		var fieldByte byte
-		fastField := i+3 < len(b) && b[i] == '"' && b[i+2] == '"' && b[i+3] == ':'
-		if fastField {
-			fieldByte = b[i+1]
-			i = skipWS(b, i+4)
+		kind := dec.PeekKind()
+		if kind == '}' {
+			_, err := dec.ReadToken()
+			return err == nil
 		}
-		if !fastField {
-			field, _, esc, next, ok := parseJSONString(b, i)
-			if !ok || esc || len(field) != 1 {
-				return 0, false
-			}
-			i = skipWS(b, next)
-			if i >= len(b) || b[i] != ':' {
-				return 0, false
-			}
-			fieldByte = field[0]
-			i = skipWS(b, i+1)
+		if kind != '"' {
+			return false
+		}
+		field, ok := f.jr.ReadStringBytes(&f.keyScratch)
+		if !ok || len(field) != 1 {
+			return false
 		}
 
-		switch fieldByte {
+		switch field[0] {
 		case 't':
-			num, nNext, nOK := parseJSONNumber(b, i)
-			if !nOK {
-				return 0, false
+			if seenFields&1 != 0 {
+				return false
 			}
-			v, uOK := parseUint64Bytes(num)
-			if !uOK || v > 0xff {
-				return 0, false
+			seenFields |= 1
+			v, ok := f.jr.ReadUint64()
+			if !ok || v > 0xff {
+				return false
 			}
 			fc.colType = byte(v)
-			i = nNext
 		case 'f':
-			num, nNext, nOK := parseJSONNumber(b, i)
-			if !nOK {
-				return 0, false
+			if seenFields&2 != 0 {
+				return false
 			}
-			v, uOK := parseUint64Bytes(num)
-			if !uOK {
-				return 0, false
+			seenFields |= 2
+			v, ok := f.jr.ReadUint64()
+			if !ok {
+				return false
 			}
 			fc.flag = v
-			i = nNext
 		case 'h':
-			if nextNull, nullOK := consumeJSONNull(b, i); nullOK {
-				i = nextNull
-				break
+			if seenFields&4 != 0 {
+				return false
 			}
-			_, bNext, bOK := consumeJSONBool(b, i)
-			if !bOK {
-				return 0, false
+			seenFields |= 4
+			raw, err := dec.ReadValue()
+			if err != nil || len(raw) == 0 || (raw[0] != 'n' && raw[0] != 't' && raw[0] != 'f') {
+				return false
 			}
-			i = bNext
 		case 'v':
-			if nextNull, nullOK := consumeJSONNull(b, i); nullOK {
-				fc.kind = valNull
-				i = nextNull
-				break
+			if seenFields&8 != 0 {
+				return false
 			}
-			if i < len(b) && b[i] == '"' {
-				content, rawTok, sEsc, sNext, sOK := parseJSONString(b, i)
+			seenFields |= 8
+			raw, err := dec.ReadValue()
+			if err != nil || len(raw) == 0 {
+				return false
+			}
+			switch raw[0] {
+			case 'n':
+				fc.kind = valNull
+			case '"':
+				var sOK bool
+				f.arena, fc.off, fc.length, sOK = common.AppendUnquotedJSONString(f.arena, raw)
 				if !sOK {
-					return 0, false
+					return false
 				}
 				fc.kind = valString
-				fc.hasEscape = sEsc
-				fc.raw = content
-				fc.rawToken = rawTok
-				i = sNext
-				break
+			case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+				fc.off = uint32(len(f.arena))
+				f.arena = append(f.arena, raw...)
+				fc.length = uint32(len(raw))
+				fc.kind = valNumber
+			default:
+				return false
 			}
-			num, nNext, nOK := parseJSONNumber(b, i)
-			if !nOK {
-				return 0, false
-			}
-			fc.kind = valNumber
-			fc.raw = num
-			i = nNext
 		default:
-			return 0, false
+			return false
 		}
-
-		i = skipWS(b, i)
-		if i >= len(b) {
-			return 0, false
-		}
-		if b[i] == ',' {
-			i = skipWS(b, i+1)
-			continue
-		}
-		if b[i] == '}' {
-			return i + 1, true
-		}
-		return 0, false
 	}
 }
 
@@ -828,194 +655,58 @@ func (f *fastRowDecoder) appendFastCol(idx int, fc *fastCol, ft types.FieldType,
 		return false
 	}
 
+	raw := f.arena[fc.off : fc.off+fc.length]
 	switch fc.colType {
 	case mysql.TypeString, mysql.TypeVarString, mysql.TypeVarchar:
 		if fc.kind != valString {
 			return false
 		}
-		if !fc.hasEscape && !isBinary(fc.flag) {
-			chk.AppendBytes(idx, fc.raw)
+		if !isBinary(fc.flag) {
+			chk.AppendBytes(idx, raw)
 			return true
 		}
-		if !fc.hasEscape {
-			unquoted, err := strconv.Unquote(unsafeBytesToString(fc.rawToken))
-			if err != nil {
-				return false
-			}
-			chk.AppendString(idx, unquoted)
-			return true
+		quoted := append(f.decodeBuf[:0], '"')
+		quoted = append(quoted, raw...)
+		quoted = append(quoted, '"')
+		if cap(quoted) <= common.MaxFastDecodeScratchBytes {
+			f.decodeBuf = quoted[:0]
 		}
-		var s string
-		if err := json.Unmarshal(fc.rawToken, &s); err != nil {
-			return false
-		}
-		if isBinary(fc.flag) {
-			unquoted, err := strconv.Unquote(`"` + s + `"`)
-			if err != nil {
-				return false
-			}
-			chk.AppendString(idx, unquoted)
-			return true
-		}
-		chk.AppendString(idx, s)
-		return true
-
-	case mysql.TypeTinyBlob, mysql.TypeMediumBlob, mysql.TypeLongBlob, mysql.TypeBlob:
-		if fc.kind != valString || fc.hasEscape {
-			return false
-		}
-		decoded, err := base64.StdEncoding.AppendDecode(f.decodeBuf[:0], fc.raw)
+		unquoted, err := strconv.Unquote(common.UnsafeBytesToString(quoted))
 		if err != nil {
 			return false
 		}
-		if cap(decoded) <= maxFastDecodeScratchBytes {
+		chk.AppendString(idx, unquoted)
+		return true
+
+	case mysql.TypeTinyBlob, mysql.TypeMediumBlob, mysql.TypeLongBlob, mysql.TypeBlob:
+		if fc.kind != valString {
+			return false
+		}
+		decoded, err := base64.StdEncoding.AppendDecode(f.decodeBuf[:0], raw)
+		if err != nil {
+			return false
+		}
+		if cap(decoded) <= common.MaxFastDecodeScratchBytes {
 			f.decodeBuf = decoded[:0]
 		}
 		chk.AppendBytes(idx, decoded)
 		return true
 
-	case mysql.TypeFloat, mysql.TypeDouble:
-		if fc.kind != valNumber {
-			return false
-		}
-		v, err := strconv.ParseFloat(unsafeBytesToString(fc.raw), 64)
-		if err != nil {
-			return false
-		}
-		if fc.colType == mysql.TypeFloat {
-			chk.AppendFloat32(idx, float32(v))
-			return true
-		}
-		chk.AppendFloat64(idx, v)
-		return true
-
 	case mysql.TypeTiny, mysql.TypeShort, mysql.TypeLong, mysql.TypeLonglong, mysql.TypeInt24:
+		if fc.kind != valNumber || isUnsigned(fc.flag) != mysql.HasUnsignedFlag(ft.GetFlag()) {
+			return false
+		}
+	case mysql.TypeFloat, mysql.TypeDouble, mysql.TypeYear, mysql.TypeBit, mysql.TypeEnum, mysql.TypeSet:
 		if fc.kind != valNumber {
 			return false
 		}
-		if isUnsigned(fc.flag) != mysql.HasUnsignedFlag(ft.GetFlag()) {
-			return false
-		}
-		if isUnsigned(fc.flag) {
-			v, ok := parseUint64Bytes(fc.raw)
-			if !ok {
-				return false
-			}
-			chk.AppendUint64(idx, v)
-			return true
-		}
-		v, ok := parseInt64Bytes(fc.raw)
-		if !ok {
-			return false
-		}
-		chk.AppendInt64(idx, v)
-		return true
-
-	case mysql.TypeYear:
-		if fc.kind != valNumber {
-			return false
-		}
-		v, ok := parseInt64Bytes(fc.raw)
-		if !ok {
-			return false
-		}
-		chk.AppendInt64(idx, v)
-		return true
-
-	case mysql.TypeDate, mysql.TypeDatetime, mysql.TypeTimestamp:
-		if fc.kind != valString || fc.hasEscape {
-			return false
-		}
-		t, err := tiTypes.ParseTime(tiTypes.DefaultStmtNoWarningContext, unsafeBytesToString(fc.raw), ft.GetType(), tiTypes.MaxFsp)
-		if err != nil {
-			return false
-		}
-		chk.AppendTime(idx, t)
-		return true
-
-	case mysql.TypeDuration:
-		if fc.kind != valString || fc.hasEscape {
-			return false
-		}
-		d, _, err := tiTypes.ParseDuration(tiTypes.DefaultStmtNoWarningContext, unsafeBytesToString(fc.raw), tiTypes.MaxFsp)
-		if err != nil {
-			return false
-		}
-		chk.AppendDuration(idx, d)
-		return true
-
-	case mysql.TypeBit:
-		if fc.kind != valNumber {
-			return false
-		}
-		v, ok := parseUint64Bytes(fc.raw)
-		if !ok {
-			return false
-		}
-		chk.AppendBytes(idx, tiTypes.NewBinaryLiteralFromUint(v, -1))
-		return true
-
-	case mysql.TypeEnum, mysql.TypeSet:
-		if fc.kind != valNumber {
-			return false
-		}
-		v, ok := parseUint64Bytes(fc.raw)
-		if !ok {
-			return false
-		}
-		if fc.colType == mysql.TypeEnum {
-			chk.AppendEnum(idx, tiTypes.Enum{Value: v})
-			return true
-		}
-		chk.AppendSet(idx, tiTypes.Set{Value: v})
-		return true
-
-	case mysql.TypeJSON:
+	case mysql.TypeDate, mysql.TypeDatetime, mysql.TypeTimestamp, mysql.TypeDuration,
+		mysql.TypeJSON, mysql.TypeNewDecimal, mysql.TypeTiDBVectorFloat32:
 		if fc.kind != valString {
 			return false
 		}
-		if !fc.hasEscape {
-			bj, err := tiTypes.ParseBinaryJSONFromString(unsafeBytesToString(fc.raw))
-			if err != nil {
-				return false
-			}
-			chk.AppendJSON(idx, bj)
-			return true
-		}
-		var s string
-		if err := json.Unmarshal(fc.rawToken, &s); err != nil {
-			return false
-		}
-		bj, err := tiTypes.ParseBinaryJSONFromString(s)
-		if err != nil {
-			return false
-		}
-		chk.AppendJSON(idx, bj)
-		return true
-
-	case mysql.TypeNewDecimal:
-		if fc.kind != valString || fc.hasEscape {
-			return false
-		}
-		var dec tiTypes.MyDecimal
-		if err := dec.FromString(fc.raw); err != nil {
-			return false
-		}
-		chk.AppendMyDecimal(idx, &dec)
-		return true
-
-	case mysql.TypeTiDBVectorFloat32:
-		if fc.kind != valString || fc.hasEscape {
-			return false
-		}
-		vec, err := tiTypes.ParseVectorFloat32(unsafeBytesToString(fc.raw))
-		if err != nil {
-			return false
-		}
-		chk.AppendVectorFloat32(idx, vec)
-		return true
-
 	default:
 		return false
 	}
+	return common.AppendFastScalar(chk, idx, ft, raw, tiTypes.MaxFsp, -1)
 }
