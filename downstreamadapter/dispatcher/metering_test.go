@@ -69,9 +69,9 @@ func TestDispatcherTrafficMeteringModeBoundary(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var counter atomic.Uint64
 			sharedInfo := newTestSharedInfo(false, false, nil)
-			dmlMeter, err := metering.NewDMLMeter(common.MysqlSinkType, nil, func(n uint64) { counter.Add(n) })
+			meter, err := metering.NewMeter(common.MysqlSinkType, nil, func(n uint64) { counter.Add(n) })
 			require.NoError(t, err)
-			sharedInfo.SetTrafficMetering(dmlMeter)
+			sharedInfo.SetTrafficMetering(meter)
 
 			testSink := newDispatcherTestSink(t, common.MysqlSinkType)
 			d := &BasicDispatcher{

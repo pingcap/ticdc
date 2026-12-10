@@ -15,18 +15,9 @@
 package metering
 
 import (
-	"context"
-	"io"
-	"net/http"
-	"net/http/httptest"
-	"sync"
 	"testing"
-	"testing/synctest"
-	"time"
 
-	meteringconfig "github.com/pingcap/metering_sdk/config"
 	"github.com/pingcap/ticdc/pkg/common"
-	"github.com/pingcap/ticdc/pkg/config"
 	"github.com/stretchr/testify/require"
 )
 
@@ -76,117 +67,6 @@ func TestAccumulatorObserveEpochBumpAndDeletion(t *testing.T) {
 	acc.commit(records)
 
 	records, total = acc.snapshot()
-	require.Empty(t, records)
-	require.Zero(t, total)
-}
-
-func TestWithShutdownGrace(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		parent, cancelParent := context.WithCancel(t.Context())
-		uploadCtx, cleanup := withShutdownGrace(parent, 10*time.Second)
-
-		cancelParent()
-		synctest.Wait()
-		require.NoError(t, uploadCtx.Err())
-
-		time.Sleep(9 * time.Second)
-		synctest.Wait()
-		require.NoError(t, uploadCtx.Err())
-
-		time.Sleep(time.Second)
-		synctest.Wait()
-		require.ErrorIs(t, uploadCtx.Err(), context.Canceled)
-		cleanup()
-
-		parent2, cancelParent2 := context.WithCancel(t.Context())
-		defer cancelParent2()
-		uploadCtx2, cleanup2 := withShutdownGrace(parent2, 10*time.Second)
-		require.NoError(t, uploadCtx2.Err())
-		cleanup2()
-		require.ErrorIs(t, uploadCtx2.Err(), context.Canceled)
-	})
-}
-
-func TestReporterHandleTickShutdownGraceNoDoubleUpload(t *testing.T) {
-	original := config.GetGlobalServerConfig()
-	t.Cleanup(func() { config.StoreGlobalServerConfig(original) })
-
-	putStarted := make(chan struct{})
-	releasePut := make(chan struct{})
-	var mu sync.Mutex
-	var putPaths []string
-	persisted := false
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.Method {
-		case http.MethodHead:
-			mu.Lock()
-			ok := persisted
-			mu.Unlock()
-			if ok {
-				w.WriteHeader(http.StatusOK)
-				return
-			}
-			w.WriteHeader(http.StatusNotFound)
-		case http.MethodPut:
-			_, _ = io.ReadAll(r.Body)
-			close(putStarted)
-			<-releasePut
-			mu.Lock()
-			persisted = true
-			putPaths = append(putPaths, r.URL.Path)
-			mu.Unlock()
-			w.WriteHeader(http.StatusOK)
-		default:
-			w.WriteHeader(http.StatusBadRequest)
-		}
-	}))
-	defer server.Close()
-
-	cfg := original.Clone()
-	cfg.ClusterID = "cluster-1"
-	cfg.Metering = meteringconfig.NewMeteringConfig().
-		WithS3("us-east-1", "bucket").
-		WithEndpoint(server.URL).
-		WithAWSConfig(&meteringconfig.MeteringAWSConfig{AccessKey: "test", SecretAccessKey: "test", S3ForcePathStyle: true})
-	config.StoreGlobalServerConfig(cfg)
-
-	reporter, err := New()
-	require.NoError(t, err)
-	t.Cleanup(reporter.Close)
-
-	cf := common.NewChangeFeedIDWithName("cf-grace", common.DefaultKeyspaceName)
-	reporter.Observe(cf, 0, 0)
-	reporter.Observe(cf, 1, 250)
-
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-
-	type result struct {
-		done bool
-		err  error
-	}
-	resCh := make(chan result, 1)
-	go func() {
-		done, runErr := reporter.handleTick(ctx, time.Now())
-		resCh <- result{done: done, err: runErr}
-	}()
-
-	select {
-	case <-putStarted:
-	case res := <-resCh:
-		t.Fatalf("handleTick exited before upload started: done=%v err=%v", res.done, res.err)
-	}
-	cancel()
-	close(releasePut)
-
-	res := <-resCh
-	require.True(t, res.done)
-	require.NoError(t, res.err)
-
-	mu.Lock()
-	require.Len(t, putPaths, 1)
-	mu.Unlock()
-	records, total := reporter.accumulator.snapshot()
 	require.Empty(t, records)
 	require.Zero(t, total)
 }

@@ -759,7 +759,6 @@ func TestDMLEventPostCallbacks(t *testing.T) {
 	t.Run("post flush order and fallback", verifyDMLEventPostFlushRunsFlushBeforePostEnqueueFallback)
 	t.Run("post enqueue concurrent with post flush", verifyDMLEventPostEnqueueConcurrentWithPostFlush)
 	t.Run("detach callbacks", verifyDMLEventDetachPostCallbacks)
-	t.Run("post flush metering hook", verifyDMLEventPostFlushMetering)
 }
 
 func verifyDMLEventPostFlushTriggersPostEnqueueOnce(t *testing.T) {
@@ -848,40 +847,4 @@ func verifyDMLEventDetachPostCallbacks(t *testing.T) {
 	event.PostFlush()
 
 	require.Equal(t, []string{"flush", "enqueue"}, order)
-}
-
-func verifyDMLEventPostFlushMetering(t *testing.T) {
-	t.Parallel()
-
-	event := &DMLEvent{}
-	var flushed uint64
-	event.SetPostFlushMetering(128, func(n uint64) {
-		flushed += n
-	})
-	event.PostFlush()
-	require.Equal(t, uint64(128), flushed)
-
-	_, postFlush := event.DetachPostCallbacks()
-	require.Zero(t, event.meteringBytes)
-	require.Nil(t, event.onMeteringFlush)
-	postFlush()
-	require.Equal(t, uint64(256), flushed)
-
-	event.SetPostFlushMetering(64, func(n uint64) {
-		flushed += n
-	})
-	event.ClearPostFlushFunc()
-	event.PostFlush()
-	require.Equal(t, uint64(256), flushed)
-
-	// Filtering transfers metering callback ownership to the filtered event without double-counting.
-	source := &DMLEvent{}
-	source.SetPostFlushMetering(48, func(n uint64) {
-		flushed += n
-	})
-	filtered := newFilteredDMLEvent(source, nil, nil, nil, nil, 0)
-	source.PostFlush()
-	require.Equal(t, uint64(256), flushed)
-	filtered.PostFlush()
-	require.Equal(t, uint64(304), flushed)
 }

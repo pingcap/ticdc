@@ -38,8 +38,6 @@ import (
 const (
 	RecordVersion1 = "1"
 	BytesUnit      = "Bytes"
-
-	reportCategory = "ticdc"
 )
 
 type Record struct {
@@ -115,7 +113,7 @@ func (u *Uploader) Upload(ctx context.Context, timestamp int64, records []Record
 	return u.write(ctx, &meteringCommon.MeteringData{
 		SelfID:    u.selfID,
 		Timestamp: timestamp,
-		Category:  reportCategory,
+		Category:  "ticdc",
 		Data:      items,
 	})
 }

@@ -438,9 +438,7 @@ type DMLEvent struct {
 	// checkpoint related logic.
 	PostTxnFlushed []func() `json:"-"`
 	// postEnqueueCalled ensures PostTxnEnqueued callbacks are triggered at most once.
-	postEnqueueCalled atomic.Bool  `json:"-"`
-	meteringBytes     uint64       `json:"-"`
-	onMeteringFlush   func(uint64) `json:"-"`
+	postEnqueueCalled atomic.Bool `json:"-"`
 
 	// eventSize is the size of the event in bytes. It is set when it's unmarshaled.
 	eventSize int64 `json:"-"`
@@ -690,9 +688,6 @@ func (t *DMLEvent) PostFlush() {
 	for _, f := range t.PostTxnFlushed {
 		f()
 	}
-	if t.onMeteringFlush != nil {
-		t.onMeteringFlush(t.meteringBytes)
-	}
 	// Keep this fallback to preserve flush-then-wake semantics for sinks without
 	// an explicit enqueue stage; CAS in PostEnqueue guarantees double-calls are no-op.
 	t.PostEnqueue()
@@ -718,12 +713,8 @@ func (t *DMLEvent) PostEnqueue() {
 func (t *DMLEvent) DetachPostCallbacks() (postEnqueue func(), postFlush func()) {
 	postTxnEnqueued := append([]func(){}, t.PostTxnEnqueued...)
 	postTxnFlushed := append([]func(){}, t.PostTxnFlushed...)
-	meteringBytes := t.meteringBytes
-	onMeteringFlush := t.onMeteringFlush
 	t.PostTxnEnqueued = nil
 	t.PostTxnFlushed = nil
-	t.meteringBytes = 0
-	t.onMeteringFlush = nil
 
 	var postEnqueueCalled atomic.Bool
 	postEnqueueCalled.Store(t.postEnqueueCalled.Load())
@@ -738,9 +729,6 @@ func (t *DMLEvent) DetachPostCallbacks() (postEnqueue func(), postFlush func()) 
 	postFlush = func() {
 		for _, f := range postTxnFlushed {
 			f()
-		}
-		if onMeteringFlush != nil {
-			onMeteringFlush(meteringBytes)
 		}
 		postEnqueue()
 	}
@@ -763,13 +751,6 @@ func (t *DMLEvent) PushFrontFlushFunc(f func()) {
 // ClearPostFlushFunc removes all registered flush callbacks.
 func (t *DMLEvent) ClearPostFlushFunc() {
 	t.PostTxnFlushed = t.PostTxnFlushed[:0]
-	t.meteringBytes = 0
-	t.onMeteringFlush = nil
-}
-
-func (t *DMLEvent) SetPostFlushMetering(bytes uint64, fn func(uint64)) {
-	t.meteringBytes = bytes
-	t.onMeteringFlush = fn
 }
 
 // AddPostFlushFunc registers a callback that runs at flush stage.

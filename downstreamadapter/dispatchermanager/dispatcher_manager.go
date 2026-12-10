@@ -346,7 +346,7 @@ func NewDispatcherManager(
 		return nil, err
 	}
 
-	dmlMeter, err := metering.NewDMLMeter(sinkType, manager.config, manager.metering.Add)
+	meter, err := metering.NewMeter(sinkType, manager.config, manager.metering.Add)
 	if err != nil {
 		return nil, err
 	}
@@ -371,7 +371,7 @@ func NewDispatcherManager(
 		blockStatusBufferSize,
 		make(chan error, 1),
 	)
-	sharedInfo.SetTrafficMetering(dmlMeter)
+	sharedInfo.SetTrafficMetering(meter)
 	manager.writePathMu.Lock()
 	if manager.writePathClosed.Load() {
 		manager.writePathMu.Unlock()

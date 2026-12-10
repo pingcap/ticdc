@@ -20,7 +20,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/node"
 )
 
-type dmState struct {
+type dmTraffic struct {
 	dmEpoch   uint64
 	lastTotal uint64
 }
@@ -28,35 +28,35 @@ type dmState struct {
 type Collector struct {
 	mu         sync.Mutex
 	totalBytes uint64
-	lastByNode map[node.ID]dmState
+	memo       map[node.ID]dmTraffic
 }
 
 func (c *Collector) Observe(from node.ID, dmEpoch, totalBytes uint64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.lastByNode == nil {
-		c.lastByNode = make(map[node.ID]dmState)
+	if c.memo == nil {
+		c.memo = make(map[node.ID]dmTraffic)
 	}
-	state, ok := c.lastByNode[from]
+	item, ok := c.memo[from]
 	if !ok {
 		// Defensively anchor unbootstrapped reports to avoid double-counting history.
-		c.lastByNode[from] = dmState{
+		c.memo[from] = dmTraffic{
 			dmEpoch:   dmEpoch,
 			lastTotal: totalBytes,
 		}
 		return
 	}
 	switch {
-	case dmEpoch > state.dmEpoch:
+	case dmEpoch > item.dmEpoch:
 		c.totalBytes += totalBytes
-		c.lastByNode[from] = dmState{
+		c.memo[from] = dmTraffic{
 			dmEpoch:   dmEpoch,
 			lastTotal: totalBytes,
 		}
-	case dmEpoch == state.dmEpoch && totalBytes > state.lastTotal:
-		c.totalBytes += totalBytes - state.lastTotal
-		state.lastTotal = totalBytes
-		c.lastByNode[from] = state
+	case dmEpoch == item.dmEpoch && totalBytes > item.lastTotal:
+		c.totalBytes += totalBytes - item.lastTotal
+		item.lastTotal = totalBytes
+		c.memo[from] = item
 	}
 }
 
@@ -69,5 +69,5 @@ func (c *Collector) TotalBytes() uint64 {
 func (c *Collector) RemoveNode(id node.ID) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	delete(c.lastByNode, id)
+	delete(c.memo, id)
 }

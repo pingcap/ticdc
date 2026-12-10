@@ -397,13 +397,9 @@ func newFilteredDMLEvent(
 	newEvent.ReplicatingTs = source.ReplicatingTs
 	newEvent.PostTxnEnqueued = source.PostTxnEnqueued
 	newEvent.PostTxnFlushed = source.PostTxnFlushed
-	newEvent.meteringBytes = source.meteringBytes
-	newEvent.onMeteringFlush = source.onMeteringFlush
 	newEvent.postEnqueueCalled.Store(source.postEnqueueCalled.Load())
 	source.PostTxnEnqueued = nil
 	source.PostTxnFlushed = nil
-	source.meteringBytes = 0
-	source.onMeteringFlush = nil
 
 	newEvent.SetRows(rows)
 	newEvent.RowTypes = rowTypes

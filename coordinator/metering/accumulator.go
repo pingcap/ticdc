@@ -24,23 +24,30 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 )
 
-type maintainerState struct {
+type changefeedTraffic struct {
 	maintainerEpoch uint64
 	lastTotal       uint64
+	pendingBytes    uint64
+	pendingGauge    prometheus.Gauge
+	removed         bool
+}
+
+func (item *changefeedTraffic) addPending(cfID common.ChangeFeedID, delta uint64) {
+	item.pendingBytes += delta
+	if item.pendingGauge == nil {
+		item.pendingGauge = pendingBytesGauge.WithLabelValues(cfID.Keyspace(), cfID.Name())
+	}
+	item.pendingGauge.Set(float64(item.pendingBytes))
 }
 
 type accumulator struct {
-	mu               sync.Mutex
-	lastByChangefeed map[common.ChangeFeedID]maintainerState
-	pending          map[common.ChangeFeedID]uint64
-	pendingGauges    map[common.ChangeFeedID]prometheus.Gauge
+	mu   sync.Mutex
+	memo map[common.ChangeFeedID]*changefeedTraffic
 }
 
 func newAccumulator() *accumulator {
 	return &accumulator{
-		lastByChangefeed: make(map[common.ChangeFeedID]maintainerState),
-		pending:          make(map[common.ChangeFeedID]uint64),
-		pendingGauges:    make(map[common.ChangeFeedID]prometheus.Gauge),
+		memo: make(map[common.ChangeFeedID]*changefeedTraffic),
 	}
 }
 
@@ -48,83 +55,88 @@ func (m *accumulator) observe(cfID common.ChangeFeedID, maintainerEpoch, totalBy
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	state, ok := m.lastByChangefeed[cfID]
+	item, ok := m.memo[cfID]
 	if !ok {
 		// Defensively anchor unbootstrapped statuses to avoid double-counting history.
-		m.lastByChangefeed[cfID] = maintainerState{
+		m.memo[cfID] = &changefeedTraffic{
 			maintainerEpoch: maintainerEpoch,
 			lastTotal:       totalBytes,
 		}
 		return
 	}
+	if item.removed {
+		item.maintainerEpoch = maintainerEpoch
+		item.lastTotal = totalBytes
+		item.removed = false
+		return
+	}
 	switch {
-	case maintainerEpoch > state.maintainerEpoch:
+	case maintainerEpoch > item.maintainerEpoch:
 		if totalBytes > 0 {
-			m.pending[cfID] += totalBytes
-			m.pendingGaugeFor(cfID).Set(float64(m.pending[cfID]))
+			item.addPending(cfID, totalBytes)
 		}
-		m.lastByChangefeed[cfID] = maintainerState{
-			maintainerEpoch: maintainerEpoch,
-			lastTotal:       totalBytes,
-		}
-	case maintainerEpoch == state.maintainerEpoch && totalBytes > state.lastTotal:
-		m.pending[cfID] += totalBytes - state.lastTotal
-		state.lastTotal = totalBytes
-		m.lastByChangefeed[cfID] = state
-		m.pendingGaugeFor(cfID).Set(float64(m.pending[cfID]))
+		item.maintainerEpoch = maintainerEpoch
+		item.lastTotal = totalBytes
+	case maintainerEpoch == item.maintainerEpoch && totalBytes > item.lastTotal:
+		item.addPending(cfID, totalBytes-item.lastTotal)
+		item.lastTotal = totalBytes
 	}
 }
 
 func (m *accumulator) forget(cfID common.ChangeFeedID) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	delete(m.lastByChangefeed, cfID)
-	if m.pending[cfID] == 0 {
-		m.deletePendingGauge(cfID)
-	}
-}
 
-func (m *accumulator) pendingGaugeFor(cfID common.ChangeFeedID) prometheus.Gauge {
-	if g, ok := m.pendingGauges[cfID]; ok {
-		return g
-	}
-	g := pendingBytesGauge.WithLabelValues(cfID.Keyspace(), cfID.Name())
-	m.pendingGauges[cfID] = g
-	return g
-}
-
-func (m *accumulator) deletePendingGauge(cfID common.ChangeFeedID) {
-	if _, ok := m.pendingGauges[cfID]; !ok {
+	item, ok := m.memo[cfID]
+	if !ok {
 		return
 	}
-	delete(m.pendingGauges, cfID)
-	pendingBytesGauge.DeleteLabelValues(cfID.Keyspace(), cfID.Name())
+	if item.pendingBytes == 0 {
+		m.deleteEntry(cfID, item)
+		return
+	}
+	item.removed = true
+}
+
+func (m *accumulator) deleteEntry(cfID common.ChangeFeedID, item *changefeedTraffic) {
+	if item.pendingGauge != nil {
+		pendingBytesGauge.DeleteLabelValues(cfID.Keyspace(), cfID.Name())
+	}
+	delete(m.memo, cfID)
 }
 
 func (m *accumulator) deleteAllMetrics() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	for cfID := range m.pendingGauges {
-		pendingBytesGauge.DeleteLabelValues(cfID.Keyspace(), cfID.Name())
+
+	for changefeed, item := range m.memo {
+		if item.pendingGauge != nil {
+			pendingBytesGauge.DeleteLabelValues(changefeed.Keyspace(), changefeed.Name())
+			item.pendingGauge = nil
+		}
 	}
-	clear(m.pendingGauges)
 }
 
 func (m *accumulator) snapshot() ([]metering.Record, uint64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if len(m.pending) == 0 {
-		return nil, 0
-	}
-	records := make([]metering.Record, 0, len(m.pending))
-	var total uint64
-	for cfID, bytes := range m.pending {
-		total += bytes
+	var (
+		records []metering.Record
+		total   uint64
+	)
+	for changefeed, item := range m.memo {
+		if item.pendingBytes == 0 {
+			continue
+		}
+		total += item.pendingBytes
 		records = append(records, metering.Record{
-			ChangefeedID:   cfID,
-			EffectiveBytes: bytes,
+			ChangefeedID:   changefeed,
+			EffectiveBytes: item.pendingBytes,
 		})
+	}
+	if len(records) == 0 {
+		return nil, 0
 	}
 	slices.SortFunc(records, func(a, b metering.Record) int {
 		if c := cmp.Compare(a.ChangefeedID.Keyspace(), b.ChangefeedID.Keyspace()); c != 0 {
@@ -140,18 +152,22 @@ func (m *accumulator) commit(records []metering.Record) {
 	defer m.mu.Unlock()
 
 	for _, r := range records {
-		cur := m.pending[r.ChangefeedID]
-		if cur <= r.EffectiveBytes {
-			delete(m.pending, r.ChangefeedID)
-			if _, tracked := m.lastByChangefeed[r.ChangefeedID]; tracked {
-				m.pendingGaugeFor(r.ChangefeedID).Set(0)
-			} else {
-				m.deletePendingGauge(r.ChangefeedID)
+		item, ok := m.memo[r.ChangefeedID]
+		if !ok {
+			continue
+		}
+		if item.pendingBytes <= r.EffectiveBytes {
+			item.pendingBytes = 0
+			if item.removed {
+				m.deleteEntry(r.ChangefeedID, item)
+			} else if item.pendingGauge != nil {
+				item.pendingGauge.Set(0)
 			}
 			continue
 		}
-		remainingForKey := cur - r.EffectiveBytes
-		m.pending[r.ChangefeedID] = remainingForKey
-		m.pendingGaugeFor(r.ChangefeedID).Set(float64(remainingForKey))
+		item.pendingBytes -= r.EffectiveBytes
+		if item.pendingGauge != nil {
+			item.pendingGauge.Set(float64(item.pendingBytes))
+		}
 	}
 }

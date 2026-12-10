@@ -28,11 +28,6 @@ import (
 	"go.uber.org/zap"
 )
 
-const (
-	reportInterval       = time.Minute
-	shutdownFlushTimeout = 10 * time.Second
-)
-
 type Reporter struct {
 	uploader    *metering.Uploader
 	accumulator *accumulator
@@ -71,7 +66,7 @@ func (r *Reporter) Forget(cfID common.ChangeFeedID) {
 // ErrFileExists defers the batch to the next minute slot; any other error after exhausting
 // per-upload retries is returned so the coordinator resigns without running a shutdown flush.
 func (r *Reporter) Run(ctx context.Context) error {
-	ticker := time.NewTicker(reportInterval)
+	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
 
 	for {
@@ -80,44 +75,18 @@ func (r *Reporter) Run(ctx context.Context) error {
 			r.flushOnShutdown()
 			return nil
 		case tickTime := <-ticker.C:
-			if done, err := r.handleTick(ctx, tickTime); done || err != nil {
+			err := r.reportAt(ctx, tickTime)
+			if errors.Is(err, context.Canceled) {
+				r.flushOnShutdown()
+				return nil
+			}
+			if err != nil && !errors.Is(err, writer.ErrFileExists) {
+				log.Error("upload traffic metering delta failed",
+					zap.Int64("timestamp", tickTime.Truncate(time.Minute).Unix()),
+					zap.Error(err))
 				return err
 			}
 		}
-	}
-}
-
-func (r *Reporter) handleTick(ctx context.Context, tickTime time.Time) (bool, error) {
-	uploadCtx, cleanup := withShutdownGrace(ctx, shutdownFlushTimeout)
-	err := r.reportAt(uploadCtx, tickTime)
-	cleanup()
-
-	if ctx.Err() != nil {
-		if err == nil || errors.Is(err, writer.ErrFileExists) {
-			r.flushOnShutdown()
-		}
-		return true, nil
-	}
-	if err != nil && !errors.Is(err, writer.ErrFileExists) {
-		return true, err
-	}
-	return false, nil
-}
-
-func withShutdownGrace(parent context.Context, grace time.Duration) (context.Context, func()) {
-	ctx, cancel := context.WithCancel(context.WithoutCancel(parent))
-	stop := context.AfterFunc(parent, func() {
-		timer := time.NewTimer(grace)
-		defer timer.Stop()
-		select {
-		case <-timer.C:
-			cancel()
-		case <-ctx.Done():
-		}
-	})
-	return ctx, func() {
-		stop()
-		cancel()
 	}
 }
 
@@ -132,19 +101,14 @@ func (r *Reporter) reportAt(ctx context.Context, reportTime time.Time) error {
 	err := r.uploader.Upload(ctx, ts, records)
 	uploadDuration.Observe(time.Since(start).Seconds())
 	if err != nil {
-		if errors.Is(err, writer.ErrFileExists) {
-			uploadErrorTotal.WithLabelValues(uploadErrorReasonConflict).Inc()
-			log.Warn("traffic metering object already exists, deferring upload to next minute",
-				zap.Int64("timestamp", ts),
-				zap.Int("recordCount", len(records)),
-				zap.Error(err))
+		if errors.Is(err, context.Canceled) {
 			return err
 		}
-		uploadErrorTotal.WithLabelValues(uploadErrorReasonFailure).Inc()
-		log.Error("upload traffic metering delta failed",
-			zap.Int64("timestamp", ts),
-			zap.Int("recordCount", len(records)),
-			zap.Error(err))
+		if errors.Is(err, writer.ErrFileExists) {
+			uploadErrorTotal.WithLabelValues("conflict").Inc()
+			return err
+		}
+		uploadErrorTotal.WithLabelValues("failure").Inc()
 		return err
 	}
 
@@ -154,16 +118,19 @@ func (r *Reporter) reportAt(ctx context.Context, reportTime time.Time) error {
 }
 
 func (r *Reporter) flushOnShutdown() {
-	flushTS := time.Now().Truncate(time.Minute)
-	ctx, cancel := context.WithTimeout(context.Background(), shutdownFlushTimeout)
+	// Start from the next whole-minute slot because the current minute is typically already
+	// occupied by the periodic upload (OverwriteExisting = false). On ErrFileExists from rapid
+	// failovers, advance by 1 minute per retry (up to 5 tries within the 10s shutdown budget).
+	flushTS := time.Now().Truncate(time.Minute).Add(time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	// Advance to subsequent whole-minute slots when rapid failovers or an earlier periodic upload
-	// already created the target object (writer.ErrFileExists). Up to 5 slot checks (millisecond
-	// HeadObject retries) run inside shutdownFlushTimeout (10s) to fit within the graceful shutdown budget.
 	err := retry.Do(ctx, func() error {
-		flushTS = flushTS.Add(time.Minute)
-		return r.reportAt(ctx, flushTS)
+		err := r.reportAt(ctx, flushTS)
+		if errors.Is(err, writer.ErrFileExists) {
+			flushTS = flushTS.Add(time.Minute)
+		}
+		return err
 	}, retry.WithMaxTries(5),
 		retry.WithIsRetryableErr(func(err error) bool {
 			return errors.Is(err, writer.ErrFileExists)

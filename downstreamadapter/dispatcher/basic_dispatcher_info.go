@@ -84,15 +84,15 @@ type SharedInfo struct {
 	// which includes the time of executing the DDL and waiting for the DDL to be resolved.
 	metricHandleDDLHis prometheus.Observer
 
-	trafficMetering *metering.DMLMeter
+	trafficMetering *metering.Meter
 }
 
-func (s *SharedInfo) SetTrafficMetering(meter *metering.DMLMeter) {
+func (s *SharedInfo) SetTrafficMetering(meter *metering.Meter) {
 	s.trafficMetering = meter
 }
 
 func (s *SharedInfo) AttachTrafficMetering(events []*commonEvent.DMLEvent) {
-	s.trafficMetering.AttachPostFlushCallbacks(events)
+	s.trafficMetering.AttachDMLPostFlush(events)
 }
 
 // NewSharedInfo creates a new SharedInfo with the given parameters

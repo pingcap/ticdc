@@ -19,11 +19,6 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 )
 
-const (
-	uploadErrorReasonConflict = "conflict"
-	uploadErrorReasonFailure  = "failure"
-)
-
 var (
 	uploadedBytesTotal = prometheus.NewCounter(
 		prometheus.CounterOpts{

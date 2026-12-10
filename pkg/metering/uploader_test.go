@@ -164,9 +164,11 @@ func TestUploaderUploadFailuresAndExists(t *testing.T) {
 			t.Parallel()
 			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 			defer cancel()
-			var mu sync.Mutex
-			var paths []string
-			var payloads [][]byte
+			var (
+				mu       sync.Mutex
+				paths    []string
+				payloads [][]byte
+			)
 			heads := 0
 			persistedOnPut := false
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
