@@ -21,8 +21,8 @@ import (
 	"runtime/debug"
 	"strings"
 	"time"
-	"uuid"
 
+	"github.com/google/uuid"
 	"github.com/pingcap/log"
 	"github.com/pingcap/ticdc/cmd/consumer/conductor"
 	"github.com/pingcap/ticdc/cmd/consumer/decode"
