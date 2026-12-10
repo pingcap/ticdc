@@ -873,4 +873,15 @@ func verifyDMLEventPostFlushMetering(t *testing.T) {
 	event.ClearPostFlushFunc()
 	event.PostFlush()
 	require.Equal(t, uint64(256), flushed)
+
+	// Filtering transfers metering callback ownership to the filtered event without double-counting.
+	source := &DMLEvent{}
+	source.SetPostFlushMetering(48, func(n uint64) {
+		flushed += n
+	})
+	filtered := newFilteredDMLEvent(source, nil, nil, nil, nil, 0)
+	source.PostFlush()
+	require.Equal(t, uint64(256), flushed)
+	filtered.PostFlush()
+	require.Equal(t, uint64(304), flushed)
 }

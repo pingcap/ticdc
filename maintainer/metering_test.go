@@ -95,6 +95,7 @@ func TestMaintainerBootstrapResponseAnchorsSurvivingDM(t *testing.T) {
 		changefeedID: cfID,
 		selfNode:     &node.Info{ID: "self"},
 		info:         &config.ChangeFeedInfo{Epoch: 2},
+		controller:   &Controller{},
 		bootstrapper: bootstrapper,
 	}
 
@@ -125,11 +126,45 @@ func TestMaintainerBootstrapResponseAnchorsSurvivingDM(t *testing.T) {
 	})
 	require.Zero(t, m.metering.TotalBytes())
 
-	// Only post-takeover increments on dm_epoch 2 are accumulated.
-	m.metering.Observe(nodeA, 2, 720)
+	// Normal and removing-state heartbeats route through onHeartbeatRequest:
+	// - anchored nodeA adds post-takeover increments (+220)
+	// - unbootstrapped nodeB defensively anchors on its first heartbeat (0), then adds (+80)
+	// - removing=true continues absorbing same/higher dmEpoch deltas (+90)
+	m.initialized.Store(true)
+	m.onHeartbeatRequest(&messaging.TargetMessage{
+		From: nodeA,
+		Message: []messaging.IOTypeT{&heartbeatpb.HeartBeatRequest{
+			DmEpoch:       2,
+			MeteringBytes: 720,
+		}},
+	})
 	require.Equal(t, uint64(220), m.metering.TotalBytes())
 
-	// Recreated DM on the same node with higher dm_epoch counts from 0.
-	m.metering.Observe(nodeA, 3, 90)
-	require.Equal(t, uint64(310), m.metering.TotalBytes())
+	m.onHeartbeatRequest(&messaging.TargetMessage{
+		From: nodeB,
+		Message: []messaging.IOTypeT{&heartbeatpb.HeartBeatRequest{
+			DmEpoch:       5,
+			MeteringBytes: 400,
+		}},
+	})
+	require.Equal(t, uint64(220), m.metering.TotalBytes())
+
+	m.onHeartbeatRequest(&messaging.TargetMessage{
+		From: nodeB,
+		Message: []messaging.IOTypeT{&heartbeatpb.HeartBeatRequest{
+			DmEpoch:       5,
+			MeteringBytes: 480,
+		}},
+	})
+	require.Equal(t, uint64(300), m.metering.TotalBytes())
+
+	m.removing.Store(true)
+	m.onHeartbeatRequest(&messaging.TargetMessage{
+		From: nodeA,
+		Message: []messaging.IOTypeT{&heartbeatpb.HeartBeatRequest{
+			DmEpoch:       3,
+			MeteringBytes: 90,
+		}},
+	})
+	require.Equal(t, uint64(390), m.metering.TotalBytes())
 }

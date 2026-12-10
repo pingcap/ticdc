@@ -22,6 +22,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/common"
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/config"
+	"github.com/pingcap/ticdc/pkg/integrity"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
@@ -106,19 +107,30 @@ func TestNewDMLMeterAndColumnSelector(t *testing.T) {
 	m.AttachPostFlushCallbacks([]*commonEvent.DMLEvent{ev})
 	ev.PostFlush()
 
-	// Enabled global metering applies column selectors for Kafka/Pulsar/CloudStorage only.
+	// Enabled global metering applies column selectors for Kafka, Pulsar, and CloudStorage,
+	// and invalidates its cached TableInfo plan when switching tables within a single batch.
 	enabledServerCfg := config.GetDefaultServerConfig().Clone()
 	enabledServerCfg.Metering = meteringconfig.NewMeteringConfig().WithLocalFS(t.TempDir())
 	config.StoreGlobalServerConfig(enabledServerCfg)
 
-	var kafkaBytes atomic.Uint64
-	kafkaMeter, err := NewDMLMeter(common.KafkaSinkType, cfCfg, func(n uint64) { kafkaBytes.Add(n) })
-	require.NoError(t, err)
-	require.NotNil(t, kafkaMeter)
-	kafkaEv := newTestDMLEvent(tableInfo)
-	kafkaMeter.AttachPostFlushCallbacks([]*commonEvent.DMLEvent{kafkaEv})
-	kafkaEv.PostFlush()
-	require.Equal(t, uint64(6), kafkaBytes.Load())
+	otherTableInfo := common.WrapTableInfo("test", &model.TableInfo{
+		ID:      101,
+		Name:    ast.NewCIStr("other"),
+		Columns: tableInfo.GetColumns(),
+		State:   model.StatePublic,
+	})
+	for _, sinkType := range []common.SinkType{common.KafkaSinkType, common.PulsarSinkType, common.CloudStorageSinkType} {
+		var mqBytes atomic.Uint64
+		mqMeter, err := NewDMLMeter(sinkType, cfCfg, func(n uint64) { mqBytes.Add(n) })
+		require.NoError(t, err)
+		require.NotNil(t, mqMeter)
+		ev1 := newTestDMLEvent(tableInfo)
+		ev2 := newTestDMLEvent(otherTableInfo)
+		mqMeter.AttachPostFlushCallbacks([]*commonEvent.DMLEvent{ev1, ev2})
+		ev1.PostFlush()
+		ev2.PostFlush()
+		require.Equal(t, uint64(15), mqBytes.Load())
+	}
 
 	var mysqlBytes atomic.Uint64
 	mysqlMeter, err := NewDMLMeter(common.MysqlSinkType, cfCfg, func(n uint64) { mysqlBytes.Add(n) })
@@ -221,4 +233,27 @@ func TestDMLMeterBatchOffsetAndZeroAlloc(t *testing.T) {
 	ev1.PostFlush()
 	ev2.PostFlush()
 	require.Equal(t, uint64(30), counter.Load())
+
+	// Truncated Checksum bounds measurement to the surviving logical rows,
+	// advancing by 2 chunk rows per RowTypeUpdate.
+	counter.Store(0)
+	truncInsert := &commonEvent.DMLEvent{
+		TableInfo: tableInfo,
+		Rows:      chk,
+		RowTypes:  []common.RowType{common.RowTypeInsert, common.RowTypeUpdate, common.RowTypeUpdate},
+		Checksum:  []*integrity.Checksum{{}},
+		Length:    2,
+	}
+	truncUpdate := &commonEvent.DMLEvent{
+		TableInfo:           tableInfo,
+		Rows:                chk,
+		RowTypes:            []common.RowType{common.RowTypeUpdate, common.RowTypeUpdate, common.RowTypeDelete},
+		Checksum:            []*integrity.Checksum{{}},
+		Length:              2,
+		PreviousTotalOffset: 1,
+	}
+	meter.AttachPostFlushCallbacks([]*commonEvent.DMLEvent{truncInsert, truncUpdate})
+	truncInsert.PostFlush()
+	truncUpdate.PostFlush()
+	require.Equal(t, uint64(9+15), counter.Load())
 }

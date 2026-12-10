@@ -87,6 +87,14 @@ func TestDispatcherManagerStopWritePathFlushesUnsentMetering(t *testing.T) {
 	dm2.stopWritePath(false)
 	dm2.heartbeatRequestQueue.Close()
 	require.Nil(t, dm2.heartbeatRequestQueue.Dequeue(t.Context()))
+
+	// Canceled shutdown (cancelFirst = true) must not enqueue a final heartbeat even with unsent bytes.
+	dm3 := createTestManager(t)
+	require.True(t, dm3.TryUpdateMaintainer(node.ID("maintainer-1"), 1))
+	dm3.metering.Add(75)
+	dm3.stopWritePath(true)
+	dm3.heartbeatRequestQueue.Close()
+	require.Nil(t, dm3.heartbeatRequestQueue.Dequeue(t.Context()))
 }
 
 func TestDispatcherManagerAttachMetering(t *testing.T) {
