@@ -138,11 +138,11 @@ function get_coordinator_addr() {
 function wait_changefeed_checkpoint() {
 	local cf_id=$1
 	local target_ts=$2
-	local pd_url="http://${UP_PD_HOST_1}:${UP_PD_PORT_1}"
 	local i=0
 	while [ "$i" -lt 60 ]; do
-		local cp
-		cp=$(cdc_cli_changefeed query -c "$cf_id" --pd="$pd_url" 2>/dev/null |
+		local server_addr cp
+		server_addr=$(get_coordinator_addr || echo "127.0.0.1:8300")
+		cp=$(cdc_cli_changefeed query -c "$cf_id" --server="http://$server_addr" 2>/dev/null |
 			grep -v "Command to ticdc" | jq -r '.checkpoint_tso // 0' || echo 0)
 		if [[ "$cp" =~ ^[0-9]+$ ]] && [ "$cp" -ge "$target_ts" ]; then
 			return 0
@@ -151,6 +151,21 @@ function wait_changefeed_checkpoint() {
 		sleep 1
 	done
 	echo "Timed out waiting for changefeed $cf_id checkpoint >= $target_ts" >&2
+	return 1
+}
+
+function wait_pending_bytes_zero() {
+	local addr=$1
+	local timeout_sec=${2:-10}
+	local i=0
+	while [ "$i" -lt "$timeout_sec" ]; do
+		if [ "$(scrape_metric_sum "$addr" "ticdc_metering_pending_bytes")" -eq 0 ]; then
+			return 0
+		fi
+		i=$((i + 1))
+		sleep 1
+	done
+	echo "Timed out waiting for pending bytes == 0 on $addr" >&2
 	return 1
 }
 
@@ -213,7 +228,7 @@ function inspect_metering_objects() {
 			return 1
 		fi
 		local dir_ts="${BASH_REMATCH[1]}"
-		local local_gz="$dl_dir/$(basename "$(dirname "$(dirname "$(dirname "$key")")")")_$(basename "$key")"
+		local local_gz="$dl_dir/${dir_ts}_$(basename "$key")"
 		local local_json="${local_gz%.gz}"
 		s3_get_file "$key" "$local_gz"
 		gunzip -c "$local_gz" >"$local_json"
@@ -400,11 +415,11 @@ function run() {
 		;;
 	esac
 
-	cdc_cli_changefeed create -c "cf-base" --start-ts="$start_ts" --sink-uri="$base_uri" --pd="$pd_url"
-	cdc_cli_changefeed create -c "cf-filtered" --start-ts="$start_ts" --sink-uri="$filtered_uri" --config="$CUR/conf/cf_filtered.toml" --pd="$pd_url"
-	cdc_cli_changefeed create -c "cf-blackhole" --start-ts="$start_ts" --sink-uri="blackhole://" --pd="$pd_url"
+	cdc_cli_changefeed create -c "cf-base" --start-ts="$start_ts" --sink-uri="$base_uri" --server="http://$coord1"
+	cdc_cli_changefeed create -c "cf-filtered" --start-ts="$start_ts" --sink-uri="$filtered_uri" --config="$CUR/conf/cf_filtered.toml" --server="http://$coord1"
+	cdc_cli_changefeed create -c "cf-blackhole" --start-ts="$start_ts" --sink-uri="blackhole://" --server="http://$coord1"
 	if [ "$SINK_TYPE" == "mysql" ]; then
-		cdc_cli_changefeed create -c "cf-redo" --start-ts="$start_ts" --sink-uri="$redo_uri" --config="$CUR/conf/cf_redo.toml" --pd="$pd_url"
+		cdc_cli_changefeed create -c "cf-redo" --start-ts="$start_ts" --sink-uri="$redo_uri" --config="$CUR/conf/cf_redo.toml" --server="http://$coord1"
 	fi
 
 	case "$SINK_TYPE" in
@@ -445,12 +460,12 @@ function run() {
 	summary1=$(wait_for_object_totals 3303 "$exp_filtered_s1" 3303 "$exp_redo_s1" 1 0 45)
 	stage1_count=$(echo "$summary1" | jq -r '.count')
 	stage1_max_ts=$(echo "$summary1" | jq -r '.max_ts')
-	ensure 10 "[ \$(scrape_metric_sum '$coord1' 'ticdc_metering_pending_bytes') -eq 0 ]"
+	wait_pending_bytes_zero "$coord1" 10
 
 	# Stage 2: changefeed lifecycle + Batch 2 + coordinator owner/resign flush
-	cdc_cli_changefeed pause -c "cf-blackhole" --pd="$pd_url"
-	cdc_cli_changefeed resume -c "cf-blackhole" --pd="$pd_url"
-	cdc_cli_changefeed remove -c "cf-blackhole" --pd="$pd_url"
+	cdc_cli_changefeed pause -c "cf-blackhole" --server="http://$coord1"
+	cdc_cli_changefeed resume -c "cf-blackhole" --server="http://$coord1"
+	cdc_cli_changefeed remove -c "cf-blackhole" --server="http://$coord1"
 
 	run_sql_file "$CUR/data/stage2.sql" "${UP_TIDB_HOST}" "${UP_TIDB_PORT}"
 	local ts2

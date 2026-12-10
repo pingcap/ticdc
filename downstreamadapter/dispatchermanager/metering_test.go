@@ -16,11 +16,11 @@ package dispatchermanager
 
 import (
 	"context"
-	"errors"
 	"sync"
 	"testing"
 
 	"github.com/pingcap/ticdc/heartbeatpb"
+	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/node"
 	"github.com/stretchr/testify/require"
 )
