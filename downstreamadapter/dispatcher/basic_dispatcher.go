@@ -40,6 +40,7 @@ type DispatcherService interface {
 	GetId() common.DispatcherID
 	GetMode() int64
 	GetStartTs() uint64
+	GetTargetTs() uint64
 	GetBDRMode() bool
 	GetChangefeedID() common.ChangeFeedID
 	IsLowLatencyMode() bool
@@ -574,6 +575,51 @@ func (d *BasicDispatcher) HandleError(err error) {
 func (d *BasicDispatcher) HandleEvents(dispatcherEvents []DispatcherEvent, wakeCallback func()) (block bool) {
 	log.Panic("should not call this")
 	return false
+}
+
+// handleScanError reports scan failures before target filtering or redo gating:
+// their timestamps do not identify the failing event or successful progress.
+func (d *BasicDispatcher) handleScanError(events []DispatcherEvent) bool {
+	if len(events) == 1 && !d.GetRemovingStatus() {
+		if ddl, ok := events[0].Event.(*commonEvent.DDLEvent); ok && ddl.IsScanError() {
+			d.HandleError(ddl.GetError())
+			return true
+		}
+	}
+	return false
+}
+
+// filterEventsByTargetTs drops data beyond the target and caps resolved events.
+// Apply it before redo gating so a batch never waits for redo progress beyond
+// the target. Preserve the input events, which may still be owned by the caller.
+func (d *BasicDispatcher) filterEventsByTargetTs(events []DispatcherEvent) []DispatcherEvent {
+	targetTs := d.sharedInfo.targetTs
+	if targetTs == 0 {
+		return events
+	}
+	var filtered []DispatcherEvent
+	for i, event := range events {
+		if event.GetCommitTs() <= targetTs {
+			if filtered != nil {
+				filtered = append(filtered, event)
+			}
+			continue
+		}
+		if filtered == nil {
+			filtered = make([]DispatcherEvent, 0, len(events))
+			filtered = append(filtered, events[:i]...)
+		}
+		if event.GetType() == commonEvent.TypeResolvedEvent {
+			resolved := event.Event.(commonEvent.ResolvedEvent)
+			resolved.ResolvedTs = targetTs
+			event.Event = resolved
+			filtered = append(filtered, event)
+		}
+	}
+	if filtered == nil {
+		return events
+	}
+	return filtered
 }
 
 // handleEvents processes one batch for one dispatcher.

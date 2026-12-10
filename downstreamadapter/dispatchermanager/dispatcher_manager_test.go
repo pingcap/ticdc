@@ -123,6 +123,7 @@ func createTestManager(t *testing.T) *DispatcherManager {
 	defaultAtomicity := config.DefaultAtomicityLevel()
 	manager.sharedInfo = dispatcher.NewSharedInfo(
 		manager.changefeedID,
+		manager.config.TargetTS,
 		false,
 		manager.config.BDRMode,
 		manager.config.EnableActiveActive,

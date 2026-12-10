@@ -220,6 +220,12 @@ func (d *DDLEvent) GetError() error {
 	return errors.New(d.Err)
 }
 
+// IsScanError identifies an EventService scan failure, encoded without a DDL
+// action. Its FinishedTs is the scan's upper bound, not an actual DDL timestamp.
+func (d *DDLEvent) IsScanError() bool {
+	return d.Err != "" && model.ActionType(d.Type) == model.ActionNone
+}
+
 func (d *DDLEvent) GetCommitTs() common.Ts {
 	return d.FinishedTs
 }

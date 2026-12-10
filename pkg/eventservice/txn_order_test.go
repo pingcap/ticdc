@@ -191,6 +191,11 @@ func TestTxnOrderScanReportsInvalidTable(t *testing.T) {
 					StartTs: info.startTs + 1, CRTs: endTs, Key: span.StartKey,
 				}))
 			}
+			if tc.want != "" {
+				// A scan failure is stamped with the range bound, not the
+				// failing DDL/DML timestamp.
+				endTs += 20
+			}
 			schema.resolvedTs, schema.maxDDLCommitTs = endTs, endTs
 			stat.receivedResolvedTs.Store(endTs)
 			stat.eventStoreCommitTs.Store(endTs)
@@ -218,6 +223,8 @@ func TestTxnOrderScanReportsInvalidTable(t *testing.T) {
 			require.NoError(t, decoded.Unmarshal(data))
 			require.ErrorContains(t, decoded.GetError(), tc.want)
 			require.True(t, errors.ShouldFailChangefeed(decoded.GetError()))
+			require.True(t, decoded.IsScanError())
+			require.Equal(t, endTs, decoded.FinishedTs)
 			require.Equal(t, info.startTs, stat.sentResolvedTs.Load())
 			require.Equal(t, broker.scanLimitInBytes, quota.Load())
 		})

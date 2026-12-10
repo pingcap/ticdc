@@ -344,6 +344,7 @@ func NewDispatcherManager(
 	// Create shared info for all dispatchers
 	sharedInfo := dispatcher.NewSharedInfo(
 		manager.changefeedID,
+		manager.config.TargetTS,
 		manager.config.IsLowLatencyMode(),
 		manager.config.BDRMode,
 		manager.config.EnableActiveActive,
