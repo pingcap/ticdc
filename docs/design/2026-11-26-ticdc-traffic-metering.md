@@ -124,7 +124,7 @@ The protocol operates as follows:
 
 | Scenario | Cause of Under-Counting | Upper Bound |
 | --- | --- | --- |
-| DM node `kill -9` crash | Flushed events confirmed after the last sent heartbeat before abrupt termination | `<= 1` heartbeat interval (typically `< 1s`) |
+| DM node `kill -9` crash | Flushed events confirmed after the last heartbeat received by Maintainer before abrupt termination | Since last received heartbeat (`<= 1` heartbeat interval / `< 1s` under healthy delivery) |
 | `Pause` / `Delete` and graceful node drain | Majority of remaining balance sent via `MaintainerCloseResponse` or final heartbeat; async or race tail during teardown | Tiny tail or `0` |
 | Maintainer crash or migration | Delta flushed between old Maintainer's last `MaintainerStatus` and new Maintainer's bootstrap anchoring of surviving DMs | Sub-second to few-second switchover window |
 | Coordinator graceful failover (`owner_resign`) | Switchover window until new Coordinator anchors surviving Maintainers, or bounded `10s` shutdown flush timing out under storage outage | Switchover delta (or un-flushed balance) |
