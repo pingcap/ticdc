@@ -28,6 +28,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/common"
 	"github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/config"
+	codecCommon "github.com/pingcap/ticdc/pkg/sink/codec/common"
 	"github.com/pingcap/ticdc/pkg/util"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"go.uber.org/zap"
@@ -54,7 +55,6 @@ var rowHashSeeds = [2]maphash.Seed{
 type pendingDML struct {
 	dml       *event.DMLEvent
 	partition int32
-	pooledCap int
 }
 
 // Writer owns the downstream sink, async submission, de-duplication, and checkpoints.
@@ -261,6 +261,8 @@ func (w *Writer) MutationStats() (count int, bytes int64) {
 
 // AddDML queues one decoded row from partition, merging it into the tail pending
 // DMLEvent when it belongs to the same table, same partition, and canMergeDML holds.
+// Writer takes ownership of dml.Rows and returns decoder-sized pooled chunks via
+// codecCommon.ReleaseDMLEventRows once merged, filtered out, or flushed.
 func (w *Writer) AddDML(dml *event.DMLEvent, partition int32) {
 	// The MySQL sink routes events through downstreamadapter/sink/mysql/causality,
 	// which hashes DispatcherID.GetLow() into conflict keys and uses it as the only
@@ -270,19 +272,14 @@ func (w *Writer) AddDML(dml *event.DMLEvent, partition int32) {
 	if dml.DispatcherID.IsZero() {
 		dml.DispatcherID = common.DispatcherID{Low: uint64(dml.PhysicalTableID)}
 	}
-	srcPoolCap := 0
-	if len(dml.RowTypes) <= 2 {
-		srcPoolCap = len(dml.RowTypes)
-	}
 	if n := len(w.pendingDML); n != 0 {
 		if prev := &w.pendingDML[n-1]; prev.partition == partition && prev.dml.PhysicalTableID == dml.PhysicalTableID && canMergeDML(prev.dml, dml) {
-			mergeDMLEvent(prev.dml, dml, srcPoolCap)
-			prev.pooledCap = 0
+			mergeDMLEvent(prev.dml, dml)
 			return
 		}
 	}
 
-	w.pendingDML = append(w.pendingDML, pendingDML{dml: dml, partition: partition, pooledCap: srcPoolCap})
+	w.pendingDML = append(w.pendingDML, pendingDML{dml: dml, partition: partition})
 }
 
 // WriteDDL drains all pending and in-flight DML events before writing block and
@@ -381,21 +378,19 @@ func (w *Writer) submitDML(ctx context.Context, item pendingDML) error {
 		return err
 	}
 
-	filtered, dropped := w.mutations.filterRows(dml, partition, w.checkpoint.Load(), item.pooledCap)
+	filtered, dropped := w.mutations.filterRows(dml, partition, w.checkpoint.Load())
 	w.droppedRows += dropped
 	if filtered == nil {
 		dml.PostFlush()
-		releasePooledDML(dml, item.pooledCap)
+		codecCommon.ReleaseDMLEventRows(dml)
 		return nil
 	}
 
 	inFlightBytes := incomingBytes
-	pooledCap := item.pooledCap
 	if filtered != dml {
 		inFlightBytes = dmlBytes(filtered)
-		pooledCap = 0
 	}
-	w.registerInFlight(filtered, partition, inFlightBytes, pooledCap)
+	w.registerInFlight(filtered, partition, inFlightBytes)
 	w.target.AddDMLEvent(filtered)
 	return nil
 }

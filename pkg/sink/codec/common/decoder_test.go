@@ -24,6 +24,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/types"
+	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/stretchr/testify/require"
 )
 
@@ -82,4 +83,39 @@ func TestNewPooledRowsChunkSkipsPoolingOversizedChunks(t *testing.T) {
 		require.LessOrEqual(t, ev.Rows.MemoryUsage(), maxPooledRowsChunkBytes)
 		ReleaseDMLEventRows(ev)
 	}
+
+	// Idempotent double release must not panic or fail.
+	ReleaseDMLEventRows(normal)
+	require.Zero(t, normal.Rows.NumCols())
+
+	// Chunk with mismatched Capacity (e.g. non-decoder cap=32 chunk with 1 row)
+	// must not be returned to the cap=1 pool bucket.
+	mismatched := &commonEvent.DMLEvent{
+		TableInfo: tableInfo,
+		Rows:      chunk.NewChunkWithCapacity(fields, 32),
+		RowTypes:  RowTypesInsert[:1:1],
+	}
+	mismatched.Rows.AppendString(0, "cap32")
+	ReleaseDMLEventRows(mismatched)
+	require.Equal(t, len(fields), mismatched.Rows.NumCols())
+
+	// Merged multi-row events (len(RowTypes) == 2 on a cap=1 chunk) or split chunks
+	// with PreviousTotalOffset > 0 must not be pooled into the cap=2 bucket.
+	merged := &commonEvent.DMLEvent{
+		TableInfo: tableInfo,
+		Rows:      NewPooledRowsChunk(fields, 1),
+		RowTypes:  []common.RowType{common.RowTypeInsert, common.RowTypeInsert},
+	}
+	merged.Rows.AppendString(0, "r1")
+	ReleaseDMLEventRows(merged)
+	require.Equal(t, len(fields), merged.Rows.NumCols())
+
+	split := &commonEvent.DMLEvent{
+		TableInfo:           tableInfo,
+		Rows:                NewPooledRowsChunk(fields, 1),
+		RowTypes:            RowTypesInsert[:1:1],
+		PreviousTotalOffset: 1,
+	}
+	ReleaseDMLEventRows(split)
+	require.Equal(t, len(fields), split.Rows.NumCols())
 }

@@ -119,7 +119,7 @@ type Group struct {
 type storageDecodeState struct {
 	lastCSVSchema *cloudstorage.SchemaFile
 	lastCSVTable  *commonType.TableInfo
-	canalTxnDec   common.Decoder
+	canalTxnDec   *canal.TxnDecoder
 }
 
 // Options configures a decode group.
@@ -481,6 +481,7 @@ func (d *Group) decodeStorage(ctx context.Context, state *storageDecodeState, fu
 		if state.canalTxnDec == nil {
 			state.canalTxnDec = canal.NewTxnDecoder(d.codecConfig)
 		}
+		state.canalTxnDec.SetTableVersion(schema.TableVersion)
 		decoder = state.canalTxnDec
 		decoder.AddKeyValue(nil, payload.Value)
 	default:
@@ -503,9 +504,6 @@ func (d *Group) decodeStorage(ctx context.Context, state *storageDecodeState, fu
 
 		dml := decoder.NextDMLEvent()
 		dml.PhysicalTableID = payload.File.TableID
-		if dml.TableInfo.UpdateTS == 0 {
-			dml.TableInfo.UpdateTS = schema.TableVersion
-		}
 		future.Events = append(future.Events, dml)
 	}
 }

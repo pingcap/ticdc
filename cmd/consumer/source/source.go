@@ -116,6 +116,12 @@ type SchemaNotifier interface {
 	MarkProcessed(tables []event.SchemaTableName, timestamp uint64)
 }
 
+// EventRouterProvider is optionally implemented by Kafka sources that construct
+// an EventRouter, allowing Conductor to share the same routing instance.
+type EventRouterProvider interface {
+	EventRouter() *eventrouter.EventRouter
+}
+
 // Pauser is implemented by sources that can pause and resume reading
 // individual input streams to bound conductor memory.
 type Pauser interface {
@@ -173,9 +179,6 @@ type Options struct {
 	FlushInterval time.Duration
 	TLS           TLSOptions
 	PulsarAuth    PulsarAuthOptions
-	// EventRouter optionally supplies a pre-built Kafka partition router so the
-	// caller can share one router instance with Conductor's FastFlushPolicy.
-	EventRouter *eventrouter.EventRouter
 }
 
 // Open builds the reader for the upstream URI.

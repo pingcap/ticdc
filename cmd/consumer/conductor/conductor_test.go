@@ -212,7 +212,7 @@ func newRecordedConductor(t *testing.T, partitions int32, gated bool) (*Conducto
 	t.Helper()
 	var fastFlush *FastFlushPolicy
 	if gated {
-		fastFlush = NewStaticFastFlushPolicy(false, nil)
+		fastFlush = newStaticFastFlushPolicy(false, nil)
 	}
 	c := New(newMockReader(t, partitions), nil, 0, fastFlush)
 	w, rec := newRecordingWriter(t)
@@ -432,7 +432,7 @@ func TestDDLBarrierScopeAndCaseInsensitiveMatch(t *testing.T) {
 }
 
 func TestConductorGlobalWatermarkGateOrdering(t *testing.T) {
-	c := New(newMockReader(t, 0), nil, 0, NewStaticFastFlushPolicy(false, nil))
+	c := New(newMockReader(t, 0), nil, 0, newStaticFastFlushPolicy(false, nil))
 	w := startBlackholeWriter(t)
 
 	t1Info := common.WrapTableInfo("test", &model.TableInfo{ID: 1, Name: ast.NewCIStr("t1")})
@@ -649,7 +649,7 @@ func TestConductorSimpleWaitingWatermarkAndWakeup(t *testing.T) {
 }
 
 func TestConductorFastFlushPerTablePruneAndGatedTables(t *testing.T) {
-	fastFlush := NewStaticFastFlushPolicy(true, func(info *common.TableInfo, _ int32) bool {
+	fastFlush := newStaticFastFlushPolicy(true, func(info *common.TableInfo, _ int32) bool {
 		// Model index-value(PK): fast-flush multi-partition db1.t1 while gating db1.t2.
 		return info.GetSchemaName() != "db1" || info.GetTableName() != "t2"
 	})

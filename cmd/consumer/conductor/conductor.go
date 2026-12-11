@@ -829,8 +829,6 @@ func (c *Conductor) minBlockingDDLTs(tableID int64, name event.SchemaTableName) 
 	return 0
 }
 
-// source.Payload progress can pass decoded events still awaiting delivery. Publish
-// the earliest pending timestamp so the writer never checkpoints past it.
 // advanceWriter publishes Conductor's scheduling bounds (effective watermark
 // and earliest pending DML/DDL CommitTs) and per-(table, partition) fast-flush
 // bounds to Writer, which combines them with its own buffered and in-flight

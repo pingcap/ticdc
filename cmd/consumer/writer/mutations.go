@@ -317,7 +317,7 @@ func (s *mutationStore) hashRowKey(
 // filterRows drops replays covered by durable checkpoints or already written in
 // the active window. Rows of a table without a primary or unique key cannot be
 // matched by key once past checkpoint and pass through.
-func (s *mutationStore) filterRows(dml *event.DMLEvent, partition int32, globalCheckpoint uint64, pooledCap int) (*event.DMLEvent, int64) {
+func (s *mutationStore) filterRows(dml *event.DMLEvent, partition int32, globalCheckpoint uint64) (*event.DMLEvent, int64) {
 	partKey := tablePartition{tableID: dml.PhysicalTableID, partition: partition}
 	tm := s.tables[partKey]
 	if dml.CommitTs <= globalCheckpoint || (tm != nil && dml.CommitTs <= tm.checkpoint) {
@@ -401,7 +401,7 @@ func (s *mutationStore) filterRows(dml *event.DMLEvent, partition int32, globalC
 	if kept == 0 {
 		return nil, dropped
 	}
-	return rebuildDML(dml, keep, physicalRows, pooledCap), dropped
+	return rebuildDML(dml, keep, physicalRows), dropped
 }
 
 func (s *mutationStore) recordKey(tm *tableMutations, bucket *mutationBucket, bid uint64, key mutationKey) *mutationBucket {

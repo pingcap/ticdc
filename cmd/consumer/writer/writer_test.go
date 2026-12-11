@@ -61,7 +61,7 @@ func newTestTableInfo(id int64, name string, colNames ...string) *common.TableIn
 }
 
 func newInsertDML(info *common.TableInfo, commitTs uint64, vals ...int64) *event.DMLEvent {
-	chk := chunk.NewChunkWithCapacity(info.GetFieldSlice(), 1)
+	chk := codecCommon.NewPooledRowsChunk(info.GetFieldSlice(), 1)
 	for i, val := range vals {
 		chk.AppendInt64(i, val)
 	}
@@ -73,7 +73,7 @@ func newInsertDML(info *common.TableInfo, commitTs uint64, vals ...int64) *event
 }
 
 func newUpdateDML(info *common.TableInfo, commitTs uint64, preVals, vals []int64) *event.DMLEvent {
-	chk := chunk.NewChunkWithCapacity(info.GetFieldSlice(), 2)
+	chk := codecCommon.NewPooledRowsChunk(info.GetFieldSlice(), 2)
 	for i, val := range preVals {
 		chk.AppendInt64(i, val)
 	}

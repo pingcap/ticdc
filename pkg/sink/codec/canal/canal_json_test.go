@@ -2029,3 +2029,33 @@ func TestCanalJSONFastDecodeMatchesSlowPath(t *testing.T) {
 	require.NotSame(t, txnEvents[0].TableInfo, txnEvents[2].TableInfo)
 	require.Equal(t, mysql.TypeLong, txnEvents[2].TableInfo.GetColumns()[1].GetType())
 }
+
+func TestCanalJSONTxnDecoderSetTableVersionIsolation(t *testing.T) {
+	cfg := common.NewConfig(config.ProtocolCanalJSON)
+	cfg.EnableTiDBExtension = true
+	cfg.Terminator = "\n"
+
+	dec := NewTxnDecoder(cfg)
+	line1 := `{"database":"test","table":"t1","pkNames":["id"],"isDdl":false,"type":"INSERT","es":1,"ts":1,"sql":"","sqlType":{"id":4,"v":4},"mysqlType":{"id":"int","v":"int"},"data":[{"id":"1","v":"10"}],"old":null,"_tidb":{"commitTs":101}}` + "\n"
+	line2 := `{"database":"test","table":"t1","pkNames":["id"],"isDdl":false,"type":"INSERT","es":1,"ts":1,"sql":"","sqlType":{"id":4,"v":4},"mysqlType":{"id":"int","v":"int"},"data":[{"id":"1","v":"20"}],"old":null,"_tidb":{"commitTs":201}}` + "\n"
+
+	dec.SetTableVersion(100)
+	dec.AddKeyValue(nil, []byte(line1))
+	tp, hasNext := dec.HasNext()
+	require.True(t, hasNext)
+	require.Equal(t, common.MessageTypeRow, tp)
+	dml1 := dec.NextDMLEvent()
+	t.Cleanup(func() { common.ReleaseDMLEventRows(dml1) })
+	require.Equal(t, uint64(100), dml1.TableInfo.UpdateTS)
+
+	dec.SetTableVersion(200)
+	dec.AddKeyValue(nil, []byte(line2))
+	tp, hasNext = dec.HasNext()
+	require.True(t, hasNext)
+	require.Equal(t, common.MessageTypeRow, tp)
+	dml2 := dec.NextDMLEvent()
+	t.Cleanup(func() { common.ReleaseDMLEventRows(dml2) })
+	require.Equal(t, uint64(200), dml2.TableInfo.UpdateTS)
+	require.Equal(t, uint64(100), dml1.TableInfo.UpdateTS)
+	require.NotSame(t, dml1.TableInfo, dml2.TableInfo)
+}

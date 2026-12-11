@@ -28,7 +28,6 @@ import (
 	"github.com/pingcap/ticdc/cmd/consumer/decode"
 	"github.com/pingcap/ticdc/cmd/consumer/source"
 	"github.com/pingcap/ticdc/cmd/consumer/writer"
-	"github.com/pingcap/ticdc/downstreamadapter/sink/eventrouter"
 	"github.com/pingcap/ticdc/pkg/config"
 	"github.com/pingcap/ticdc/pkg/logger"
 	"github.com/pingcap/ticdc/pkg/util"
@@ -69,24 +68,12 @@ func newConsumer(ctx context.Context, options *options) *consumer {
 	codecConfig.TimeZone = tz
 	logConsumerConfig(sourceType, consumerID, upstreamURI, options.downstreamURI, replicaConfig, codecConfig)
 
-	var router *eventrouter.EventRouter
-	if sourceType == source.KindKafka {
-		topic := strings.Trim(upstreamURI.Path, "/")
-		isAvroLike := codecConfig.Protocol == config.ProtocolAvro || codecConfig.Protocol == config.ProtocolDebeziumAvro
-		var err error
-		router, err = eventrouter.NewEventRouter(replicaConfig.Sink, util.GetOrZero(replicaConfig.CaseSensitive), topic, false, isAvroLike)
-		if err != nil {
-			log.Panic("consumer event routing configuration is invalid", zap.Error(err))
-		}
-	}
-
 	reader := source.Open(ctx, source.Options{
 		UpstreamURI:   upstreamURI,
 		ConsumerID:    consumerID,
 		ReplicaConfig: replicaConfig,
 		CodecConfig:   codecConfig,
 		FlushInterval: options.flushInterval,
-		EventRouter:   router,
 		TLS: source.TLSOptions{
 			CA:   options.ca,
 			Cert: options.cert,
@@ -108,7 +95,7 @@ func newConsumer(ctx context.Context, options *options) *consumer {
 		Validator:       validator,
 	})
 
-	fastFlush := conductor.NewFastFlushPolicy(sourceType, reader.Partitions(), codecConfig.Protocol, replicaConfig, router)
+	fastFlush := conductor.NewFastFlushPolicy(sourceType, reader, codecConfig.Protocol, replicaConfig)
 	cond := conductor.New(reader, decoder, pauseBytes, fastFlush)
 	log.Info("consumer fast flush configured",
 		zap.Bool("fastFlush", fastFlush.AllowDDL()),

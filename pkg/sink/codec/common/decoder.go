@@ -26,20 +26,30 @@ func NewPooledRowsChunk(fields []*types.FieldType, capacity int) *chunk.Chunk {
 	return chunk.NewChunkFromPoolWithCapacity(fields, capacity)
 }
 
-// ReleasePooledRowsChunk returns chk to the chunk pool when it has not grown beyond
-// capacity rows or maxPooledRowsChunkBytes.
+// ReleasePooledRowsChunk returns chk to the chunk pool when its column count and
+// capacity match the decoder pool bucket (capacity) and its memory stays within
+// maxPooledRowsChunkBytes.
 func ReleasePooledRowsChunk(chk *chunk.Chunk, fields []*types.FieldType, capacity int) {
-	if chk != nil && capacity > 0 && chk.NumRows() <= capacity && chk.MemoryUsage() <= maxPooledRowsChunkBytes {
+	if chk != nil && capacity > 0 && len(fields) > 0 &&
+		chk.NumCols() == len(fields) &&
+		chk.Capacity() == capacity &&
+		chk.NumRows() <= capacity &&
+		chk.MemoryUsage() <= maxPooledRowsChunkBytes {
 		chk.Destroy(capacity, fields)
 	}
 }
 
-// ReleaseDMLEventRows returns a decoder-allocated DMLEvent.Rows chunk to the pool,
-// sizing the pool bucket from len(dml.RowTypes).
+// ReleaseDMLEventRows returns a decoder-allocated DMLEvent.Rows chunk (1-row
+// Insert/Delete or 2-row Update) to the matching pool bucket.
 func ReleaseDMLEventRows(dml *commonEvent.DMLEvent) {
-	if dml != nil && dml.Rows != nil && dml.TableInfo != nil {
-		ReleasePooledRowsChunk(dml.Rows, dml.TableInfo.GetFieldSlice(), len(dml.RowTypes))
+	if dml == nil || dml.Rows == nil || dml.TableInfo == nil || dml.PreviousTotalOffset != 0 {
+		return
 	}
+	capacity := len(dml.RowTypes)
+	if capacity < 1 || capacity > 2 {
+		return
+	}
+	ReleasePooledRowsChunk(dml.Rows, dml.TableInfo.GetFieldSlice(), capacity)
 }
 
 // RowSkipper is optionally implemented by decoders that can inspect a pending DML

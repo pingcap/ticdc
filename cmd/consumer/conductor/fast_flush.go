@@ -51,16 +51,15 @@ type FastFlushPolicy struct {
 // is dynamically gated at runtime.
 func NewFastFlushPolicy(
 	sourceType source.Kind,
-	partitions int32,
+	reader source.Reader,
 	protocol config.Protocol,
 	replicaConfig *config.ReplicaConfig,
-	router *eventrouter.EventRouter,
 ) *FastFlushPolicy {
 	switch sourceType {
 	case source.KindStorage:
 		return nil
 	case source.KindKafka:
-		if partitions == 1 {
+		if reader.Partitions() == 1 {
 			return nil
 		}
 	default:
@@ -80,6 +79,10 @@ func NewFastFlushPolicy(
 		}
 	}
 
+	var router *eventrouter.EventRouter
+	if rp, ok := reader.(source.EventRouterProvider); ok {
+		router = rp.EventRouter()
+	}
 	return &FastFlushPolicy{
 		allowDDL:             true,
 		partitionZero:        partitionZero,
@@ -89,9 +92,7 @@ func NewFastFlushPolicy(
 	}
 }
 
-// NewStaticFastFlushPolicy builds a test or static policy with explicit DDL and
-// per-table fast-flush decisions.
-func NewStaticFastFlushPolicy(allowDDL bool, tableMatcher func(info *common.TableInfo, partition int32) bool) *FastFlushPolicy {
+func newStaticFastFlushPolicy(allowDDL bool, tableMatcher func(info *common.TableInfo, partition int32) bool) *FastFlushPolicy {
 	return &FastFlushPolicy{
 		allowDDL:     allowDDL,
 		tableMatcher: tableMatcher,
@@ -149,9 +150,6 @@ func (p *FastFlushPolicy) AllowTable(info *common.TableInfo, partitionID int32) 
 	}
 
 	if tableID != 0 {
-		if p.cache == nil {
-			p.cache = make(map[int64]cachedFastFlush)
-		}
 		p.cache[tableID] = cachedFastFlush{
 			schema:  info.GetSchemaName(),
 			info:    info,

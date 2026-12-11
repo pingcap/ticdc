@@ -22,8 +22,6 @@ import (
 	"github.com/pingcap/ticdc/pkg/common"
 	"github.com/pingcap/ticdc/pkg/common/event"
 	codecCommon "github.com/pingcap/ticdc/pkg/sink/codec/common"
-	tiTypes "github.com/pingcap/tidb/pkg/types"
-	"github.com/pingcap/tidb/pkg/util/chunk"
 	"go.uber.org/zap"
 )
 
@@ -72,7 +70,7 @@ func (t *tsMinTracker) remove(ts uint64, remainingCount int) {
 	}
 }
 
-func (w *Writer) registerInFlight(dml *event.DMLEvent, partition int32, bytes int64, pooledCap int) {
+func (w *Writer) registerInFlight(dml *event.DMLEvent, partition int32, bytes int64) {
 	item := inFlightDML{
 		tableID:   dml.PhysicalTableID,
 		partition: partition,
@@ -81,14 +79,6 @@ func (w *Writer) registerInFlight(dml *event.DMLEvent, partition int32, bytes in
 	}
 	partKey := tablePartition{tableID: item.tableID, partition: partition}
 	rows := int64(dml.Len())
-	var (
-		pooledChk    *chunk.Chunk
-		pooledFields []*tiTypes.FieldType
-	)
-	if pooledCap > 0 && dml.Rows != nil && dml.TableInfo != nil {
-		pooledChk = dml.Rows
-		pooledFields = dml.TableInfo.GetFieldSlice()
-	}
 
 	w.mu.Lock()
 	w.nextInFlightID++
@@ -116,9 +106,7 @@ func (w *Writer) registerInFlight(dml *event.DMLEvent, partition int32, bytes in
 
 	dml.AddPostFlushFunc(func() {
 		w.completeInFlight(id, rows)
-		if pooledChk != nil {
-			codecCommon.ReleasePooledRowsChunk(pooledChk, pooledFields, pooledCap)
-		}
+		codecCommon.ReleaseDMLEventRows(dml)
 	})
 }
 

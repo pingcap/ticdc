@@ -25,30 +25,43 @@ import (
 	"go.uber.org/zap"
 )
 
-type txnDecoder struct {
+// TxnDecoder decodes batched Canal-JSON transaction payloads sharing table schemas.
+type TxnDecoder struct {
 	data []byte
 
-	config    *common.Config
-	msg       canalJSONMessageInterface
-	tableInfo *commonType.TableInfo
-	layout    *canalLayout
-	fast      canalFastDecoder
-	fastReady bool
-	cache     *common.TableInfoProvider
+	config       *common.Config
+	msg          canalJSONMessageInterface
+	tableInfo    *commonType.TableInfo
+	tableVersion uint64
+	layout       *canalLayout
+	fast         canalFastDecoder
+	fastReady    bool
+	cache        *common.TableInfoProvider
 }
 
 // NewTxnDecoder return a new CanalJSONTxnEventDecoder.
 func NewTxnDecoder(
 	codecConfig *common.Config,
-) *txnDecoder {
-	return &txnDecoder{
+) *TxnDecoder {
+	return &TxnDecoder{
 		config: codecConfig,
 		cache:  common.NewTableInfoProvider(),
 	}
 }
 
+// SetTableVersion binds subsequent decoded TableInfo instances to version and
+// invalidates cached layout metadata when version changes.
+func (d *TxnDecoder) SetTableVersion(version uint64) {
+	if d.tableVersion == version {
+		return
+	}
+	d.tableVersion = version
+	d.tableInfo = nil
+	d.layout = nil
+}
+
 // AddKeyValue set the key value to the decoder
-func (d *txnDecoder) AddKeyValue(_, value []byte) {
+func (d *TxnDecoder) AddKeyValue(_, value []byte) {
 	value, err := common.Decompress(d.config.LargeMessageHandle.LargeMessageHandleCompression, value)
 	if err != nil {
 		log.Panic("decompress data failed",
@@ -62,7 +75,7 @@ func (d *txnDecoder) AddKeyValue(_, value []byte) {
 }
 
 // HasNext return true if there is any event can be returned.
-func (d *txnDecoder) HasNext() (common.MessageType, bool) {
+func (d *TxnDecoder) HasNext() (common.MessageType, bool) {
 	d.fastReady = false
 	d.msg = nil
 	if d.data == nil {
@@ -113,7 +126,7 @@ func (d *txnDecoder) HasNext() (common.MessageType, bool) {
 	return d.msg.messageType(), true
 }
 
-func (d *txnDecoder) NextDMLEvent() *commonEvent.DMLEvent {
+func (d *TxnDecoder) NextDMLEvent() *commonEvent.DMLEvent {
 	if d.fastReady {
 		d.fastReady = false
 		return d.fast.buildDMLEvent()
@@ -131,13 +144,16 @@ func (d *txnDecoder) NextDMLEvent() *commonEvent.DMLEvent {
 	return d.canalJSONMessage2RowChange(msg)
 }
 
-func (d *txnDecoder) canalJSONMessage2RowChange(msg canalJSONMessageInterface) *commonEvent.DMLEvent {
+func (d *TxnDecoder) canalJSONMessage2RowChange(msg canalJSONMessageInterface) *commonEvent.DMLEvent {
 	tableInfo := d.tableInfo
 	if tableInfo == nil || d.layout == nil ||
 		tableInfo.GetSchemaName() != *msg.getSchema() ||
 		tableInfo.GetTableName() != *msg.getTable() ||
 		!d.layout.matches(msg) {
 		tableInfo = newTableInfo(d.cache, msg)
+		if d.tableVersion != 0 {
+			tableInfo.UpdateTS = d.tableVersion
+		}
 		if isCacheableCanalTableInfo(msg) {
 			d.tableInfo = tableInfo
 			d.layout = buildCanalLayout(tableInfo, msg.getMySQLType(), msg.getPKNames())
@@ -147,11 +163,11 @@ func (d *txnDecoder) canalJSONMessage2RowChange(msg canalJSONMessageInterface) *
 }
 
 // NextResolvedEvent implements the Decoder interface
-func (d *txnDecoder) NextResolvedEvent() uint64 {
+func (d *TxnDecoder) NextResolvedEvent() uint64 {
 	return 0
 }
 
 // NextDDLEvent implements the Decoder interface
-func (d *txnDecoder) NextDDLEvent() *commonEvent.DDLEvent {
+func (d *TxnDecoder) NextDDLEvent() *commonEvent.DDLEvent {
 	return nil
 }
