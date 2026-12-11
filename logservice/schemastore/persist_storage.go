@@ -16,7 +16,6 @@ package schemastore
 import (
 	"context"
 	"fmt"
-	"os"
 	"slices"
 	"sort"
 	"strings"
@@ -81,6 +80,9 @@ type persistentStorage struct {
 	upperBoundChanged bool
 
 	tableMap map[int64]*BasicTableInfo
+	// Fingerprints cover only successfully applied catalog snapshots. Ordinary
+	// DDL invalidates them; they are a disposable optimization, not history.
+	catalogFingerprints map[int64][32]byte
 
 	partitionMap map[int64]BasicPartitionInfo
 
@@ -99,6 +101,9 @@ type persistentStorage struct {
 	// 2. build table info store for a table
 	tableTriggerDDLHistory []uint64
 
+	// FinishedTs -> recovered proof, independent of changefeed filters.
+	keylessRepairProofs sync.Map
+
 	// tableID -> versioned store
 	// it just contains tables which is used by dispatchers
 	tableInfoStoreMap map[int64]*versionedTableInfoStore
@@ -108,18 +113,6 @@ type persistentStorage struct {
 
 	// encryptionManager for encrypting/decrypting data (optional)
 	encryptionManager encryption.EncryptionManager
-}
-
-func exists(path string) bool {
-	_, err := os.Stat(path)
-	if err == nil {
-		return true
-	}
-	if os.IsNotExist(err) {
-		return false
-	}
-	log.Fatal("check path failed", zap.Error(err))
-	return true
 }
 
 func openDB(dbPath string) *pebble.DB {
@@ -180,53 +173,19 @@ func (p *persistentStorage) getGcSafePoint(ctx context.Context) (uint64, error) 
 func (p *persistentStorage) initialize(ctx context.Context, gcSafePoint uint64) error {
 	dbPath := fmt.Sprintf("%s/%s/%d", p.rootDir, dataDir, p.keyspaceID)
 
-	// FIXME: currently we don't try to reuse data at restart, when we need, just remove the following line
-	if err := os.RemoveAll(dbPath); err != nil {
-		log.Panic("fail to remove path", zap.String("dbPath", dbPath), zap.Error(err))
-	}
-
-	isDataReusable := false
-	if exists(dbPath) {
-		isDataReusable = true
-		db := openDB(dbPath)
-		// check whether the data on disk is reusable
-		gcTs, err := readGcTs(db)
-		if err != nil {
-			isDataReusable = false
-		}
-		if gcSafePoint < gcTs {
-			_ = db.Close()
-			return errors.New(fmt.Sprintf("gc safe point %d is smaller than gcTs %d on disk", gcSafePoint, gcTs))
-		}
-		upperBound, err := readUpperBoundMeta(db)
-		if err != nil {
-			isDataReusable = false
-		}
-		if gcSafePoint >= upperBound.ResolvedTs {
-			isDataReusable = false
-		}
-
-		if isDataReusable {
-			p.db = db
-			p.gcTs = gcTs
-			p.upperBound = upperBound
-			p.initializeFromDisk()
-		} else {
-			_ = db.Close()
-		}
-	}
-	if !isDataReusable {
-		return p.initializeFromKVStorage(ctx, dbPath, gcSafePoint)
-	}
-	return nil
+	// Rebuild the catalog as before, while retaining independently persisted
+	// repair provenance needed by a snapshot taken after replication-key loss.
+	return p.initializeFromKVStorage(ctx, dbPath, gcSafePoint)
 }
 
 func (p *persistentStorage) initializeFromKVStorage(ctx context.Context, dbPath string, gcTs uint64) error {
 	now := time.Now()
-	if err := os.RemoveAll(dbPath); err != nil {
-		log.Fatal("fail to remove path in initializeFromKVStorage")
-	}
 	p.db = openDB(dbPath)
+	if err := resetSchemaCatalog(p.db, p.kvStorage.UUID()); err != nil {
+		_ = p.db.Close()
+		p.db = nil
+		return err
+	}
 
 	log.Info("schema store initialize from kv storage begin",
 		zap.Uint64("snapTs", gcTs))
@@ -549,6 +508,13 @@ func (p *persistentStorage) fetchTableTriggerDDLEvents(tableFilter filter.Filter
 		p.mu.RUnlock()
 		for _, ts := range allTargetTs {
 			rawEvent := readPersistedDDLEventWithEncryption(storageSnap, ts, p.encryptionManager, p.keyspaceID)
+			if err := p.resolveKeylessRepairDDL(&rawEvent, tableFilter); err != nil {
+				events = append(events, commonEvent.DDLEvent{
+					Version: commonEvent.DDLEventVersion1, FinishedTs: rawEvent.FinishedTs, Err: err.Error(),
+				})
+				_ = storageSnap.Close()
+				return events, nil //nolint:nilerr // The DDL event delivers the error only to this changefeed.
+			}
 			ddlEvent, ok, err := buildDDLEvent(&rawEvent, tableFilter, txnOrderMatcher, common.DDLSpanTableID)
 			if err != nil {
 				return nil, errors.Trace(err)
@@ -681,6 +647,12 @@ func (p *persistentStorage) cleanObsoleteDataInMemory(gcTs uint64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.gcTs = gcTs
+	p.keylessRepairProofs.Range(func(key, _ any) bool {
+		if key.(uint64) <= gcTs {
+			p.keylessRepairProofs.Delete(key)
+		}
+		return true
+	})
 
 	// clean tablesDDLHistory
 	tablesToRemove := make(map[int64]interface{})
@@ -781,12 +753,17 @@ func isAddFullTextIndexDDL(job *model.Job) bool {
 }
 
 func (p *persistentStorage) handleDDLJob(job *model.Job) error {
+	return p.handleDDLJobWithRestore(job, false)
+}
+
+func (p *persistentStorage) handleDDLJobWithRestore(job *model.Job, snapshotDDL bool) error {
 	p.mu.Lock()
 
 	if shouldSkipDDL(job, p.tableMap) {
 		p.mu.Unlock()
 		return nil
 	}
+	clear(p.catalogFingerprints)
 
 	// ALTER TABLE t2 ADD FULLTEXT INDEX (b) WITH PARSER standard;
 	// TODO: remove this after ADD FULLTEXT INDEX has a dedicated action type in tidb repo
@@ -826,7 +803,17 @@ func (p *persistentStorage) handleDDLJob(job *model.Job) error {
 		return err
 	}
 
+	var retiredTableIDs []int64
+	if job.Type == model.ActionDropSchema {
+		if db := p.databaseMap[job.SchemaID]; db != nil {
+			for id := range db.Tables {
+				retiredTableIDs = append(retiredTableIDs, id)
+			}
+		}
+	}
 	p.mu.Unlock()
+
+	ddlEvent.RestoreSnapshotDDL = snapshotDDL
 
 	// Bind view dependencies to the catalog at this DDL's commit, before storing
 	// the SQL. Current in-memory metadata omits newly created views, and replay
@@ -843,13 +830,16 @@ func (p *persistentStorage) handleDDLJob(job *model.Job) error {
 			return err
 		}
 	}
+	if err := p.enrichKeylessRepairDDL(&ddlEvent); err != nil {
+		return err
+	}
 	failpoint.Inject("beforePersistingDDL", func() {
 		failpoint.Call("github.com/pingcap/ticdc/logservice/schemastore/beforePersistingDDL")
 	})
 
 	// Note: need write ddl event to disk before update ddl history,
 	// because other goroutines may read ddl events from disk according to ddl history
-	err = writePersistedDDLEventWithEncryption(p.db, &ddlEvent, p.encryptionManager, p.keyspaceID)
+	err = writePersistedDDLEventWithEncryption(p.db, &ddlEvent, p.encryptionManager, p.keyspaceID, retiredTableIDs...)
 	if err != nil {
 		return errors.Trace(err)
 	}
@@ -942,6 +932,9 @@ func shouldSkipDDL(job *model.Job, tableMap map[int64]*BasicTableInfo) bool {
 	// DDLs ignored
 	case model.ActionLockTable,
 		model.ActionUnlockTable,
+		// BR changes the upstream table's write mode during restore. It does
+		// not change the row schema or the downstream table's write mode.
+		model.ActionAlterTableMode,
 		model.ActionRepairTable,
 		model.ActionSetTiFlashReplica,
 		model.ActionUpdateTiFlashReplicaStatus,
@@ -989,6 +982,14 @@ func getDDLHandler(rawEvent *PersistedDDLEvent) *persistStorageDDLHandler {
 // and eligibility-changing DDLs. Table trigger callers use common.DDLSpanTableID.
 func buildDDLEvent(rawEvent *PersistedDDLEvent, tableFilter filter.Filter, txnOrderMatcher *ordering.TxnOrderMatcher, tableID int64) (commonEvent.DDLEvent, bool, error) {
 	ddl, ok, err := getDDLHandler(rawEvent).buildDDLEventFunc(rawEvent, tableFilter, tableID)
+	if model.ActionType(rawEvent.Type) == model.ActionMultiSchemaChange && tableFilter != nil &&
+		!tableFilter.IsForceReplicateEnabled() &&
+		(rawEvent.TableLostReplicationKey || rawEvent.TableAcquiredReplicationKey || rawEvent.isKeylessRepairDDL()) {
+		ddl.RequireAllDDLChanges = true
+	}
+	if rawEvent.RestoreSnapshotDDL {
+		ddl.NotSync = true
+	}
 	if err == nil && ok {
 		if validationErr := applyTxnOrderDDLPolicy(rawEvent, tableFilter, txnOrderMatcher, ddl.NeedAddedTables); validationErr != nil {
 			// Deliver permanent validation failures through the dispatcher error path.
@@ -1042,6 +1043,13 @@ func applyTxnOrderDDLPolicy(rawEvent *PersistedDDLEvent, tableFilter filter.Filt
 		}
 		if err := verify(schema, info); err != nil {
 			return err
+		}
+	}
+	for _, catalog := range rawEvent.Catalog {
+		for _, info := range catalog.Tables {
+			if err := verify(catalog.SchemaName, info); err != nil {
+				return err
+			}
 		}
 	}
 	for i := range addedTables {

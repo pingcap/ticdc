@@ -1479,37 +1479,42 @@ func TestHoldBlockEventUntilNoResendTasks(t *testing.T) {
 }
 
 func TestAddTableCheckpointBlockerWaitsForMaintainerACK(t *testing.T) {
-	keyspaceID := getTestingKeyspaceID()
-	ddlTableSpan := common.KeyspaceDDLSpan(keyspaceID)
-	mockSink := newDispatcherTestSink(t, common.MysqlSinkType)
-	dispatcher := newDispatcherForTest(mockSink.Sink(), ddlTableSpan)
+	for _, notSync := range []bool{false, true} {
+		t.Run(fmt.Sprint("metadataOnly=", notSync), func(t *testing.T) {
+			keyspaceID := getTestingKeyspaceID()
+			ddlTableSpan := common.KeyspaceDDLSpan(keyspaceID)
+			mockSink := newDispatcherTestSink(t, common.MysqlSinkType)
+			dispatcher := newDispatcherForTest(mockSink.Sink(), ddlTableSpan)
 
-	nodeID := node.NewID()
-	var flushCount atomic.Int32
-	addTableDDL := newAddTableDDL(100, 101)
-	block := dispatcher.HandleEvents([]DispatcherEvent{NewDispatcherEvent(&nodeID, addTableDDL)}, func() {
-		flushCount.Add(1)
-	})
-	require.True(t, block)
+			nodeID := node.NewID()
+			var flushCount atomic.Int32
+			addTableDDL := newAddTableDDL(100, 101)
+			addTableDDL.NotSync = notSync
+			block := dispatcher.HandleEvents([]DispatcherEvent{NewDispatcherEvent(&nodeID, addTableDDL)}, func() {
+				flushCount.Add(1)
+			})
+			require.True(t, block)
 
-	msg, ok := takeBlockStatusWithTimeout(t, dispatcher, time.Second)
-	require.True(t, ok, "expected add-table block status")
-	require.False(t, msg.State.IsBlocked)
-	require.Equal(t, uint64(100), msg.State.BlockTs)
-	require.Equal(t, int32(1), flushCount.Load())
-	require.Equal(t, 1, dispatcher.resendTaskMap.Len())
-	require.Equal(t, 1, dispatcher.addTableCheckpointBlocker.len())
+			msg, ok := takeBlockStatusWithTimeout(t, dispatcher, time.Second)
+			require.True(t, ok, "expected add-table block status")
+			require.False(t, msg.State.IsBlocked)
+			require.Equal(t, uint64(100), msg.State.BlockTs)
+			require.Equal(t, int32(1), flushCount.Load())
+			require.Equal(t, 1, dispatcher.resendTaskMap.Len())
+			require.Equal(t, 1, dispatcher.addTableCheckpointBlocker.len())
 
-	resolvedEvent := commonEvent.NewResolvedEvent(200, dispatcher.GetId(), 0)
-	block = dispatcher.HandleEvents([]DispatcherEvent{NewDispatcherEvent(&nodeID, resolvedEvent)}, func() {})
-	require.False(t, block)
-	require.Equal(t, uint64(200), dispatcher.GetResolvedTs())
-	require.Equal(t, uint64(99), dispatcher.GetCheckpointTs())
+			resolvedEvent := commonEvent.NewResolvedEvent(200, dispatcher.GetId(), 0)
+			block = dispatcher.HandleEvents([]DispatcherEvent{NewDispatcherEvent(&nodeID, resolvedEvent)}, func() {})
+			require.False(t, block)
+			require.Equal(t, uint64(200), dispatcher.GetResolvedTs())
+			require.Equal(t, uint64(99), dispatcher.GetCheckpointTs())
 
-	ackBlockEvent(dispatcher, 100)
-	require.Equal(t, 0, dispatcher.resendTaskMap.Len())
-	require.Equal(t, 0, dispatcher.addTableCheckpointBlocker.len())
-	require.Equal(t, uint64(200), dispatcher.GetCheckpointTs())
+			ackBlockEvent(dispatcher, 100)
+			require.Equal(t, 0, dispatcher.resendTaskMap.Len())
+			require.Equal(t, 0, dispatcher.addTableCheckpointBlocker.len())
+			require.Equal(t, uint64(200), dispatcher.GetCheckpointTs())
+		})
+	}
 }
 
 func TestAddTableCheckpointBlockerInstalledBeforeAsyncWrite(t *testing.T) {

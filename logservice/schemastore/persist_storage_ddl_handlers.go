@@ -136,6 +136,14 @@ type persistStorageDDLHandler struct {
 }
 
 var allDDLHandlers = map[model.ActionType]*persistStorageDDLHandler{
+	model.ActionRefreshMeta: {
+		updateDDLHistoryFunc:     updateDDLHistoryForCatalog,
+		updateFullTableInfoFunc:  updateFullTableInfoForCatalog,
+		updateSchemaMetadataFunc: updateSchemaMetadataForCatalog,
+		iterateEventTablesFunc:   iterateEventTablesForCatalog,
+		extractTableInfoFunc:     extractTableInfoForCatalog,
+		buildDDLEventFunc:        buildDDLEventForCatalog,
+	},
 	model.ActionCreateSchema: {
 		buildPersistedDDLEventFunc: buildPersistedDDLEventForSchemaDDL,
 		updateDDLHistoryFunc:       updateDDLHistoryForTableTriggerOnlyDDL,
@@ -1473,7 +1481,7 @@ func enrichPersistedDDLEventForExchangePartition(getTableInfo func(int64, uint64
 }
 
 func updateDDLHistoryForNormalDDLOnSingleTable(args updateDDLHistoryFuncArgs) []uint64 {
-	if args.ddlEvent.TableAcquiredReplicationKey || args.ddlEvent.TableLostReplicationKey {
+	if args.ddlEvent.TableAcquiredReplicationKey || args.ddlEvent.TableLostReplicationKey || args.ddlEvent.isKeylessRepairCandidate() {
 		args.appendTableTriggerDDLHistory(args.ddlEvent.FinishedTs)
 	}
 	if isPartitionTable(args.ddlEvent.TableInfo) {
@@ -2274,8 +2282,8 @@ func buildDDLEventCommon(rawEvent *PersistedDDLEvent, tableFilter filter.Filter,
 	var err error
 	if tableFilter != nil {
 		filterTableInfo := rawEvent.TableInfo
-		if rawEvent.TableLostReplicationKey {
-			// Use the previously replicated schema to admit the removal event.
+		if rawEvent.TableLostReplicationKey || rawEvent.isKeylessRepairDDL() {
+			// Use the previously replicated schema to admit removal or repair SQL.
 			// The resulting DDLEvent must still carry the post-DDL schema and SQL.
 			filterTableInfo = rawEvent.ExtraTableInfo.ToTiDBTableInfo()
 		}
@@ -2662,6 +2670,33 @@ func buildDDLEventForDropTable(rawEvent *PersistedDDLEvent, tableFilter filter.F
 }
 
 func buildDDLEventForNormalDDLOnSingleTable(rawEvent *PersistedDDLEvent, tableFilter filter.Filter, tableID int64) (commonEvent.DDLEvent, bool, error) {
+	if rawEvent.isKeylessRepairCandidate() {
+		unrestricted := tableFilter == nil || tableFilter.IsForceReplicateEnabled()
+		if (unrestricted && tableID == common.DDLSpanTableID) || (!unrestricted && tableID != common.DDLSpanTableID) {
+			return commonEvent.DDLEvent{}, false, nil
+		}
+	}
+	if rawEvent.isKeylessRepairDDL() {
+		if tableFilter != nil && !tableFilter.IsForceReplicateEnabled() {
+			if tableID != common.DDLSpanTableID {
+				return commonEvent.DDLEvent{}, false, nil
+			}
+			available, err := rawEvent.repairColumnsAvailableForFilter(tableFilter)
+			if err != nil || !available {
+				return commonEvent.DDLEvent{}, false, err
+			}
+			event, ok, err := buildDDLEventCommon(rawEvent, tableFilter, WithoutTiDBOnly)
+			event.RequireAllDDLChanges = model.ActionType(rawEvent.Type) == model.ActionMultiSchemaChange
+			event.BlockedTables = &commonEvent.InfluencedTables{
+				InfluenceType: commonEvent.InfluenceTypeNormal, TableIDs: []int64{common.DDLSpanTableID},
+			}
+			event.BlockedTableNames = []commonEvent.SchemaTableName{{SchemaName: rawEvent.SchemaName, TableName: rawEvent.TableName}}
+			return event, ok, err
+		}
+		if tableID == common.DDLSpanTableID {
+			return commonEvent.DDLEvent{}, false, nil
+		}
+	}
 	if rawEvent.TableAcquiredReplicationKey {
 		if tableFilter != nil && !tableFilter.IsForceReplicateEnabled() {
 			// A dispatcher may survive a previous loss of the replication key.

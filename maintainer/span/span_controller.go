@@ -25,6 +25,7 @@ import (
 	appcontext "github.com/pingcap/ticdc/pkg/common/context"
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/config"
+	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/node"
 	pkgreplica "github.com/pingcap/ticdc/pkg/scheduler/replica"
 	"github.com/pingcap/ticdc/pkg/util"
@@ -86,6 +87,7 @@ type Controller struct {
 	// maintainerCommittedCheckpointTs is the controller owned monotonic scheduling baseline.
 	// Any created dispatcher in this mode must start from at least this checkpoint.
 	maintainerCommittedCheckpointTs *atomic.Uint64
+	reportError                     func(error)
 }
 
 // NewController creates a new span controller
@@ -178,6 +180,8 @@ func (c *Controller) AdvanceMaintainerCommittedCheckpointTs(ts uint64) {
 	c.maintainerCommittedCheckpointTs.Store(ts)
 }
 
+func (c *Controller) SetErrorReporter(report func(error)) { c.reportError = report }
+
 // AddNewTable adds a new table to the span controller
 // This is a complex business logic method that handles table splitting and span creation
 func (c *Controller) AddNewTable(table commonEvent.Table, startTs uint64) {
@@ -189,6 +193,15 @@ func (c *Controller) AddNewTable(table commonEvent.Table, startTs uint64) {
 		return
 	}
 
+	committed := c.GetMaintainerCommittedCheckpointTs()
+	if table.Restored && startTs < committed {
+		err := errors.ErrChangefeedUnretryable.GenWithStack(
+			"new table %d checkpoint boundary exceeded: startTs=%d, checkpointTs=%d", table.TableID, startTs, committed)
+		if c.reportError != nil {
+			c.reportError(err)
+		}
+		return
+	}
 	keyspaceID := c.GetkeyspaceID()
 
 	span := common.TableIDToComparableSpan(keyspaceID, table.TableID)
