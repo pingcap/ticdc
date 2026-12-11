@@ -15,6 +15,7 @@
 package open
 
 import (
+	"bytes"
 	"encoding/base64"
 	"io"
 	"strconv"
@@ -662,7 +663,7 @@ func (f *fastRowDecoder) appendFastCol(idx int, fc *fastCol, ft types.FieldType,
 		if fc.kind != valString {
 			return false
 		}
-		if !isBinary(fc.flag) {
+		if !isBinary(fc.flag) || bytes.IndexByte(raw, '\\') < 0 {
 			chk.AppendBytes(idx, raw)
 			return true
 		}
