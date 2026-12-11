@@ -47,13 +47,16 @@ import (
 	"github.com/pingcap/tidb/pkg/objstore"
 	"github.com/pingcap/tidb/pkg/objstore/storeapi"
 	"go.uber.org/zap"
+	"golang.org/x/sync/errgroup"
 )
 
 const (
 	storageScanInterval = 2 * time.Second
 	// The deepest data directory is <schema>/<table>/<version>/<partition>/<date>.
-	storageDiscoveryDepth = 5
-	defaultS3Region       = "us-east-1"
+	storageDiscoveryDepth   = 5
+	defaultS3Region         = "us-east-1"
+	storageReadBatchFiles   = 16
+	multiDispatcherSentinel = "\x00"
 )
 
 // storageMetadata decodes the root cloud-storage metadata checkpoint file.
@@ -69,22 +72,26 @@ type storageIndexRange struct {
 
 // storageRange represents a pending sequential cursor over DML files under key.
 type storageRange struct {
-	key   cloudstorage.DMLPathKey
-	index cloudstorage.FileIndex
-	end   uint64 // The pending range is expanded one file at a time.
+	key             cloudstorage.DMLPathKey
+	index           cloudstorage.FileIndex
+	end             uint64 // The pending range is expanded one file at a time.
+	multiDispatcher bool
 }
 
-// storageTableKey identifies one physical table/partition for synthetic TableID allocation.
-type storageTableKey struct {
-	schema    string
-	table     string
-	partition int64
+type storageFileReadSpec struct {
+	item    storageRange
+	schema  *cloudstorage.SchemaFile
+	tableID int64
+	isMulti bool
+	path    string
+	data    []byte
 }
 
 // storageReader incrementally scans cloud-storage schema and DML index files.
 type storageReader struct {
 	// tableIDs assigns stable synthetic TableIDs per (schema, table, partition).
-	tableIDs         map[storageTableKey]int64
+	tableIDs         map[common.TableName]int64
+	tableDispatchers map[int64]string
 	nextTableID      int64
 	storage          storeapi.Storage
 	dateSeparator    config.DateSeparator
@@ -129,16 +136,17 @@ func newStorageReader(ctx context.Context, opts Options) *storageReader {
 	}
 
 	reader := &storageReader{
-		storage:        storage,
-		dateSeparator:  util.GetOrZero(replicaConfig.Sink.DateSeparator),
-		fileExtension:  helper.GetFileExtension(opts.CodecConfig.Protocol),
-		fileIndexWidth: util.GetOrZero(replicaConfig.Sink.FileIndexWidth),
-		scanInterval:   scanInterval,
-		schemas:        make(map[cloudstorage.SchemaPathKey]*cloudstorage.SchemaFile),
-		pathTableKeys:  make(map[string]string),
-		fileIndices:    make(map[cloudstorage.DMLPathKey]map[cloudstorage.FileIndexKey]uint64),
-		ddlWatermarks:  make(map[string]uint64),
-		tableIDs:       make(map[storageTableKey]int64),
+		storage:          storage,
+		dateSeparator:    util.GetOrZero(replicaConfig.Sink.DateSeparator),
+		fileExtension:    helper.GetFileExtension(opts.CodecConfig.Protocol),
+		fileIndexWidth:   util.GetOrZero(replicaConfig.Sink.FileIndexWidth),
+		scanInterval:     scanInterval,
+		schemas:          make(map[cloudstorage.SchemaPathKey]*cloudstorage.SchemaFile),
+		pathTableKeys:    make(map[string]string),
+		fileIndices:      make(map[cloudstorage.DMLPathKey]map[cloudstorage.FileIndexKey]uint64),
+		ddlWatermarks:    make(map[string]uint64),
+		tableIDs:         make(map[common.TableName]int64),
+		tableDispatchers: make(map[int64]string),
 	}
 
 	switch opts.UpstreamURI.Scheme {
@@ -155,36 +163,39 @@ func newStorageReader(ctx context.Context, opts Options) *storageReader {
 	return reader
 }
 
-func (c *storageReader) ddlWatermark(table string) uint64 {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.ddlWatermarks[table]
+func (c *storageReader) schemaWatermarkLocked(key cloudstorage.SchemaPathKey, schema *cloudstorage.SchemaFile) uint64 {
+	if schema != nil && schema.Schema != "" {
+		return c.ddlWatermarks[common.QuoteSchema(schema.Schema, schema.Table)]
+	}
+	pathKey := key.GetKey()
+	if realKey, ok := c.pathTableKeys[pathKey]; ok {
+		return c.ddlWatermarks[realKey]
+	}
+	return c.ddlWatermarks[pathKey]
 }
 
 func (c *storageReader) schemaWatermark(key cloudstorage.SchemaPathKey, schema *cloudstorage.SchemaFile) uint64 {
-	if schema != nil && schema.Schema != "" {
-		return c.ddlWatermark(common.QuoteSchema(schema.Schema, schema.Table))
-	}
-	if realKey, ok := c.pathTableKeys[key.GetKey()]; ok {
-		return c.ddlWatermark(realKey)
-	}
-	return c.ddlWatermark(key.GetKey())
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.schemaWatermarkLocked(key, schema)
 }
 
 func (c *storageReader) scanFiles(ctx context.Context) (map[cloudstorage.DMLPathKey]map[cloudstorage.FileIndexKey]storageIndexRange, error) {
 	// Read already rejects older schema versions after observing their DDL.
 	// Retire those caches at the next scan, after its captured inputs are drained.
+	c.mu.Lock()
 	for key := range c.fileIndices {
-		if key.TableVersion < c.schemaWatermark(key.SchemaPathKey, c.schemas[key.SchemaPathKey]) {
+		if key.TableVersion < c.schemaWatermarkLocked(key.SchemaPathKey, c.schemas[key.SchemaPathKey]) {
 			delete(c.fileIndices, key)
 		}
 	}
 
 	for key, schema := range c.schemas {
-		if key.TableVersion < c.schemaWatermark(key, schema) {
+		if key.TableVersion < c.schemaWatermarkLocked(key, schema) {
 			delete(c.schemas, key)
 		}
 	}
+	c.mu.Unlock()
 
 	files := make(map[cloudstorage.DMLPathKey]map[cloudstorage.FileIndexKey]storageIndexRange)
 
@@ -352,7 +363,7 @@ func (c *storageReader) addIndex(
 func (c *storageReader) listEntries(ctx context.Context, dir string) ([]string, []string, error) {
 	if c.localPath != "" {
 		entries, err := os.ReadDir(filepath.Join(c.localPath, filepath.FromSlash(dir)))
-		if os.IsNotExist(err) {
+		if errors.Is(err, os.ErrNotExist) {
 			return nil, nil, nil
 		}
 		if err != nil {
@@ -368,9 +379,6 @@ func (c *storageReader) listEntries(ctx context.Context, dir string) ([]string, 
 			}
 			files = append(files, entry.Name())
 		}
-
-		slices.Sort(dirs)
-		slices.Sort(files)
 
 		return dirs, files, nil
 	}
@@ -500,7 +508,7 @@ func (c *storageReader) Read(ctx context.Context) ([]*Payload, error) {
 					zap.Int("tables", len(c.schemas)),
 					zap.Duration("duration", c.scanDuration))
 				c.dispatchedFiles = 0
-				return []*Payload{{Watermark: c.sourceCheckpoint}}, nil
+				return []*Payload{{Kind: PayloadStorageWatermark, Watermark: c.sourceCheckpoint}}, nil
 			}
 			if c.scanned {
 				select {
@@ -527,69 +535,151 @@ func (c *storageReader) Read(ctx context.Context) ([]*Payload, error) {
 		if c.sourceCheckpoint > 0 && key.TableVersion > 0 {
 			if candidate := min(key.TableVersion-1, c.sourceCheckpoint); candidate > c.watermark {
 				c.watermark = candidate
-				return []*Payload{{Watermark: candidate}}, nil
+				return []*Payload{{Kind: PayloadStorageWatermark, Watermark: candidate}}, nil
 			}
 		}
 		schema := c.schemas[key.SchemaPathKey]
 		ddlWatermark := c.schemaWatermark(key.SchemaPathKey, schema)
 
-		switch {
-		case item.index.Idx < item.end && key.TableVersion >= ddlWatermark:
-			c.ranges[0].index.Idx++
-		default:
-			c.ranges[0] = storageRange{}
-			c.ranges = c.ranges[1:]
-			if len(c.ranges) == 0 {
-				c.ranges = nil
+		if key.IsSchemaFileDMLPathKey() {
+			c.popHeadRange()
+			if schema.Query == "" || key.TableVersion <= ddlWatermark {
+				continue
 			}
-			c.dispatchedFiles++
-		}
-
-		if schema == nil {
-			log.Panic("storage DML file has no matching schema",
-				zap.String("schema", key.Schema),
-				zap.String("table", key.Table),
-				zap.Uint64("tableVersion", key.TableVersion))
-		}
-
-		if key.IsSchemaFileDMLPathKey() && (schema.Query == "" || key.TableVersion <= ddlWatermark) {
-			continue
+			return []*Payload{{Kind: PayloadStorageDDL, File: &File{Schema: schema}}}, nil
 		}
 
 		if key.TableVersion < ddlWatermark {
+			c.popHeadRange()
 			c.fileIndices[key][item.index.FileIndexKey] = max(item.index.Idx, item.end)
 			continue
 		}
 
-		if key.IsSchemaFileDMLPathKey() {
-			return []*Payload{{File: &File{Schema: schema}}}, nil
+		specs := c.collectDMLBatch(ddlWatermark)
+		if len(specs) == 1 {
+			data, err := c.storage.ReadFile(ctx, specs[0].path)
+			if err != nil {
+				return nil, err
+			}
+			specs[0].data = data
+		} else {
+			g, gCtx := errgroup.WithContext(ctx)
+			for i := range specs {
+				g.Go(func() error {
+					var err error
+					specs[i].data, err = c.storage.ReadFile(gCtx, specs[i].path)
+					return err
+				})
+			}
+			if err := g.Wait(); err != nil {
+				return nil, err
+			}
 		}
 
-		schemaName, tableName := key.Schema, key.Table
-		if schema.Schema != "" {
-			schemaName, tableName = schema.Schema, schema.Table
+		payloads := make([]*Payload, len(specs))
+		for i, spec := range specs {
+			c.fileIndices[spec.item.key][spec.item.index.FileIndexKey] = spec.item.index.Idx
+			payloads[i] = &Payload{
+				Kind:  PayloadStorageDML,
+				Value: spec.data,
+				File: &File{
+					Schema:          spec.schema,
+					TableID:         spec.tableID,
+					MultiDispatcher: spec.isMulti,
+				},
+			}
 		}
-
-		idKey := storageTableKey{
-			schema:    schemaName,
-			table:     tableName,
-			partition: key.PartitionNum,
-		}
-
-		tableID := c.tableIDs[idKey]
-		if tableID == 0 {
-			c.nextTableID++
-			tableID = c.nextTableID
-			c.tableIDs[idKey] = tableID
-		}
-
-		data, err := c.readDMLFile(ctx, item, schema, tableID)
-		if err != nil {
-			return nil, err
-		}
-
-		return []*Payload{data}, nil
+		return payloads, nil
 	}
+}
+
+func (c *storageReader) popHeadRange() storageRange {
+	item := c.ranges[0]
+	c.ranges[0] = storageRange{}
+	c.ranges = c.ranges[1:]
+	if len(c.ranges) == 0 {
+		c.ranges = nil
+	}
+	c.dispatchedFiles++
+	return item
+}
+
+func (c *storageReader) resolveTableMeta(item storageRange, schema *cloudstorage.SchemaFile) (int64, bool) {
+	schemaName, tableName := item.key.Schema, item.key.Table
+	if schema.Schema != "" {
+		schemaName, tableName = schema.Schema, schema.Table
+	}
+	idKey := common.TableName{
+		Schema:  schemaName,
+		Table:   tableName,
+		TableID: item.key.PartitionNum,
+	}
+	tableID := c.tableIDs[idKey]
+	if tableID == 0 {
+		c.nextTableID++
+		tableID = c.nextTableID
+		c.tableIDs[idKey] = tableID
+	}
+
+	prev, ok := c.tableDispatchers[tableID]
+	if prev == multiDispatcherSentinel {
+		return tableID, true
+	}
+	if item.multiDispatcher {
+		c.tableDispatchers[tableID] = multiDispatcherSentinel
+		return tableID, true
+	}
+	if disp := item.index.DispatcherID; disp != "" {
+		if !ok {
+			c.tableDispatchers[tableID] = disp
+		} else if prev != disp {
+			c.tableDispatchers[tableID] = multiDispatcherSentinel
+			return tableID, true
+		}
+	}
+	return tableID, false
+}
+
+func (c *storageReader) collectDMLBatch(firstDDLWatermark uint64) []storageFileReadSpec {
+	specs := make([]storageFileReadSpec, 0, min(len(c.ranges), storageReadBatchFiles))
+	ddlWatermark := firstDDLWatermark
+	var prevKey cloudstorage.SchemaPathKey
+
+	for len(specs) < storageReadBatchFiles && len(c.ranges) > 0 {
+		head := c.ranges[0]
+		key := head.key
+		if len(specs) > 0 {
+			if key.IsSchemaFileDMLPathKey() {
+				break
+			}
+			if c.sourceCheckpoint > 0 && key.TableVersion > 0 && min(key.TableVersion-1, c.sourceCheckpoint) > c.watermark {
+				break
+			}
+			if key.SchemaPathKey != prevKey {
+				ddlWatermark = c.schemaWatermark(key.SchemaPathKey, c.schemas[key.SchemaPathKey])
+			}
+			if key.TableVersion < ddlWatermark {
+				break
+			}
+		}
+		prevKey = key.SchemaPathKey
+		schema := c.schemas[key.SchemaPathKey]
+		item := head
+		if item.index.Idx < item.end {
+			c.ranges[0].index.Idx++
+		} else {
+			item = c.popHeadRange()
+		}
+		tableID, isMulti := c.resolveTableMeta(item, schema)
+		specs = append(specs, storageFileReadSpec{
+			item:    item,
+			schema:  schema,
+			tableID: tableID,
+			isMulti: isMulti,
+			path:    item.key.GenerateDMLFilePath(&item.index, c.fileExtension, c.fileIndexWidth),
+		})
+	}
+	return specs
 }
 
 func (c *storageReader) scanInputs(ctx context.Context) error {
@@ -642,6 +732,7 @@ func (c *storageReader) scanInputs(ctx context.Context) error {
 			return -1
 		})
 
+		multiDispatcher := len(indexKeys) > 1
 		for _, indexKey := range indexKeys {
 			span := files[key][indexKey]
 			c.ranges = append(c.ranges, storageRange{
@@ -650,28 +741,13 @@ func (c *storageReader) scanInputs(ctx context.Context) error {
 					FileIndexKey: indexKey,
 					Idx:          span.start,
 				},
-				end: span.end,
+				end:             span.end,
+				multiDispatcher: multiDispatcher,
 			})
 		}
 	}
 
 	return nil
-}
-
-func (c *storageReader) readDMLFile(ctx context.Context, item storageRange, schema *cloudstorage.SchemaFile, tableID int64) (*Payload, error) {
-	path := item.key.GenerateDMLFilePath(&item.index, c.fileExtension, c.fileIndexWidth)
-
-	data, err := c.storage.ReadFile(ctx, path)
-	if err != nil {
-		return nil, err
-	}
-
-	c.fileIndices[item.key][item.index.FileIndexKey] = item.index.Idx
-
-	return &Payload{
-		Value: data,
-		File:  &File{Schema: schema, TableID: tableID},
-	}, nil
 }
 
 // storageReader scans files in order, so its inputs carry no partition.
@@ -699,9 +775,6 @@ func newS3Client(ctx context.Context, uri *url.URL) *s3.Client {
 	}
 
 	s3Backend := backend.GetS3()
-	if s3Backend == nil {
-		log.Panic("storage client initialization failed", zap.String("uri", util.MaskSensitiveDataInURIForError(uri.String())))
-	}
 
 	region := s3Backend.GetRegion()
 	cfgOpts := []func(*awsconfig.LoadOptions) error{

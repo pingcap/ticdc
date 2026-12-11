@@ -478,10 +478,46 @@ func TestSchemaFile(t *testing.T) {
 
 	tableInfo = schemaFile.TableInfo()
 	require.Len(t, tableInfo.GetColumns(), 4)
+	require.Equal(t, uint64(100), tableInfo.GetUpdateTS())
 
 	event = schemaFile.DDLEvent()
 	require.Equal(t, byte(timodel.ActionAddColumn), event.Type)
 	require.Equal(t, uint64(100), event.FinishedTs)
+	require.Equal(t, commonEvent.InfluenceTypeNormal, event.BlockedTables.InfluenceType)
+}
+
+func TestSchemaFileDDLEventScopeAndBlockedTables(t *testing.T) {
+	t.Parallel()
+
+	dbDDL := (&SchemaFile{
+		Schema:       "db1",
+		TableVersion: 110,
+		Type:         byte(timodel.ActionCreateSchema),
+		Query:        "CREATE DATABASE db1",
+	}).DDLEvent()
+	require.Equal(t, commonEvent.InfluenceTypeDB, dbDDL.BlockedTables.InfluenceType)
+
+	globalDDL := (&SchemaFile{
+		TableVersion: 120,
+		Type:         byte(timodel.ActionCreateView),
+		Schema:       "db1",
+		Table:        "v1",
+		Query:        "CREATE VIEW db1.v1 AS SELECT 1",
+	}).DDLEvent()
+	require.Equal(t, commonEvent.InfluenceTypeAll, globalDDL.BlockedTables.InfluenceType)
+
+	renameDDL := (&SchemaFile{
+		Schema:       "db1",
+		Table:        "t2",
+		TableVersion: 130,
+		Type:         byte(timodel.ActionRenameTable),
+		Query:        "RENAME TABLE db1.t1 TO db1.t2",
+	}).DDLEvent()
+	require.Equal(t, commonEvent.InfluenceTypeNormal, renameDDL.BlockedTables.InfluenceType)
+	require.ElementsMatch(t, []commonEvent.SchemaTableName{
+		{SchemaName: "db1", TableName: "t1"},
+		{SchemaName: "db1", TableName: "t2"},
+	}, renameDDL.BlockedTableNames)
 }
 
 func TestSchemaFileGenFilePath(t *testing.T) {

@@ -18,8 +18,8 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"fmt"
-	"maps"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -43,44 +43,13 @@ import (
 	"golang.org/x/text/encoding/charmap"
 )
 
-type bufferedJSONDecoder struct {
-	buf     *bytes.Buffer
-	decoder *json.Decoder
-}
-
-func newBufferedJSONDecoder() *bufferedJSONDecoder {
-	buf := new(bytes.Buffer)
-	decoder := json.NewDecoder(buf)
-	return &bufferedJSONDecoder{
-		buf:     buf,
-		decoder: decoder,
-	}
-}
-
-// Write writes data to the buffer.
-func (b *bufferedJSONDecoder) Write(data []byte) (n int, err error) {
-	return b.buf.Write(data)
-}
-
-// Decode decodes the buffer into the original message.
-func (b *bufferedJSONDecoder) Decode(v interface{}) error {
-	return b.decoder.Decode(v)
-}
-
-// Len returns the length of the buffer.
-func (b *bufferedJSONDecoder) Len() int {
-	return b.buf.Len()
-}
-
-// Bytes returns the buffer content.
-func (b *bufferedJSONDecoder) Bytes() []byte {
-	return b.buf.Bytes()
-}
-
 // decoder decodes the byte into the original message.
 type decoder struct {
-	msg     canalJSONMessageInterface
-	decoder *bufferedJSONDecoder
+	msg       canalJSONMessageInterface
+	buf       []byte
+	pending   []byte
+	fast      canalFastDecoder
+	fastReady bool
 
 	config *common.Config
 
@@ -110,7 +79,6 @@ func NewDecoder(
 
 	return &decoder{
 		config:       codecConfig,
-		decoder:      newBufferedJSONDecoder(),
 		storage:      storage,
 		upstreamTiDB: db,
 		cache:        common.NewTableInfoProvider(),
@@ -126,32 +94,81 @@ func (d *decoder) AddKeyValue(_, value []byte) {
 			zap.Any("value", util.RedactAny(value)),
 			zap.Error(err))
 	}
-	if _, err = d.decoder.Write(value); err != nil {
-		log.Panic("add value to the decoder failed", zap.Any("value", util.RedactAny(value)), zap.Error(err))
+	d.fastReady = false
+	if len(d.buf) == 0 {
+		d.pending = common.ResetScratch(d.pending)
+		d.buf = value
+		return
 	}
+	if len(d.buf)+len(value) <= cap(d.pending) {
+		n := copy(d.pending[:cap(d.pending)], d.buf)
+		d.pending = append(d.pending[:n], value...)
+	} else {
+		d.pending = slices.Concat(d.buf, value)
+	}
+	d.buf = d.pending
 }
 
 // HasNext implements the Decoder interface
 func (d *decoder) HasNext() (common.MessageType, bool) {
-	if d.decoder.Len() == 0 {
+	d.fastReady = false
+	d.msg = nil
+
+	d.buf = bytes.TrimLeft(d.buf, " \t\r\n")
+	if len(d.buf) == 0 {
+		d.buf = nil
+		d.pending = common.ResetScratch(d.pending)
 		return common.MessageTypeUnknown, false
 	}
 
+	consumed, ok := d.fast.parseMessage(d.buf, d.config.EnableTiDBExtension, func(schema, table string, commitTs uint64) (*commonType.TableInfo, *canalLayout) {
+		if d.cache == nil {
+			return nil, nil
+		}
+		_, tableInfo, meta := d.cache.ReadAtWithMeta(schema, table, commitTs)
+		layout, _ := meta.(*canalLayout)
+		return tableInfo, layout
+	})
+	if ok {
+		d.buf = d.buf[consumed:]
+		d.fastReady = true
+		return common.MessageTypeRow, true
+	}
+
+	var rawObj []byte
+	if consumed > 0 {
+		rawObj = d.buf[:consumed]
+	} else {
+		dec := jsontext.NewDecoder(bytes.NewReader(d.buf), jsontext.AllowDuplicateNames(true))
+		val, err := dec.ReadValue()
+		if err != nil {
+			log.Panic("canal-json decode failed",
+				zap.ByteString("data", d.buf),
+				zap.Error(err))
+		}
+		consumed = int(dec.InputOffset())
+		rawObj = d.buf[consumed-len(val) : consumed]
+	}
+
+	d.msg = unmarshalCanalMessage(rawObj, d.buf, d.config.EnableTiDBExtension)
+	d.buf = d.buf[consumed:]
+	return d.msg.messageType(), true
+}
+
+func unmarshalCanalMessage(rawObj, fullData []byte, enableTiDBExtension bool) canalJSONMessageInterface {
 	var msg canalJSONMessageInterface = &JSONMessage{}
-	if d.config.EnableTiDBExtension {
+	if enableTiDBExtension {
 		msg = &canalJSONMessageWithTiDBExtension{
 			JSONMessage: &JSONMessage{},
 			Extensions:  &tidbExtension{},
 		}
 	}
-
-	if err := d.decoder.Decode(msg); err != nil {
+	if err := json.Unmarshal(rawObj, msg); err != nil {
 		log.Panic("canal-json decode failed",
-			zap.ByteString("data", d.decoder.Bytes()),
+			zap.ByteString("data", fullData),
 			zap.Error(err))
 	}
-	d.msg = msg
-	return d.msg.messageType(), true
+	return msg
 }
 
 func (d *decoder) assembleClaimCheckDMLEvent(
@@ -289,6 +306,10 @@ func (d *decoder) assembleHandleKeyOnlyDMLEvent(
 // NextDMLEvent implements the Decoder interface
 // `HasNext` should be called before this.
 func (d *decoder) NextDMLEvent() *commonEvent.DMLEvent {
+	if d.fastReady {
+		d.fastReady = false
+		return d.fast.buildDMLEvent()
+	}
 	if d.msg == nil || d.msg.messageType() != common.MessageTypeRow {
 		messageType := common.MessageTypeUnknown
 		if d.msg != nil {
@@ -315,11 +336,7 @@ func (d *decoder) decodeDMLMessage(msg canalJSONMessageInterface) *commonEvent.D
 	return d.canalJSONMessage2DMLEvent(msg, true)
 }
 
-func (d *decoder) canalJSONMessage2DMLEvent(
-	msg canalJSONMessageInterface, cacheable bool,
-) *commonEvent.DMLEvent {
-	tableInfo := d.queryTableInfo(msg, cacheable)
-
+func buildCanalDMLEvent(tableInfo *commonType.TableInfo, msg canalJSONMessageInterface) *commonEvent.DMLEvent {
 	result := new(commonEvent.DMLEvent)
 	result.TableInfo = tableInfo
 	result.StartTs = msg.getCommitTs()
@@ -329,9 +346,7 @@ func (d *decoder) canalJSONMessage2DMLEvent(
 	if msg.eventType() == canal.EventType_UPDATE {
 		rowCap = 2
 	}
-	var release func()
-	result.Rows, release = common.NewRowsChunk(tableInfo.GetFieldSlice(), rowCap)
-	result.AddPostFlushFunc(release)
+	result.Rows = common.NewPooledRowsChunk(tableInfo.GetFieldSlice(), rowCap)
 	result.Length++
 
 	columns := tableInfo.GetColumns()
@@ -360,6 +375,12 @@ func (d *decoder) canalJSONMessage2DMLEvent(
 		log.Panic("unknown event type for the DML event", zap.Any("eventType", msg.eventType()))
 	}
 	return result
+}
+
+func (d *decoder) canalJSONMessage2DMLEvent(
+	msg canalJSONMessageInterface, cacheable bool,
+) *commonEvent.DMLEvent {
+	return buildCanalDMLEvent(d.queryTableInfo(msg, cacheable), msg)
 }
 
 // NextDDLEvent implements the Decoder interface
@@ -538,47 +559,6 @@ func (d *decoder) ShareTableInfo(cache *common.TableInfoProvider) {
 	d.cache = cache
 }
 
-type canalLayout struct {
-	mysqlTypes map[string]string
-	pkNames    []string
-}
-
-func (l *canalLayout) matches(msg canalJSONMessageInterface) bool {
-	if !samePKNames(l.pkNames, msg.getPKNames()) {
-		return false
-	}
-	types := msg.getMySQLType()
-	if msg.eventType() != canal.EventType_DELETE && len(types) != len(l.mysqlTypes) {
-		return false
-	}
-	for col, typ := range types {
-		if cached, ok := l.mysqlTypes[col]; !ok || cached != typ {
-			return false
-		}
-	}
-	return true
-}
-
-func samePKNames(lhs, rhs []string) bool {
-	if len(lhs) != len(rhs) {
-		return false
-	}
-	if slices.Equal(lhs, rhs) {
-		return true
-	}
-	for _, name := range rhs {
-		if !slices.Contains(lhs, name) {
-			return false
-		}
-	}
-	for _, name := range lhs {
-		if !slices.Contains(rhs, name) {
-			return false
-		}
-	}
-	return true
-}
-
 func (d *decoder) queryTableInfo(
 	msg canalJSONMessageInterface, cacheable bool,
 ) *commonType.TableInfo {
@@ -609,10 +589,7 @@ func (d *decoder) queryTableInfo(
 			}
 			writeVersion = commitTs
 		}
-		layout := &canalLayout{
-			mysqlTypes: maps.Clone(msg.getMySQLType()),
-			pkNames:    slices.Clone(msg.getPKNames()),
-		}
+		layout := buildCanalLayout(tableInfo, msg.getMySQLType(), msg.getPKNames())
 		d.cache.WriteWithMeta(schemaName, tableName, writeVersion, tableInfo, layout)
 	}
 	return tableInfo

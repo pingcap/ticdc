@@ -1,0 +1,419 @@
+// Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package writer
+
+import (
+	"encoding/binary"
+	"hash/maphash"
+
+	"github.com/pingcap/ticdc/pkg/common"
+	"github.com/pingcap/ticdc/pkg/common/event"
+	timodel "github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
+	"github.com/pingcap/tidb/pkg/util/chunk"
+)
+
+type tablePartition struct {
+	tableID   int64
+	partition int32
+}
+
+type mutationBucket struct {
+	// keys holds active dedup keys belonging to this TSO bucket.
+	keys map[mutationKey]struct{}
+	// minCommitTs tracks the earliest CommitTs present in keys.
+	minCommitTs uint64
+	// maxCommitTs tracks the latest CommitTs present in keys so expired buckets can drop whole.
+	maxCommitTs uint64
+}
+
+type tableMutations struct {
+	// buckets stores TSO-shifted dedup buckets keyed by commitTs >> mutationBucketShift.
+	buckets map[uint64]*mutationBucket
+	// count tracks total active dedup keys retained across all buckets for this table.
+	count int
+	// minCommitTs caches the earliest CommitTs across buckets to skip unnecessary pruning.
+	minCommitTs uint64
+	// watermark stores the latest per-table stream watermark for single-partition tables.
+	watermark uint64
+	// pending stores the earliest per-table CommitTs still pending in Conductor.
+	pending uint64
+	// checkpoint stores the per-table durable checkpoint up to which keys are reclaimed.
+	checkpoint uint64
+}
+
+// mutationKey identifies one logical row mutation in the active dedup window
+// for a single table using a pointer-free 128-bit maphash digest (folding
+// rowType and the row's key columns).
+type mutationKey struct {
+	commitTs uint64
+	rowHash  [2]uint64
+}
+
+// mutationStore tracks active per-table dedup windows and reuses single-goroutine
+// hashers and in-flight bound scratch space.
+type mutationStore struct {
+	// tables indexes active dedup state by physical table ID and source partition.
+	tables map[tablePartition]*tableMutations
+	// count tracks total active dedup keys across all tables.
+	count int
+	// bytes stores the estimated heap bytes of all retained keys and buckets.
+	bytes int64
+	// pendingBounds is a lazy scratch map populated during per-partition checkpoint pruning.
+	pendingBounds map[tablePartition]uint64
+	// inFlightBounds is a lazy scratch map populated during per-partition checkpoint pruning.
+	inFlightBounds map[tablePartition]uint64
+	// hashers computes a 128-bit row key digest using two independent maphash seeds.
+	hashers [2]maphash.Hash
+}
+
+func newMutationStore() mutationStore {
+	s := mutationStore{
+		tables: make(map[tablePartition]*tableMutations),
+	}
+	s.hashers[0].SetSeed(rowHashSeeds[0])
+	s.hashers[1].SetSeed(rowHashSeeds[1])
+	return s
+}
+
+func (s *mutationStore) ensureTable(key tablePartition) *tableMutations {
+	tm := s.tables[key]
+	if tm == nil {
+		tm = &tableMutations{}
+		s.tables[key] = tm
+	}
+	return tm
+}
+
+func (s *mutationStore) advanceTable(key tablePartition, watermark, pending, globalCheckpoint uint64) {
+	tm := s.tables[key]
+	if tm == nil {
+		if watermark <= globalCheckpoint {
+			return
+		}
+		tm = s.ensureTable(key)
+	}
+	tm.watermark = max(tm.watermark, watermark)
+	tm.pending = pending
+}
+
+func (s *mutationStore) clearTableWatermarks(globalCheckpoint uint64) {
+	for key, tm := range s.tables {
+		tm.watermark = 0
+		tm.pending = 0
+		if tm.count == 0 && tm.checkpoint <= globalCheckpoint {
+			delete(s.tables, key)
+		}
+	}
+}
+
+func tableThroughWatermark(tm *tableMutations, pendingMinTs, inFlightMinTs uint64) uint64 {
+	through := tm.watermark
+	if tm.pending != 0 {
+		through = min(through, tm.pending-1)
+	}
+	if pendingMinTs != 0 {
+		through = min(through, pendingMinTs-1)
+	}
+	if inFlightMinTs != 0 {
+		through = min(through, inFlightMinTs-1)
+	}
+	return through
+}
+
+func (s *mutationStore) needsPartitionBounds(globalCheckpoint uint64) bool {
+	for _, tm := range s.tables {
+		if tm.watermark > max(globalCheckpoint, tm.checkpoint) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *mutationStore) advanceTableCheckpoints(
+	globalCheckpoint uint64,
+	pending []pendingDML,
+	inFlightBounds map[tablePartition]uint64,
+) {
+	if len(s.tables) == 0 {
+		return
+	}
+
+	needTableBounds := s.needsPartitionBounds(globalCheckpoint)
+	var pendingBounds map[tablePartition]uint64
+	if needTableBounds && len(pending) > 0 {
+		if s.pendingBounds == nil {
+			s.pendingBounds = make(map[tablePartition]uint64)
+		} else {
+			clear(s.pendingBounds)
+		}
+		for _, item := range pending {
+			key := tablePartition{tableID: item.dml.PhysicalTableID, partition: item.partition}
+			if prev := s.pendingBounds[key]; prev == 0 || item.dml.CommitTs < prev {
+				s.pendingBounds[key] = item.dml.CommitTs
+			}
+		}
+		pendingBounds = s.pendingBounds
+	}
+
+	for key, tm := range s.tables {
+		through := globalCheckpoint
+		if needTableBounds && tm.watermark > max(globalCheckpoint, tm.checkpoint) {
+			through = max(through, tableThroughWatermark(tm, pendingBounds[key], inFlightBounds[key]))
+		}
+		tm.checkpoint = max(tm.checkpoint, through)
+		s.pruneTable(tm)
+		if tm.count == 0 && tm.checkpoint <= globalCheckpoint && tm.watermark <= globalCheckpoint {
+			delete(s.tables, key)
+		}
+	}
+}
+
+func (s *mutationStore) pruneTable(tm *tableMutations) {
+	if tm.count == 0 || tm.checkpoint < tm.minCommitTs {
+		return
+	}
+	var nextMin uint64
+	for bid, b := range tm.buckets {
+		if b.maxCommitTs <= tm.checkpoint {
+			dropped := len(b.keys)
+			delete(tm.buckets, bid)
+			tm.count -= dropped
+			s.count -= dropped
+			s.bytes -= int64(dropped)*mutationEntryOverheadBytes + mutationBucketOverheadBytes
+			continue
+		}
+		if b.minCommitTs > tm.checkpoint {
+			if nextMin == 0 || b.minCommitTs < nextMin {
+				nextMin = b.minCommitTs
+			}
+			continue
+		}
+		if bMin := s.pruneBucket(tm, bid, b); bMin != 0 && (nextMin == 0 || bMin < nextMin) {
+			nextMin = bMin
+		}
+	}
+	tm.minCommitTs = nextMin
+	if tm.count == 0 {
+		tm.buckets = nil
+	}
+}
+
+func (s *mutationStore) pruneBucket(tm *tableMutations, bid uint64, b *mutationBucket) uint64 {
+	var bMin, bMax uint64
+	for key := range b.keys {
+		if key.commitTs <= tm.checkpoint {
+			delete(b.keys, key)
+			tm.count--
+			s.count--
+			s.bytes -= mutationEntryOverheadBytes
+			continue
+		}
+		if bMin == 0 || key.commitTs < bMin {
+			bMin = key.commitTs
+		}
+		bMax = max(bMax, key.commitTs)
+	}
+	if len(b.keys) == 0 {
+		delete(tm.buckets, bid)
+		s.bytes -= mutationBucketOverheadBytes
+		return 0
+	}
+	b.minCommitTs = bMin
+	b.maxCommitTs = bMax
+	return bMin
+}
+
+func (s *mutationStore) hashRowKey(
+	cols []*timodel.ColumnInfo,
+	keyOffsets []int,
+	rowType common.RowType,
+	keyRow *chunk.Row,
+) ([2]uint64, bool) {
+	s.hashers[0].Reset()
+	s.hashers[1].Reset()
+
+	var buf [9]byte
+	buf[0] = byte(rowType)
+	_, _ = s.hashers[0].Write(buf[:1])
+	_, _ = s.hashers[1].Write(buf[:1])
+
+	writeHdr := func(tag byte, v uint64) {
+		buf[0] = tag
+		binary.LittleEndian.PutUint64(buf[1:9], v)
+		_, _ = s.hashers[0].Write(buf[:9])
+		_, _ = s.hashers[1].Write(buf[:9])
+	}
+	writeBytes := func(tag byte, p []byte) {
+		writeHdr(tag, uint64(len(p)))
+		_, _ = s.hashers[0].Write(p)
+		_, _ = s.hashers[1].Write(p)
+	}
+	writeString := func(tag byte, str string) {
+		writeHdr(tag, uint64(len(str)))
+		_, _ = s.hashers[0].WriteString(str)
+		_, _ = s.hashers[1].WriteString(str)
+	}
+
+	for _, offset := range keyOffsets {
+		if keyRow.IsNull(offset) {
+			return [2]uint64{}, false
+		}
+		col := cols[offset]
+		switch col.GetType() {
+		case mysql.TypeTiny, mysql.TypeShort, mysql.TypeInt24, mysql.TypeLong, mysql.TypeLonglong:
+			if mysql.HasUnsignedFlag(col.GetFlag()) {
+				writeHdr(2, keyRow.GetUint64(offset))
+				continue
+			}
+			writeHdr(1, uint64(keyRow.GetInt64(offset)))
+		case mysql.TypeString, mysql.TypeVarString, mysql.TypeVarchar,
+			mysql.TypeTinyBlob, mysql.TypeMediumBlob, mysql.TypeLongBlob, mysql.TypeBlob:
+			writeBytes(3, keyRow.GetBytes(offset))
+		default:
+			value := common.ExtractColVal(keyRow, col, offset)
+			if value == nil {
+				return [2]uint64{}, false
+			}
+			switch v := value.(type) {
+			case int64:
+				writeHdr(1, uint64(v))
+			case uint64:
+				writeHdr(2, v)
+			case string:
+				writeString(3, v)
+			case []byte:
+				writeBytes(3, v)
+			default:
+				writeString(0, common.ColumnValueString(value))
+			}
+		}
+	}
+	return [2]uint64{s.hashers[0].Sum64(), s.hashers[1].Sum64()}, true
+}
+
+// filterRows drops replays covered by durable checkpoints or already written in
+// the active window. Rows of a table without a primary or unique key cannot be
+// matched by key once past checkpoint and pass through.
+func (s *mutationStore) filterRows(dml *event.DMLEvent, partition int32, globalCheckpoint uint64) (*event.DMLEvent, int64) {
+	partKey := tablePartition{tableID: dml.PhysicalTableID, partition: partition}
+	tm := s.tables[partKey]
+	if dml.CommitTs <= globalCheckpoint || (tm != nil && dml.CommitTs <= tm.checkpoint) {
+		return nil, int64(dml.Len())
+	}
+
+	keyColIDs := dml.TableInfo.GetOrderedHandleKeyColumnIDs()
+	if len(keyColIDs) == 0 {
+		return dml, 0
+	}
+	cols := dml.TableInfo.GetColumns()
+	var offsetBuf [8]int
+	keyOffsets := offsetBuf[:0]
+	for _, id := range keyColIDs {
+		keyOffsets = append(keyOffsets, dml.TableInfo.MustGetColumnOffsetByID(id))
+	}
+
+	bid := dml.CommitTs >> mutationBucketShift
+	var bucket *mutationBucket
+	if tm != nil {
+		bucket = tm.buckets[bid]
+	}
+
+	var (
+		keep         []bool
+		seen         int
+		kept         int
+		physicalRows int
+	)
+
+	for row, ok := dml.GetNextRow(); ok; row, ok = dml.GetNextRow() {
+		keyRow := row.Row
+		if row.RowType != common.RowTypeInsert {
+			keyRow = row.PreRow
+		}
+
+		rowHash, hasKey := s.hashRowKey(cols, keyOffsets, row.RowType, &keyRow)
+		retain := true
+		if hasKey {
+			key := mutationKey{
+				commitTs: dml.CommitTs,
+				rowHash:  rowHash,
+			}
+			if bucket != nil {
+				_, exists := bucket.keys[key]
+				retain = !exists
+			}
+			if retain {
+				if tm == nil {
+					tm = s.ensureTable(partKey)
+				}
+				bucket = s.recordKey(tm, bucket, bid, key)
+			}
+		}
+
+		if keep == nil && !retain {
+			keep = make([]bool, seen, dml.Len())
+			for i := range seen {
+				keep[i] = true
+			}
+		}
+		if keep != nil {
+			keep = append(keep, retain)
+		}
+		seen++
+		if retain {
+			kept++
+			physicalRows++
+			if row.RowType == common.RowTypeUpdate {
+				physicalRows++
+			}
+		}
+	}
+
+	dropped := int64(seen - kept)
+	if keep == nil {
+		dml.Rewind()
+		return dml, dropped
+	}
+	if kept == 0 {
+		return nil, dropped
+	}
+	return rebuildDML(dml, keep, physicalRows), dropped
+}
+
+func (s *mutationStore) recordKey(tm *tableMutations, bucket *mutationBucket, bid uint64, key mutationKey) *mutationBucket {
+	if bucket == nil {
+		if tm.buckets == nil {
+			tm.buckets = make(map[uint64]*mutationBucket)
+		}
+		bucket = &mutationBucket{
+			keys:        make(map[mutationKey]struct{}),
+			minCommitTs: key.commitTs,
+			maxCommitTs: key.commitTs,
+		}
+		tm.buckets[bid] = bucket
+		s.bytes += mutationBucketOverheadBytes
+	}
+	bucket.keys[key] = struct{}{}
+	bucket.minCommitTs = min(bucket.minCommitTs, key.commitTs)
+	bucket.maxCommitTs = max(bucket.maxCommitTs, key.commitTs)
+	tm.count++
+	s.count++
+	s.bytes += mutationEntryOverheadBytes
+	if tm.minCommitTs == 0 || key.commitTs < tm.minCommitTs {
+		tm.minCommitTs = key.commitTs
+	}
+	return bucket
+}

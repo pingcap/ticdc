@@ -338,9 +338,7 @@ func assembleEvent(
 	if !isDelete && (hasBefore || updateWithoutBefore) {
 		rowCap = 2
 	}
-	var release func()
-	event.Rows, release = common.NewRowsChunk(event.TableInfo.GetFieldSlice(), rowCap)
-	event.AddPostFlushFunc(release)
+	event.Rows = common.NewPooledRowsChunk(event.TableInfo.GetFieldSlice(), rowCap)
 	event.Length++
 	if isDelete {
 		if hasValue {

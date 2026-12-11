@@ -289,6 +289,51 @@ func TestDebeziumNextDDLEventInvalidatesSharedCache(t *testing.T) {
 	require.Nil(t, afterT2)
 }
 
+func TestDebeziumLayoutMismatchAcrossUnrecordedDDL(t *testing.T) {
+	cfg := common.NewConfig(config.ProtocolDebezium)
+	cfg.EnableTiDBExtension = true
+	dec := NewDecoder(cfg, nil).(*decoder)
+
+	key := map[string]any{"id": int64(1)}
+	val := map[string]any{"source": map[string]any{"db": "test", "table": "t1"}}
+	makeSchema := func(cols ...map[string]any) map[string]any {
+		fields := make([]any, len(cols))
+		for i, col := range cols {
+			fields[i] = col
+		}
+		return map[string]any{
+			"fields": []any{
+				map[string]any{"field": "before"},
+				map[string]any{"field": "after", "fields": fields},
+			},
+		}
+	}
+
+	colID := map[string]any{"field": "id", "tidb_type": "int", "optional": false}
+	colA := map[string]any{"field": "a", "tidb_type": "varchar", "optional": true}
+	colC := map[string]any{"field": "c", "tidb_type": "bigint", "optional": true}
+
+	base := dec.queryTableInfoFromPayload(key, val, makeSchema(colID, colA), 100)
+	require.Len(t, base.GetColumns(), 2)
+	require.Same(t, base, dec.queryTableInfoFromPayload(key, val, makeSchema(colID, colA), 120))
+
+	// Post-DDL ADD COLUMN arriving concurrently before RecordDDL rebuilds without overwriting ts=150.
+	added := dec.queryTableInfoFromPayload(key, val, makeSchema(colID, colA, colC), 180)
+	require.Len(t, added.GetColumns(), 3)
+	require.NotSame(t, base, added)
+	_, lagging := dec.cache.ReadAt("test", "t1", 150)
+	require.Same(t, base, lagging)
+
+	// DROP COLUMN also rebuilds cleanly.
+	dropped := dec.queryTableInfoFromPayload(key, val, makeSchema(colID), 190)
+	require.Len(t, dropped.GetColumns(), 1)
+
+	// MODIFY COLUMN (type change with same column count) also rebuilds cleanly.
+	colIDBig := map[string]any{"field": "id", "tidb_type": "bigint", "optional": false}
+	modified := dec.queryTableInfoFromPayload(key, val, makeSchema(colIDBig), 200)
+	require.Equal(t, mysql.TypeLonglong, modified.GetColumns()[0].GetType())
+}
+
 func TestDebeziumSuiteEnableSchema(t *testing.T) {
 	suite.Run(t, &debeziumSuite{
 		disableSchema: false,

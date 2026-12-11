@@ -15,41 +15,52 @@ package canal
 
 import (
 	"bytes"
-	"encoding/json"
-	"maps"
 
 	"github.com/pingcap/log"
 	commonType "github.com/pingcap/ticdc/pkg/common"
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/sink/codec/common"
 	"github.com/pingcap/ticdc/pkg/util"
-	canal "github.com/pingcap/tiflow/proto/canal"
 	"go.uber.org/zap"
 )
 
-type txnDecoder struct {
+// TxnDecoder decodes batched Canal-JSON transaction payloads sharing table schemas.
+type TxnDecoder struct {
 	data []byte
 
-	config          *common.Config
-	msg             canalJSONMessageInterface
-	tableInfo       *commonType.TableInfo
-	tableMySQLTypes map[string]string
-	tablePKNames    map[string]struct{}
-	cache           *common.TableInfoProvider
+	config       *common.Config
+	msg          canalJSONMessageInterface
+	tableInfo    *commonType.TableInfo
+	tableVersion uint64
+	layout       *canalLayout
+	fast         canalFastDecoder
+	fastReady    bool
+	cache        *common.TableInfoProvider
 }
 
 // NewTxnDecoder return a new CanalJSONTxnEventDecoder.
 func NewTxnDecoder(
 	codecConfig *common.Config,
-) *txnDecoder {
-	return &txnDecoder{
+) *TxnDecoder {
+	return &TxnDecoder{
 		config: codecConfig,
 		cache:  common.NewTableInfoProvider(),
 	}
 }
 
+// SetTableVersion binds subsequent decoded TableInfo instances to version and
+// invalidates cached layout metadata when version changes.
+func (d *TxnDecoder) SetTableVersion(version uint64) {
+	if d.tableVersion == version {
+		return
+	}
+	d.tableVersion = version
+	d.tableInfo = nil
+	d.layout = nil
+}
+
 // AddKeyValue set the key value to the decoder
-func (d *txnDecoder) AddKeyValue(_, value []byte) {
+func (d *TxnDecoder) AddKeyValue(_, value []byte) {
 	value, err := common.Decompress(d.config.LargeMessageHandle.LargeMessageHandleCompression, value)
 	if err != nil {
 		log.Panic("decompress data failed",
@@ -58,27 +69,18 @@ func (d *txnDecoder) AddKeyValue(_, value []byte) {
 			zap.Error(err))
 	}
 	d.data = value
-	d.tableInfo = nil
-	d.tableMySQLTypes = nil
-	d.tablePKNames = nil
+	d.fastReady = false
+	d.msg = nil
 }
 
 // HasNext return true if there is any event can be returned.
-func (d *txnDecoder) HasNext() (common.MessageType, bool) {
+func (d *TxnDecoder) HasNext() (common.MessageType, bool) {
+	d.fastReady = false
+	d.msg = nil
 	if d.data == nil {
 		return common.MessageTypeUnknown, false
 	}
-	var (
-		msg         canalJSONMessageInterface = &JSONMessage{}
-		encodedData []byte
-	)
-
-	if d.config.EnableTiDBExtension {
-		msg = &canalJSONMessageWithTiDBExtension{
-			JSONMessage: &JSONMessage{},
-			Extensions:  &tidbExtension{},
-		}
-	}
+	var encodedData []byte
 
 	idx := bytes.IndexAny(d.data, d.config.Terminator)
 	if idx >= 0 {
@@ -93,16 +95,29 @@ func (d *txnDecoder) HasNext() (common.MessageType, bool) {
 		return common.MessageTypeUnknown, false
 	}
 
-	if err := json.Unmarshal(encodedData, msg); err != nil {
-		log.Panic("canal-json decoder unmarshal data failed",
-			zap.Error(err), zap.ByteString("data", encodedData))
-		return common.MessageTypeUnknown, false
+	if d.tableInfo != nil && d.layout != nil {
+		consumed, ok := d.fast.parseMessage(encodedData, d.config.EnableTiDBExtension, func(schema, table string, _ uint64) (*commonType.TableInfo, *canalLayout) {
+			if d.tableInfo.GetSchemaName() == schema && d.tableInfo.GetTableName() == table {
+				return d.tableInfo, d.layout
+			}
+			return nil, nil
+		})
+		if ok && len(bytes.TrimLeft(encodedData[consumed:], " \t\r\n")) == 0 {
+			d.fastReady = true
+			return common.MessageTypeRow, true
+		}
+		d.fast.trimScratch()
 	}
-	d.msg = msg
+
+	d.msg = unmarshalCanalMessage(encodedData, encodedData, d.config.EnableTiDBExtension)
 	return d.msg.messageType(), true
 }
 
-func (d *txnDecoder) NextDMLEvent() *commonEvent.DMLEvent {
+func (d *TxnDecoder) NextDMLEvent() *commonEvent.DMLEvent {
+	if d.fastReady {
+		d.fastReady = false
+		return d.fast.buildDMLEvent()
+	}
 	if d.msg == nil || d.msg.messageType() != common.MessageTypeRow {
 		messageType := common.MessageTypeUnknown
 		if d.msg != nil {
@@ -116,67 +131,30 @@ func (d *txnDecoder) NextDMLEvent() *commonEvent.DMLEvent {
 	return d.canalJSONMessage2RowChange(msg)
 }
 
-func (d *txnDecoder) canalJSONMessage2RowChange(msg canalJSONMessageInterface) *commonEvent.DMLEvent {
-	mysqlTypes := msg.getMySQLType()
-	pkNames := msg.pkNameSet()
-	if d.tableInfo == nil ||
-		d.tableInfo.GetSchemaName() != *msg.getSchema() ||
-		d.tableInfo.GetTableName() != *msg.getTable() ||
-		!maps.Equal(d.tableMySQLTypes, mysqlTypes) ||
-		!maps.Equal(d.tablePKNames, pkNames) {
-		d.tableInfo = newTableInfo(d.cache, msg)
-		d.tableMySQLTypes = mysqlTypes
-		d.tablePKNames = pkNames
-	}
+func (d *TxnDecoder) canalJSONMessage2RowChange(msg canalJSONMessageInterface) *commonEvent.DMLEvent {
 	tableInfo := d.tableInfo
-	result := new(commonEvent.DMLEvent)
-	result.Length++                    // todo: set this field correctly
-	result.StartTs = msg.getCommitTs() // todo: how to set this correctly?
-	result.CommitTs = msg.getCommitTs()
-	result.TableInfo = tableInfo
-
-	rowCap := 1
-	if msg.eventType() == canal.EventType_UPDATE {
-		rowCap = 2
-	}
-	chk, release := common.NewRowsChunk(tableInfo.GetFieldSlice(), rowCap)
-	result.AddPostFlushFunc(release)
-
-	columns := tableInfo.GetColumns()
-	switch msg.eventType() {
-	case canal.EventType_DELETE:
-		data := formatAllColumnsValue(msg.getData(), columns)
-		common.AppendRow2Chunk(data, columns, chk)
-		result.RowTypes = append(result.RowTypes, commonType.RowTypeDelete)
-	case canal.EventType_INSERT:
-		data := formatAllColumnsValue(msg.getData(), columns)
-		common.AppendRow2Chunk(data, columns, chk)
-		result.RowTypes = append(result.RowTypes, commonType.RowTypeInsert)
-	case canal.EventType_UPDATE:
-		previous := formatAllColumnsValue(msg.getOld(), columns)
-		data := formatAllColumnsValue(msg.getData(), columns)
-		for k, v := range data {
-			if _, ok := previous[k]; !ok {
-				previous[k] = v
-			}
+	if tableInfo == nil || d.layout == nil ||
+		tableInfo.GetSchemaName() != *msg.getSchema() ||
+		tableInfo.GetTableName() != *msg.getTable() ||
+		!d.layout.matches(msg) {
+		tableInfo = newTableInfo(d.cache, msg)
+		if d.tableVersion != 0 {
+			tableInfo.UpdateTS = d.tableVersion
 		}
-		common.AppendRow2Chunk(previous, columns, chk)
-		common.AppendRow2Chunk(data, columns, chk)
-		result.RowTypes = append(result.RowTypes, commonType.RowTypeUpdate)
-		result.RowTypes = append(result.RowTypes, commonType.RowTypeUpdate)
-	default:
-		log.Panic("unknown event type for the DML event", zap.Any("eventType", msg.eventType()))
+		if isCacheableCanalTableInfo(msg) {
+			d.tableInfo = tableInfo
+			d.layout = buildCanalLayout(tableInfo, msg.getMySQLType(), msg.getPKNames())
+		}
 	}
-	result.Rows = chk
-	return result
+	return buildCanalDMLEvent(tableInfo, msg)
 }
 
 // NextResolvedEvent implements the Decoder interface
-func (d *txnDecoder) NextResolvedEvent() uint64 {
+func (d *TxnDecoder) NextResolvedEvent() uint64 {
 	return 0
 }
 
 // NextDDLEvent implements the Decoder interface
-func (d *txnDecoder) NextDDLEvent() *commonEvent.DDLEvent {
+func (d *TxnDecoder) NextDDLEvent() *commonEvent.DDLEvent {
 	return nil
 }

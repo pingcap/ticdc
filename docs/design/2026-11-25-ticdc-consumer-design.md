@@ -30,12 +30,12 @@ The Consumer connects four stages in sequence: `source` -> `decoder group` -> `c
                  |  Normalized payloads
                  v
          +---------------+
-         | decoder group |  Concurrent decoding; shared schema cache; early DDL dedup
+         | decoder group |  Concurrent decoding; shared schema cache
          +---------------+
                  |  DML / DDL / Watermark
                  v
            +-----------+
-           | conductor |  Aggregates W; enforces DDL Barrier & commit-ts <= W scheduling
+           | conductor |  Aggregates W; deduplicates DDLs; enforces scoped DDL Barrier & flush scheduling
            +-----------+
                  |  Ready DML / DDL
                  v
@@ -48,8 +48,8 @@ The Consumer connects four stages in sequence: `source` -> `decoder group` -> `c
 ```
 
 - **`source`**: Hides data source details; validates sharding consistency when routing rules apply; triggers prompt Cloud Storage file refreshes during `DDL Barrier` waits; and commits consumption progress asynchronously.
-- **`decoder group`**: Decodes normalized payloads concurrently without coupling to source partition layout while preserving per-sequence submission order. Schema-only metadata messages without a `commit-ts` (such as Simple protocol `Bootstrap`) are digested inside `decoder group` to populate the shared schema cache and wake pending DMLs, without forwarding downstream events or entering `DDL Barrier`, while their source offsets still advance normally.
-- **`conductor`**: Aggregates the global Source Watermark $W$ and effective watermark $W_{\text{eff}}$, enforces `DDL Barrier` and `commit-ts` <= $W_{\text{eff}}$ release gating, preserves per-row order under concurrent dispatch, coordinates schema cache GC, and drives `source` commits as $C$ advances.
+- **`decoder group`**: Decodes normalized payloads concurrently without coupling to source partition layout while preserving per-sequence submission order. For `Simple` protocol metadata messages without a downstream DDL query (`Bootstrap`), `decoder group` updates the shared schema cache and forwards the `Bootstrap` event to `conductor` in submission order so `conductor` wakes any parked `waiting` DMLs while skipping downstream DDL execution.
+- **`conductor`**: Aggregates the global Source Watermark $W$ and effective watermark $W_{\text{eff}}$, enforces scoped `DDL Barrier` rules and per-table fast-flush versus global-watermark gating, buffers pending DMLs per table (while `writer.AddDML` merges adjacent same-table same-partition same-`commit-ts` events up to row and byte caps), pauses ahead partitions and serializes tied minimum-watermark partitions under memory pressure (accounting for both `conductor` buffers and active `writer` dedup keys), coordinates schema cache GC, and drives `source` commits as $C$ advances. Startup configures `GOMEMLIMIT` to 80% of container cgroup or host memory when `GOMEMLIMIT` is unset.
 - **`writer`**: Filters duplicate replays, delegates DML batching and asynchronous execution to the downstream DB sink, and advances the Persisted Checkpoint $C$.
 
 All supported sources normalize into the same abstraction model, and every downstream event forwarded to `conductor` (`DML`, `DDL`, and `Watermark`) carries a valid `commit-ts` so downstream gating and deduplication operate identically across sources:
@@ -57,7 +57,7 @@ All supported sources normalize into the same abstraction model, and every downs
 | Source        | Input Unit                  | Source Watermark ($W$)                     | Progress Commit             |
 | ------------- | --------------------------- | ------------------------------------------ | --------------------------- |
 | Kafka         | Message batch per partition | Minimum `ResolvedTs` across all partitions | Async consumer group offset |
-| Pulsar        | Message batch per partition | Minimum `ResolvedTs` across all partitions | Async subscription ack      |
+| Pulsar        | Message batch per partition (merged across all topic partitions) | Minimum `ResolvedTs` across all partitions (keeps $W_{\text{eff}}$ gating; Pulsar Sink still sends single unkeyed DDLs and watermarks to one router-selected partition) | Async subscription ack |
 | Cloud Storage | Data or schema file payload | Persisted `metadata.checkpoint-ts`         | In-memory / scan progress   |
 
 ---
@@ -84,34 +84,54 @@ To confirm external progress safely under concurrent or out-of-order downstream 
 
 ### Scheduling, Concurrency, and DDL Barrier
 
-`conductor` governs release order across partitions and files using $W_{\text{eff}}$:
+`conductor` flushes events as soon as their safety dependencies are satisfied while preserving per-row order and `DDL Barrier` invariants:
 
-- **Unified `commit-ts` <= $W_{\text{eff}}$ gate**: DML events become eligible for downstream dispatch only when `commit-ts` <= $W_{\text{eff}}$, ensuring all partitions or files up to that timestamp have been observed and decoded before row changes execute.
-- **Concurrent execution with row-level order**: Once `commit-ts` <= $W_{\text{eff}}$ holds, `conductor` does not serialize an entire table strictly by `commit-ts`. Instead, it dispatches independent rows and tables concurrently to persist data early, while preserving single-row execution order when related changes arrive across partitions or files.
-- **DDL Barrier readiness**: A DDL statement waits until both conditions hold before execution:
-  1. **Watermark readiness**: $W_{\text{eff}} \ge \text{ddl.commit-ts}$, guaranteeing no slower partition or file still holds an earlier or pending-decode DML targeting the affected tables.
-  2. **Preceding DML persistence**: All previously dispatched DML events for affected tables finish persisting downstream.
-  While a DDL waits for its barrier, subsequent DML events on affected tables are held back and unrelated tables continue dispatching DML events. Once the DDL becomes ready and enters `writer.Flush`, `conductor` drains the buffered DML batch and executes the DDL synchronously before resuming the next dispatch round.
+- **Scoped `DDL Barrier` (`ddlBarrier`)**: Each pending DDL blocks only its affected scope so unrelated tables can continue flushing:
+  - Table-scoped DDLs (`CREATE TABLE`, `ALTER TABLE`, `DROP TABLE`, `TRUNCATE TABLE`, `RENAME TABLE`, `EXCHANGE PARTITION`, `CREATE TABLE ... LIKE ...`, `CREATE TABLE` with `FOREIGN KEY ... REFERENCES`) block only the referenced tables.
+  - Schema-scoped DDLs (`CREATE DATABASE`, `DROP DATABASE`, `ALTER DATABASE`) block tables in that database.
+  - Global DDLs (`CREATE VIEW` or `InfluenceTypeAll`) block all tables.
+- **DML flush conditions and per-table fast flush**: A buffered DML table is eligible to flush once no pending DDL blocking it has `ddl.commit-ts < dml.commit-ts`, no `simple` message for that table awaits schema resolution in `waiting`, and writer in-flight capacity permits submission. Bypassing global $W_{\text{eff}}$ (fast flush) additionally requires two causal invariants for that table: all conflicting mutations for a key arrive in one ordered stream, and prerequisite DDLs arrive on the same stream ahead of subsequent DMLs. `conductor` evaluates fast flush at per-table (and per-partition) granularity so special-case tables wait on $W_{\text{eff}}$ without stalling regular tables in the same task:
+  - **Fast-flush eligible**: single-partition Kafka topics; Kafka `default`/`table` tables under `partition-all`; Kafka `default`/`table` tables landing on partition 0 under `partition-zero`; Cloud Storage single-dispatcher tables; and multi-partition Kafka tables using handle-key `index-value` routing under `partition-all` with default PK/UK update splitting (`output-raw-change-event = false`) and no secondary unique keys (because every mutation for a given handle key hashes to the same partition while distinct handle keys do not conflict).
+  - **Global-watermark gated (`dml.commit-ts` $\le W_{\text{eff}}$)**: Kafka tables with secondary unique keys, non-PK/column partitioning, or `output-raw-change-event = true` (where unsplit nonclustered PK/UK updates route only by the new row); non-partition-0 streams under `partition-zero`; Cloud Storage tables that expose multiple `DispatcherID`s at runtime; and Pulsar (all tables, as Pulsar Sink routes unkeyed DDLs and watermarks round-robin to an arbitrary partition).
+- **DDL readiness**:
+  - Independent `CREATE DATABASE` and `CREATE TABLE` DDLs (without `LIKE` or `FOREIGN KEY ... REFERENCES` dependencies) may execute once no earlier conflicting DDL or earlier affected DML precedes them and the source topology guarantees DDL ordering ahead of fast-flush DMLs (all Kafka and Cloud Storage tasks; Pulsar waits on $W_{\text{eff}}$).
+  - Modifying DDLs (`ALTER`, `DROP`, `TRUNCATE`, `RENAME`, `CREATE TABLE ... LIKE ...` or `FOREIGN KEY ... REFERENCES`) always require $W_{\text{eff}} \ge \text{ddl.commit-ts}$ and persistence of all earlier DMLs for affected tables.
+- **Checkpointing and buffered memory**:
+  - Persisted Checkpoint $C$, external offset commits, and schema cache reclamation always remain bounded by $W_{\text{eff}}$.
+  - Waiting DMLs remain buffered per table in `conductor` while `writer.AddDML` merges adjacent same-table same-partition same-`commit-ts` events (capped by `maxMergedDMLRows` and `maxMergedDMLBytes`), with aggregate buffered and dedup memory bounded by `pacer`.
+- **Concurrent execution with row-level order**: Eligible tables and rows dispatch concurrently through the downstream sink, while same-table same-`commit-ts` rows preserve row order (`DELETE` before `UPDATE` before `INSERT`). Once a ready DDL is selected in `writer.Flush`, `conductor` drains the buffered DML batch and executes the DDL synchronously before resuming the next dispatch round.
+
+---
+
+### Memory Pacing and Partition Throttling
+
+`pacer` regulates source reading under memory pressure by tracking combined `conductor` buffered bytes (`bufferedBytes`) and active `writer` dedup memory (`mutationBytes`):
+
+- **Thresholds and hysteresis**: Throttling enables at `pauseBytes` and disables at `resumeBytes`, defaulting to `1 GiB` pause and `512 MiB` resume on multi-GiB hosts and scaling down with `GOMEMLIMIT` via $\min(1\text{ GiB}, \max(64\text{ MiB}, \text{GOMEMLIMIT}/4))$ with `resumeBytes = pauseBytes / 2`.
+- **Tied minimum-watermark serialization**: While throttling is active, only the single lowest-ID partition at `minWatermark` (`id == minIdx`, preferring partition 0 on a tie) stays unpaused; ahead partitions and tied siblings pause until `minIdx` advances, reducing worst-case concurrent buffered watermark intervals to one partition at the cost of lower aggregate ingestion throughput while throttled.
+- **Deadlock-prevention exemption and worst-case bound**: When throttling is active, partitions with `resolved <= maxWaitingTs` stay unpaused so missing `Simple` schemas and DDLs can arrive. Because this exemption bypasses `pendingBytes` pausing to prevent deadlock, during a stalled global watermark worst-case memory is bounded by the exempted single partition's backlog before the required DDL or watermark arrives.
 
 ---
 
 ### Schema Lifecycle and Deduplication
 
 - **Shared multi-version schema cache**: Decoders share a versioned `TableInfoProvider` so schema updates from `DDL` and `Bootstrap` messages are visible across all concurrent decoders. As $W_{\text{eff}}$ advances, `conductor` notifies the cache to reclaim expired schema versions below $W_{\text{eff}}$. Before querying historical schemas or parking a DML in the waiting table, decoders skip stale replay events whose `commit-ts` is already covered by the reclaimed watermark, filtering directly on `commit-ts` without requiring table schemas.
-- **Early broadcast DDL deduplication and ordering**: Because sources may broadcast identical DDLs across partitions, every DDL or `Bootstrap` message processed at the `decoder group` boundary follows a strict three-step order:
-  1. Decode and update the shared schema cache;
-  2. Synchronously wake and decode all pending DMLs waiting on that schema across any partition;
-  3. Drop schema-only metadata (`Bootstrap`) and deduplicate broadcast DDLs by DDL identity so the first-arriving partition forwards the DDL to `conductor` while duplicate copies on other partitions are dropped (retaining the DDL's `commit-ts` as each partition's marker so offsets are not acknowledged before the DDL persists).
+- **Broadcast DDL deduplication and ordering**: Because Kafka `PartitionAll` protocols broadcast identical DDLs across partitions, schema decoding and deduplication split responsibilities across two stages:
+  1. At `decoder group`: each DDL or `Bootstrap` message synchronously updates the shared schema cache, forwards non-empty DDLs plus `Simple` `Bootstrap` events along its partition's submission slot in `decode.Group.Output`, and drops query-empty non-`Simple` DDLs;
+  2. At `conductor`: `Conductor.accept` wakes any `waiting` DMLs on the updated schema (skipping downstream DDL execution for `Bootstrap`) and deduplicates broadcast DDLs serially by `ddlKey` in submission order, admitting the first copy into `pendingDDL` and retaining the DDL's `commit-ts` as the partition marker on duplicate copies so source offsets still stay behind the DDL without allowing later DMLs on an earlier-submitted partition to leapfrog ahead.
 - **Fail-fast error handling**: Unrecoverable decoding errors or downstream write failures abort the pipeline immediately without advancing $C$ or committing unpersisted offsets; as a test and verification tool, the Consumer itself does not support cross-restart recovery.
 - **Three-layer replay deduplication and sink batching**: `writer` passes ready DML events directly to the downstream DB sink for native batching and filters duplicate events via three checks:
-  1. Drops events with `commit-ts <= C` as already durable;
-  2. Tracks written Handle keys in the `commit-ts > C` window to drop duplicates, reclaiming keys with `commit-ts <= C` once $C$ advances;
-  3. Retains an in-memory `(commit-ts, schema, table, query)` set for executed DDLs so non-idempotent DDLs never re-execute across replay windows.
+  1. Drops events with `commit-ts <= C` (or per-`(table, partition)` durable checkpoint $C_{T,p}$ for fast-flush streams) as already durable;
+  2. Tracks written Handle keys per `(table, partition)` in `Writer.mutations` and reclaims keys once durability advances:
+     - **Time-bucketed per-`(table, partition)` sharding**: Dedup state shards keys by `(tableID, partition)` and TSO time bucket (`mutationBucketShift = 29`), storing pointer-free 24-byte `mutationKey` entries `(commitTs, rowHash)` with `rowType` folded into the 128-bit digest. Empty buckets are deleted immediately when pruned, and idle entries are deleted once both `tm.checkpoint <= w.checkpoint.Load()` and `tm.watermark <= w.checkpoint.Load()`.
+     - **Per-`(table, partition)` checkpoint (`tm.checkpoint`) bounds**: Active for fast-flush streams when `Partitions() > 0` (Cloud Storage reports `Partitions() == 0` and uses global $C$ directly). `conductor` tracks each fast-flush `(tableID, partition)` pair and updates `Writer.AdvanceTable` whenever partition watermarks, DDL barriers, or waiting bounds change, clamping each stream's watermark by `minWaitingTs - 1` under `Simple` waiting while `Writer` clamps `tm.checkpoint` by `pendingDML`, `inFlightPartitions`, `tm.pending - 1`, and `tm.watermark`. Because keys are isolated by partition, fast partitions of a multi-partition handle-key `index-value` table reclaim their own dedup windows without prematurely dropping valid earlier rows on slower partitions.
+     - **DDL source-route lifecycle**: For `RENAME TABLE`, `RENAME TABLES`, or `EXCHANGE PARTITION`, `conductor` clears active `(tableID, partition)` bindings before `WriteDDL`, and `Writer.WriteDDL` resets per-table watermarks after in-flight DMLs drain while preserving monotonic `tm.checkpoint <= ddl.commit-ts - 1` so stale partition bindings never drop post-rename rows. After `DROP TABLE`, `TRUNCATE TABLE`, or `DROP DATABASE`, `conductor` prunes matching bindings and fast-flush policy cache entries.
+  3. Retains an in-memory `(commit-ts, schema, table, query)` set (`seenDDLs`) in `conductor` so broadcast or replayed DDLs never re-execute across replay windows.
 
 ---
 
 ### Benefits
 
-- **Source-agnostic correctness**: Unifying Kafka, Pulsar, and Cloud Storage behind one `commit-ts` <= $W_{\text{eff}}$ gate, `DDL Barrier`, and $C$-driven acknowledgement model eliminates per-source consistency gaps.
+- **Per-table fast flush without sacrificing consistency**: Isolating fast flush to individual tables (and partitions) avoids global watermark stalls across regular single-stream tables, partition-0 tables under `partition-zero`, single-dispatcher Cloud Storage tables, and handle-key `index-value` tables under `partition-all`, while falling back to $W_{\text{eff}}$ only for the specific tables whose routing, unique constraints, or runtime multi-dispatcher layout require cross-stream ordering.
 - **High throughput without sacrificing safety**: Concurrent decoding and cross-table/cross-row dispatch avoid single-partition or whole-table bottlenecks while keeping per-row order and `DDL Barrier` invariants intact.
 - **Safe deduplication**: Bounding $C$ by downstream persistence callbacks and pairing offset commits with `writer` deduplication handles duplicate events cleanly within a Consumer run.
