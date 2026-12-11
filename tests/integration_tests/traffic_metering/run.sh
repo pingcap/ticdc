@@ -261,6 +261,18 @@ function run() {
 	done
 	[ -n "$coord2" ] && [ "$coord2" != "$coord1" ]
 
+	# Wait until the new coordinator finishes bootstrap so stage3 is not anchored as baseline.
+	local ready=0
+	for _ in $(seq 1 20); do
+		if cdc_cli_changefeed query -c "cf-base" --server="http://$coord2" 2>/dev/null |
+			grep -v "Command to ticdc" | jq -e '.id == "cf-base"' >/dev/null 2>&1; then
+			ready=1
+			break
+		fi
+		sleep 1
+	done
+	[ "$ready" -eq 1 ]
+
 	# Stage 3: new coordinator anchoring + Stage 3 SQL + second resign flush.
 	apply_stage_sql "$CUR/data/stage3.sql"
 
@@ -273,11 +285,17 @@ function run() {
 
 	# Verify Prometheus counters/gauges and ensure logs contain no plaintext credentials.
 	local grand_total=$((s3_base + s3_filtered + s3_redo))
-	local u1 u2 p1 p2
-	u1=$(scrape_metric_sum "127.0.0.1:8300" "ticdc_metering_uploaded_bytes_total")
-	u2=$(scrape_metric_sum "127.0.0.1:8301" "ticdc_metering_uploaded_bytes_total")
-	p1=$(scrape_metric_sum "127.0.0.1:8300" "ticdc_metering_pending_bytes")
-	p2=$(scrape_metric_sum "127.0.0.1:8301" "ticdc_metering_pending_bytes")
+	local u1=0 u2=0 p1=0 p2=0
+	for _ in $(seq 1 10); do
+		u1=$(scrape_metric_sum "127.0.0.1:8300" "ticdc_metering_uploaded_bytes_total")
+		u2=$(scrape_metric_sum "127.0.0.1:8301" "ticdc_metering_uploaded_bytes_total")
+		p1=$(scrape_metric_sum "127.0.0.1:8300" "ticdc_metering_pending_bytes")
+		p2=$(scrape_metric_sum "127.0.0.1:8301" "ticdc_metering_pending_bytes")
+		if [ $((u1 + u2)) -eq "$grand_total" ] && [ $((p1 + p2)) -eq 0 ]; then
+			break
+		fi
+		sleep 1
+	done
 	[ $((u1 + u2)) -eq "$grand_total" ]
 	[ $((p1 + p2)) -eq 0 ]
 

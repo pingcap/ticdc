@@ -194,7 +194,10 @@ func TestMeteringCoordinatorInit(t *testing.T) {
 			cfg.ClusterID = "prod-us-1"
 			cfg.Metering = tc.cfg
 			config.StoreGlobalServerConfig(cfg)
-			c := newMinimalCoordinator(t, &Controller{})
+			c := newMinimalCoordinator(t, &Controller{
+				changefeedDB:       changefeed.NewChangefeedDB(1),
+				operatorController: &operator.Controller{},
+			})
 			if tc.wantErr {
 				require.Error(t, c.Run(t.Context()))
 				require.Nil(t, c.controller.metering)
