@@ -99,6 +99,9 @@ type Writer struct {
 	ddlPollInterval time.Duration
 
 	writeGate *writelease.Gate
+
+	// batchScratch holds reused scratch buffers for single-goroutine DML batch generation.
+	batchScratch dmlBatchScratch
 }
 
 func NewWriter(
@@ -255,7 +258,9 @@ func (w *Writer) Flush(events []*commonEvent.DMLEvent) error {
 	w.updateIsInErrorCausedSafeMode()
 
 	dmls, err := w.prepareDMLs(events)
-	defer dmlsPool.Put(dmls) // Return dmls to pool after use
+	defer func() {
+		putPreparedDMLs(dmls)
+	}()
 	if err != nil {
 		return errors.Trace(err)
 	}
@@ -281,6 +286,7 @@ func (w *Writer) Flush(events []*commonEvent.DMLEvent) error {
 			for _, event := range events {
 				event.Rewind()
 			}
+			putPreparedDMLs(dmls)
 			dmls, err = w.prepareDMLs(events)
 			if err != nil {
 				return errors.Trace(err)

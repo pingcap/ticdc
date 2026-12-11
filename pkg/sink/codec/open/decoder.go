@@ -232,7 +232,7 @@ func (b *decoder) decodeDMLMessage(key *messageKey, value []byte) *commonEvent.D
 			zap.Any("value", util.RedactAny(value)), zap.Error(err))
 	}
 
-	if key.ClaimCheckLocation == "" && !(key.OnlyHandleKey && b.upstreamTiDB != nil) && b.cache != nil {
+	if key.ClaimCheckLocation == "" && (!key.OnlyHandleKey || b.upstreamTiDB == nil) && b.cache != nil {
 		if _, tableInfo, meta := b.cache.ReadAtWithMeta(key.Schema, key.Table, key.Ts); tableInfo != nil {
 			if layout, ok := meta.(*openLayout); ok {
 				if dml, ok := b.fast.decodeDMLEvent(key, value, tableInfo, layout); ok {

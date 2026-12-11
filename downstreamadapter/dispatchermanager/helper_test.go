@@ -191,7 +191,10 @@ func TestPreCheckForSchedulerHandler_CreateSkippedWhenDispatcherExists(t *testin
 		changefeedID:  common.NewChangeFeedIDWithName("test-changefeed", "test-namespace"),
 		dispatcherMap: newDispatcherMap[*dispatcher.EventDispatcher](),
 	}
-	dm.dispatcherMap.Set(dispatcherID, &dispatcher.EventDispatcher{})
+	span := common.TableIDToComparableSpan(1, 1)
+	d := dispatcher.NewEventDispatcher(dispatcherID, &span, 100, 0,
+		dispatcher.NewSchemaIDToDispatchers(), false, false, 0, nil, &dispatcher.SharedInfo{}, false, nil)
+	dm.dispatcherMap.Set(dispatcherID, d)
 
 	createReq := NewSchedulerDispatcherRequest("node1", &heartbeatpb.ScheduleDispatcherRequest{
 		ChangefeedID: &heartbeatpb.ChangefeedID{Keyspace: "test-namespace", Name: "test-changefeed"},

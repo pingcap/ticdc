@@ -501,7 +501,7 @@ func (f *canalFastDecoder) matchesPKNames(pkRaw []byte, expected []string) bool 
 			return false
 		}
 		nameStr := common.UnsafeBytesToString(name)
-		matchedIdx := -1
+		var matchedIdx int
 		if count < len(expected) && nameStr == expected[count] {
 			matchedIdx = count
 		} else {

@@ -37,26 +37,6 @@ func TrackDMLMessage(message *common.Message, stats *statistics.Statistics) {
 	}
 }
 
-// DDLDispatchRule is the dispatch rule for DDL event.
-type DDLDispatchRule int
-
-const (
-	// PartitionZero means the DDL event will be dispatched to partition 0.
-	// NOTICE: Only for canal and canal-json protocol.
-	PartitionZero DDLDispatchRule = iota
-	// PartitionAll means the DDL event will be broadcast to all the partitions.
-	PartitionAll
-)
-
-func GetDDLDispatchRule(protocol config.Protocol) DDLDispatchRule {
-	switch protocol {
-	case config.ProtocolCanal, config.ProtocolCanalJSON:
-		return PartitionZero
-	default:
-	}
-	return PartitionAll
-}
-
 // GetEncoderConfig returns the encoder config and validates the config.
 func GetEncoderConfig(
 	changefeedID commonType.ChangeFeedID,

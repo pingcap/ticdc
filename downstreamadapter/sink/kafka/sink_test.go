@@ -298,6 +298,7 @@ func TestKafkaSinkConstructionAndCleanup(t *testing.T) {
 			changefeedID,
 			statistics.New(changefeedID, common.DefaultKeyspaceID),
 			config.ProtocolOpen,
+			true,
 			components{factory: factory, adminClient: adminClient, topicManager: topicManager},
 		)
 
@@ -328,6 +329,7 @@ func TestKafkaSinkConstructionAndCleanup(t *testing.T) {
 			changefeedID,
 			statistics.New(changefeedID, common.DefaultKeyspaceID),
 			config.ProtocolOpen,
+			true,
 			components{factory: factory, adminClient: adminClient, topicManager: topicManager},
 		)
 
@@ -361,6 +363,7 @@ func TestKafkaSinkConstructionAndCleanup(t *testing.T) {
 			changefeedID,
 			statistics.New(changefeedID, common.DefaultKeyspaceID),
 			config.ProtocolOpen,
+			true,
 			components{factory: factory, adminClient: adminClient, topicManager: topicManager},
 		)
 
@@ -505,6 +508,21 @@ func TestKafkaSinkDDL(t *testing.T) {
 			t, t.Context(), config.ProtocolCanalJSON, &config.SinkConfig{})
 		topicManager.EXPECT().GetPartitionNum(gomock.Any(), kafkaSinkTestTopic).Return(int32(4), nil)
 		syncProducer.EXPECT().SendMessage(gomock.Any(), kafkaSinkTestTopic, int32(0), gomock.Any()).
+			DoAndReturn(func(_ context.Context, _ string, _ int32, message *codecCommon.Message) error {
+				require.NotEmpty(t, message.Value)
+				return nil
+			})
+
+		require.NoError(t, kafkaSink.sendDDLEvent(ddlEvent))
+	})
+
+	t.Run("canal-json all partitions", func(t *testing.T) {
+		kafkaSink, topicManager, _, syncProducer := newKafkaSinkForTest(
+			t, t.Context(), config.ProtocolCanalJSON, &config.SinkConfig{
+				DDLDispatchRule: new(config.DDLDispatchRulePartitionAll),
+			})
+		topicManager.EXPECT().GetPartitionNum(gomock.Any(), kafkaSinkTestTopic).Return(int32(4), nil)
+		syncProducer.EXPECT().SendMessages(gomock.Any(), kafkaSinkTestTopic, int32(4), gomock.Any()).
 			DoAndReturn(func(_ context.Context, _ string, _ int32, message *codecCommon.Message) error {
 				require.NotEmpty(t, message.Value)
 				return nil
@@ -672,7 +690,8 @@ func newKafkaSinkForTest(
 	factory.EXPECT().MetricsCollector(nil).Return(noopMetricsCollector{})
 	factory.EXPECT().Close().AnyTimes()
 
-	kafkaSink, err := newWithComponents(ctx, changefeedID, statistics.New(changefeedID, common.DefaultKeyspaceID), protocol, components{
+	broadcastDDL := config.ResolveDDLDispatchRule(protocol, sinkConfig.DDLDispatchRule) == config.DDLDispatchRulePartitionAll
+	kafkaSink, err := newWithComponents(ctx, changefeedID, statistics.New(changefeedID, common.DefaultKeyspaceID), protocol, broadcastDDL, components{
 		encoderGroup:   encoderGroup,
 		encoder:        encoder,
 		columnSelector: columnSelector,

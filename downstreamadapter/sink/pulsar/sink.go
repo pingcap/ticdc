@@ -57,8 +57,7 @@ type sink struct {
 	comp       component
 	statistics *statistics.Statistics
 
-	protocol      config.Protocol
-	partitionRule helper.DDLDispatchRule
+	protocol config.Protocol
 
 	// isNormal indicate whether the sink is in the normal state.
 	isNormal *atomic.Bool
@@ -173,12 +172,11 @@ func newWithComponent(
 		eventChan:        chann.NewUnlimitedChannelDefault[*commonEvent.DMLEvent](),
 		rowChan:          chann.NewUnlimitedChannelDefault[*commonEvent.MQRowEvent](),
 
-		protocol:      protocol,
-		partitionRule: helper.GetDDLDispatchRule(protocol),
-		comp:          comp,
-		statistics:    stats,
-		isNormal:      atomic.NewBool(true),
-		ctx:           ctx,
+		protocol:   protocol,
+		comp:       comp,
+		statistics: stats,
+		isNormal:   atomic.NewBool(true),
+		ctx:        ctx,
 	}, nil
 }
 
@@ -262,9 +260,7 @@ func (s *sink) sendDDLEvent(event *commonEvent.DDLEvent) error {
 			return err
 		}
 		err = s.statistics.RecordDDLExecution(e.GetDDLType().String(), func() error {
-			if s.partitionRule == helper.PartitionAll {
-				return s.ddlProducer.syncBroadcastMessage(s.ctx, topic, message, common.MessageTypeDDL)
-			}
+			// Pulsar only supports canal-json and disallows ddl-dispatch-rule, so DDL is never broadcast.
 			return s.ddlProducer.syncSendMessage(s.ctx, topic, message, common.MessageTypeDDL)
 		})
 		if err != nil {

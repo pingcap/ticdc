@@ -85,11 +85,9 @@ func TestStorageReaderRequireWatermarkGate(t *testing.T) {
 			writeStorageFixtureFile(t, dir, sf.Path(false, 1), sfBytes)
 
 			dmlKey := cloudstorage.DMLPathKey{
-				SchemaPathKey: cloudstorage.SchemaPathKey{
-					Schema:       "db",
-					Table:        "t1",
-					TableVersion: 100,
-				},
+				Schema:       "db",
+				Table:        "t1",
+				TableVersion: 100,
 			}
 			for _, indexKey := range tc.indexKeys {
 				fileIdx := cloudstorage.FileIndex{FileIndexKey: indexKey, Idx: 1}

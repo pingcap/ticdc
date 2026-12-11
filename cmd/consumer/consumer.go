@@ -28,7 +28,6 @@ import (
 	"github.com/pingcap/ticdc/cmd/consumer/decode"
 	"github.com/pingcap/ticdc/cmd/consumer/source"
 	"github.com/pingcap/ticdc/cmd/consumer/writer"
-	"github.com/pingcap/ticdc/downstreamadapter/sink/helper"
 	"github.com/pingcap/ticdc/pkg/config"
 	"github.com/pingcap/ticdc/pkg/logger"
 	"github.com/pingcap/ticdc/pkg/util"
@@ -219,7 +218,7 @@ func watermarkGateMode(
 	switch sourceType {
 	case source.KindPulsar:
 		// Pulsar's DDL producer sends a single unkeyed message routed round-robin to
-		// one partition even when GetDDLDispatchRule returns PartitionAll.
+		// one partition even when ResolveDDLDispatchRule returns DDLDispatchRulePartitionAll.
 		return conductor.WatermarkGateGlobal
 	case source.KindStorage:
 		if util.GetOrZero(replicaConfig.Scheduler.EnableTableAcrossNodes) {
@@ -230,7 +229,7 @@ func watermarkGateMode(
 		if partitions > 1 && hasSplittingKafkaDispatchRule(replicaConfig) {
 			return conductor.WatermarkGateGlobal
 		}
-		if helper.GetDDLDispatchRule(protocol) == helper.PartitionZero {
+		if config.ResolveDDLDispatchRule(protocol, replicaConfig.Sink.DDLDispatchRule) == config.DDLDispatchRulePartitionZero {
 			return conductor.WatermarkGatePartitionZero
 		}
 		return conductor.WatermarkGateNone

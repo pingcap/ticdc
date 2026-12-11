@@ -21,6 +21,7 @@ import (
 
 	commonType "github.com/pingcap/ticdc/pkg/common"
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
+	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/sink/codec/common"
 	timodel "github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
@@ -139,7 +140,7 @@ func (f *fastRowDecoder) tryDecodeMessageKey(b []byte, dst *messageKey, ptnBuf *
 				return false
 			}
 			_, err := dec.ReadToken()
-			return err == io.EOF
+			return errors.Is(err, io.EOF)
 		}
 		if kind != '"' {
 			return false
@@ -365,7 +366,7 @@ func (f *fastRowDecoder) parseRowEnvelope(
 				return 0, false
 			}
 			_, err := dec.ReadToken()
-			return has, err == io.EOF && seen != 0
+			return has, errors.Is(err, io.EOF) && seen != 0
 		}
 		if kind != '"' {
 			return 0, false
