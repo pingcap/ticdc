@@ -110,10 +110,7 @@ func (m *accumulator) deleteAllMetrics() {
 	defer m.mu.Unlock()
 
 	for changefeed, item := range m.memo {
-		if item.pendingGauge != nil {
-			pendingBytesGauge.DeleteLabelValues(changefeed.Keyspace(), changefeed.Name())
-			item.pendingGauge = nil
-		}
+		m.deleteEntry(changefeed, item)
 	}
 }
 
@@ -160,7 +157,9 @@ func (m *accumulator) commit(records []metering.Record) {
 			item.pendingBytes = 0
 			if item.removed {
 				m.deleteEntry(r.ChangefeedID, item)
-			} else if item.pendingGauge != nil {
+				continue
+			}
+			if item.pendingGauge != nil {
 				item.pendingGauge.Set(0)
 			}
 			continue

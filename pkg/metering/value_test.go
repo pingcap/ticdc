@@ -93,9 +93,10 @@ func TestMeasureColumnV1(t *testing.T) {
 	} {
 		t.Run(fallbackTC.name, func(t *testing.T) {
 			chk := chunk.NewChunkWithCapacity([]*types.FieldType{types.NewFieldType(fallbackTC.colTP)}, 1)
-			if fallbackTC.value == nil {
+			switch fallbackTC.value {
+			case nil:
 				chk.AppendNull(0)
-			} else {
+			default:
 				chk.AppendRow(chunk.MutRowFromValues(fallbackTC.value).ToRow())
 			}
 			col := chk.Column(0)
@@ -176,9 +177,9 @@ func TestMeasureColumnV1Subranges(t *testing.T) {
 			for _, v := range tc.vals {
 				if v == nil {
 					chk.AppendNull(0)
-				} else {
-					chk.AppendRow(chunk.MutRowFromValues(v).ToRow())
+					continue
 				}
+				chk.AppendRow(chunk.MutRowFromValues(v).ToRow())
 			}
 			col := chk.Column(0)
 			for start := 0; start <= len(tc.vals); start++ {

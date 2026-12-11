@@ -35,7 +35,7 @@ type Reporter struct {
 
 func New() (*Reporter, error) {
 	serverCfg := config.GetGlobalServerConfig()
-	if serverCfg == nil || !metering.IsEnabled(serverCfg.Metering) {
+	if !metering.IsEnabled(serverCfg.Metering) {
 		return nil, nil
 	}
 	uploader, err := metering.NewUploader(serverCfg.Metering, serverCfg.ClusterID)
@@ -100,14 +100,13 @@ func (r *Reporter) reportAt(ctx context.Context, reportTime time.Time) error {
 	start := time.Now()
 	err := r.uploader.Upload(ctx, ts, records)
 	uploadDuration.Observe(time.Since(start).Seconds())
-	if err != nil {
-		if errors.Is(err, context.Canceled) {
-			return err
-		}
-		if errors.Is(err, writer.ErrFileExists) {
-			uploadErrorTotal.WithLabelValues("conflict").Inc()
-			return err
-		}
+	switch {
+	case errors.Is(err, context.Canceled):
+		return err
+	case errors.Is(err, writer.ErrFileExists):
+		uploadErrorTotal.WithLabelValues("conflict").Inc()
+		return err
+	case err != nil:
 		uploadErrorTotal.WithLabelValues("failure").Inc()
 		return err
 	}

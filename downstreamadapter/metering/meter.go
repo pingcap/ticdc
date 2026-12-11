@@ -42,8 +42,7 @@ func NewMeter(
 	cfConfig *config.ChangefeedConfig,
 	addBytes func(uint64),
 ) (*Meter, error) {
-	serverCfg := config.GetGlobalServerConfig()
-	if serverCfg == nil || !metering.IsEnabled(serverCfg.Metering) || addBytes == nil {
+	if !metering.IsEnabled(config.GetGlobalServerConfig().Metering) {
 		return nil, nil
 	}
 	var (
@@ -90,10 +89,7 @@ func (m *Meter) measuredColumns(tableInfo *common.TableInfo) []measuredColumn {
 	schemaCols := tableInfo.GetColumns()
 	cols := make([]measuredColumn, 0, len(schemaCols))
 	for idx, col := range schemaCols {
-		if col.IsVirtualGenerated() {
-			continue
-		}
-		if !selector.Select(col) {
+		if col.IsVirtualGenerated() || !selector.Select(col) {
 			continue
 		}
 		cols = append(cols, measuredColumn{
@@ -102,10 +98,11 @@ func (m *Meter) measuredColumns(tableInfo *common.TableInfo) []measuredColumn {
 		})
 	}
 	const maxCachedTables = 4096
-	if m.cachedTableCount.Load() < maxCachedTables {
-		if _, loaded := m.tableColumns.LoadOrStore(tableInfo, cols); !loaded {
-			m.cachedTableCount.Add(1)
-		}
+	if m.cachedTableCount.Load() >= maxCachedTables && m.cachedTableCount.Swap(0) >= maxCachedTables {
+		m.tableColumns.Clear()
+	}
+	if _, loaded := m.tableColumns.LoadOrStore(tableInfo, cols); !loaded {
+		m.cachedTableCount.Add(1)
 	}
 	return cols
 }

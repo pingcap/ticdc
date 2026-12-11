@@ -32,36 +32,30 @@ func TestDispatcherManagerMeteringCounter(t *testing.T) {
 
 	require.Equal(t, uint64(1), dm1.GetDmEpoch())
 	require.Zero(t, dm1.GetMeteringBytes())
-	require.False(t, dm1.metering.HasUnsent())
 	req := dm1.aggregateDispatcherHeartbeats(false)
 	require.Equal(t, uint64(1), req.DmEpoch)
 	require.Zero(t, req.MeteringBytes)
 
-	dm1.metering.Add(120)
-	require.True(t, dm1.metering.HasUnsent())
+	dm1.meteringBytes.Add(120)
 	require.Equal(t, uint64(1), dm1.GetDmEpoch())
 	require.Equal(t, uint64(120), dm1.GetMeteringBytes())
 
 	req = dm1.aggregateDispatcherHeartbeats(false)
 	require.Equal(t, uint64(1), req.DmEpoch)
 	require.Equal(t, uint64(120), req.MeteringBytes)
-	require.False(t, dm1.metering.HasUnsent())
 
-	dm1.metering.Add(45)
-	require.True(t, dm1.metering.HasUnsent())
+	dm1.meteringBytes.Add(45)
 	req = dm1.aggregateDispatcherHeartbeats(false)
 	require.Equal(t, uint64(1), req.DmEpoch)
 	require.Equal(t, uint64(165), req.MeteringBytes)
-	require.False(t, dm1.metering.HasUnsent())
 }
 
-func TestDispatcherManagerStopWritePathFlushesUnsentMetering(t *testing.T) {
+func TestDispatcherManagerStopWritePathFlushesMetering(t *testing.T) {
 	dm := createTestManager(t)
 	require.True(t, dm.TryUpdateMaintainer(node.ID("maintainer-1"), 1))
-	dm.metering.Add(120)
+	dm.meteringBytes.Add(120)
 	dm.aggregateDispatcherHeartbeats(false)
-	dm.metering.Add(45)
-	require.True(t, dm.metering.HasUnsent())
+	dm.meteringBytes.Add(45)
 
 	dm.stopWritePath(false)
 	dm.heartbeatRequestQueue.Close()
@@ -71,21 +65,17 @@ func TestDispatcherManagerStopWritePathFlushesUnsentMetering(t *testing.T) {
 	require.Equal(t, node.ID("maintainer-1"), req.TargetID)
 	require.Equal(t, uint64(1), req.Request.DmEpoch)
 	require.Equal(t, uint64(165), req.Request.MeteringBytes)
-	require.False(t, dm.metering.HasUnsent())
 	require.Nil(t, dm.heartbeatRequestQueue.Dequeue(t.Context()))
 
 	dm2 := createTestManager(t)
-	dm2.metering.Add(100)
 	dm2.aggregateDispatcherHeartbeats(false)
-	require.False(t, dm2.metering.HasUnsent())
-
 	dm2.stopWritePath(false)
 	dm2.heartbeatRequestQueue.Close()
 	require.Nil(t, dm2.heartbeatRequestQueue.Dequeue(t.Context()))
 
 	dm3 := createTestManager(t)
 	require.True(t, dm3.TryUpdateMaintainer(node.ID("maintainer-1"), 1))
-	dm3.metering.Add(75)
+	dm3.meteringBytes.Add(75)
 	dm3.stopWritePath(true)
 	dm3.heartbeatRequestQueue.Close()
 	require.Nil(t, dm3.heartbeatRequestQueue.Dequeue(t.Context()))
@@ -98,7 +88,7 @@ func TestDispatcherManagerAttachMetering(t *testing.T) {
 	maintainer := node.ID("maintainer-1")
 	require.True(t, dm.TryUpdateMaintainer(maintainer, 1))
 
-	dm.metering.Add(90)
+	dm.meteringBytes.Add(90)
 	statusCtx, statusCancel := context.WithCancel(t.Context())
 	var statusWG sync.WaitGroup
 	statusWG.Go(func() { dm.collectComponentStatusWhenChanged(statusCtx) })
@@ -112,11 +102,10 @@ func TestDispatcherManagerAttachMetering(t *testing.T) {
 	require.Len(t, statusReq.Request.Statuses, 1)
 	require.Equal(t, uint64(1), statusReq.Request.DmEpoch)
 	require.Equal(t, uint64(90), statusReq.Request.MeteringBytes)
-	require.False(t, dm.metering.HasUnsent())
 	statusCancel()
 	statusWG.Wait()
 
-	dm.metering.Add(30)
+	dm.meteringBytes.Add(30)
 	errCtx, errCancel := context.WithCancel(t.Context())
 	var errWG sync.WaitGroup
 	errWG.Go(func() { dm.collectErrors(errCtx) })
@@ -129,7 +118,6 @@ func TestDispatcherManagerAttachMetering(t *testing.T) {
 	require.Equal(t, "boom", errReq.Request.Err.Message)
 	require.Equal(t, uint64(1), errReq.Request.DmEpoch)
 	require.Equal(t, uint64(120), errReq.Request.MeteringBytes)
-	require.False(t, dm.metering.HasUnsent())
 	errCancel()
 	errWG.Wait()
 }

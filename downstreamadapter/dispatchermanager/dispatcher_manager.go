@@ -194,8 +194,8 @@ type DispatcherManager struct {
 	// Shared info for all dispatchers
 	sharedInfo *dispatcher.SharedInfo
 
-	dmEpoch  uint64
-	metering metering.Counter
+	dmEpoch       uint64
+	meteringBytes atomic.Uint64
 
 	metricTableTriggerEventDispatcherCount prometheus.Gauge
 	metricEventDispatcherCount             prometheus.Gauge
@@ -346,7 +346,9 @@ func NewDispatcherManager(
 		return nil, err
 	}
 
-	meter, err := metering.NewMeter(sinkType, manager.config, manager.metering.Add)
+	meter, err := metering.NewMeter(sinkType, manager.config, func(bytes uint64) {
+		manager.meteringBytes.Add(bytes)
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -740,7 +742,7 @@ func (e *DispatcherManager) collectErrors(ctx context.Context) {
 					Code:    string(errors.ErrorCode(err)),
 					Message: err.Error(),
 				}
-				e.metering.AttachToHeartbeat(e.dmEpoch, &message)
+				e.attachMetering(&message)
 				e.heartbeatRequestQueue.Enqueue(&HeartBeatRequestWithTargetID{TargetID: e.GetMaintainerID(), Request: &message})
 
 				// resend message until the event dispatcher manager is closed
@@ -863,7 +865,7 @@ func (e *DispatcherManager) collectComponentStatusWhenChanged(ctx context.Contex
 			// Read them after collecting statuses so Working can safely finish operators.
 			message.Watermark = getStatusWatermark(&e.latestWatermark, e.dispatcherMap)
 			message.RedoWatermark = getStatusWatermark(&e.latestRedoWatermark, e.redoDispatcherMap)
-			e.metering.AttachToHeartbeat(e.dmEpoch, &message)
+			e.attachMetering(&message)
 			e.heartbeatRequestQueue.Enqueue(&HeartBeatRequestWithTargetID{TargetID: e.GetMaintainerID(), Request: &message})
 		}
 	}
@@ -959,9 +961,14 @@ func (e *DispatcherManager) aggregateDispatcherHeartbeats(needCompleteStatus boo
 	e.metricCheckpointTsLag.Set(float64(oracle.GetPhysical(pdTime)-phyCheckpointTs) / 1e3)
 	e.metricResolvedTsLag.Set(float64(oracle.GetPhysical(pdTime)-phyResolvedTs) / 1e3)
 
-	e.metering.AttachToHeartbeat(e.dmEpoch, &message)
+	e.attachMetering(&message)
 
 	return &message
+}
+
+func (e *DispatcherManager) attachMetering(msg *heartbeatpb.HeartBeatRequest) {
+	msg.DmEpoch = e.dmEpoch
+	msg.MeteringBytes = e.meteringBytes.Load()
 }
 
 func (e *DispatcherManager) GetDmEpoch() uint64 {
@@ -969,7 +976,7 @@ func (e *DispatcherManager) GetDmEpoch() uint64 {
 }
 
 func (e *DispatcherManager) GetMeteringBytes() uint64 {
-	return e.metering.TotalBytes()
+	return e.meteringBytes.Load()
 }
 
 func (e *DispatcherManager) MergeDispatcher(dispatcherIDs []common.DispatcherID, mergedDispatcherID common.DispatcherID, mode int64) *MergeCheckTask {
@@ -1115,11 +1122,11 @@ func (e *DispatcherManager) stopWritePath(cancelFirst bool) {
 	log.Info("closed all event dispatchers",
 		zap.Stringer("changefeedID", e.changefeedID))
 
-	if !cancelFirst && e.heartbeatRequestQueue != nil && e.metering.HasUnsent() {
+	if !cancelFirst && e.heartbeatRequestQueue != nil && e.meteringBytes.Load() > 0 {
 		req := &heartbeatpb.HeartBeatRequest{
 			ChangefeedID: e.changefeedID.ToPB(),
 		}
-		e.metering.AttachToHeartbeat(e.dmEpoch, req)
+		e.attachMetering(req)
 		e.heartbeatRequestQueue.Enqueue(&HeartBeatRequestWithTargetID{
 			TargetID: e.GetMaintainerID(),
 			Request:  req,

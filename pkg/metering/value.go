@@ -36,99 +36,79 @@ func fixedValueWidthV1(typeCode byte) uint64 {
 	}
 }
 
+func sumColumnV1(col *chunk.Column, start, end int, sizeAt func(int) uint64) uint64 {
+	var total uint64
+	if !col.HasNull() {
+		for r := start; r < end; r++ {
+			total += sizeAt(r)
+		}
+		return total
+	}
+	for r := start; r < end; r++ {
+		if col.IsNull(r) {
+			total++
+			continue
+		}
+		total += sizeAt(r)
+	}
+	return total
+}
+
 func MeasureColumnV1(col *chunk.Column, start, end int, typeCode byte) uint64 {
 	if col == nil || start >= end {
 		return 0
 	}
-	if width := fixedValueWidthV1(typeCode); width > 0 {
-		if width == 1 || !col.HasNull() {
-			return uint64(end-start) * width
-		}
-		var total uint64
-		for r := start; r < end; r++ {
-			if col.IsNull(r) {
-				total++
-			} else {
-				total += width
-			}
-		}
-		return total
+	width := fixedValueWidthV1(typeCode)
+	if width > 0 && (width == 1 || !col.HasNull()) {
+		return uint64(end-start) * width
+	}
+	if width > 0 {
+		return sumColumnV1(col, start, end, func(int) uint64 {
+			return width
+		})
 	}
 
-	var total uint64
 	switch typeCode {
 	case mysql.TypeString, mysql.TypeVarString, mysql.TypeVarchar,
 		mysql.TypeTinyBlob, mysql.TypeMediumBlob, mysql.TypeLongBlob, mysql.TypeBlob:
-		for r := start; r < end; r++ {
-			if col.IsNull(r) {
-				total++
-			} else {
-				total += uint64(len(col.GetBytes(r)))
-			}
-		}
+		return sumColumnV1(col, start, end, func(r int) uint64 {
+			return uint64(len(col.GetBytes(r)))
+		})
 	case mysql.TypeJSON:
-		for r := start; r < end; r++ {
-			if col.IsNull(r) {
-				total++
-			} else {
-				total += uint64(len(col.GetJSON(r).Value))
-			}
-		}
+		return sumColumnV1(col, start, end, func(r int) uint64 {
+			return uint64(len(col.GetJSON(r).Value))
+		})
 	case mysql.TypeNewDecimal:
-		for r := start; r < end; r++ {
-			if col.IsNull(r) {
-				total++
-				continue
-			}
+		return sumColumnV1(col, start, end, func(r int) uint64 {
 			size, err := col.GetDecimal(r).HashKeySize()
-			if err == nil {
-				total += uint64(size)
+			if err != nil {
+				return 0
 			}
-		}
+			return uint64(size)
+		})
 	case mysql.TypeBit:
-		for r := start; r < end; r++ {
-			if col.IsNull(r) {
-				total++
-				continue
-			}
+		return sumColumnV1(col, start, end, func(r int) uint64 {
 			value := col.GetBytes(r)
 			for len(value) > 1 && value[0] == 0 {
 				value = value[1:]
 			}
-			total += uint64(max(1, len(value)))
-		}
+			return uint64(max(1, len(value)))
+		})
 	case mysql.TypeEnum:
-		for r := start; r < end; r++ {
-			if col.IsNull(r) {
-				total++
-			} else {
-				total += uint64(len(col.GetEnum(r).Name))
-			}
-		}
+		return sumColumnV1(col, start, end, func(r int) uint64 {
+			return uint64(len(col.GetEnum(r).Name))
+		})
 	case mysql.TypeSet:
-		for r := start; r < end; r++ {
-			if col.IsNull(r) {
-				total++
-			} else {
-				total += uint64(len(col.GetSet(r).Name))
-			}
-		}
+		return sumColumnV1(col, start, end, func(r int) uint64 {
+			return uint64(len(col.GetSet(r).Name))
+		})
 	case mysql.TypeTiDBVectorFloat32:
-		for r := start; r < end; r++ {
-			if col.IsNull(r) {
-				total++
-			} else {
-				total += 4 * uint64(col.GetVectorFloat32(r).Len())
-			}
-		}
+		return sumColumnV1(col, start, end, func(r int) uint64 {
+			return 4 * uint64(col.GetVectorFloat32(r).Len())
+		})
 	default:
-		for r := start; r < end; r++ {
-			if col.IsNull(r) {
-				total++
-			} else {
-				total += uint64(max(0, col.GetRawLength(r)))
-			}
-		}
+		return sumColumnV1(col, start, end, func(r int) uint64 {
+			return uint64(max(0, col.GetRawLength(r)))
+		})
 	}
-	return total
 }
