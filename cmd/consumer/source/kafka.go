@@ -41,9 +41,8 @@ import (
 )
 
 var (
-	_ Pauser              = (*kafkaReader)(nil)
-	_ Acker               = (*kafkaReader)(nil)
-	_ EventRouterProvider = (*kafkaReader)(nil)
+	_ Pauser = (*kafkaReader)(nil)
+	_ Acker  = (*kafkaReader)(nil)
 )
 
 type kafkaRouteEntry struct {
@@ -169,11 +168,10 @@ func (c *kafkaReader) Read(ctx context.Context) ([]*Payload, error) {
 		p := &elems[i]
 		i++
 		*p = Payload{
-			Partition:   record.Partition,
-			Key:         record.Key,
-			Value:       record.Value,
-			Offset:      record.Offset,
-			Confirmable: true,
+			Partition: record.Partition,
+			Key:       record.Key,
+			Value:     record.Value,
+			Offset:    record.Offset,
 			AckPos: AckPosition{
 				Partition:   record.Partition,
 				Offset:      record.Offset,

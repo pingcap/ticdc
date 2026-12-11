@@ -58,25 +58,21 @@ func newPacer(reader source.Reader, pauseBytes int64) *pacer {
 		pauseBytes = pausePendingBytes
 	}
 	count := reader.Partitions()
-	p := &pacer{
+	pauser, _ := reader.(source.Pauser)
+	return &pacer{
+		pauser:      pauser,
 		watermarks:  make([]uint64, count),
 		wmGen:       make([]uint64, count),
 		paused:      make([]bool, count),
 		pauseBytes:  pauseBytes,
 		resumeBytes: pauseBytes / 2,
 	}
-	if pauser, ok := reader.(source.Pauser); ok {
-		p.pauser = pauser
-	}
-	return p
 }
 
 // advance records resolved progress for one stream and updates the global watermark.
 func (p *pacer) advance(id int32, ts uint64) {
 	if len(p.watermarks) == 0 {
-		if ts > p.global {
-			p.global = ts
-		}
+		p.global = max(p.global, ts)
 		return
 	}
 
@@ -111,13 +107,6 @@ func (p *pacer) pausedCount() int {
 		}
 	}
 	return count
-}
-
-func (p *pacer) partitionWatermark(id int32) uint64 {
-	if len(p.watermarks) == 0 {
-		return p.global
-	}
-	return p.watermarks[id]
 }
 
 func (p *pacer) updateThrottling(pendingBytes int64) bool {

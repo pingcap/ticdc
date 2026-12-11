@@ -87,17 +87,6 @@ func newUpdateDML(info *common.TableInfo, commitTs uint64, preVals, vals []int64
 	return dml
 }
 
-func newTestAlterDDL(info *common.TableInfo, finishedTs uint64, query string) *event.DDLEvent {
-	return &event.DDLEvent{
-		FinishedTs: finishedTs,
-		Type:       byte(model.ActionAddColumn),
-		SchemaName: info.GetSchemaName(),
-		TableName:  info.GetTableName(),
-		Query:      query,
-		TableInfo:  info,
-	}
-}
-
 func TestWriterReplayDedupAndPartialFilter(t *testing.T) {
 	tInfo := newTestTableInfo(1, "t", "id", "v")
 	dml200 := newInsertDML(tInfo, 200, 1, 10)
@@ -132,21 +121,15 @@ func TestWriterReplayDedupAndPartialFilter(t *testing.T) {
 		written  []uint64
 		filtered *event.DMLEvent
 	)
-	gomock.InOrder(
-		target.EXPECT().AddDMLEvent(gomock.Any()).Do(func(dml *event.DMLEvent) {
-			written = append(written, dml.CommitTs)
-			dml.PostFlush()
-		}).Times(1),
-		target.EXPECT().AddCheckpointTs(uint64(100)).Times(1),
-		target.EXPECT().AddDMLEvent(gomock.Any()).Do(func(dml *event.DMLEvent) {
-			written = append(written, dml.CommitTs)
-			dml.PostFlush()
-		}).Times(1),
-		target.EXPECT().AddDMLEvent(gomock.Any()).Do(func(dml *event.DMLEvent) {
-			written = append(written, dml.CommitTs)
+	target.EXPECT().AddDMLEvent(gomock.Any()).Do(func(dml *event.DMLEvent) {
+		written = append(written, dml.CommitTs)
+		if len(written) == 3 {
 			filtered = dml
-			dml.PostFlush()
-		}).Times(1),
+		}
+		dml.PostFlush()
+	}).Times(3)
+	gomock.InOrder(
+		target.EXPECT().AddCheckpointTs(uint64(100)).Times(1),
 		target.EXPECT().AddCheckpointTs(uint64(200)).Times(1),
 	)
 
@@ -188,26 +171,9 @@ func TestWriterAddDMLMerge(t *testing.T) {
 	t2Info := newTestTableInfo(2, "t2", "id", "v")
 
 	ins1 := newInsertDML(t1Info, 300, 1, 10)
-	ins1.RowKeys = [][]byte{[]byte("t1-k1")}
-	ins1.Checksum = []*integrity.Checksum{{Current: 11}}
-	ins1.ApproximateSize = 16
-
 	upd1 := newUpdateDML(t1Info, 300, []int64{2, 20}, []int64{2, 21})
-	upd1Pooled := codecCommon.NewPooledRowsChunk(t1Info.GetFieldSlice(), 2)
-	upd1Pooled.Append(upd1.Rows, 0, upd1.Rows.NumRows())
-	upd1.Rows = upd1Pooled
-	upd1.RowKeys = [][]byte{[]byte("t1-u2-pre"), []byte("t1-u2-post")}
-	upd1.Checksum = []*integrity.Checksum{{Previous: 20, Current: 21}}
-	upd1.ApproximateSize = 32
-
 	t2Ins := newInsertDML(t2Info, 300, 1, 100)
-	t2Ins.RowKeys = [][]byte{[]byte("t2-k1")}
-	t2Ins.ApproximateSize = 20
-
 	t1Second := newInsertDML(t1Info, 300, 3, 30)
-	t1Second.RowKeys = [][]byte{[]byte("t1-k3")}
-	t1Second.Checksum = []*integrity.Checksum{{Current: 33}}
-	t1Second.ApproximateSize = 18
 
 	var events []string
 	ins1.AddPostEnqueueFunc(func() { events = append(events, "t1-1:enq") })
@@ -305,80 +271,34 @@ func TestWriterAsyncCheckpointTracksMinInFlight(t *testing.T) {
 	require.Equal(t, int64(2), written)
 }
 
-func TestWriterAsyncWriteDDLBarrier(t *testing.T) {
-	tInfo := newTestTableInfo(1, "t", "id", "v")
-	dml100 := newInsertDML(tInfo, 100, 1, 10)
-	tAfterInfo := newTestTableInfo(1, "t", "id", "v", "c")
-	ddlEvent := newTestAlterDDL(tAfterInfo, 150, "alter table test.t add column c int")
-
-	var (
-		dmlFlushed            atomic.Bool
-		flushObservedAfterDML atomic.Bool
-		writeObservedAfterDML atomic.Bool
-	)
-	dml100.AddPostFlushFunc(func() { dmlFlushed.Store(true) })
-
-	ctrl := gomock.NewController(t)
-	target := mock.NewMockSink(ctrl)
-	var submitted atomic.Pointer[event.DMLEvent]
-	target.EXPECT().AddDMLEvent(gomock.Any()).Do(func(dml *event.DMLEvent) {
-		submitted.Store(dml)
-	}).Times(1)
-	gomock.InOrder(
-		target.EXPECT().FlushDMLBeforeBlock(ddlEvent).DoAndReturn(func(*event.DDLEvent) error {
-			flushObservedAfterDML.Store(dmlFlushed.Load())
-			return nil
-		}).Times(1),
-		target.EXPECT().WriteBlockEvent(ddlEvent).DoAndReturn(func(*event.DDLEvent) error {
-			writeObservedAfterDML.Store(dmlFlushed.Load())
-			return nil
-		}).Times(1),
-	)
-
-	waiting := make(chan struct{}, 1)
-	w := NewWithSink(target)
-	w.onWait = func() {
-		select {
-		case waiting <- struct{}{}:
-		default:
-		}
-	}
-	w.AddDML(dml100, 0)
-	require.NoError(t, w.Flush(t.Context()))
-	require.NotNil(t, submitted.Load())
-
-	ddlDone := make(chan error, 1)
-	go func() {
-		ddlDone <- w.WriteDDL(t.Context(), ddlEvent)
-	}()
-
-	select {
-	case <-waiting:
-	case err := <-ddlDone:
-		t.Fatalf("expected WriteDDL to block on in-flight DML, got %v", err)
-	}
-	submitted.Load().PostFlush()
-	require.NoError(t, <-ddlDone)
-	require.True(t, flushObservedAfterDML.Load())
-	require.True(t, writeObservedAfterDML.Load())
-}
-
-func TestWriterAsyncSameTableSchemaBarrier(t *testing.T) {
+func TestWriterAsyncBarriers(t *testing.T) {
 	t1V1Info := newTestTableInfo(1, "t1", "id", "v")
 	t2Info := newTestTableInfo(2, "t2", "id", "v")
 	t1V2Info := newTestTableInfo(1, "t1", "id", "v", "c")
 	t1V1 := newInsertDML(t1V1Info, 100, 1, 10)
 	t2A := newInsertDML(t2Info, 100, 1, 10)
 	t1V2 := newInsertDML(t1V2Info, 200, 2, 20, 30)
+	ddlEvent := &event.DDLEvent{
+		FinishedTs: 250,
+		Type:       byte(model.ActionAddColumn),
+		SchemaName: t1V2Info.GetSchemaName(),
+		TableName:  t1V2Info.GetTableName(),
+		Query:      "alter table test.t1 add column c int",
+		TableInfo:  t1V2Info,
+	}
 
 	var (
-		t1V1Flushed          atomic.Bool
-		t2AFlushed           atomic.Bool
-		t1V2SawOldFlushed    atomic.Bool
-		t1V2SawT2StillActive atomic.Bool
+		t1V1Flushed           atomic.Bool
+		t2AFlushed            atomic.Bool
+		t1V2Flushed           atomic.Bool
+		t1V2SawOldFlushed     atomic.Bool
+		t1V2SawT2StillActive  atomic.Bool
+		flushObservedAfterDML atomic.Bool
+		writeObservedAfterDML atomic.Bool
 	)
 	t1V1.AddPostFlushFunc(func() { t1V1Flushed.Store(true) })
 	t2A.AddPostFlushFunc(func() { t2AFlushed.Store(true) })
+	t1V2.AddPostFlushFunc(func() { t1V2Flushed.Store(true) })
 
 	ctrl := gomock.NewController(t)
 	target := mock.NewMockSink(ctrl)
@@ -397,6 +317,16 @@ func TestWriterAsyncSameTableSchemaBarrier(t *testing.T) {
 			t1V2SawT2StillActive.Store(!t2AFlushed.Load())
 		}
 	}).Times(3)
+	gomock.InOrder(
+		target.EXPECT().FlushDMLBeforeBlock(ddlEvent).DoAndReturn(func(*event.DDLEvent) error {
+			flushObservedAfterDML.Store(t2AFlushed.Load() && t1V2Flushed.Load())
+			return nil
+		}).Times(1),
+		target.EXPECT().WriteBlockEvent(ddlEvent).DoAndReturn(func(*event.DDLEvent) error {
+			writeObservedAfterDML.Store(t2AFlushed.Load() && t1V2Flushed.Load())
+			return nil
+		}).Times(1),
+	)
 
 	waiting := make(chan struct{}, 1)
 	w := NewWithSink(target)
@@ -412,12 +342,12 @@ func TestWriterAsyncSameTableSchemaBarrier(t *testing.T) {
 	inFlightEvents, _ := w.InFlight()
 	require.Equal(t, 2, inFlightEvents)
 
+	// Same-table schema change blocks on in-flight t1(v1) while t2 stays in-flight.
 	w.AddDML(t1V2, 0)
 	flushDone := make(chan error, 1)
 	go func() {
 		flushDone <- w.Flush(t.Context())
 	}()
-
 	select {
 	case <-waiting:
 	case err := <-flushDone:
@@ -425,10 +355,8 @@ func TestWriterAsyncSameTableSchemaBarrier(t *testing.T) {
 	}
 
 	mu.Lock()
-	firstT1 := submitted[0]
-	firstT2 := submitted[1]
+	firstT1, firstT2 := submitted[0], submitted[1]
 	mu.Unlock()
-
 	firstT1.PostFlush()
 	require.NoError(t, <-flushDone)
 	require.True(t, t1V2SawOldFlushed.Load())
@@ -437,9 +365,22 @@ func TestWriterAsyncSameTableSchemaBarrier(t *testing.T) {
 	mu.Lock()
 	secondT1 := submitted[2]
 	mu.Unlock()
-	secondT1.PostFlush()
+
+	// WriteDDL blocks until remaining in-flight DMLs (t2A, t1V2) finish flushing.
+	ddlDone := make(chan error, 1)
+	go func() {
+		ddlDone <- w.WriteDDL(t.Context(), ddlEvent)
+	}()
+	select {
+	case <-waiting:
+	case err := <-ddlDone:
+		t.Fatalf("expected WriteDDL to block on in-flight DMLs, got %v", err)
+	}
 	firstT2.PostFlush()
-	require.NoError(t, w.Drain(t.Context()))
+	secondT1.PostFlush()
+	require.NoError(t, <-ddlDone)
+	require.True(t, flushObservedAfterDML.Load())
+	require.True(t, writeObservedAfterDML.Load())
 }
 
 func TestWriterPerTableMutationPruning(t *testing.T) {

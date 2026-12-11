@@ -24,7 +24,6 @@ import (
 	"time"
 
 	"github.com/pingcap/log"
-	"github.com/pingcap/ticdc/downstreamadapter/sink/eventrouter"
 	"github.com/pingcap/ticdc/pkg/cloudstorage"
 	"github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/config"
@@ -72,8 +71,6 @@ type Payload struct {
 	File *File
 	// Watermark marks a completed storage scan.
 	Watermark uint64
-	// Confirmable reports whether AckPos carries a transport acknowledgement position.
-	Confirmable bool
 	// AckPos carries the transport coordinates used by Acker.Ack.
 	AckPos AckPosition
 }
@@ -114,12 +111,6 @@ type Validator interface {
 // conductor has scheduled their DDL.
 type SchemaNotifier interface {
 	MarkProcessed(tables []event.SchemaTableName, timestamp uint64)
-}
-
-// EventRouterProvider is optionally implemented by Kafka sources that construct
-// an EventRouter, allowing Conductor to share the same routing instance.
-type EventRouterProvider interface {
-	EventRouter() *eventrouter.EventRouter
 }
 
 // Pauser is implemented by sources that can pause and resume reading

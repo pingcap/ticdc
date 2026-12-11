@@ -171,13 +171,11 @@ done:
 
 func (c *pulsarReader) toPayloadValue(message pulsar.Message) Payload {
 	return Payload{
-		Partition:   c.partitions[message.Topic()],
-		Key:         []byte(message.Key()),
-		Value:       message.Payload(),
-		Confirmable: true,
+		Partition: c.partitions[message.Topic()],
+		Key:       []byte(message.Key()),
+		Value:     message.Payload(),
 		AckPos: AckPosition{
-			Partition: c.partitions[message.Topic()],
-			Token:     message.ID(),
+			Token: message.ID(),
 		},
 	}
 }

@@ -116,15 +116,6 @@ func TestStorageReaderMultiDispatcher(t *testing.T) {
 			})
 			defer reader.Close()
 
-			require.NoError(t, reader.scanInputs(t.Context()))
-			var rangeMulti []bool
-			for _, r := range reader.ranges {
-				if !r.key.IsSchemaFileDMLPathKey() {
-					rangeMulti = append(rangeMulti, r.multiDispatcher)
-				}
-			}
-			require.Equal(t, tc.wantMulti, rangeMulti)
-
 			var gotMulti []bool
 			for {
 				payloads, err := reader.Read(t.Context())

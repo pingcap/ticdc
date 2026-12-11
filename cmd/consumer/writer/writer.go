@@ -19,6 +19,7 @@ package writer
 import (
 	"context"
 	"hash/maphash"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -341,14 +342,10 @@ func (w *Writer) submitPendingDML(ctx context.Context) error {
 		if submitted == 0 {
 			return
 		}
-		if submitted == len(w.pendingDML) {
-			clear(w.pendingDML)
+		w.pendingDML = slices.Delete(w.pendingDML, 0, submitted)
+		if len(w.pendingDML) == 0 {
 			w.pendingDML = nil
-			return
 		}
-		remaining := copy(w.pendingDML, w.pendingDML[submitted:])
-		clear(w.pendingDML[remaining:])
-		w.pendingDML = w.pendingDML[:remaining]
 	}()
 
 	for _, item := range w.pendingDML {

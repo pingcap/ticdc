@@ -162,13 +162,16 @@ func GetBlockedTables(
 ) *commonEvent.InfluencedTables {
 	action := timodel.ActionType(ddl.Type)
 	var blockedTableIDs []int64
-	switch action {
-	case timodel.ActionRenameTable, timodel.ActionRenameTables, timodel.ActionExchangeTablePartition:
+	mustParseDDL := func() ast.StmtNode {
 		stmt, err := parser.New().ParseOneStmt(ddl.Query, "", "")
 		if err != nil {
 			log.Panic("parse statement failed", zap.String("DDL", ddl.GetDDLQuery()), zap.Error(err))
 		}
-		switch s := stmt.(type) {
+		return stmt
+	}
+	switch action {
+	case timodel.ActionRenameTable, timodel.ActionRenameTables, timodel.ActionExchangeTablePartition:
+		switch s := mustParseDDL().(type) {
 		case *ast.RenameTableStmt:
 			if action == timodel.ActionRenameTable {
 				oldTable := s.TableToTables[0].OldTable
@@ -196,11 +199,7 @@ func GetBlockedTables(
 		}
 	case timodel.ActionCreateTable:
 		if ddl.Query != "" {
-			stmt, err := parser.New().ParseOneStmt(ddl.Query, "", "")
-			if err != nil {
-				log.Panic("parse statement failed", zap.String("DDL", ddl.GetDDLQuery()), zap.Error(err))
-			}
-			if s, ok := stmt.(*ast.CreateTableStmt); ok {
+			if s, ok := mustParseDDL().(*ast.CreateTableStmt); ok {
 				var refs []*ast.TableName
 				if s.ReferTable != nil {
 					refs = append(refs, s.ReferTable)
@@ -225,11 +224,7 @@ func GetBlockedTables(
 		}
 	case timodel.ActionDropTable:
 		if ddl.Query != "" {
-			stmt, err := parser.New().ParseOneStmt(ddl.Query, "", "")
-			if err != nil {
-				log.Panic("parse statement failed", zap.String("DDL", ddl.GetDDLQuery()), zap.Error(err))
-			}
-			if s, ok := stmt.(*ast.DropTableStmt); ok {
+			if s, ok := mustParseDDL().(*ast.DropTableStmt); ok {
 				ddl.BlockedTableNames = appendDDLTableNames(ddl.BlockedTableNames, ddl.SchemaName, s.Tables...)
 			}
 		}

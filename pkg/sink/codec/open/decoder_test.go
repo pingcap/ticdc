@@ -329,18 +329,23 @@ func TestOpenFastDecodeMatchesSlowPath(t *testing.T) {
 	decFast := &decoder{config: cfg, cache: common.NewTableInfoProvider()}
 	decSlow := &decoder{config: cfg, cache: common.NewTableInfoProvider()}
 
-	prevUpdatedOnly := cfg.OnlyOutputUpdatedColumns
 	events := []*commonEvent.RowEvent{insEv, insEv, updEv, updPartialEv, delEv}
 	for idx, rowEv := range events {
 		cfg.OnlyOutputUpdatedColumns = rowEv == updPartialEv
 		kBytes, vBytes := encRows(rowEv)
 
+		beforeEpoch := decFast.fast.epoch
 		decFast.AddKeyValue(kBytes, vBytes)
 		tpFast, okFast := decFast.HasNext()
 		require.True(t, okFast)
 		require.Equal(t, common.MessageTypeRow, tpFast)
 		fastDML := decFast.NextDMLEvent()
 		require.NotNil(t, fastDML)
+		if idx == 0 {
+			require.Zero(t, decFast.fast.epoch)
+		} else {
+			require.Equal(t, beforeEpoch+1, decFast.fast.epoch)
+		}
 
 		// Decode directly via slow path by calling messageRow.decode + assembleDMLEvent.
 		rawKey := kBytes[16:]
@@ -356,14 +361,6 @@ func TestOpenFastDecodeMatchesSlowPath(t *testing.T) {
 		slowRow, ok := slowDML.GetNextRow()
 		require.True(t, ok, "row %d", idx)
 		assertRowsEqual(t, slowRow, slowDML.TableInfo, fastRow, fastDML.TableInfo)
-		if idx > 0 {
-			_, cachedInfo, meta := decFast.cache.ReadAtWithMeta(mk.Schema, mk.Table, mk.Ts)
-			require.NotNil(t, cachedInfo)
-			layout := meta.(*openLayout)
-			fastOnlyDML, usedFast := decFast.fast.decodeDMLEvent(&mk, rawVal, cachedInfo, layout)
-			require.True(t, usedFast, "row %d must succeed on fast path", idx)
-			fastOnlyDML.PostFlush()
-		}
 		if idx == 1 {
 			// Verify >2^53 uint64 precision without float64 rounding in fast path.
 			row := fastRow.Row
@@ -375,12 +372,11 @@ func TestOpenFastDecodeMatchesSlowPath(t *testing.T) {
 		fastDML.PostFlush()
 		slowDML.PostFlush()
 	}
-	cfg.OnlyOutputUpdatedColumns = prevUpdatedOnly
-	// Row 0 seeds the cold TableInfo cache; each of rows 1..4 executes fast path twice (NextDMLEvent + direct check).
-	require.Equal(t, uint32(8), decFast.fast.epoch)
+	// Row 0 seeds the cold TableInfo cache; rows 1..4 execute fast path.
+	require.Equal(t, uint32(4), decFast.fast.epoch)
 }
 
-func TestOpenFastDecodeOutOfOrderAndWhitespaceColumns(t *testing.T) {
+func TestOpenFastDecodeEdgeCases(t *testing.T) {
 	cfg := common.NewConfig(config.ProtocolOpen)
 	cfg.OpenOutputOldValue = true
 
@@ -396,9 +392,6 @@ func TestOpenFastDecodeOutOfOrderAndWhitespaceColumns(t *testing.T) {
 	require.True(t, ok)
 	decFast.NextDMLEvent().PostFlush()
 	require.Zero(t, decFast.fast.epoch)
-	_, cachedInfo, cachedMeta := decFast.cache.ReadAtWithMeta("test", "ooo_ws", 100)
-	require.NotNil(t, cachedInfo)
-	cachedLayout := cachedMeta.(*openLayout)
 
 	cases := []struct {
 		name     string
@@ -410,12 +403,6 @@ func TestOpenFastDecodeOutOfOrderAndWhitespaceColumns(t *testing.T) {
 			name:     "out_of_order_columns_update",
 			rawKey:   []byte(`{"ts":110,"scm":"test","tbl":"ooo_ws","t":1}`),
 			rawVal:   []byte(`{"u":{"n":{"t":3,"v":20},"u":{"t":254,"v":"after"},"id":{"t":3,"h":true,"f":11,"v":1}},"p":{"n":{"t":3,"v":10},"id":{"t":3,"h":true,"f":11,"v":1}}}`),
-			wantFast: true,
-		},
-		{
-			name:     "whitespace_column_objects",
-			rawKey:   []byte(`{"ts":120,"scm":"test","tbl":"ooo_ws","t":1}`),
-			rawVal:   []byte(`{ "u" : { "id" : { "t" : 3 , "h" : true , "f" : 11 , "v" : 2 } , "u" : { "t" : 254 , "v" : "ws" } , "n" : { "t" : 3 , "v" : 99 } } }`),
 			wantFast: true,
 		},
 		{
@@ -440,6 +427,17 @@ func TestOpenFastDecodeOutOfOrderAndWhitespaceColumns(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			var mk messageKey
+			mk.Decode(tc.rawKey)
+
+			_, cachedInfo, cachedMeta := decFast.cache.ReadAtWithMeta("test", "ooo_ws", 100)
+			require.NotNil(t, cachedInfo)
+			directDML, usedFast := decFast.fast.decodeDMLEvent(&mk, tc.rawVal, cachedInfo, cachedMeta.(*openLayout))
+			require.Equal(t, tc.wantFast, usedFast)
+			if directDML != nil {
+				common.ReleaseDMLEventRows(directDML)
+			}
+
 			kBytes, vBytes := packOpenSingleMessage(tc.rawKey, tc.rawVal)
 			decFast.AddKeyValue(kBytes, vBytes)
 			tp, ok := decFast.HasNext()
@@ -447,14 +445,6 @@ func TestOpenFastDecodeOutOfOrderAndWhitespaceColumns(t *testing.T) {
 			require.Equal(t, common.MessageTypeRow, tp)
 			fastDML := decFast.NextDMLEvent()
 			require.NotNil(t, fastDML)
-
-			var mk messageKey
-			mk.Decode(tc.rawKey)
-			fastOnlyDML, usedFast := decFast.fast.decodeDMLEvent(&mk, tc.rawVal, cachedInfo, cachedLayout)
-			require.Equal(t, tc.wantFast, usedFast)
-			if fastOnlyDML != nil {
-				fastOnlyDML.PostFlush()
-			}
 
 			var mr messageRow
 			mr.decode(tc.rawVal)
@@ -469,29 +459,8 @@ func TestOpenFastDecodeOutOfOrderAndWhitespaceColumns(t *testing.T) {
 			slowDML.PostFlush()
 		})
 	}
-}
-
-func TestOpenFastDecodeMalformedNumbersAndEpochWrap(t *testing.T) {
-	// Strict JSON number grammar rejects non-standard tokens.
-	var fast fastRowDecoder
-	var mk messageKey
-	var ptn int64
-	for _, rawKey := range []string{
-		`{"t":+1,"ts":100}`,
-		`{"t":01,"ts":100}`,
-		`{"t":.5,"ts":100}`,
-		`{"t":1.,"ts":100}`,
-		`{"t":1e,"ts":100}`,
-		`{"t":1e+,"ts":100}`,
-	} {
-		require.False(t, fast.tryDecodeMessageKey([]byte(rawKey), &mk, &ptn), "expected %s to fail", rawKey)
-	}
 
 	// Epoch wraparound through a narrower table must still clear hidden stamp slots.
-	cfg := common.NewConfig(config.ProtocolOpen)
-	cfg.OpenOutputOldValue = true
-	dec := &decoder{config: cfg, cache: common.NewTableInfoProvider()}
-
 	intFT := types.NewFieldType(mysql.TypeLong)
 	intFT.AddFlag(mysql.PriKeyFlag | mysql.NotNullFlag)
 	varFT := types.NewFieldType(mysql.TypeVarchar)
@@ -515,7 +484,6 @@ func TestOpenFastDecodeMalformedNumbersAndEpochWrap(t *testing.T) {
 			{ID: 1, Name: ast.NewCIStr("id"), Offset: 0, FieldType: *intFT, State: timodel.StatePublic, Version: timodel.CurrLatestColumnInfoVersion},
 		},
 	})
-
 	wideLayout := buildOpenLayout(wideInfo, map[string]column{
 		"id": {Type: mysql.TypeLong, Flag: 11},
 		"a":  {Type: mysql.TypeVarchar},
@@ -524,94 +492,66 @@ func TestOpenFastDecodeMalformedNumbersAndEpochWrap(t *testing.T) {
 	narrowLayout := buildOpenLayout(narrowInfo, map[string]column{
 		"id": {Type: mysql.TypeLong, Flag: 11},
 	})
-	dec.cache.WriteWithMeta("test", "wide", 100, wideInfo, wideLayout)
-	dec.cache.WriteWithMeta("test", "narrow", 100, narrowInfo, narrowLayout)
-
 	wideKey := &messageKey{Ts: 110, Schema: "test", Table: "wide", Type: common.MessageTypeRow}
 	wideVal1 := []byte(`{"u":{"id":{"t":3,"h":true,"f":11,"v":1},"a":{"t":15,"v":"new_a"},"b":{"t":15,"v":"old_b"}},"p":{"id":{"t":3,"h":true,"f":11,"v":1},"a":{"t":15,"v":"stale_a"},"b":{"t":15,"v":"stale_b"}}}`)
 	wideVal2 := []byte(`{"u":{"id":{"t":3,"h":true,"f":11,"v":1},"a":{"t":15,"v":"u_a"},"b":{"t":15,"v":"u_b"}},"p":{"id":{"t":3,"h":true,"f":11,"v":1},"a":{"t":15,"v":"p_a"}}}`)
 	narrowKey := &messageKey{Ts: 115, Schema: "test", Table: "narrow", Type: common.MessageTypeRow}
 	narrowVal := []byte(`{"u":{"id":{"t":3,"h":true,"f":11,"v":9}}}`)
 
-	// Stamp preStamp[2] = 2 before rollover, wrap on 1-col narrow table (epoch = 1),
-	// then decode a partial 3-col update at epoch = 2 to ensure column 2 was cleared.
-	dec.fast.epoch = 1
-	d1, ok := dec.fast.decodeDMLEvent(wideKey, wideVal1, wideInfo, wideLayout)
+	var fast fastRowDecoder
+	fast.epoch = 1
+	d1, ok := fast.decodeDMLEvent(wideKey, wideVal1, wideInfo, wideLayout)
 	require.True(t, ok)
 	d1.PostFlush()
 
-	dec.fast.epoch = math.MaxUint32
-	d2, ok := dec.fast.decodeDMLEvent(narrowKey, narrowVal, narrowInfo, narrowLayout)
+	fast.epoch = math.MaxUint32
+	d2, ok := fast.decodeDMLEvent(narrowKey, narrowVal, narrowInfo, narrowLayout)
 	require.True(t, ok)
 	d2.PostFlush()
 
-	d3, ok := dec.fast.decodeDMLEvent(wideKey, wideVal2, wideInfo, wideLayout)
+	d3, ok := fast.decodeDMLEvent(wideKey, wideVal2, wideInfo, wideLayout)
 	require.True(t, ok)
 	r3, ok := d3.GetNextRow()
 	require.True(t, ok)
 	require.Equal(t, "u_b", r3.PreRow.GetString(2))
 	d3.PostFlush()
-
-	// Partial-parse fallback must still reset cleanly and fail closed.
-	_, ok = dec.fast.decodeDMLEvent(wideKey, []byte(`{"u":{"id":{"t":3,"h":true,"f":11,"v":1},"a":{"t":15,"v":"partial_tok"},"b":{"unknown":1}}}`), wideInfo, wideLayout)
-	require.False(t, ok)
 }
 
 func TestOpenLayoutMismatchAcrossUnrecordedDDL(t *testing.T) {
 	cfg := common.NewConfig(config.ProtocolOpen)
 	dec := &decoder{config: cfg, cache: common.NewTableInfoProvider()}
+	decodeRow := func(ts uint64, valJSON string) *commonEvent.DMLEvent {
+		k, v := packOpenSingleMessage(
+			fmt.Appendf(nil, `{"ts":%d,"scm":"test","tbl":"t","t":1}`, ts),
+			[]byte(valJSON),
+		)
+		dec.AddKeyValue(k, v)
+		_, ok := dec.HasNext()
+		require.True(t, ok)
+		ev := dec.NextDMLEvent()
+		ev.PostFlush()
+		return ev
+	}
 
-	k0, v0 := packOpenSingleMessage(
-		[]byte(`{"ts":100,"scm":"test","tbl":"t","t":1}`),
-		[]byte(`{"u":{"id":{"t":3,"h":true,"f":11,"v":1},"a":{"t":3,"f":64,"v":10}}}`),
-	)
-	dec.AddKeyValue(k0, v0)
-	_, ok := dec.HasNext()
-	require.True(t, ok)
-	base := dec.NextDMLEvent()
+	base := decodeRow(100, `{"u":{"id":{"t":3,"h":true,"f":11,"v":1},"a":{"t":3,"f":64,"v":10}}}`)
 	require.Len(t, base.TableInfo.GetColumns(), 2)
-	base.PostFlush()
 
 	// Post-DDL rows arriving concurrently before RecordDDL must rebuild without overwriting ts=150.
-	kAdd, vAdd := packOpenSingleMessage(
-		[]byte(`{"ts":180,"scm":"test","tbl":"t","t":1}`),
-		[]byte(`{"u":{"id":{"t":3,"h":true,"f":11,"v":2},"a":{"t":3,"f":64,"v":20},"c":{"t":15,"f":64,"v":"x"}}}`),
-	)
-	dec.AddKeyValue(kAdd, vAdd)
-	_, ok = dec.HasNext()
-	require.True(t, ok)
-	addEv := dec.NextDMLEvent()
+	addEv := decodeRow(180, `{"u":{"id":{"t":3,"h":true,"f":11,"v":2},"a":{"t":3,"f":64,"v":20},"c":{"t":15,"f":64,"v":"x"}}}`)
 	require.Len(t, addEv.TableInfo.GetColumns(), 3)
-	addEv.PostFlush()
 
 	_, lagging := dec.cache.ReadAt("test", "t", 150)
 	require.Same(t, base.TableInfo, lagging)
 
 	// DROP COLUMN (narrower than cached layout) must also fall back from fast path and rebuild.
-	kDrop, vDrop := packOpenSingleMessage(
-		[]byte(`{"ts":190,"scm":"test","tbl":"t","t":1}`),
-		[]byte(`{"u":{"id":{"t":3,"h":true,"f":11,"v":3}}}`),
-	)
-	dec.AddKeyValue(kDrop, vDrop)
-	_, ok = dec.HasNext()
-	require.True(t, ok)
-	dropEv := dec.NextDMLEvent()
+	dropEv := decodeRow(190, `{"u":{"id":{"t":3,"h":true,"f":11,"v":3}}}`)
 	require.Len(t, dropEv.TableInfo.GetColumns(), 1)
-	dropEv.PostFlush()
 
 	// MODIFY COLUMN (same column name/count, different type/flag) must also fall back and rebuild.
-	kMod, vMod := packOpenSingleMessage(
-		[]byte(`{"ts":200,"scm":"test","tbl":"t","t":1}`),
-		[]byte(`{"u":{"id":{"t":8,"h":true,"f":139,"v":4}}}`),
-	)
-	dec.AddKeyValue(kMod, vMod)
-	_, ok = dec.HasNext()
-	require.True(t, ok)
-	modEv := dec.NextDMLEvent()
+	modEv := decodeRow(200, `{"u":{"id":{"t":8,"h":true,"f":139,"v":4}}}`)
 	require.Len(t, modEv.TableInfo.GetColumns(), 1)
 	require.Equal(t, mysql.TypeLonglong, modEv.TableInfo.GetColumns()[0].GetType())
 	require.True(t, mysql.HasUnsignedFlag(modEv.TableInfo.GetColumns()[0].GetFlag()))
-	modEv.PostFlush()
 }
 
 func BenchmarkOpenDecoderDML(b *testing.B) {

@@ -62,26 +62,23 @@ func newConfirmTracker(acker source.Acker) confirmTracker {
 	}
 }
 
-// record registers a confirmable source position once its decoded events have
-// been accepted and flushed.
-func (t *confirmTracker) record(marker uint64, partition int32, confirmable bool, pos source.AckPosition) {
-	if t.acker == nil || !confirmable {
+// record registers a source position once its decoded events have been accepted and flushed.
+func (t *confirmTracker) record(marker uint64, partition int32, pos source.AckPosition) {
+	if t.acker == nil {
 		return
 	}
 
 	t.mu.Lock()
 	pending := t.positions[partition]
 	through := marker
-	if n := len(pending); n != 0 {
-		if through <= pending[n-1].through && (t.checkpoint == 0 || pending[n-1].through > t.checkpoint) {
-			pending[n-1].pos = pos
-			t.mu.Unlock()
-			notifyConfirmation(t.confirmable)
-			return
+	if n := len(pending); n != 0 && through <= pending[n-1].through && (t.checkpoint == 0 || pending[n-1].through > t.checkpoint) {
+		pending[n-1].pos = pos
+	} else {
+		if n := len(pending); n != 0 {
+			through = max(through, pending[n-1].through)
 		}
-		through = max(through, pending[n-1].through)
+		t.positions[partition] = append(pending, sourcePosition{through: through, pos: pos})
 	}
-	t.positions[partition] = append(pending, sourcePosition{through: through, pos: pos})
 	t.mu.Unlock()
 
 	notifyConfirmation(t.confirmable)
@@ -167,11 +164,7 @@ func (t *confirmTracker) dropPositions(partition int32, count int) {
 
 	pending = slices.Delete(pending, 0, count)
 	if cap(pending) > 1024 && len(pending)*4 < cap(pending) {
-		if len(pending) == 0 {
-			pending = nil
-		} else {
-			pending = slices.Clone(pending)
-		}
+		pending = slices.Clone(pending)
 	}
 	t.positions[partition] = pending
 }

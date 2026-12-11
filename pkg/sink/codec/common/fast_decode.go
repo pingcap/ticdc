@@ -20,6 +20,7 @@ import (
 	"strconv"
 
 	commonType "github.com/pingcap/ticdc/pkg/common"
+	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/types"
 	tiTypes "github.com/pingcap/tidb/pkg/types"
@@ -83,6 +84,39 @@ func (r *FastJSONReader) ExpectKind(want jsontext.Kind) bool {
 	return err == nil && tok.Kind() == want
 }
 
+// NextObjectKey advances across one JSON object member key. It returns
+// (nil, false, true) at '}', (key, true, true) for a valid string key,
+// or (nil, false, false) on syntax errors or non-string tokens.
+func (r *FastJSONReader) NextObjectKey(scratch *[]byte) ([]byte, bool, bool) {
+	switch r.dec.PeekKind() {
+	case '}':
+		_, err := r.dec.ReadToken()
+		return nil, false, err == nil
+	case '"':
+		key, ok := r.ReadStringBytes(scratch)
+		return key, true, ok
+	default:
+		return nil, false, false
+	}
+}
+
+// LookupFastColIndex resolves colName against columns[hintIdx] first and falls
+// back to colMap on out-of-order columns, updating hintIdx on hits.
+func LookupFastColIndex(colName []byte, columns []*model.ColumnInfo, colMap map[string]int, hintIdx *int) (int, bool) {
+	name := UnsafeBytesToString(colName)
+	if *hintIdx < len(columns) && name == columns[*hintIdx].Name.O {
+		idx := *hintIdx
+		*hintIdx++
+		return idx, true
+	}
+	idx, found := colMap[name]
+	if !found {
+		return 0, false
+	}
+	*hintIdx = idx + 1
+	return idx, true
+}
+
 // ReadStringBytes reads the next JSON string value as raw unescaped bytes,
 // reusing scratch when backslash escapes require decoding.
 func (r *FastJSONReader) ReadStringBytes(scratch *[]byte) ([]byte, bool) {
@@ -93,17 +127,11 @@ func (r *FastJSONReader) ReadStringBytes(scratch *[]byte) ([]byte, bool) {
 	if bytes.IndexByte(raw, '\\') < 0 {
 		return raw[1 : len(raw)-1], true
 	}
-	var dst []byte
-	if scratch != nil {
-		dst = (*scratch)[:0]
-	}
-	unquoted, uErr := jsontext.AppendUnquote(dst, raw)
+	unquoted, uErr := jsontext.AppendUnquote((*scratch)[:0], raw)
 	if uErr != nil {
 		return nil, false
 	}
-	if scratch != nil {
-		*scratch = ResetScratch(unquoted)
-	}
+	*scratch = ResetScratch(unquoted)
 	return unquoted, true
 }
 
@@ -174,19 +202,6 @@ func (r *FastJSONReader) ReadRawSlice(full []byte) ([]byte, bool) {
 	return full[start:end], true
 }
 
-// ReadFirstRawValue resets the reader to data, parses one complete top-level JSON value,
-// and returns its exact subslice of data along with the consumed byte count.
-func (r *FastJSONReader) ReadFirstRawValue(data []byte) ([]byte, int, error) {
-	r.Reset(data)
-	val, err := r.dec.ReadValue()
-	if err != nil {
-		return nil, 0, err
-	}
-	end := int(r.dec.InputOffset())
-	start := end - len(val)
-	return data[start:end], end, nil
-}
-
 // AppendFastScalar parses raw ASCII scalar bytes according to ft and appends the typed datum to chk.
 func AppendFastScalar(chk *chunk.Chunk, idx int, ft *types.FieldType, raw []byte, fsp, bitByteSize int) bool {
 	switch ft.GetType() {
@@ -246,28 +261,19 @@ func AppendFastScalar(chk *chunk.Chunk, idx int, ft *types.FieldType, raw []byte
 		chk.AppendDuration(idx, d)
 		return true
 
-	case mysql.TypeBit:
+	case mysql.TypeBit, mysql.TypeEnum, mysql.TypeSet:
 		v, err := strconv.ParseUint(UnsafeBytesToString(raw), 10, 64)
 		if err != nil {
 			return false
 		}
-		chk.AppendBytes(idx, tiTypes.NewBinaryLiteralFromUint(v, bitByteSize))
-		return true
-
-	case mysql.TypeEnum:
-		v, err := strconv.ParseUint(UnsafeBytesToString(raw), 10, 64)
-		if err != nil {
-			return false
+		switch ft.GetType() {
+		case mysql.TypeBit:
+			chk.AppendBytes(idx, tiTypes.NewBinaryLiteralFromUint(v, bitByteSize))
+		case mysql.TypeEnum:
+			chk.AppendEnum(idx, tiTypes.Enum{Value: v})
+		case mysql.TypeSet:
+			chk.AppendSet(idx, tiTypes.Set{Value: v})
 		}
-		chk.AppendEnum(idx, tiTypes.Enum{Value: v})
-		return true
-
-	case mysql.TypeSet:
-		v, err := strconv.ParseUint(UnsafeBytesToString(raw), 10, 64)
-		if err != nil {
-			return false
-		}
-		chk.AppendSet(idx, tiTypes.Set{Value: v})
 		return true
 
 	case mysql.TypeJSON:

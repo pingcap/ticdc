@@ -126,9 +126,11 @@ func New(
 	fastFlush *FastFlushPolicy,
 ) *Conductor {
 	acker, _ := reader.(source.Acker)
-	c := &Conductor{
+	notifier, _ := reader.(source.SchemaNotifier)
+	return &Conductor{
 		confirm:      newConfirmTracker(acker),
 		waiting:      newWaitingBuffer(),
+		notifier:     notifier,
 		pacer:        newPacer(reader, pauseBytes),
 		decoder:      decoder,
 		seenDDLs:     make(map[ddlKey]struct{}),
@@ -137,12 +139,6 @@ func New(
 		fastFlush:    fastFlush,
 		tableSources: make(map[tableSourceKey]*tableSourceEntry),
 	}
-
-	if notifier, ok := reader.(source.SchemaNotifier); ok {
-		c.notifier = notifier
-	}
-
-	return c
 }
 
 // gateTable marks tableID as multi-stream and moves its queued DMLs onto gatedHeap
@@ -167,10 +163,6 @@ func (c *Conductor) gateTable(tableID int64) {
 		}
 	}
 	log.Warn("consumer table fast flush disabled at runtime", zap.Int64("tableID", tableID))
-}
-
-func (c *Conductor) canFastFlushDDL() bool {
-	return c.fastFlush.AllowDDL()
 }
 
 func (c *Conductor) canFastFlushTable(tableID int64, info *common.TableInfo, partition int32) bool {
@@ -202,10 +194,9 @@ func (c *Conductor) Start(ctx context.Context, tasks <-chan *decode.Future, w *w
 }
 
 type acceptedPosition struct {
-	marker      uint64
-	partition   int32
-	confirmable bool
-	ackPos      source.AckPosition
+	marker    uint64
+	partition int32
+	ackPos    source.AckPosition
 }
 
 func (c *Conductor) run(ctx context.Context, tasks <-chan *decode.Future, w *writer.Writer) error {
@@ -227,10 +218,9 @@ func (c *Conductor) run(ctx context.Context, tasks <-chan *decode.Future, w *wri
 		inBytes += f.Bytes
 		c.skippedRows += f.SkippedRows
 		accepted = append(accepted, acceptedPosition{
-			marker:      c.accept(f),
-			partition:   f.Partition,
-			confirmable: f.Confirmable,
-			ackPos:      f.AckPos,
+			marker:    c.accept(f),
+			partition: f.Partition,
+			ackPos:    f.AckPos,
 		})
 		return nil
 	}
@@ -271,7 +261,7 @@ func (c *Conductor) run(ctx context.Context, tasks <-chan *decode.Future, w *wri
 
 			c.confirm.observeCheckpoint(c.confirmCheckpoint(w.Checkpoint()))
 			for _, pos := range accepted {
-				c.confirm.record(pos.marker, pos.partition, pos.confirmable, pos.ackPos)
+				c.confirm.record(pos.marker, pos.partition, pos.ackPos)
 			}
 			clear(accepted)
 			accepted = accepted[:0]
@@ -307,7 +297,7 @@ func (c *Conductor) logProgress(w *writer.Writer, inBytes int64, lastLogTime *ti
 		zap.Uint64("watermark", c.pacer.global),
 		zap.Uint64("effectiveWatermark", c.effectiveWatermark()),
 		zap.Uint64("checkpoint", checkpoint),
-		zap.Bool("fastFlush", c.canFastFlushDDL()),
+		zap.Bool("fastFlush", c.fastFlush.AllowDDL()),
 		zap.Int("pendingDMLTables", len(c.pendingDML)),
 		zap.Int("pendingDDL", len(c.pendingDDL)),
 		zap.Int("pendingDecode", c.waiting.count),
@@ -361,7 +351,7 @@ func (c *Conductor) accept(future *decode.Future) uint64 {
 		marker = max(marker, c.acceptEvent(e, future.Partition))
 	}
 	marker = max(marker, c.acceptPending(future.Pending, future.Partition, future.Offset))
-	c.releaseSchemas()
+	c.decoder.ReleaseSchemasBefore(c.effectiveWatermark())
 	return marker
 }
 
@@ -437,7 +427,12 @@ func (c *Conductor) acceptEvent(e event.Event, partition int32) uint64 {
 			return 0
 		}
 
-		key := ddlKeyOf(e)
+		key := ddlKey{
+			commitTs: e.GetCommitTs(),
+			schema:   e.SchemaName,
+			table:    e.TableName,
+			query:    e.Query,
+		}
 		if _, seen := c.seenDDLs[key]; seen {
 			return e.GetCommitTs()
 		}
@@ -559,19 +554,6 @@ func (c *Conductor) queueDML(item *event.DMLEvent, partition int32) {
 	}
 }
 
-func (c *Conductor) canBypassDDL(index int) bool {
-	if !c.canFastFlushDDL() || index <= 0 || !isIndependentCreateDDL(c.pendingDDL[index].event) {
-		return false
-	}
-	ddl := c.pendingDDL[index]
-	for j := range index {
-		if ddlBarriersConflict(c.pendingDDL[j], ddl) {
-			return false
-		}
-	}
-	return true
-}
-
 // queueDDL inserts a DDL event into the pending slice in CommitTs order.
 func (c *Conductor) queueDDL(ddlEvent *event.DDLEvent) {
 	barrier := newDDLBarrier(ddlEvent)
@@ -608,22 +590,15 @@ func (c *Conductor) hasBlockedDMLThrough(ddl ddlBarrier) bool {
 	if ddl.scope == ddlScopeAll && (readyCandidate || gatedCandidate) {
 		return true
 	}
-	hasMatch := func(queues tableHeap) bool {
-		for _, q := range queues {
-			if q.entries[0].commitTs <= ddl.commitTs && ddl.blocks(q.tableID, q.entries[0].event.TableInfo) {
-				return true
-			}
-		}
-		return false
+	match := func(q *tableQueue) bool {
+		return q.entries[0].commitTs <= ddl.commitTs && ddl.blocks(q.tableID, q.entries[0].event.TableInfo)
 	}
-	if readyCandidate && hasMatch(c.readyHeap) {
-		return true
-	}
-	if gatedCandidate && hasMatch(c.gatedHeap) {
+	if (readyCandidate && slices.ContainsFunc(c.readyHeap, match)) ||
+		(gatedCandidate && slices.ContainsFunc(c.gatedHeap, match)) {
 		return true
 	}
 	for _, q := range c.parkedDML {
-		if q.entries[0].commitTs <= ddl.commitTs && ddl.blocks(q.tableID, q.entries[0].event.TableInfo) {
+		if match(q) {
 			return true
 		}
 	}
@@ -635,7 +610,7 @@ func (c *Conductor) hasBlockedDMLThrough(ddl ddlBarrier) bool {
 func (c *Conductor) nextReady() (int, *tableQueue) {
 	wm := c.effectiveWatermark()
 	if len(c.pendingDDL) != 0 {
-		fastDDL := c.canFastFlushDDL()
+		fastDDL := c.fastFlush.AllowDDL()
 		head := c.pendingDDL[0]
 		if (head.commitTs <= wm || (fastDDL && isIndependentCreateDDL(head.event))) &&
 			!c.hasBlockedDMLThrough(head) {
@@ -644,7 +619,11 @@ func (c *Conductor) nextReady() (int, *tableQueue) {
 		if fastDDL {
 			for i := 1; i < len(c.pendingDDL); i++ {
 				barrier := c.pendingDDL[i]
-				if c.canBypassDDL(i) && !c.hasBlockedDMLThrough(barrier) {
+				if isIndependentCreateDDL(barrier.event) &&
+					!slices.ContainsFunc(c.pendingDDL[:i], func(earlier ddlBarrier) bool {
+						return ddlBarriersConflict(earlier, barrier)
+					}) &&
+					!c.hasBlockedDMLThrough(barrier) {
 					return i, nil
 				}
 			}
@@ -697,24 +676,18 @@ func (c *Conductor) popDDLAt(index int) ddlBarrier {
 		return head
 	}
 
-	unblock := func(q *tableQueue) {
-		if q != nil && !c.rowBlocked(q.tableID, q.entries[0]) {
-			delete(c.parkedDML, q.tableID)
-			q.gated = !c.canFastFlushTable(q.tableID, q.entries[0].event.TableInfo, q.entries[0].partition)
-			heap.Push(c.queueHeap(q), q)
-		}
-	}
-
 	if head.scope == ddlScopeTables && len(head.tables) == 0 {
 		for _, id := range head.tableIDs {
-			unblock(c.parkedDML[id])
+			if q := c.parkedDML[id]; q != nil {
+				c.syncTable(q)
+			}
 		}
 		return head
 	}
 
 	for _, q := range c.parkedDML {
 		if head.blocks(q.tableID, q.entries[0].event.TableInfo) {
-			unblock(q)
+			c.syncTable(q)
 		}
 	}
 
@@ -807,17 +780,10 @@ func (c *Conductor) effectiveWatermark() uint64 {
 	return watermark
 }
 
-func (c *Conductor) releaseSchemas() {
-	if c.decoder == nil {
-		return
-	}
-	c.decoder.ReleaseSchemasBefore(c.effectiveWatermark())
-}
-
 // advanceWatermark records resolved progress.
 func (c *Conductor) advanceWatermark(ts uint64, partition int32) {
 	c.pacer.advance(partition, ts)
-	c.releaseSchemas()
+	c.decoder.ReleaseSchemasBefore(c.effectiveWatermark())
 }
 
 func (c *Conductor) minBlockingDDLTs(tableID int64, name event.SchemaTableName) uint64 {
@@ -891,7 +857,7 @@ func (c *Conductor) advanceTableWriter(w *writer.Writer, key tableSourceKey, ent
 		return
 	}
 
-	tableWM := c.pacer.partitionWatermark(key.partition)
+	tableWM := c.pacer.watermarks[key.partition]
 	if waitingMinTs != 0 {
 		tableWM = min(tableWM, waitingMinTs-1)
 	}

@@ -18,6 +18,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"fmt"
 	"path/filepath"
 	"reflect"
@@ -138,18 +139,25 @@ func (d *decoder) HasNext() (common.MessageType, bool) {
 	if consumed > 0 {
 		rawObj = d.buf[:consumed]
 	} else {
-		var err error
-		rawObj, consumed, err = d.fast.jr.ReadFirstRawValue(d.buf)
-		d.fast.jr.Clear()
+		dec := jsontext.NewDecoder(bytes.NewReader(d.buf), jsontext.AllowDuplicateNames(true))
+		val, err := dec.ReadValue()
 		if err != nil {
 			log.Panic("canal-json decode failed",
 				zap.ByteString("data", d.buf),
 				zap.Error(err))
 		}
+		consumed = int(dec.InputOffset())
+		rawObj = d.buf[consumed-len(val) : consumed]
 	}
 
+	d.msg = unmarshalCanalMessage(rawObj, d.buf, d.config.EnableTiDBExtension)
+	d.buf = d.buf[consumed:]
+	return d.msg.messageType(), true
+}
+
+func unmarshalCanalMessage(rawObj, fullData []byte, enableTiDBExtension bool) canalJSONMessageInterface {
 	var msg canalJSONMessageInterface = &JSONMessage{}
-	if d.config.EnableTiDBExtension {
+	if enableTiDBExtension {
 		msg = &canalJSONMessageWithTiDBExtension{
 			JSONMessage: &JSONMessage{},
 			Extensions:  &tidbExtension{},
@@ -157,12 +165,10 @@ func (d *decoder) HasNext() (common.MessageType, bool) {
 	}
 	if err := json.Unmarshal(rawObj, msg); err != nil {
 		log.Panic("canal-json decode failed",
-			zap.ByteString("data", d.buf),
+			zap.ByteString("data", fullData),
 			zap.Error(err))
 	}
-	d.buf = d.buf[consumed:]
-	d.msg = msg
-	return d.msg.messageType(), true
+	return msg
 }
 
 func (d *decoder) assembleClaimCheckDMLEvent(

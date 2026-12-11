@@ -75,12 +75,8 @@ func (w *waitingBuffer) park(pending decode.PendingRow, partition int32, offset 
 	prevTableWaiting = w.tables[tk]
 	w.tables[tk] = prevTableWaiting + 1
 	w.count++
-	if w.minTs == 0 || pending.CommitTs < w.minTs {
-		w.minTs = pending.CommitTs
-	}
-	if pending.CommitTs > w.maxTs {
-		w.maxTs = pending.CommitTs
-	}
+	w.minTs = earliest(w.minTs, pending.CommitTs)
+	w.maxTs = max(w.maxTs, pending.CommitTs)
 	return itemBytes, prevTableWaiting
 }
 
@@ -138,12 +134,8 @@ func (w *waitingBuffer) recomputeBounds() {
 	for _, items := range w.items {
 		for _, item := range items {
 			ts := item.pending.CommitTs
-			if minTs == 0 || ts < minTs {
-				minTs = ts
-			}
-			if ts > maxTs {
-				maxTs = ts
-			}
+			minTs = earliest(minTs, ts)
+			maxTs = max(maxTs, ts)
 		}
 	}
 	w.minTs = minTs

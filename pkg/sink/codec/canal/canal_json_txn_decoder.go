@@ -15,7 +15,6 @@ package canal
 
 import (
 	"bytes"
-	"encoding/json"
 
 	"github.com/pingcap/log"
 	commonType "github.com/pingcap/ticdc/pkg/common"
@@ -110,19 +109,7 @@ func (d *TxnDecoder) HasNext() (common.MessageType, bool) {
 		d.fast.trimScratch()
 	}
 
-	var msg canalJSONMessageInterface = &JSONMessage{}
-	if d.config.EnableTiDBExtension {
-		msg = &canalJSONMessageWithTiDBExtension{
-			JSONMessage: &JSONMessage{},
-			Extensions:  &tidbExtension{},
-		}
-	}
-	if err := json.Unmarshal(encodedData, msg); err != nil {
-		log.Panic("canal-json decoder unmarshal data failed",
-			zap.Error(err), zap.ByteString("data", encodedData))
-		return common.MessageTypeUnknown, false
-	}
-	d.msg = msg
+	d.msg = unmarshalCanalMessage(encodedData, encodedData, d.config.EnableTiDBExtension)
 	return d.msg.messageType(), true
 }
 

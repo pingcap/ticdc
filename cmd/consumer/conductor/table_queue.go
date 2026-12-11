@@ -86,17 +86,6 @@ func (h *tableHeap) Pop() any {
 	return q
 }
 
-func rowTypeOrder(rt common.RowType) uint8 {
-	switch rt {
-	case common.RowTypeDelete:
-		return 0
-	case common.RowTypeInsert:
-		return 2
-	default:
-		return 1
-	}
-}
-
 // dmlRowOrder orders same-table, same-CommitTs events when a split UPDATE
 // (emitted as separate DELETE and INSERT events) or same-transaction
 // DELETE/UPDATE/INSERT pair arrives out of order across partitions or storage
@@ -110,7 +99,14 @@ func dmlRowOrder(dml *event.DMLEvent) uint8 {
 		}
 	}
 
-	return rowTypeOrder(first)
+	switch first {
+	case common.RowTypeDelete:
+		return 0
+	case common.RowTypeInsert:
+		return 2
+	default:
+		return 1
+	}
 }
 
 func entryBefore(a, b queuedDML) bool {

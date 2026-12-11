@@ -31,18 +31,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	canal "github.com/pingcap/tiflow/proto/canal"
 	"go.uber.org/zap"
-)
-
-const (
-	topFieldDB uint16 = 1 << iota
-	topFieldTable
-	topFieldPKNames
-	topFieldIsDDL
-	topFieldType
-	topFieldMySQLType
-	topFieldData
-	topFieldOld
-	topFieldTiDB
+	"golang.org/x/text/encoding/charmap"
 )
 
 type canalLayout struct {
@@ -107,18 +96,16 @@ func samePKNames(lhs, rhs []string) bool {
 type fastCanalCol struct {
 	off    uint32
 	length uint32
+	stamp  uint32
 	isNull bool
 }
 
 type canalFastDecoder struct {
 	jr common.FastJSONReader
 
-	epoch     uint32
-	dataCols  []fastCanalCol
-	oldCols   []fastCanalCol
-	dataStamp []uint32
-	oldStamp  []uint32
-	typeStamp []uint32
+	epoch    uint32
+	dataCols []fastCanalCol
+	oldCols  []fastCanalCol
 
 	arena         []byte
 	keyScratch    []byte
@@ -156,21 +143,14 @@ func (f *canalFastDecoder) ensureCols(n int) uint32 {
 	if cap(f.dataCols) < n {
 		f.dataCols = make([]fastCanalCol, n)
 		f.oldCols = make([]fastCanalCol, n)
-		f.dataStamp = make([]uint32, n)
-		f.oldStamp = make([]uint32, n)
-		f.typeStamp = make([]uint32, n)
 	}
 	f.dataCols = f.dataCols[:n]
 	f.oldCols = f.oldCols[:n]
-	f.dataStamp = f.dataStamp[:n]
-	f.oldStamp = f.oldStamp[:n]
-	f.typeStamp = f.typeStamp[:n]
 
 	f.epoch++
 	if f.epoch == 0 {
-		clear(f.dataStamp[:cap(f.dataStamp)])
-		clear(f.oldStamp[:cap(f.oldStamp)])
-		clear(f.typeStamp[:cap(f.typeStamp)])
+		clear(f.dataCols[:cap(f.dataCols)])
+		clear(f.oldCols[:cap(f.oldCols)])
 		f.epoch = 1
 	}
 	return f.epoch
@@ -196,7 +176,7 @@ func (f *canalFastDecoder) parseMessage(
 
 	dec := f.jr.Decoder()
 	var (
-		seenTop      uint16
+		seen         uint16
 		schemaBytes  []byte
 		tableBytes   []byte
 		commitTs     uint64
@@ -208,71 +188,51 @@ func (f *canalFastDecoder) parseMessage(
 		dataRaw      []byte
 		oldRaw       []byte
 	)
+	mark := func(bit uint16) bool {
+		if seen&bit != 0 {
+			return false
+		}
+		seen |= bit
+		return true
+	}
 
 	for {
-		kind := dec.PeekKind()
-		if kind == '}' {
-			if _, err := dec.ReadToken(); err != nil {
-				return 0, false
-			}
-			break
-		}
-		if kind != '"' {
-			return 0, false
-		}
-		field, fOK := f.jr.ReadStringBytes(&f.keyScratch)
+		field, hasMore, fOK := f.jr.NextObjectKey(&f.keyScratch)
 		if !fOK {
 			return 0, false
+		}
+		if !hasMore {
+			break
 		}
 
 		switch common.UnsafeBytesToString(field) {
 		case "database":
-			if seenTop&topFieldDB != 0 {
-				return 0, false
-			}
-			seenTop |= topFieldDB
 			s, sOK := f.jr.ReadStringBytes(&f.schemaScratch)
-			if !sOK {
+			if !mark(1<<0) || !sOK {
 				return 0, false
 			}
 			schemaBytes = s
 		case "table":
-			if seenTop&topFieldTable != 0 {
-				return 0, false
-			}
-			seenTop |= topFieldTable
 			s, sOK := f.jr.ReadStringBytes(&f.tableScratch)
-			if !sOK {
+			if !mark(1<<1) || !sOK {
 				return 0, false
 			}
 			tableBytes = s
 		case "pkNames":
-			if seenTop&topFieldPKNames != 0 {
-				return 0, false
-			}
-			seenTop |= topFieldPKNames
 			var pkOK bool
 			pkNamesRaw, pkOK = f.jr.ReadRawSlice(raw)
-			if !pkOK {
+			if !mark(1<<2) || !pkOK {
 				return 0, false
 			}
 		case "isDdl":
-			if seenTop&topFieldIsDDL != 0 {
-				return 0, false
-			}
-			seenTop |= topFieldIsDDL
 			v, vOK := f.jr.ReadBool()
-			if !vOK {
+			if !mark(1<<3) || !vOK {
 				return 0, false
 			}
 			isDDL = v
 		case "type":
-			if seenTop&topFieldType != 0 {
-				return 0, false
-			}
-			seenTop |= topFieldType
 			tp, ok := f.jr.ReadStringBytes(&f.valScratch)
-			if !ok {
+			if !mark(1<<4) || !ok {
 				return 0, false
 			}
 			switch common.UnsafeBytesToString(tp) {
@@ -286,40 +246,27 @@ func (f *canalFastDecoder) parseMessage(
 				bailAfterTop = true
 			}
 		case "mysqlType":
-			if seenTop&topFieldMySQLType != 0 {
-				return 0, false
-			}
-			seenTop |= topFieldMySQLType
 			var ok bool
 			mysqlTypeRaw, ok = f.jr.ReadRawSlice(raw)
-			if !ok {
+			if !mark(1<<5) || !ok {
 				return 0, false
 			}
 		case "data":
-			if seenTop&topFieldData != 0 {
-				return 0, false
-			}
-			seenTop |= topFieldData
 			var ok bool
 			dataRaw, ok = f.jr.ReadRawSlice(raw)
-			if !ok {
+			if !mark(1<<6) || !ok {
 				return 0, false
 			}
 		case "old":
-			if seenTop&topFieldOld != 0 {
-				return 0, false
-			}
-			seenTop |= topFieldOld
 			var ok bool
 			oldRaw, ok = f.jr.ReadRawSlice(raw)
-			if !ok {
+			if !mark(1<<7) || !ok {
 				return 0, false
 			}
 		case "_tidb":
-			if seenTop&topFieldTiDB != 0 {
+			if !mark(1 << 8) {
 				return 0, false
 			}
-			seenTop |= topFieldTiDB
 			if !enableTiDBExtension {
 				if err := dec.SkipValue(); err != nil {
 					return 0, false
@@ -352,7 +299,7 @@ func (f *canalFastDecoder) parseMessage(
 	if isDDL || bailAfterTop || eventType == 0 || len(dataRaw) == 0 || dataRaw[0] != '[' {
 		return topConsumed, false
 	}
-	if enableTiDBExtension && seenTop&topFieldTiDB == 0 {
+	if enableTiDBExtension && seen&(1<<8) == 0 {
 		return topConsumed, false
 	}
 	if eventType != canal.EventType_UPDATE && len(oldRaw) > 0 && oldRaw[0] != 'n' {
@@ -391,7 +338,7 @@ func (f *canalFastDecoder) parseMessage(
 	}
 
 	if !f.lastMySQLTypeValid || !bytes.Equal(mysqlTypeRaw, f.lastMySQLTypeBuf) || (!f.lastMySQLTypeFull && eventType != canal.EventType_DELETE) {
-		matchedCount, typeOK := f.matchesMySQLTypes(mysqlTypeRaw, columns, layout, eventType, epoch)
+		matchedCount, typeOK := f.matchesMySQLTypes(mysqlTypeRaw, columns, layout, eventType)
 		if !typeOK {
 			return topConsumed, false
 		}
@@ -405,13 +352,13 @@ func (f *canalFastDecoder) parseMessage(
 		}
 	}
 
-	if !f.parseRowArray(dataRaw, columns, layout, f.dataCols, f.dataStamp, epoch) {
+	if !f.parseRowArray(dataRaw, columns, layout, f.dataCols, epoch) {
 		return topConsumed, false
 	}
 
 	hasOld := false
 	if eventType == canal.EventType_UPDATE && len(oldRaw) > 0 && oldRaw[0] != 'n' {
-		if !f.parseRowArray(oldRaw, columns, layout, f.oldCols, f.oldStamp, epoch) {
+		if !f.parseRowArray(oldRaw, columns, layout, f.oldCols, epoch) {
 			return topConsumed, false
 		}
 		hasOld = true
@@ -431,61 +378,47 @@ func (f *canalFastDecoder) parseTiDBExtension() (commitTs uint64, bail bool, ok 
 	}
 	dec := f.jr.Decoder()
 	var seen uint8
+	mark := func(bit uint8) bool {
+		if seen&bit != 0 {
+			return false
+		}
+		seen |= bit
+		return true
+	}
 	for {
-		kind := dec.PeekKind()
-		if kind == '}' {
-			_, err := dec.ReadToken()
-			return commitTs, bail, err == nil
-		}
-		if kind != '"' {
-			return 0, false, false
-		}
-		field, fOK := f.jr.ReadStringBytes(&f.keyScratch)
+		field, hasMore, fOK := f.jr.NextObjectKey(&f.keyScratch)
 		if !fOK {
 			return 0, false, false
 		}
+		if !hasMore {
+			return commitTs, bail, true
+		}
 		switch common.UnsafeBytesToString(field) {
 		case "commitTs":
-			if seen&1 != 0 {
-				return 0, false, false
-			}
-			seen |= 1
 			v, vOK := f.jr.ReadUint64()
-			if !vOK {
+			if !mark(1<<0) || !vOK {
 				return 0, false, false
 			}
 			commitTs = v
 		case "watermarkTs":
-			if seen&2 != 0 {
-				return 0, false, false
-			}
-			seen |= 2
 			v, vOK := f.jr.ReadUint64()
-			if !vOK {
+			if !mark(1<<1) || !vOK {
 				return 0, false, false
 			}
 			if v != 0 {
 				bail = true
 			}
 		case "onlyHandleKey":
-			if seen&4 != 0 {
-				return 0, false, false
-			}
-			seen |= 4
 			v, vOK := f.jr.ReadBool()
-			if !vOK {
+			if !mark(1<<2) || !vOK {
 				return 0, false, false
 			}
 			if v {
 				bail = true
 			}
 		case "claimCheckLocation":
-			if seen&8 != 0 {
-				return 0, false, false
-			}
-			seen |= 8
 			s, sOK := f.jr.ReadStringBytes(&f.valScratch)
-			if !sOK {
+			if !mark(1<<3) || !sOK {
 				return 0, false, false
 			}
 			if len(s) != 0 {
@@ -545,26 +478,11 @@ func (f *canalFastDecoder) matchesPKNames(pkRaw []byte, expected []string) bool 
 	}
 }
 
-func (f *canalFastDecoder) lookupColIndex(colName []byte, columns []*timodel.ColumnInfo, layout *canalLayout, hintIdx *int) (int, bool) {
-	if *hintIdx < len(columns) && common.UnsafeBytesToString(colName) == columns[*hintIdx].Name.O {
-		idx := *hintIdx
-		*hintIdx++
-		return idx, true
-	}
-	idx, found := layout.colMap[common.UnsafeBytesToString(colName)]
-	if !found {
-		return 0, false
-	}
-	*hintIdx = idx + 1
-	return idx, true
-}
-
 func (f *canalFastDecoder) matchesMySQLTypes(
 	mysqlTypeRaw []byte,
 	columns []*timodel.ColumnInfo,
 	layout *canalLayout,
 	eventType canal.EventType,
-	epoch uint32,
 ) (int, bool) {
 	if len(mysqlTypeRaw) == 0 || mysqlTypeRaw[0] == 'n' {
 		return 0, false
@@ -573,33 +491,43 @@ func (f *canalFastDecoder) matchesMySQLTypes(
 	if !f.jr.ExpectKind('{') {
 		return 0, false
 	}
-	dec := f.jr.Decoder()
 	hintIdx := 0
 	count := 0
+	var (
+		seenMask  uint64
+		seenExtra map[int]struct{}
+	)
 	for {
-		kind := dec.PeekKind()
-		if kind == '}' {
-			if _, err := dec.ReadToken(); err != nil {
-				return 0, false
-			}
-			return count, eventType == canal.EventType_DELETE || count == len(layout.mysqlTypes)
-		}
-		if kind != '"' {
-			return 0, false
-		}
-		colName, ok := f.jr.ReadStringBytes(&f.keyScratch)
+		colName, hasMore, ok := f.jr.NextObjectKey(&f.keyScratch)
 		if !ok {
 			return 0, false
 		}
-		idx, found := f.lookupColIndex(colName, columns, layout, &hintIdx)
-		if !found || f.typeStamp[idx] == epoch {
+		if !hasMore {
+			return count, eventType == canal.EventType_DELETE || count == len(layout.mysqlTypes)
+		}
+		idx, found := common.LookupFastColIndex(colName, columns, layout.colMap, &hintIdx)
+		if !found {
 			return 0, false
+		}
+		if idx < 64 {
+			bit := uint64(1) << idx
+			if seenMask&bit != 0 {
+				return 0, false
+			}
+			seenMask |= bit
+		} else {
+			if seenExtra == nil {
+				seenExtra = make(map[int]struct{})
+			}
+			if _, dup := seenExtra[idx]; dup {
+				return 0, false
+			}
+			seenExtra[idx] = struct{}{}
 		}
 		valType, ok := f.jr.ReadStringBytes(&f.valScratch)
 		if !ok || common.UnsafeBytesToString(valType) != layout.mysqlTypes[idx] {
 			return 0, false
 		}
-		f.typeStamp[idx] = epoch
 		count++
 	}
 }
@@ -609,7 +537,6 @@ func (f *canalFastDecoder) parseRowArray(
 	columns []*timodel.ColumnInfo,
 	layout *canalLayout,
 	dstCols []fastCanalCol,
-	dstStamp []uint32,
 	epoch uint32,
 ) bool {
 	f.jr.Reset(arrRaw)
@@ -620,22 +547,15 @@ func (f *canalFastDecoder) parseRowArray(
 	hintIdx := 0
 
 	for {
-		kind := dec.PeekKind()
-		if kind == '}' {
-			if _, err := dec.ReadToken(); err != nil {
-				return false
-			}
-			break
-		}
-		if kind != '"' {
-			return false
-		}
-		colName, ok := f.jr.ReadStringBytes(&f.keyScratch)
+		colName, hasMore, ok := f.jr.NextObjectKey(&f.keyScratch)
 		if !ok {
 			return false
 		}
-		idx, found := f.lookupColIndex(colName, columns, layout, &hintIdx)
-		if !found || dstStamp[idx] == epoch {
+		if !hasMore {
+			break
+		}
+		idx, found := common.LookupFastColIndex(colName, columns, layout.colMap, &hintIdx)
+		if !found || dstCols[idx].stamp == epoch {
 			return false
 		}
 
@@ -645,7 +565,7 @@ func (f *canalFastDecoder) parseRowArray(
 		}
 		switch rawVal[0] {
 		case 'n':
-			dstCols[idx] = fastCanalCol{isNull: true}
+			dstCols[idx] = fastCanalCol{stamp: epoch, isNull: true}
 		case '"':
 			var off, length uint32
 			var sOK bool
@@ -653,11 +573,10 @@ func (f *canalFastDecoder) parseRowArray(
 			if !sOK {
 				return false
 			}
-			dstCols[idx] = fastCanalCol{off: off, length: length}
+			dstCols[idx] = fastCanalCol{off: off, length: length, stamp: epoch}
 		default:
 			return false
 		}
-		dstStamp[idx] = epoch
 	}
 
 	return f.jr.ExpectKind(']')
@@ -699,9 +618,9 @@ func (f *canalFastDecoder) buildDMLEvent() *commonEvent.DMLEvent {
 	case canal.EventType_UPDATE:
 		for idx, col := range columns {
 			switch {
-			case f.pendingHasOld && f.oldStamp[idx] == epoch:
+			case f.pendingHasOld && f.oldCols[idx].stamp == epoch:
 				appendCol(idx, &f.oldCols[idx], col)
-			case f.dataStamp[idx] == epoch:
+			case f.dataCols[idx].stamp == epoch:
 				appendCol(idx, &f.dataCols[idx], col)
 			default:
 				chk.AppendNull(idx)
@@ -714,7 +633,7 @@ func (f *canalFastDecoder) buildDMLEvent() *commonEvent.DMLEvent {
 	}
 
 	for idx, col := range columns {
-		if f.dataStamp[idx] != epoch {
+		if f.dataCols[idx].stamp != epoch {
 			chk.AppendNull(idx)
 			continue
 		}
@@ -753,32 +672,16 @@ func (f *canalFastDecoder) appendCanalCol(chk *chunk.Chunk, idx int, ft *types.F
 }
 
 func (f *canalFastDecoder) appendISO88591(raw []byte) ([]byte, bool) {
-	firstNonASCII := -1
-	for i, b := range raw {
+	for _, b := range raw {
 		if b >= utf8.RuneSelf {
-			firstNonASCII = i
-			break
+			dst := slices.Grow(f.decodeBuf[:0], len(raw))[:len(raw)]
+			nDst, _, err := charmap.ISO8859_1.NewEncoder().Transform(dst, raw, true)
+			if err != nil {
+				return nil, false
+			}
+			f.decodeBuf = common.ResetScratch(dst[:nDst])
+			return dst[:nDst], true
 		}
 	}
-	if firstNonASCII < 0 {
-		return raw, true
-	}
-
-	dst := slices.Grow(f.decodeBuf[:0], len(raw))
-	dst = append(dst, raw[:firstNonASCII]...)
-	for i := firstNonASCII; i < len(raw); {
-		if raw[i] < utf8.RuneSelf {
-			dst = append(dst, raw[i])
-			i++
-			continue
-		}
-		r, size := utf8.DecodeRune(raw[i:])
-		if r == utf8.RuneError && size == 1 || r > 0xff {
-			return nil, false
-		}
-		dst = append(dst, byte(r))
-		i += size
-	}
-	f.decodeBuf = common.ResetScratch(dst)
-	return dst, true
+	return raw, true
 }

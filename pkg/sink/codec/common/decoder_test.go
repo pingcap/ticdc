@@ -42,80 +42,79 @@ func TestNewPooledRowsChunkSkipsPoolingOversizedChunks(t *testing.T) {
 	})
 	fields := tableInfo.GetFieldSlice()
 
-	grown := &commonEvent.DMLEvent{
-		TableInfo: tableInfo,
-		Rows:      NewPooledRowsChunk(fields, 1),
-		RowTypes:  RowTypesInsert[:1:1],
+	makeEv := func(poolCap, rowCap int, rowTypes []common.RowType, prevOffset int) *commonEvent.DMLEvent {
+		rows := chunk.NewChunkWithCapacity(fields, rowCap)
+		if poolCap > 0 {
+			rows = NewPooledRowsChunk(fields, poolCap)
+		}
+		return &commonEvent.DMLEvent{
+			TableInfo:           tableInfo,
+			Rows:                rows,
+			RowTypes:            rowTypes,
+			PreviousTotalOffset: prevOffset,
+		}
 	}
-	grown.Rows.AppendString(0, "row-1")
-	grown.Rows.AppendString(0, "row-2")
-	require.Greater(t, grown.Rows.NumRows(), 1)
-	ReleaseDMLEventRows(grown)
-	require.Equal(t, len(fields), grown.Rows.NumCols())
 
-	wide := &commonEvent.DMLEvent{
-		TableInfo: tableInfo,
-		Rows:      NewPooledRowsChunk(fields, 1),
-		RowTypes:  RowTypesInsert[:1:1],
+	for _, tc := range []struct {
+		name string
+		ev   *commonEvent.DMLEvent
+	}{
+		{
+			name: "grown_rows",
+			ev: func() *commonEvent.DMLEvent {
+				ev := makeEv(1, 0, RowTypesInsert[:1:1], 0)
+				ev.Rows.AppendString(0, "row-1")
+				ev.Rows.AppendString(0, "row-2")
+				return ev
+			}(),
+		},
+		{
+			name: "oversized_bytes",
+			ev: func() *commonEvent.DMLEvent {
+				ev := makeEv(1, 0, RowTypesInsert[:1:1], 0)
+				ev.Rows.AppendString(0, strings.Repeat("x", int(maxPooledRowsChunkBytes)+1024))
+				return ev
+			}(),
+		},
+		{
+			name: "mismatched_capacity",
+			ev: func() *commonEvent.DMLEvent {
+				ev := makeEv(0, 32, RowTypesInsert[:1:1], 0)
+				ev.Rows.AppendString(0, "cap32")
+				return ev
+			}(),
+		},
+		{
+			name: "merged_row_types",
+			ev: func() *commonEvent.DMLEvent {
+				ev := makeEv(1, 0, []common.RowType{common.RowTypeInsert, common.RowTypeInsert}, 0)
+				ev.Rows.AppendString(0, "r1")
+				return ev
+			}(),
+		},
+		{
+			name: "split_previous_offset",
+			ev:   makeEv(1, 0, RowTypesInsert[:1:1], 1),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ReleaseDMLEventRows(tc.ev)
+			require.Equal(t, len(fields), tc.ev.Rows.NumCols())
+		})
 	}
-	wide.Rows.AppendString(0, strings.Repeat("x", int(maxPooledRowsChunkBytes)+1024))
-	require.Greater(t, wide.Rows.MemoryUsage(), maxPooledRowsChunkBytes)
-	ReleaseDMLEventRows(wide)
-	require.Equal(t, len(fields), wide.Rows.NumCols())
 
-	normal := &commonEvent.DMLEvent{
-		TableInfo: tableInfo,
-		Rows:      NewPooledRowsChunk(fields, 1),
-		RowTypes:  RowTypesInsert[:1:1],
-	}
+	normal := makeEv(1, 0, RowTypesInsert[:1:1], 0)
 	normal.Rows.AppendString(0, "ok")
 	require.LessOrEqual(t, normal.Rows.MemoryUsage(), maxPooledRowsChunkBytes)
 	ReleaseDMLEventRows(normal)
 	require.Zero(t, normal.Rows.NumCols())
-
-	for range 32 {
-		ev := &commonEvent.DMLEvent{
-			TableInfo: tableInfo,
-			Rows:      NewPooledRowsChunk(fields, 1),
-			RowTypes:  RowTypesInsert[:1:1],
-		}
-		require.Zero(t, ev.Rows.NumRows())
-		require.LessOrEqual(t, ev.Rows.MemoryUsage(), maxPooledRowsChunkBytes)
-		ReleaseDMLEventRows(ev)
-	}
-
-	// Idempotent double release must not panic or fail.
+	// Idempotent double release must not panic.
 	ReleaseDMLEventRows(normal)
 	require.Zero(t, normal.Rows.NumCols())
 
-	// Chunk with mismatched Capacity (e.g. non-decoder cap=32 chunk with 1 row)
-	// must not be returned to the cap=1 pool bucket.
-	mismatched := &commonEvent.DMLEvent{
-		TableInfo: tableInfo,
-		Rows:      chunk.NewChunkWithCapacity(fields, 32),
-		RowTypes:  RowTypesInsert[:1:1],
+	for range 32 {
+		ev := makeEv(1, 0, RowTypesInsert[:1:1], 0)
+		require.Zero(t, ev.Rows.NumRows())
+		ReleaseDMLEventRows(ev)
 	}
-	mismatched.Rows.AppendString(0, "cap32")
-	ReleaseDMLEventRows(mismatched)
-	require.Equal(t, len(fields), mismatched.Rows.NumCols())
-
-	// Merged multi-row events (len(RowTypes) == 2 on a cap=1 chunk) or split chunks
-	// with PreviousTotalOffset > 0 must not be pooled into the cap=2 bucket.
-	merged := &commonEvent.DMLEvent{
-		TableInfo: tableInfo,
-		Rows:      NewPooledRowsChunk(fields, 1),
-		RowTypes:  []common.RowType{common.RowTypeInsert, common.RowTypeInsert},
-	}
-	merged.Rows.AppendString(0, "r1")
-	ReleaseDMLEventRows(merged)
-	require.Equal(t, len(fields), merged.Rows.NumCols())
-
-	split := &commonEvent.DMLEvent{
-		TableInfo:           tableInfo,
-		Rows:                NewPooledRowsChunk(fields, 1),
-		RowTypes:            RowTypesInsert[:1:1],
-		PreviousTotalOffset: 1,
-	}
-	ReleaseDMLEventRows(split)
-	require.Equal(t, len(fields), split.Rows.NumCols())
 }

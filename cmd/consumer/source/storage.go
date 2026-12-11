@@ -565,14 +565,10 @@ func (c *storageReader) Read(ctx context.Context) ([]*Payload, error) {
 		} else {
 			g, gCtx := errgroup.WithContext(ctx)
 			for i := range specs {
-				idx := i
 				g.Go(func() error {
-					data, err := c.storage.ReadFile(gCtx, specs[idx].path)
-					if err != nil {
-						return err
-					}
-					specs[idx].data = data
-					return nil
+					var err error
+					specs[i].data, err = c.storage.ReadFile(gCtx, specs[i].path)
+					return err
 				})
 			}
 			if err := g.Wait(); err != nil {
@@ -606,15 +602,6 @@ func (c *storageReader) popHeadRange() storageRange {
 	}
 	c.dispatchedFiles++
 	return item
-}
-
-func (c *storageReader) stepRange(ddlWatermark uint64) storageRange {
-	item := c.ranges[0]
-	if item.index.Idx < item.end && item.key.TableVersion >= ddlWatermark {
-		c.ranges[0].index.Idx++
-		return item
-	}
-	return c.popHeadRange()
 }
 
 func (c *storageReader) resolveTableMeta(item storageRange, schema *cloudstorage.SchemaFile) (int64, bool) {
@@ -677,7 +664,12 @@ func (c *storageReader) collectDMLBatch(firstDDLWatermark uint64) []storageFileR
 		}
 		prevKey = key.SchemaPathKey
 		schema := c.schemas[key.SchemaPathKey]
-		item := c.stepRange(ddlWatermark)
+		item := head
+		if item.index.Idx < item.end {
+			c.ranges[0].index.Idx++
+		} else {
+			item = c.popHeadRange()
+		}
 		tableID, isMulti := c.resolveTableMeta(item, schema)
 		specs = append(specs, storageFileReadSpec{
 			item:    item,

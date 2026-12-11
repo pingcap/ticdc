@@ -292,53 +292,65 @@ func TestRenameBlockedTables(t *testing.T) {
 }
 
 func TestGetBlockedTableNamesWithoutAccessor(t *testing.T) {
-	createLike := &commonEvent.DDLEvent{
-		Type:       byte(timodel.ActionCreateTable),
-		SchemaName: "test",
-		TableName:  "t2",
-		Query:      "CREATE TABLE test.t2 LIKE other.t1",
+	for _, tc := range []struct {
+		name      string
+		action    timodel.ActionType
+		table     string
+		query     string
+		wantNames []commonEvent.SchemaTableName
+	}{
+		{
+			name:   "create_like",
+			action: timodel.ActionCreateTable,
+			table:  "t2",
+			query:  "CREATE TABLE test.t2 LIKE other.t1",
+			wantNames: []commonEvent.SchemaTableName{
+				{SchemaName: "test", TableName: "t2"},
+				{SchemaName: "other", TableName: "t1"},
+			},
+		},
+		{
+			name:   "create_fk",
+			action: timodel.ActionCreateTable,
+			table:  "child",
+			query:  "CREATE TABLE child (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES parent(id))",
+			wantNames: []commonEvent.SchemaTableName{
+				{SchemaName: "test", TableName: "child"},
+				{SchemaName: "test", TableName: "parent"},
+			},
+		},
+		{
+			name:   "drop_tables",
+			action: timodel.ActionDropTable,
+			table:  "t1",
+			query:  "DROP TABLE t1, other.t2",
+			wantNames: []commonEvent.SchemaTableName{
+				{SchemaName: "test", TableName: "t1"},
+				{SchemaName: "other", TableName: "t2"},
+			},
+		},
+		{
+			name:   "exchange_partition",
+			action: timodel.ActionExchangeTablePartition,
+			table:  "p_tbl",
+			query:  "ALTER TABLE test.p_tbl EXCHANGE PARTITION p0 WITH TABLE other.n_tbl",
+			wantNames: []commonEvent.SchemaTableName{
+				{SchemaName: "test", TableName: "p_tbl"},
+				{SchemaName: "other", TableName: "n_tbl"},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ddl := &commonEvent.DDLEvent{
+				Type:       byte(tc.action),
+				SchemaName: "test",
+				TableName:  tc.table,
+				Query:      tc.query,
+			}
+			blocked := GetBlockedTables(nil, ddl)
+			require.Equal(t, commonEvent.InfluenceTypeNormal, blocked.InfluenceType)
+			require.Empty(t, blocked.TableIDs)
+			require.ElementsMatch(t, tc.wantNames, ddl.BlockedTableNames)
+		})
 	}
-	blocked := GetBlockedTables(nil, createLike)
-	require.Equal(t, commonEvent.InfluenceTypeNormal, blocked.InfluenceType)
-	require.Empty(t, blocked.TableIDs)
-	require.ElementsMatch(t, []commonEvent.SchemaTableName{
-		{SchemaName: "test", TableName: "t2"},
-		{SchemaName: "other", TableName: "t1"},
-	}, createLike.BlockedTableNames)
-
-	createFK := &commonEvent.DDLEvent{
-		Type:       byte(timodel.ActionCreateTable),
-		SchemaName: "test",
-		TableName:  "child",
-		Query:      "CREATE TABLE child (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES parent(id))",
-	}
-	GetBlockedTables(nil, createFK)
-	require.ElementsMatch(t, []commonEvent.SchemaTableName{
-		{SchemaName: "test", TableName: "child"},
-		{SchemaName: "test", TableName: "parent"},
-	}, createFK.BlockedTableNames)
-
-	dropTables := &commonEvent.DDLEvent{
-		Type:       byte(timodel.ActionDropTable),
-		SchemaName: "test",
-		TableName:  "t1",
-		Query:      "DROP TABLE t1, other.t2",
-	}
-	GetBlockedTables(nil, dropTables)
-	require.ElementsMatch(t, []commonEvent.SchemaTableName{
-		{SchemaName: "test", TableName: "t1"},
-		{SchemaName: "other", TableName: "t2"},
-	}, dropTables.BlockedTableNames)
-
-	exchange := &commonEvent.DDLEvent{
-		Type:       byte(timodel.ActionExchangeTablePartition),
-		SchemaName: "test",
-		TableName:  "p_tbl",
-		Query:      "ALTER TABLE test.p_tbl EXCHANGE PARTITION p0 WITH TABLE other.n_tbl",
-	}
-	GetBlockedTables(nil, exchange)
-	require.ElementsMatch(t, []commonEvent.SchemaTableName{
-		{SchemaName: "test", TableName: "p_tbl"},
-		{SchemaName: "other", TableName: "n_tbl"},
-	}, exchange.BlockedTableNames)
 }

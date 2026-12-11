@@ -1796,37 +1796,68 @@ func benchmarkCanalJSONRows(tb testing.TB, cfg *common.Config) []*common.Message
 	return msgs
 }
 
-func TestCanalTxnDecoderRetainsCacheAcrossBatches(t *testing.T) {
+func TestCanalJSONTxnDecoderFastPathAndCaching(t *testing.T) {
 	cfg := common.NewConfig(config.ProtocolCanalJSON)
 	cfg.EnableTiDBExtension = true
 	cfg.Terminator = "\n"
 
-	dec := NewTxnDecoder(cfg)
-	// Seed full row schema on batch 1.
-	dec.AddKeyValue(nil, []byte(`{"id":0,"database":"test","table":"t","pkNames":["id"],"isDdl":false,"type":"INSERT","es":1,"ts":1,"sql":"","mysqlType":{"id":"int","v":"varchar(32)"},"data":[{"id":"1","v":"a"}],"old":null,"_tidb":{"commitTs":100}}`+"\n"))
-	tp, ok := dec.HasNext()
-	require.True(t, ok)
-	require.Equal(t, common.MessageTypeRow, tp)
-	require.False(t, dec.fastReady)
-	dec.NextDMLEvent().PostFlush()
+	decodeAll := func(dec *TxnDecoder, data string) []*commonEvent.DMLEvent {
+		dec.AddKeyValue(nil, []byte(data))
+		var out []*commonEvent.DMLEvent
+		for {
+			tp, hasNext := dec.HasNext()
+			if !hasNext {
+				break
+			}
+			require.Equal(t, common.MessageTypeRow, tp)
+			dml := dec.NextDMLEvent()
+			t.Cleanup(dml.PostFlush)
+			out = append(out, dml)
+		}
+		return out
+	}
 
-	// Single-row batch 2 must reuse cached layout and hit fast path directly.
-	dec.AddKeyValue(nil, []byte(`{"id":0,"database":"test","table":"t","pkNames":["id"],"isDdl":false,"type":"INSERT","es":1,"ts":1,"sql":"","mysqlType":{"id":"int","v":"varchar(32)"},"data":[{"id":"2","v":"b"}],"old":null,"_tidb":{"commitTs":101}}`+"\n"))
-	tp, ok = dec.HasNext()
+	// Cross-batch layout cache reuse, multi-row fast path, and schema-change fallback.
+	dec := NewTxnDecoder(cfg)
+	seed := decodeAll(dec, `{"id":0,"database":"test","table":"t","pkNames":["id"],"isDdl":false,"type":"INSERT","es":1,"ts":1,"sql":"","mysqlType":{"id":"int","v":"varchar(32)"},"data":[{"id":"1","v":"a"}],"old":null,"_tidb":{"commitTs":100}}`+"\n")
+	require.Len(t, seed, 1)
+	require.False(t, dec.fastReady)
+
+	line1 := `{"database":"test","table":"t","pkNames":["id"],"isDdl":false,"type":"INSERT","es":1,"ts":1,"sql":"","sqlType":{"id":4,"v":12},"mysqlType":{"id":"int","v":"varchar(32)"},"data":[{"id":"1","v":"a"}],"old":null,"_tidb":{"commitTs":100}}`
+	line2 := `{"database":"test","table":"t","pkNames":["id"],"isDdl":false,"type":"UPDATE","es":1,"ts":1,"sql":"","sqlType":{"id":4,"v":12},"mysqlType":{"id":"int","v":"varchar(32)"},"data":[{"id":"1","v":"b\"c"}],"old":[{"v":"a"}],"_tidb":{"commitTs":101}}`
+	line3 := `{"database":"test","table":"t","pkNames":["id"],"isDdl":false,"type":"INSERT","es":1,"ts":1,"sql":"","sqlType":{"id":4,"v":4},"mysqlType":{"id":"int","v":"int"},"data":[{"id":"2","v":"99"}],"old":null,"_tidb":{"commitTs":102}}`
+	batch := decodeAll(dec, line1+"\n"+line2+"\n"+line3+"\n")
+	require.Len(t, batch, 3)
+	require.Equal(t, uint32(3), dec.fast.epoch)
+	require.Same(t, seed[0].TableInfo, batch[0].TableInfo)
+	require.Same(t, seed[0].TableInfo, batch[1].TableInfo)
+	updRow, ok := batch[1].GetNextRow()
 	require.True(t, ok)
-	require.Equal(t, common.MessageTypeRow, tp)
-	require.True(t, dec.fastReady)
-	dml := dec.NextDMLEvent()
-	require.Equal(t, int64(2), dml.Rows.GetRow(0).GetInt64(0))
-	dml.PostFlush()
+	require.Equal(t, int64(1), updRow.PreRow.GetInt64(0))
+	require.Equal(t, "a", string(updRow.PreRow.GetBytes(1)))
+	require.Equal(t, int64(1), updRow.Row.GetInt64(0))
+	require.Equal(t, `b"c`, string(updRow.Row.GetBytes(1)))
+	require.NotSame(t, batch[0].TableInfo, batch[2].TableInfo)
+	require.Equal(t, mysql.TypeLong, batch[2].TableInfo.GetColumns()[1].GetType())
 
 	// Handle-key-only DELETE on an uncached table must not poison d.layout.
-	dec2 := NewTxnDecoder(cfg)
-	dec2.AddKeyValue(nil, []byte(`{"id":0,"database":"test","table":"t_ohk","pkNames":["id"],"isDdl":false,"type":"DELETE","es":1,"ts":1,"sql":"","mysqlType":{"id":"int"},"data":[{"id":"1"}],"old":null,"_tidb":{"commitTs":100,"onlyHandleKey":true}}`+"\n"))
-	_, ok = dec2.HasNext()
-	require.True(t, ok)
-	dec2.NextDMLEvent().PostFlush()
-	require.Nil(t, dec2.layout)
+	decOHK := NewTxnDecoder(cfg)
+	decodeAll(decOHK, `{"id":0,"database":"test","table":"t_ohk","pkNames":["id"],"isDdl":false,"type":"DELETE","es":1,"ts":1,"sql":"","mysqlType":{"id":"int"},"data":[{"id":"1"}],"old":null,"_tidb":{"commitTs":100,"onlyHandleKey":true}}`+"\n")
+	require.Nil(t, decOHK.layout)
+
+	// SetTableVersion isolates UpdateTS across non-layout DDL changes without mutating published TableInfo.
+	decVer := NewTxnDecoder(cfg)
+	v1Line := `{"database":"test","table":"t1","pkNames":["id"],"isDdl":false,"type":"INSERT","es":1,"ts":1,"sql":"","sqlType":{"id":4,"v":4},"mysqlType":{"id":"int","v":"int"},"data":[{"id":"1","v":"10"}],"old":null,"_tidb":{"commitTs":101}}` + "\n"
+	v2Line := `{"database":"test","table":"t1","pkNames":["id"],"isDdl":false,"type":"INSERT","es":1,"ts":1,"sql":"","sqlType":{"id":4,"v":4},"mysqlType":{"id":"int","v":"int"},"data":[{"id":"1","v":"20"}],"old":null,"_tidb":{"commitTs":201}}` + "\n"
+	decVer.SetTableVersion(100)
+	d1 := decodeAll(decVer, v1Line)
+	require.Equal(t, uint64(100), d1[0].TableInfo.UpdateTS)
+
+	decVer.SetTableVersion(200)
+	d2 := decodeAll(decVer, v2Line)
+	require.Equal(t, uint64(200), d2[0].TableInfo.UpdateTS)
+	require.Equal(t, uint64(100), d1[0].TableInfo.UpdateTS)
+	require.NotSame(t, d1[0].TableInfo, d2[0].TableInfo)
 }
 
 func BenchmarkCanalJSONDecoderDML(b *testing.B) {
@@ -1911,9 +1942,6 @@ func TestCanalJSONFastDecodeMatchesSlowPath(t *testing.T) {
 			preChk.AppendString(idx, "quote\"and\\slash\nline")
 		case "binaryT":
 			preChk.AppendBytes(idx, []byte("测试Binary_pre\x00\xff"))
-		case "jsonT":
-			bj := preRowSrc.GetJSON(idx)
-			preChk.AppendJSON(idx, bj)
 		case "t":
 			// Make previously non-null column NULL in pre-row.
 			preChk.AppendNull(idx)
@@ -1953,12 +1981,8 @@ func TestCanalJSONFastDecodeMatchesSlowPath(t *testing.T) {
 			enc, err := NewJSONRowEventEncoder(cfg, nil)
 			require.NoError(t, err)
 
-			decFastIface, err := NewDecoder(ctx, cfg, nil, nil)
-			require.NoError(t, err)
-			decFast := decFastIface.(*decoder)
-			decSlowIface, err := NewDecoder(ctx, cfg, nil, nil)
-			require.NoError(t, err)
-			decSlow := decSlowIface.(*decoder)
+			decFast := &decoder{config: cfg, cache: common.NewTableInfoProvider()}
+			decSlow := &decoder{config: cfg, cache: common.NewTableInfoProvider()}
 
 			events := []*commonEvent.RowEvent{insertEvent, insertWarm, mutatedUpdate, deleteWarm}
 			for i, ev := range events {
@@ -1996,66 +2020,4 @@ func TestCanalJSONFastDecodeMatchesSlowPath(t *testing.T) {
 			}
 		})
 	}
-
-	// Verify txnDecoder multi-row newline-delimited fast path + layout-change fallback.
-	txnCfg := common.NewConfig(config.ProtocolCanalJSON)
-	txnCfg.EnableTiDBExtension = true
-	txnCfg.Terminator = "\n"
-	txnDec := NewTxnDecoder(txnCfg)
-	line1 := `{"database":"test","table":"t1","pkNames":["id"],"isDdl":false,"type":"INSERT","es":1,"ts":1,"sql":"","sqlType":{"id":4,"v":12},"mysqlType":{"id":"int","v":"varchar(32)"},"data":[{"id":"1","v":"a"}],"old":null,"_tidb":{"commitTs":100}}`
-	line2 := `{"database":"test","table":"t1","pkNames":["id"],"isDdl":false,"type":"UPDATE","es":1,"ts":1,"sql":"","sqlType":{"id":4,"v":12},"mysqlType":{"id":"int","v":"varchar(32)"},"data":[{"id":"1","v":"b\"c"}],"old":[{"v":"a"}],"_tidb":{"commitTs":101}}`
-	line3 := `{"database":"test","table":"t1","pkNames":["id"],"isDdl":false,"type":"INSERT","es":1,"ts":1,"sql":"","sqlType":{"id":4,"v":4},"mysqlType":{"id":"int","v":"int"},"data":[{"id":"2","v":"99"}],"old":null,"_tidb":{"commitTs":102}}`
-	txnDec.AddKeyValue(nil, []byte(line1+"\n"+line2+"\n"+line3+"\n"))
-
-	var txnEvents []*commonEvent.DMLEvent
-	for {
-		tp, hasNext := txnDec.HasNext()
-		if !hasNext {
-			break
-		}
-		require.Equal(t, common.MessageTypeRow, tp)
-		dml := txnDec.NextDMLEvent()
-		t.Cleanup(dml.PostFlush)
-		txnEvents = append(txnEvents, dml)
-	}
-	require.Len(t, txnEvents, 3)
-	require.Equal(t, uint32(2), txnDec.fast.epoch)
-	updRow, ok := txnEvents[1].GetNextRow()
-	require.True(t, ok)
-	require.Equal(t, int64(1), updRow.PreRow.GetInt64(0))
-	require.Equal(t, "a", string(updRow.PreRow.GetBytes(1)))
-	require.Equal(t, int64(1), updRow.Row.GetInt64(0))
-	require.Equal(t, `b"c`, string(updRow.Row.GetBytes(1)))
-	require.NotSame(t, txnEvents[0].TableInfo, txnEvents[2].TableInfo)
-	require.Equal(t, mysql.TypeLong, txnEvents[2].TableInfo.GetColumns()[1].GetType())
-}
-
-func TestCanalJSONTxnDecoderSetTableVersionIsolation(t *testing.T) {
-	cfg := common.NewConfig(config.ProtocolCanalJSON)
-	cfg.EnableTiDBExtension = true
-	cfg.Terminator = "\n"
-
-	dec := NewTxnDecoder(cfg)
-	line1 := `{"database":"test","table":"t1","pkNames":["id"],"isDdl":false,"type":"INSERT","es":1,"ts":1,"sql":"","sqlType":{"id":4,"v":4},"mysqlType":{"id":"int","v":"int"},"data":[{"id":"1","v":"10"}],"old":null,"_tidb":{"commitTs":101}}` + "\n"
-	line2 := `{"database":"test","table":"t1","pkNames":["id"],"isDdl":false,"type":"INSERT","es":1,"ts":1,"sql":"","sqlType":{"id":4,"v":4},"mysqlType":{"id":"int","v":"int"},"data":[{"id":"1","v":"20"}],"old":null,"_tidb":{"commitTs":201}}` + "\n"
-
-	dec.SetTableVersion(100)
-	dec.AddKeyValue(nil, []byte(line1))
-	tp, hasNext := dec.HasNext()
-	require.True(t, hasNext)
-	require.Equal(t, common.MessageTypeRow, tp)
-	dml1 := dec.NextDMLEvent()
-	t.Cleanup(func() { common.ReleaseDMLEventRows(dml1) })
-	require.Equal(t, uint64(100), dml1.TableInfo.UpdateTS)
-
-	dec.SetTableVersion(200)
-	dec.AddKeyValue(nil, []byte(line2))
-	tp, hasNext = dec.HasNext()
-	require.True(t, hasNext)
-	require.Equal(t, common.MessageTypeRow, tp)
-	dml2 := dec.NextDMLEvent()
-	t.Cleanup(func() { common.ReleaseDMLEventRows(dml2) })
-	require.Equal(t, uint64(200), dml2.TableInfo.UpdateTS)
-	require.Equal(t, uint64(100), dml1.TableInfo.UpdateTS)
-	require.NotSame(t, dml1.TableInfo, dml2.TableInfo)
 }

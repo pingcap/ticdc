@@ -191,9 +191,7 @@ type checksumPayload struct {
 	TotalColumns int        `json:"TableColumnsTotal"`
 }
 
-// DDLEvent returns the DDL event represented by SchemaFile.
-// The returned event includes a TableInfo rebuilt from Columns plus the Query,
-// DDLEvent builds a DDLEvent from SchemaFile metadata with complete scope and blocked table names.
+// DDLEvent builds a DDLEvent from SchemaFile metadata with resolved scope and blocked table names.
 func (t *SchemaFile) DDLEvent() *commonEvent.DDLEvent {
 	ddl := &commonEvent.DDLEvent{
 		TableInfo:  t.TableInfo(),

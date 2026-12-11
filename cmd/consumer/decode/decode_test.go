@@ -18,7 +18,6 @@ import (
 	"context"
 	"fmt"
 	"net/url"
-	"sync/atomic"
 	"testing"
 
 	"github.com/pingcap/ticdc/cmd/consumer/source"
@@ -36,33 +35,15 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func waitReady(t *testing.T, f *Future, runDone chan error) {
+func startTestGroup(t *testing.T, rawURI string, cfg *common.Config) *Group {
 	t.Helper()
-	select {
-	case <-f.done:
-	case err := <-runDone:
-		runDone <- err
-		require.NoError(t, err, "decoder group exited before future became ready")
-		t.Fatal("decoder group exited before future became ready")
-	case <-t.Context().Done():
-		require.NoError(t, context.Cause(t.Context()))
-	}
-}
-
-func TestDecodeGroupPreservesOrder(t *testing.T) {
-	cfg := common.NewConfig(config.ProtocolCanalJSON)
-	cfg.EnableTiDBExtension = true
-
-	upstreamURI, err := url.Parse("kafka://127.0.0.1:9092/test-topic")
+	upstreamURI, err := url.Parse(rawURI)
 	require.NoError(t, err)
 	group := NewGroup(t.Context(), Options{
 		CodecConfig:   cfg,
 		ReplicaConfig: config.GetDefaultReplicaConfig(),
 		UpstreamURI:   upstreamURI,
 	})
-	require.Len(t, group.decoders, decodeConcurrency)
-	require.Equal(t, decoderQueueSize, cap(group.input))
-
 	runCtx, cancel := context.WithCancel(t.Context())
 	runDone := make(chan error, 1)
 	go func() {
@@ -73,6 +54,13 @@ func TestDecodeGroupPreservesOrder(t *testing.T) {
 		require.ErrorIs(t, <-runDone, context.Canceled)
 		group.Close()
 	})
+	return group
+}
+
+func TestDecodeGroupPreservesOrder(t *testing.T) {
+	cfg := common.NewConfig(config.ProtocolCanalJSON)
+	cfg.EnableTiDBExtension = true
+	group := startTestGroup(t, "kafka://127.0.0.1:9092/test-topic", cfg)
 
 	partitions := []int32{0, 1, 17}
 	var payloads []*source.Payload
@@ -87,7 +75,7 @@ func TestDecodeGroupPreservesOrder(t *testing.T) {
 
 	for i, part := range partitions {
 		f := <-group.Output()
-		waitReady(t, f, runDone)
+		require.NoError(t, f.Ready(t.Context()))
 		require.Equal(t, part, f.Partition)
 		require.Len(t, f.Events, 1)
 		dml := f.Events[0].(*event.DMLEvent)
@@ -157,27 +145,8 @@ func TestDecodeGroupOpenSkipAndDDLSchemaChange(t *testing.T) {
 	batch2 := enc.Build()
 	require.Len(t, batch2, 1)
 
-	upstreamURI, err := url.Parse("kafka://127.0.0.1:9092/topic?protocol=open-protocol")
-	require.NoError(t, err)
-	group := NewGroup(t.Context(), Options{
-		CodecConfig:   cfg,
-		ReplicaConfig: config.GetDefaultReplicaConfig(),
-		UpstreamURI:   upstreamURI,
-	})
-	var durable atomic.Uint64
-	durable.Store(120)
-	group.SetDurableCheckpoint(durable.Load)
-
-	runCtx, cancel := context.WithCancel(t.Context())
-	runDone := make(chan error, 1)
-	go func() {
-		runDone <- group.Run(runCtx)
-	}()
-	defer func() {
-		cancel()
-		require.ErrorIs(t, <-runDone, context.Canceled)
-		group.Close()
-	}()
+	group := startTestGroup(t, "kafka://127.0.0.1:9092/topic?protocol=open-protocol", cfg)
+	group.SetDurableCheckpoint(func() uint64 { return 120 })
 
 	require.NoError(t, group.Add(t.Context(), []*source.Payload{
 		{Partition: 0, Offset: 1, Key: batch1[0].Key, Value: batch1[0].Value},
@@ -186,7 +155,7 @@ func TestDecodeGroupOpenSkipAndDDLSchemaChange(t *testing.T) {
 	}))
 
 	f1 := <-group.Output()
-	waitReady(t, f1, runDone)
+	require.NoError(t, f1.Ready(t.Context()))
 	require.Equal(t, int64(2), f1.SkippedRows)
 	require.Len(t, f1.Events, 1)
 	dml1 := f1.Events[0].(*event.DMLEvent)
@@ -195,11 +164,11 @@ func TestDecodeGroupOpenSkipAndDDLSchemaChange(t *testing.T) {
 	dml1.PostFlush()
 
 	fDDL := <-group.Output()
-	waitReady(t, fDDL, runDone)
+	require.NoError(t, fDDL.Ready(t.Context()))
 	require.Len(t, fDDL.Events, 1)
 
 	f2 := <-group.Output()
-	waitReady(t, f2, runDone)
+	require.NoError(t, f2.Ready(t.Context()))
 	require.Zero(t, f2.SkippedRows)
 	require.Len(t, f2.Events, 1)
 	dml2 := f2.Events[0].(*event.DMLEvent)

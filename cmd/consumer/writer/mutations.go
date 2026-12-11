@@ -152,8 +152,7 @@ func (s *mutationStore) advanceTableCheckpoints(
 	}
 
 	needTableBounds := s.needsPartitionBounds(globalCheckpoint)
-	hasPendingBounds := false
-	hasInFlightBounds := len(inFlightBounds) > 0
+	var pendingBounds map[tablePartition]uint64
 	if needTableBounds && len(pending) > 0 {
 		if s.pendingBounds == nil {
 			s.pendingBounds = make(map[tablePartition]uint64)
@@ -161,25 +160,18 @@ func (s *mutationStore) advanceTableCheckpoints(
 			clear(s.pendingBounds)
 		}
 		for _, item := range pending {
-			recordPartitionMinTs(s.pendingBounds, tablePartition{
-				tableID:   item.dml.PhysicalTableID,
-				partition: item.partition,
-			}, item.dml.CommitTs)
+			key := tablePartition{tableID: item.dml.PhysicalTableID, partition: item.partition}
+			if prev := s.pendingBounds[key]; prev == 0 || item.dml.CommitTs < prev {
+				s.pendingBounds[key] = item.dml.CommitTs
+			}
 		}
-		hasPendingBounds = true
+		pendingBounds = s.pendingBounds
 	}
 
 	for key, tm := range s.tables {
 		through := globalCheckpoint
 		if needTableBounds && tm.watermark > max(globalCheckpoint, tm.checkpoint) {
-			var pb, ib uint64
-			if hasPendingBounds {
-				pb = s.pendingBounds[key]
-			}
-			if hasInFlightBounds {
-				ib = inFlightBounds[key]
-			}
-			through = max(through, tableThroughWatermark(tm, pb, ib))
+			through = max(through, tableThroughWatermark(tm, pendingBounds[key], inFlightBounds[key]))
 		}
 		tm.checkpoint = max(tm.checkpoint, through)
 		s.pruneTable(tm)
@@ -232,9 +224,7 @@ func (s *mutationStore) pruneBucket(tm *tableMutations, bid uint64, b *mutationB
 		if bMin == 0 || key.commitTs < bMin {
 			bMin = key.commitTs
 		}
-		if key.commitTs > bMax {
-			bMax = key.commitTs
-		}
+		bMax = max(bMax, key.commitTs)
 	}
 	if len(b.keys) == 0 {
 		delete(tm.buckets, bid)
@@ -361,8 +351,7 @@ func (s *mutationStore) filterRows(dml *event.DMLEvent, partition int32, globalC
 				commitTs: dml.CommitTs,
 				rowHash:  rowHash,
 			}
-			retain = bucket == nil
-			if !retain {
+			if bucket != nil {
 				_, exists := bucket.keys[key]
 				retain = !exists
 			}

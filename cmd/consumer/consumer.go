@@ -99,7 +99,7 @@ func newConsumer(ctx context.Context, options *options) *consumer {
 	cond := conductor.New(reader, decoder, pauseBytes, fastFlush)
 	log.Info("consumer fast flush configured",
 		zap.Bool("fastFlush", fastFlush.AllowDDL()),
-		zap.Bool("perTableFastFlush", fastFlush.PerTable()),
+		zap.Bool("perTableFastFlush", fastFlush != nil && fastFlush.AllowDDL()),
 		zap.String("sourceType", string(sourceType)),
 		zap.Int32("partitions", reader.Partitions()),
 		zap.String("protocol", codecConfig.Protocol.String()),
@@ -175,28 +175,21 @@ func resolveConsumerID(opts *options) string {
 	return "consumer_" + uuid.New().String()
 }
 
-func pacerPauseBytes(goMemLimit int64) int64 {
-	if goMemLimit <= 0 || goMemLimit == math.MaxInt64 {
-		return 1 << 30
-	}
-	return min(int64(1<<30), max(int64(64<<20), goMemLimit/4))
-}
-
 func configureMemoryLimit() int64 {
 	if existing := debug.SetMemoryLimit(-1); existing != math.MaxInt64 {
-		return pacerPauseBytes(existing)
+		return min(int64(1<<30), max(int64(64<<20), existing/4))
 	}
 	total, err := util.GetMemoryLimit()
 	if err != nil || total == 0 {
-		return pacerPauseBytes(0)
+		return 1 << 30
 	}
 	limit := int64(float64(total) * memoryLimitRatio)
 	if limit <= 0 {
-		return pacerPauseBytes(0)
+		return 1 << 30
 	}
 	debug.SetMemoryLimit(limit)
 	log.Info("consumer memory limit configured",
 		zap.Uint64("totalMemoryBytes", total),
 		zap.Int64("goMemLimitBytes", limit))
-	return pacerPauseBytes(limit)
+	return min(int64(1<<30), max(int64(64<<20), limit/4))
 }

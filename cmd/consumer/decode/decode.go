@@ -65,12 +65,11 @@ type PendingRow struct {
 // the input populates its decoded events, pending rows, and transport metadata,
 // clears Payload to nil, and closes done; the conductor reads them after Ready.
 type Future struct {
-	Payload     *source.Payload
-	Events      []event.Event
-	Partition   int32
-	Offset      int64
-	Confirmable bool
-	AckPos      source.AckPosition
+	Payload   *source.Payload
+	Events    []event.Event
+	Partition int32
+	Offset    int64
+	AckPos    source.AckPosition
 	// Pending holds parked DML rows whose table schema was absent when decoded so
 	// Conductor can park and wake them on its own goroutine.
 	Pending []PendingRow
@@ -311,7 +310,6 @@ func (d *Group) runDecoder(ctx context.Context, dec common.EventDecoder) error {
 			}
 			f.Partition = f.Payload.Partition
 			f.Offset = f.Payload.Offset
-			f.Confirmable = f.Payload.Confirmable
 			f.AckPos = f.Payload.AckPos
 			f.Bytes = int64(len(f.Payload.Key) + len(f.Payload.Value))
 			if f.Payload.File != nil && f.Payload.File.MultiDispatcher {

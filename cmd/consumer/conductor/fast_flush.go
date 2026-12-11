@@ -27,7 +27,6 @@ import (
 )
 
 type cachedFastFlush struct {
-	schema  string
 	info    *common.TableInfo
 	allowed bool
 }
@@ -79,10 +78,9 @@ func NewFastFlushPolicy(
 		}
 	}
 
-	var router *eventrouter.EventRouter
-	if rp, ok := reader.(source.EventRouterProvider); ok {
-		router = rp.EventRouter()
-	}
+	router := reader.(interface {
+		EventRouter() *eventrouter.EventRouter
+	}).EventRouter()
 	return &FastFlushPolicy{
 		allowDDL:             true,
 		partitionZero:        partitionZero,
@@ -92,21 +90,9 @@ func NewFastFlushPolicy(
 	}
 }
 
-func newStaticFastFlushPolicy(allowDDL bool, tableMatcher func(info *common.TableInfo, partition int32) bool) *FastFlushPolicy {
-	return &FastFlushPolicy{
-		allowDDL:     allowDDL,
-		tableMatcher: tableMatcher,
-	}
-}
-
 // AllowDDL reports whether independent DDLs may flush ahead of effectiveWatermark.
 func (p *FastFlushPolicy) AllowDDL() bool {
 	return p == nil || p.allowDDL
-}
-
-// PerTable reports whether per-table or per-partition fast-flush rules are active.
-func (p *FastFlushPolicy) PerTable() bool {
-	return p != nil && p.allowDDL
 }
 
 // AllowTable reports whether DML rows for info arriving from partition may flush
@@ -151,7 +137,6 @@ func (p *FastFlushPolicy) AllowTable(info *common.TableInfo, partitionID int32) 
 
 	if tableID != 0 {
 		p.cache[tableID] = cachedFastFlush{
-			schema:  info.GetSchemaName(),
 			info:    info,
 			allowed: allowed,
 		}
@@ -176,7 +161,7 @@ func (p *FastFlushPolicy) evictTables(barrier ddlBarrier) {
 	}
 	maps.DeleteFunc(p.cache, func(tableID int64, entry cachedFastFlush) bool {
 		return barrier.matchesTable(tableID, event.SchemaTableName{
-			SchemaName: entry.schema,
+			SchemaName: entry.info.GetSchemaName(),
 			TableName:  entry.info.GetTableName(),
 		})
 	})
@@ -193,7 +178,7 @@ func (p *FastFlushPolicy) evictSchema(schema string) {
 		return
 	}
 	maps.DeleteFunc(p.cache, func(_ int64, entry cachedFastFlush) bool {
-		return strings.EqualFold(entry.schema, schema)
+		return strings.EqualFold(entry.info.GetSchemaName(), schema)
 	})
 	if p.lastInfo != nil && strings.EqualFold(p.lastInfo.GetSchemaName(), schema) {
 		p.lastInfo = nil

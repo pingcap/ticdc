@@ -286,14 +286,12 @@ func (d *decoder) clear() {
 }
 
 type debeziumColLayout struct {
-	name         string
-	tidbType     string
-	typeName     string
-	allowed      string
-	optional     bool
-	isPK         bool
-	checkName    bool
-	checkAllowed bool
+	name     string
+	tidbType string
+	typeName string
+	allowed  string
+	optional bool
+	isPK     bool
 }
 
 type debeziumLayout []debeziumColLayout
@@ -304,38 +302,35 @@ func debeziumColumnsField(valueSchema map[string]any) []any {
 	return after["fields"].([]any)
 }
 
+func colLayoutFromMap(col, keyPayload map[string]any) debeziumColLayout {
+	name := col["field"].(string)
+	tidbType := col["tidb_type"].(string)
+	optional := col["optional"].(bool)
+	var typeName, allowed string
+	switch parseTiDBType(tidbType, optional).GetType() {
+	case mysql.TypeDatetime:
+		typeName, _ = col["name"].(string)
+	case mysql.TypeEnum, mysql.TypeSet:
+		if params, ok := col["parameters"].(map[string]any); ok {
+			allowed, _ = params["allowed"].(string)
+		}
+	}
+	_, isPK := keyPayload[name]
+	return debeziumColLayout{
+		name:     name,
+		tidbType: tidbType,
+		typeName: typeName,
+		allowed:  allowed,
+		optional: optional,
+		isPK:     isPK,
+	}
+}
+
 func buildDebeziumLayout(keyPayload, valueSchema map[string]any) debeziumLayout {
 	columnsField := debeziumColumnsField(valueSchema)
 	cols := make(debeziumLayout, len(columnsField))
 	for i, rawCol := range columnsField {
-		col := rawCol.(map[string]any)
-		name := col["field"].(string)
-		tidbType := col["tidb_type"].(string)
-		optional := col["optional"].(bool)
-		tp := parseTiDBType(tidbType, optional).GetType()
-		var typeName string
-		checkName := tp == mysql.TypeDatetime
-		if checkName {
-			typeName, _ = col["name"].(string)
-		}
-		var allowed string
-		checkAllowed := tp == mysql.TypeEnum || tp == mysql.TypeSet
-		if checkAllowed {
-			if params, ok := col["parameters"].(map[string]any); ok {
-				allowed, _ = params["allowed"].(string)
-			}
-		}
-		_, isPK := keyPayload[name]
-		cols[i] = debeziumColLayout{
-			name:         name,
-			tidbType:     tidbType,
-			typeName:     typeName,
-			allowed:      allowed,
-			optional:     optional,
-			isPK:         isPK,
-			checkName:    checkName,
-			checkAllowed: checkAllowed,
-		}
+		cols[i] = colLayoutFromMap(rawCol.(map[string]any), keyPayload)
 	}
 	return cols
 }
@@ -346,30 +341,8 @@ func (l debeziumLayout) matches(keyPayload, valueSchema map[string]any) bool {
 		return false
 	}
 	for i, rawCol := range columnsField {
-		expected := l[i]
-		col := rawCol.(map[string]any)
-		if col["field"].(string) != expected.name ||
-			col["tidb_type"].(string) != expected.tidbType ||
-			col["optional"].(bool) != expected.optional {
+		if colLayoutFromMap(rawCol.(map[string]any), keyPayload) != l[i] {
 			return false
-		}
-		if _, isPK := keyPayload[expected.name]; isPK != expected.isPK {
-			return false
-		}
-		if expected.checkName {
-			typeName, _ := col["name"].(string)
-			if typeName != expected.typeName {
-				return false
-			}
-		}
-		if expected.checkAllowed {
-			var allowed string
-			if params, ok := col["parameters"].(map[string]any); ok {
-				allowed, _ = params["allowed"].(string)
-			}
-			if allowed != expected.allowed {
-				return false
-			}
 		}
 	}
 	return true

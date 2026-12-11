@@ -134,12 +134,10 @@ func (w *Writer) completeInFlight(id uint64, rows int64) {
 			part.minTs.remove(item.commitTs, part.count)
 		}
 	}
-	waitCh := w.waitCh
-	doneCh := w.doneCh
 	w.mu.Unlock()
 
-	notifyChannel(waitCh)
-	notifyChannel(doneCh)
+	notifyChannel(w.waitCh)
+	notifyChannel(w.doneCh)
 }
 
 func notifyChannel(ch chan struct{}) {
@@ -155,7 +153,6 @@ func (w *Writer) waitUntil(ctx context.Context, ready func() bool) error {
 		w.mu.Unlock()
 		return nil
 	}
-	waitCh := w.waitCh
 	w.mu.Unlock()
 	if w.onWait != nil {
 		w.onWait()
@@ -169,7 +166,7 @@ func (w *Writer) waitUntil(ctx context.Context, ready func() bool) error {
 		select {
 		case <-ctx.Done():
 			return context.Cause(ctx)
-		case <-waitCh:
+		case <-w.waitCh:
 			w.mu.Lock()
 			done := ready()
 			w.mu.Unlock()
@@ -190,12 +187,6 @@ func (w *Writer) drainInFlight(ctx context.Context) error {
 	return w.waitUntil(ctx, func() bool {
 		return len(w.inFlight) == 0
 	})
-}
-
-func recordPartitionMinTs(bounds map[tablePartition]uint64, key tablePartition, commitTs uint64) {
-	if prev := bounds[key]; prev == 0 || commitTs < prev {
-		bounds[key] = commitTs
-	}
 }
 
 func (w *Writer) snapshotInFlightBounds(needPartitionBounds bool, dst map[tablePartition]uint64) (globalMin uint64, hasInFlight bool) {
@@ -239,9 +230,7 @@ func (w *Writer) snapshotInFlightBounds(needPartitionBounds bool, dst map[tableP
 		}
 		if needPartScan {
 			for _, part := range w.inFlightPartitions {
-				if !part.minTs.minValid {
-					part.minTs.minValid = true
-				}
+				part.minTs.minValid = true
 			}
 		}
 	}

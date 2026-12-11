@@ -136,21 +136,10 @@ func (b ddlBarrier) blocks(tableID int64, info *common.TableInfo) bool {
 
 func (b ddlBarrier) blocksTable(tableID int64, schemaName, tableName string) bool {
 	switch b.scope {
-	case ddlScopeAll:
-		return true
 	case ddlScopeDB:
 		return strings.EqualFold(schemaName, b.schema)
 	case ddlScopeTables:
-		if slices.Contains(b.tableIDs, tableID) {
-			return true
-		}
-		for _, target := range b.tables {
-			if (target.SchemaName == "" || strings.EqualFold(schemaName, target.SchemaName)) &&
-				strings.EqualFold(tableName, target.TableName) {
-				return true
-			}
-		}
-		return false
+		return b.matchesTable(tableID, event.SchemaTableName{SchemaName: schemaName, TableName: tableName})
 	default:
 		return true
 	}
@@ -241,15 +230,6 @@ type ddlKey struct {
 	schema   string
 	table    string
 	query    string
-}
-
-func ddlKeyOf(ddl *event.DDLEvent) ddlKey {
-	return ddlKey{
-		commitTs: ddl.GetCommitTs(),
-		schema:   ddl.SchemaName,
-		table:    ddl.TableName,
-		query:    ddl.Query,
-	}
 }
 
 func (b ddlBarrier) matchesTable(tableID int64, name event.SchemaTableName) bool {
