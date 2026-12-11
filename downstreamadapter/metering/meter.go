@@ -46,15 +46,15 @@ func NewMeter(
 	if serverCfg == nil || !metering.IsEnabled(serverCfg.Metering) || addBytes == nil {
 		return nil, nil
 	}
-	var selectors *columnselector.ColumnSelectors
+	var (
+		selectors *columnselector.ColumnSelectors
+		err       error
+	)
 	switch sinkType {
 	case common.KafkaSinkType, common.PulsarSinkType, common.CloudStorageSinkType:
-		if cfConfig != nil && cfConfig.SinkConfig != nil && len(cfConfig.SinkConfig.ColumnSelectors) > 0 {
-			var err error
-			selectors, err = columnselector.New(cfConfig.SinkConfig, cfConfig.CaseSensitive)
-			if err != nil {
-				return nil, err
-			}
+		selectors, err = columnselector.New(cfConfig.SinkConfig, cfConfig.CaseSensitive)
+		if err != nil {
+			return nil, err
 		}
 	}
 	return &Meter{
