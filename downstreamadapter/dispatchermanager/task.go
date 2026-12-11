@@ -21,7 +21,6 @@ import (
 	"github.com/pingcap/log"
 	"github.com/pingcap/ticdc/downstreamadapter/dispatcher"
 	"github.com/pingcap/ticdc/downstreamadapter/eventcollector"
-	"github.com/pingcap/ticdc/downstreamadapter/sink/mysql"
 	"github.com/pingcap/ticdc/heartbeatpb"
 	"github.com/pingcap/ticdc/pkg/common"
 	appcontext "github.com/pingcap/ticdc/pkg/common/context"
@@ -448,7 +447,7 @@ func mergeMergedStartTsCandidateWithMySQLRecovery(t *MergeCheckTask, candidate m
 		return finalStartTs, finalSkipSyncpointAtStartTs, finalSkipDMLAsStartTs
 	}
 
-	newStartTsList, skipSyncpointAtStartTsList, skipDMLAsStartTsList, err := t.manager.sink.(*mysql.Sink).GetTableRecoveryInfo(
+	newStartTsList, skipSyncpointAtStartTsList, skipDMLAsStartTsList, recoveryDDLTs, err := t.manager.getTableRecoveryInfoFromMysqlSink(
 		[]int64{t.mergedDispatcher.GetTableSpan().TableID},
 		[]int64{int64(candidate.startTs)},
 		false,
@@ -463,6 +462,7 @@ func mergeMergedStartTsCandidateWithMySQLRecovery(t *MergeCheckTask, candidate m
 		return finalStartTs, finalSkipSyncpointAtStartTs, finalSkipDMLAsStartTs
 	}
 
+	t.mergedDispatcher.SetRecoveryDDLTs(uint64(recoveryDDLTs[0]))
 	recoveryStartTs := uint64(newStartTsList[0])
 	recoverySkipSyncpointAtStartTs := skipSyncpointAtStartTsList[0]
 	recoverySkipDMLAsStartTs := skipDMLAsStartTsList[0]

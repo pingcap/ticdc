@@ -40,12 +40,13 @@ type SpanReplication struct {
 	// if the sink is other sink, the span is enabled to split.
 	enabledSplit bool
 
-	schemaID    int64
-	nodeIDMutex sync.Mutex // mutex for nodeID
-	nodeID      node.ID
-	groupID     replica.GroupID
-	status      *atomic.Pointer[heartbeatpb.TableSpanStatus]
-	blockState  *atomic.Pointer[heartbeatpb.State]
+	schemaID      int64
+	nodeIDMutex   sync.Mutex // mutex for nodeID
+	nodeID        node.ID
+	groupID       replica.GroupID
+	status        *atomic.Pointer[heartbeatpb.TableSpanStatus]
+	blockState    *atomic.Pointer[heartbeatpb.State]
+	recoveryDDLTs atomic.Uint64
 	// committedCheckpointTs points to the controller owned committed checkpoint for this mode.
 	// It provides a monotonic lower bound for any recreated dispatcher StartTs.
 	committedCheckpointTs *atomic.Uint64
@@ -130,6 +131,7 @@ func (r *SpanReplication) initStatus(status *heartbeatpb.TableSpanStatus) {
 		)
 	}
 	r.status.Store(status)
+	r.recoveryDDLTs.Store(status.RecoveryDdlTs)
 }
 
 func (r *SpanReplication) initGroupID() {
@@ -172,6 +174,7 @@ func (r *SpanReplication) UpdateStatus(newStatus *heartbeatpb.TableSpanStatus) b
 	if newStatus == nil {
 		return false
 	}
+	r.recoveryDDLTs.Store(max(r.recoveryDDLTs.Load(), newStatus.RecoveryDdlTs))
 	oldStatus := r.status.Load()
 	if newStatus.CheckpointTs < oldStatus.CheckpointTs {
 		return false
@@ -214,6 +217,10 @@ func (r *SpanReplication) UpdateBlockState(newState heartbeatpb.State) {
 // It can be nil if the span is not participating in any in-flight barrier.
 func (r *SpanReplication) GetBlockState() *heartbeatpb.State {
 	return r.blockState.Load()
+}
+
+func (r *SpanReplication) GetRecoveryDDLTs() uint64 {
+	return r.recoveryDDLTs.Load()
 }
 
 func (r *SpanReplication) GetSchemaID() int64 {

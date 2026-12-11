@@ -89,7 +89,84 @@ EOF
 	done
 }
 
-export -f check_target_finished check_target_data
+function check_target_checkpoint() {
+	local id=$1 expected=$2 actual
+	actual=$(curl -sf "http://${CDC_HOST}:${CDC_PORT}/api/v2/changefeeds/$id?keyspace=$KEYSPACE_NAME" |
+		grep -oE '"checkpoint_ts"[[:space:]]*:[[:space:]]*[0-9]+' | grep -oE '[0-9]+$') || return 1
+	[ "$actual" = "$expected" ]
+}
+
+function check_target_ddl_written() {
+	local id=$1 target_ts=$2 count
+	count=$(mysql -uroot -h "$DOWN_TIDB_HOST" -P "$DOWN_TIDB_PORT" -Nse \
+		"SELECT COUNT(*) FROM tidb_cdc.ddl_ts_v1 WHERE changefeed='$KEYSPACE_NAME/$id'
+        AND table_id=0 AND ddl_ts=$target_ts AND finished=1") || return 1
+	[ "$count" = 1 ]
+}
+
+function run_target_ts_ddl_failover() {
+	local database=target_ts_ddl_failover id=target-ts-ddl-failover
+	local start_ts target_ts table_id writer_pid job_id done_start_ts pattern
+	local dispatcher_failpoint=github.com/pingcap/ticdc/downstreamadapter/dispatcher
+	local config="$WORK_DIR/$id.toml"
+	cat >"$config" <<EOF
+[filter]
+rules = ["$database.*"]
+EOF
+	start_ts=$(run_cdc_cli_tso_query "$UP_PD_HOST_1" "$UP_PD_PORT_1")
+	run_sql "CREATE DATABASE $database;
+        CREATE TABLE $database.t (id INT PRIMARY KEY, v INT);
+        INSERT INTO $database.t VALUES (1, 10), (2, 20);
+        RENAME TABLE $database.t TO $database.renamed" "$UP_TIDB_HOST" "$UP_TIDB_PORT"
+	# TiCDC uses the commit-ts of the job-table Done row, rather than the
+	# later FinishedTS in DDL history. Read that exact MVCC version for T.
+	job_id=$(mysql -uroot -h "$UP_TIDB_HOST" -P "$UP_TIDB_PORT" -Nse \
+		"SELECT job_id FROM mysql.tidb_ddl_history WHERE db_name='$database' ORDER BY job_id DESC LIMIT 1")
+	curl -sf "http://$UP_TIDB_HOST:$UP_TIDB_STATUS/mvcc/key/mysql/tidb_ddl_job/$job_id?decode=true" \
+		-o "$WORK_DIR/$id-mvcc.json"
+	done_start_ts=$(jq -er '[.data | to_entries[] | select((.value.job_meta | fromjson | .state) == 4) | .key] | first' \
+		"$WORK_DIR/$id-mvcc.json")
+	# Keep commit-ts as text throughout: jq numeric output would round TSOs.
+	pattern="\"start_ts\"[[:space:]]*:[[:space:]]*$done_start_ts"
+	pattern="$pattern[[:space:]]*,[[:space:]]*\"commit_ts\"[[:space:]]*:[[:space:]]*[0-9]+"
+	target_ts=$(tr -d '\n' <"$WORK_DIR/$id-mvcc.json" | grep -oE "$pattern" |
+		grep -oE '"commit_ts"[[:space:]]*:[[:space:]]*[0-9]+' | grep -oE '[0-9]+$')
+	[ "$target_ts" -gt "$start_ts" ]
+	run_sql "INSERT INTO $database.renamed VALUES (3, 30)" "$UP_TIDB_HOST" "$UP_TIDB_PORT"
+	enable_failpoint --name github.com/pingcap/ticdc/maintainer/scheduler/StopBalanceScheduler --expr 'return(true)'
+	enable_failpoint --name "$dispatcher_failpoint/BlockOrWaitBeforeWrite" --expr pause
+	enable_failpoint --name "$dispatcher_failpoint/BlockOrWaitReportAfterWrite" --expr pause
+	cdc_cli_changefeed create --changefeed-id="$id" --start-ts="$start_ts" \
+		--target-ts="$target_ts" --sink-uri="$SINK_URI" --config="$config"
+	ensure 30 check_table_exists "$database.t" "$DOWN_TIDB_HOST" "$DOWN_TIDB_PORT"
+	# Keep the original table trigger writer on node 1 and its table on node 2.
+	GO_FAILPOINTS='github.com/pingcap/ticdc/maintainer/scheduler/StopBalanceScheduler=return(true)' \
+		run_cdc_server --workdir "$WORK_DIR" --binary "$CDC_BINARY" --logsuffix target-survivor --addr "127.0.0.1:8301"
+	table_id=$(get_table_id "$database" renamed)
+	move_table_with_retry "127.0.0.1:8301" "$table_id" "$id" 30
+	disable_failpoint --name "$dispatcher_failpoint/BlockOrWaitBeforeWrite"
+	ensure 30 check_target_ddl_written "$id" "$target_ts"
+	ensure 30 check_target_checkpoint "$id" "$((target_ts - 1))"
+	writer_pid=$(get_cdc_pid "$CDC_HOST" "$CDC_PORT")
+	kill -KILL "$writer_pid"
+	export CDC_PORT=8301
+	# The replacement writer starts at ddl_ts=T. It cannot use checkpoint>T
+	# to release the surviving table; the durable DDL completion must suffice.
+	ensure 60 check_target_finished "$id" "$target_ts"
+	local rows
+	rows=$(mysql -uroot -h "$DOWN_TIDB_HOST" -P "$DOWN_TIDB_PORT" -Nse \
+		"SELECT GROUP_CONCAT(CONCAT(id, ':', v) ORDER BY id) FROM $database.renamed")
+	[ "$rows" = '1:10,2:20' ]
+	run_sql "INSERT INTO $database.renamed VALUES (4, 40)" "$UP_TIDB_HOST" "$UP_TIDB_PORT"
+	sleep 3
+	check_target_finished "$id" "$target_ts"
+	rows=$(mysql -uroot -h "$DOWN_TIDB_HOST" -P "$DOWN_TIDB_PORT" -Nse \
+		"SELECT GROUP_CONCAT(CONCAT(id, ':', v) ORDER BY id) FROM $database.renamed")
+	[ "$rows" = '1:10,2:20' ]
+	check_table_not_exists "$database.t" "$DOWN_TIDB_HOST" "$DOWN_TIDB_PORT"
+}
+
+export -f check_target_finished check_target_data check_target_checkpoint check_target_ddl_written
 
 function run() {
 	rm -rf $WORK_DIR && mkdir -p $WORK_DIR
@@ -132,6 +209,7 @@ function run() {
 	if [ "$SINK_TYPE" = mysql ]; then
 		run_target_ts_regression create
 		run_target_ts_regression resume
+		run_target_ts_ddl_failover
 	fi
 
 	cleanup_process $CDC_BINARY

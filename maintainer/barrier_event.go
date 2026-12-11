@@ -563,6 +563,30 @@ func (be *BarrierEvent) sendPassAction(mode int64) []*messaging.TargetMessage {
 	return msgs
 }
 
+func (be *BarrierEvent) recoverFromDDLCompletion(replication *replica.SpanReplication) bool {
+	if be.isSyncPoint || replication == nil || replication.GetRecoveryDDLTs() == 0 ||
+		replication.GetRecoveryDDLTs() < be.commitTs {
+		return false
+	}
+	if !be.selected.Load() {
+		// WAITING coverage proves readiness to write, not completion of PASS.
+		// Rebuild completion coverage so surviving WAITING dispatchers cannot
+		// make checkEventFinish remove the barrier before they receive PASS.
+		clear(be.reportedDispatchers)
+		if be.rangeChecker != nil {
+			be.rangeChecker.Reset()
+		} else if be.blockedDispatchers.InfluenceType == heartbeatpb.InfluenceType_DB {
+			be.createRangeCheckerForTypeDB()
+		} else {
+			be.createRangeCheckerForTypeAll()
+		}
+	}
+	be.selected.Store(true)
+	be.writerDispatcherAdvanced = true
+	be.markDispatcherEventDone(replication.ID)
+	return true
+}
+
 // check all related blocked dispatchers progress, to forward the progress of some block event,
 // to avoid the corner case that some dispatcher has forward checkpointTs.
 // See forwardBarrierEvent for the exact forwarding rules.
@@ -577,11 +601,23 @@ func (be *BarrierEvent) sendPassAction(mode int64) []*messaging.TargetMessage {
 //
 // So we add this check in resend, to provide a safety check for ddl event, avoid a block event is always blocked.
 func (be *BarrierEvent) checkBlockedDispatchers() {
+	// DB/All barriers always include the table trigger dispatcher, whose schema
+	// ID is not part of the affected database. Its durable recovery proof also
+	// restores the range checker when only a surviving table reported WAITING.
+	if !be.isSyncPoint && be.blockedDispatchers.InfluenceType != heartbeatpb.InfluenceType_Normal {
+		ddl := be.spanController.GetTaskByID(be.spanController.GetDDLDispatcherID())
+		if be.recoverFromDDLCompletion(ddl) {
+			return
+		}
+	}
 	switch be.blockedDispatchers.InfluenceType {
 	case heartbeatpb.InfluenceType_Normal:
 		for _, tableId := range be.blockedDispatchers.TableIDs {
 			replications := be.spanController.GetTasksByTableID(tableId)
 			for _, replication := range replications {
+				if be.recoverFromDDLCompletion(replication) {
+					return
+				}
 				if forwardBarrierEvent(replication, be) {
 					// one related table has forward checkpointTs, means the block event can be advanced
 					be.selected.Store(true)
@@ -602,6 +638,9 @@ func (be *BarrierEvent) checkBlockedDispatchers() {
 		schemaID := be.blockedDispatchers.SchemaID
 		replications := be.spanController.GetTasksBySchemaID(schemaID)
 		for _, replication := range replications {
+			if be.recoverFromDDLCompletion(replication) {
+				return
+			}
 			if forwardBarrierEvent(replication, be) {
 				// One related dispatcher has moved past the barrier, so the block event can advance.
 				be.selected.Store(true)
@@ -620,6 +659,9 @@ func (be *BarrierEvent) checkBlockedDispatchers() {
 	case heartbeatpb.InfluenceType_All:
 		replications := be.spanController.GetAllTasks()
 		for _, replication := range replications {
+			if be.recoverFromDDLCompletion(replication) {
+				return
+			}
 			if forwardBarrierEvent(replication, be) {
 				// One related dispatcher has moved past the barrier, so the block event can advance.
 				be.selected.Store(true)
@@ -645,6 +687,12 @@ func (be *BarrierEvent) checkBlockedDispatchers() {
 // replication is strictly beyond the barrier, or when ordering guarantees it (replication is in a
 // syncpoint barrier at the same ts while `event` is a DDL barrier).
 func forwardBarrierEvent(replication *replica.SpanReplication, event *BarrierEvent) bool {
+	// A recovered startTs may equal the final DDL's commitTs. At target-ts it
+	// cannot advance further, so use the durable DDL completion record instead.
+	// This proof never establishes that a syncpoint at the same ts was flushed.
+	if !event.isSyncPoint && replication.GetRecoveryDDLTs() != 0 && replication.GetRecoveryDDLTs() >= event.commitTs {
+		return true
+	}
 	if replication.GetStatus().CheckpointTs > event.commitTs {
 		return true
 	}

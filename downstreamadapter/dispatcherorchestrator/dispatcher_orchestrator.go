@@ -927,6 +927,7 @@ func appendBootstrapSpans[T dispatcher.Dispatcher](
 			Span:            d.GetTableSpan(),
 			ComponentStatus: d.GetComponentStatus(),
 			CheckpointTs:    d.GetCheckpointTs(),
+			RecoveryDdlTs:   d.GetRecoveryDDLTs(),
 			BlockState:      d.GetBlockEventStatus(),
 			Mode:            d.GetMode(),
 		})

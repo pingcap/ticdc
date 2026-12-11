@@ -436,7 +436,7 @@ func (c *eventBroker) sendTableTriggerEvents(ctx context.Context, stat *dispatch
 		Name: stat.info.GetChangefeedID().Keyspace(),
 	}
 	ddlEvents, endTs, err := c.schemaStore.FetchTableTriggerDDLEvents(
-		keyspaceMeta, stat.id, stat.filter, stat.txnOrderMatcher, startTs, 100)
+		keyspaceMeta, stat.id, stat.filter, stat.txnOrderMatcher, startTs, targetTs, 100)
 	if err != nil {
 		log.Error("table trigger ddl events fetch failed",
 			zap.Uint32("keyspaceID", stat.info.GetTableSpan().KeyspaceID),

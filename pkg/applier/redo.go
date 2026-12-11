@@ -152,7 +152,9 @@ func (ra *RedoApplier) getTableDDLTs(tableIDs ...int64) ddlTs {
 	for _, tableID := range tableIDs {
 		currentTs, ok := ra.tableDDLTs[tableID]
 		if !ok {
-			newStartTsList, _, skipDMLAsStartTsList, err := ra.mysqlSink.GetTableRecoveryInfo([]int64{tableID}, []int64{-1}, false)
+			newStartTsList, _, skipDMLAsStartTsList, _, err := ra.mysqlSink.GetTableRecoveryInfo(
+				[]int64{tableID}, []int64{-1}, false,
+			)
 			if err != nil || len(newStartTsList) < 1 {
 				log.Panic("get startTs list failed", zap.Any("tableID", tableID), zap.Any("newStartTsList", newStartTsList), zap.Error(err))
 			}

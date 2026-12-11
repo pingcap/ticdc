@@ -176,24 +176,31 @@ func (m *mockSchemaStore) FetchTableDDLEvents(_ common.KeyspaceMeta, _ common.Di
 	return events[l:r], nil
 }
 
-func (m *mockSchemaStore) FetchTableTriggerDDLEvents(keyspaceMeta common.KeyspaceMeta, dispatcherID common.DispatcherID, tableFilter filter.Filter, txnOrderMatcher *ordering.TxnOrderMatcher, start uint64, limit int) ([]commonEvent.DDLEvent, uint64, error) {
+func (m *mockSchemaStore) FetchTableTriggerDDLEvents(
+	keyspaceMeta common.KeyspaceMeta, dispatcherID common.DispatcherID, tableFilter filter.Filter,
+	txnOrderMatcher *ordering.TxnOrderMatcher, start, end uint64, limit int,
+) ([]commonEvent.DDLEvent, uint64, error) {
 	if m.onFetchTableTrigger != nil {
 		m.onFetchTableTrigger()
 	}
 	if m.tableTriggerFetchError != nil {
 		return nil, 0, m.tableTriggerFetchError
 	}
-	if m.tableTriggerResolvedTs <= start {
-		return nil, m.tableTriggerResolvedTs, nil
+	resolvedTs := m.tableTriggerResolvedTs
+	if end != 0 {
+		resolvedTs = min(resolvedTs, end)
 	}
-	events, err := m.FetchTableDDLEvents(keyspaceMeta, dispatcherID, common.DDLSpanTableID, tableFilter, txnOrderMatcher, start, m.tableTriggerResolvedTs)
+	if resolvedTs <= start {
+		return nil, resolvedTs, nil
+	}
+	events, err := m.FetchTableDDLEvents(keyspaceMeta, dispatcherID, common.DDLSpanTableID, tableFilter, txnOrderMatcher, start, resolvedTs)
 	if err != nil {
 		return nil, 0, err
 	}
 	if len(events) >= limit {
 		return events[:limit], events[limit-1].FinishedTs, nil
 	}
-	return events, m.tableTriggerResolvedTs, nil
+	return events, resolvedTs, nil
 }
 
 func (m *mockSchemaStore) RegisterKeyspace(ctx context.Context, keyspaceMeta common.KeyspaceMeta) error {
