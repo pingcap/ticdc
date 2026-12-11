@@ -15,6 +15,7 @@
 package config
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/BurntSushi/toml"
@@ -25,25 +26,36 @@ import (
 func TestServerPullerSplitConfig(t *testing.T) {
 	t.Parallel()
 	cfg := GetDefaultServerConfig()
-	require.Equal(t, &PullerSplitConfig{RegionThreshold: 500000, RegionCountPerSpan: 100000}, cfg.Puller)
-	meta, err := toml.Decode(`[puller]
-enable-span-split = true
+	require.Equal(t, PullerSplitConfig{RegionThreshold: 500000, RegionCountPerSpan: 100000}, cfg.Puller.SpanSplit)
+	meta, err := toml.Decode(`[puller.span-split]
+enabled = true
 region-threshold = 600000
 region-count-per-span = 200000
 `, cfg)
 	require.NoError(t, err)
 	require.Empty(t, meta.Undecoded())
 	require.NoError(t, cfg.ValidateAndAdjust())
-	require.Equal(t, &PullerSplitConfig{EnableSpanSplit: true, RegionThreshold: 600000, RegionCountPerSpan: 200000}, cfg.Puller)
+	require.Equal(t, PullerSplitConfig{EnableSpanSplit: true, RegionThreshold: 600000, RegionCountPerSpan: 200000}, cfg.Puller.SpanSplit)
+	data, err := json.Marshal(cfg.Puller)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"span-split":{"enabled":true,"region-threshold":600000,"region-count-per-span":200000}}`, string(data))
 	clone := cfg.Clone()
 	require.Equal(t, cfg.Puller, clone.Puller)
-	clone.Puller.EnableSpanSplit = false
-	require.True(t, cfg.Puller.EnableSpanSplit)
+	clone.Puller.SpanSplit.EnableSpanSplit = false
+	require.True(t, cfg.Puller.SpanSplit.EnableSpanSplit)
 
 	cfg = GetDefaultServerConfig()
 	cfg.Puller = nil
 	require.NoError(t, cfg.ValidateAndAdjust())
-	require.Equal(t, NewDefaultPullerSplitConfig(), cfg.Puller)
+	require.Equal(t, *NewDefaultPullerSplitConfig(), cfg.Puller.SpanSplit)
+
+	meta, err = toml.Decode(`[puller.span-split]
+enabled = true
+`, cfg)
+	require.NoError(t, err)
+	require.Empty(t, meta.Undecoded())
+	require.NoError(t, cfg.ValidateAndAdjust())
+	require.Equal(t, PullerSplitConfig{EnableSpanSplit: true, RegionThreshold: 500000, RegionCountPerSpan: 100000}, cfg.Puller.SpanSplit)
 
 	for _, test := range []struct {
 		threshold int
@@ -59,8 +71,8 @@ region-count-per-span = 200000
 		{500000, 500001, false},
 	} {
 		cfg := GetDefaultServerConfig()
-		cfg.Puller.RegionThreshold = test.threshold
-		cfg.Puller.RegionCountPerSpan = test.perSpan
+		cfg.Puller.SpanSplit.RegionThreshold = test.threshold
+		cfg.Puller.SpanSplit.RegionCountPerSpan = test.perSpan
 		err := cfg.ValidateAndAdjust()
 		if test.valid {
 			require.NoError(t, err)

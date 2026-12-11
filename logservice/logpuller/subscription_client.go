@@ -180,8 +180,8 @@ func NewSubscriptionClient(
 	}
 	subClient.ctx, subClient.cancel = context.WithCancel(context.Background())
 	pullerConfig := config.GetGlobalServerConfig().Debug.Puller
-	if splitConfig := config.GetGlobalServerConfig().Puller; splitConfig != nil {
-		subClient.splitConfig = *splitConfig
+	if puller := config.GetGlobalServerConfig().Puller; puller != nil {
+		subClient.splitConfig = puller.SpanSplit
 	}
 	subClient.memoryQuota = newMemoryQuotaController(
 		pullerConfig.MemoryQuota, pullerConfig.ScanBaseSize)

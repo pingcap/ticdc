@@ -37,15 +37,15 @@ The public server configuration is defined by
 [`server.toml`](../../server.toml):
 
 ```toml
-[puller]
-enable-span-split = false
+[puller.span-split]
+enabled = false
 region-threshold = 500000
 region-count-per-span = 100000
 ```
 
 | Setting | Meaning |
 | --- | --- |
-| `enable-span-split` | Enables Region discovery for the initial split decision. Disabled by default. |
+| `enabled` | Enables Region discovery for the initial split decision. Disabled by default. |
 | `region-threshold` | Split only when the original subscription covers strictly more Regions than this value. |
 | `region-count-per-span` | Target Region count for each internal span when its boundaries are selected. |
 

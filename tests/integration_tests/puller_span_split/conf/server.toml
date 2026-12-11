@@ -1,4 +1,4 @@
-[puller]
-enable-span-split = true
+[puller.span-split]
+enabled = true
 region-threshold = 2
 region-count-per-span = 2
