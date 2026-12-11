@@ -14,6 +14,7 @@
 package scheduler
 
 import (
+	"fmt"
 	"math/rand"
 	"testing"
 
@@ -37,7 +38,7 @@ func (r *testReplication) GetNodeID() node.ID          { return r.nodeID }
 func (r *testReplication) SetNodeID(nodeID node.ID)    { r.nodeID = nodeID }
 func (r *testReplication) ShouldRun() bool             { return true }
 
-func TestBalanceStopsWhenMoveIsRejected(t *testing.T) {
+func TestBalanceStopsAfterAllMovesAreRejected(t *testing.T) {
 	nodes := map[node.ID]*node.Info{
 		"node1": {ID: "node1"},
 		"node2": {ID: "node2"},
@@ -53,14 +54,35 @@ func TestBalanceStopsWhenMoveIsRejected(t *testing.T) {
 
 	// Simulates a quiescing operator controller that rejects every move.
 	calls := 0
-	moved := Balance(10, rand.New(rand.NewSource(1)), nodes, replicating,
-		func(*testReplication, node.ID) bool {
+	attempted := make(map[testReplicationID]bool)
+	moved := Balance(10, rand.New(rand.NewSource(1)), nodes, replicating, true,
+		func(r *testReplication, target node.ID) bool {
 			calls++
-			require.Equal(t, 1, calls, "rejected move was retried")
+			require.Equal(t, node.ID("node3"), target)
+			require.False(t, attempted[r.id], "rejected pair must not be retried without progress")
+			attempted[r.id] = true
 			return false
 		})
 	require.Equal(t, 0, moved)
-	require.Equal(t, 1, calls)
+	require.Equal(t, len(replicating), calls)
+}
+
+func TestBalanceStopsOnNonRetryableRejection(t *testing.T) {
+	for _, accepted := range []int{0, 2} {
+		nodes := map[node.ID]*node.Info{"source": {ID: "source"}, "target1": {ID: "target1"}, "target2": {ID: "target2"}}
+		var replicating []*testReplication
+		for i := range 18 {
+			replicating = append(replicating, &testReplication{id: testReplicationID(fmt.Sprint(i)), nodeID: "source"})
+		}
+		calls := 0
+		moved := Balance(10, rand.New(rand.NewSource(1)), nodes, replicating, false,
+			func(r *testReplication, target node.ID) bool {
+				calls++
+				return calls <= accepted
+			})
+		require.Equal(t, accepted, moved, "accepted moves are retained when the round aborts")
+		require.Equal(t, accepted+1, calls, "the first non-retryable rejection ends the round")
+	}
 }
 
 func TestBalanceMovesTasksToEmptyNode(t *testing.T) {
@@ -77,12 +99,139 @@ func TestBalanceMovesTasksToEmptyNode(t *testing.T) {
 		})
 	}
 
-	moved := Balance(10, rand.New(rand.NewSource(1)), nodes, replicating,
+	moved := Balance(10, rand.New(rand.NewSource(1)), nodes, replicating, true,
 		func(r *testReplication, target node.ID) bool {
 			require.Equal(t, node.ID("node3"), target)
 			return true
 		})
 	require.Equal(t, 2, moved)
+}
+
+func TestBalanceTriesOtherTargets(t *testing.T) {
+	nodes := map[node.ID]*node.Info{
+		"source": {ID: "source"}, "busy": {ID: "busy"}, "eligible": {ID: "eligible"},
+	}
+	var replicating []*testReplication
+	for i, id := range []node.ID{"source", "source", "source", "source", "source", "eligible"} {
+		replicating = append(replicating, &testReplication{id: testReplicationID(rune('a' + i)), nodeID: id})
+	}
+	rejected := 0
+	moved := Balance(10, rand.New(rand.NewSource(1)), nodes, replicating, true, func(r *testReplication, target node.ID) bool {
+		if target == "busy" {
+			rejected++
+			return false
+		}
+		require.Equal(t, node.ID("eligible"), target)
+		r.SetNodeID(target)
+		return true
+	})
+	require.Positive(t, rejected)
+	require.Equal(t, 1, moved, "a rejected empty node must not hide another underloaded node")
+}
+
+func TestBalanceTriesOtherTasksAndSources(t *testing.T) {
+	for _, eligible := range []testReplicationID{"c", "e"} {
+		t.Run(eligible.String(), func(t *testing.T) {
+			nodes := map[node.ID]*node.Info{
+				"source1": {ID: "source1"}, "source2": {ID: "source2"}, "target": {ID: "target"},
+			}
+			var replicating []*testReplication
+			for i, id := range []node.ID{"source1", "source1", "source1", "source1", "source2", "source2", "source2"} {
+				replicating = append(replicating, &testReplication{id: testReplicationID(rune('a' + i)), nodeID: id})
+			}
+			moved := Balance(10, rand.New(rand.NewSource(1)), nodes, replicating, true, func(r *testReplication, target node.ID) bool {
+				require.Equal(t, node.ID("target"), target)
+				return r.id == eligible
+			})
+			require.Equal(t, 1, moved)
+		})
+	}
+}
+
+func TestBalanceDoesNotRescanRejectedTasks(t *testing.T) {
+	for _, blockedSource := range []bool{true, false} {
+		t.Run(fmt.Sprintf("blockedSource=%t", blockedSource), func(t *testing.T) {
+			nodes := map[node.ID]*node.Info{
+				"source": {ID: "source"}, "target1": {ID: "target1"}, "target2": {ID: "target2"},
+			}
+			var replicating []*testReplication
+			movable := make(map[testReplicationID]bool)
+			for i := range 1000 {
+				id := testReplicationID(fmt.Sprintf("task-%d", i))
+				replicating = append(replicating, &testReplication{id: id, nodeID: "source"})
+				movable[id] = blockedSource || i%2 == 0
+			}
+			if blockedSource {
+				nodes["blocked"] = &node.Info{ID: "blocked"}
+				for i := range 1001 {
+					replicating = append(replicating, &testReplication{
+						id: testReplicationID(fmt.Sprintf("blocked-%d", i)), nodeID: "blocked",
+					})
+				}
+			}
+			type pair struct {
+				task   testReplicationID
+				target node.ID
+			}
+			rejected := make(map[pair]bool)
+			accepted := make(map[testReplicationID]bool)
+			calls := 0
+			moved := Balance(64, rand.New(rand.NewSource(1)), nodes, replicating, true,
+				func(r *testReplication, target node.ID) bool {
+					calls++
+					if !movable[r.id] {
+						p := pair{r.id, target}
+						require.False(t, rejected[p], "accepted moves must not restart rejected scans")
+						rejected[p] = true
+						return false
+					}
+					require.False(t, accepted[r.id], "each task can move only once per round")
+					accepted[r.id] = true
+					r.SetNodeID(target)
+					return true
+				})
+			require.Equal(t, 64, moved)
+			require.NotEmpty(t, rejected)
+			require.LessOrEqual(t, calls, len(replicating)*2, "each task tries at most two destinations")
+
+			// A rejection only defers a pair for this invocation. Fresh load or
+			// admission state can make the same pair eligible in the next round.
+			moved = Balance(1, rand.New(rand.NewSource(2)), nodes, replicating, true,
+				func(r *testReplication, target node.ID) bool {
+					return rejected[pair{r.id, target}]
+				})
+			require.Equal(t, 1, moved)
+		})
+	}
+}
+
+func BenchmarkBalanceRejectedCandidates(b *testing.B) {
+	nodes := map[node.ID]*node.Info{
+		"blocked": {ID: "blocked"}, "source": {ID: "source"},
+		"target1": {ID: "target1"}, "target2": {ID: "target2"},
+	}
+	var replicating []*testReplication
+	for _, source := range []node.ID{"blocked", "source"} {
+		for range 100_000 {
+			replicating = append(replicating, &testReplication{nodeID: source})
+		}
+	}
+	rejected := 0
+	b.ResetTimer()
+	for range b.N {
+		moved := Balance(1024, rand.New(rand.NewSource(1)), nodes, replicating, true,
+			func(r *testReplication, target node.ID) bool {
+				if r.GetNodeID() == "blocked" {
+					rejected++
+					return false
+				}
+				return true
+			})
+		if moved != 1024 {
+			b.Fatalf("moved %d tasks, want 1024", moved)
+		}
+	}
+	b.ReportMetric(float64(rejected)/float64(b.N), "rejections/op")
 }
 
 func TestCheckBalanceStatus(t *testing.T) {

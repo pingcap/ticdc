@@ -107,6 +107,28 @@ func TestServerConfigDecodeEnableKafkaFranzGo(t *testing.T) {
 	}
 }
 
+func TestServerConfigDecodeEnableTrafficScheduling(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		content string
+		enabled bool
+	}{
+		{name: "default"},
+		{name: "disabled", content: "[debug]\nenable-traffic-scheduling = false\n"},
+		{name: "enabled", content: "[debug]\nenable-traffic-scheduling = true\n", enabled: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := GetDefaultServerConfig()
+			metadata, err := toml.Decode(tc.content, cfg)
+			require.NoError(t, err)
+			require.Empty(t, metadata.Undecoded())
+			require.Equal(t, tc.enabled, cfg.Debug.EnableTrafficScheduling)
+			require.Equal(t, tc.enabled, cfg.Clone().Debug.EnableTrafficScheduling)
+		})
+	}
+}
+
 func TestServerConfigClone(t *testing.T) {
 	t.Parallel()
 	conf := GetDefaultServerConfig()

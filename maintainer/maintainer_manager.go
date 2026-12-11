@@ -20,12 +20,14 @@ import (
 
 	"github.com/pingcap/log"
 	"github.com/pingcap/ticdc/heartbeatpb"
+	"github.com/pingcap/ticdc/maintainer/replica"
 	"github.com/pingcap/ticdc/pkg/common"
 	appcontext "github.com/pingcap/ticdc/pkg/common/context"
 	"github.com/pingcap/ticdc/pkg/config"
 	"github.com/pingcap/ticdc/pkg/liveness"
 	"github.com/pingcap/ticdc/pkg/messaging"
 	"github.com/pingcap/ticdc/pkg/node"
+	"github.com/pingcap/ticdc/pkg/scheduler/resource"
 	"github.com/pingcap/ticdc/pkg/writelease"
 	"github.com/pingcap/ticdc/server/watcher"
 	"go.uber.org/zap"
@@ -53,7 +55,9 @@ type Manager struct {
 	// heartbeatCh coalesces prompt reports from low-latency maintainers.
 	heartbeatCh chan struct{}
 	// node holds node-scoped liveness and drain state that applies to the whole capture.
-	node *managerNodeState
+	node      *managerNodeState
+	nodeLoads *replica.NodeLoadTracker
+	nodeStats *resource.NodeStats
 	// maintainers holds changefeed-scoped state and lifecycle operations.
 	maintainers *managerMaintainerSet
 	writeGate   *writelease.Gate
@@ -100,6 +104,13 @@ func NewMaintainerManager(
 			return nil
 		},
 	}
+	m.nodeStats, _ = appcontext.TryGetService[*resource.NodeStats](appcontext.NodeResourceStats)
+	// A nil tracker retains count balancing while node reports remain available
+	// to captures that have enabled traffic scheduling.
+	if config.GetGlobalServerConfig().Debug.EnableTrafficScheduling {
+		m.nodeLoads = replica.NewNodeLoadTracker()
+	}
+	m.maintainers.nodeLoads = m.nodeLoads
 
 	mc.RegisterHandler(messaging.MaintainerManagerTopic, m.recvMessages)
 	mc.RegisterHandler(messaging.MaintainerTopic, m.recvMaintainerMessage)
@@ -308,10 +319,16 @@ func (m *Manager) onCoordinatorBootstrapRequest(msg *messaging.TargetMessage) {
 	if m.coordinatorID != msg.From || m.coordinatorVersion != req.Version {
 		m.writeGate.InvalidateP2P()
 		m.node.resetWriteLeaseRequests()
+		m.nodeLoads.Replace(nil, heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE)
 	}
 	m.writeGate.SetP2PRequired(
 		req.GetWriteLeaseProtocolVersion() == heartbeatpb.CurrentWriteLeaseProtocolVersion,
 	)
+	if req.GetWriteLeaseProtocolVersion() != heartbeatpb.CurrentWriteLeaseProtocolVersion {
+		// Older coordinators do not send node heartbeat responses. Retain count
+		// balancing instead of waiting indefinitely for a resource snapshot.
+		m.nodeLoads.Replace(nil, heartbeatpb.NodeLoadStatus_LOAD_UNSUPPORTED)
+	}
 	m.coordinatorID = msg.From
 	m.coordinatorVersion = req.Version
 	if m.maintainers != nil {
