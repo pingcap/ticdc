@@ -106,4 +106,6 @@ message DispatcherRequest {
     string txn_atomicity = 19;
     bool enable_ignore_update_only_columns = 20;
     bool low_latency_mode = 21;
+    // Zero means that the dispatcher has no target timestamp.
+    uint64 target_ts = 22;
 }

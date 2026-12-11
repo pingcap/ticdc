@@ -521,6 +521,7 @@ type mockEventStore struct {
 	spansMap                 sync.Map // key is *heartbeatpb.TableSpan
 	unregisterCount          atomic.Uint64
 	registerDispatcherHook   func() bool
+	getIteratorHook          func(eventstore.ScanRequest)
 }
 
 func newMockEventStore(resolvedTsUpdateInterval int) *mockEventStore {
@@ -611,6 +612,9 @@ func (m *mockEventStore) UnregisterDispatcher(changefeedID common.ChangeFeedID, 
 func (m *mockEventStore) GetIterator(
 	dispatcherID common.DispatcherID, request eventstore.ScanRequest,
 ) (eventstore.EventIterator, error) {
+	if m.getIteratorHook != nil {
+		m.getIteratorHook(request)
+	}
 	dataRange := request.Range
 	span, ok := m.dispatcherMap.Load(dispatcherID)
 	if !ok {
@@ -800,6 +804,7 @@ type mockDispatcherInfo struct {
 	topic             string
 	span              *heartbeatpb.TableSpan
 	startTs           uint64
+	targetTs          uint64
 	actionType        eventpb.ActionType
 	filterConfig      *eventpb.FilterConfig
 	bdrMode           bool
@@ -859,6 +864,10 @@ func (m *mockDispatcherInfo) GetTableSpan() *heartbeatpb.TableSpan {
 
 func (m *mockDispatcherInfo) GetStartTs() uint64 {
 	return m.startTs
+}
+
+func (m *mockDispatcherInfo) GetTargetTs() uint64 {
+	return m.targetTs
 }
 
 func (m *mockDispatcherInfo) GetActionType() eventpb.ActionType {
@@ -984,12 +993,12 @@ func TestEmitSyncPointEventNonPositiveIntervalDoesNotLoop(t *testing.T) {
 	stat.nextSyncPoint.Store(10)
 	stat.syncPointInterval = 0
 	require.False(t, broker.hasSyncPointEventsBeforeTs(1000, stat))
-	broker.emitSyncPointEventIfNeeded(1000, stat, node.ID("peer"))
+	broker.emitSyncPointEventIfNeeded(1000, stat, node.ID("peer"), false)
 	require.Empty(t, ch)
 
 	stat.syncPointInterval = -time.Second
 	require.False(t, broker.hasSyncPointEventsBeforeTs(1000, stat))
-	broker.emitSyncPointEventIfNeeded(1000, stat, node.ID("peer"))
+	broker.emitSyncPointEventIfNeeded(1000, stat, node.ID("peer"), false)
 	require.Empty(t, ch)
 }
 

@@ -46,6 +46,7 @@ type DispatcherInfo interface {
 	GetServerID() string
 	GetTableSpan() *heartbeatpb.TableSpan
 	GetStartTs() uint64
+	GetTargetTs() uint64
 	GetActionType() eventpb.ActionType
 	GetChangefeedID() common.ChangeFeedID
 	IsLowLatencyMode() bool

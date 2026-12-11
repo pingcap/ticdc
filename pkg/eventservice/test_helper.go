@@ -47,6 +47,8 @@ type mockSchemaStore struct {
 	registerTableError  error
 
 	onGetTableDDLEventState func()
+	onFetchTableTrigger     func()
+	tableTriggerFetchError  error
 }
 
 func NewMockSchemaStore() *mockSchemaStore {
@@ -175,6 +177,12 @@ func (m *mockSchemaStore) FetchTableDDLEvents(_ common.KeyspaceMeta, _ common.Di
 }
 
 func (m *mockSchemaStore) FetchTableTriggerDDLEvents(keyspaceMeta common.KeyspaceMeta, dispatcherID common.DispatcherID, tableFilter filter.Filter, txnOrderMatcher *ordering.TxnOrderMatcher, start uint64, limit int) ([]commonEvent.DDLEvent, uint64, error) {
+	if m.onFetchTableTrigger != nil {
+		m.onFetchTableTrigger()
+	}
+	if m.tableTriggerFetchError != nil {
+		return nil, 0, m.tableTriggerFetchError
+	}
 	if m.tableTriggerResolvedTs <= start {
 		return nil, m.tableTriggerResolvedTs, nil
 	}
