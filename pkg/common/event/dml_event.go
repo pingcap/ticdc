@@ -41,9 +41,12 @@ const (
 	// BatchDMLEventVersion1 is the version of the BatchDMLEvent struct.
 	BatchDMLEventVersion1 = 1
 	// dmlChecksumSize includes current(4), previous(4), version(8), and flags(1).
-	dmlChecksumSize      = 4 + 4 + 8 + 1
-	dmlChecksumPresent   = 1 << 0
+	dmlChecksumSize    = 4 + 4 + 8 + 1
+	dmlChecksumPresent = 1 << 0
+	// dmlChecksumCorrupted is set when row checksum verification fails.
 	dmlChecksumCorrupted = 1 << 1
+	// maxPooledRowsChunkBytes caps pooled DMLEvent row chunk size so burst merges do not inflate pooled slices.
+	maxPooledRowsChunkBytes int64 = 64 << 10
 )
 
 var _ Event = &BatchDMLEvent{}
@@ -404,7 +407,8 @@ type DMLEvent struct {
 	// Length is the number of rows in the transaction.
 	// Note: it is the logic length of the transaction, not the number of physical rows in the Rows chunk.
 	// For an update event, it has two physical rows in the Rows chunk.
-	Length int32 `json:"length"`
+	Length      int32 `json:"length"`
+	rowsPoolCap int32 `json:"-"`
 	// ApproximateSize is the approximate size of all rows in the transaction.
 	// it's based on the raw entry size, use for the sink throughput calculation.
 	ApproximateSize int64 `json:"approximate_size"`
@@ -763,13 +767,38 @@ func (t *DMLEvent) AddPostFlushFunc(f func()) {
 	t.PostTxnFlushed = append(t.PostTxnFlushed, f)
 }
 
+// NewPooledRowsChunk allocates a pooled chunk sized to capacity rows for DMLEvent.
+func NewPooledRowsChunk(fields []*types.FieldType, capacity int) *chunk.Chunk {
+	return chunk.NewChunkFromPoolWithCapacity(fields, capacity)
+}
+
+// ReleasePooledRowsChunk returns chk to the chunk pool when it has not grown beyond
+// capacity rows or maxPooledRowsChunkBytes.
+func ReleasePooledRowsChunk(chk *chunk.Chunk, fields []*types.FieldType, capacity int) {
+	if chk != nil && chk.NumRows() <= capacity && chk.MemoryUsage() <= maxPooledRowsChunkBytes {
+		chk.Destroy(capacity, fields)
+	}
+}
+
+// SetPooledRowsCap records the pooled capacity used by ReleaseRows without allocating a closure.
+func (t *DMLEvent) SetPooledRowsCap(capacity int) {
+	t.rowsPoolCap = int32(capacity)
+}
+
 // SetRowsReleaseFunc registers a one-shot cleanup callback for decoder-allocated Rows chunks.
 func (t *DMLEvent) SetRowsReleaseFunc(f func()) {
 	t.releaseRows = f
 }
 
-// ReleaseRows runs the registered Rows cleanup callback at most once.
+// ReleaseRows returns pooled Rows chunks and runs any registered cleanup callback at most once.
 func (t *DMLEvent) ReleaseRows() {
+	if t.rowsPoolCap > 0 {
+		capRows := int(t.rowsPoolCap)
+		t.rowsPoolCap = 0
+		if t.Rows != nil && t.TableInfo != nil {
+			ReleasePooledRowsChunk(t.Rows, t.TableInfo.GetFieldSlice(), capRows)
+		}
+	}
 	if t.releaseRows == nil {
 		return
 	}

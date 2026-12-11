@@ -50,12 +50,8 @@ func mergeDMLEvent(dst, src *event.DMLEvent) {
 	dst.Checksum = appendOptionalDMLValues(dst.Checksum, src.Checksum, int(dst.Length), int(src.Length))
 	dst.Length += src.Length
 	dst.ApproximateSize += src.ApproximateSize
-	if len(src.PostTxnEnqueued) != 0 {
-		dst.PostTxnEnqueued = append(dst.PostTxnEnqueued, src.PostTxnEnqueued...)
-	}
-	if len(src.PostTxnFlushed) != 0 {
-		dst.PostTxnFlushed = append(dst.PostTxnFlushed, src.PostTxnFlushed...)
-	}
+	dst.PostTxnEnqueued = append(dst.PostTxnEnqueued, src.PostTxnEnqueued...)
+	dst.PostTxnFlushed = append(dst.PostTxnFlushed, src.PostTxnFlushed...)
 }
 
 func appendOptionalDMLValues[T any](dst, src []T, dstCount, srcCount int) []T {

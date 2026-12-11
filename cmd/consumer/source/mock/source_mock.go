@@ -13,6 +13,43 @@ import (
 	event "github.com/pingcap/ticdc/pkg/common/event"
 )
 
+// MockAcker is a mock of Acker interface.
+type MockAcker struct {
+	ctrl     *gomock.Controller
+	recorder *MockAckerMockRecorder
+}
+
+// MockAckerMockRecorder is the mock recorder for MockAcker.
+type MockAckerMockRecorder struct {
+	mock *MockAcker
+}
+
+// NewMockAcker creates a new mock instance.
+func NewMockAcker(ctrl *gomock.Controller) *MockAcker {
+	mock := &MockAcker{ctrl: ctrl}
+	mock.recorder = &MockAckerMockRecorder{mock}
+	return mock
+}
+
+// EXPECT returns an object that allows the caller to indicate expected use.
+func (m *MockAcker) EXPECT() *MockAckerMockRecorder {
+	return m.recorder
+}
+
+// Ack mocks base method.
+func (m *MockAcker) Ack(ctx context.Context, pos source.AckPosition) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "Ack", ctx, pos)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// Ack indicates an expected call of Ack.
+func (mr *MockAckerMockRecorder) Ack(ctx, pos interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Ack", reflect.TypeOf((*MockAcker)(nil).Ack), ctx, pos)
+}
+
 // MockReader is a mock of Reader interface.
 type MockReader struct {
 	ctrl     *gomock.Controller

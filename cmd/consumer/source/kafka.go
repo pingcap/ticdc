@@ -18,10 +18,12 @@ import (
 	"cmp"
 	"context"
 	"crypto/tls"
+	"maps"
 	"math"
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pingcap/log"
@@ -38,16 +40,26 @@ import (
 	"go.uber.org/zap"
 )
 
-var _ Pauser = (*kafkaReader)(nil)
+var (
+	_ Pauser = (*kafkaReader)(nil)
+	_ Acker  = (*kafkaReader)(nil)
+)
+
+type kafkaRouteEntry struct {
+	fixedPartition int32
+	isTable        bool
+	gen            partition.Generator
+}
 
 // kafkaReader consumes records from a Kafka topic and verifies partition routing.
 type kafkaReader struct {
-	protocol        config.Protocol
-	router          *eventrouter.EventRouter
-	client          *kgo.Client
-	topic           string
-	partitions      int32
-	tablePartitions sync.Map
+	protocol   config.Protocol
+	router     *eventrouter.EventRouter
+	client     *kgo.Client
+	topic      string
+	partitions int32
+	routeMu    sync.Mutex
+	routeCache atomic.Pointer[map[event.SchemaTableName]kafkaRouteEntry]
 }
 
 func newKafkaReader(ctx context.Context, opts Options) *kafkaReader {
@@ -98,13 +110,16 @@ func newKafkaReader(ctx context.Context, opts Options) *kafkaReader {
 
 	partitions := int32(len(topicMetadata.Partitions))
 	log.Info("kafka consumer initialized", zap.String("topic", topic), zap.Int32("partitions", partitions))
-	return &kafkaReader{
+	r := &kafkaReader{
 		protocol:   codecConfig.Protocol,
 		router:     router,
 		client:     client,
 		topic:      topic,
 		partitions: partitions,
 	}
+	emptyRoutes := make(map[event.SchemaTableName]kafkaRouteEntry)
+	r.routeCache.Store(&emptyRoutes)
+	return r
 }
 
 func (c *kafkaReader) Partitions() int32 {
@@ -119,6 +134,19 @@ func (c *kafkaReader) Resume(ids []int32) {
 	c.client.ResumeFetchPartitions(map[string][]int32{c.topic: ids})
 }
 
+func (c *kafkaReader) Ack(ctx context.Context, pos AckPosition) error {
+	position := kgo.Record{
+		Topic:       c.topic,
+		Partition:   pos.Partition,
+		Offset:      pos.Offset,
+		LeaderEpoch: pos.LeaderEpoch,
+	}
+	if err := c.client.CommitRecords(ctx, &position); err != nil {
+		return errors.WrapError(errors.ErrInternalCheckFailed, err, "commit Kafka offsets")
+	}
+	return nil
+}
+
 func (c *kafkaReader) Read(ctx context.Context) ([]*Payload, error) {
 	fetches := c.client.PollRecords(ctx, readBatchRows)
 	if err := fetches.Err(); err != nil {
@@ -126,31 +154,27 @@ func (c *kafkaReader) Read(ctx context.Context) ([]*Payload, error) {
 		return nil, err
 	}
 
-	batch := make([]*Payload, 0, fetches.NumRecords())
+	n := fetches.NumRecords()
+	elems := make([]Payload, n)
+	batch := make([]*Payload, 0, n)
+	i := 0
 	for iterator := fetches.RecordIter(); !iterator.Done(); {
 		record := iterator.Next()
-		// Capture only the scalar offset coordinates so neither the fetch buffer nor
-		// the full kgo.Record escapes into the acknowledgement closure.
-		partition, offset, leaderEpoch := record.Partition, record.Offset, record.LeaderEpoch
-
-		batch = append(batch, &Payload{
-			Partition: partition,
-			Key:       record.Key,
-			Value:     record.Value,
-			Offset:    offset,
-			Ack: func(ctx context.Context) error {
-				position := kgo.Record{
-					Topic:       c.topic,
-					Partition:   partition,
-					Offset:      offset,
-					LeaderEpoch: leaderEpoch,
-				}
-				if err := c.client.CommitRecords(ctx, &position); err != nil {
-					return errors.WrapError(errors.ErrInternalCheckFailed, err, "commit Kafka offsets")
-				}
-				return nil
+		p := &elems[i]
+		i++
+		*p = Payload{
+			Partition:   record.Partition,
+			Key:         record.Key,
+			Value:       record.Value,
+			Offset:      record.Offset,
+			Confirmable: true,
+			AckPos: AckPosition{
+				Partition:   record.Partition,
+				Offset:      record.Offset,
+				LeaderEpoch: record.LeaderEpoch,
 			},
-		})
+		}
+		batch = append(batch, p)
 	}
 
 	return batch, nil
@@ -187,37 +211,57 @@ func kafkaTLSConfig(upstreamURI *url.URL, tlsOpts TLSOptions) *tls.Config {
 	return tlsConfig
 }
 
+func (c *kafkaReader) routeForTable(key event.SchemaTableName, info *common.TableInfo, part int32, offset int64, commitTs uint64) kafkaRouteEntry {
+	routes := *c.routeCache.Load()
+	if entry, found := routes[key]; found {
+		return entry
+	}
+
+	c.routeMu.Lock()
+	defer c.routeMu.Unlock()
+
+	routes = *c.routeCache.Load()
+	if entry, found := routes[key]; found {
+		return entry
+	}
+
+	generator := c.router.GetPartitionGenerator(key.SchemaName, key.TableName)
+	var entry kafkaRouteEntry
+	if tableGen, ok := generator.(*partition.TablePartitionGenerator); ok {
+		expected, _, err := tableGen.GeneratePartitionIndexAndKey(nil, c.partitions, info, commitTs)
+		if err != nil {
+			log.Panic("kafka DML partition calculation failed",
+				zap.String("topic", c.topic), zap.Int32("partition", part), zap.Int64("offset", offset),
+				zap.String("schema", key.SchemaName), zap.String("table", key.TableName), zap.Error(err))
+		}
+		entry = kafkaRouteEntry{isTable: true, fixedPartition: expected}
+	} else {
+		entry = kafkaRouteEntry{gen: generator}
+	}
+
+	next := maps.Clone(routes)
+	next[key] = entry
+	c.routeCache.Store(&next)
+	return entry
+}
+
 func (c *kafkaReader) CheckDML(dml *event.DMLEvent, part int32, offset int64) {
 	key := event.SchemaTableName{
 		SchemaName: dml.TableInfo.GetSchemaName(),
 		TableName:  dml.TableInfo.GetTableName(),
 	}
-	partitionCount := c.partitions
-	if cached, found := c.tablePartitions.Load(key); found {
-		expected := cached.(int32)
-		if expected != part {
-			log.Panic("kafka DML was dispatched to the wrong partition", zap.String("topic", c.topic), zap.Int32("partition", part), zap.Int32("expectedPartition", expected), zap.Int32("partitionCount", partitionCount), zap.Int64("offset", offset), zap.String("schema", key.SchemaName), zap.String("table", key.TableName), zap.Uint64("commitTs", dml.CommitTs))
-		}
-		return
-	}
-
-	generator := c.router.GetPartitionGenerator(key.SchemaName, key.TableName)
-	if tableGen, ok := generator.(*partition.TablePartitionGenerator); ok {
-		expected, _, err := tableGen.GeneratePartitionIndexAndKey(nil, partitionCount, dml.TableInfo, dml.CommitTs)
-		if err != nil {
-			log.Panic("kafka DML partition calculation failed", zap.String("topic", c.topic), zap.Int32("partition", part), zap.Int64("offset", offset), zap.String("schema", key.SchemaName), zap.String("table", key.TableName), zap.Error(err))
-		}
-		c.tablePartitions.Store(key, expected)
-		if expected != part {
-			log.Panic("kafka DML was dispatched to the wrong partition", zap.String("topic", c.topic), zap.Int32("partition", part), zap.Int32("expectedPartition", expected), zap.Int32("partitionCount", partitionCount), zap.Int64("offset", offset), zap.String("schema", key.SchemaName), zap.String("table", key.TableName), zap.Uint64("commitTs", dml.CommitTs))
+	entry := c.routeForTable(key, dml.TableInfo, part, offset, dml.CommitTs)
+	if entry.isTable {
+		if entry.fixedPartition != part {
+			log.Panic("kafka DML was dispatched to the wrong partition",
+				zap.String("topic", c.topic), zap.Int32("partition", part), zap.Int32("expectedPartition", entry.fixedPartition),
+				zap.Int32("partitionCount", c.partitions), zap.Int64("offset", offset),
+				zap.String("schema", key.SchemaName), zap.String("table", key.TableName), zap.Uint64("commitTs", dml.CommitTs))
 		}
 		return
 	}
 
 	skipKeyOnlyDelete := c.protocol == config.ProtocolAvro && (len(dml.RowTypes) == 2 && dml.RowTypes[0] == common.RowTypeDelete && dml.RowTypes[1] == common.RowTypeInsert)
-
-	dml.Rewind()
-	defer dml.Rewind()
 
 	for row, ok := dml.GetNextRow(); ok; row, ok = dml.GetNextRow() {
 		// Avro UPDATE without a before image produces a keyed delete and a
@@ -226,13 +270,18 @@ func (c *kafkaReader) CheckDML(dml *event.DMLEvent, part int32, offset int64) {
 			continue
 		}
 
-		expected, _, err := generator.GeneratePartitionIndexAndKey(&row, partitionCount, dml.TableInfo, dml.CommitTs)
+		expected, _, err := entry.gen.GeneratePartitionIndexAndKey(&row, c.partitions, dml.TableInfo, dml.CommitTs)
 		if err != nil {
-			log.Panic("kafka DML partition calculation failed", zap.String("topic", c.topic), zap.Int32("partition", part), zap.Int64("offset", offset), zap.String("schema", dml.TableInfo.GetSchemaName()), zap.String("table", dml.TableInfo.GetTableName()), zap.Error(err))
+			log.Panic("kafka DML partition calculation failed",
+				zap.String("topic", c.topic), zap.Int32("partition", part), zap.Int64("offset", offset),
+				zap.String("schema", key.SchemaName), zap.String("table", key.TableName), zap.Error(err))
 		}
-
 		if expected != part {
-			log.Panic("kafka DML was dispatched to the wrong partition", zap.String("topic", c.topic), zap.Int32("partition", part), zap.Int32("expectedPartition", expected), zap.Int32("partitionCount", partitionCount), zap.Int64("offset", offset), zap.String("schema", dml.TableInfo.GetSchemaName()), zap.String("table", dml.TableInfo.GetTableName()), zap.Uint64("commitTs", dml.CommitTs))
+			log.Panic("kafka DML was dispatched to the wrong partition",
+				zap.String("topic", c.topic), zap.Int32("partition", part), zap.Int32("expectedPartition", expected),
+				zap.Int32("partitionCount", c.partitions), zap.Int64("offset", offset),
+				zap.String("schema", key.SchemaName), zap.String("table", key.TableName), zap.Uint64("commitTs", dml.CommitTs))
 		}
 	}
+	dml.Rewind()
 }

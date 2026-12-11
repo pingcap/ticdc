@@ -332,8 +332,8 @@ func csvMsg2RowChangedEvent(csvConfig *common.Config, csvMsg *csvMessage, tableI
 	if deleteData != nil {
 		rowCap = 2
 	}
-	chk, release := common.NewRowsChunk(tableInfo.GetFieldSlice(), rowCap)
-	e.SetRowsReleaseFunc(release)
+	chk := commonEvent.NewPooledRowsChunk(tableInfo.GetFieldSlice(), rowCap)
+	e.SetPooledRowsCap(rowCap)
 	if deleteData != nil {
 		// Handle-key changes are split upstream. Keep the keyed delete and
 		// after-image insert in one event, as for Avro updates without before values.

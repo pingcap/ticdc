@@ -15,24 +15,7 @@ package common
 
 import (
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
-	"github.com/pingcap/tidb/pkg/types"
-	"github.com/pingcap/tidb/pkg/util/chunk"
 )
-
-const maxPooledRowsChunkBytes int64 = 64 << 10
-
-// NewRowsChunk allocates a pooled chunk sized to capacity rows and returns its
-// matching destroy callback for DMLEvent.SetRowsReleaseFunc.
-// Oversized or grown chunks are not returned to the small-capacity pool so
-// burst merges do not inflate pooled column slices across steady-state decodes.
-func NewRowsChunk(fields []*types.FieldType, capacity int) (*chunk.Chunk, func()) {
-	chk := chunk.NewChunkFromPoolWithCapacity(fields, capacity)
-	return chk, func() {
-		if chk.NumRows() <= capacity && chk.MemoryUsage() <= maxPooledRowsChunkBytes {
-			chk.Destroy(capacity, fields)
-		}
-	}
-}
 
 // Decoder is an abstraction for events decoder.
 type Decoder interface {

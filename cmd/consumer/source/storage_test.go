@@ -36,18 +36,25 @@ func writeStorageFixtureFile(t *testing.T, root, relPath string, data []byte) {
 	require.NoError(t, os.WriteFile(full, data, 0o644))
 }
 
-func TestStorageReaderRequireWatermarkGate(t *testing.T) {
+func TestStorageReaderMultiDispatcher(t *testing.T) {
 	cases := []struct {
 		name      string
 		indexKeys []cloudstorage.FileIndexKey
-		wantGates []bool
+		wantMulti []bool
 	}{
 		{
 			name: "single dispatcher",
 			indexKeys: []cloudstorage.FileIndexKey{
 				{EnableTableAcrossNodes: false},
 			},
-			wantGates: []bool{false},
+			wantMulti: []bool{false},
+		},
+		{
+			name: "single dispatcher with enable-table-across-nodes",
+			indexKeys: []cloudstorage.FileIndexKey{
+				{DispatcherID: "d1", EnableTableAcrossNodes: true},
+			},
+			wantMulti: []bool{false},
 		},
 		{
 			name: "multiple dispatchers",
@@ -55,7 +62,7 @@ func TestStorageReaderRequireWatermarkGate(t *testing.T) {
 				{DispatcherID: "d1", EnableTableAcrossNodes: true},
 				{DispatcherID: "d2", EnableTableAcrossNodes: true},
 			},
-			wantGates: []bool{true, true},
+			wantMulti: []bool{true, true},
 		},
 	}
 
@@ -97,10 +104,8 @@ func TestStorageReaderRequireWatermarkGate(t *testing.T) {
 			}
 
 			replicaCfg := config.GetDefaultReplicaConfig()
-			dateSep := config.DateSeparatorNone
-			fileIdxWidth := 6
-			replicaCfg.Sink.DateSeparator = &dateSep
-			replicaCfg.Sink.FileIndexWidth = &fileIdxWidth
+			replicaCfg.Sink.DateSeparator = new(config.DateSeparatorNone)
+			replicaCfg.Sink.FileIndexWidth = new(6)
 
 			uri, err := url.Parse("file://" + dir)
 			require.NoError(t, err)
@@ -112,22 +117,22 @@ func TestStorageReaderRequireWatermarkGate(t *testing.T) {
 			defer reader.Close()
 
 			require.NoError(t, reader.scanInputs(t.Context()))
-			var rangeGates []bool
+			var rangeMulti []bool
 			for _, r := range reader.ranges {
 				if !r.key.IsSchemaFileDMLPathKey() {
-					rangeGates = append(rangeGates, r.requireWatermarkGate)
+					rangeMulti = append(rangeMulti, r.multiDispatcher)
 				}
 			}
-			require.Equal(t, tc.wantGates, rangeGates)
+			require.Equal(t, tc.wantMulti, rangeMulti)
 
-			var gotGates []bool
+			var gotMulti []bool
 			for {
 				payloads, err := reader.Read(t.Context())
 				require.NoError(t, err)
 				var reachedEnd bool
 				for _, p := range payloads {
 					if p.File != nil && len(p.Value) > 0 {
-						gotGates = append(gotGates, p.File.RequireWatermarkGate)
+						gotMulti = append(gotMulti, p.File.MultiDispatcher)
 					}
 					if p.Watermark >= 200 {
 						reachedEnd = true
@@ -137,7 +142,7 @@ func TestStorageReaderRequireWatermarkGate(t *testing.T) {
 					break
 				}
 			}
-			require.Equal(t, tc.wantGates, gotGates)
+			require.Equal(t, tc.wantMulti, gotMulti)
 		})
 	}
 }

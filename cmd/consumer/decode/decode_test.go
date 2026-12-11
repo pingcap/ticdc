@@ -61,7 +61,7 @@ func TestDecodeGroupPreservesOrder(t *testing.T) {
 		UpstreamURI:   upstreamURI,
 	})
 	require.Len(t, group.decoders, decodeConcurrency)
-	require.Len(t, group.queues, decodeConcurrency)
+	require.Equal(t, decoderQueueSize, cap(group.input))
 
 	runCtx, cancel := context.WithCancel(t.Context())
 	runDone := make(chan error, 1)

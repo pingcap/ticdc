@@ -18,37 +18,69 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/pingcap/ticdc/pkg/common"
+	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
+	timodel "github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/stretchr/testify/require"
 )
 
-func TestNewRowsChunkSkipsPoolingOversizedChunks(t *testing.T) {
-	fields := []*types.FieldType{types.NewFieldType(mysql.TypeVarchar)}
+func TestNewPooledRowsChunkSkipsPoolingOversizedChunks(t *testing.T) {
+	col := &timodel.ColumnInfo{
+		ID:        1,
+		Name:      ast.NewCIStr("c"),
+		State:     timodel.StatePublic,
+		FieldType: *types.NewFieldType(mysql.TypeVarchar),
+	}
+	tableInfo := common.NewTableInfo4Decoder("test", &timodel.TableInfo{
+		ID:      1,
+		Name:    ast.NewCIStr("t"),
+		Columns: []*timodel.ColumnInfo{col},
+	})
+	fields := tableInfo.GetFieldSlice()
+	const maxPooledBytes int64 = 64 << 10
 
-	grown, releaseGrown := NewRowsChunk(fields, 1)
-	grown.AppendString(0, "row-1")
-	grown.AppendString(0, "row-2")
-	require.Greater(t, grown.NumRows(), 1)
-	releaseGrown()
-	require.Equal(t, len(fields), grown.NumCols())
+	grown := &commonEvent.DMLEvent{
+		TableInfo: tableInfo,
+		Rows:      commonEvent.NewPooledRowsChunk(fields, 1),
+	}
+	grown.SetPooledRowsCap(1)
+	grown.Rows.AppendString(0, "row-1")
+	grown.Rows.AppendString(0, "row-2")
+	require.Greater(t, grown.Rows.NumRows(), 1)
+	grown.ReleaseRows()
+	require.Equal(t, len(fields), grown.Rows.NumCols())
 
-	wide, releaseWide := NewRowsChunk(fields, 1)
-	wide.AppendString(0, strings.Repeat("x", int(maxPooledRowsChunkBytes)+1024))
-	require.Greater(t, wide.MemoryUsage(), maxPooledRowsChunkBytes)
-	releaseWide()
-	require.Equal(t, len(fields), wide.NumCols())
+	wide := &commonEvent.DMLEvent{
+		TableInfo: tableInfo,
+		Rows:      commonEvent.NewPooledRowsChunk(fields, 1),
+	}
+	wide.SetPooledRowsCap(1)
+	wide.Rows.AppendString(0, strings.Repeat("x", int(maxPooledBytes)+1024))
+	require.Greater(t, wide.Rows.MemoryUsage(), maxPooledBytes)
+	wide.ReleaseRows()
+	require.Equal(t, len(fields), wide.Rows.NumCols())
 
-	normal, releaseNormal := NewRowsChunk(fields, 1)
-	normal.AppendString(0, "ok")
-	require.LessOrEqual(t, normal.MemoryUsage(), maxPooledRowsChunkBytes)
-	releaseNormal()
-	require.Zero(t, normal.NumCols())
+	normal := &commonEvent.DMLEvent{
+		TableInfo: tableInfo,
+		Rows:      commonEvent.NewPooledRowsChunk(fields, 1),
+	}
+	normal.SetPooledRowsCap(1)
+	normal.Rows.AppendString(0, "ok")
+	require.LessOrEqual(t, normal.Rows.MemoryUsage(), maxPooledBytes)
+	normal.ReleaseRows()
+	require.Zero(t, normal.Rows.NumCols())
 
 	for range 32 {
-		chk, release := NewRowsChunk(fields, 1)
-		require.Zero(t, chk.NumRows())
-		require.LessOrEqual(t, chk.MemoryUsage(), maxPooledRowsChunkBytes)
-		release()
+		ev := &commonEvent.DMLEvent{
+			TableInfo: tableInfo,
+			Rows:      commonEvent.NewPooledRowsChunk(fields, 1),
+		}
+		ev.SetPooledRowsCap(1)
+		require.Zero(t, ev.Rows.NumRows())
+		require.LessOrEqual(t, ev.Rows.MemoryUsage(), maxPooledBytes)
+		ev.ReleaseRows()
 	}
 }

@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"slices"
 	"testing"
 
 	"github.com/DATA-DOG/go-sqlmock"
@@ -36,6 +37,14 @@ import (
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/stretchr/testify/require"
 )
+
+func packOpenSingleMessage(rawKey, rawVal []byte) ([]byte, []byte) {
+	var ver, kb, vb [8]byte
+	binary.BigEndian.PutUint64(ver[:], batchVersion1)
+	binary.BigEndian.PutUint64(kb[:], uint64(len(rawKey)))
+	binary.BigEndian.PutUint64(vb[:], uint64(len(rawVal)))
+	return slices.Concat(ver[:], kb[:], rawKey), slices.Concat(vb[:], rawVal)
+}
 
 func TestDecoderReusesTableInfo(t *testing.T) {
 	d := &decoder{config: common.NewConfig(config.ProtocolOpen), cache: common.NewTableInfoProvider()}
@@ -276,12 +285,7 @@ func TestOpenFastDecodeMatchesSlowPath(t *testing.T) {
 	encRows := func(row *commonEvent.RowEvent) ([]byte, []byte) {
 		k, v, _, err := encodeRowChangedEvent(row, flags, cfg, false, "")
 		require.NoError(t, err)
-		var vb, kb [8]byte
-		binary.BigEndian.PutUint64(kb[:], uint64(len(k)))
-		binary.BigEndian.PutUint64(vb[:], uint64(len(v)))
-		var ver [8]byte
-		binary.BigEndian.PutUint64(ver[:], batchVersion1)
-		return append(append(ver[:], kb[:]...), k...), append(vb[:], v...)
+		return packOpenSingleMessage(k, v)
 	}
 
 	const largeUint64 = (uint64(1) << 63) + 123456789
@@ -380,21 +384,13 @@ func TestOpenFastDecodeOutOfOrderAndWhitespaceColumns(t *testing.T) {
 	cfg := common.NewConfig(config.ProtocolOpen)
 	cfg.OpenOutputOldValue = true
 
-	packSingle := func(rawKey, rawVal []byte) ([]byte, []byte) {
-		var ver, kb, vb [8]byte
-		binary.BigEndian.PutUint64(ver[:], batchVersion1)
-		binary.BigEndian.PutUint64(kb[:], uint64(len(rawKey)))
-		binary.BigEndian.PutUint64(vb[:], uint64(len(rawVal)))
-		return append(append(ver[:], kb[:]...), rawKey...), append(vb[:], rawVal...)
-	}
-
 	decFast := &decoder{config: cfg, cache: common.NewTableInfoProvider()}
 	decSlow := &decoder{config: cfg, cache: common.NewTableInfoProvider()}
 
 	// Seed table cache on row 0 via standard key/value.
 	seedKey := []byte(`{"ts":100,"scm":"test","tbl":"ooo_ws","t":1}`)
 	seedVal := []byte(`{"u":{"id":{"t":3,"h":true,"f":11,"v":1},"u":{"t":254,"v":"seed"},"n":{"t":3,"v":10}}}`)
-	k0, v0 := packSingle(seedKey, seedVal)
+	k0, v0 := packOpenSingleMessage(seedKey, seedVal)
 	decFast.AddKeyValue(k0, v0)
 	_, ok := decFast.HasNext()
 	require.True(t, ok)
@@ -444,7 +440,7 @@ func TestOpenFastDecodeOutOfOrderAndWhitespaceColumns(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			kBytes, vBytes := packSingle(tc.rawKey, tc.rawVal)
+			kBytes, vBytes := packOpenSingleMessage(tc.rawKey, tc.rawVal)
 			decFast.AddKeyValue(kBytes, vBytes)
 			tp, ok := decFast.HasNext()
 			require.True(t, ok)
@@ -565,15 +561,7 @@ func TestOpenLayoutMismatchAcrossUnrecordedDDL(t *testing.T) {
 	cfg := common.NewConfig(config.ProtocolOpen)
 	dec := &decoder{config: cfg, cache: common.NewTableInfoProvider()}
 
-	packSingle := func(rawKey, rawVal []byte) ([]byte, []byte) {
-		var ver, kb, vb [8]byte
-		binary.BigEndian.PutUint64(ver[:], batchVersion1)
-		binary.BigEndian.PutUint64(kb[:], uint64(len(rawKey)))
-		binary.BigEndian.PutUint64(vb[:], uint64(len(rawVal)))
-		return append(append(ver[:], kb[:]...), rawKey...), append(vb[:], rawVal...)
-	}
-
-	k0, v0 := packSingle(
+	k0, v0 := packOpenSingleMessage(
 		[]byte(`{"ts":100,"scm":"test","tbl":"t","t":1}`),
 		[]byte(`{"u":{"id":{"t":3,"h":true,"f":11,"v":1},"a":{"t":3,"f":64,"v":10}}}`),
 	)
@@ -585,7 +573,7 @@ func TestOpenLayoutMismatchAcrossUnrecordedDDL(t *testing.T) {
 	base.PostFlush()
 
 	// Post-DDL rows arriving concurrently before RecordDDL must rebuild without overwriting ts=150.
-	kAdd, vAdd := packSingle(
+	kAdd, vAdd := packOpenSingleMessage(
 		[]byte(`{"ts":180,"scm":"test","tbl":"t","t":1}`),
 		[]byte(`{"u":{"id":{"t":3,"h":true,"f":11,"v":2},"a":{"t":3,"f":64,"v":20},"c":{"t":15,"f":64,"v":"x"}}}`),
 	)
@@ -600,7 +588,7 @@ func TestOpenLayoutMismatchAcrossUnrecordedDDL(t *testing.T) {
 	require.Same(t, base.TableInfo, lagging)
 
 	// DROP COLUMN (narrower than cached layout) must also fall back from fast path and rebuild.
-	kDrop, vDrop := packSingle(
+	kDrop, vDrop := packOpenSingleMessage(
 		[]byte(`{"ts":190,"scm":"test","tbl":"t","t":1}`),
 		[]byte(`{"u":{"id":{"t":3,"h":true,"f":11,"v":3}}}`),
 	)
@@ -612,7 +600,7 @@ func TestOpenLayoutMismatchAcrossUnrecordedDDL(t *testing.T) {
 	dropEv.PostFlush()
 
 	// MODIFY COLUMN (same column name/count, different type/flag) must also fall back and rebuild.
-	kMod, vMod := packSingle(
+	kMod, vMod := packOpenSingleMessage(
 		[]byte(`{"ts":200,"scm":"test","tbl":"t","t":1}`),
 		[]byte(`{"u":{"id":{"t":8,"h":true,"f":139,"v":4}}}`),
 	)

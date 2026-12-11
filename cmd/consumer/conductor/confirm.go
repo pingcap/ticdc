@@ -29,19 +29,21 @@ import (
 type sourcePosition struct {
 	// through is the highest CommitTs covered up to this position.
 	through uint64
-	// ack holds the transport-specific confirmation callback (Kafka offset, Pulsar ID).
-	ack func(context.Context) error
+	// pos holds the transport-specific confirmation coordinates (Kafka offset, Pulsar ID).
+	pos source.AckPosition
 }
 
 type readyAck struct {
 	partition int32
 	count     int
-	ack       func(context.Context) error
+	pos       source.AckPosition
 }
 
 // confirmTracker coordinates confirmable per-partition input positions across
 // Conductor's run goroutine and the background acknowledgement goroutine.
 type confirmTracker struct {
+	// acker commits transport offsets/messages when checkpoints advance.
+	acker source.Acker
 	// mu guards positions and checkpoint shared with the confirm goroutine.
 	mu sync.Mutex
 	// positions queues confirmable source positions per partition in commit order.
@@ -52,8 +54,9 @@ type confirmTracker struct {
 	confirmable chan struct{}
 }
 
-func newConfirmTracker() confirmTracker {
+func newConfirmTracker(acker source.Acker) confirmTracker {
 	return confirmTracker{
+		acker:       acker,
 		positions:   make(map[int32][]sourcePosition),
 		confirmable: make(chan struct{}, 1),
 	}
@@ -61,24 +64,24 @@ func newConfirmTracker() confirmTracker {
 
 // record registers a confirmable source position once its decoded events have
 // been accepted and flushed.
-func (t *confirmTracker) record(marker uint64, payload *source.Payload) {
-	if payload.Ack == nil {
+func (t *confirmTracker) record(marker uint64, partition int32, confirmable bool, pos source.AckPosition) {
+	if t.acker == nil || !confirmable {
 		return
 	}
 
 	t.mu.Lock()
-	pending := t.positions[payload.Partition]
+	pending := t.positions[partition]
 	through := marker
 	if n := len(pending); n != 0 {
 		if through <= pending[n-1].through && (t.checkpoint == 0 || pending[n-1].through > t.checkpoint) {
-			pending[n-1].ack = payload.Ack
+			pending[n-1].pos = pos
 			t.mu.Unlock()
 			notifyConfirmation(t.confirmable)
 			return
 		}
 		through = max(through, pending[n-1].through)
 	}
-	t.positions[payload.Partition] = append(pending, sourcePosition{through: through, ack: payload.Ack})
+	t.positions[partition] = append(pending, sourcePosition{through: through, pos: pos})
 	t.mu.Unlock()
 
 	notifyConfirmation(t.confirmable)
@@ -120,6 +123,10 @@ func (t *confirmTracker) run(ctx context.Context) error {
 // position remains queued until subsequent watermark progress or incoming
 // positions re-trigger confirmation if acknowledgement fails before shutdown.
 func (t *confirmTracker) ackPositions(ctx context.Context, checkpoint uint64) {
+	if t.acker == nil {
+		return
+	}
+
 	t.mu.Lock()
 	var ready []readyAck
 	for partition, pending := range t.positions {
@@ -130,14 +137,14 @@ func (t *confirmTracker) ackPositions(ctx context.Context, checkpoint uint64) {
 			ready = append(ready, readyAck{
 				partition: partition,
 				count:     count,
-				ack:       pending[count-1].ack,
+				pos:       pending[count-1].pos,
 			})
 		}
 	}
 	t.mu.Unlock()
 
 	for _, item := range ready {
-		if err := item.ack(ctx); err != nil {
+		if err := t.acker.Ack(ctx, item.pos); err != nil {
 			if ctx.Err() == nil {
 				log.Warn("consumer input confirmation failed", zap.Error(err))
 				t.dropPositions(item.partition, item.count-1)

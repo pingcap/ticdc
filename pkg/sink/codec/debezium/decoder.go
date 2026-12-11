@@ -183,7 +183,7 @@ func (d *decoder) assembleDMLEventFromPayload(
 	valueSchema map[string]any,
 ) *commonEvent.DMLEvent {
 	commitTs := getCommitTsFromPayload(valuePayload)
-	tableInfo := d.queryTableInfoFromPayload(keyPayload, valuePayload, valueSchema)
+	tableInfo := d.queryTableInfoFromPayload(keyPayload, valuePayload, valueSchema, commitTs)
 	startTs, hasStartTs := getStartTsFromPayload(valuePayload)
 	if !hasStartTs {
 		// Keep old messages consumable when start_ts is absent. Invalid values
@@ -197,7 +197,7 @@ func (d *decoder) assembleDMLEventFromPayload(
 	if ok1 && ok2 {
 		rowCap = 2
 	}
-	rows, release := common.NewRowsChunk(tableInfo.GetFieldSlice(), rowCap)
+	rows := commonEvent.NewPooledRowsChunk(tableInfo.GetFieldSlice(), rowCap)
 	event := &commonEvent.DMLEvent{
 		Rows:            rows,
 		StartTs:         startTs,
@@ -206,7 +206,7 @@ func (d *decoder) assembleDMLEventFromPayload(
 		PhysicalTableID: tableInfo.TableName.TableID,
 		Length:          1,
 	}
-	event.SetRowsReleaseFunc(release)
+	event.SetPooledRowsCap(rowCap)
 	columns := tableInfo.GetColumns()
 	binaryHandlingMode := d.config.DebeziumBinaryHandlingMode
 	if d.config.Protocol == config.ProtocolDebeziumAvro {
@@ -287,17 +287,17 @@ func (d *decoder) clear() {
 }
 
 type debeziumColLayout struct {
-	name     string
-	tidbType string
-	typeName string
-	allowed  string
-	optional bool
-	isPK     bool
+	name         string
+	tidbType     string
+	typeName     string
+	allowed      string
+	optional     bool
+	isPK         bool
+	checkName    bool
+	checkAllowed bool
 }
 
-type debeziumLayout struct {
-	cols []debeziumColLayout
-}
+type debeziumLayout []debeziumColLayout
 
 func debeziumColumnsField(valueSchema map[string]any) []any {
 	fields := valueSchema["fields"].([]any)
@@ -305,44 +305,72 @@ func debeziumColumnsField(valueSchema map[string]any) []any {
 	return after["fields"].([]any)
 }
 
-func extractDebeziumColLayout(keyPayload map[string]any, rawCol any) debeziumColLayout {
-	col := rawCol.(map[string]any)
-	name := col["field"].(string)
-	tidbType := col["tidb_type"].(string)
-	optional := col["optional"].(bool)
-	typeName, _ := col["name"].(string)
-	var allowed string
-	if params, ok := col["parameters"].(map[string]any); ok {
-		allowed, _ = params["allowed"].(string)
-	}
-	_, isPK := keyPayload[name]
-	return debeziumColLayout{
-		name:     name,
-		tidbType: tidbType,
-		typeName: typeName,
-		allowed:  allowed,
-		optional: optional,
-		isPK:     isPK,
-	}
-}
-
-func buildDebeziumLayout(keyPayload, valueSchema map[string]any) *debeziumLayout {
+func buildDebeziumLayout(keyPayload, valueSchema map[string]any) debeziumLayout {
 	columnsField := debeziumColumnsField(valueSchema)
-	cols := make([]debeziumColLayout, len(columnsField))
+	cols := make(debeziumLayout, len(columnsField))
 	for i, rawCol := range columnsField {
-		cols[i] = extractDebeziumColLayout(keyPayload, rawCol)
+		col := rawCol.(map[string]any)
+		name := col["field"].(string)
+		tidbType := col["tidb_type"].(string)
+		optional := col["optional"].(bool)
+		tp := parseTiDBType(tidbType, optional).GetType()
+		var typeName string
+		checkName := tp == mysql.TypeDatetime
+		if checkName {
+			typeName, _ = col["name"].(string)
+		}
+		var allowed string
+		checkAllowed := tp == mysql.TypeEnum || tp == mysql.TypeSet
+		if checkAllowed {
+			if params, ok := col["parameters"].(map[string]any); ok {
+				allowed, _ = params["allowed"].(string)
+			}
+		}
+		_, isPK := keyPayload[name]
+		cols[i] = debeziumColLayout{
+			name:         name,
+			tidbType:     tidbType,
+			typeName:     typeName,
+			allowed:      allowed,
+			optional:     optional,
+			isPK:         isPK,
+			checkName:    checkName,
+			checkAllowed: checkAllowed,
+		}
 	}
-	return &debeziumLayout{cols: cols}
+	return cols
 }
 
-func (l *debeziumLayout) matches(keyPayload, valueSchema map[string]any) bool {
+func (l debeziumLayout) matches(keyPayload, valueSchema map[string]any) bool {
 	columnsField := debeziumColumnsField(valueSchema)
-	if len(l.cols) != len(columnsField) {
+	if len(l) != len(columnsField) {
 		return false
 	}
 	for i, rawCol := range columnsField {
-		if l.cols[i] != extractDebeziumColLayout(keyPayload, rawCol) {
+		expected := l[i]
+		col := rawCol.(map[string]any)
+		if col["field"].(string) != expected.name ||
+			col["tidb_type"].(string) != expected.tidbType ||
+			col["optional"].(bool) != expected.optional {
 			return false
+		}
+		if _, isPK := keyPayload[expected.name]; isPK != expected.isPK {
+			return false
+		}
+		if expected.checkName {
+			typeName, _ := col["name"].(string)
+			if typeName != expected.typeName {
+				return false
+			}
+		}
+		if expected.checkAllowed {
+			var allowed string
+			if params, ok := col["parameters"].(map[string]any); ok {
+				allowed, _ = params["allowed"].(string)
+			}
+			if allowed != expected.allowed {
+				return false
+			}
 		}
 	}
 	return true
@@ -352,12 +380,12 @@ func (d *decoder) queryTableInfoFromPayload(
 	keyPayload map[string]any,
 	valuePayload map[string]any,
 	valueSchema map[string]any,
+	commitTs uint64,
 ) *commonType.TableInfo {
 	schemaName := getSchemaNameFromPayload(valuePayload)
 	tableName := getTableNameFromPayload(valuePayload)
-	commitTs := getCommitTsFromPayload(valuePayload)
 	version, cached, meta := d.cache.ReadAtWithMeta(schemaName, tableName, commitTs)
-	if layout, ok := meta.(*debeziumLayout); cached != nil && ok && layout.matches(keyPayload, valueSchema) {
+	if layout, ok := meta.(debeziumLayout); cached != nil && ok && layout.matches(keyPayload, valueSchema) {
 		return cached
 	}
 	tableInfo := newTableInfoFromPayload(d.cache, schemaName, tableName, keyPayload, valueSchema)
@@ -383,9 +411,7 @@ func newTableInfoFromPayload(
 	cache.AddBlockTableID(schemaName, tableName, tidbTableInfo.ID)
 	tidbTableInfo.Name = ast.NewCIStr(tableName)
 
-	fields := valueSchema["fields"].([]any)
-	after := fields[1].(map[string]any)
-	columnsField := after["fields"].([]any)
+	columnsField := debeziumColumnsField(valueSchema)
 	indexColumns := make([]*timodel.IndexColumn, 0, len(keyPayload))
 	for idx, column := range columnsField {
 		col := column.(map[string]any)
@@ -433,7 +459,7 @@ func newTableInfoFromPayload(
 }
 
 func assembleColumnData(data map[string]any, columns []*timodel.ColumnInfo, timeZone *time.Location, binaryHandlingMode string) map[string]any {
-	result := make(map[string]any, 0)
+	result := make(map[string]any, len(data))
 	for _, col := range columns {
 		val, ok := data[col.Name.O]
 		if !ok {

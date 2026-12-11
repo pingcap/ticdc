@@ -51,6 +51,11 @@ var rowHashSeeds = [2]maphash.Seed{
 	maphash.MakeSeed(),
 }
 
+type pendingDML struct {
+	dml       *event.DMLEvent
+	partition int32
+}
+
 // Writer owns the downstream sink, async submission, de-duplication, and checkpoints.
 //
 // AddDML, WriteDDL, Advance, AdvanceTable, ClearTableWatermarks, Flush, Drain,
@@ -62,7 +67,7 @@ type Writer struct {
 	// target is the downstream sink receiving DMLs, DDLs, and checkpoints.
 	target sink.Sink
 	// pendingDML buffers queued DML events awaiting the next Flush, Drain, or WriteDDL.
-	pendingDML []*event.DMLEvent
+	pendingDML []pendingDML
 	// mutations holds active per-table row dedup state for replay filtering.
 	mutations mutationStore
 	// ddlWrites records DDLs already applied in-process to drop cross-partition replays.
@@ -87,8 +92,10 @@ type Writer struct {
 	nextInFlightID uint64
 	// inFlight tracks active DML submissions awaiting sink PostFlush completion.
 	inFlight map[uint64]inFlightDML
-	// inFlightTables tracks per-table active submission count, schema, and min CommitTs.
+	// inFlightTables tracks per-table active submission count and schema for schema-change serialization.
 	inFlightTables map[int64]*inFlightTable
+	// inFlightPartitions tracks per-(table, partition) active count and min CommitTs.
+	inFlightPartitions map[tablePartition]*inFlightPartition
 	// inFlightBytes sums encoded bytes across active in-flight DML submissions.
 	inFlightBytes int64
 	// inFlightMin caches the minimum CommitTs across all active inFlight items.
@@ -119,13 +126,14 @@ func New(ctx context.Context, downstreamURI string, replicaConfig *config.Replic
 // NewWithSink creates a writer backed by target.
 func NewWithSink(target sink.Sink) *Writer {
 	return &Writer{
-		target:         target,
-		mutations:      newMutationStore(),
-		ddlWrites:      make(map[ddl.Key]struct{}),
-		inFlight:       make(map[uint64]inFlightDML),
-		inFlightTables: make(map[int64]*inFlightTable),
-		waitCh:         make(chan struct{}, 1),
-		doneCh:         make(chan struct{}, 1),
+		target:             target,
+		mutations:          newMutationStore(),
+		ddlWrites:          make(map[ddl.Key]struct{}),
+		inFlight:           make(map[uint64]inFlightDML),
+		inFlightTables:     make(map[int64]*inFlightTable),
+		inFlightPartitions: make(map[tablePartition]*inFlightPartition),
+		waitCh:             make(chan struct{}, 1),
+		doneCh:             make(chan struct{}, 1),
 	}
 }
 
@@ -165,10 +173,10 @@ func (w *Writer) Advance(watermark, pending uint64) {
 	w.pending = pending
 }
 
-// AdvanceTable records single-partition progress for tableID so its dedup keys
-// can be reclaimed ahead of a slower global checkpoint.
-func (w *Writer) AdvanceTable(tableID int64, watermark, pending uint64) {
-	w.mutations.advanceTable(tableID, watermark, pending, w.checkpoint.Load())
+// AdvanceTable records single-partition progress for (tableID, partition) so its
+// dedup keys can be reclaimed ahead of a slower global checkpoint.
+func (w *Writer) AdvanceTable(tableID int64, partition int32, watermark, pending uint64) {
+	w.mutations.advanceTable(tablePartition{tableID: tableID, partition: partition}, watermark, pending, w.checkpoint.Load())
 }
 
 // ClearTableWatermarks resets per-table watermarks after cross-partition DDL
@@ -201,23 +209,32 @@ func (w *Writer) SyncCheckpoint() {
 	if w.pending != 0 {
 		through = min(through, w.pending-1)
 	}
-	if through <= globalCheckpoint {
-		w.mutations.advanceTableCheckpoints(globalCheckpoint, w.pendingDML, w.minInFlightCommitTsByTable)
-		return
+	checkGlobal := through > globalCheckpoint
+	needPartBounds := w.mutations.needsPartitionBounds(globalCheckpoint)
+	var inFlightBounds map[tablePartition]uint64
+	if checkGlobal || needPartBounds {
+		if needPartBounds {
+			if w.mutations.inFlightBounds == nil {
+				w.mutations.inFlightBounds = make(map[tablePartition]uint64)
+			}
+			inFlightBounds = w.mutations.inFlightBounds
+		}
+		minTs, hasInFlight := w.snapshotInFlightBounds(needPartBounds, inFlightBounds)
+		if checkGlobal {
+			for _, item := range w.pendingDML {
+				through = min(through, item.dml.CommitTs-1)
+			}
+			if hasInFlight {
+				through = min(through, minTs-1)
+			}
+			if through > globalCheckpoint {
+				w.checkpoint.Store(through)
+				w.target.AddCheckpointTs(through)
+				globalCheckpoint = through
+			}
+		}
 	}
-	for _, dml := range w.pendingDML {
-		through = min(through, dml.CommitTs-1)
-	}
-	if minTs, ok := w.minInFlightCommitTs(); ok {
-		through = min(through, minTs-1)
-	}
-
-	if through > globalCheckpoint {
-		w.checkpoint.Store(through)
-		w.target.AddCheckpointTs(through)
-		globalCheckpoint = through
-	}
-	w.mutations.advanceTableCheckpoints(globalCheckpoint, w.pendingDML, w.minInFlightCommitTsByTable)
+	w.mutations.advanceTableCheckpoints(globalCheckpoint, w.pendingDML, inFlightBounds)
 }
 
 // Drain submits pending DMLs, waits for all in-flight DMLs to finish flushing,
@@ -253,9 +270,9 @@ func (w *Writer) MutationStats() (count int, bytes int64) {
 	return w.mutations.count, w.mutations.bytes
 }
 
-// AddDML queues one decoded row, merging it into the tail pending DMLEvent
-// when it belongs to the same table and canMergeDML holds.
-func (w *Writer) AddDML(dml *event.DMLEvent) {
+// AddDML queues one decoded row from partition, merging it into the tail pending
+// DMLEvent when it belongs to the same table, same partition, and canMergeDML holds.
+func (w *Writer) AddDML(dml *event.DMLEvent, partition int32) {
 	// The MySQL sink routes events through downstreamadapter/sink/mysql/causality,
 	// which hashes DispatcherID.GetLow() into conflict keys and uses it as the only
 	// key for tables without a primary or unique key. Codecs do not carry the field,
@@ -265,13 +282,13 @@ func (w *Writer) AddDML(dml *event.DMLEvent) {
 		dml.DispatcherID = common.DispatcherID{Low: uint64(dml.PhysicalTableID)}
 	}
 	if n := len(w.pendingDML); n != 0 {
-		if prev := w.pendingDML[n-1]; prev.PhysicalTableID == dml.PhysicalTableID && canMergeDML(prev, dml) {
-			mergeDMLEvent(prev, dml)
+		if prev := w.pendingDML[n-1]; prev.partition == partition && prev.dml.PhysicalTableID == dml.PhysicalTableID && canMergeDML(prev.dml, dml) {
+			mergeDMLEvent(prev.dml, dml)
 			return
 		}
 	}
 
-	w.pendingDML = append(w.pendingDML, dml)
+	w.pendingDML = append(w.pendingDML, pendingDML{dml: dml, partition: partition})
 }
 
 // WriteDDL drains all pending and in-flight DML events before writing block and
@@ -354,11 +371,11 @@ func (w *Writer) submitPendingDML(ctx context.Context) error {
 		w.pendingDML = w.pendingDML[:remaining]
 	}()
 
-	for _, dml := range w.pendingDML {
+	for _, item := range w.pendingDML {
 		if err := context.Cause(ctx); err != nil {
 			return err
 		}
-		if err := w.submitDML(ctx, dml); err != nil {
+		if err := w.submitDML(ctx, item.dml, item.partition); err != nil {
 			return err
 		}
 		submitted++
@@ -367,7 +384,7 @@ func (w *Writer) submitPendingDML(ctx context.Context) error {
 	return nil
 }
 
-func (w *Writer) submitDML(ctx context.Context, dml *event.DMLEvent) error {
+func (w *Writer) submitDML(ctx context.Context, dml *event.DMLEvent, partition int32) error {
 	incomingBytes := dmlBytes(dml)
 	if err := w.waitUntil(ctx, func() bool {
 		table := w.inFlightTables[dml.PhysicalTableID]
@@ -379,7 +396,7 @@ func (w *Writer) submitDML(ctx context.Context, dml *event.DMLEvent) error {
 		return err
 	}
 
-	filtered, dropped := w.mutations.filterRows(dml, w.checkpoint.Load())
+	filtered, dropped := w.mutations.filterRows(dml, partition, w.checkpoint.Load())
 	w.droppedRows += dropped
 	if filtered == nil {
 		dml.PostFlush()
@@ -390,7 +407,7 @@ func (w *Writer) submitDML(ctx context.Context, dml *event.DMLEvent) error {
 	if filtered != dml {
 		inFlightBytes = dmlBytes(filtered)
 	}
-	w.registerInFlight(filtered, inFlightBytes)
+	w.registerInFlight(filtered, partition, inFlightBytes)
 	w.target.AddDMLEvent(filtered)
 	return nil
 }

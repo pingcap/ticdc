@@ -28,6 +28,7 @@ import (
 	"github.com/pingcap/log"
 	"github.com/pingcap/ticdc/cmd/consumer/source"
 	"github.com/pingcap/ticdc/downstreamadapter/sink/columnselector"
+	"github.com/pingcap/ticdc/pkg/cloudstorage"
 	commonType "github.com/pingcap/ticdc/pkg/common"
 	"github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/config"
@@ -61,8 +62,9 @@ type Future struct {
 	Pending []*simple.PendingMessage
 	// Bytes retains len(Payload.Key)+len(Payload.Value) before runDecoder clears them.
 	Bytes int64
-	// RequireWatermarkGate retains Payload.File.RequireWatermarkGate before runDecoder clears Payload.File.
-	RequireWatermarkGate bool
+	// MultiDispatcherTableID carries Payload.File.TableID when Payload.File.MultiDispatcher
+	// is true so Conductor can gate only the affected table without stalling others.
+	MultiDispatcherTableID int64
 	// SkippedRows counts DML rows skipped at decode time because CommitTs <= durableCheckpoint.
 	SkippedRows int64
 	done        chan struct{}
@@ -88,22 +90,26 @@ type Group struct {
 	selectors *columnselector.ColumnSelectors
 	// validator checks per-row partition routing invariants on decoded DML events.
 	validator source.Validator
-	// decoders holds the worker decoder instances paired 1:1 with queues.
+	// decoders holds the concurrent protocol decoder instances shared across workers.
 	decoders []common.EventDecoder
 	// pendingDecoder is a Simple decoder dedicated to Conductor's single-goroutine
 	// assembly of parked DMLs via DecodePending.
 	pendingDecoder *simple.Decoder
 	// schemas caches table versions shared across all decoders.
 	schemas *common.TableInfoProvider
-	// index round-robins payloads across decoders.
-	index int
 	// durableCheckpoint returns the writer's durable CommitTs for pre-decode replay skipping.
 	durableCheckpoint func() uint64
-	// queues dispatches undecoded inputs to the decoder pipelines.
-	queues []chan *Future
+	// input dispatches undecoded payloads to the shared pool of decoder workers.
+	input chan *Future
 	// output queues inputs for the conductor in submission order. A Future may
 	// still be decoding when it enters.
 	output chan *Future
+}
+
+type storageDecodeState struct {
+	lastCSVSchema *cloudstorage.SchemaFile
+	lastCSVTable  *commonType.TableInfo
+	canalTxnDec   common.Decoder
 }
 
 // Options configures a decode group.
@@ -121,12 +127,11 @@ func NewGroup(ctx context.Context, opts Options) *Group {
 	topic := strings.Trim(opts.UpstreamURI.Path, "/")
 	codecConfig := opts.CodecConfig
 
-	// MQ queues single messages, whereas storage queues whole data files;
-	// cap each storage worker queue to 1 so buffered files stay bounded near decodeConcurrency.
-	outputSize := decoderQueueSize
-	workerQueueSize := max(decoderQueueSize/decodeConcurrency, 1)
+	// MQ buffers single messages across the shared pool, whereas storage queues
+	// whole data files; cap storage backlog to decodeConcurrency files.
+	queueSize := decoderQueueSize
 	if kind == source.KindStorage {
-		outputSize, workerQueueSize = decodeConcurrency, 1
+		queueSize = decodeConcurrency
 	}
 
 	group := &Group{
@@ -134,11 +139,8 @@ func NewGroup(ctx context.Context, opts Options) *Group {
 		validator:   opts.Validator,
 		schemas:     common.NewTableInfoProvider(),
 		decoders:    make([]common.EventDecoder, decodeConcurrency),
-		queues:      make([]chan *Future, decodeConcurrency),
-		output:      make(chan *Future, outputSize),
-	}
-	for i := range group.queues {
-		group.queues[i] = make(chan *Future, workerQueueSize)
+		input:       make(chan *Future, queueSize),
+		output:      make(chan *Future, queueSize),
 	}
 
 	if codecConfig.Protocol == config.ProtocolCsv {
@@ -237,13 +239,10 @@ func (d *Group) Add(ctx context.Context, payloads []*source.Payload) error {
 			done:    make(chan struct{}),
 		}
 
-		idx := d.index % len(d.queues)
-		d.index++
-
 		select {
 		case <-ctx.Done():
 			return context.Cause(ctx)
-		case d.queues[idx] <- f:
+		case d.input <- f:
 		}
 
 		select {
@@ -263,28 +262,31 @@ func (d *Group) Output() <-chan *Future {
 func (d *Group) Run(ctx context.Context) error {
 	g, ctx := errgroup.WithContext(ctx)
 
-	for i, dec := range d.decoders {
-		futures := d.queues[i]
+	for _, dec := range d.decoders {
 		g.Go(func() error {
-			return d.runDecoder(ctx, dec, futures)
+			return d.runDecoder(ctx, dec)
 		})
 	}
 
 	return g.Wait()
 }
 
-func (d *Group) runDecoder(ctx context.Context, dec common.EventDecoder, futures <-chan *Future) error {
+func (d *Group) runDecoder(ctx context.Context, dec common.EventDecoder) error {
+	simpleDec, _ := dec.(*simple.Decoder)
+	skipper, _ := dec.(rowSkipper)
+	var storageState storageDecodeState
+
 	for {
 		select {
 		case <-ctx.Done():
 			return context.Cause(ctx)
-		case f := <-futures:
-			if err := d.decodeInput(ctx, dec, f); err != nil {
+		case f := <-d.input:
+			if err := d.decodeInput(ctx, dec, simpleDec, skipper, &storageState, f); err != nil {
 				return err
 			}
 			f.Bytes = int64(len(f.Payload.Key) + len(f.Payload.Value))
-			if f.Payload.File != nil {
-				f.RequireWatermarkGate = f.Payload.File.RequireWatermarkGate
+			if f.Payload.File != nil && f.Payload.File.MultiDispatcher {
+				f.MultiDispatcherTableID = f.Payload.File.TableID
 			}
 			f.Payload.Key = nil
 			f.Payload.Value = nil
@@ -341,10 +343,17 @@ func (d *Group) decodeSimpleRow(schemaDecoder *simple.Decoder, future *Future) {
 }
 
 // decodeInput decodes one input payload into future.
-func (d *Group) decodeInput(ctx context.Context, dec common.EventDecoder, future *Future) error {
+func (d *Group) decodeInput(
+	ctx context.Context,
+	dec common.EventDecoder,
+	simpleDec *simple.Decoder,
+	skipper rowSkipper,
+	storageState *storageDecodeState,
+	future *Future,
+) error {
 	payload := future.Payload
 	if payload.File != nil {
-		return d.decodeStorage(ctx, future)
+		return d.decodeStorage(ctx, storageState, future)
 	}
 
 	if payload.Watermark != 0 {
@@ -352,7 +361,11 @@ func (d *Group) decodeInput(ctx context.Context, dec common.EventDecoder, future
 		return nil
 	}
 
-	simpleDec, _ := dec.(*simple.Decoder)
+	var checkpoint uint64
+	if skipper != nil && d.durableCheckpoint != nil {
+		checkpoint = d.durableCheckpoint()
+	}
+
 	dec.AddKeyValue(payload.Key, payload.Value)
 	for {
 		if err := context.Cause(ctx); err != nil {
@@ -370,34 +383,27 @@ func (d *Group) decodeInput(ctx context.Context, dec common.EventDecoder, future
 				d.decodeSimpleRow(simpleDec, future)
 				continue
 			}
-			if d.durableCheckpoint != nil {
-				if skipper, ok := dec.(rowSkipper); ok {
-					if ts := skipper.NextDMLCommitTs(); ts != 0 && ts <= d.durableCheckpoint() {
-						skipper.SkipDMLEvent()
-						future.SkippedRows++
-						continue
-					}
+			if checkpoint != 0 {
+				if ts := skipper.NextDMLCommitTs(); ts != 0 && ts <= checkpoint {
+					skipper.SkipDMLEvent()
+					future.SkippedRows++
+					continue
 				}
 			}
 
 			d.addRow(future, dec.NextDMLEvent())
 		case common.MessageTypeDDL:
 			ddlEvent := dec.NextDDLEvent()
-			if ddlEvent.IsBootstrap || ddlEvent.Query == "" {
-				if simpleDec != nil {
-					future.Events = append(future.Events, ddlEvent)
-				}
-				continue
+			if simpleDec != nil || (!ddlEvent.IsBootstrap && ddlEvent.Query != "") {
+				future.Events = append(future.Events, ddlEvent)
 			}
-
-			future.Events = append(future.Events, ddlEvent)
 		case common.MessageTypeResolved:
 			future.Events = append(future.Events, &event.ResolvedEvent{ResolvedTs: dec.NextResolvedEvent()})
 		}
 	}
 }
 
-func (d *Group) decodeStorage(ctx context.Context, future *Future) error {
+func (d *Group) decodeStorage(ctx context.Context, state *storageDecodeState, future *Future) error {
 	payload := future.Payload
 	schema := payload.File.Schema
 	if payload.Value == nil {
@@ -418,19 +424,26 @@ func (d *Group) decodeStorage(ctx context.Context, future *Future) error {
 		return nil
 	}
 
-	table := schema.TableInfo()
-	table.UpdateTS = schema.TableVersion
-
 	var decoder common.Decoder
 	switch d.codecConfig.Protocol {
 	case config.ProtocolCsv:
+		table := state.lastCSVTable
+		if schema != state.lastCSVSchema || table == nil {
+			table = schema.TableInfo()
+			table.UpdateTS = schema.TableVersion
+			state.lastCSVSchema = schema
+			state.lastCSVTable = table
+		}
 		var err error
 		decoder, err = csv.NewDecoderWithColumnSelector(ctx, d.codecConfig, table, payload.Value, d.selectors.GetForTableInfo(table))
 		if err != nil {
 			return errors.WrapError(errors.ErrCodecDecode, err)
 		}
 	case config.ProtocolCanalJSON:
-		decoder = canal.NewTxnDecoder(d.codecConfig)
+		if state.canalTxnDec == nil {
+			state.canalTxnDec = canal.NewTxnDecoder(d.codecConfig)
+		}
+		decoder = state.canalTxnDec
 		decoder.AddKeyValue(nil, payload.Value)
 	default:
 		return errors.ErrCodecDecode.GenWithStack("storage consumer protocol is unsupported")

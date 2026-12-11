@@ -82,9 +82,12 @@ func (r *FastJSONReader) Decoder() *jsontext.Decoder {
 	return r.dec
 }
 
-// InputOffset returns the byte offset immediately after the last consumed token or value.
-func (r *FastJSONReader) InputOffset() int64 {
-	return r.dec.InputOffset()
+// ResetScratch shrinks oversized scratch buffers back to nil and resets normal ones to zero length.
+func ResetScratch(b []byte) []byte {
+	if cap(b) > MaxFastDecodeScratchBytes {
+		return nil
+	}
+	return b[:0]
 }
 
 // ExpectKind reads the next token and reports whether it matches want.
@@ -112,11 +115,7 @@ func (r *FastJSONReader) ReadStringBytes(scratch *[]byte) ([]byte, bool) {
 		return nil, false
 	}
 	if scratch != nil {
-		if cap(unquoted) <= MaxFastDecodeScratchBytes {
-			*scratch = unquoted[:0]
-		} else {
-			*scratch = nil
-		}
+		*scratch = ResetScratch(unquoted)
 	}
 	return unquoted, true
 }
@@ -139,15 +138,6 @@ func AppendUnquotedJSONString(arena, raw []byte) ([]byte, uint32, uint32, bool) 
 		return arena[:off], 0, 0, false
 	}
 	return arena, off, uint32(len(arena)) - off, true
-}
-
-// AppendStringValue reads the next JSON string value and appends its unescaped bytes to arena.
-func (r *FastJSONReader) AppendStringValue(arena []byte) ([]byte, uint32, uint32, bool) {
-	raw, err := r.dec.ReadValue()
-	if err != nil {
-		return arena, 0, 0, false
-	}
-	return AppendUnquotedJSONString(arena, raw)
 }
 
 // ReadUint64 reads a JSON number token as an unsigned 64-bit integer.
@@ -211,10 +201,10 @@ func (r *FastJSONReader) ReadFirstRawValue(data []byte) ([]byte, int, error) {
 }
 
 // AppendFastScalar parses raw ASCII scalar bytes according to ft and appends the typed datum to chk.
-func AppendFastScalar(chk *chunk.Chunk, idx int, ft types.FieldType, raw []byte, fsp, bitByteSize int) bool {
+func AppendFastScalar(chk *chunk.Chunk, idx int, ft *types.FieldType, raw []byte, fsp, bitByteSize int) bool {
 	switch ft.GetType() {
-	case mysql.TypeTiny, mysql.TypeShort, mysql.TypeInt24, mysql.TypeLong, mysql.TypeLonglong:
-		if mysql.HasUnsignedFlag(ft.GetFlag()) {
+	case mysql.TypeTiny, mysql.TypeShort, mysql.TypeInt24, mysql.TypeLong, mysql.TypeLonglong, mysql.TypeYear:
+		if ft.GetType() != mysql.TypeYear && mysql.HasUnsignedFlag(ft.GetFlag()) {
 			v, err := strconv.ParseUint(UnsafeBytesToString(raw), 10, 64)
 			if err != nil {
 				return false
@@ -222,14 +212,6 @@ func AppendFastScalar(chk *chunk.Chunk, idx int, ft types.FieldType, raw []byte,
 			chk.AppendUint64(idx, v)
 			return true
 		}
-		v, err := strconv.ParseInt(UnsafeBytesToString(raw), 10, 64)
-		if err != nil {
-			return false
-		}
-		chk.AppendInt64(idx, v)
-		return true
-
-	case mysql.TypeYear:
 		v, err := strconv.ParseInt(UnsafeBytesToString(raw), 10, 64)
 		if err != nil {
 			return false

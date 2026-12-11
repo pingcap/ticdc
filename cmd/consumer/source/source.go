@@ -36,6 +36,15 @@ const (
 	readBatchRows = 1024
 )
 
+// AckPosition carries the transport-specific acknowledgement coordinates for a
+// single input without allocating a per-message closure.
+type AckPosition struct {
+	Partition   int32
+	Offset      int64
+	LeaderEpoch int32
+	Token       any
+}
+
 // Payload is one unit of encoded source data and its transport acknowledgement.
 // MQ inputs set Key/Value; storage DML inputs set both Value and File; storage
 // schema records set only File (with Value nil); storage watermarks set only Watermark.
@@ -49,19 +58,23 @@ type Payload struct {
 	File *File
 	// Watermark marks a completed storage scan.
 	Watermark uint64
-	// Ack confirms this input and all preceding inputs on its partition. The
-	// closure keeps transport-specific ack handles (Kafka offset, Pulsar ID)
-	// inside each source implementation.
-	Ack func(context.Context) error
+	// Confirmable reports whether AckPos carries a transport acknowledgement position.
+	Confirmable bool
+	// AckPos carries the transport coordinates used by Acker.Ack.
+	AckPos AckPosition
 }
 
 // File is the storage file context needed to decode its rows.
 type File struct {
 	Schema  *cloudstorage.SchemaFile
 	TableID int64
-	// RequireWatermarkGate is true when a table version spans multiple dispatchers
-	// or EnableTableAcrossNodes, requiring watermark gating to order cross-file rows.
-	RequireWatermarkGate bool
+	// MultiDispatcher is true when a table version has multiple dispatcher streams.
+	MultiDispatcher bool
+}
+
+// Acker is optionally implemented by sources whose input positions can be acknowledged.
+type Acker interface {
+	Ack(ctx context.Context, pos AckPosition) error
 }
 
 // Reader reads source data. Read and Close are called by one goroutine.
@@ -131,15 +144,10 @@ type TLSOptions struct {
 	Key  string
 }
 
-// PulsarAuthOptions carries Pulsar mTLS and OAuth2 settings from CLI flags.
+// PulsarAuthOptions carries Pulsar mTLS settings from CLI flags.
 type PulsarAuthOptions struct {
 	TLSCertificatePath string
 	TLSPrivateKeyPath  string
-	OAuth2PrivateKey   string
-	OAuth2IssuerURL    string
-	OAuth2ClientID     string
-	OAuth2Scope        string
-	OAuth2Audience     string
 }
 
 // Options configures a source reader.

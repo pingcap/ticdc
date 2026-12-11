@@ -24,9 +24,10 @@ import (
 
 // queuedDML holds a buffered DMLEvent with its ordering keys.
 type queuedDML struct {
-	commitTs uint64
-	event    *event.DMLEvent
-	rowOrder uint8
+	commitTs  uint64
+	event     *event.DMLEvent
+	partition int32
+	rowOrder  uint8
 }
 
 // tableQueue holds one table's pending DMLs ordered by (CommitTs, rowOrder).
@@ -37,16 +38,17 @@ type tableQueue struct {
 	entries []queuedDML
 	// dropped counts consumed prefix slots to trigger periodic slice compaction.
 	dropped int
-	// heapIndex records the index in readyHeap, or -1 when blocked behind pendingDDL or waiting schemas.
+	// heapIndex records the index in readyHeap or gatedHeap, or -1 when parked.
 	heapIndex int
+	// gated is true when this table can split across streams and must wait for effectiveWatermark.
+	gated bool
 }
 
 type tableHeap []*tableQueue
 
 func (h tableHeap) Len() int { return len(h) }
 
-func (h tableHeap) Less(i, j int) bool {
-	a, b := h[i], h[j]
+func queueBefore(a, b *tableQueue) bool {
 	if a.entries[0].commitTs != b.entries[0].commitTs {
 		return a.entries[0].commitTs < b.entries[0].commitTs
 	}
@@ -56,6 +58,10 @@ func (h tableHeap) Less(i, j int) bool {
 	}
 
 	return a.tableID < b.tableID
+}
+
+func (h tableHeap) Less(i, j int) bool {
+	return queueBefore(h[i], h[j])
 }
 
 func (h tableHeap) Swap(i, j int) {

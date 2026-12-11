@@ -153,17 +153,17 @@ func TestWriterReplayDedupAndPartialFilter(t *testing.T) {
 	w := NewWithSink(target)
 
 	w.Advance(100, 0)
-	w.AddDML(dml200)
+	w.AddDML(dml200, 0)
 	require.NoError(t, w.Flush(t.Context()))
 	require.Equal(t, uint64(100), w.Checkpoint())
 
 	// Earlier commit above checkpoint (> 100, < 200) must still be written.
-	w.AddDML(dml150)
+	w.AddDML(dml150, 0)
 	require.NoError(t, w.Flush(t.Context()))
 
 	// Checkpoint-covered replay is dropped; active-window duplicate in multi-row batch is stripped.
-	w.AddDML(dml100Replay)
-	w.AddDML(batch)
+	w.AddDML(dml100Replay, 0)
+	w.AddDML(batch, 0)
 	require.NoError(t, w.Flush(t.Context()))
 	require.True(t, replayed100Flushed)
 	require.True(t, batchFlushed)
@@ -229,13 +229,13 @@ func TestWriterAddDMLMerge(t *testing.T) {
 	w := NewWithSink(target)
 	w.Advance(300, 0)
 
-	// Consecutive rows of the same table and CommitTs merge while separate tables stay isolated.
-	w.AddDML(ins1)
-	w.AddDML(upd1)
+	// Consecutive rows of the same table, partition, and CommitTs merge while separate tables stay isolated.
+	w.AddDML(ins1, 0)
+	w.AddDML(upd1, 0)
 	require.True(t, upd1RowsReleased)
 	require.Empty(t, events)
-	w.AddDML(t1Second)
-	w.AddDML(t2Ins)
+	w.AddDML(t1Second, 0)
+	w.AddDML(t2Ins, 0)
 
 	require.Len(t, w.pendingDML, 2)
 	require.NoError(t, w.Flush(t.Context()))
@@ -250,12 +250,13 @@ func TestWriterAddDMLMerge(t *testing.T) {
 		"t1-1:flush", "t1-u2:flush", "t1-3:flush",
 	}, events)
 
-	// Different CommitTs or schema mismatch must not merge.
-	w.AddDML(newInsertDML(t1Info, 400, 4, 40))
-	w.AddDML(newInsertDML(t1Info, 500, 5, 50))
-	w.AddDML(newInsertDML(t1Info, 400, 6, 60))
-	w.AddDML(newInsertDML(t1V2Info, 400, 7, 70, 1))
-	require.Len(t, w.pendingDML, 4)
+	// Different CommitTs, partition, or schema mismatch must not merge.
+	w.AddDML(newInsertDML(t1Info, 400, 4, 40), 0)
+	w.AddDML(newInsertDML(t1Info, 400, 8, 80), 1)
+	w.AddDML(newInsertDML(t1Info, 500, 5, 50), 1)
+	w.AddDML(newInsertDML(t1Info, 400, 6, 60), 1)
+	w.AddDML(newInsertDML(t1V2Info, 400, 7, 70, 1), 1)
+	require.Len(t, w.pendingDML, 5)
 }
 
 func TestWriterAsyncCheckpointTracksMinInFlight(t *testing.T) {
@@ -278,8 +279,8 @@ func TestWriterAsyncCheckpointTracksMinInFlight(t *testing.T) {
 	doneCh := w.Done()
 
 	w.Advance(250, 0)
-	w.AddDML(dml100)
-	w.AddDML(dml200)
+	w.AddDML(dml100, 0)
+	w.AddDML(dml200, 0)
 	require.NoError(t, w.Flush(t.Context()))
 	require.Equal(t, uint64(99), w.Checkpoint())
 	inFlightEvents, _ := w.InFlight()
@@ -341,7 +342,7 @@ func TestWriterAsyncWriteDDLBarrierAndDedup(t *testing.T) {
 		default:
 		}
 	}
-	w.AddDML(dml100)
+	w.AddDML(dml100, 0)
 	require.NoError(t, w.Flush(t.Context()))
 	require.NotNil(t, submitted.Load())
 
@@ -409,13 +410,13 @@ func TestWriterAsyncSameTableSchemaBarrier(t *testing.T) {
 		default:
 		}
 	}
-	w.AddDML(t1V1)
-	w.AddDML(t2A)
+	w.AddDML(t1V1, 0)
+	w.AddDML(t2A, 0)
 	require.NoError(t, w.Flush(t.Context()))
 	inFlightEvents, _ := w.InFlight()
 	require.Equal(t, 2, inFlightEvents)
 
-	w.AddDML(t1V2)
+	w.AddDML(t1V2, 0)
 	flushDone := make(chan error, 1)
 	go func() {
 		flushDone <- w.Flush(t.Context())
@@ -464,40 +465,43 @@ func TestWriterPerTableMutationPruning(t *testing.T) {
 	w := NewWithSink(target)
 	w.Advance(100, 0)
 
-	w.AddDML(newInsertDML(t1, 150, 1, 10))
-	w.AddDML(newInsertDML(t1, 200, 2, 20))
-	w.AddDML(newInsertDML(t2, 120, 1, 10))
+	w.AddDML(newInsertDML(t1, 150, 1, 10), 0)
+	w.AddDML(newInsertDML(t1, 200, 2, 20), 0)
+	w.AddDML(newInsertDML(t2, 120, 1, 10), 0)
 	require.NoError(t, w.Flush(t.Context()))
 	count, _ := w.MutationStats()
 	require.Equal(t, 3, count)
 
-	// Per-table progress for t1 reclaims t1 keys without advancing global checkpoint past 100.
-	w.AdvanceTable(1, 200, 0)
+	// Per-partition progress for (t1, P0) reclaims its keys without advancing global checkpoint
+	// past 100 or dropping an earlier row on (t1, P1).
+	t1P0 := tablePartition{tableID: 1, partition: 0}
+	w.AdvanceTable(1, 0, 200, 0)
 	w.SyncCheckpoint()
 	require.Equal(t, uint64(100), w.Checkpoint())
 	count, _ = w.MutationStats()
 	require.Equal(t, 1, count)
-	require.Equal(t, uint64(200), w.mutations.tables[1].checkpoint)
+	require.Equal(t, uint64(200), w.mutations.tables[t1P0].checkpoint)
 
-	// Late replay below t1's per-table checkpoint is dropped directly without touching t2.
-	w.AddDML(newInsertDML(t1, 180, 1, 10))
+	// Valid row on (t1, P1) below P0's checkpoint is written, while late replay on (t1, P0) is dropped.
+	w.AddDML(newInsertDML(t1, 180, 9, 90), 1)
+	w.AddDML(newInsertDML(t1, 180, 1, 10), 0)
 	require.NoError(t, w.Flush(t.Context()))
 	_, dropped := w.Stats()
 	require.Equal(t, int64(1), dropped)
 
-	// In-flight t1 write at 250 caps t1's per-table checkpoint at 249 until PostFlush completes.
-	w.AddDML(newInsertDML(t1, 250, 3, 30))
+	// In-flight write on (t1, P0) at 250 caps its checkpoint at 249 until PostFlush completes.
+	w.AddDML(newInsertDML(t1, 250, 3, 30), 0)
 	require.NoError(t, w.Flush(t.Context()))
-	w.AdvanceTable(1, 300, 0)
+	w.AdvanceTable(1, 0, 300, 0)
 	w.SyncCheckpoint()
-	require.Equal(t, uint64(249), w.mutations.tables[1].checkpoint)
+	require.Equal(t, uint64(249), w.mutations.tables[t1P0].checkpoint)
 
 	for _, dml := range inflight {
 		dml.PostFlush()
 	}
 	w.SyncCheckpoint()
-	require.Equal(t, uint64(300), w.mutations.tables[1].checkpoint)
+	require.Equal(t, uint64(300), w.mutations.tables[t1P0].checkpoint)
 	count, _ = w.MutationStats()
-	require.Equal(t, 1, count)
-	require.Zero(t, w.mutations.tables[1].count)
+	require.Equal(t, 2, count)
+	require.Zero(t, w.mutations.tables[t1P0].count)
 }

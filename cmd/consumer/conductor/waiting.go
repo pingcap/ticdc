@@ -109,10 +109,20 @@ func (w *waitingBuffer) wake(info *common.TableInfo) ([]waitingDML, int64) {
 	w.count -= len(items)
 
 	var freedBytes int64
+	hitBound := false
 	for _, item := range items {
 		freedBytes += item.bytes
+		ts := item.pending.CommitTs
+		if ts == w.minTs || ts == w.maxTs {
+			hitBound = true
+		}
 	}
-	w.recomputeBounds()
+	if w.count == 0 {
+		w.minTs = 0
+		w.maxTs = 0
+	} else if hitBound {
+		w.recomputeBounds()
+	}
 	return items, freedBytes
 }
 

@@ -58,8 +58,6 @@ func (d *txnDecoder) AddKeyValue(_, value []byte) {
 			zap.Error(err))
 	}
 	d.data = value
-	d.tableInfo = nil
-	d.layout = nil
 	d.fastReady = false
 	d.msg = nil
 }
@@ -135,14 +133,17 @@ func (d *txnDecoder) NextDMLEvent() *commonEvent.DMLEvent {
 }
 
 func (d *txnDecoder) canalJSONMessage2RowChange(msg canalJSONMessageInterface) *commonEvent.DMLEvent {
-	if d.tableInfo == nil || d.layout == nil ||
-		d.tableInfo.GetSchemaName() != *msg.getSchema() ||
-		d.tableInfo.GetTableName() != *msg.getTable() ||
-		!d.layout.matches(msg) {
-		d.tableInfo = newTableInfo(d.cache, msg)
-		d.layout = buildCanalLayout(d.tableInfo, msg.getMySQLType(), msg.getPKNames())
-	}
 	tableInfo := d.tableInfo
+	if tableInfo == nil || d.layout == nil ||
+		tableInfo.GetSchemaName() != *msg.getSchema() ||
+		tableInfo.GetTableName() != *msg.getTable() ||
+		!d.layout.matches(msg) {
+		tableInfo = newTableInfo(d.cache, msg)
+		if isCacheableCanalTableInfo(msg) {
+			d.tableInfo = tableInfo
+			d.layout = buildCanalLayout(tableInfo, msg.getMySQLType(), msg.getPKNames())
+		}
+	}
 	result := new(commonEvent.DMLEvent)
 	result.Length++                    // todo: set this field correctly
 	result.StartTs = msg.getCommitTs() // todo: how to set this correctly?
@@ -153,8 +154,8 @@ func (d *txnDecoder) canalJSONMessage2RowChange(msg canalJSONMessageInterface) *
 	if msg.eventType() == canal.EventType_UPDATE {
 		rowCap = 2
 	}
-	chk, release := common.NewRowsChunk(tableInfo.GetFieldSlice(), rowCap)
-	result.SetRowsReleaseFunc(release)
+	chk := commonEvent.NewPooledRowsChunk(tableInfo.GetFieldSlice(), rowCap)
+	result.SetPooledRowsCap(rowCap)
 
 	columns := tableInfo.GetColumns()
 	switch msg.eventType() {

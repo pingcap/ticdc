@@ -107,6 +107,13 @@ func loadReplicaConfig(configFile string, upstreamURI *url.URL, opts *options) *
 		log.Panic("consumer configuration is invalid", zap.Error(err))
 	}
 
+	for _, rule := range replicaConfig.Sink.DispatchRules {
+		if strings.EqualFold(rule.PartitionRule, "ts") {
+			log.Panic("consumer does not support ts partition dispatch rule",
+				zap.Strings("matcher", rule.Matcher))
+		}
+	}
+
 	return replicaConfig
 }
 

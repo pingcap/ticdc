@@ -25,15 +25,20 @@ import (
 )
 
 type inFlightDML struct {
-	tableID  int64
-	commitTs uint64
-	bytes    int64
+	tableID   int64
+	partition int32
+	commitTs  uint64
+	bytes     int64
 }
 
 type inFlightTable struct {
 	schema *common.TableInfo
 	count  int
-	minTs  tsMinTracker
+}
+
+type inFlightPartition struct {
+	count int
+	minTs tsMinTracker
 }
 
 // tsMinTracker caches the minimum CommitTs across active in-flight writes under Writer.mu.
@@ -64,12 +69,14 @@ func (t *tsMinTracker) remove(ts uint64, remainingCount int) {
 	}
 }
 
-func (w *Writer) registerInFlight(dml *event.DMLEvent, bytes int64) {
+func (w *Writer) registerInFlight(dml *event.DMLEvent, partition int32, bytes int64) {
 	item := inFlightDML{
-		tableID:  dml.PhysicalTableID,
-		commitTs: dml.CommitTs,
-		bytes:    bytes,
+		tableID:   dml.PhysicalTableID,
+		partition: partition,
+		commitTs:  dml.CommitTs,
+		bytes:     bytes,
 	}
+	partKey := tablePartition{tableID: item.tableID, partition: partition}
 	rows := int64(dml.Len())
 
 	w.mu.Lock()
@@ -85,8 +92,15 @@ func (w *Writer) registerInFlight(dml *event.DMLEvent, bytes int64) {
 		table = &inFlightTable{schema: dml.TableInfo}
 		w.inFlightTables[item.tableID] = table
 	}
-	table.minTs.add(item.commitTs, table.count)
 	table.count++
+
+	part := w.inFlightPartitions[partKey]
+	if part == nil {
+		part = &inFlightPartition{}
+		w.inFlightPartitions[partKey] = part
+	}
+	part.minTs.add(item.commitTs, part.count)
+	part.count++
 	w.mu.Unlock()
 
 	dml.AddPostFlushFunc(func() {
@@ -107,8 +121,15 @@ func (w *Writer) completeInFlight(id uint64, rows int64) {
 		table.count--
 		if table.count == 0 {
 			delete(w.inFlightTables, item.tableID)
+		}
+
+		partKey := tablePartition{tableID: item.tableID, partition: item.partition}
+		part := w.inFlightPartitions[partKey]
+		part.count--
+		if part.count == 0 {
+			delete(w.inFlightPartitions, partKey)
 		} else {
-			table.minTs.remove(item.commitTs, table.count)
+			part.minTs.remove(item.commitTs, part.count)
 		}
 	}
 	waitCh := w.waitCh
@@ -169,63 +190,64 @@ func (w *Writer) drainInFlight(ctx context.Context) error {
 	})
 }
 
-func (w *Writer) minInFlightCommitTs() (minTs uint64, ok bool) {
+func recordPartitionMinTs(bounds map[tablePartition]uint64, key tablePartition, commitTs uint64) {
+	if prev := bounds[key]; prev == 0 || commitTs < prev {
+		bounds[key] = commitTs
+	}
+}
+
+func (w *Writer) snapshotInFlightBounds(needPartitionBounds bool, dst map[tablePartition]uint64) (globalMin uint64, hasInFlight bool) {
+	if dst != nil {
+		clear(dst)
+	}
+
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
 	if len(w.inFlight) == 0 {
 		return 0, false
 	}
-	if w.inFlightMin.minValid {
-		return w.inFlightMin.minTs, true
-	}
-	for _, item := range w.inFlight {
-		if minTs == 0 || item.commitTs < minTs {
-			minTs = item.commitTs
+
+	needGlobalScan := !w.inFlightMin.minValid
+	needPartScan := false
+	if needPartitionBounds {
+		for _, part := range w.inFlightPartitions {
+			if !part.minTs.minValid {
+				needPartScan = true
+				part.minTs.minTs = 0
+			}
 		}
 	}
-	w.inFlightMin.minTs = minTs
-	w.inFlightMin.minValid = true
-	return minTs, true
-}
 
-func recordTableMinTs(bounds map[int64]uint64, tableID int64, commitTs uint64) {
-	if prev := bounds[tableID]; prev == 0 || commitTs < prev {
-		bounds[tableID] = commitTs
-	}
-}
-
-func (w *Writer) minInFlightCommitTsByTable(dst map[int64]uint64) {
-	clear(dst)
-
-	w.mu.Lock()
-	defer w.mu.Unlock()
-
-	if len(w.inFlightTables) == 0 {
-		return
-	}
-	needRecompute := false
-	for _, table := range w.inFlightTables {
-		if !table.minTs.minValid {
-			needRecompute = true
-			table.minTs.minTs = 0
-		}
-	}
-	if needRecompute {
+	if needGlobalScan || needPartScan {
 		for _, item := range w.inFlight {
-			table := w.inFlightTables[item.tableID]
-			if !table.minTs.minValid &&
-				(table.minTs.minTs == 0 || item.commitTs < table.minTs.minTs) {
-				table.minTs.minTs = item.commitTs
+			if needGlobalScan && (globalMin == 0 || item.commitTs < globalMin) {
+				globalMin = item.commitTs
+			}
+			if needPartScan {
+				part := w.inFlightPartitions[tablePartition{tableID: item.tableID, partition: item.partition}]
+				if !part.minTs.minValid && (part.minTs.minTs == 0 || item.commitTs < part.minTs.minTs) {
+					part.minTs.minTs = item.commitTs
+				}
 			}
 		}
-		for _, table := range w.inFlightTables {
-			if !table.minTs.minValid {
-				table.minTs.minValid = true
+		if needGlobalScan {
+			w.inFlightMin.minTs = globalMin
+			w.inFlightMin.minValid = true
+		}
+		if needPartScan {
+			for _, part := range w.inFlightPartitions {
+				if !part.minTs.minValid {
+					part.minTs.minValid = true
+				}
 			}
 		}
 	}
-	for tableID, table := range w.inFlightTables {
-		dst[tableID] = table.minTs.minTs
+
+	if needPartitionBounds {
+		for key, part := range w.inFlightPartitions {
+			dst[key] = part.minTs.minTs
+		}
 	}
+	return w.inFlightMin.minTs, true
 }

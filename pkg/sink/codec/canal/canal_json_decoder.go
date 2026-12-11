@@ -95,11 +95,7 @@ func (d *decoder) AddKeyValue(_, value []byte) {
 	}
 	d.fastReady = false
 	if len(d.buf) == 0 {
-		if cap(d.pending) > common.MaxFastDecodeScratchBytes {
-			d.pending = nil
-		} else {
-			d.pending = d.pending[:0]
-		}
+		d.pending = common.ResetScratch(d.pending)
 		d.buf = value
 		return
 	}
@@ -107,10 +103,7 @@ func (d *decoder) AddKeyValue(_, value []byte) {
 		n := copy(d.pending[:cap(d.pending)], d.buf)
 		d.pending = append(d.pending[:n], value...)
 	} else {
-		buf := make([]byte, 0, len(d.buf)+len(value))
-		buf = append(buf, d.buf...)
-		buf = append(buf, value...)
-		d.pending = buf
+		d.pending = slices.Concat(d.buf, value)
 	}
 	d.buf = d.pending
 }
@@ -123,11 +116,7 @@ func (d *decoder) HasNext() (common.MessageType, bool) {
 	d.buf = bytes.TrimLeft(d.buf, " \t\r\n")
 	if len(d.buf) == 0 {
 		d.buf = nil
-		if cap(d.pending) > common.MaxFastDecodeScratchBytes {
-			d.pending = nil
-		} else {
-			d.pending = d.pending[:0]
-		}
+		d.pending = common.ResetScratch(d.pending)
 		return common.MessageTypeUnknown, false
 	}
 
@@ -355,9 +344,8 @@ func (d *decoder) canalJSONMessage2DMLEvent(
 	if msg.eventType() == canal.EventType_UPDATE {
 		rowCap = 2
 	}
-	var release func()
-	result.Rows, release = common.NewRowsChunk(tableInfo.GetFieldSlice(), rowCap)
-	result.SetRowsReleaseFunc(release)
+	result.Rows = commonEvent.NewPooledRowsChunk(tableInfo.GetFieldSlice(), rowCap)
+	result.SetPooledRowsCap(rowCap)
 	result.Length++
 
 	columns := tableInfo.GetColumns()

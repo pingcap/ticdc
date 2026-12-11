@@ -598,8 +598,8 @@ func (b *decoder) assembleDMLEvent(key *messageKey, value *messageRow) *commonEv
 	if len(value.Delete) == 0 && len(value.Update) != 0 && len(value.PreColumns) != 0 {
 		rowCap = 2
 	}
-	chk, release := common.NewRowsChunk(tableInfo.GetFieldSlice(), rowCap)
-	result.SetRowsReleaseFunc(release)
+	chk := commonEvent.NewPooledRowsChunk(tableInfo.GetFieldSlice(), rowCap)
+	result.SetPooledRowsCap(rowCap)
 	columns := tableInfo.GetColumns()
 	if len(value.Delete) != 0 {
 		data := collectAllColumnsValue(value.Delete, columns)

@@ -25,6 +25,11 @@ import (
 	"github.com/pingcap/tidb/pkg/util/chunk"
 )
 
+type tablePartition struct {
+	tableID   int64
+	partition int32
+}
+
 type mutationBucket struct {
 	// keys holds active dedup keys belonging to this TSO bucket.
 	keys map[mutationKey]struct{}
@@ -60,56 +65,56 @@ type mutationKey struct {
 // mutationStore tracks active per-table dedup windows and reuses single-goroutine
 // hashers and in-flight bound scratch space.
 type mutationStore struct {
-	// tables indexes active dedup state by physical table ID.
-	tables map[int64]*tableMutations
+	// tables indexes active dedup state by physical table ID and source partition.
+	tables map[tablePartition]*tableMutations
 	// count tracks total active dedup keys across all tables.
 	count int
 	// bytes stores the estimated heap bytes of all retained keys and buckets.
 	bytes int64
-	// pendingBounds is a lazy scratch map populated during per-table checkpoint pruning.
-	pendingBounds map[int64]uint64
-	// inFlightBounds is a lazy scratch map populated during per-table checkpoint pruning.
-	inFlightBounds map[int64]uint64
+	// pendingBounds is a lazy scratch map populated during per-partition checkpoint pruning.
+	pendingBounds map[tablePartition]uint64
+	// inFlightBounds is a lazy scratch map populated during per-partition checkpoint pruning.
+	inFlightBounds map[tablePartition]uint64
 	// hashers computes a 128-bit row key digest using two independent maphash seeds.
 	hashers [2]maphash.Hash
 }
 
 func newMutationStore() mutationStore {
 	s := mutationStore{
-		tables: make(map[int64]*tableMutations),
+		tables: make(map[tablePartition]*tableMutations),
 	}
 	s.hashers[0].SetSeed(rowHashSeeds[0])
 	s.hashers[1].SetSeed(rowHashSeeds[1])
 	return s
 }
 
-func (s *mutationStore) ensureTable(tableID int64) *tableMutations {
-	tm := s.tables[tableID]
+func (s *mutationStore) ensureTable(key tablePartition) *tableMutations {
+	tm := s.tables[key]
 	if tm == nil {
 		tm = &tableMutations{}
-		s.tables[tableID] = tm
+		s.tables[key] = tm
 	}
 	return tm
 }
 
-func (s *mutationStore) advanceTable(tableID int64, watermark, pending, globalCheckpoint uint64) {
-	tm := s.tables[tableID]
+func (s *mutationStore) advanceTable(key tablePartition, watermark, pending, globalCheckpoint uint64) {
+	tm := s.tables[key]
 	if tm == nil {
 		if watermark <= globalCheckpoint {
 			return
 		}
-		tm = s.ensureTable(tableID)
+		tm = s.ensureTable(key)
 	}
 	tm.watermark = max(tm.watermark, watermark)
 	tm.pending = pending
 }
 
 func (s *mutationStore) clearTableWatermarks(globalCheckpoint uint64) {
-	for tableID, tm := range s.tables {
+	for key, tm := range s.tables {
 		tm.watermark = 0
 		tm.pending = 0
 		if tm.count == 0 && tm.checkpoint <= globalCheckpoint {
-			delete(s.tables, tableID)
+			delete(s.tables, key)
 		}
 	}
 }
@@ -128,62 +133,58 @@ func tableThroughWatermark(tm *tableMutations, pendingMinTs, inFlightMinTs uint6
 	return through
 }
 
+func (s *mutationStore) needsPartitionBounds(globalCheckpoint uint64) bool {
+	for _, tm := range s.tables {
+		if tm.watermark > max(globalCheckpoint, tm.checkpoint) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *mutationStore) advanceTableCheckpoints(
 	globalCheckpoint uint64,
-	pendingDML []*event.DMLEvent,
-	fetchInFlightBounds func(map[int64]uint64),
+	pending []pendingDML,
+	inFlightBounds map[tablePartition]uint64,
 ) {
 	if len(s.tables) == 0 {
 		return
 	}
 
-	needTableBounds := false
-	for _, tm := range s.tables {
-		if tm.watermark > max(globalCheckpoint, tm.checkpoint) {
-			needTableBounds = true
-			break
+	needTableBounds := s.needsPartitionBounds(globalCheckpoint)
+	hasPendingBounds := false
+	hasInFlightBounds := len(inFlightBounds) > 0
+	if needTableBounds && len(pending) > 0 {
+		if s.pendingBounds == nil {
+			s.pendingBounds = make(map[tablePartition]uint64)
+		} else {
+			clear(s.pendingBounds)
 		}
+		for _, item := range pending {
+			recordPartitionMinTs(s.pendingBounds, tablePartition{
+				tableID:   item.dml.PhysicalTableID,
+				partition: item.partition,
+			}, item.dml.CommitTs)
+		}
+		hasPendingBounds = true
 	}
 
-	var (
-		hasPendingBounds  bool
-		hasInFlightBounds bool
-	)
-	if needTableBounds {
-		if len(pendingDML) > 0 {
-			if s.pendingBounds == nil {
-				s.pendingBounds = make(map[int64]uint64)
-			} else {
-				clear(s.pendingBounds)
-			}
-			for _, dml := range pendingDML {
-				recordTableMinTs(s.pendingBounds, dml.PhysicalTableID, dml.CommitTs)
-			}
-			hasPendingBounds = true
-		}
-		if s.inFlightBounds == nil {
-			s.inFlightBounds = make(map[int64]uint64)
-		}
-		fetchInFlightBounds(s.inFlightBounds)
-		hasInFlightBounds = len(s.inFlightBounds) > 0
-	}
-
-	for tableID, tm := range s.tables {
+	for key, tm := range s.tables {
 		through := globalCheckpoint
 		if needTableBounds && tm.watermark > max(globalCheckpoint, tm.checkpoint) {
 			var pb, ib uint64
 			if hasPendingBounds {
-				pb = s.pendingBounds[tableID]
+				pb = s.pendingBounds[key]
 			}
 			if hasInFlightBounds {
-				ib = s.inFlightBounds[tableID]
+				ib = inFlightBounds[key]
 			}
 			through = max(through, tableThroughWatermark(tm, pb, ib))
 		}
 		tm.checkpoint = max(tm.checkpoint, through)
 		s.pruneTable(tm)
 		if tm.count == 0 && tm.checkpoint <= globalCheckpoint && tm.watermark <= globalCheckpoint {
-			delete(s.tables, tableID)
+			delete(s.tables, key)
 		}
 	}
 }
@@ -246,46 +247,37 @@ func (s *mutationStore) pruneBucket(tm *tableMutations, bid uint64, b *mutationB
 }
 
 func (s *mutationStore) hashRowKey(
-	info *common.TableInfo,
 	cols []*timodel.ColumnInfo,
-	keyColIDs []int64,
+	keyOffsets []int,
 	rowType common.RowType,
 	keyRow *chunk.Row,
 ) ([2]uint64, bool) {
 	s.hashers[0].Reset()
 	s.hashers[1].Reset()
 
-	var rowTypeTag [1]byte
-	rowTypeTag[0] = byte(rowType)
-	_, _ = s.hashers[0].Write(rowTypeTag[:])
-	_, _ = s.hashers[1].Write(rowTypeTag[:])
-
 	var buf [9]byte
-	writeTaggedBytes := func(tag byte, p []byte) {
+	buf[0] = byte(rowType)
+	_, _ = s.hashers[0].Write(buf[:1])
+	_, _ = s.hashers[1].Write(buf[:1])
+
+	writeHdr := func(tag byte, v uint64) {
 		buf[0] = tag
-		binary.LittleEndian.PutUint64(buf[1:9], uint64(len(p)))
+		binary.LittleEndian.PutUint64(buf[1:9], v)
 		_, _ = s.hashers[0].Write(buf[:9])
 		_, _ = s.hashers[1].Write(buf[:9])
+	}
+	writeBytes := func(tag byte, p []byte) {
+		writeHdr(tag, uint64(len(p)))
 		_, _ = s.hashers[0].Write(p)
 		_, _ = s.hashers[1].Write(p)
 	}
-	writeTaggedString := func(tag byte, str string) {
-		buf[0] = tag
-		binary.LittleEndian.PutUint64(buf[1:9], uint64(len(str)))
-		_, _ = s.hashers[0].Write(buf[:9])
-		_, _ = s.hashers[1].Write(buf[:9])
+	writeString := func(tag byte, str string) {
+		writeHdr(tag, uint64(len(str)))
 		_, _ = s.hashers[0].WriteString(str)
 		_, _ = s.hashers[1].WriteString(str)
 	}
-	writeTaggedUint64 := func(tag byte, u uint64) {
-		buf[0] = tag
-		binary.LittleEndian.PutUint64(buf[1:9], u)
-		_, _ = s.hashers[0].Write(buf[:9])
-		_, _ = s.hashers[1].Write(buf[:9])
-	}
 
-	for _, id := range keyColIDs {
-		offset := info.MustGetColumnOffsetByID(id)
+	for _, offset := range keyOffsets {
 		if keyRow.IsNull(offset) {
 			return [2]uint64{}, false
 		}
@@ -293,13 +285,13 @@ func (s *mutationStore) hashRowKey(
 		switch col.GetType() {
 		case mysql.TypeTiny, mysql.TypeShort, mysql.TypeInt24, mysql.TypeLong, mysql.TypeLonglong:
 			if mysql.HasUnsignedFlag(col.GetFlag()) {
-				writeTaggedUint64(2, keyRow.GetUint64(offset))
+				writeHdr(2, keyRow.GetUint64(offset))
 				continue
 			}
-			writeTaggedUint64(1, uint64(keyRow.GetInt64(offset)))
+			writeHdr(1, uint64(keyRow.GetInt64(offset)))
 		case mysql.TypeString, mysql.TypeVarString, mysql.TypeVarchar,
 			mysql.TypeTinyBlob, mysql.TypeMediumBlob, mysql.TypeLongBlob, mysql.TypeBlob:
-			writeTaggedBytes(3, keyRow.GetBytes(offset))
+			writeBytes(3, keyRow.GetBytes(offset))
 		default:
 			value := common.ExtractColVal(keyRow, col, offset)
 			if value == nil {
@@ -307,15 +299,15 @@ func (s *mutationStore) hashRowKey(
 			}
 			switch v := value.(type) {
 			case int64:
-				writeTaggedUint64(1, uint64(v))
+				writeHdr(1, uint64(v))
 			case uint64:
-				writeTaggedUint64(2, v)
+				writeHdr(2, v)
 			case string:
-				writeTaggedString(3, v)
+				writeString(3, v)
 			case []byte:
-				writeTaggedBytes(3, v)
+				writeBytes(3, v)
 			default:
-				writeTaggedString(0, common.ColumnValueString(value))
+				writeString(0, common.ColumnValueString(value))
 			}
 		}
 	}
@@ -325,8 +317,9 @@ func (s *mutationStore) hashRowKey(
 // filterRows drops replays covered by durable checkpoints or already written in
 // the active window. Rows of a table without a primary or unique key cannot be
 // matched by key once past checkpoint and pass through.
-func (s *mutationStore) filterRows(dml *event.DMLEvent, globalCheckpoint uint64) (*event.DMLEvent, int64) {
-	tm := s.tables[dml.PhysicalTableID]
+func (s *mutationStore) filterRows(dml *event.DMLEvent, partition int32, globalCheckpoint uint64) (*event.DMLEvent, int64) {
+	partKey := tablePartition{tableID: dml.PhysicalTableID, partition: partition}
+	tm := s.tables[partKey]
 	if dml.CommitTs <= globalCheckpoint || (tm != nil && dml.CommitTs <= tm.checkpoint) {
 		return nil, int64(dml.Len())
 	}
@@ -336,6 +329,12 @@ func (s *mutationStore) filterRows(dml *event.DMLEvent, globalCheckpoint uint64)
 		return dml, 0
 	}
 	cols := dml.TableInfo.GetColumns()
+	var offsetBuf [8]int
+	keyOffsets := offsetBuf[:0]
+	for _, id := range keyColIDs {
+		keyOffsets = append(keyOffsets, dml.TableInfo.MustGetColumnOffsetByID(id))
+	}
+
 	bid := dml.CommitTs >> mutationBucketShift
 	var bucket *mutationBucket
 	if tm != nil {
@@ -349,16 +348,13 @@ func (s *mutationStore) filterRows(dml *event.DMLEvent, globalCheckpoint uint64)
 		physicalRows int
 	)
 
-	dml.Rewind()
-	defer dml.Rewind()
-
 	for row, ok := dml.GetNextRow(); ok; row, ok = dml.GetNextRow() {
 		keyRow := row.Row
 		if row.RowType != common.RowTypeInsert {
 			keyRow = row.PreRow
 		}
 
-		rowHash, hasKey := s.hashRowKey(dml.TableInfo, cols, keyColIDs, row.RowType, &keyRow)
+		rowHash, hasKey := s.hashRowKey(cols, keyOffsets, row.RowType, &keyRow)
 		retain := true
 		if hasKey {
 			key := mutationKey{
@@ -372,7 +368,7 @@ func (s *mutationStore) filterRows(dml *event.DMLEvent, globalCheckpoint uint64)
 			}
 			if retain {
 				if tm == nil {
-					tm = s.ensureTable(dml.PhysicalTableID)
+					tm = s.ensureTable(partKey)
 				}
 				bucket = s.recordKey(tm, bucket, bid, key)
 			}
@@ -399,6 +395,7 @@ func (s *mutationStore) filterRows(dml *event.DMLEvent, globalCheckpoint uint64)
 
 	dropped := int64(seen - kept)
 	if keep == nil {
+		dml.Rewind()
 		return dml, dropped
 	}
 	if kept == 0 {

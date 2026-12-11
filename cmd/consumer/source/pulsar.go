@@ -30,6 +30,8 @@ import (
 	"go.uber.org/zap"
 )
 
+var _ Acker = (*pulsarReader)(nil)
+
 // pulsarReader consumes messages from a Pulsar topic and maps partition names
 // to dense zero-based partition indices.
 type pulsarReader struct {
@@ -127,6 +129,16 @@ func (c *pulsarReader) Partitions() int32 {
 	return int32(len(c.partitions))
 }
 
+func (c *pulsarReader) Ack(ctx context.Context, pos AckPosition) error {
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
+	if err := c.consumer.AckIDCumulative(pos.Token.(pulsar.MessageID)); err != nil {
+		return errors.WrapError(errors.ErrInternalCheckFailed, err, "confirm Pulsar messages")
+	}
+	return nil
+}
+
 func (c *pulsarReader) Read(ctx context.Context) ([]*Payload, error) {
 	msg, err := c.consumer.Receive(ctx)
 	if err != nil {
@@ -136,40 +148,36 @@ func (c *pulsarReader) Read(ctx context.Context) ([]*Payload, error) {
 		return nil, err
 	}
 
-	batch := make([]*Payload, 1, min(len(c.consumer.Chan())+1, readBatchRows))
-	batch[0] = c.toPayload(msg)
+	maxCap := min(len(c.consumer.Chan())+1, readBatchRows)
+	elems := make([]Payload, 0, maxCap)
+	elems = append(elems, c.toPayloadValue(msg))
 
-	for len(batch) < readBatchRows {
+	for len(elems) < readBatchRows {
 		select {
 		case cm := <-c.consumer.Chan():
-			batch = append(batch, c.toPayload(cm.Message))
+			elems = append(elems, c.toPayloadValue(cm.Message))
 		default:
-			return batch, nil
+			goto done
 		}
 	}
 
+done:
+	batch := make([]*Payload, len(elems))
+	for i := range elems {
+		batch[i] = &elems[i]
+	}
 	return batch, nil
 }
 
-func (c *pulsarReader) toPayload(message pulsar.Message) *Payload {
-	id := message.ID()
-	key := []byte(message.Key())
-	value := message.Payload()
-
-	return &Payload{
-		Partition: c.partitions[message.Topic()],
-		Key:       key,
-		Value:     value,
-		Ack: func(ctx context.Context) error {
-			if err := context.Cause(ctx); err != nil {
-				return err
-			}
-
-			if err := c.consumer.AckIDCumulative(id); err != nil {
-				return errors.WrapError(errors.ErrInternalCheckFailed, err, "confirm Pulsar messages")
-			}
-
-			return nil
+func (c *pulsarReader) toPayloadValue(message pulsar.Message) Payload {
+	return Payload{
+		Partition:   c.partitions[message.Topic()],
+		Key:         []byte(message.Key()),
+		Value:       message.Payload(),
+		Confirmable: true,
+		AckPos: AckPosition{
+			Partition: c.partitions[message.Topic()],
+			Token:     message.ID(),
 		},
 	}
 }
@@ -184,11 +192,6 @@ func pulsarAuthentication(query url.Values, pulsarConfig config.PulsarConfig, au
 	if pulsarConfig.OAuth2 != nil {
 		oauth2 = *pulsarConfig.OAuth2
 	}
-	oauth2.OAuth2IssuerURL = cmp.Or(authOpts.OAuth2IssuerURL, oauth2.OAuth2IssuerURL)
-	oauth2.OAuth2PrivateKey = cmp.Or(authOpts.OAuth2PrivateKey, oauth2.OAuth2PrivateKey)
-	oauth2.OAuth2ClientID = cmp.Or(authOpts.OAuth2ClientID, oauth2.OAuth2ClientID)
-	oauth2.OAuth2Scope = cmp.Or(authOpts.OAuth2Scope, oauth2.OAuth2Scope)
-	oauth2.OAuth2Audience = cmp.Or(authOpts.OAuth2Audience, oauth2.OAuth2Audience)
 	for name, dst := range map[string]*string{
 		"oauth2-issuer-url":  &oauth2.OAuth2IssuerURL,
 		"oauth2-private-key": &oauth2.OAuth2PrivateKey,

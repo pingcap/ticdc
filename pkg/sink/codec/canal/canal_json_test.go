@@ -1770,11 +1770,10 @@ func benchmarkCanalJSONTableInfo() *commonType.TableInfo {
 	})
 }
 
-func BenchmarkCanalJSONDecoderDML(b *testing.B) {
-	cfg := common.NewConfig(config.ProtocolCanalJSON)
-	cfg.EnableTiDBExtension = true
+func benchmarkCanalJSONRows(tb testing.TB, cfg *common.Config) []*common.Message {
+	tb.Helper()
 	enc, err := NewJSONRowEventEncoder(cfg, nil)
-	require.NoError(b, err)
+	require.NoError(tb, err)
 
 	tInfo := benchmarkCanalJSONTableInfo()
 	msgs := make([]*common.Message, 0, 16)
@@ -1784,7 +1783,7 @@ func BenchmarkCanalJSONDecoderDML(b *testing.B) {
 		chk.AppendInt64(1, int64(i*10))
 		chk.AppendString(2, "68487932199-96439406143-93774651418-31628894025-83583369881")
 		chk.AppendString(3, "29073486737-43615416984-26334895781-01146693622-56160255175")
-		require.NoError(b, enc.AppendRowChangedEvent(b.Context(), "topic", &commonEvent.RowEvent{
+		require.NoError(tb, enc.AppendRowChangedEvent(tb.Context(), "topic", &commonEvent.RowEvent{
 			TableInfo:      tInfo,
 			CommitTs:       uint64(1000 + i),
 			Event:          commonEvent.RowChange{Row: chk.GetRow(0), RowType: commonType.RowTypeInsert},
@@ -1793,7 +1792,47 @@ func BenchmarkCanalJSONDecoderDML(b *testing.B) {
 		}))
 		msgs = append(msgs, enc.Build()...)
 	}
-	require.Len(b, msgs, 16)
+	require.Len(tb, msgs, 16)
+	return msgs
+}
+
+func TestCanalTxnDecoderRetainsCacheAcrossBatches(t *testing.T) {
+	cfg := common.NewConfig(config.ProtocolCanalJSON)
+	cfg.EnableTiDBExtension = true
+	cfg.Terminator = "\n"
+
+	dec := NewTxnDecoder(cfg)
+	// Seed full row schema on batch 1.
+	dec.AddKeyValue(nil, []byte(`{"id":0,"database":"test","table":"t","pkNames":["id"],"isDdl":false,"type":"INSERT","es":1,"ts":1,"sql":"","mysqlType":{"id":"int","v":"varchar(32)"},"data":[{"id":"1","v":"a"}],"old":null,"_tidb":{"commitTs":100}}`+"\n"))
+	tp, ok := dec.HasNext()
+	require.True(t, ok)
+	require.Equal(t, common.MessageTypeRow, tp)
+	require.False(t, dec.fastReady)
+	dec.NextDMLEvent().PostFlush()
+
+	// Single-row batch 2 must reuse cached layout and hit fast path directly.
+	dec.AddKeyValue(nil, []byte(`{"id":0,"database":"test","table":"t","pkNames":["id"],"isDdl":false,"type":"INSERT","es":1,"ts":1,"sql":"","mysqlType":{"id":"int","v":"varchar(32)"},"data":[{"id":"2","v":"b"}],"old":null,"_tidb":{"commitTs":101}}`+"\n"))
+	tp, ok = dec.HasNext()
+	require.True(t, ok)
+	require.Equal(t, common.MessageTypeRow, tp)
+	require.True(t, dec.fastReady)
+	dml := dec.NextDMLEvent()
+	require.Equal(t, int64(2), dml.Rows.GetRow(0).GetInt64(0))
+	dml.PostFlush()
+
+	// Handle-key-only DELETE on an uncached table must not poison d.layout.
+	dec2 := NewTxnDecoder(cfg)
+	dec2.AddKeyValue(nil, []byte(`{"id":0,"database":"test","table":"t_ohk","pkNames":["id"],"isDdl":false,"type":"DELETE","es":1,"ts":1,"sql":"","mysqlType":{"id":"int"},"data":[{"id":"1"}],"old":null,"_tidb":{"commitTs":100,"onlyHandleKey":true}}`+"\n"))
+	_, ok = dec2.HasNext()
+	require.True(t, ok)
+	dec2.NextDMLEvent().PostFlush()
+	require.Nil(t, dec2.layout)
+}
+
+func BenchmarkCanalJSONDecoderDML(b *testing.B) {
+	cfg := common.NewConfig(config.ProtocolCanalJSON)
+	cfg.EnableTiDBExtension = true
+	msgs := benchmarkCanalJSONRows(b, cfg)
 
 	dec, err := NewDecoder(b.Context(), cfg, nil, nil)
 	require.NoError(b, err)
@@ -1821,25 +1860,10 @@ func BenchmarkCanalJSONTxnDecoderDML(b *testing.B) {
 	cfg := common.NewConfig(config.ProtocolCanalJSON)
 	cfg.EnableTiDBExtension = true
 	cfg.Terminator = "\n"
-	enc, err := NewJSONRowEventEncoder(cfg, nil)
-	require.NoError(b, err)
+	msgs := benchmarkCanalJSONRows(b, cfg)
 
-	tInfo := benchmarkCanalJSONTableInfo()
 	var payload []byte
-	for i := range 16 {
-		chk := chunk.NewChunkWithCapacity(tInfo.GetFieldSlice(), 1)
-		chk.AppendInt64(0, int64(i+1))
-		chk.AppendInt64(1, int64(i*10))
-		chk.AppendString(2, "68487932199-96439406143-93774651418-31628894025-83583369881")
-		chk.AppendString(3, "29073486737-43615416984-26334895781-01146693622-56160255175")
-		require.NoError(b, enc.AppendRowChangedEvent(b.Context(), "topic", &commonEvent.RowEvent{
-			TableInfo:      tInfo,
-			CommitTs:       uint64(1000 + i),
-			Event:          commonEvent.RowChange{Row: chk.GetRow(0), RowType: commonType.RowTypeInsert},
-			ColumnSelector: columnselector.NewDefaultColumnSelector(),
-			Callback:       func() {},
-		}))
-		m := enc.Build()[0]
+	for _, m := range msgs {
 		payload = append(payload, m.Value...)
 		payload = append(payload, '\n')
 	}
