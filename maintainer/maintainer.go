@@ -63,10 +63,12 @@ const (
 // 4. checker controller, handled in threadpool, it runs the checkers to dynamically adjust the schedule
 // all threads are read/write information from/to the ReplicationDB
 type Maintainer struct {
-	changefeedID common.ChangeFeedID
-	info         *config.ChangeFeedInfo
-	selfNode     *node.Info
-	controller   *Controller
+	snapshotRunning bool
+	snapshotDone    bool
+	changefeedID    common.ChangeFeedID
+	info            *config.ChangeFeedInfo
+	selfNode        *node.Info
+	controller      *Controller
 
 	pdClock            pdutil.Clock
 	eventCh            *chann.DrainableChann[*Event]
@@ -365,6 +367,16 @@ func (m *Maintainer) HandleEvent(event *Event) bool {
 		m.onMessage(event.message)
 	case EventPeriod:
 		m.onPeriodTask()
+	case EventSnapshotDone:
+		m.snapshotRunning = false
+		if event.snapshotError != nil {
+			m.handleError(event.snapshotError)
+		} else {
+			m.snapshotDone = true
+			if err := m.initialize(); err != nil {
+				m.handleError(err)
+			}
+		}
 	}
 	return false
 }
@@ -452,6 +464,9 @@ func (m *Maintainer) SetDispatcherDrainTarget(target node.ID, epoch uint64) {
 }
 
 func (m *Maintainer) initialize() error {
+	if !m.snapshotBeforeBootstrap() {
+		return nil
+	}
 	start := time.Now()
 	log.Info("start to initialize changefeed maintainer",
 		zap.Stringer("changefeedID", m.changefeedID))
@@ -590,6 +605,19 @@ func (m *Maintainer) onMessage(msg *messaging.TargetMessage) {
 }
 
 func (m *Maintainer) onRemoveMaintainer(cascade, changefeedRemoved bool) {
+	if m.info != nil && m.info.Config != nil && m.info.Config.Snapshot != nil && !m.snapshotDone && !m.initialized.Load() {
+		// Snapshot has not created dispatcher managers. A handoff can stop this
+		// maintainer immediately; the CDC-owned executor is adopted by its successor.
+		m.removing.Store(true)
+		m.cascadeRemoving.Store(cascade)
+		m.changefeedRemoved.Store(changefeedRemoved)
+		m.markRemoved()
+		m.scheduleState.Store(int32(heartbeatpb.ComponentState_Stopped))
+		m.markStatusChanged()
+		m.cancel()
+		return
+	}
+
 	if !m.initialized.Load() && !cascade && !changefeedRemoved {
 		// A non-cascade remove can arrive before bootstrap finishes in move/restart scenarios.
 		// If we mark the maintainer as removing here, later bootstrap responses may be dropped,
@@ -648,6 +676,9 @@ func (m *Maintainer) onRedoPersisted(req *heartbeatpb.RedoResolvedTsProgressMess
 }
 
 func (m *Maintainer) onNodeChanged() {
+	if m.info.Config.Snapshot != nil && !m.snapshotDone {
+		return
+	}
 	addedNodes, removedNodes, requests, responses := m.bootstrapper.HandleNodesChange(m.nodeManager.GetAliveNodes())
 	log.Info("maintainer node changed", zap.Stringer("changefeedID", m.changefeedID),
 		zap.Int("addedCount", len(addedNodes)),

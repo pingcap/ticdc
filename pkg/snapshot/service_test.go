@@ -1,0 +1,88 @@
+// Copyright 2026 PingCAP, Inc. Licensed under Apache-2.0.
+package snapshot
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/golang/mock/gomock"
+	"github.com/pingcap/ticdc/pkg/common"
+	"github.com/pingcap/ticdc/pkg/config"
+	"github.com/pingcap/ticdc/pkg/messaging"
+	messagingmock "github.com/pingcap/ticdc/pkg/messaging/mock"
+	"github.com/pingcap/ticdc/pkg/node"
+	"github.com/pingcap/ticdc/pkg/snapshot/protocol"
+	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/stretchr/testify/require"
+)
+
+func TestRemoteStatusKeepsOriginalExecutorAfterMaintainerMove(t *testing.T) {
+	for _, failed := range []bool{false, true} {
+		t.Run(fmt.Sprint(failed), func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			repo := NewMockRepository(ctrl)
+			nodes := NewMockNodes(ctrl)
+			a := &node.Info{ID: "executor", AdvertiseAddr: "original:8300"}
+			b := &node.Info{ID: "maintainer", AdvertiseAddr: "new:8300"}
+			id := common.NewChangeFeedIDWithName("remote", common.DefaultKeyspaceName)
+			repo.EXPECT().LoadSnapshot(gomock.Any(), id, uint64(7)).Return(&protocol.State{Executor: a.AdvertiseAddr, Phase: "APPLYING"}, nil)
+			nodes.EXPECT().GetAliveNodes().Return(map[node.ID]*node.Info{a.ID: a, b.ID: b})
+			ma := messagingmock.NewMockMessageCenter(ctrl)
+			mb := messagingmock.NewMockMessageCenter(ctrl)
+			for _, mc := range []*messagingmock.MockMessageCenter{ma, mb} {
+				mc.EXPECT().RegisterHandler(controlTopic, gomock.Any())
+				mc.EXPECT().DeRegisterHandler(controlTopic)
+			}
+			sa := NewService(context.Background(), a, nodes, repo, ma, nil)
+			sb := NewService(context.Background(), b, nodes, repo, mb, nil)
+			defer sa.Close(context.Background())
+			defer sb.Close(context.Background())
+			done := make(chan struct{})
+			close(done)
+			j := &execution{epoch: 7, cancel: func() {}, done: done}
+			if failed {
+				j.err = protocol.Invalid("CSE retries exhausted")
+			}
+			sa.jobs[id] = j
+			mb.EXPECT().SendCommand(gomock.Any()).DoAndReturn(func(m *messaging.TargetMessage) error {
+				require.Equal(t, a.ID, m.To)
+				m.From = b.ID
+				return sa.handle(context.Background(), m)
+			})
+			ma.EXPECT().SendCommand(gomock.Any()).DoAndReturn(func(m *messaging.TargetMessage) error {
+				require.Equal(t, b.ID, m.To)
+				m.From = a.ID
+				return sb.handle(context.Background(), m)
+			})
+			cfg := &config.ChangefeedConfig{ChangefeedID: id, Epoch: 7, StartTS: 42, SinkURI: "file:///unused", Snapshot: &protocol.Config{BackupURI: "existing", BackupDigest: strings.Repeat("0", 64)}}
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			err := sb.Bootstrap(ctx, cfg, 1)
+			if failed {
+				require.ErrorContains(t, err, "CSE retries exhausted")
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+type borrowedStorage struct {
+	kv.Storage
+	closed bool
+}
+
+func (s *borrowedStorage) Close() error { s.closed = true; return nil }
+func TestSchemaFreezeDoesNotCloseServerStorage(t *testing.T) {
+	storage := &borrowedStorage{}
+	calls := 0
+	service := &Service{storage: func(context.Context, string) (kv.Storage, error) { calls++; return storage, nil }}
+	cfg := &config.ChangefeedConfig{Filter: &config.FilterConfig{Rules: []string{"invalid-filter-pattern"}}}
+	_, _, err := service.freezeSchema(context.Background(), cfg)
+	require.Error(t, err)
+	require.Equal(t, 1, calls)
+	require.False(t, storage.closed)
+}

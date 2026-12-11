@@ -30,10 +30,11 @@ import (
 )
 
 type franzFactory struct {
-	changefeedID common.ChangeFeedID
-	statistics   *statistics.Statistics
-	client       *kgo.Client
-	closed       atomic.Bool
+	changefeedID   common.ChangeFeedID
+	statistics     *statistics.Statistics
+	client         *kgo.Client
+	closed         atomic.Bool
+	snapshotWorker string
 }
 
 func newFranzFactory(ctx context.Context, o *options, changefeedID common.ChangeFeedID, stats *statistics.Statistics) (Factory, error) {
@@ -56,7 +57,12 @@ func newFranzFactory(ctx context.Context, o *options, changefeedID common.Change
 		return nil, err
 	}
 	producerOpts := producerOptions(o)
-	metricsHook := newMetricsHook(changefeedID)
+	var metricsHook *metricsHook
+	if o.snapshotWorker != "" {
+		metricsHook = newSnapshotMetricsHook(changefeedID, o.snapshotWorker)
+	} else {
+		metricsHook = newMetricsHook(changefeedID)
+	}
 	opts := make([]kgo.Opt, 0, len(clientOpts)+len(producerOpts)+3)
 	opts = append(opts, clientOpts...)
 	opts = append(opts,
@@ -67,7 +73,7 @@ func newFranzFactory(ctx context.Context, o *options, changefeedID common.Change
 
 	client, err := kgo.NewClient(opts...)
 	if err != nil {
-		cleanupMetrics(changefeedID)
+		cleanupFactoryMetrics(changefeedID, o.snapshotWorker)
 		return nil, errors.WrapError(errors.ErrNewKafkaSink, err)
 	}
 
@@ -88,9 +94,10 @@ func newFranzFactory(ctx context.Context, o *options, changefeedID common.Change
 		zap.Duration("readTimeout", o.ReadTimeout),
 		zap.Duration("writeTimeout", o.WriteTimeout))
 	return &franzFactory{
-		changefeedID: changefeedID,
-		statistics:   stats,
-		client:       client,
+		changefeedID:   changefeedID,
+		snapshotWorker: o.snapshotWorker,
+		statistics:     stats,
+		client:         client,
 	}, nil
 }
 
@@ -124,7 +131,7 @@ func (f *franzFactory) Close() {
 	if f.client != nil {
 		f.client.Close()
 	}
-	cleanupMetrics(f.changefeedID)
+	cleanupFactoryMetrics(f.changefeedID, f.snapshotWorker)
 }
 
 func (f *franzFactory) MetricsCollector(AdminClient) MetricsCollector {

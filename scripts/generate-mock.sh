@@ -70,5 +70,8 @@ run_mockgen -source pkg/redo/writer/writer.go -destination pkg/redo/writer/write
 run_mockgen -source downstreamadapter/sink/sink.go -destination downstreamadapter/sink/mock/sink_mock.go -package mock
 run_mockgen -source cmd/consumer/source/source.go -destination cmd/consumer/source/mock/source_mock.go -package mock
 run_mockgen -destination pkg/messaging/mock/message_center_mock.go -package mock github.com/pingcap/ticdc/pkg/messaging MessageCenter
+run_mockgen -destination pkg/snapshot/service_mock_test.go -package snapshot github.com/pingcap/ticdc/pkg/snapshot Nodes,Repository
+run_mockgen -source pkg/snapshot/writer.go -destination pkg/snapshot/output_mock_test.go -package snapshot
+run_mockgen -source pkg/snapshot/bootstrap/interfaces.go -destination pkg/snapshot/bootstrap/interfaces_mock_test.go -package bootstrap
 
 wait_for_batch
