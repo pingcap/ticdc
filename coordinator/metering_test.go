@@ -50,7 +50,7 @@ import (
 )
 
 func meteringFilePath(dir string, ts int64) string {
-	return filepath.Join(dir, "metering/ru", strconv.FormatInt(ts, 10), "ticdc/pool1/cluster_1-0.json.gz")
+	return filepath.Join(dir, "metering/ru", strconv.FormatInt(ts, 10), "ticdc/pool1/cluster_1_1-0.json.gz")
 }
 
 func readMeteringTotals(t *testing.T, paths ...string) map[string]uint64 {
@@ -93,6 +93,7 @@ func flushMeteringByName(t *testing.T, reporter *metering.Reporter, dir string) 
 func newMinimalCoordinator(t *testing.T, ctrl *Controller) *coordinator {
 	t.Helper()
 	c := &coordinator{
+		version:            1,
 		gcTickInterval:     time.Hour,
 		controller:         ctrl,
 		gcCleaner:          gccleaner.New(nil, "test"),
@@ -131,7 +132,7 @@ func newTestMeteringController(
 	cfg.Metering = meteringconfig.NewMeteringConfig().WithLocalFS(dir).WithSharedPoolID("pool1")
 	config.StoreGlobalServerConfig(cfg)
 
-	reporter, err := metering.New()
+	reporter, err := metering.New(1)
 	require.NoError(t, err)
 	t.Cleanup(reporter.Close)
 

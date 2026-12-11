@@ -25,6 +25,7 @@ import (
 	"github.com/pingcap/errors"
 	"github.com/pingcap/log"
 	"github.com/pingcap/metering_sdk/config"
+	"github.com/pingcap/metering_sdk/storage"
 	cerror "github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/security"
 	"github.com/pingcap/ticdc/pkg/util"
@@ -378,7 +379,35 @@ func (c *ServerConfig) ValidateAndAdjust() error {
 	if err = c.Debug.ValidateAndAdjust(); err != nil {
 		return errors.Trace(err)
 	}
+	if err = validateMeteringConfig(c.Metering); err != nil {
+		return err
+	}
 	return nil
+}
+
+func validateMeteringConfig(c *config.MeteringConfig) error {
+	if c == nil || c.Type == "" {
+		return nil
+	}
+	switch c.Type {
+	case storage.ProviderTypeS3, storage.ProviderTypeCOS, storage.ProviderTypeAzure:
+		if strings.TrimSpace(c.Bucket) == "" {
+			return cerror.ErrInvalidServerOption.GenWithStack("metering bucket must not be empty for %s", c.Type)
+		}
+		return nil
+	case storage.ProviderTypeOSS:
+		if strings.TrimSpace(c.Bucket) == "" {
+			return cerror.ErrInvalidServerOption.GenWithStack("metering bucket must not be empty for %s", c.Type)
+		}
+		if strings.TrimSpace(c.Region) == "" {
+			return cerror.ErrInvalidServerOption.GenWithStack("metering region must not be empty for %s", c.Type)
+		}
+		return nil
+	case storage.ProviderTypeLocalFS:
+		return nil
+	default:
+		return cerror.ErrInvalidServerOption.GenWithStack("unsupported metering storage type: %s", c.Type)
+	}
 }
 
 // GetDefaultServerConfig returns the default server config

@@ -83,6 +83,32 @@ session-token = "test-token"
 		require.Contains(t, logged, visible)
 	}
 	require.Equal(t, "test-secret", cfg.Metering.AWS.SecretAccessKey)
+
+	for _, tc := range []struct {
+		m       *config.MeteringConfig
+		wantErr string
+	}{
+		{m: &config.MeteringConfig{Bucket: "unused"}},
+		{m: config.NewMeteringConfig().WithLocalFS(t.TempDir())},
+		{m: config.NewMeteringConfig().WithOSS("cn-hangzhou", "bkt")},
+		{m: &config.MeteringConfig{Type: "unknown"}, wantErr: "unsupported metering storage type"},
+		{m: &config.MeteringConfig{Type: "gcs", Bucket: "bkt"}, wantErr: "unsupported metering storage type"},
+		{m: &config.MeteringConfig{Type: "s3"}, wantErr: "metering bucket must not be empty"},
+		{m: &config.MeteringConfig{Type: "cos"}, wantErr: "metering bucket must not be empty"},
+		{m: &config.MeteringConfig{Type: "azure"}, wantErr: "metering bucket must not be empty"},
+		{m: &config.MeteringConfig{Type: "oss", Region: "cn-hangzhou"}, wantErr: "metering bucket must not be empty"},
+		{m: &config.MeteringConfig{Type: "oss", Bucket: "bkt"}, wantErr: "metering region must not be empty"},
+	} {
+		c := GetDefaultServerConfig()
+		c.Metering = tc.m
+		err := c.ValidateAndAdjust()
+		if tc.wantErr != "" {
+			require.ErrorIs(t, err, errors.ErrInvalidServerOption)
+			require.ErrorContains(t, err, tc.wantErr)
+			continue
+		}
+		require.NoError(t, err)
+	}
 }
 
 func TestServerConfigStringMasksKMSCredentials(t *testing.T) {

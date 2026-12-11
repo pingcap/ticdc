@@ -93,7 +93,7 @@ function collect_object_totals() {
 		return 0
 	fi
 
-	local path_regex="^${METERING_PREFIX}/metering/ru/[0-9]+/ticdc/${METERING_POOL_ID}/${METERING_SELF_ID}-0\\.json\\.gz$"
+	local path_regex="^${METERING_PREFIX}/metering/ru/[0-9]+/ticdc/${METERING_POOL_ID}/${METERING_SELF_ID}_[0-9]+-0\\.json\\.gz$"
 	local -a json_files=()
 	local idx=0
 	while IFS= read -r key; do

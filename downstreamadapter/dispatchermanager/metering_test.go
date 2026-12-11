@@ -79,6 +79,13 @@ func TestDispatcherManagerStopWritePathFlushesMetering(t *testing.T) {
 	dm3.stopWritePath(true)
 	dm3.heartbeatRequestQueue.Close()
 	require.Nil(t, dm3.heartbeatRequestQueue.Dequeue(t.Context()))
+
+	dm4 := createTestManager(t)
+	dm4.heartbeatRequestQueue = &HeartbeatRequestQueue{queue: make(chan *HeartBeatRequestWithTargetID, 1)}
+	dm4.heartbeatRequestQueue.Enqueue(&HeartBeatRequestWithTargetID{TargetID: node.ID("maintainer-1")})
+	require.True(t, dm4.TryUpdateMaintainer(node.ID("maintainer-1"), 1))
+	dm4.meteringBytes.Add(99)
+	dm4.stopWritePath(false)
 }
 
 func TestDispatcherManagerAttachMetering(t *testing.T) {

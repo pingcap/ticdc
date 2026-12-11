@@ -16,6 +16,7 @@ package metering
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -46,11 +47,12 @@ type Record struct {
 }
 
 type Uploader struct {
-	mu      sync.Mutex
-	writer  *metering.MeteringWriter
-	tracker *uploadTracker
-	selfID  string
-	closed  bool
+	mu         sync.Mutex
+	writer     *metering.MeteringWriter
+	tracker    *uploadTracker
+	selfID     string
+	uploadedTS int64
+	closed     bool
 }
 
 // uploadTracker records whether the active write attempt invoked storage Upload so a
@@ -69,11 +71,14 @@ func IsEnabled(c *config.MeteringConfig) bool {
 	return c != nil && c.Type != ""
 }
 
-func NewUploader(c *config.MeteringConfig, clusterID string) (*Uploader, error) {
+func NewUploader(c *config.MeteringConfig, clusterID string, coordinatorVersion int64) (*Uploader, error) {
 	// Replace '-' with '_' because the SDK forbids dashes in self_id path segments.
-	selfID := strings.ReplaceAll(strings.TrimSpace(clusterID), "-", "_")
-	if selfID == "" {
+	normalizedClusterID := strings.ReplaceAll(strings.TrimSpace(clusterID), "-", "_")
+	if normalizedClusterID == "" {
 		return nil, errors.ErrInvalidServerOption.GenWithStack("metering: cluster-id must not be empty")
+	}
+	if coordinatorVersion < 0 {
+		return nil, errors.ErrInvalidServerOption.GenWithStack("metering: coordinator version must be non-negative")
 	}
 	provider, err := storage.NewObjectStorageProvider(c.ToProviderConfig())
 	if err != nil {
@@ -83,7 +88,7 @@ func NewUploader(c *config.MeteringConfig, clusterID string) (*Uploader, error) 
 	return &Uploader{
 		writer:  metering.NewMeteringWriterFromConfig(tracker, config.DefaultConfig().WithOverwriteExisting(false), c),
 		tracker: tracker,
-		selfID:  selfID,
+		selfID:  fmt.Sprintf("%s_%d", normalizedClusterID, coordinatorVersion),
 	}, nil
 }
 
@@ -119,7 +124,7 @@ func (u *Uploader) Upload(ctx context.Context, timestamp int64, records []Record
 }
 
 func (u *Uploader) write(ctx context.Context, data *meteringCommon.MeteringData) error {
-	u.tracker.uploaded = false
+	u.tracker.uploaded = u.uploadedTS == data.Timestamp
 
 	// Retry transient storage/network failures so periodic uploads do not immediately fail and trigger
 	// coordinator resign (which drops unreported in-memory deltas). With 5 tries, an 8s per-attempt
@@ -133,8 +138,8 @@ func (u *Uploader) write(ctx context.Context, data *meteringCommon.MeteringData)
 			return nil
 		}
 		if errors.Is(err, writer.ErrFileExists) && u.tracker.uploaded {
-			// A prior attempt confirmed absence before calling Upload, so ErrFileExists on
-			// retry means that earlier Upload succeeded on storage.
+			// A prior attempt confirmed absence before calling Upload, and self_id isolates
+			// this coordinator term, so ErrFileExists means that earlier Upload succeeded.
 			return nil
 		}
 		return err
@@ -143,6 +148,10 @@ func (u *Uploader) write(ctx context.Context, data *meteringCommon.MeteringData)
 		retry.WithMaxTries(5),
 		retry.WithIsRetryableErr(isRetryableUploadError),
 	)
+	u.uploadedTS = 0
+	if err != nil && u.tracker.uploaded {
+		u.uploadedTS = data.Timestamp
+	}
 	return errors.WrapError(errors.ErrExternalStorageAPI, util.MaskSensitiveDataInURLError(err))
 }
 

@@ -1127,10 +1127,13 @@ func (e *DispatcherManager) stopWritePath(cancelFirst bool) {
 			ChangefeedID: e.changefeedID.ToPB(),
 		}
 		e.attachMetering(req)
-		e.heartbeatRequestQueue.Enqueue(&HeartBeatRequestWithTargetID{
+		if !e.heartbeatRequestQueue.TryEnqueue(&HeartBeatRequestWithTargetID{
 			TargetID: e.GetMaintainerID(),
 			Request:  req,
-		})
+		}) {
+			log.Warn("heartbeat request queue is full, skip final metering heartbeat",
+				zap.Stringer("changefeedID", e.changefeedID))
+		}
 	}
 
 	if heartbeatCollector, ok := appcontext.TryGetService[*HeartBeatCollector](appcontext.HeartbeatCollector); ok {

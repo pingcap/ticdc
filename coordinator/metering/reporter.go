@@ -33,12 +33,12 @@ type Reporter struct {
 	accumulator *accumulator
 }
 
-func New() (*Reporter, error) {
+func New(coordinatorVersion int64) (*Reporter, error) {
 	serverCfg := config.GetGlobalServerConfig()
 	if !metering.IsEnabled(serverCfg.Metering) {
 		return nil, nil
 	}
-	uploader, err := metering.NewUploader(serverCfg.Metering, serverCfg.ClusterID)
+	uploader, err := metering.NewUploader(serverCfg.Metering, serverCfg.ClusterID, coordinatorVersion)
 	if err != nil {
 		return nil, err
 	}
@@ -72,12 +72,11 @@ func (r *Reporter) Run(ctx context.Context) error {
 	for {
 		select {
 		case <-ctx.Done():
-			r.flushOnShutdown()
+			r.flushOnShutdown(0, nil, 0)
 			return nil
 		case tickTime := <-ticker.C:
-			err := r.reportAt(ctx, tickTime)
+			err := r.reportTick(ctx, tickTime)
 			if errors.Is(err, context.Canceled) {
-				r.flushOnShutdown()
 				return nil
 			}
 			if err != nil && !errors.Is(err, writer.ErrFileExists) {
@@ -90,12 +89,28 @@ func (r *Reporter) Run(ctx context.Context) error {
 	}
 }
 
-func (r *Reporter) reportAt(ctx context.Context, reportTime time.Time) error {
+func (r *Reporter) reportTick(ctx context.Context, tickTime time.Time) error {
 	records, total := r.accumulator.snapshot()
 	if len(records) == 0 {
 		return nil
 	}
-	ts := reportTime.Truncate(time.Minute).Unix()
+	ts := tickTime.Truncate(time.Minute).Unix()
+	err := r.uploadBatch(ctx, ts, records, total)
+	if errors.Is(err, context.Canceled) {
+		r.flushOnShutdown(ts, records, total)
+	}
+	return err
+}
+
+func (r *Reporter) reportAt(ctx context.Context, reportTime time.Time) error {
+	records, total := r.accumulator.snapshot()
+	return r.uploadBatch(ctx, reportTime.Truncate(time.Minute).Unix(), records, total)
+}
+
+func (r *Reporter) uploadBatch(ctx context.Context, ts int64, records []metering.Record, total uint64) error {
+	if len(records) == 0 {
+		return nil
+	}
 
 	start := time.Now()
 	err := r.uploader.Upload(ctx, ts, records)
@@ -116,13 +131,29 @@ func (r *Reporter) reportAt(ctx context.Context, reportTime time.Time) error {
 	return nil
 }
 
-func (r *Reporter) flushOnShutdown() {
+func (r *Reporter) flushOnShutdown(interruptedTS int64, interruptedRecords []metering.Record, interruptedTotal uint64) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	if len(interruptedRecords) > 0 {
+		// Resolve an interrupted periodic upload on its original minute slot first so
+		// an already-persisted PUT is never re-uploaded under a different minute key.
+		err := r.uploadBatch(ctx, interruptedTS, interruptedRecords, interruptedTotal)
+		if err != nil && !errors.Is(err, writer.ErrFileExists) {
+			log.Error("flush traffic metering on shutdown failed",
+				zap.Int64("timestamp", interruptedTS),
+				zap.Error(err))
+			return
+		}
+	}
+
 	// Start from the next whole-minute slot because the current minute is typically already
 	// occupied by the periodic upload (OverwriteExisting = false). On ErrFileExists from rapid
 	// failovers, advance by 1 minute per retry (up to 5 tries within the 10s shutdown budget).
 	flushTS := time.Now().Truncate(time.Minute).Add(time.Minute)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
+	if flushTS.Unix() == interruptedTS {
+		flushTS = flushTS.Add(time.Minute)
+	}
 
 	err := retry.Do(ctx, func() error {
 		err := r.reportAt(ctx, flushTS)

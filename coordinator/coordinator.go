@@ -174,7 +174,7 @@ func (c *coordinator) Run(ctx context.Context) error {
 	c.cancel = cancel
 	defer cancel()
 
-	reporter, err := metering.New()
+	reporter, err := metering.New(c.version)
 	if err != nil {
 		return err
 	}

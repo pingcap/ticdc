@@ -56,21 +56,17 @@ func TestUploaderRecords(t *testing.T) {
 			EffectiveBytes: 42,
 		},
 	}
-	u, err := metering.NewUploader(cfg, "cluster-a")
+	u, err := metering.NewUploader(cfg, "cluster-a", 1)
 	require.NoError(t, err)
 	defer u.Close()
 
 	ts := time.Now().Truncate(time.Minute).Unix()
 	require.NoError(t, u.Upload(t.Context(), ts, records))
 
-	checkRecords := func(timestamp int64, expected []metering.Record) {
+	checkRecords := func(timestamp int64, selfID string, expected []metering.Record) {
 		t.Helper()
 		base := filepath.Join(dir, "test/metering/ru", strconv.FormatInt(timestamp, 10), "ticdc/1234567890123456789")
-		paths, globErr := filepath.Glob(filepath.Join(base, "*.json.gz"))
-		require.NoError(t, globErr)
-		require.Len(t, paths, 1)
-
-		f, openErr := os.Open(filepath.Join(base, "cluster_a-0.json.gz"))
+		f, openErr := os.Open(filepath.Join(base, selfID+"-0.json.gz"))
 		require.NoError(t, openErr)
 		gz, gzErr := gzip.NewReader(f)
 		require.NoError(t, gzErr)
@@ -95,7 +91,7 @@ func TestUploaderRecords(t *testing.T) {
 		require.NoError(t, f.Close())
 		require.Equal(t, timestamp, payload.Timestamp)
 		require.Equal(t, "ticdc", payload.Category)
-		require.Equal(t, "cluster_a", payload.SelfID)
+		require.Equal(t, selfID, payload.SelfID)
 		require.Equal(t, "1234567890123456789", payload.SharedPoolID)
 		require.Zero(t, payload.Part)
 		require.Len(t, payload.Data, len(expected))
@@ -107,16 +103,16 @@ func TestUploaderRecords(t *testing.T) {
 			require.Equal(t, metering.BytesUnit, payload.Data[i].EffectiveBytes.Unit)
 		}
 	}
-	checkRecords(ts, records)
+	checkRecords(ts, "cluster_a_1", records)
 
 	provider, err := storage.NewObjectStorageProvider(cfg.ToProviderConfig())
 	require.NoError(t, err)
 	reader := meteringreader.NewMeteringReader(provider, config.DefaultConfig())
 	defer reader.Close()
-	path := fmt.Sprintf("metering/ru/%d/ticdc/1234567890123456789/cluster_a-0.json.gz", ts)
+	path := fmt.Sprintf("metering/ru/%d/ticdc/1234567890123456789/cluster_a_1-0.json.gz", ts)
 	info, err := reader.GetFileInfo(path)
 	require.NoError(t, err)
-	require.Equal(t, "cluster_a", info.SelfID)
+	require.Equal(t, "cluster_a_1", info.SelfID)
 	data, err := reader.ReadFile(t.Context(), path)
 	require.NoError(t, err)
 	require.Len(t, data.Data, 2)
@@ -128,12 +124,20 @@ func TestUploaderRecords(t *testing.T) {
 	}}
 	err = u.Upload(t.Context(), ts, updated)
 	require.ErrorIs(t, err, writer.ErrFileExists)
-	checkRecords(ts, records)
+	checkRecords(ts, "cluster_a_1", records)
+
+	// Overlapping coordinator terms target distinct objects and do not overwrite each other.
+	u2, err := metering.NewUploader(cfg, "cluster-a", 2)
+	require.NoError(t, err)
+	defer u2.Close()
+	require.NoError(t, u2.Upload(t.Context(), ts, updated))
+	checkRecords(ts, "cluster_a_1", records)
+	checkRecords(ts, "cluster_a_2", updated)
 
 	nextTS := ts + 60
 	require.NoError(t, u.Upload(t.Context(), nextTS, updated))
-	checkRecords(ts, records)
-	checkRecords(nextTS, updated)
+	checkRecords(ts, "cluster_a_1", records)
+	checkRecords(nextTS, "cluster_a_1", updated)
 
 	u.Close()
 	u.Close()
@@ -221,7 +225,7 @@ func TestUploaderUploadFailuresAndExists(t *testing.T) {
 			defer server.Close()
 			cfg := config.NewMeteringConfig().WithS3("us-east-1", "bucket").WithEndpoint(server.URL).
 				WithAWSConfig(&config.MeteringAWSConfig{AccessKey: "test", SecretAccessKey: "test", S3ForcePathStyle: true})
-			uploader, err := metering.NewUploader(cfg, "default")
+			uploader, err := metering.NewUploader(cfg, "default", 1)
 			require.NoError(t, err)
 			defer uploader.Close()
 			ts := time.Now().Truncate(time.Minute).Unix()
@@ -267,10 +271,12 @@ func TestUploaderUploadFailuresAndExists(t *testing.T) {
 func TestUploaderCancellationAndValidation(t *testing.T) {
 	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
 	dir := t.TempDir()
-	_, err := metering.NewUploader(config.NewMeteringConfig().WithLocalFS(dir), "   ")
+	_, err := metering.NewUploader(config.NewMeteringConfig().WithLocalFS(dir), "   ", 1)
+	require.ErrorIs(t, err, errors.ErrInvalidServerOption)
+	_, err = metering.NewUploader(config.NewMeteringConfig().WithLocalFS(dir), "default", -1)
 	require.ErrorIs(t, err, errors.ErrInvalidServerOption)
 
-	u, err := metering.NewUploader(config.NewMeteringConfig().WithLocalFS(dir), "default")
+	u, err := metering.NewUploader(config.NewMeteringConfig().WithLocalFS(dir), "default", 1)
 	require.NoError(t, err)
 	defer u.Close()
 

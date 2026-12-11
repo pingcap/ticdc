@@ -44,10 +44,11 @@ type DispatcherOrchestrator struct {
 	// initializingDispatcherManagers tracks managers that have been allocated
 	// but are not yet visible in dispatcherManagers.
 	initializingDispatcherManagers map[common.ChangeFeedID]*dispatchermanager.DispatcherManager
-	// closedMaintainerEpochs remembers the highest epoch that closed a manager.
+	// closedMaintainerEpochs remembers the highest epoch that closed a manager
+	// and its final metering snapshot for idempotent close-response retries.
 	// Map presence is meaningful because epoch 0 is a valid compatibility epoch.
 	// The tombstone prevents a delayed old bootstrap from recreating the manager after close.
-	closedMaintainerEpochs map[common.ChangeFeedID]uint64
+	closedMaintainerEpochs map[common.ChangeFeedID]closedMaintainerTombstone
 
 	// shards partition changefeed control messages by changefeed ID. Each shard keeps
 	// the existing FIFO queue semantics, while different shards can process messages
@@ -64,6 +65,12 @@ type DispatcherOrchestrator struct {
 	msgGuardWaitGroup util.GuardedWaitGroup
 }
 
+type closedMaintainerTombstone struct {
+	maintainerEpoch uint64
+	dmEpoch         uint64
+	meteringBytes   uint64
+}
+
 const (
 	// dispatcherOrchestratorShardCount is intentionally fixed to a small value.
 	// The goal is to break the global head-of-line blocking without introducing
@@ -76,7 +83,7 @@ func New() *DispatcherOrchestrator {
 		mc:                             appcontext.GetService[messaging.MessageCenter](appcontext.MessageCenter),
 		dispatcherManagers:             make(map[common.ChangeFeedID]*dispatchermanager.DispatcherManager),
 		initializingDispatcherManagers: make(map[common.ChangeFeedID]*dispatchermanager.DispatcherManager),
-		closedMaintainerEpochs:         make(map[common.ChangeFeedID]uint64),
+		closedMaintainerEpochs:         make(map[common.ChangeFeedID]closedMaintainerTombstone),
 		shards:                         make([]*orchestratorShard, dispatcherOrchestratorShardCount),
 	}
 	for i := range m.shards {
@@ -198,7 +205,7 @@ func (m *DispatcherOrchestrator) handleBootstrapRequest(
 	// must run outside the mutex to let unrelated shards progress concurrently.
 	m.mutex.Lock()
 	manager, exists := m.dispatcherManagers[cfId]
-	closedEpoch, closed := m.closedMaintainerEpochs[cfId]
+	closedTombstone, closed := m.closedMaintainerEpochs[cfId]
 	m.mutex.Unlock()
 
 	if exists && manager.IsClosingOrClosed() {
@@ -210,8 +217,14 @@ func (m *DispatcherOrchestrator) handleBootstrapRequest(
 		}
 		m.mutex.Lock()
 		delete(m.dispatcherManagers, cfId)
-		m.recordClosedMaintainerEpochLocked(cfId, manager.GetMaintainerEpoch(), false)
-		closedEpoch, closed = m.closedMaintainerEpochs[cfId]
+		m.recordClosedMaintainerSnapshotLocked(
+			cfId,
+			manager.GetMaintainerEpoch(),
+			false,
+			manager.GetDmEpoch(),
+			manager.GetMeteringBytes(),
+		)
+		closedTombstone, closed = m.closedMaintainerEpochs[cfId]
 		m.mutex.Unlock()
 		manager.MaintainerFenceMu.Unlock()
 		dispatcherManagerGauge.WithLabelValues(cfId.Keyspace(), cfId.Name()).Dec()
@@ -220,12 +233,12 @@ func (m *DispatcherOrchestrator) handleBootstrapRequest(
 
 	var err error
 	if !exists {
-		if closed && (maintainerEpoch == 0 || maintainerEpoch <= closedEpoch) {
+		if closed && (maintainerEpoch == 0 || maintainerEpoch <= closedTombstone.maintainerEpoch) {
 			log.Warn("drop stale maintainer bootstrap request after close",
 				zap.String("changefeed", cfId.Name()),
 				zap.String("from", from.String()),
 				zap.Uint64("requestMaintainerEpoch", maintainerEpoch),
-				zap.Uint64("closedMaintainerEpoch", closedEpoch))
+				zap.Uint64("closedMaintainerEpoch", closedTombstone.maintainerEpoch))
 			return nil
 		}
 		cfConfig := &config.ChangefeedConfig{}
@@ -694,6 +707,11 @@ func (m *DispatcherOrchestrator) handleCloseRequest(
 	m.mutex.Lock()
 	manager, ok := m.dispatcherManagers[cfId]
 	if !ok {
+		if tombstone, hasTombstone := m.closedMaintainerEpochs[cfId]; hasTombstone &&
+			tombstone.maintainerEpoch == req.MaintainerEpoch && tombstone.dmEpoch != 0 {
+			response.DmEpoch = tombstone.dmEpoch
+			response.MeteringBytes = tombstone.meteringBytes
+		}
 		m.recordClosedMaintainerEpochLocked(cfId, req.MaintainerEpoch, req.Removed)
 	}
 	m.mutex.Unlock()
@@ -709,10 +727,13 @@ func (m *DispatcherOrchestrator) handleCloseRequest(
 			m.recordClosedMaintainerEpochLocked(cfId, req.MaintainerEpoch, req.Removed)
 			m.mutex.Unlock()
 			if closed := manager.TryClose(req.Removed); closed {
-				response.DmEpoch = manager.GetDmEpoch()
-				response.MeteringBytes = manager.GetMeteringBytes()
+				dmEpoch := manager.GetDmEpoch()
+				meteringBytes := manager.GetMeteringBytes()
+				response.DmEpoch = dmEpoch
+				response.MeteringBytes = meteringBytes
 				m.mutex.Lock()
 				delete(m.dispatcherManagers, cfId)
+				m.recordClosedMaintainerSnapshotLocked(cfId, req.MaintainerEpoch, req.Removed, dmEpoch, meteringBytes)
 				m.mutex.Unlock()
 				decGauge = true
 				response.Success = true
@@ -813,11 +834,32 @@ func (m *DispatcherOrchestrator) recordClosedMaintainerEpochLocked(cfID common.C
 		// for removal so mixed-version resume can still bootstrap in compat mode.
 		return
 	}
-	closedEpoch, ok := m.closedMaintainerEpochs[cfID]
-	if ok && closedEpoch >= maintainerEpoch {
+	closedEntry, ok := m.closedMaintainerEpochs[cfID]
+	if ok && closedEntry.maintainerEpoch >= maintainerEpoch {
 		return
 	}
-	m.closedMaintainerEpochs[cfID] = maintainerEpoch
+	m.closedMaintainerEpochs[cfID] = closedMaintainerTombstone{maintainerEpoch: maintainerEpoch}
+}
+
+func (m *DispatcherOrchestrator) recordClosedMaintainerSnapshotLocked(
+	cfID common.ChangeFeedID,
+	maintainerEpoch uint64,
+	removed bool,
+	dmEpoch uint64,
+	meteringBytes uint64,
+) {
+	if maintainerEpoch == 0 && !removed {
+		return
+	}
+	closedEntry, ok := m.closedMaintainerEpochs[cfID]
+	if ok && closedEntry.maintainerEpoch > maintainerEpoch {
+		return
+	}
+	m.closedMaintainerEpochs[cfID] = closedMaintainerTombstone{
+		maintainerEpoch: maintainerEpoch,
+		dmEpoch:         dmEpoch,
+		meteringBytes:   meteringBytes,
+	}
 }
 
 func createBootstrapResponse(

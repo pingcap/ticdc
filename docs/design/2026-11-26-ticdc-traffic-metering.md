@@ -137,7 +137,7 @@ Measuring "effective data confirmed delivered to the downstream sink" treats at-
 
 - **Invariant 1 (Bootstrap First-Packet Anchoring)**: taking over surviving upstream instances via `MaintainerBootstrapResponse` or `CoordinatorBootstrapResponse` initializes the `lastTotal` baseline from the bootstrap packet so pre-takeover totals are not re-counted.
 - **Invariant 2 (Strict Generation Monotonicity)**: `lastTotal` resets from `0` only when a strictly higher `dm_epoch` or `maintainer_epoch` is observed; stale packets from lower generations are discarded.
-- **Invariant 3 (No Cross-Minute Re-Upload of Failed Writes)**: retries within one `Upload` call target the same minute object under `OverwriteExisting = false` (catching prior persisted retries via `ErrFileExists`). After per-upload retries fail, `Reporter.Run` returns an error and triggers `resign` without carrying the failed batch into a later minute object, and shutdown flush runs inside `Reporter.Run` only on cancellation.
+- **Invariant 3 (No Cross-Minute Re-Upload of Failed Writes)**: retries within one `Upload` call target the same minute object under `OverwriteExisting = false` (catching prior persisted retries via `ErrFileExists`). After per-upload retries fail, `Reporter.Run` returns an error and triggers `resign` without carrying the failed batch into a later minute object; on cancellation, shutdown flush runs inside `Reporter.Run` and resolves any interrupted periodic upload against its original minute key within the shutdown budget before flushing remaining uncommitted deltas.
 
 **Mixed-Version Rolling Upgrade (Arbitrary Order)**:
 
@@ -169,15 +169,15 @@ assume-role-arn = "arn:aws:iam::123456789012:role/ticdc-metering"
 During its term, Coordinator uploads per-minute **incremental traffic deltas** for each changefeed to object storage via the Metering SDK (`github.com/pingcap/metering_sdk`), leaving final cumulative summation over time windows to the downstream billing system.
 
 - **Object path and topology mapping**: `<prefix>/metering/ru/<minute-unix>/ticdc/<shared_pool_id>/<self_id>-<part>.json.gz`, where `shared_pool_id` maps to the physical cluster ID, `cluster_id` in `data[]` maps to the logical cluster ID (`keyspace_name`), and `changefeed` maps to the globally unique internal changefeed name.
-- **File grouping and `self_id`**: `self_id` is derived by replacing `-` with `_` in the cluster's `cluster-id`, satisfying the SDK's path-identifier constraints. Because `cluster-id` defaults to `default`, multiple TiCDC clusters sharing the same `bucket`, `prefix`, and `shared_pool_id` must configure distinct `cluster-id` values to avoid object-name collisions. Each cycle merges all changefeeds with non-zero deltas across the cluster into a single object, avoiding timeouts and small-file explosion across many keyspaces.
-- **Overwrite protection and pagination**: overwrite within the same minute is disabled (`OverwriteExisting = false`) so retries or overlapping failover writes cannot clobber a previously uploaded delta; if an existing-file conflict occurs, in-memory deltas are preserved and merged into the next whole-minute upload. Single-cycle pagination is disabled by default (one file per minute), while multi-`-part` splitting across `data[]` elements remains supported. The configured `prefix` is passed through directly to the Metering SDK.
+- **File grouping and `self_id`**: `self_id` is formed as `<normalized_cluster_id>_<coordinator_version>` (replacing `-` with `_` in `cluster-id` to satisfy the SDK's path-identifier constraints). Including `coordinator_version` isolates overlapping coordinator terms so an old term cannot overwrite or collide with a new coordinator's objects under the same minute prefix. Because `cluster-id` defaults to `default`, multiple TiCDC clusters sharing the same `bucket`, `prefix`, and `shared_pool_id` must configure distinct `cluster-id` values to avoid object-name collisions. Each cycle merges all changefeeds with non-zero deltas across the cluster into a single object, avoiding timeouts and small-file explosion across many keyspaces.
+- **Overwrite protection and pagination**: overwrite within the same minute is disabled (`OverwriteExisting = false`) so retries within a term cannot clobber a previously uploaded delta; if an existing-file conflict occurs, in-memory deltas are preserved and merged into the next whole-minute upload. Single-cycle pagination is disabled by default (one file per minute), while multi-`-part` splitting across `data[]` elements remains supported. The configured `prefix` is passed through directly to the Metering SDK.
 - **Flat record schema**: `data[]` uses a flat schema where each entry represents one changefeed without redundant fixed category labels or internal UUIDs:
 
 ```json
 {
   "timestamp": 1788912000,
   "category": "ticdc",
-  "self_id": "default",
+  "self_id": "default_1",
   "shared_pool_id": "1234567890123456789",
   "part": 0,
   "data": [
