@@ -553,8 +553,7 @@ func buildDMLEvent(msg *message, tableInfo *commonType.TableInfo, enableRowCheck
 	if msg.Type == DMLTypeUpdate {
 		rowCap = 2
 	}
-	chk := commonEvent.NewPooledRowsChunk(tableInfo.GetFieldSlice(), rowCap)
-	result.SetPooledRowsCap(rowCap)
+	chk := common.NewPooledRowsChunk(tableInfo.GetFieldSlice(), rowCap)
 	columns := tableInfo.GetColumns()
 	switch msg.Type {
 	case DMLTypeDelete:

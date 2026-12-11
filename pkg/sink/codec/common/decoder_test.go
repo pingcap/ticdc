@@ -40,47 +40,46 @@ func TestNewPooledRowsChunkSkipsPoolingOversizedChunks(t *testing.T) {
 		Columns: []*timodel.ColumnInfo{col},
 	})
 	fields := tableInfo.GetFieldSlice()
-	const maxPooledBytes int64 = 64 << 10
 
 	grown := &commonEvent.DMLEvent{
 		TableInfo: tableInfo,
-		Rows:      commonEvent.NewPooledRowsChunk(fields, 1),
+		Rows:      NewPooledRowsChunk(fields, 1),
+		RowTypes:  RowTypesInsert[:1:1],
 	}
-	grown.SetPooledRowsCap(1)
 	grown.Rows.AppendString(0, "row-1")
 	grown.Rows.AppendString(0, "row-2")
 	require.Greater(t, grown.Rows.NumRows(), 1)
-	grown.ReleaseRows()
+	ReleaseDMLEventRows(grown)
 	require.Equal(t, len(fields), grown.Rows.NumCols())
 
 	wide := &commonEvent.DMLEvent{
 		TableInfo: tableInfo,
-		Rows:      commonEvent.NewPooledRowsChunk(fields, 1),
+		Rows:      NewPooledRowsChunk(fields, 1),
+		RowTypes:  RowTypesInsert[:1:1],
 	}
-	wide.SetPooledRowsCap(1)
-	wide.Rows.AppendString(0, strings.Repeat("x", int(maxPooledBytes)+1024))
-	require.Greater(t, wide.Rows.MemoryUsage(), maxPooledBytes)
-	wide.ReleaseRows()
+	wide.Rows.AppendString(0, strings.Repeat("x", int(maxPooledRowsChunkBytes)+1024))
+	require.Greater(t, wide.Rows.MemoryUsage(), maxPooledRowsChunkBytes)
+	ReleaseDMLEventRows(wide)
 	require.Equal(t, len(fields), wide.Rows.NumCols())
 
 	normal := &commonEvent.DMLEvent{
 		TableInfo: tableInfo,
-		Rows:      commonEvent.NewPooledRowsChunk(fields, 1),
+		Rows:      NewPooledRowsChunk(fields, 1),
+		RowTypes:  RowTypesInsert[:1:1],
 	}
-	normal.SetPooledRowsCap(1)
 	normal.Rows.AppendString(0, "ok")
-	require.LessOrEqual(t, normal.Rows.MemoryUsage(), maxPooledBytes)
-	normal.ReleaseRows()
+	require.LessOrEqual(t, normal.Rows.MemoryUsage(), maxPooledRowsChunkBytes)
+	ReleaseDMLEventRows(normal)
 	require.Zero(t, normal.Rows.NumCols())
 
 	for range 32 {
 		ev := &commonEvent.DMLEvent{
 			TableInfo: tableInfo,
-			Rows:      commonEvent.NewPooledRowsChunk(fields, 1),
+			Rows:      NewPooledRowsChunk(fields, 1),
+			RowTypes:  RowTypesInsert[:1:1],
 		}
-		ev.SetPooledRowsCap(1)
 		require.Zero(t, ev.Rows.NumRows())
-		require.LessOrEqual(t, ev.Rows.MemoryUsage(), maxPooledBytes)
-		ev.ReleaseRows()
+		require.LessOrEqual(t, ev.Rows.MemoryUsage(), maxPooledRowsChunkBytes)
+		ReleaseDMLEventRows(ev)
 	}
 }

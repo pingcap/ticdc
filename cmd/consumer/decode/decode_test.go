@@ -88,7 +88,7 @@ func TestDecodeGroupPreservesOrder(t *testing.T) {
 	for i, part := range partitions {
 		f := <-group.Output()
 		waitReady(t, f, runDone)
-		require.Equal(t, part, f.Payload.Partition)
+		require.Equal(t, part, f.Partition)
 		require.Len(t, f.Events, 1)
 		dml := f.Events[0].(*event.DMLEvent)
 		dml.PostFlush()

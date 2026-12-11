@@ -15,9 +15,9 @@
 package conductor
 
 import (
+	"github.com/pingcap/ticdc/cmd/consumer/decode"
 	"github.com/pingcap/ticdc/pkg/common"
 	"github.com/pingcap/ticdc/pkg/common/event"
-	"github.com/pingcap/ticdc/pkg/sink/codec/simple"
 )
 
 // waitingSchemaKey identifies the schema version a parked Simple DML needs.
@@ -27,10 +27,10 @@ type waitingSchemaKey struct {
 	version uint64
 }
 
-// waitingDML retains a parked Simple DML with its source position for
+// waitingDML retains a parked DML row with its source position for
 // post-decode partition validation and panic diagnostics once woken.
 type waitingDML struct {
-	pending   *simple.PendingMessage
+	pending   decode.PendingRow
 	partition int32
 	offset    int64
 	bytes     int64
@@ -58,7 +58,7 @@ func newWaitingBuffer() waitingBuffer {
 	}
 }
 
-func (w *waitingBuffer) park(pending *simple.PendingMessage, partition int32, offset int64) (itemBytes int64, prevTableWaiting int) {
+func (w *waitingBuffer) park(pending decode.PendingRow, partition int32, offset int64) (itemBytes int64, prevTableWaiting int) {
 	itemBytes = max(pending.Bytes*waitingDMLHeapFactor, waitingDMLMinBytes)
 	key := waitingSchemaKey{
 		schema:  pending.Schema,

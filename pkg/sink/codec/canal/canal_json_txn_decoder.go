@@ -22,7 +22,6 @@ import (
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/sink/codec/common"
 	"github.com/pingcap/ticdc/pkg/util"
-	canal "github.com/pingcap/tiflow/proto/canal"
 	"go.uber.org/zap"
 )
 
@@ -144,46 +143,7 @@ func (d *txnDecoder) canalJSONMessage2RowChange(msg canalJSONMessageInterface) *
 			d.layout = buildCanalLayout(tableInfo, msg.getMySQLType(), msg.getPKNames())
 		}
 	}
-	result := new(commonEvent.DMLEvent)
-	result.Length++                    // todo: set this field correctly
-	result.StartTs = msg.getCommitTs() // todo: how to set this correctly?
-	result.CommitTs = msg.getCommitTs()
-	result.TableInfo = tableInfo
-
-	rowCap := 1
-	if msg.eventType() == canal.EventType_UPDATE {
-		rowCap = 2
-	}
-	chk := commonEvent.NewPooledRowsChunk(tableInfo.GetFieldSlice(), rowCap)
-	result.SetPooledRowsCap(rowCap)
-
-	columns := tableInfo.GetColumns()
-	switch msg.eventType() {
-	case canal.EventType_DELETE:
-		data := formatAllColumnsValue(msg.getData(), columns)
-		common.AppendRow2Chunk(data, columns, chk)
-		result.RowTypes = append(result.RowTypes, commonType.RowTypeDelete)
-	case canal.EventType_INSERT:
-		data := formatAllColumnsValue(msg.getData(), columns)
-		common.AppendRow2Chunk(data, columns, chk)
-		result.RowTypes = append(result.RowTypes, commonType.RowTypeInsert)
-	case canal.EventType_UPDATE:
-		previous := formatAllColumnsValue(msg.getOld(), columns)
-		data := formatAllColumnsValue(msg.getData(), columns)
-		for k, v := range data {
-			if _, ok := previous[k]; !ok {
-				previous[k] = v
-			}
-		}
-		common.AppendRow2Chunk(previous, columns, chk)
-		common.AppendRow2Chunk(data, columns, chk)
-		result.RowTypes = append(result.RowTypes, commonType.RowTypeUpdate)
-		result.RowTypes = append(result.RowTypes, commonType.RowTypeUpdate)
-	default:
-		log.Panic("unknown event type for the DML event", zap.Any("eventType", msg.eventType()))
-	}
-	result.Rows = chk
-	return result
+	return buildCanalDMLEvent(tableInfo, msg)
 }
 
 // NextResolvedEvent implements the Decoder interface

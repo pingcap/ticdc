@@ -20,11 +20,11 @@ import (
 	"testing"
 
 	"github.com/golang/mock/gomock"
-	"github.com/pingcap/ticdc/cmd/consumer/ddl"
 	"github.com/pingcap/ticdc/downstreamadapter/sink/mock"
 	"github.com/pingcap/ticdc/pkg/common"
 	"github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/integrity"
+	codecCommon "github.com/pingcap/ticdc/pkg/sink/codec/common"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
@@ -193,6 +193,9 @@ func TestWriterAddDMLMerge(t *testing.T) {
 	ins1.ApproximateSize = 16
 
 	upd1 := newUpdateDML(t1Info, 300, []int64{2, 20}, []int64{2, 21})
+	upd1Pooled := codecCommon.NewPooledRowsChunk(t1Info.GetFieldSlice(), 2)
+	upd1Pooled.Append(upd1.Rows, 0, upd1.Rows.NumRows())
+	upd1.Rows = upd1Pooled
 	upd1.RowKeys = [][]byte{[]byte("t1-u2-pre"), []byte("t1-u2-post")}
 	upd1.Checksum = []*integrity.Checksum{{Previous: 20, Current: 21}}
 	upd1.ApproximateSize = 32
@@ -207,8 +210,6 @@ func TestWriterAddDMLMerge(t *testing.T) {
 	t1Second.ApproximateSize = 18
 
 	var events []string
-	var upd1RowsReleased bool
-	upd1.SetRowsReleaseFunc(func() { upd1RowsReleased = true })
 	ins1.AddPostEnqueueFunc(func() { events = append(events, "t1-1:enq") })
 	ins1.AddPostFlushFunc(func() { events = append(events, "t1-1:flush") })
 	upd1.AddPostEnqueueFunc(func() { events = append(events, "t1-u2:enq") })
@@ -232,7 +233,7 @@ func TestWriterAddDMLMerge(t *testing.T) {
 	// Consecutive rows of the same table, partition, and CommitTs merge while separate tables stay isolated.
 	w.AddDML(ins1, 0)
 	w.AddDML(upd1, 0)
-	require.True(t, upd1RowsReleased)
+	require.Zero(t, upd1.Rows.NumCols())
 	require.Empty(t, events)
 	w.AddDML(t1Second, 0)
 	w.AddDML(t2Ins, 0)
@@ -304,7 +305,7 @@ func TestWriterAsyncCheckpointTracksMinInFlight(t *testing.T) {
 	require.Equal(t, int64(2), written)
 }
 
-func TestWriterAsyncWriteDDLBarrierAndDedup(t *testing.T) {
+func TestWriterAsyncWriteDDLBarrier(t *testing.T) {
 	tInfo := newTestTableInfo(1, "t", "id", "v")
 	dml100 := newInsertDML(tInfo, 100, 1, 10)
 	tAfterInfo := newTestTableInfo(1, "t", "id", "v", "c")
@@ -360,11 +361,6 @@ func TestWriterAsyncWriteDDLBarrierAndDedup(t *testing.T) {
 	require.NoError(t, <-ddlDone)
 	require.True(t, flushObservedAfterDML.Load())
 	require.True(t, writeObservedAfterDML.Load())
-	_, ok := w.ddlWrites[ddl.KeyOf(ddlEvent)]
-	require.True(t, ok)
-
-	// Replayed DDL is skipped.
-	require.NoError(t, w.WriteDDL(t.Context(), ddlEvent))
 }
 
 func TestWriterAsyncSameTableSchemaBarrier(t *testing.T) {

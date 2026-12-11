@@ -338,8 +338,7 @@ func assembleEvent(
 	if !isDelete && (hasBefore || updateWithoutBefore) {
 		rowCap = 2
 	}
-	event.Rows = commonEvent.NewPooledRowsChunk(event.TableInfo.GetFieldSlice(), rowCap)
-	event.SetPooledRowsCap(rowCap)
+	event.Rows = common.NewPooledRowsChunk(event.TableInfo.GetFieldSlice(), rowCap)
 	event.Length++
 	if isDelete {
 		if hasValue {

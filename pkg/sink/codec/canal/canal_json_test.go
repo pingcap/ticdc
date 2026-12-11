@@ -1840,7 +1840,7 @@ func BenchmarkCanalJSONDecoderDML(b *testing.B) {
 		dec.AddKeyValue(m.Key, m.Value)
 		_, ok := dec.HasNext()
 		require.True(b, ok)
-		dec.NextDMLEvent().PostFlush()
+		common.ReleaseDMLEventRows(dec.NextDMLEvent())
 	}
 
 	b.ReportAllocs()
@@ -1851,7 +1851,7 @@ func BenchmarkCanalJSONDecoderDML(b *testing.B) {
 			if !ok {
 				b.Fatal("expected row")
 			}
-			dec.NextDMLEvent().PostFlush()
+			common.ReleaseDMLEventRows(dec.NextDMLEvent())
 		}
 	}
 }
@@ -1875,7 +1875,7 @@ func BenchmarkCanalJSONTxnDecoderDML(b *testing.B) {
 		if !ok {
 			break
 		}
-		dec.NextDMLEvent().PostFlush()
+		common.ReleaseDMLEventRows(dec.NextDMLEvent())
 	}
 
 	b.ReportAllocs()
@@ -1886,7 +1886,7 @@ func BenchmarkCanalJSONTxnDecoderDML(b *testing.B) {
 			if !ok {
 				break
 			}
-			dec.NextDMLEvent().PostFlush()
+			common.ReleaseDMLEventRows(dec.NextDMLEvent())
 		}
 	}
 }

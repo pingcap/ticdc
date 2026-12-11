@@ -41,12 +41,9 @@ const (
 	// BatchDMLEventVersion1 is the version of the BatchDMLEvent struct.
 	BatchDMLEventVersion1 = 1
 	// dmlChecksumSize includes current(4), previous(4), version(8), and flags(1).
-	dmlChecksumSize    = 4 + 4 + 8 + 1
-	dmlChecksumPresent = 1 << 0
-	// dmlChecksumCorrupted is set when row checksum verification fails.
+	dmlChecksumSize      = 4 + 4 + 8 + 1
+	dmlChecksumPresent   = 1 << 0
 	dmlChecksumCorrupted = 1 << 1
-	// maxPooledRowsChunkBytes caps pooled DMLEvent row chunk size so burst merges do not inflate pooled slices.
-	maxPooledRowsChunkBytes int64 = 64 << 10
 )
 
 var _ Event = &BatchDMLEvent{}
@@ -407,8 +404,7 @@ type DMLEvent struct {
 	// Length is the number of rows in the transaction.
 	// Note: it is the logic length of the transaction, not the number of physical rows in the Rows chunk.
 	// For an update event, it has two physical rows in the Rows chunk.
-	Length      int32 `json:"length"`
-	rowsPoolCap int32 `json:"-"`
+	Length int32 `json:"length"`
 	// ApproximateSize is the approximate size of all rows in the transaction.
 	// it's based on the raw entry size, use for the sink throughput calculation.
 	ApproximateSize int64 `json:"approximate_size"`
@@ -418,8 +414,7 @@ type DMLEvent struct {
 	// RowKeys is the keys of every row in the transaction.
 	RowKeys [][]byte `json:"row_keys"`
 	// Rows shares BatchDMLEvent rows
-	Rows        *chunk.Chunk `json:"-"`
-	releaseRows func()       `json:"-"`
+	Rows *chunk.Chunk `json:"-"`
 
 	// TableInfo is the table info of the transaction.
 	// If the DMLEvent is send from a remote eventService, the TableInfo is nil.
@@ -687,14 +682,12 @@ func (t *DMLEvent) GetStartTs() common.Ts {
 
 // PostFlush marks the transaction as flushed to downstream.
 //
-// It runs flush callbacks first, releases decoder-allocated rows, then triggers
-// PostEnqueue. For sinks with an explicit enqueue hook, PostEnqueue may already
-// have been called before flush.
+// It runs flush callbacks first, then triggers PostEnqueue. For sinks with an
+// explicit enqueue hook, PostEnqueue may already have been called before flush.
 func (t *DMLEvent) PostFlush() {
 	for _, f := range t.PostTxnFlushed {
 		f()
 	}
-	t.ReleaseRows()
 	// Keep this fallback to preserve flush-then-wake semantics for sinks without
 	// an explicit enqueue stage; CAS in PostEnqueue guarantees double-calls are no-op.
 	t.PostEnqueue()
@@ -765,46 +758,6 @@ func (t *DMLEvent) ClearPostFlushFunc() {
 // Use this when the callback depends on downstream persistence semantics.
 func (t *DMLEvent) AddPostFlushFunc(f func()) {
 	t.PostTxnFlushed = append(t.PostTxnFlushed, f)
-}
-
-// NewPooledRowsChunk allocates a pooled chunk sized to capacity rows for DMLEvent.
-func NewPooledRowsChunk(fields []*types.FieldType, capacity int) *chunk.Chunk {
-	return chunk.NewChunkFromPoolWithCapacity(fields, capacity)
-}
-
-// ReleasePooledRowsChunk returns chk to the chunk pool when it has not grown beyond
-// capacity rows or maxPooledRowsChunkBytes.
-func ReleasePooledRowsChunk(chk *chunk.Chunk, fields []*types.FieldType, capacity int) {
-	if chk != nil && chk.NumRows() <= capacity && chk.MemoryUsage() <= maxPooledRowsChunkBytes {
-		chk.Destroy(capacity, fields)
-	}
-}
-
-// SetPooledRowsCap records the pooled capacity used by ReleaseRows without allocating a closure.
-func (t *DMLEvent) SetPooledRowsCap(capacity int) {
-	t.rowsPoolCap = int32(capacity)
-}
-
-// SetRowsReleaseFunc registers a one-shot cleanup callback for decoder-allocated Rows chunks.
-func (t *DMLEvent) SetRowsReleaseFunc(f func()) {
-	t.releaseRows = f
-}
-
-// ReleaseRows returns pooled Rows chunks and runs any registered cleanup callback at most once.
-func (t *DMLEvent) ReleaseRows() {
-	if t.rowsPoolCap > 0 {
-		capRows := int(t.rowsPoolCap)
-		t.rowsPoolCap = 0
-		if t.Rows != nil && t.TableInfo != nil {
-			ReleasePooledRowsChunk(t.Rows, t.TableInfo.GetFieldSlice(), capRows)
-		}
-	}
-	if t.releaseRows == nil {
-		return
-	}
-	release := t.releaseRows
-	t.releaseRows = nil
-	release()
 }
 
 // ClearPostEnqueueFunc removes all registered enqueue callbacks.

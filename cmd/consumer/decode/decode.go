@@ -40,7 +40,6 @@ import (
 	"github.com/pingcap/ticdc/pkg/sink/codec/schemamanager"
 	"github.com/pingcap/ticdc/pkg/sink/codec/simple"
 	"github.com/pingcap/ticdc/pkg/util"
-	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/objstore/storeapi"
 	"go.uber.org/zap"
 	"golang.org/x/sync/errgroup"
@@ -51,28 +50,39 @@ const (
 	decodeConcurrency = 16
 )
 
+// PendingRow is a protocol-neutral handle for a DML row waiting for its schema version.
+// Its raw payload is opaque outside package decode.
+type PendingRow struct {
+	Schema        string
+	Table         string
+	SchemaVersion uint64
+	CommitTs      uint64
+	Bytes         int64
+	raw           *simple.PendingMessage
+}
+
 // Future carries one input and the events decoded from it. The decoder owning
-// the input populates its events or pending Simple DMLs, records its byte
-// size, clears raw input references, and closes done; the conductor reads them after Ready.
+// the input populates its decoded events, pending rows, and transport metadata,
+// clears Payload to nil, and closes done; the conductor reads them after Ready.
 type Future struct {
-	Payload *source.Payload
-	Events  []event.Event
-	// Pending holds Simple DMLs whose table schema was absent when decoded so
+	Payload     *source.Payload
+	Events      []event.Event
+	Partition   int32
+	Offset      int64
+	Confirmable bool
+	AckPos      source.AckPosition
+	// Pending holds parked DML rows whose table schema was absent when decoded so
 	// Conductor can park and wake them on its own goroutine.
-	Pending []*simple.PendingMessage
-	// Bytes retains len(Payload.Key)+len(Payload.Value) before runDecoder clears them.
+	Pending []PendingRow
+	// Bytes retains len(Payload.Key)+len(Payload.Value) before runDecoder clears Payload.
 	Bytes int64
 	// MultiDispatcherTableID carries Payload.File.TableID when Payload.File.MultiDispatcher
 	// is true so Conductor can gate only the affected table without stalling others.
 	MultiDispatcherTableID int64
-	// SkippedRows counts DML rows skipped at decode time because CommitTs <= durableCheckpoint.
+	// SkippedRows counts DML rows skipped at decode time because CommitTs <= durableCheckpoint
+	// or <= ReleasedWatermark.
 	SkippedRows int64
 	done        chan struct{}
-}
-
-type rowSkipper interface {
-	NextDMLCommitTs() uint64
-	SkipDMLEvent()
 }
 
 // Group decodes inputs round-robin across concurrent decoders while
@@ -201,9 +211,24 @@ func NewGroup(ctx context.Context, opts Options) *Group {
 	return group
 }
 
-// Schemas returns the table info cache shared by the decoders.
-func (d *Group) Schemas() *common.TableInfoProvider {
-	return d.schemas
+// ReleasedSchemaWatermark returns the watermark through which schema versions have
+// been retired. Callers must invoke it from the single goroutine owning Conductor.
+func (d *Group) ReleasedSchemaWatermark() uint64 {
+	if d == nil || d.schemas == nil {
+		return 0
+	}
+	return d.schemas.ReleasedWatermark()
+}
+
+// ReleaseSchemasBefore retires cached schema versions strictly covered by watermark.
+// Callers must invoke it from the single goroutine owning Conductor.
+func (d *Group) ReleaseSchemasBefore(watermark uint64) {
+	if d == nil || d.schemas == nil {
+		return
+	}
+	if watermark > d.schemas.ReleasedWatermark() {
+		d.schemas.ReleaseBefore(watermark)
+	}
 }
 
 // SetDurableCheckpoint registers a lock-free reader of the durable CommitTs so
@@ -273,7 +298,7 @@ func (d *Group) Run(ctx context.Context) error {
 
 func (d *Group) runDecoder(ctx context.Context, dec common.EventDecoder) error {
 	simpleDec, _ := dec.(*simple.Decoder)
-	skipper, _ := dec.(rowSkipper)
+	skipper, _ := dec.(common.RowSkipper)
 	var storageState storageDecodeState
 
 	for {
@@ -284,13 +309,15 @@ func (d *Group) runDecoder(ctx context.Context, dec common.EventDecoder) error {
 			if err := d.decodeInput(ctx, dec, simpleDec, skipper, &storageState, f); err != nil {
 				return err
 			}
+			f.Partition = f.Payload.Partition
+			f.Offset = f.Payload.Offset
+			f.Confirmable = f.Payload.Confirmable
+			f.AckPos = f.Payload.AckPos
 			f.Bytes = int64(len(f.Payload.Key) + len(f.Payload.Value))
 			if f.Payload.File != nil && f.Payload.File.MultiDispatcher {
 				f.MultiDispatcherTableID = f.Payload.File.TableID
 			}
-			f.Payload.Key = nil
-			f.Payload.Value = nil
-			f.Payload.File = nil
+			f.Payload = nil
 
 			close(f.done)
 		}
@@ -308,10 +335,28 @@ func (f *Future) Ready(ctx context.Context) error {
 	return nil
 }
 
+// TryDecodePending resolves item against the shared schema cache and decodes it
+// when ready. It returns (nil, true) if item is covered by the released schema
+// watermark and should be dropped, (dml, false) if decoded, or (nil, false) if
+// the schema version has not arrived yet.
+//
+// Callers must invoke TryDecodePending serially from the single goroutine owning Conductor.
+func (d *Group) TryDecodePending(item PendingRow, partition int32, offset int64) (dml *event.DMLEvent, skipped bool) {
+	if released := d.schemas.ReleasedWatermark(); released != 0 && item.CommitTs <= released {
+		return nil, true
+	}
+	tableInfo := d.schemas.Read(item.Schema, item.Table, item.SchemaVersion)
+	if tableInfo == nil {
+		return nil, false
+	}
+	return d.DecodePending(item, tableInfo, partition, offset), false
+}
+
 // DecodePending assembles a parked Simple DML once its table schema is ready
-// and validates its original partition routing. Called serially by Conductor.
-func (d *Group) DecodePending(pending *simple.PendingMessage, tableInfo *commonType.TableInfo, partition int32, offset int64) *event.DMLEvent {
-	dml := d.pendingDecoder.DecodeDMLWithInfo(pending, tableInfo)
+// and validates its original partition routing.
+// Callers must invoke DecodePending serially from the single goroutine owning Conductor.
+func (d *Group) DecodePending(item PendingRow, tableInfo *commonType.TableInfo, partition int32, offset int64) *event.DMLEvent {
+	dml := d.pendingDecoder.DecodeDMLWithInfo(item.raw, tableInfo)
 
 	if d.validator != nil {
 		d.validator.CheckDML(dml, partition, offset)
@@ -331,6 +376,7 @@ func (d *Group) addRow(f *Future, dml *event.DMLEvent) {
 func (d *Group) decodeSimpleRow(schemaDecoder *simple.Decoder, future *Future) {
 	pending := schemaDecoder.TakePendingDML()
 	if released := d.schemas.ReleasedWatermark(); released != 0 && pending.CommitTs <= released {
+		future.SkippedRows++
 		return
 	}
 
@@ -339,7 +385,14 @@ func (d *Group) decodeSimpleRow(schemaDecoder *simple.Decoder, future *Future) {
 		return
 	}
 
-	future.Pending = append(future.Pending, pending)
+	future.Pending = append(future.Pending, PendingRow{
+		Schema:        pending.Schema,
+		Table:         pending.Table,
+		SchemaVersion: pending.SchemaVersion,
+		CommitTs:      pending.CommitTs,
+		Bytes:         pending.Bytes,
+		raw:           pending,
+	})
 }
 
 // decodeInput decodes one input payload into future.
@@ -347,16 +400,15 @@ func (d *Group) decodeInput(
 	ctx context.Context,
 	dec common.EventDecoder,
 	simpleDec *simple.Decoder,
-	skipper rowSkipper,
+	skipper common.RowSkipper,
 	storageState *storageDecodeState,
 	future *Future,
 ) error {
 	payload := future.Payload
-	if payload.File != nil {
+	switch payload.Kind {
+	case source.PayloadStorageDML, source.PayloadStorageDDL:
 		return d.decodeStorage(ctx, storageState, future)
-	}
-
-	if payload.Watermark != 0 {
+	case source.PayloadStorageWatermark:
 		future.Events = append(future.Events, &event.ResolvedEvent{ResolvedTs: payload.Watermark})
 		return nil
 	}
@@ -406,21 +458,8 @@ func (d *Group) decodeInput(
 func (d *Group) decodeStorage(ctx context.Context, state *storageDecodeState, future *Future) error {
 	payload := future.Payload
 	schema := payload.File.Schema
-	if payload.Value == nil {
-		scope := event.InfluenceTypeNormal
-		switch {
-		case schema.Schema == "" || model.ActionType(schema.Type) == model.ActionCreateView:
-			scope = event.InfluenceTypeAll
-		case schema.Table == "":
-			scope = event.InfluenceTypeDB
-		}
-
-		ddlEvent := schema.DDLEvent()
-		if ddlEvent.TableInfo != nil {
-			ddlEvent.TableInfo.UpdateTS = schema.TableVersion
-		}
-		ddlEvent.BlockedTables = &event.InfluencedTables{InfluenceType: scope}
-		future.Events = append(future.Events, ddlEvent)
+	if payload.Kind == source.PayloadStorageDDL {
+		future.Events = append(future.Events, schema.DDLEvent())
 		return nil
 	}
 
@@ -430,7 +469,6 @@ func (d *Group) decodeStorage(ctx context.Context, state *storageDecodeState, fu
 		table := state.lastCSVTable
 		if schema != state.lastCSVSchema || table == nil {
 			table = schema.TableInfo()
-			table.UpdateTS = schema.TableVersion
 			state.lastCSVSchema = schema
 			state.lastCSVTable = table
 		}
@@ -465,7 +503,9 @@ func (d *Group) decodeStorage(ctx context.Context, state *storageDecodeState, fu
 
 		dml := decoder.NextDMLEvent()
 		dml.PhysicalTableID = payload.File.TableID
-		dml.TableInfo.UpdateTS = schema.TableVersion
+		if dml.TableInfo.UpdateTS == 0 {
+			dml.TableInfo.UpdateTS = schema.TableVersion
+		}
 		future.Events = append(future.Events, dml)
 	}
 }

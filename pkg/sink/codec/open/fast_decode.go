@@ -100,6 +100,17 @@ type fastRowDecoder struct {
 	lastTable string
 }
 
+func assignCachedString(raw []byte, cached *string) string {
+	if cached != nil && len(raw) == len(*cached) && common.UnsafeBytesToString(raw) == *cached {
+		return *cached
+	}
+	s := string(raw)
+	if cached != nil {
+		*cached = s
+	}
+	return s
+}
+
 func (f *fastRowDecoder) trimScratch() {
 	f.jr.Clear()
 	f.arena = common.ResetScratch(f.arena)
@@ -162,7 +173,7 @@ func (f *fastRowDecoder) tryDecodeMessageKey(b []byte, dst *messageKey, ptnBuf *
 			if !ok {
 				return false
 			}
-			dst.Schema = common.AssignCachedString(s, &f.lastSchema)
+			dst.Schema = assignCachedString(s, &f.lastSchema)
 		case "tbl":
 			if seen&keyFieldTbl != 0 {
 				return false
@@ -172,7 +183,7 @@ func (f *fastRowDecoder) tryDecodeMessageKey(b []byte, dst *messageKey, ptnBuf *
 			if !ok {
 				return false
 			}
-			dst.Table = common.AssignCachedString(s, &f.lastTable)
+			dst.Table = assignCachedString(s, &f.lastTable)
 		case "rid":
 			if seen&keyFieldRid != 0 {
 				return false
@@ -452,7 +463,7 @@ func (f *fastRowDecoder) decodeDMLEvent(
 		rowCap = 2
 	}
 	fields := tableInfo.GetFieldSlice()
-	chk := commonEvent.NewPooledRowsChunk(fields, rowCap)
+	chk := common.NewPooledRowsChunk(fields, rowCap)
 	appendRow := func(cols []fastCol, stamp []uint32) bool {
 		for idx, col := range columns {
 			if stamp[idx] != epoch {
@@ -470,26 +481,26 @@ func (f *fastRowDecoder) decodeDMLEvent(
 	switch {
 	case has&rowGroupDel != 0:
 		if !appendRow(f.delCols, f.delStamp) {
-			commonEvent.ReleasePooledRowsChunk(chk, fields, rowCap)
+			common.ReleasePooledRowsChunk(chk, fields, rowCap)
 			return nil, false
 		}
 		rowTypes = common.RowTypesDelete[:1:1]
 	case has&rowGroupPre != 0:
 		// Append old row first (inheriting unchanged columns from updCols), then new row.
 		if !f.appendUpdatePreRow(chk, columns, layout, data, epoch) || !appendRow(f.updCols, f.updStamp) {
-			commonEvent.ReleasePooledRowsChunk(chk, fields, rowCap)
+			common.ReleasePooledRowsChunk(chk, fields, rowCap)
 			return nil, false
 		}
 		rowTypes = common.RowTypesUpdate[:2:2]
 	default:
 		if !appendRow(f.updCols, f.updStamp) {
-			commonEvent.ReleasePooledRowsChunk(chk, fields, rowCap)
+			common.ReleasePooledRowsChunk(chk, fields, rowCap)
 			return nil, false
 		}
 		rowTypes = common.RowTypesInsert[:1:1]
 	}
 
-	dml := &commonEvent.DMLEvent{
+	return &commonEvent.DMLEvent{
 		TableInfo:       tableInfo,
 		PhysicalTableID: tableInfo.TableName.TableID,
 		StartTs:         key.Ts,
@@ -497,9 +508,7 @@ func (f *fastRowDecoder) decodeDMLEvent(
 		Length:          1,
 		Rows:            chk,
 		RowTypes:        rowTypes,
-	}
-	dml.SetPooledRowsCap(rowCap)
-	return dml, true
+	}, true
 }
 
 func (f *fastRowDecoder) parseColMap(

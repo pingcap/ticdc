@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/pingcap/log"
+	"github.com/pingcap/ticdc/downstreamadapter/sink/eventrouter"
 	"github.com/pingcap/ticdc/pkg/cloudstorage"
 	"github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/config"
@@ -45,10 +46,23 @@ type AckPosition struct {
 	Token       any
 }
 
+// PayloadKind identifies the semantic role of one Payload emitted by a Reader.
+type PayloadKind uint8
+
+const (
+	// PayloadMQ represents an encoded MQ message payload decoded via Key/Value.
+	PayloadMQ PayloadKind = iota
+	// PayloadStorageDML represents a Cloud Storage data file decoded via Value + File.
+	PayloadStorageDML
+	// PayloadStorageDDL represents a Cloud Storage schema change record carried in File.
+	PayloadStorageDDL
+	// PayloadStorageWatermark marks a completed Cloud Storage scan or version boundary.
+	PayloadStorageWatermark
+)
+
 // Payload is one unit of encoded source data and its transport acknowledgement.
-// MQ inputs set Key/Value; storage DML inputs set both Value and File; storage
-// schema records set only File (with Value nil); storage watermarks set only Watermark.
 type Payload struct {
+	Kind      PayloadKind
 	Partition int32
 	Key       []byte
 	Value     []byte
@@ -159,6 +173,9 @@ type Options struct {
 	FlushInterval time.Duration
 	TLS           TLSOptions
 	PulsarAuth    PulsarAuthOptions
+	// EventRouter optionally supplies a pre-built Kafka partition router so the
+	// caller can share one router instance with Conductor's FastFlushPolicy.
+	EventRouter *eventrouter.EventRouter
 }
 
 // Open builds the reader for the upstream URI.

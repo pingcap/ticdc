@@ -283,4 +283,62 @@ func TestRenameBlockedTables(t *testing.T) {
 	blocked = GetBlockedTables(allocator, renameTables)
 	require.Equal(t, commonEvent.InfluenceTypeNormal, blocked.InfluenceType)
 	require.ElementsMatch(t, []int64{1, 2, 3, 4}, blocked.TableIDs)
+	require.ElementsMatch(t, []commonEvent.SchemaTableName{
+		{SchemaName: "test", TableName: "t1"},
+		{SchemaName: "test", TableName: "t3"},
+		{SchemaName: "test", TableName: "t2"},
+		{SchemaName: "test", TableName: "t4"},
+	}, renameTables.BlockedTableNames)
+}
+
+func TestGetBlockedTableNamesWithoutAccessor(t *testing.T) {
+	createLike := &commonEvent.DDLEvent{
+		Type:       byte(timodel.ActionCreateTable),
+		SchemaName: "test",
+		TableName:  "t2",
+		Query:      "CREATE TABLE test.t2 LIKE other.t1",
+	}
+	blocked := GetBlockedTables(nil, createLike)
+	require.Equal(t, commonEvent.InfluenceTypeNormal, blocked.InfluenceType)
+	require.Empty(t, blocked.TableIDs)
+	require.ElementsMatch(t, []commonEvent.SchemaTableName{
+		{SchemaName: "test", TableName: "t2"},
+		{SchemaName: "other", TableName: "t1"},
+	}, createLike.BlockedTableNames)
+
+	createFK := &commonEvent.DDLEvent{
+		Type:       byte(timodel.ActionCreateTable),
+		SchemaName: "test",
+		TableName:  "child",
+		Query:      "CREATE TABLE child (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES parent(id))",
+	}
+	GetBlockedTables(nil, createFK)
+	require.ElementsMatch(t, []commonEvent.SchemaTableName{
+		{SchemaName: "test", TableName: "child"},
+		{SchemaName: "test", TableName: "parent"},
+	}, createFK.BlockedTableNames)
+
+	dropTables := &commonEvent.DDLEvent{
+		Type:       byte(timodel.ActionDropTable),
+		SchemaName: "test",
+		TableName:  "t1",
+		Query:      "DROP TABLE t1, other.t2",
+	}
+	GetBlockedTables(nil, dropTables)
+	require.ElementsMatch(t, []commonEvent.SchemaTableName{
+		{SchemaName: "test", TableName: "t1"},
+		{SchemaName: "other", TableName: "t2"},
+	}, dropTables.BlockedTableNames)
+
+	exchange := &commonEvent.DDLEvent{
+		Type:       byte(timodel.ActionExchangeTablePartition),
+		SchemaName: "test",
+		TableName:  "p_tbl",
+		Query:      "ALTER TABLE test.p_tbl EXCHANGE PARTITION p0 WITH TABLE other.n_tbl",
+	}
+	GetBlockedTables(nil, exchange)
+	require.ElementsMatch(t, []commonEvent.SchemaTableName{
+		{SchemaName: "test", TableName: "p_tbl"},
+		{SchemaName: "other", TableName: "n_tbl"},
+	}, exchange.BlockedTableNames)
 }

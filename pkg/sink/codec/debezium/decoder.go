@@ -197,7 +197,7 @@ func (d *decoder) assembleDMLEventFromPayload(
 	if ok1 && ok2 {
 		rowCap = 2
 	}
-	rows := commonEvent.NewPooledRowsChunk(tableInfo.GetFieldSlice(), rowCap)
+	rows := common.NewPooledRowsChunk(tableInfo.GetFieldSlice(), rowCap)
 	event := &commonEvent.DMLEvent{
 		Rows:            rows,
 		StartTs:         startTs,
@@ -206,7 +206,6 @@ func (d *decoder) assembleDMLEventFromPayload(
 		PhysicalTableID: tableInfo.TableName.TableID,
 		Length:          1,
 	}
-	event.SetPooledRowsCap(rowCap)
 	columns := tableInfo.GetColumns()
 	binaryHandlingMode := d.config.DebeziumBinaryHandlingMode
 	if d.config.Protocol == config.ProtocolDebeziumAvro {

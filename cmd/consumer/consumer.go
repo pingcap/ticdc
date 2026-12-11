@@ -18,7 +18,6 @@ import (
 	"cmp"
 	"context"
 	"math"
-	"net/url"
 	"runtime/debug"
 	"strings"
 	"time"
@@ -30,11 +29,8 @@ import (
 	"github.com/pingcap/ticdc/cmd/consumer/source"
 	"github.com/pingcap/ticdc/cmd/consumer/writer"
 	"github.com/pingcap/ticdc/downstreamadapter/sink/eventrouter"
-	"github.com/pingcap/ticdc/downstreamadapter/sink/eventrouter/partition"
-	"github.com/pingcap/ticdc/pkg/common"
 	"github.com/pingcap/ticdc/pkg/config"
 	"github.com/pingcap/ticdc/pkg/logger"
-	codecCommon "github.com/pingcap/ticdc/pkg/sink/codec/common"
 	"github.com/pingcap/ticdc/pkg/util"
 	"github.com/pingcap/ticdc/pkg/version"
 	"go.uber.org/zap"
@@ -73,12 +69,24 @@ func newConsumer(ctx context.Context, options *options) *consumer {
 	codecConfig.TimeZone = tz
 	logConsumerConfig(sourceType, consumerID, upstreamURI, options.downstreamURI, replicaConfig, codecConfig)
 
+	var router *eventrouter.EventRouter
+	if sourceType == source.KindKafka {
+		topic := strings.Trim(upstreamURI.Path, "/")
+		isAvroLike := codecConfig.Protocol == config.ProtocolAvro || codecConfig.Protocol == config.ProtocolDebeziumAvro
+		var err error
+		router, err = eventrouter.NewEventRouter(replicaConfig.Sink, util.GetOrZero(replicaConfig.CaseSensitive), topic, false, isAvroLike)
+		if err != nil {
+			log.Panic("consumer event routing configuration is invalid", zap.Error(err))
+		}
+	}
+
 	reader := source.Open(ctx, source.Options{
 		UpstreamURI:   upstreamURI,
 		ConsumerID:    consumerID,
 		ReplicaConfig: replicaConfig,
 		CodecConfig:   codecConfig,
 		FlushInterval: options.flushInterval,
+		EventRouter:   router,
 		TLS: source.TLSOptions{
 			CA:   options.ca,
 			Cert: options.cert,
@@ -100,12 +108,11 @@ func newConsumer(ctx context.Context, options *options) *consumer {
 		Validator:       validator,
 	})
 
-	canFastFlush := buildFastFlushMatcher(sourceType, reader.Partitions(), upstreamURI, codecConfig, replicaConfig)
-	cond := conductor.New(reader, decoder.Schemas(), decoder, pauseBytes, canFastFlush)
-	fastFlush := canFastFlush == nil || canFastFlush(nil, 0)
+	fastFlush := conductor.NewFastFlushPolicy(sourceType, reader.Partitions(), codecConfig.Protocol, replicaConfig, router)
+	cond := conductor.New(reader, decoder, pauseBytes, fastFlush)
 	log.Info("consumer fast flush configured",
-		zap.Bool("fastFlush", fastFlush),
-		zap.Bool("perTableFastFlush", canFastFlush != nil && fastFlush),
+		zap.Bool("fastFlush", fastFlush.AllowDDL()),
+		zap.Bool("perTableFastFlush", fastFlush.PerTable()),
 		zap.String("sourceType", string(sourceType)),
 		zap.Int32("partitions", reader.Partitions()),
 		zap.String("protocol", codecConfig.Protocol.String()),
@@ -205,122 +212,4 @@ func configureMemoryLimit() int64 {
 		zap.Uint64("totalMemoryBytes", total),
 		zap.Int64("goMemLimitBytes", limit))
 	return pacerPauseBytes(limit)
-}
-
-func hasSplittingKafkaDispatchRule(replicaConfig *config.ReplicaConfig) bool {
-	for _, rule := range replicaConfig.Sink.DispatchRules {
-		if rule.IndexName != "" || len(rule.Columns) > 0 {
-			return true
-		}
-		switch strings.ToLower(rule.PartitionRule) {
-		case "", "default", "table":
-		default:
-			return true
-		}
-	}
-	return false
-}
-
-func hasSecondaryUniqueKey(info *common.TableInfo) bool {
-	hasPK := info.HasPrimaryKey()
-	uniqueCount := 0
-	for _, idx := range info.GetIndices() {
-		if !idx.Unique {
-			continue
-		}
-		if hasPK && !idx.Primary {
-			return true
-		}
-		uniqueCount++
-		if uniqueCount > 1 {
-			return true
-		}
-	}
-	return false
-}
-
-type cachedFastFlush struct {
-	info    *common.TableInfo
-	allowed bool
-}
-
-func buildFastFlushMatcher(
-	sourceType source.Kind,
-	partitions int32,
-	upstreamURI *url.URL,
-	codecConfig *codecCommon.Config,
-	replicaConfig *config.ReplicaConfig,
-) func(info *common.TableInfo, partition int32) bool {
-	switch sourceType {
-	case source.KindStorage:
-		return nil
-	case source.KindKafka:
-		if partitions == 1 {
-			return nil
-		}
-	default:
-		// Pulsar sends DDLs unkeyed round-robin to an arbitrary partition.
-		return func(*common.TableInfo, int32) bool {
-			return false
-		}
-	}
-
-	partitionZero := config.ResolveDDLDispatchRule(codecConfig.Protocol, replicaConfig.Sink.DDLDispatchRule) == config.DDLDispatchRulePartitionZero
-	hasSplit := hasSplittingKafkaDispatchRule(replicaConfig)
-	if !partitionZero && !hasSplit {
-		return nil
-	}
-	if !hasSplit {
-		return func(info *common.TableInfo, part int32) bool {
-			return info == nil || part == 0
-		}
-	}
-
-	topic := strings.Trim(upstreamURI.Path, "/")
-	isAvroLike := codecConfig.Protocol == config.ProtocolAvro || codecConfig.Protocol == config.ProtocolDebeziumAvro
-	router, err := eventrouter.NewEventRouter(replicaConfig.Sink, util.GetOrZero(replicaConfig.CaseSensitive), topic, false, isAvroLike)
-	if err != nil {
-		log.Panic("consumer event routing configuration is invalid", zap.Error(err))
-	}
-	outputRawChangeEvent := replicaConfig.Sink.KafkaConfig.GetOutputRawChangeEvent()
-
-	var (
-		lastInfo    *common.TableInfo
-		lastAllowed bool
-		cache       = make(map[int64]cachedFastFlush)
-	)
-	return func(info *common.TableInfo, part int32) bool {
-		if info == nil {
-			return true
-		}
-		if partitionZero && part != 0 {
-			return false
-		}
-		if info == lastInfo {
-			return lastAllowed
-		}
-		tableID := info.TableName.TableID
-		if tableID != 0 {
-			if entry, ok := cache[tableID]; ok && entry.info == info {
-				lastInfo, lastAllowed = info, entry.allowed
-				return entry.allowed
-			}
-		}
-
-		var allowed bool
-		switch g := router.GetPartitionGenerator(info.GetSchemaName(), info.GetTableName()).(type) {
-		case *partition.TablePartitionGenerator:
-			allowed = true
-		case *partition.IndexValuePartitionGenerator:
-			allowed = !partitionZero && !outputRawChangeEvent && g.IndexName == "" && !hasSecondaryUniqueKey(info)
-		default:
-			allowed = false
-		}
-
-		if tableID != 0 {
-			cache[tableID] = cachedFastFlush{info: info, allowed: allowed}
-		}
-		lastInfo, lastAllowed = info, allowed
-		return allowed
-	}
 }

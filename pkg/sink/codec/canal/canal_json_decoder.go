@@ -330,11 +330,7 @@ func (d *decoder) decodeDMLMessage(msg canalJSONMessageInterface) *commonEvent.D
 	return d.canalJSONMessage2DMLEvent(msg, true)
 }
 
-func (d *decoder) canalJSONMessage2DMLEvent(
-	msg canalJSONMessageInterface, cacheable bool,
-) *commonEvent.DMLEvent {
-	tableInfo := d.queryTableInfo(msg, cacheable)
-
+func buildCanalDMLEvent(tableInfo *commonType.TableInfo, msg canalJSONMessageInterface) *commonEvent.DMLEvent {
 	result := new(commonEvent.DMLEvent)
 	result.TableInfo = tableInfo
 	result.StartTs = msg.getCommitTs()
@@ -344,8 +340,7 @@ func (d *decoder) canalJSONMessage2DMLEvent(
 	if msg.eventType() == canal.EventType_UPDATE {
 		rowCap = 2
 	}
-	result.Rows = commonEvent.NewPooledRowsChunk(tableInfo.GetFieldSlice(), rowCap)
-	result.SetPooledRowsCap(rowCap)
+	result.Rows = common.NewPooledRowsChunk(tableInfo.GetFieldSlice(), rowCap)
 	result.Length++
 
 	columns := tableInfo.GetColumns()
@@ -374,6 +369,12 @@ func (d *decoder) canalJSONMessage2DMLEvent(
 		log.Panic("unknown event type for the DML event", zap.Any("eventType", msg.eventType()))
 	}
 	return result
+}
+
+func (d *decoder) canalJSONMessage2DMLEvent(
+	msg canalJSONMessageInterface, cacheable bool,
+) *commonEvent.DMLEvent {
+	return buildCanalDMLEvent(d.queryTableInfo(msg, cacheable), msg)
 }
 
 // NextDDLEvent implements the Decoder interface

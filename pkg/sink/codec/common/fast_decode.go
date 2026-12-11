@@ -40,19 +40,6 @@ var (
 
 var allowDuplicateNamesOpts = []jsontext.Options{jsontext.AllowDuplicateNames(true)}
 
-// AssignCachedString reuses *cached when it matches raw so repeated table/schema names
-// across rows avoid per-row string allocations.
-func AssignCachedString(raw []byte, cached *string) string {
-	if cached != nil && len(raw) == len(*cached) && UnsafeBytesToString(raw) == *cached {
-		return *cached
-	}
-	s := string(raw)
-	if cached != nil {
-		*cached = s
-	}
-	return s
-}
-
 // FastJSONReader wraps a reusable jsontext.Decoder for zero-reflection streaming JSON parsing.
 type FastJSONReader struct {
 	buf bytes.Buffer

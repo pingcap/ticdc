@@ -508,7 +508,7 @@ func (c *storageReader) Read(ctx context.Context) ([]*Payload, error) {
 					zap.Int("tables", len(c.schemas)),
 					zap.Duration("duration", c.scanDuration))
 				c.dispatchedFiles = 0
-				return []*Payload{{Watermark: c.sourceCheckpoint}}, nil
+				return []*Payload{{Kind: PayloadStorageWatermark, Watermark: c.sourceCheckpoint}}, nil
 			}
 			if c.scanned {
 				select {
@@ -535,7 +535,7 @@ func (c *storageReader) Read(ctx context.Context) ([]*Payload, error) {
 		if c.sourceCheckpoint > 0 && key.TableVersion > 0 {
 			if candidate := min(key.TableVersion-1, c.sourceCheckpoint); candidate > c.watermark {
 				c.watermark = candidate
-				return []*Payload{{Watermark: candidate}}, nil
+				return []*Payload{{Kind: PayloadStorageWatermark, Watermark: candidate}}, nil
 			}
 		}
 		schema := c.schemas[key.SchemaPathKey]
@@ -546,7 +546,7 @@ func (c *storageReader) Read(ctx context.Context) ([]*Payload, error) {
 			if schema.Query == "" || key.TableVersion <= ddlWatermark {
 				continue
 			}
-			return []*Payload{{File: &File{Schema: schema}}}, nil
+			return []*Payload{{Kind: PayloadStorageDDL, File: &File{Schema: schema}}}, nil
 		}
 
 		if key.TableVersion < ddlWatermark {
@@ -584,6 +584,7 @@ func (c *storageReader) Read(ctx context.Context) ([]*Payload, error) {
 		for i, spec := range specs {
 			c.fileIndices[spec.item.key][spec.item.index.FileIndexKey] = spec.item.index.Idx
 			payloads[i] = &Payload{
+				Kind:  PayloadStorageDML,
 				Value: spec.data,
 				File: &File{
 					Schema:          spec.schema,

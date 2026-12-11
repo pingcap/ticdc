@@ -656,7 +656,7 @@ func BenchmarkOpenDecoderDML(b *testing.B) {
 		if !ok {
 			break
 		}
-		dec.NextDMLEvent().PostFlush()
+		common.ReleaseDMLEventRows(dec.NextDMLEvent())
 	}
 
 	b.ReportAllocs()
@@ -667,7 +667,7 @@ func BenchmarkOpenDecoderDML(b *testing.B) {
 			if !ok {
 				break
 			}
-			dec.NextDMLEvent().PostFlush()
+			common.ReleaseDMLEventRows(dec.NextDMLEvent())
 		}
 	}
 }

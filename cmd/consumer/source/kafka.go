@@ -68,10 +68,14 @@ func newKafkaReader(ctx context.Context, opts Options) *kafkaReader {
 	codecConfig := opts.CodecConfig
 	topic := strings.Trim(upstreamURI.Path, "/")
 
-	isAvroLike := codecConfig.Protocol == config.ProtocolAvro || codecConfig.Protocol == config.ProtocolDebeziumAvro
-	router, err := eventrouter.NewEventRouter(replicaConfig.Sink, util.GetOrZero(replicaConfig.CaseSensitive), topic, false, isAvroLike)
-	if err != nil {
-		log.Panic("kafka event routing configuration is invalid", zap.Error(err))
+	router := opts.EventRouter
+	if router == nil {
+		isAvroLike := codecConfig.Protocol == config.ProtocolAvro || codecConfig.Protocol == config.ProtocolDebeziumAvro
+		var err error
+		router, err = eventrouter.NewEventRouter(replicaConfig.Sink, util.GetOrZero(replicaConfig.CaseSensitive), topic, false, isAvroLike)
+		if err != nil {
+			log.Panic("kafka event routing configuration is invalid", zap.Error(err))
+		}
 	}
 
 	brokerMaxReadBytes := int32(min(max(int64(32<<20), int64(codecConfig.MaxMessageBytes)+(4<<20)), math.MaxInt32))

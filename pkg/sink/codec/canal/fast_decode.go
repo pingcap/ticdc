@@ -673,7 +673,7 @@ func (f *canalFastDecoder) buildDMLEvent() *commonEvent.DMLEvent {
 		rowCap = 2
 	}
 	fields := tableInfo.GetFieldSlice()
-	chk := commonEvent.NewPooledRowsChunk(fields, rowCap)
+	chk := common.NewPooledRowsChunk(fields, rowCap)
 	columns := tableInfo.GetColumns()
 
 	appendCol := func(idx int, fc *fastCanalCol, col *timodel.ColumnInfo) {
@@ -683,7 +683,7 @@ func (f *canalFastDecoder) buildDMLEvent() *commonEvent.DMLEvent {
 		}
 		raw := f.arena[fc.off : fc.off+fc.length]
 		if !f.appendCanalCol(chk, idx, &col.FieldType, raw) {
-			commonEvent.ReleasePooledRowsChunk(chk, fields, rowCap)
+			common.ReleasePooledRowsChunk(chk, fields, rowCap)
 			log.Panic("invalid canal-json column value",
 				zap.String("column", col.Name.O),
 				zap.String("rawValue", util.RedactValue(common.UnsafeBytesToString(raw))))
@@ -709,7 +709,7 @@ func (f *canalFastDecoder) buildDMLEvent() *commonEvent.DMLEvent {
 		}
 		rowTypes = common.RowTypesUpdate[:2:2]
 	default:
-		commonEvent.ReleasePooledRowsChunk(chk, fields, rowCap)
+		common.ReleasePooledRowsChunk(chk, fields, rowCap)
 		log.Panic("unknown event type for the DML event", zap.Any("eventType", f.pendingEventType))
 	}
 
@@ -721,7 +721,7 @@ func (f *canalFastDecoder) buildDMLEvent() *commonEvent.DMLEvent {
 		appendCol(idx, &f.dataCols[idx], col)
 	}
 
-	dml := &commonEvent.DMLEvent{
+	return &commonEvent.DMLEvent{
 		TableInfo:       tableInfo,
 		PhysicalTableID: tableInfo.TableName.TableID,
 		StartTs:         f.pendingCommitTs,
@@ -730,8 +730,6 @@ func (f *canalFastDecoder) buildDMLEvent() *commonEvent.DMLEvent {
 		Rows:            chk,
 		RowTypes:        rowTypes,
 	}
-	dml.SetPooledRowsCap(rowCap)
-	return dml
 }
 
 func (f *canalFastDecoder) appendCanalCol(chk *chunk.Chunk, idx int, ft *types.FieldType, raw []byte) bool {

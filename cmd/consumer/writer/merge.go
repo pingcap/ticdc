@@ -19,9 +19,16 @@ import (
 
 	"github.com/pingcap/ticdc/pkg/common"
 	"github.com/pingcap/ticdc/pkg/common/event"
+	codecCommon "github.com/pingcap/ticdc/pkg/sink/codec/common"
 	timodel "github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 )
+
+func releasePooledDML(dml *event.DMLEvent, pooledCap int) {
+	if pooledCap > 0 && dml.Rows != nil && dml.TableInfo != nil {
+		codecCommon.ReleasePooledRowsChunk(dml.Rows, dml.TableInfo.GetFieldSlice(), pooledCap)
+	}
+}
 
 func dmlBytes(dml *event.DMLEvent) int64 {
 	return max(dml.Rows.MemoryUsage(), dml.ApproximateSize, 1)
@@ -39,11 +46,11 @@ func canMergeDML(prev, dml *event.DMLEvent) bool {
 		sameTableSchema(prev.TableInfo, dml.TableInfo)
 }
 
-func mergeDMLEvent(dst, src *event.DMLEvent) {
+func mergeDMLEvent(dst, src *event.DMLEvent, srcPoolCap int) {
 	dstRowTypeCount := len(dst.RowTypes)
 	srcRowTypeCount := len(src.RowTypes)
 	dst.Rows.Append(src.Rows, 0, src.Rows.NumRows())
-	src.ReleaseRows()
+	releasePooledDML(src, srcPoolCap)
 	dst.RowTypes = append(dst.RowTypes, src.RowTypes...)
 	dst.RowKeys = appendOptionalDMLValues(dst.RowKeys, src.RowKeys, dstRowTypeCount, srcRowTypeCount)
 	// Checksums track logical rows (Length), whereas updates occupy two physical rows.
@@ -67,7 +74,7 @@ func appendOptionalDMLValues[T any](dst, src []T, dstCount, srcCount int) []T {
 	return append(dst, src...)
 }
 
-func rebuildDML(dml *event.DMLEvent, keep []bool, physicalRows int) *event.DMLEvent {
+func rebuildDML(dml *event.DMLEvent, keep []bool, physicalRows, pooledCap int) *event.DMLEvent {
 	filtered := event.NewDMLEvent(dml.DispatcherID, dml.PhysicalTableID, dml.StartTs, dml.CommitTs, dml.TableInfo)
 	filtered.Version, filtered.Seq, filtered.Epoch = dml.Version, dml.Seq, dml.Epoch
 	filtered.ReplicatingTs, filtered.TableInfoVersion, filtered.ApproximateSize = dml.ReplicatingTs, dml.TableInfoVersion, dml.ApproximateSize
@@ -101,7 +108,7 @@ func rebuildDML(dml *event.DMLEvent, keep []bool, physicalRows int) *event.DMLEv
 		physicalOffset += width
 	}
 
-	dml.ReleaseRows()
+	releasePooledDML(dml, pooledCap)
 	return filtered
 }
 

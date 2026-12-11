@@ -15,7 +15,39 @@ package common
 
 import (
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
+	"github.com/pingcap/tidb/pkg/types"
+	"github.com/pingcap/tidb/pkg/util/chunk"
 )
+
+const maxPooledRowsChunkBytes int64 = 64 << 10
+
+// NewPooledRowsChunk allocates a pooled chunk sized to capacity rows for decoder output.
+func NewPooledRowsChunk(fields []*types.FieldType, capacity int) *chunk.Chunk {
+	return chunk.NewChunkFromPoolWithCapacity(fields, capacity)
+}
+
+// ReleasePooledRowsChunk returns chk to the chunk pool when it has not grown beyond
+// capacity rows or maxPooledRowsChunkBytes.
+func ReleasePooledRowsChunk(chk *chunk.Chunk, fields []*types.FieldType, capacity int) {
+	if chk != nil && capacity > 0 && chk.NumRows() <= capacity && chk.MemoryUsage() <= maxPooledRowsChunkBytes {
+		chk.Destroy(capacity, fields)
+	}
+}
+
+// ReleaseDMLEventRows returns a decoder-allocated DMLEvent.Rows chunk to the pool,
+// sizing the pool bucket from len(dml.RowTypes).
+func ReleaseDMLEventRows(dml *commonEvent.DMLEvent) {
+	if dml != nil && dml.Rows != nil && dml.TableInfo != nil {
+		ReleasePooledRowsChunk(dml.Rows, dml.TableInfo.GetFieldSlice(), len(dml.RowTypes))
+	}
+}
+
+// RowSkipper is optionally implemented by decoders that can inspect a pending DML
+// row's CommitTs and discard its payload before decoding column values.
+type RowSkipper interface {
+	NextDMLCommitTs() uint64
+	SkipDMLEvent()
+}
 
 // Decoder is an abstraction for events decoder.
 type Decoder interface {

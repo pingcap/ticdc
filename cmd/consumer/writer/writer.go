@@ -24,12 +24,12 @@ import (
 	"time"
 
 	"github.com/pingcap/log"
-	"github.com/pingcap/ticdc/cmd/consumer/ddl"
 	"github.com/pingcap/ticdc/downstreamadapter/sink"
 	"github.com/pingcap/ticdc/pkg/common"
 	"github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/config"
 	"github.com/pingcap/ticdc/pkg/util"
+	"github.com/pingcap/tidb/pkg/meta/model"
 	"go.uber.org/zap"
 )
 
@@ -54,15 +54,15 @@ var rowHashSeeds = [2]maphash.Seed{
 type pendingDML struct {
 	dml       *event.DMLEvent
 	partition int32
+	pooledCap int
 }
 
 // Writer owns the downstream sink, async submission, de-duplication, and checkpoints.
 //
-// AddDML, WriteDDL, Advance, AdvanceTable, ClearTableWatermarks, Flush, Drain,
-// SyncCheckpoint, and pendingDML are single-goroutine owned by conductor
-// (Start runs only the sink loop), while PostFlush callbacks complete
-// asynchronously on sink goroutines and synchronize in-flight state via mu,
-// checkpoint, and writtenRows.
+// AddDML, WriteDDL, Advance, AdvanceTable, Flush, Drain, SyncCheckpoint, and
+// pendingDML are single-goroutine owned by conductor (Start runs only the sink
+// loop), while PostFlush callbacks complete asynchronously on sink goroutines
+// and synchronize in-flight state via mu, checkpoint, and writtenRows.
 type Writer struct {
 	// target is the downstream sink receiving DMLs, DDLs, and checkpoints.
 	target sink.Sink
@@ -70,8 +70,6 @@ type Writer struct {
 	pendingDML []pendingDML
 	// mutations holds active per-table row dedup state for replay filtering.
 	mutations mutationStore
-	// ddlWrites records DDLs already applied in-process to drop cross-partition replays.
-	ddlWrites map[ddl.Key]struct{}
 
 	// watermark tracks the latest global resolved watermark reported by Conductor.
 	watermark uint64
@@ -128,7 +126,6 @@ func NewWithSink(target sink.Sink) *Writer {
 	return &Writer{
 		target:             target,
 		mutations:          newMutationStore(),
-		ddlWrites:          make(map[ddl.Key]struct{}),
 		inFlight:           make(map[uint64]inFlightDML),
 		inFlightTables:     make(map[int64]*inFlightTable),
 		inFlightPartitions: make(map[tablePartition]*inFlightPartition),
@@ -179,21 +176,9 @@ func (w *Writer) AdvanceTable(tableID int64, partition int32, watermark, pending
 	w.mutations.advanceTable(tablePartition{tableID: tableID, partition: partition}, watermark, pending, w.checkpoint.Load())
 }
 
-// ClearTableWatermarks resets per-table watermarks after cross-partition DDL
-// boundaries while retaining monotonic per-table checkpoints for active keys.
-func (w *Writer) ClearTableWatermarks() {
-	w.mutations.clearTableWatermarks(w.checkpoint.Load())
-}
-
 // Checkpoint returns the last durable checkpoint safely from concurrent goroutines.
 func (w *Writer) Checkpoint() uint64 {
 	return w.checkpoint.Load()
-}
-
-// AddDroppedRows adds skipped-at-decode replay row counts to the writer stats.
-// Callers must invoke AddDroppedRows from the single goroutine owning Writer.
-func (w *Writer) AddDroppedRows(n int64) {
-	w.droppedRows += n
 }
 
 // Done returns a signal channel triggered when in-flight DMLs finish flushing.
@@ -201,8 +186,12 @@ func (w *Writer) Done() <-chan struct{} {
 	return w.doneCh
 }
 
-// SyncCheckpoint publishes progress only through events the sink has written and
-// reclaims covered dedup keys.
+// SyncCheckpoint computes the monotonic durable checkpoint from Conductor's
+// scheduling bound (watermark and pending) clamped by Writer's buffered/in-flight
+// state (pendingDML, inFlightMin, and per-table/partition dedup bounds), then
+// publishes it downstream and reclaims covered dedup keys. Note that Conductor
+// additionally clamps any CommitTs confirmed upstream to pendingDDL[0]-1 so
+// source acks stay behind unapplied DDL barriers.
 func (w *Writer) SyncCheckpoint() {
 	globalCheckpoint := w.checkpoint.Load()
 	through := w.watermark
@@ -281,18 +270,23 @@ func (w *Writer) AddDML(dml *event.DMLEvent, partition int32) {
 	if dml.DispatcherID.IsZero() {
 		dml.DispatcherID = common.DispatcherID{Low: uint64(dml.PhysicalTableID)}
 	}
+	srcPoolCap := 0
+	if len(dml.RowTypes) <= 2 {
+		srcPoolCap = len(dml.RowTypes)
+	}
 	if n := len(w.pendingDML); n != 0 {
-		if prev := w.pendingDML[n-1]; prev.partition == partition && prev.dml.PhysicalTableID == dml.PhysicalTableID && canMergeDML(prev.dml, dml) {
-			mergeDMLEvent(prev.dml, dml)
+		if prev := &w.pendingDML[n-1]; prev.partition == partition && prev.dml.PhysicalTableID == dml.PhysicalTableID && canMergeDML(prev.dml, dml) {
+			mergeDMLEvent(prev.dml, dml, srcPoolCap)
+			prev.pooledCap = 0
 			return
 		}
 	}
 
-	w.pendingDML = append(w.pendingDML, pendingDML{dml: dml, partition: partition})
+	w.pendingDML = append(w.pendingDML, pendingDML{dml: dml, partition: partition, pooledCap: srcPoolCap})
 }
 
 // WriteDDL drains all pending and in-flight DML events before writing block and
-// advances the checkpoint. Replays of an already written DDL are skipped.
+// advances the checkpoint. Broadcast/replay DDLs are deduplicated upstream by Conductor.
 func (w *Writer) WriteDDL(ctx context.Context, block *event.DDLEvent) error {
 	if err := w.submitPendingDML(ctx); err != nil {
 		return err
@@ -300,21 +294,11 @@ func (w *Writer) WriteDDL(ctx context.Context, block *event.DDLEvent) error {
 	if err := w.drainInFlight(ctx); err != nil {
 		return err
 	}
-
-	// Failover can resend an old DDL after a newer one. Query is part of
-	// its identity because split DDLs can share the timestamp and table.
-	// The global checkpoint covers rows, not DDL visibility: a schema file
-	// or Kafka DDL can become visible after progress has passed it, so only
-	// the in-process write record can prove it was applied.
-	key := ddl.KeyOf(block)
-	if _, ok := w.ddlWrites[key]; ok {
-		log.Info("consumer duplicate DDL skipped",
-			zap.String("schema", block.SchemaName),
-			zap.String("table", block.TableName),
-			zap.Uint64("commitTs", block.GetCommitTs()),
-			zap.String("query", block.Query))
-		w.SyncCheckpoint()
-		return nil
+	// Reset per-table watermarks for DDLs that rename or swap table identities across
+	// partitions so stale partition watermarks do not drop post-DDL rows.
+	switch model.ActionType(block.Type) {
+	case model.ActionRenameTable, model.ActionRenameTables, model.ActionExchangeTablePartition:
+		w.mutations.clearTableWatermarks(w.checkpoint.Load())
 	}
 
 	err := context.Cause(ctx)
@@ -335,7 +319,6 @@ func (w *Writer) WriteDDL(ctx context.Context, block *event.DDLEvent) error {
 		return err
 	}
 
-	w.ddlWrites[key] = struct{}{}
 	w.SyncCheckpoint()
 	return nil
 }
@@ -375,7 +358,7 @@ func (w *Writer) submitPendingDML(ctx context.Context) error {
 		if err := context.Cause(ctx); err != nil {
 			return err
 		}
-		if err := w.submitDML(ctx, item.dml, item.partition); err != nil {
+		if err := w.submitDML(ctx, item); err != nil {
 			return err
 		}
 		submitted++
@@ -384,7 +367,9 @@ func (w *Writer) submitPendingDML(ctx context.Context) error {
 	return nil
 }
 
-func (w *Writer) submitDML(ctx context.Context, dml *event.DMLEvent, partition int32) error {
+func (w *Writer) submitDML(ctx context.Context, item pendingDML) error {
+	dml := item.dml
+	partition := item.partition
 	incomingBytes := dmlBytes(dml)
 	if err := w.waitUntil(ctx, func() bool {
 		table := w.inFlightTables[dml.PhysicalTableID]
@@ -396,18 +381,21 @@ func (w *Writer) submitDML(ctx context.Context, dml *event.DMLEvent, partition i
 		return err
 	}
 
-	filtered, dropped := w.mutations.filterRows(dml, partition, w.checkpoint.Load())
+	filtered, dropped := w.mutations.filterRows(dml, partition, w.checkpoint.Load(), item.pooledCap)
 	w.droppedRows += dropped
 	if filtered == nil {
 		dml.PostFlush()
+		releasePooledDML(dml, item.pooledCap)
 		return nil
 	}
 
 	inFlightBytes := incomingBytes
+	pooledCap := item.pooledCap
 	if filtered != dml {
 		inFlightBytes = dmlBytes(filtered)
+		pooledCap = 0
 	}
-	w.registerInFlight(filtered, partition, inFlightBytes)
+	w.registerInFlight(filtered, partition, inFlightBytes, pooledCap)
 	w.target.AddDMLEvent(filtered)
 	return nil
 }

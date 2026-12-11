@@ -15,17 +15,12 @@
 package conductor
 
 import (
-	"cmp"
 	"slices"
 	"strings"
 
-	"github.com/pingcap/log"
 	"github.com/pingcap/ticdc/pkg/common"
 	"github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/tidb/pkg/meta/model"
-	"github.com/pingcap/tidb/pkg/parser"
-	"github.com/pingcap/tidb/pkg/parser/ast"
-	"go.uber.org/zap"
 )
 
 type ddlScope uint8
@@ -207,57 +202,6 @@ func ddlBarriersConflict(earlier, later ddlBarrier) bool {
 	})
 }
 
-func setDDLTableNames(ddl *event.DDLEvent) {
-	// Decoder table IDs describe metadata already observed, not the complete
-	// scope of rename, exchange, or CREATE TABLE LIKE. Extract their logical names.
-	switch model.ActionType(ddl.Type) {
-	case model.ActionRenameTable, model.ActionRenameTables, model.ActionExchangeTablePartition, model.ActionCreateTable, model.ActionDropTable:
-		stmt, err := parser.New().ParseOneStmt(ddl.Query, "", "")
-		if err != nil {
-			log.Panic("consumer DDL query parsing failed", zap.String("query", ddl.Query), zap.Error(err))
-		}
-
-		switch stmt := stmt.(type) {
-		case *ast.CreateTableStmt:
-			// CREATE fences its new table and, for LIKE or FOREIGN KEY, the referenced tables.
-			ddl.BlockedTables = &event.InfluencedTables{InfluenceType: event.InfluenceTypeNormal}
-			var refs []*ast.TableName
-			if stmt.ReferTable != nil {
-				refs = append(refs, stmt.ReferTable)
-			}
-			for _, constraint := range stmt.Constraints {
-				if constraint.Tp == ast.ConstraintForeignKey && constraint.Refer != nil && constraint.Refer.Table != nil {
-					refs = append(refs, constraint.Refer.Table)
-				}
-			}
-			for _, col := range stmt.Cols {
-				for _, opt := range col.Options {
-					if opt.Tp == ast.ColumnOptionReference && opt.Refer != nil && opt.Refer.Table != nil {
-						refs = append(refs, opt.Refer.Table)
-					}
-				}
-			}
-			if len(refs) != 0 {
-				ddl.BlockedTableNames = appendDDLTableNames(ddl.BlockedTableNames, ddl.SchemaName, stmt.Table)
-				ddl.BlockedTableNames = appendDDLTableNames(ddl.BlockedTableNames, ddl.SchemaName, refs...)
-			}
-		case *ast.DropTableStmt:
-			ddl.BlockedTableNames = appendDDLTableNames(ddl.BlockedTableNames, ddl.SchemaName, stmt.Tables...)
-		case *ast.RenameTableStmt:
-			for _, pair := range stmt.TableToTables {
-				ddl.BlockedTableNames = appendDDLTableNames(ddl.BlockedTableNames, ddl.SchemaName, pair.OldTable, pair.NewTable)
-			}
-		case *ast.AlterTableStmt:
-			ddl.BlockedTableNames = appendDDLTableNames(ddl.BlockedTableNames, ddl.SchemaName, stmt.Table)
-			for _, spec := range stmt.Specs {
-				if spec.Tp == ast.AlterTableExchangePartition || spec.Tp == ast.AlterTableRenameTable {
-					ddl.BlockedTableNames = appendDDLTableNames(ddl.BlockedTableNames, ddl.SchemaName, spec.NewTable)
-				}
-			}
-		}
-	}
-}
-
 func ddlProcessedTables(ddlEvent *event.DDLEvent) []event.SchemaTableName {
 	var tables []event.SchemaTableName
 	add := func(schema, table string) {
@@ -290,13 +234,30 @@ func ddlProcessedTables(ddlEvent *event.DDLEvent) []event.SchemaTableName {
 	return tables
 }
 
-func appendDDLTableNames(names []event.SchemaTableName, defaultSchema string, tables ...*ast.TableName) []event.SchemaTableName {
-	for _, table := range tables {
-		names = append(names, event.SchemaTableName{
-			SchemaName: cmp.Or(table.Schema.O, defaultSchema),
-			TableName:  table.Name.O,
-		})
-	}
+// ddlKey identifies one DDL independently of the partition that delivered it.
+// Split DDLs can share a timestamp and table, so Query is part of the identity.
+type ddlKey struct {
+	commitTs uint64
+	schema   string
+	table    string
+	query    string
+}
 
-	return names
+func ddlKeyOf(ddl *event.DDLEvent) ddlKey {
+	return ddlKey{
+		commitTs: ddl.GetCommitTs(),
+		schema:   ddl.SchemaName,
+		table:    ddl.TableName,
+		query:    ddl.Query,
+	}
+}
+
+func (b ddlBarrier) matchesTable(tableID int64, name event.SchemaTableName) bool {
+	if slices.Contains(b.tableIDs, tableID) {
+		return true
+	}
+	return slices.ContainsFunc(b.tables, func(target event.SchemaTableName) bool {
+		return (target.SchemaName == "" || strings.EqualFold(name.SchemaName, target.SchemaName)) &&
+			strings.EqualFold(name.TableName, target.TableName)
+	})
 }
