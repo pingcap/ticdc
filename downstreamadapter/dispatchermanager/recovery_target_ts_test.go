@@ -33,6 +33,7 @@ func TestDispatcherRecoveryTargetTs(t *testing.T) {
 		start, ddl, target           int64
 		finished, syncpoint, refused bool
 	}{
+		{name: "no DDL record at target", start: 100, target: 100},
 		{name: "finished at target", start: 80, ddl: 100, target: 100, finished: true},
 		{name: "finished beyond target", start: 80, ddl: 101, target: 100, finished: true, refused: true},
 		{name: "unfinished at target", start: 80, ddl: 100, target: 100},
@@ -74,28 +75,15 @@ func TestDispatcherRecoveryTargetTs(t *testing.T) {
 				require.False(t, created, "invalid recovery must not leave an Initializing dispatcher")
 				require.Empty(t, manager.sharedInfo.GetStatusesChan())
 			} else {
-				start, _, skipDML, durable, err := manager.getTableRecoveryInfoFromMysqlSink([]int64{1}, []int64{tc.start}, false)
+				start, _, skipDML, err := manager.getTableRecoveryInfoFromMysqlSink([]int64{1}, []int64{tc.start}, false)
 				require.NoError(t, err)
 				expected := tc.ddl
-				if !tc.finished && !tc.syncpoint {
+				if tc.ddl != 0 && !tc.finished && !tc.syncpoint {
 					expected--
 				}
 				require.Equal(t, []int64{max(tc.start, expected)}, start)
-				require.Equal(t, []int64{expected}, durable)
-				require.Equal(t, []bool{!tc.finished && !tc.syncpoint}, skipDML)
+				require.Equal(t, []bool{tc.ddl != 0 && !tc.finished && !tc.syncpoint}, skipDML)
 			}
 		})
 	}
-}
-
-func TestDispatcherHeartbeatCarriesRecoveryDDLTs(t *testing.T) {
-	manager := createTestManager(t)
-	id := common.NewDispatcherID()
-	d := createTestDispatcher(t, manager, id, 1, nil, nil)
-	d.SetStartTs(100)
-	d.SetRecoveryDDLTs(100)
-	d.SetComponentStatus(heartbeatpb.ComponentState_Working)
-	status, _, _ := getDispatcherStatus(id, d, true)
-	require.Equal(t, uint64(100), status.CheckpointTs)
-	require.Equal(t, uint64(100), status.RecoveryDdlTs)
 }

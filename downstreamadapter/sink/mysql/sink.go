@@ -495,8 +495,6 @@ func (s *Sink) runProgressTableWriter(ctx context.Context) {
 //   - startTsList: The actual startTs to use for each table
 //   - skipSyncpointAtStartTsList: Whether to skip syncpoint events at startTs
 //   - skipDMLAsStartTsList: Whether to skip DML events at startTs+1
-//   - recoveryDDLTsList: Durable frontier through which DDLs completed. An unfinished
-//     DDL at T returns T-1; an unfinished syncpoint at T still proves DDL completion through T.
 //
 // Parameters:
 //   - tableIds: List of table IDs to query
@@ -515,25 +513,25 @@ func (s *Sink) GetTableRecoveryInfo(
 	tableIds []int64,
 	startTsList []int64,
 	removeDDLTs bool,
-) ([]int64, []bool, []bool, []int64, error) {
+) ([]int64, []bool, []bool, error) {
 	if removeDDLTs {
 		// Removing changefeed: clean up ddl_ts records and use input startTs directly.
 		// All skip flags are false because we're starting fresh, no crash recovery needed.
 		err := s.ddlWriter.RemoveDDLTsItem()
 		if err != nil {
 			s.isNormal.Store(false)
-			return nil, nil, nil, nil, err
+			return nil, nil, nil, err
 		}
 		skipSyncpointAtStartTsList := make([]bool, len(startTsList))
 		skipDMLAsStartTsList := make([]bool, len(startTsList))
-		return startTsList, skipSyncpointAtStartTsList, skipDMLAsStartTsList, make([]int64, len(startTsList)), nil
+		return startTsList, skipSyncpointAtStartTsList, skipDMLAsStartTsList, nil
 	}
 
 	// Query ddl_ts table for crash recovery information
 	ddlTsList, skipSyncpointAtStartTsList, skipDMLAsStartTsList, err := s.ddlWriter.GetTableRecoveryInfo(tableIds)
 	if err != nil {
 		s.isNormal.Store(false)
-		return nil, nil, nil, nil, err
+		return nil, nil, nil, err
 	}
 
 	// For each table, determine the actual startTs and skip flags
@@ -549,7 +547,7 @@ func (s *Sink) GetTableRecoveryInfo(
 		// Use the maximum of ddl_ts and input startTs
 		newStartTsList[idx] = max(ddlTs, startTsList[idx])
 	}
-	return newStartTsList, skipSyncpointAtStartTsList, skipDMLAsStartTsList, ddlTsList, nil
+	return newStartTsList, skipSyncpointAtStartTsList, skipDMLAsStartTsList, nil
 }
 
 func (s *Sink) Close() {

@@ -628,7 +628,6 @@ func (c *Controller) createSpanReplication(spanInfo *heartbeatpb.BootstrapTableS
 		ComponentStatus: spanInfo.ComponentStatus,
 		ID:              spanInfo.ID,
 		CheckpointTs:    spanInfo.CheckpointTs,
-		RecoveryDdlTs:   spanInfo.RecoveryDdlTs,
 		Mode:            spanInfo.Mode,
 	}
 

@@ -85,8 +85,16 @@ func TestRecoverDDLBarrierAtTargetTs(t *testing.T) {
 	for _, influence := range []heartbeatpb.InfluenceType{
 		heartbeatpb.InfluenceType_Normal, heartbeatpb.InfluenceType_DB, heartbeatpb.InfluenceType_All,
 	} {
-		for _, bootstrap := range []bool{true, false} {
-			t.Run(influence.String()+map[bool]string{true: "/bootstrap", false: "/heartbeat"}[bootstrap], func(t *testing.T) {
+		for _, tc := range []struct {
+			name             string
+			bootstrap, split bool
+		}{
+			{name: "bootstrap", bootstrap: true},
+			{name: "heartbeat"},
+			{name: "split/bootstrap", bootstrap: true, split: true},
+			{name: "split/heartbeat", split: true},
+		} {
+			t.Run(influence.String()+"/"+tc.name, func(t *testing.T) {
 				testutil.SetUpTestServices(t)
 				nodes := appcontext.GetService[*watcher.NodeManager](watcher.NodeManagerName).GetAliveNodes()
 				nodes["writer"] = &node.Info{ID: "writer"}
@@ -99,34 +107,49 @@ func TestRecoverDDLBarrierAtTargetTs(t *testing.T) {
 					Span: common.KeyspaceDDLSpan(0), CheckpointTs: targetTs,
 					ComponentStatus: heartbeatpb.ComponentState_Working,
 				}
-				if bootstrap {
-					ddlInfo.RecoveryDdlTs = targetTs
+				if !tc.bootstrap {
+					ddlInfo.CheckpointTs = targetTs - 1
 				}
 				controller := &Controller{changefeedID: cfID}
 				ddlSpan := controller.createSpanReplication(ddlInfo, "writer", false)
 				spans := span.NewController(cfID, ddlSpan, nil, nil, nil, 0, common.DefaultMode)
 				operators := operator.NewOperatorController(cfID, spans, 1000, common.DefaultMode)
-				spans.AddNewTable(commonEvent.Table{SchemaID: 1, TableID: 1}, targetTs-1)
-				survivor := spans.GetAbsentForTest(1)[0]
-				spans.BindSpanToNode("", "survivor", survivor)
-				spans.MarkSpanReplicating(survivor)
+				if tc.split {
+					full := common.TableIDToComparableSpan(0, 1)
+					middle := append(append([]byte(nil), full.StartKey...), 'a')
+					spans.AddNewSpans(1, []*heartbeatpb.TableSpan{
+						{TableID: 1, StartKey: full.StartKey, EndKey: middle},
+						{TableID: 1, StartKey: middle, EndKey: full.EndKey},
+					}, targetTs-1, true)
+				} else {
+					spans.AddNewTable(commonEvent.Table{SchemaID: 1, TableID: 1}, targetTs-1)
+				}
+				survivors := spans.GetAbsentForTest(10)
+				for _, survivor := range survivors {
+					spans.BindSpanToNode("", "survivor", survivor)
+					spans.MarkSpanReplicating(survivor)
+				}
 				blocked := &heartbeatpb.State{
 					IsBlocked: true, BlockTs: targetTs, Stage: heartbeatpb.BlockStage_WAITING,
 					BlockTables: &heartbeatpb.InfluencedTables{
 						InfluenceType: influence, SchemaID: 1, TableIDs: []int64{common.DDLSpanTableID, 1},
 					},
 				}
-				barrier := NewBarrier(spans, operators, false, map[node.ID]*heartbeatpb.MaintainerBootstrapResponse{
-					"survivor": {ChangefeedID: cfID.ToPB(), Spans: []*heartbeatpb.BootstrapTableSpan{{
+				var bootstrapSpans []*heartbeatpb.BootstrapTableSpan
+				for _, survivor := range survivors {
+					bootstrapSpans = append(bootstrapSpans, &heartbeatpb.BootstrapTableSpan{
 						ID: survivor.ID.ToPB(), BlockState: blocked,
-					}}},
+					})
+				}
+				barrier := NewBarrier(spans, operators, tc.split, map[node.ID]*heartbeatpb.MaintainerBootstrapResponse{
+					"survivor": {ChangefeedID: cfID.ToPB(), Spans: bootstrapSpans},
 				}, common.DefaultMode, nil)
 				event, ok := barrier.blockedEvents.Get(getEventKey(targetTs, false))
 				require.True(t, ok)
-				if !bootstrap {
-					require.False(t, event.selected.Load(), "checkpoint == T alone proves no DDL completion")
+				if !tc.bootstrap {
+					require.False(t, event.selected.Load(), "a checkpoint below T must not release the DDL")
 					ddlSpan.UpdateStatus(&heartbeatpb.TableSpanStatus{
-						ID: ddlID.ToPB(), CheckpointTs: targetTs, RecoveryDdlTs: targetTs,
+						ID: ddlID.ToPB(), CheckpointTs: targetTs,
 						ComponentStatus: heartbeatpb.ComponentState_Working,
 					})
 				}
@@ -144,11 +167,82 @@ func TestRecoverDDLBarrierAtTargetTs(t *testing.T) {
 					}
 				}
 				require.True(t, foundPass)
-				// The same durable DDL proof must not release an unfinished syncpoint.
+				// WAITING coverage must not finish the recovered barrier before PASS.
+				_, exists := barrier.blockedEvents.Get(getEventKey(targetTs, false))
+				require.True(t, exists)
+				barrier.checkEventFinish(event)
+				_, exists = barrier.blockedEvents.Get(getEventKey(targetTs, false))
+				require.True(t, exists)
+				for i, survivor := range survivors {
+					barrier.HandleStatus("survivor", &heartbeatpb.BlockStatusRequest{
+						ChangefeedID: cfID.ToPB(),
+						BlockStatuses: []*heartbeatpb.TableSpanBlockStatus{{
+							ID: survivor.ID.ToPB(), State: &heartbeatpb.State{
+								BlockTs: targetTs, Stage: heartbeatpb.BlockStage_DONE,
+							},
+						}},
+					})
+					_, exists = barrier.blockedEvents.Get(getEventKey(targetTs, false))
+					require.Equal(t, i < len(survivors)-1, exists, "wait for every span to finish PASS")
+				}
+				// Checkpoint equality must not release an unfinished syncpoint.
 				require.False(t, forwardBarrierEvent(ddlSpan, &BarrierEvent{commitTs: targetTs, isSyncPoint: true}))
 				require.Equal(t, targetTs, ddlSpan.GetStatus().CheckpointTs)
 			})
 		}
+	}
+}
+
+func TestForwardDDLBarrierAtCheckpoint(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		checkpoint uint64
+		component  heartbeatpb.ComponentState
+		state      *heartbeatpb.State
+		syncpoint  bool
+		advanced   bool
+	}{
+		{name: "unfinished DDL", checkpoint: 99, component: heartbeatpb.ComponentState_Working},
+		{name: "initializing at T", checkpoint: 100, component: heartbeatpb.ComponentState_Initializing},
+		{name: "working at T", checkpoint: 100, component: heartbeatpb.ComponentState_Working, advanced: true},
+		{
+			name: "waiting DDL at T", checkpoint: 99, component: heartbeatpb.ComponentState_Working,
+			state: &heartbeatpb.State{IsBlocked: true, BlockTs: 100, Stage: heartbeatpb.BlockStage_WAITING},
+		},
+		{
+			name: "writing DDL at T", checkpoint: 99, component: heartbeatpb.ComponentState_Working,
+			state: &heartbeatpb.State{IsBlocked: true, BlockTs: 100, Stage: heartbeatpb.BlockStage_WRITING},
+		},
+		{
+			name: "recovered DDL with stale WAITING", checkpoint: 100, component: heartbeatpb.ComponentState_Working, advanced: true,
+			state: &heartbeatpb.State{IsBlocked: true, BlockTs: 100, Stage: heartbeatpb.BlockStage_WAITING},
+		},
+		{
+			name: "completed DDL at T", checkpoint: 100, component: heartbeatpb.ComponentState_Working, advanced: true,
+			state: &heartbeatpb.State{IsBlocked: true, BlockTs: 100, Stage: heartbeatpb.BlockStage_DONE},
+		},
+		{
+			name: "DDL before unfinished syncpoint at T", checkpoint: 100, component: heartbeatpb.ComponentState_Working, advanced: true,
+			state: &heartbeatpb.State{IsBlocked: true, IsSyncPoint: true, BlockTs: 100, Stage: heartbeatpb.BlockStage_WAITING},
+		},
+		{
+			name: "unfinished syncpoint at T", checkpoint: 100, component: heartbeatpb.ComponentState_Working, syncpoint: true,
+			state: &heartbeatpb.State{IsBlocked: true, IsSyncPoint: true, BlockTs: 100, Stage: heartbeatpb.BlockStage_WAITING},
+		},
+		{name: "syncpoint passed", checkpoint: 101, component: heartbeatpb.ComponentState_Working, syncpoint: true, advanced: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			id := common.NewDispatcherID()
+			tableSpan := common.TableIDToComparableSpan(0, 1)
+			r := replica.NewWorkingSpanReplication(common.NewChangefeedID4Test("default", "checkpoint"), id, 1,
+				&tableSpan, &heartbeatpb.TableSpanStatus{
+					ID: id.ToPB(), CheckpointTs: tc.checkpoint, ComponentStatus: tc.component,
+				}, "node", false)
+			if tc.state != nil {
+				r.UpdateBlockState(*tc.state)
+			}
+			require.Equal(t, tc.advanced, forwardBarrierEvent(r, &BarrierEvent{commitTs: 100, isSyncPoint: tc.syncpoint}))
+		})
 	}
 }
 

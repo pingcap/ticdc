@@ -562,20 +562,19 @@ func (e *DispatcherManager) InitalizeTableTriggerEventDispatcher(schemaInfo []*h
 
 func (e *DispatcherManager) getTableRecoveryInfoFromMysqlSink(
 	tableIds, startTsList []int64, removeDDLTs bool,
-) ([]int64, []bool, []bool, []int64, error) {
+) ([]int64, []bool, []bool, error) {
 	var (
 		newStartTsList []int64
 		err            error
 	)
 	skipSyncpointAtStartTsList := make([]bool, len(startTsList))
-	recoveryDDLTs := make([]int64, len(startTsList))
 	skipDMLAsStartTsList := make([]bool, len(startTsList))
 	if e.sink.SinkType() == common.MysqlSinkType {
-		newStartTsList, skipSyncpointAtStartTsList, skipDMLAsStartTsList, recoveryDDLTs, err = e.sink.(*mysql.Sink).GetTableRecoveryInfo(
+		newStartTsList, skipSyncpointAtStartTsList, skipDMLAsStartTsList, err = e.sink.(*mysql.Sink).GetTableRecoveryInfo(
 			tableIds, startTsList, removeDDLTs,
 		)
 		if err != nil {
-			return nil, nil, nil, nil, err
+			return nil, nil, nil, err
 		}
 		log.Info("get table recovery info for dispatchers",
 			zap.Stringer("changefeedID", e.changefeedID),
@@ -594,11 +593,11 @@ func (e *DispatcherManager) getTableRecoveryInfoFromMysqlSink(
 			requiredTs++
 		}
 		if targetTs != 0 && requiredTs > targetTs {
-			return nil, nil, nil, nil, errors.WrapChangefeedUnretryableErr(
+			return nil, nil, nil, errors.WrapChangefeedUnretryableErr(
 				errors.ErrTargetTsBeforeStartTs.GenWithStackByArgs(targetTs, requiredTs))
 		}
 	}
-	return newStartTsList, skipSyncpointAtStartTsList, skipDMLAsStartTsList, recoveryDDLTs, nil
+	return newStartTsList, skipSyncpointAtStartTsList, skipDMLAsStartTsList, nil
 }
 
 // removeDDLTs means we don't need to check startTs from ddl_ts_table when sink is mysql-class,
@@ -629,7 +628,7 @@ func (e *DispatcherManager) newEventDispatchers(infos map[common.DispatcherID]di
 	//
 	// We batch the creation for the dispatchers to batch the recovery info query when sink is mysql-class,
 	// which reduces the time cost.
-	newStartTsList, skipSyncpointAtStartTsList, skipDMLAsStartTsList, recoveryDDLTs, err := e.getTableRecoveryInfoFromMysqlSink(
+	newStartTsList, skipSyncpointAtStartTsList, skipDMLAsStartTsList, err := e.getTableRecoveryInfoFromMysqlSink(
 		tableIds, startTsList, removeDDLTs,
 	)
 	if err != nil {
@@ -659,7 +658,6 @@ func (e *DispatcherManager) newEventDispatchers(infos map[common.DispatcherID]di
 			e.IsRedoEnabled(),
 			&e.redoGlobalTs,
 		)
-		d.SetRecoveryDDLTs(uint64(recoveryDDLTs[idx]))
 		if e.heartBeatTask == nil {
 			e.heartBeatTask = newHeartBeatTask(e)
 		}

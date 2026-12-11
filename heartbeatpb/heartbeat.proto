@@ -369,8 +369,6 @@ message BootstrapTableSpan {
     uint64 checkpoint_ts = 5;
     State block_state = 6;
     int64 mode = 7;
-    // Downstream recovery proved that DDLs through this timestamp completed.
-    uint64 recovery_ddl_ts = 8;
 }
 
 message MaintainerCloseRequest {
@@ -463,8 +461,6 @@ message TableSpanStatus {
     uint64 checkpoint_ts = 3;
     float event_size_per_second = 4;
     int64 mode = 5;
-    // A durable DDL completion proof, independent of checkpoint progress.
-    uint64 recovery_ddl_ts = 6;
 }
 
 message BlockStatusRequest {

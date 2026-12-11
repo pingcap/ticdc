@@ -70,8 +70,6 @@ type Dispatcher interface {
 	HandleDispatcherStatus(*heartbeatpb.DispatcherStatus) (await bool)
 	HandleError(err error)
 	SetStartTs(startTs uint64)
-	GetRecoveryDDLTs() uint64
-	SetRecoveryDDLTs(ts uint64)
 	SetCurrentPDTs(currentPDTs uint64)
 	SetSkipSyncpointAtStartTs(skipSyncpointAtStartTs bool)
 	SetSkipDMLAsStartTs(skipDMLAsStartTs bool)
@@ -133,9 +131,6 @@ type BasicDispatcher struct {
 
 	// startTs is the timestamp that the dispatcher need to receive and flush events.
 	startTs uint64
-	// recoveryDDLTs is the DDL completion frontier proven by downstream metadata.
-	// It must not be inferred from startTs, which can also resume an unfinished syncpoint.
-	recoveryDDLTs uint64
 
 	// skipSyncpointAtStartTs is used to determine whether we need to skip the syncpoint event which is same as the startTs
 	// skipSyncpointAtStartTs only maybe true in MysqlSink.
@@ -560,7 +555,6 @@ func (d *BasicDispatcher) updateDispatcherStatusToWorking() {
 		ID:              d.id.ToPB(),
 		ComponentStatus: heartbeatpb.ComponentState_Working,
 		CheckpointTs:    d.GetCheckpointTs(),
-		RecoveryDdlTs:   d.GetRecoveryDDLTs(),
 		Mode:            d.GetMode(),
 	}
 }

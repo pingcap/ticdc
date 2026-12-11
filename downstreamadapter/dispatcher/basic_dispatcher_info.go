@@ -280,14 +280,6 @@ func (d *BasicDispatcher) IsTableTriggerDispatcher() bool {
 	return d.tableSpan.Equal(common.KeyspaceDDLSpan(d.tableSpan.KeyspaceID))
 }
 
-func (d *BasicDispatcher) GetRecoveryDDLTs() uint64 {
-	return atomic.LoadUint64(&d.recoveryDDLTs)
-}
-
-func (d *BasicDispatcher) SetRecoveryDDLTs(ts uint64) {
-	atomic.StoreUint64(&d.recoveryDDLTs, ts)
-}
-
 // SetStartTs only be called after the dispatcher is created
 func (d *BasicDispatcher) SetStartTs(startTs uint64) {
 	atomic.StoreUint64(&d.startTs, startTs)

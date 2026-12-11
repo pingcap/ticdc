@@ -75,7 +75,6 @@ func getDispatcherStatus(id common.DispatcherID, dispatcherItem dispatcher.Dispa
 			ComponentStatus:    heartBeatInfo.ComponentStatus,
 			CheckpointTs:       heartBeatInfo.CheckpointTs,
 			EventSizePerSecond: dispatcherItem.GetEventSizePerSecond(),
-			RecoveryDdlTs:      dispatcherItem.GetRecoveryDDLTs(),
 			Mode:               dispatcherItem.GetMode(),
 		}, nil, &heartBeatInfo.Watermark
 	}

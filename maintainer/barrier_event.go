@@ -564,8 +564,7 @@ func (be *BarrierEvent) sendPassAction(mode int64) []*messaging.TargetMessage {
 }
 
 func (be *BarrierEvent) recoverFromDDLCompletion(replication *replica.SpanReplication) bool {
-	if be.isSyncPoint || replication == nil || replication.GetRecoveryDDLTs() == 0 ||
-		replication.GetRecoveryDDLTs() < be.commitTs {
+	if be.isSyncPoint || replication == nil || !forwardBarrierEvent(replication, be) {
 		return false
 	}
 	if !be.selected.Load() {
@@ -602,8 +601,8 @@ func (be *BarrierEvent) recoverFromDDLCompletion(replication *replica.SpanReplic
 // So we add this check in resend, to provide a safety check for ddl event, avoid a block event is always blocked.
 func (be *BarrierEvent) checkBlockedDispatchers() {
 	// DB/All barriers always include the table trigger dispatcher, whose schema
-	// ID is not part of the affected database. Its durable recovery proof also
-	// restores the range checker when only a surviving table reported WAITING.
+	// ID is not part of the affected database. Its recovered checkpoint restores
+	// the range checker when only a surviving table reported WAITING.
 	if !be.isSyncPoint && be.blockedDispatchers.InfluenceType != heartbeatpb.InfluenceType_Normal {
 		ddl := be.spanController.GetTaskByID(be.spanController.GetDDLDispatcherID())
 		if be.recoverFromDDLCompletion(ddl) {
@@ -681,19 +680,18 @@ func (be *BarrierEvent) checkBlockedDispatchers() {
 
 // forwardBarrierEvent returns true if `replication` is known to have passed `event`.
 //
-// We intentionally avoid `checkpointTs >= commitTs`: a dispatcher may be recreated with
-// `startTs == commitTs` and not skip the syncpoint at that ts, so it may report
-// `checkpointTs == commitTs` before the syncpoint is actually flushed. We only forward when the
-// replication is strictly beyond the barrier, or when ordering guarantees it (replication is in a
-// syncpoint barrier at the same ts while `event` is a DDL barrier).
+// A working dispatcher's checkpoint at a DDL timestamp includes that DDL. In
+// MySQL recovery, an unfinished DDL at T restarts at T-1, while a completed DDL
+// restarts at T. An unfinished syncpoint may restart at T as well, so equality
+// must never establish syncpoint completion. Initializing dispatchers only have
+// a requested start position and cannot establish completion through equality.
 func forwardBarrierEvent(replication *replica.SpanReplication, event *BarrierEvent) bool {
-	// A recovered startTs may equal the final DDL's commitTs. At target-ts it
-	// cannot advance further, so use the durable DDL completion record instead.
-	// This proof never establishes that a syncpoint at the same ts was flushed.
-	if !event.isSyncPoint && replication.GetRecoveryDDLTs() != 0 && replication.GetRecoveryDDLTs() >= event.commitTs {
+	status := replication.GetStatus()
+	if status.CheckpointTs > event.commitTs {
 		return true
 	}
-	if replication.GetStatus().CheckpointTs > event.commitTs {
+	if !event.isSyncPoint && status.ComponentStatus == heartbeatpb.ComponentState_Working &&
+		status.CheckpointTs == event.commitTs {
 		return true
 	}
 

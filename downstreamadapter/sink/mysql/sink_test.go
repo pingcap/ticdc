@@ -639,13 +639,12 @@ func TestGetTableRecoveryInfo_StartTsGreaterThanDDLTs(t *testing.T) {
 	mock.ExpectClose() // Expect database close when sink.Close() is called
 
 	// Call GetTableRecoveryInfo
-	resultStartTsList, skipSyncpointList, skipDMLList, recoveryDDLTs, err := sink.GetTableRecoveryInfo(tableIDs, inputStartTsList, false)
+	resultStartTsList, skipSyncpointList, skipDMLList, err := sink.GetTableRecoveryInfo(tableIDs, inputStartTsList, false)
 
 	require.NoError(t, err)
 	require.Len(t, resultStartTsList, 3)
 	require.Len(t, skipSyncpointList, 3)
 	require.Len(t, skipDMLList, 3)
-	require.Equal(t, []int64{99, 200, 249}, recoveryDDLTs)
 
 	// Table 1: startTs > ddlTs, should reset all skip flags
 	require.Equal(t, int64(150), resultStartTsList[0], "Table 1: Should use input startTs (150) instead of ddlTs (100)")
@@ -671,33 +670,6 @@ func TestGetTableRecoveryInfo_StartTsGreaterThanDDLTs(t *testing.T) {
 
 // TestGetTableRecoveryInfo_RemoveDDLTs tests the scenario where removeDDLTs=true
 // This happens when removing a changefeed, and we need to clean up ddl_ts records.
-func TestGetTableRecoveryInfo_DurableDDLFrontier(t *testing.T) {
-	_, sink, mock := getMysqlSinkWithDDLTs()
-	t.Cleanup(func() {
-		sink.Close()
-		require.NoError(t, mock.ExpectationsWereMet())
-	})
-	tableIDs := []int64{1, 2, 3, 4, 5}
-	mock.ExpectQuery("SELECT table_id, ddl_ts, finished, is_syncpoint FROM tidb_cdc.ddl_ts_v1 " +
-		"WHERE (ticdc_cluster_id, changefeed, table_id) IN (('default', 'test/test', 1), " +
-		"('default', 'test/test', 2), ('default', 'test/test', 3), ('default', 'test/test', 4), " +
-		"('default', 'test/test', 5), ('default', 'test/test', -1))").WillReturnRows(
-		sqlmock.NewRows([]string{"table_id", "ddl_ts", "finished", "is_syncpoint"}).
-			AddRow(1, 100, true, false).
-			AddRow(2, 100, false, false).
-			AddRow(3, 100, false, true).
-			AddRow(4, 100, true, true))
-	mock.ExpectClose()
-	start, skipSync, skipDML, durable, err := sink.GetTableRecoveryInfo(tableIDs, []int64{80, 80, 80, 80, 100}, false)
-	require.NoError(t, err)
-	require.Equal(t, []int64{100, 99, 100, 100, 100}, start)
-	require.Equal(t, []bool{false, false, false, true, false}, skipSync)
-	require.Equal(t, []bool{false, true, false, false, false}, skipDML)
-	// A missing record may still start at T, but proves no DDL completed there.
-	// An unfinished syncpoint proves DDL completion, while an unfinished DDL does not.
-	require.Equal(t, []int64{100, 99, 100, 100, 0}, durable)
-}
-
 func TestGetTableRecoveryInfo_RemoveDDLTs(t *testing.T) {
 	_, sink, mock := getMysqlSinkWithDDLTs()
 
@@ -725,7 +697,7 @@ func TestGetTableRecoveryInfo_RemoveDDLTs(t *testing.T) {
 	}
 	resultCh := make(chan recoveryResult, 1)
 	go func() {
-		startTsList, skipSyncpoint, skipDML, _, err := sink.GetTableRecoveryInfo(tableIDs, inputStartTsList, true)
+		startTsList, skipSyncpoint, skipDML, err := sink.GetTableRecoveryInfo(tableIDs, inputStartTsList, true)
 		resultCh <- recoveryResult{startTsList, skipSyncpoint, skipDML, err}
 	}()
 

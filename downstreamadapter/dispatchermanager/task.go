@@ -447,7 +447,7 @@ func mergeMergedStartTsCandidateWithMySQLRecovery(t *MergeCheckTask, candidate m
 		return finalStartTs, finalSkipSyncpointAtStartTs, finalSkipDMLAsStartTs
 	}
 
-	newStartTsList, skipSyncpointAtStartTsList, skipDMLAsStartTsList, recoveryDDLTs, err := t.manager.getTableRecoveryInfoFromMysqlSink(
+	newStartTsList, skipSyncpointAtStartTsList, skipDMLAsStartTsList, err := t.manager.getTableRecoveryInfoFromMysqlSink(
 		[]int64{t.mergedDispatcher.GetTableSpan().TableID},
 		[]int64{int64(candidate.startTs)},
 		false,
@@ -462,7 +462,6 @@ func mergeMergedStartTsCandidateWithMySQLRecovery(t *MergeCheckTask, candidate m
 		return finalStartTs, finalSkipSyncpointAtStartTs, finalSkipDMLAsStartTs
 	}
 
-	t.mergedDispatcher.SetRecoveryDDLTs(uint64(recoveryDDLTs[0]))
 	recoveryStartTs := uint64(newStartTsList[0])
 	recoverySkipSyncpointAtStartTs := skipSyncpointAtStartTsList[0]
 	recoverySkipDMLAsStartTs := skipDMLAsStartTsList[0]
