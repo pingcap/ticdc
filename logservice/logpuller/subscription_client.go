@@ -15,6 +15,7 @@ package logpuller
 
 import (
 	"context"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -28,7 +29,6 @@ import (
 	"github.com/pingcap/ticdc/pkg/config"
 	"github.com/pingcap/ticdc/pkg/pdutil"
 	"github.com/pingcap/ticdc/pkg/security"
-	"github.com/pingcap/ticdc/pkg/util"
 	"github.com/pingcap/ticdc/utils/dynstream"
 	"github.com/tikv/client-go/v2/tikv"
 	pd "github.com/tikv/pd/client"
@@ -45,7 +45,6 @@ const (
 	// don't need to force reload region anymore.
 	regionScheduleReload = false
 
-	loadRegionRetryInterval time.Duration = 100 * time.Millisecond
 	resolveLockMinInterval  time.Duration = 10 * time.Second
 	resolveLockTickInterval time.Duration = 2 * time.Second
 	resolveLockFence        time.Duration = 4 * time.Second
@@ -133,15 +132,25 @@ type subscriptionClient struct {
 	failureHandler *regionFailureHandler
 	// eventSink delivers region events and owns dynstream interaction.
 	eventSink *regionEventSink
-	// spanRegistry tracks subscribed spans and owns span-level background tasks.
+	// spanRegistry tracks spans that receive Region events and runs their
+	// background maintenance. A split subscription registers its children here.
 	spanRegistry *spanRegistry
 	// regionScheduler assigns locked region requests to per-store workers.
 	regionScheduler *regionRequestScheduler
 	// memoryQuota owns event-memory accounting and initial-scan admission.
 	memoryQuota *memoryQuotaController
+	// logicalSubscriptions maps each caller-assigned ID to its Subscribe call,
+	// whether it is still planning, using one span, or using internal child spans.
+	// Unsubscribe looks up this map; entries remain until all Region ranges are
+	// released, or are removed immediately if canceled before activation.
+	logicalSubscriptions sync.Map // SubscriptionID -> *logicalSubscription
+	splitConfig          config.PullerSplitConfig
 
-	// rangeTaskCh is used to receive range tasks.
-	// The tasks will be handled in `handleRangeTask` goroutine.
+	// subscriptionCh queues new subscriptions for initialization. Once their
+	// spans are selected and registered, they submit ordinary range tasks.
+	subscriptionCh chan *logicalSubscription
+	// rangeTaskCh queues ranges of registered spans for Region discovery and
+	// scheduling in handleRangeTasks, including retries of existing requests.
 	rangeTaskCh chan rangeTask
 	// resolveLockTaskCh is used to receive resolve lock tasks.
 	// The tasks will be handled in `handleResolveLockTasks` goroutine.
@@ -164,12 +173,16 @@ func NewSubscriptionClient(
 		},
 		lockResolver: lockResolver,
 
+		subscriptionCh:         make(chan *logicalSubscription, 1024),
 		rangeTaskCh:            make(chan rangeTask, 1024),
 		resolveLockTaskCh:      make(chan resolveLockTask, 1024),
 		resolveLockRateLimiter: newResolveLockRateLimiter(),
 	}
 	subClient.ctx, subClient.cancel = context.WithCancel(context.Background())
 	pullerConfig := config.GetGlobalServerConfig().Debug.Puller
+	if puller := config.GetGlobalServerConfig().Puller; puller != nil {
+		subClient.splitConfig = puller.SpanSplit
+	}
 	subClient.memoryQuota = newMemoryQuotaController(
 		pullerConfig.MemoryQuota, pullerConfig.ScanBaseSize)
 	subClient.failureHandler = newRegionFailureHandler(
@@ -218,11 +231,14 @@ func (s *subscriptionClient) updateMetrics(ctx context.Context) error {
 	}
 }
 
-// Subscribe the given table span.
-// NOTE: `span.TableID` must be set correctly.
-// It new a subscribedSpan and store it in `s.spanRegistry`,
-// and send a rangeTask to `s.rangeTaskCh`.
-// The rangeTask will be handled in `handleRangeTasks` goroutine.
+// Subscribe starts pulling events for a table key range from startTs. TableID
+// must be nonzero. The supplied subID identifies the subscription to Unsubscribe.
+//
+// Initialization runs asynchronously: it selects and registers the spans, then
+// submits their Region scheduling tasks. With span splitting enabled, it first
+// counts Regions to decide whether to create internal child spans. All children
+// use the supplied consumer, and advanceResolvedTs receives their minimum
+// consumed progress.
 func (s *subscriptionClient) Subscribe(
 	subID SubscriptionID,
 	span heartbeatpb.TableSpan,
@@ -253,37 +269,44 @@ func (s *subscriptionClient) Subscribe(
 		time.Duration(config.GetGlobalServerConfig().Debug.Puller.OldStartTsScanLowPriorityThreshold),
 	)
 	rt.baseScanPriority = normalizeScanPriority(scanPriority)
-	s.spanRegistry.Add(rt)
-	s.eventSink.AddPath(rt)
+	sub := &logicalSubscription{span: rt}
+	s.logicalSubscriptions.Store(subID, sub)
 
 	select {
 	case <-s.ctx.Done():
 		log.Warn("subscribes span failed, the subscription client has closed")
-	case s.rangeTaskCh <- rangeTask{
-		span:           span,
-		subscribedSpan: rt,
-		filterLoop:     rt.filterLoop,
-		priority:       rt.baseScanPriority,
-	}:
+	case s.subscriptionCh <- sub:
 		log.Info("subscribes span done", zap.Uint64("subscriptionID", uint64(subID)),
 			zap.Int64("tableID", span.TableID), zap.Uint64("startTs", startTs))
 	}
 }
 
-// Unsubscribe the given table span. All covered regions will be deregistered asynchronously.
-// NOTE: `span.TableID` must be set correctly.
+// Unsubscribe cancels the Subscribe call identified by subID, including any
+// internal child spans. Active Region requests are deregistered asynchronously;
+// a subscription still planning its spans is canceled before requests are made.
 func (s *subscriptionClient) Unsubscribe(subID SubscriptionID) {
-	// NOTE: `subID` is cleared from `s.spanRegistry` in `onTableDrained`.
-	rt := s.spanRegistry.Get(subID)
-	if rt == nil {
+	value, ok := s.logicalSubscriptions.Load(subID)
+	if !ok {
 		log.Warn("unknown subscription", zap.Uint64("subscriptionID", uint64(subID)))
 		return
 	}
-	s.setTableStopped(rt)
-
-	log.Info("unsubscribe span success",
-		zap.Uint64("subscriptionID", uint64(rt.subID)),
-		zap.Bool("exists", rt != nil))
+	sub := value.(*logicalSubscription)
+	sub.mu.Lock()
+	if !sub.active {
+		// Planning has no registered Region ranges to drain. Mark the original
+		// span stopped so a queued task or completed plan cannot activate it.
+		sub.span.stopped.Store(true)
+		s.logicalSubscriptions.CompareAndDelete(subID, sub)
+		sub.mu.Unlock()
+		return
+	}
+	split := sub.split
+	sub.mu.Unlock()
+	if split != nil {
+		split.stop()
+	} else {
+		s.setTableStopped(sub.span)
+	}
 }
 
 func (s *subscriptionClient) Run(ctx context.Context) error {
@@ -293,6 +316,7 @@ func (s *subscriptionClient) Run(ctx context.Context) error {
 
 	// The goroutines are listed by data flow; errgroup does not guarantee their
 	// actual startup order.
+	g.Go(func() error { return s.handleSubscriptions(ctx) })
 	g.Go(func() error { return s.handleRangeTasks(ctx) })
 	g.Go(func() error { return s.regionScheduler.Run(ctx, g) })
 	g.Go(func() error { return s.failureHandler.Run(ctx) })
@@ -340,6 +364,90 @@ func (s *subscriptionClient) onTableDrained(rt *subscribedSpan) {
 			zap.Error(err))
 	}
 	s.spanRegistry.Remove(rt.subID)
+	if rt.splitSubscription != nil {
+		rt.splitSubscription.drained(rt.subID)
+	} else {
+		s.removeLogicalSubscription(rt)
+	}
+}
+
+// removeLogicalSubscription removes the original span's caller-assigned ID.
+// Checking the span as well as the ID keeps delayed cleanup from removing a
+// different Subscribe call that has since registered the same ID.
+func (s *subscriptionClient) removeLogicalSubscription(span *subscribedSpan) {
+	if value, ok := s.logicalSubscriptions.Load(span.subID); ok && value.(*logicalSubscription).span == span {
+		s.logicalSubscriptions.CompareAndDelete(span.subID, value)
+	}
+}
+
+// activateSubscription registers the spans that will pull Region events. A
+// single span keeps the caller's ID; multiple spans each receive an internal ID.
+// Activation and cancellation share sub.mu so a stopped subscription cannot
+// register paths and cancellation always sees the complete registered set.
+func (s *subscriptionClient) activateSubscription(sub *logicalSubscription, spans []heartbeatpb.TableSpan) []*subscribedSpan {
+	sub.mu.Lock()
+	defer sub.mu.Unlock()
+	if sub.span.stopped.Load() {
+		return nil
+	}
+	var subscriptions []*subscribedSpan
+	if len(spans) == 1 {
+		s.spanRegistry.Add(sub.span)
+		s.eventSink.AddPath(sub.span)
+		subscriptions = []*subscribedSpan{sub.span}
+	} else {
+		sub.split = newSplitSubscription(s, sub.span)
+		subscriptions = sub.split.prepare(spans)
+	}
+	sub.active = true
+	return subscriptions
+}
+
+// handleSubscriptions plans new subscriptions with bounded concurrency, activates
+// their selected spans, and submits Region scheduling tasks. All event paths are
+// registered before the client queues the first range task for a subscription.
+func (s *subscriptionClient) handleSubscriptions(ctx context.Context) error {
+	g, ctx := errgroup.WithContext(ctx)
+	g.SetLimit(1024)
+	for {
+		select {
+		case <-ctx.Done():
+			if err := g.Wait(); err != nil {
+				return err
+			}
+			return ctx.Err()
+		case sub := <-s.subscriptionCh:
+			g.Go(func() error {
+				spans, regionCount, err := sub.planSpans(ctx, s.upstream.regionCache, s.splitConfig)
+				if err != nil {
+					return err
+				}
+				if len(spans) == 0 {
+					return nil
+				}
+				subscriptions := s.activateSubscription(sub, spans)
+				if len(subscriptions) > 1 {
+					log.Info("split upstream subscription into internal spans",
+						zap.Uint64("subscriptionID", uint64(sub.span.subID)),
+						zap.Int64("tableID", sub.span.span.TableID),
+						zap.Int("regionCount", regionCount),
+						zap.Int("spanCount", len(subscriptions)))
+				}
+				for _, span := range subscriptions {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+					s.scheduleRangeRequest(ctx, rangeTask{
+						span:           span.span,
+						subscribedSpan: span,
+						filterLoop:     span.filterLoop,
+						priority:       span.baseScanPriority,
+					})
+				}
+				return ctx.Err()
+			})
+		}
+	}
 }
 
 func (s *subscriptionClient) handleRangeTasks(ctx context.Context) error {
@@ -367,86 +475,26 @@ func (s *subscriptionClient) divideSpanAndScheduleRegionRequests(
 	ctx context.Context,
 	task rangeTask,
 ) error {
-	span := task.span
 	subscribedSpan := task.subscribedSpan
-
-	// Limit the number of regions loaded at a time to make the load more stable.
-	limit := 1024
-	nextSpan := span
-	backoffBeforeLoad := false
-	for {
-		if backoffBeforeLoad {
-			if err := util.Hang(ctx, loadRegionRetryInterval); err != nil {
-				return err
-			}
-			backoffBeforeLoad = false
+	return forEachRegionInRange(ctx, s.upstream.regionCache, task.span, subscribedSpan, func(regionMeta *metapb.Region) {
+		regionSpan := heartbeatpb.TableSpan{
+			StartKey:   regionMeta.StartKey,
+			EndKey:     regionMeta.EndKey,
+			KeyspaceID: subscribedSpan.span.KeyspaceID,
 		}
-		log.Debug("subscription client is going to load regions",
-			zap.Uint64("subscriptionID", uint64(subscribedSpan.subID)),
-			zap.String("startKey", util.RedactKey(nextSpan.StartKey)),
-			zap.String("endKey", util.RedactKey(nextSpan.EndKey)))
-
-		backoff := tikv.NewBackoffer(ctx, tikvRequestMaxBackoff)
-		regions, err := s.upstream.regionCache.BatchLoadRegionsWithKeyRange(
-			backoff, nextSpan.StartKey, nextSpan.EndKey, limit)
-		if err != nil {
-			log.Warn("subscription client load regions failed",
-				zap.Uint64("subscriptionID", uint64(subscribedSpan.subID)),
-				zap.String("startKey", util.RedactKey(nextSpan.StartKey)),
-				zap.String("endKey", util.RedactKey(nextSpan.EndKey)),
-				zap.Error(err))
-			backoffBeforeLoad = true
-			continue
+		// PD uses an empty EndKey for an unbounded Region. Normalize it to
+		// the table span representation before intersecting the two ranges.
+		regionSpan = common.HackTableSpan(regionSpan)
+		intersectSpan := common.GetIntersectSpan(subscribedSpan.span, regionSpan)
+		if common.IsEmptySpan(intersectSpan) {
+			log.Panic("subscription client check spans intersect shouldn't fail",
+				zap.Uint64("subscriptionID", uint64(subscribedSpan.subID)))
 		}
-		regionMetas := make([]*metapb.Region, 0, len(regions))
-		for _, region := range regions {
-			if meta := region.GetMeta(); meta != nil {
-				regionMetas = append(regionMetas, meta)
-			}
-		}
-		regionMetas = regionlock.CutRegionsLeftCoverSpan(regionMetas, nextSpan)
-		if len(regionMetas) == 0 {
-			log.Warn("subscription client load regions with holes",
-				zap.Uint64("subscriptionID", uint64(subscribedSpan.subID)),
-				zap.String("startKey", util.RedactKey(nextSpan.StartKey)),
-				zap.String("endKey", util.RedactKey(nextSpan.EndKey)))
-			backoffBeforeLoad = true
-			continue
-		}
-
-		for _, regionMeta := range regionMetas {
-			regionSpan := heartbeatpb.TableSpan{
-				StartKey:   regionMeta.StartKey,
-				EndKey:     regionMeta.EndKey,
-				KeyspaceID: subscribedSpan.span.KeyspaceID,
-			}
-			// NOTE: the End key return by the PD API will be nil to represent the biggest key.
-			// So we need to fix it by calling spanz.HackSpan.
-			regionSpan = common.HackTableSpan(regionSpan)
-
-			// Find the intersection of the regionSpan returned by PD and the subscribedSpan.span.
-			// The intersection is the span that needs to be subscribed.
-			intersectSpan := common.GetIntersectSpan(subscribedSpan.span, regionSpan)
-			if common.IsEmptySpan(intersectSpan) {
-				log.Panic("subscription client check spans intersect shouldn't fail",
-					zap.Uint64("subscriptionID", uint64(subscribedSpan.subID)))
-			}
-
-			verID := tikv.NewRegionVerID(regionMeta.Id, regionMeta.RegionEpoch.ConfVer, regionMeta.RegionEpoch.Version)
-			regionInfo := newRegionInfo(verID, intersectSpan, nil, subscribedSpan, task.filterLoop)
-			regionInfo.scanPriority = normalizeScanPriority(task.priority)
-
-			// Schedule a region request to subscribe the region.
-			s.scheduleRegionRequest(ctx, regionInfo)
-
-			nextSpan.StartKey = regionMeta.EndKey
-			// If the nextSpan.StartKey is larger than the subscribedSpan.span.EndKey,
-			// it means all span of the subscribedSpan have been requested. So we return.
-			if common.EndCompare(nextSpan.StartKey, span.EndKey) >= 0 {
-				return nil
-			}
-		}
-	}
+		verID := tikv.NewRegionVerID(regionMeta.Id, regionMeta.RegionEpoch.ConfVer, regionMeta.RegionEpoch.Version)
+		regionInfo := newRegionInfo(verID, intersectSpan, nil, subscribedSpan, task.filterLoop)
+		regionInfo.scanPriority = normalizeScanPriority(task.priority)
+		s.scheduleRegionRequest(ctx, regionInfo)
+	})
 }
 
 // scheduleRegionRequest locks the region's range before submitting it to the
