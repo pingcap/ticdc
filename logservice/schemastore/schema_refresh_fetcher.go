@@ -27,10 +27,6 @@ import (
 	"github.com/pingcap/tidb/pkg/tablecodec"
 )
 
-func schemaVersionKey() []byte {
-	return structure.NewStructure(nil, nil, []byte("m")).EncodeStringDataKey([]byte("SchemaVersionKey"))
-}
-
 func schemaDiffPrefix() []byte {
 	// Diff versions are decimal keys in TiDB's string-data namespace. Use an
 	// encoded interval, not a byte prefix of a mem-comparable encoded string.
@@ -44,11 +40,8 @@ func schemaRefreshSpans(keyspaceID uint32) ([]heartbeatpb.TableSpan, error) {
 	}
 	prefix := start[:len(start)-len(tablecodec.GenTableRecordPrefix(common.JobTableID))]
 	withPrefix := func(key []byte) []byte { return append(append([]byte(nil), prefix...), key...) }
-	key := withPrefix(schemaVersionKey())
-	end := append(append([]byte(nil), key...), 0)
 	diffEnd := structure.NewStructure(nil, nil, []byte("m")).EncodeStringDataKey([]byte("Diff;"))
 	return []heartbeatpb.TableSpan{
-		{KeyspaceID: keyspaceID, TableID: common.JobTableID, StartKey: common.ToComparableKey(key), EndKey: common.ToComparableKey(end)},
 		{
 			KeyspaceID: keyspaceID, TableID: common.JobTableID,
 			StartKey: common.ToComparableKey(withPrefix(schemaDiffPrefix())), EndKey: common.ToComparableKey(withPrefix(diffEnd)),
@@ -58,11 +51,6 @@ func schemaRefreshSpans(keyspaceID uint32) ([]heartbeatpb.TableSpan, error) {
 
 func (p *ddlJobFetcher) schemaRefreshEntry(entry *common.RawKVEntry) bool {
 	key := commonEvent.RemoveKeyspacePrefix(entry.Key)
-	if bytes.Equal(key, schemaVersionKey()) {
-		// The counter can be allocated before its diff transaction. The diff
-		// subscription is the authoritative refresh boundary in both paths.
-		return true
-	}
 	diffEnd := structure.NewStructure(nil, nil, []byte("m")).EncodeStringDataKey([]byte("Diff;"))
 	if bytes.Compare(key, schemaDiffPrefix()) < 0 || bytes.Compare(key, diffEnd) >= 0 {
 		return false
@@ -80,7 +68,7 @@ func (p *ddlJobFetcher) schemaRefreshEntry(entry *common.RawKVEntry) bool {
 		return true
 	}
 	// TiDB/BR 8.5+ uses these global and scoped refresh protocols. Ordinary
-	// DDLs also update SchemaVersionKey; a counter change is not a restore.
+	// DDLs also write schema diffs; only explicit refresh markers signal a restore.
 	globalRefresh := diff.Type == model.ActionNone && diff.RegenerateSchemaMap &&
 		diff.SchemaID == -1 && diff.TableID == -1
 	if !globalRefresh && diff.Type != model.ActionRefreshMeta {

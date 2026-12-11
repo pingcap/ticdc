@@ -63,13 +63,32 @@ function normal_arrived() {
 	[ "$(query "$DOWN_TIDB_PORT" 'SELECT v FROM pitr_normal.t WHERE id=1')" = "20" ]
 }
 
+function prepare_br() {
+	if command -v br >/dev/null 2>&1; then
+		return
+	fi
+	local version os arch
+	version=${BR_VERSION:-$(tidb-server -V | sed -n 's/^Release Version: //p')}
+	# TiDB development versions include the distance from their release tag.
+	# TiUP publishes binaries for that version line under its nightly name.
+	version=$(echo "$version" | sed -E 's/-[0-9]+-g[0-9a-f]+(-dirty)?$/-nightly/')
+	os=$(uname -s | tr '[:upper:]' '[:lower:]')
+	arch=$(uname -m)
+	case "$arch" in
+	x86_64) arch=amd64 ;;
+	aarch64) arch=arm64 ;;
+	esac
+	curl --fail --location --retry 3 --connect-timeout 10 --max-time 180 \
+		"https://tiup-mirrors.pingcap.com/br-$version-$os-$arch.tar.gz" -o "$WORK_DIR/br.tar.gz"
+	tar -xzf "$WORK_DIR/br.tar.gz" -C "$WORK_DIR" br
+	chmod +x "$WORK_DIR/br"
+	export PATH="$WORK_DIR:$PATH"
+}
+
 function main() {
 	rm -rf "$WORK_DIR"
 	mkdir -p "$WORK_DIR"
-	# Shared CI bundles may contain CDC without its newly added BR dependency.
-	if ! command -v br >/dev/null 2>&1; then
-		make -C "$CUR/../../.." br
-	fi
+	prepare_br
 	command -v br
 	start_tidb_cluster --workdir "$WORK_DIR" --tikv-config "$CUR/conf/tikv.toml"
 

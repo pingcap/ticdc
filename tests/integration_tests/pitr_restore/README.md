@@ -8,6 +8,12 @@ make integration_test_build
 make integration_test_mysql CASE=pitr_restore
 ```
 
+BR is only prepared by this case. An existing `br` on `PATH` is reused;
+otherwise, the case downloads the TiUP binary matching `tidb-server -V`.
+Development versions use the corresponding version-line nightly package.
+Set `BR_VERSION` to an explicit TiUP package version for custom TiDB builds.
+No BR compilation is required by the shared integration-test build targets.
+
 The normal integration harness starts the upstream and downstream. To avoid a
 third cluster, the downstream also supplies the tiny full/log backup fixture;
 it already contains the exact restored baseline. The full backup contains only
