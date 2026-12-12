@@ -49,6 +49,21 @@ func (mr *MockManagerMockRecorder) CheckStaleCheckpointTs(keyspaceID, changefeed
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CheckStaleCheckpointTs", reflect.TypeOf((*MockManager)(nil).CheckStaleCheckpointTs), keyspaceID, changefeedID, checkpointTs)
 }
 
+// TryDeleteKeyspaceGCBarrier mocks base method.
+func (m *MockManager) TryDeleteKeyspaceGCBarrier(ctx context.Context, keyspace common.KeyspaceMeta, protectedKeyspaces map[uint32]struct{}) (bool, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "TryDeleteKeyspaceGCBarrier", ctx, keyspace, protectedKeyspaces)
+	ret0, _ := ret[0].(bool)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// TryDeleteKeyspaceGCBarrier indicates an expected call of TryDeleteKeyspaceGCBarrier.
+func (mr *MockManagerMockRecorder) TryDeleteKeyspaceGCBarrier(ctx, keyspace, protectedKeyspaces interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "TryDeleteKeyspaceGCBarrier", reflect.TypeOf((*MockManager)(nil).TryDeleteKeyspaceGCBarrier), ctx, keyspace, protectedKeyspaces)
+}
+
 // TryDeleteServiceGCSafepoint mocks base method.
 func (m *MockManager) TryDeleteServiceGCSafepoint(ctx context.Context) error {
 	m.ctrl.T.Helper()

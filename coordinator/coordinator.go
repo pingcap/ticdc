@@ -16,6 +16,7 @@ package coordinator
 import (
 	"context"
 	"math"
+	"sync"
 	"time"
 
 	"github.com/pingcap/failpoint"
@@ -80,6 +81,10 @@ type coordinator struct {
 	gcManager      gc.Manager
 	gcTickInterval time.Duration
 	gcCleaner      *gccleaner.Cleaner
+
+	// Serialize Next-Gen barrier refreshes with removal and retry.
+	keyspaceGCMu             sync.Mutex
+	pendingKeyspaceGCDeletes map[common.KeyspaceMeta]struct{}
 
 	pdClient pd.Client
 	pdClock  pdutil.Clock
@@ -400,6 +405,23 @@ func (c *coordinator) CreateChangefeed(ctx context.Context, info *config.ChangeF
 }
 
 func (c *coordinator) RemoveChangefeed(ctx context.Context, id common.ChangeFeedID) (uint64, error) {
+	if kerneltype.IsNextGen() {
+		cf := c.controller.getChangefeed(id)
+		checkpointTs, err := c.controller.RemoveChangefeed(ctx, id)
+		// The request can time out while the stop operator is still running,
+		// after the changefeed has already been removed from the scheduler.
+		if cf != nil && (err == nil || c.controller.getChangefeed(id) == nil) {
+			c.keyspaceGCMu.Lock()
+			if c.pendingKeyspaceGCDeletes == nil {
+				c.pendingKeyspaceGCDeletes = make(map[common.KeyspaceMeta]struct{})
+			}
+			c.pendingKeyspaceGCDeletes[common.KeyspaceMeta{ID: cf.GetKeyspaceID(), Name: id.Keyspace()}] = struct{}{}
+			c.clearUnusedKeyspaceGCBarriers(ctx)
+			c.keyspaceGCMu.Unlock()
+		}
+		return checkpointTs, err
+	}
+
 	checkpointTs, err := c.controller.RemoveChangefeed(ctx, id)
 	if err != nil {
 		return 0, err
@@ -509,6 +531,8 @@ func (c *coordinator) updateGlobalGcSafepoint(ctx context.Context) error {
 }
 
 func (c *coordinator) updateAllKeyspaceGcBarriers(ctx context.Context) error {
+	c.keyspaceGCMu.Lock()
+	defer c.keyspaceGCMu.Unlock()
 	barrierMap := c.controller.calculateKeyspaceGCBarrier()
 
 	var retErr error
@@ -520,7 +544,44 @@ func (c *coordinator) updateAllKeyspaceGcBarriers(ctx context.Context) error {
 			retErr = err
 		}
 	}
+	c.clearUnusedKeyspaceGCBarriers(ctx)
 	return retErr
+}
+
+// clearUnusedKeyspaceGCBarriers runs with keyspaceGCMu held.
+func (c *coordinator) clearUnusedKeyspaceGCBarriers(ctx context.Context) {
+	if len(c.pendingKeyspaceGCDeletes) == 0 || ctx.Err() != nil {
+		return
+	}
+
+	// Keep the set of protected keyspaces stable during deletion, including
+	// when a changefeed is created or resumed as the barrier is being released.
+	c.controller.apiLock.RLock()
+	defer c.controller.apiLock.RUnlock()
+	barrierMap := c.controller.calculateKeyspaceGCBarrier()
+	protected := make(map[uint32]struct{}, len(barrierMap))
+	for meta := range barrierMap {
+		protected[meta.ID] = struct{}{}
+	}
+	deleteCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	for meta := range c.pendingKeyspaceGCDeletes {
+		if deleteCtx.Err() != nil {
+			break
+		}
+		if _, ok := protected[meta.ID]; ok {
+			delete(c.pendingKeyspaceGCDeletes, meta)
+			continue
+		}
+		deleted, err := c.gcManager.TryDeleteKeyspaceGCBarrier(deleteCtx, meta, protected)
+		if err != nil {
+			log.Warn("failed to delete unused keyspace gc barrier, will retry",
+				zap.Uint32("keyspaceID", meta.ID), zap.String("keyspaceName", meta.Name), zap.Error(err))
+		}
+		if deleted {
+			delete(c.pendingKeyspaceGCDeletes, meta)
+		}
+	}
 }
 
 func (c *coordinator) updateKeyspaceGcBarrier(
