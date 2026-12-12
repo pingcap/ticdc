@@ -514,8 +514,9 @@ func (be *BarrierEvent) sendPassAction(mode int64) []*messaging.TargetMessage {
 			be.rangeChecker.MarkCovered()
 			return nil
 		} else {
-			// writerDispatcher for DB Type is always table trigger dispatcher, so we need to add it too
-			writerDispatcherTask := be.spanController.GetTaskByID(be.writerDispatcher)
+			// DB barriers also include the table trigger dispatcher, even when
+			// recovery established completion without selecting a writer.
+			writerDispatcherTask := be.spanController.GetTaskByID(be.spanController.GetDDLDispatcherID())
 			if writerDispatcherTask != nil {
 				spans = append(spans, writerDispatcherTask)
 			}
@@ -574,11 +575,17 @@ func (be *BarrierEvent) recoverFromDDLCompletion(replication *replica.SpanReplic
 		clear(be.reportedDispatchers)
 		if be.rangeChecker != nil {
 			be.rangeChecker.Reset()
-		} else if be.blockedDispatchers.InfluenceType == heartbeatpb.InfluenceType_DB {
+		}
+	}
+	if be.rangeChecker == nil {
+		if be.blockedDispatchers.InfluenceType == heartbeatpb.InfluenceType_DB {
 			be.createRangeCheckerForTypeDB()
 		} else {
 			be.createRangeCheckerForTypeAll()
 		}
+		// A selected event may already have bootstrap DONE reports even if
+		// the table trigger dispatcher was absent from the responses.
+		be.addDispatchersToRangeChecker()
 	}
 	be.selected.Store(true)
 	be.writerDispatcherAdvanced = true

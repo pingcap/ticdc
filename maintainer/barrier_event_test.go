@@ -193,6 +193,112 @@ func TestRecoverDDLBarrierAtTargetTs(t *testing.T) {
 	}
 }
 
+func TestRecoverDDLBarrierCompletionCoverage(t *testing.T) {
+	for _, influence := range []heartbeatpb.InfluenceType{
+		heartbeatpb.InfluenceType_Normal, heartbeatpb.InfluenceType_DB, heartbeatpb.InfluenceType_All,
+	} {
+		for _, tc := range []struct {
+			name     string
+			ddlStage heartbeatpb.BlockStage
+			done     bool
+		}{
+			{name: "waiting", ddlStage: heartbeatpb.BlockStage_WAITING},
+			{name: "writing", ddlStage: heartbeatpb.BlockStage_WRITING},
+			{name: "writing with done", ddlStage: heartbeatpb.BlockStage_WRITING, done: true},
+			{name: "done without ddl report", ddlStage: heartbeatpb.BlockStage_NONE, done: true},
+		} {
+			t.Run(influence.String()+"/"+tc.name, func(t *testing.T) {
+				testutil.SetUpTestServices(t)
+				nodes := appcontext.GetService[*watcher.NodeManager](watcher.NodeManagerName).GetAliveNodes()
+				nodes["writer"] = &node.Info{ID: "writer"}
+				nodes["survivor"] = &node.Info{ID: "survivor"}
+				const targetTs uint64 = 100
+				cfID := common.NewChangefeedID4Test("default", "completion")
+				ddlID := common.NewDispatcherID()
+				ddlSpan := replica.NewWorkingSpanReplication(cfID, ddlID, common.DDLSpanSchemaID,
+					common.KeyspaceDDLSpan(0), &heartbeatpb.TableSpanStatus{
+						ID: ddlID.ToPB(), CheckpointTs: targetTs - 1,
+						ComponentStatus: heartbeatpb.ComponentState_Working,
+					}, "writer", false)
+				spans := span.NewController(cfID, ddlSpan, nil, nil, nil, 0, common.DefaultMode)
+				operators := operator.NewOperatorController(cfID, spans, 1000, common.DefaultMode)
+				tableIDs := []int64{common.DDLSpanTableID, 1, 2}
+				if tc.done {
+					tableIDs = append(tableIDs, 3)
+				}
+				for _, tableID := range tableIDs[1:] {
+					spans.AddNewTable(commonEvent.Table{SchemaID: 1, TableID: tableID}, targetTs-1)
+					r := spans.GetTasksByTableID(tableID)[0]
+					spans.BindSpanToNode("", "survivor", r)
+					spans.MarkSpanReplicating(r)
+				}
+				waiting := spans.GetTasksByTableID(1)[0]
+				completed := spans.GetTasksByTableID(2)[0]
+				completed.UpdateStatus(&heartbeatpb.TableSpanStatus{
+					ID: completed.ID.ToPB(), CheckpointTs: targetTs,
+					ComponentStatus: heartbeatpb.ComponentState_Working,
+				})
+				blocked := &heartbeatpb.InfluencedTables{InfluenceType: influence, SchemaID: 1, TableIDs: tableIDs}
+				bootstrapSpan := func(id common.DispatcherID, stage heartbeatpb.BlockStage) *heartbeatpb.BootstrapTableSpan {
+					return &heartbeatpb.BootstrapTableSpan{ID: id.ToPB(), BlockState: &heartbeatpb.State{
+						IsBlocked: true, BlockTs: targetTs, Stage: stage, BlockTables: blocked,
+					}}
+				}
+				responses := map[node.ID]*heartbeatpb.MaintainerBootstrapResponse{
+					"survivor": {ChangefeedID: cfID.ToPB(), Spans: []*heartbeatpb.BootstrapTableSpan{
+						bootstrapSpan(waiting.ID, heartbeatpb.BlockStage_WAITING),
+					}},
+				}
+				if tc.ddlStage != heartbeatpb.BlockStage_NONE {
+					responses["writer"] = &heartbeatpb.MaintainerBootstrapResponse{
+						ChangefeedID: cfID.ToPB(), Spans: []*heartbeatpb.BootstrapTableSpan{bootstrapSpan(ddlID, tc.ddlStage)},
+					}
+				}
+				if tc.done {
+					done := spans.GetTasksByTableID(3)[0]
+					responses["survivor"].Spans = append(responses["survivor"].Spans, bootstrapSpan(done.ID, heartbeatpb.BlockStage_DONE))
+				}
+				barrier := NewBarrier(spans, operators, false, responses, common.DefaultMode, nil)
+				key := getEventKey(targetTs, false)
+				event, exists := barrier.blockedEvents.Get(key)
+				require.True(t, exists)
+				require.True(t, event.selected.Load())
+				require.True(t, event.writerDispatcherAdvanced)
+				require.NotContains(t, event.reportedDispatchers, waiting.ID, "WAITING is not completion")
+				require.NotContains(t, event.reportedDispatchers, ddlID, "WRITING is not completion")
+				if tc.done {
+					require.Contains(t, event.reportedDispatchers, spans.GetTasksByTableID(3)[0].ID, "preserve bootstrap DONE")
+				}
+				for round := 0; round < 2; round++ {
+					// Drop the first PASS wave. Both recipients must remain retryable.
+					event.lastResendTime = time.Now().Add(-2 * time.Second)
+					event.lastStatusReceivedTime = event.lastResendTime
+					recipients := make(map[node.ID]bool)
+					for _, message := range barrier.Resend() {
+						status := message.Message[0].(*heartbeatpb.HeartBeatResponse).DispatcherStatuses[0]
+						require.Equal(t, heartbeatpb.Action_Pass, status.Action.Action)
+						require.Equal(t, targetTs, status.Action.CommitTs)
+						recipients[message.To] = true
+					}
+					require.True(t, recipients["writer"], "the isolated DDL node must receive PASS")
+					require.True(t, recipients["survivor"])
+					_, exists = barrier.blockedEvents.Get(key)
+					require.True(t, exists, "retain the barrier until WAITING/WRITING dispatchers finish PASS")
+				}
+				for i, r := range []*replica.SpanReplication{waiting, ddlSpan} {
+					barrier.HandleStatus(r.GetNodeID(), &heartbeatpb.BlockStatusRequest{
+						ChangefeedID: cfID.ToPB(), BlockStatuses: []*heartbeatpb.TableSpanBlockStatus{{
+							ID: r.ID.ToPB(), State: &heartbeatpb.State{BlockTs: targetTs, Stage: heartbeatpb.BlockStage_DONE},
+						}},
+					})
+					_, exists = barrier.blockedEvents.Get(key)
+					require.Equal(t, i == 0, exists, "finish only after both PASS acknowledgements")
+				}
+			})
+		}
+	}
+}
+
 func TestForwardDDLBarrierAtCheckpoint(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
