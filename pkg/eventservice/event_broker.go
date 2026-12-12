@@ -351,7 +351,7 @@ func (c *eventBroker) sendSignalResolvedTs(d *dispatcherStat) {
 
 func (c *eventBroker) sendResolvedTs(d *dispatcherStat, watermark uint64) {
 	remoteID := node.ID(d.info.GetServerID())
-	c.emitSyncPointEventIfNeeded(watermark, d, remoteID, d.info.GetTargetTs() != 0 && watermark == d.info.GetTargetTs())
+	c.emitSyncPointEventIfNeeded(watermark, d, remoteID, true)
 	re := event.NewResolvedEvent(watermark, d.id, d.epoch)
 	re.Seq = d.seq.Load()
 	resolvedEvent := newWrapResolvedEvent(remoteID, re)
@@ -748,7 +748,7 @@ func (c *eventBroker) hasSyncPointEventsBeforeTs(ts uint64, d *dispatcherStat) b
 // emitSyncPointEventIfNeeded emits a sync point event if the current ts is greater than the next sync point, and updates the next sync point.
 // We need call this function every time we send a event(whether dml/ddl/resolvedTs),
 // thus to ensure the sync point event is in correct order for each dispatcher.
-// A terminal resolved watermark includes its own syncpoint after all data at T.
+// A resolved watermark includes its own syncpoint after all data at that timestamp.
 func (c *eventBroker) emitSyncPointEventIfNeeded(ts uint64, d *dispatcherStat, remoteID node.ID, inclusive bool) {
 	if !d.enableSyncPoint || d.syncPointInterval <= 0 {
 		return

@@ -1002,6 +1002,41 @@ func TestEmitSyncPointEventNonPositiveIntervalDoesNotLoop(t *testing.T) {
 	require.Empty(t, ch)
 }
 
+func TestEmitSyncPointEventAtResolvedTs(t *testing.T) {
+	for _, targetTs := range []uint64{0, 100, 200} {
+		for _, mode := range []int64{common.DefaultMode, common.RedoMode} {
+			t.Run(fmt.Sprintf("target=%d/mode=%d", targetTs, mode), func(t *testing.T) {
+				info := newMockDispatcherInfoForTest(t)
+				info.startTs, info.targetTs, info.epoch, info.mode = 80, targetTs, 1, mode
+				info.enableSyncPoint, info.nextSyncPoint, info.syncPointInterval = true, 100, time.Second
+				stat := newDispatcherStat(info, 1, 1, nil, newChangefeedStatusForTest(t, info))
+				stat.setHandshaked()
+				messages := make(chan *wrapEvent, 4)
+				broker := &eventBroker{
+					messageCh:     []chan *wrapEvent{messages},
+					redoMessageCh: []chan *wrapEvent{messages},
+				}
+				// Data at T must precede SyncPoint(T), which is due once the
+				// resolved watermark covers T, even without a target timestamp.
+				broker.sendDDL(t.Context(), node.ID(info.GetServerID()), &commonEvent.DDLEvent{FinishedTs: 100}, stat)
+				require.Len(t, messages, 1)
+				ddl := (<-messages).e.(*commonEvent.DDLEvent)
+				broker.sendResolvedTs(stat, 100)
+				require.Len(t, messages, 2)
+				sync := (<-messages).e.(*commonEvent.SyncPointEvent)
+				require.Equal(t, uint64(100), sync.GetCommitTs())
+				require.Greater(t, sync.GetSeq(), ddl.GetSeq())
+				resolved := (<-messages).resolvedTsEvent
+				require.Equal(t, uint64(100), resolved.GetCommitTs())
+				require.Equal(t, sync.GetSeq(), resolved.GetSeq())
+				broker.sendResolvedTs(stat, 100)
+				require.Len(t, messages, 1, "repeated progress must not duplicate the syncpoint")
+				require.Equal(t, commonEvent.TypeResolvedEvent, (<-messages).msgType)
+			})
+		}
+	}
+}
+
 func newChangefeedStatusForTest(t testing.TB, info DispatcherInfo) *changefeedStatus {
 	t.Helper()
 
