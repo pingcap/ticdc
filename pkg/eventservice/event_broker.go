@@ -279,7 +279,7 @@ func (c *eventBroker) sendDML(remoteID node.ID, batchEvent *event.BatchDMLEvent,
 			// Reset the index to 1 to process the next event after `dml` in next loop
 			idx = 1
 			// Emit sync point event if needed
-			c.emitSyncPointEventIfNeeded(dml.GetCommitTs(), d, remoteID)
+			c.emitSyncPointEventIfNeeded(dml.GetCommitTs(), d, remoteID, false)
 		} else {
 			idx++
 		}
@@ -298,7 +298,7 @@ func (c *eventBroker) sendDML(remoteID node.ID, batchEvent *event.BatchDMLEvent,
 
 func (c *eventBroker) sendDDL(ctx context.Context, remoteID node.ID, e *event.DDLEvent, d *dispatcherStat) {
 	if e.Err == "" {
-		c.emitSyncPointEventIfNeeded(e.FinishedTs, d, remoteID)
+		c.emitSyncPointEventIfNeeded(e.FinishedTs, d, remoteID, false)
 	}
 	e.DispatcherID = d.id
 	e.Seq = d.seq.Add(1)
@@ -351,7 +351,7 @@ func (c *eventBroker) sendSignalResolvedTs(d *dispatcherStat) {
 
 func (c *eventBroker) sendResolvedTs(d *dispatcherStat, watermark uint64) {
 	remoteID := node.ID(d.info.GetServerID())
-	c.emitSyncPointEventIfNeeded(watermark, d, remoteID)
+	c.emitSyncPointEventIfNeeded(watermark, d, remoteID, true)
 	re := event.NewResolvedEvent(watermark, d.id, d.epoch)
 	re.Seq = d.seq.Load()
 	resolvedEvent := newWrapResolvedEvent(remoteID, re)
@@ -409,35 +409,54 @@ func (c *eventBroker) tickTableTriggerDispatchers(ctx context.Context) error {
 		case <-ctx.Done():
 			return context.Cause(ctx)
 		case <-ticker.C:
-			c.tableTriggerDispatchers.Range(func(key, value interface{}) bool {
-				stat := value.(*atomic.Pointer[dispatcherStat]).Load()
-				if !c.checkAndSendReady(stat) {
-					return true
-				}
-				c.sendHandshakeIfNeed(stat)
-				startTs := stat.sentResolvedTs.Load()
-				remoteID := node.ID(stat.info.GetServerID())
-				keyspaceMeta := common.KeyspaceMeta{
-					ID:   stat.info.GetTableSpan().KeyspaceID,
-					Name: stat.info.GetChangefeedID().Keyspace(),
-				}
-				ddlEvents, endTs, err := c.schemaStore.FetchTableTriggerDDLEvents(keyspaceMeta, key.(common.DispatcherID), stat.filter, stat.txnOrderMatcher, startTs, 100)
-				if err != nil {
-					log.Error("table trigger ddl events fetch failed", zap.Uint32("keyspaceID", stat.info.GetTableSpan().KeyspaceID), zap.Stringer("dispatcherID", stat.id), zap.Error(err))
-					return true
-				}
-				stat.receivedResolvedTs.Store(endTs)
-				for _, e := range ddlEvents {
-					ep := &e
-					c.sendDDL(ctx, remoteID, ep, stat)
-				}
-				if endTs > startTs {
-					// After all the events are sent, we send the watermark to the dispatcher.
-					c.sendResolvedTs(stat, endTs)
-				}
+			c.tableTriggerDispatchers.Range(func(_, value interface{}) bool {
+				c.sendTableTriggerEvents(ctx, value.(*atomic.Pointer[dispatcherStat]).Load())
 				return true
 			})
 		}
+	}
+}
+
+func (c *eventBroker) sendTableTriggerEvents(ctx context.Context, stat *dispatcherStat) {
+	if !c.checkAndSendReady(stat) {
+		return
+	}
+	c.sendHandshakeIfNeed(stat)
+	startTs := stat.sentResolvedTs.Load()
+	targetTs := stat.info.GetTargetTs()
+	if targetTs != 0 && startTs >= targetTs {
+		if startTs == targetTs {
+			c.sendSignalResolvedTs(stat)
+		}
+		return
+	}
+	remoteID := node.ID(stat.info.GetServerID())
+	keyspaceMeta := common.KeyspaceMeta{
+		ID:   stat.info.GetTableSpan().KeyspaceID,
+		Name: stat.info.GetChangefeedID().Keyspace(),
+	}
+	ddlEvents, endTs, err := c.schemaStore.FetchTableTriggerDDLEvents(
+		keyspaceMeta, stat.id, stat.filter, stat.txnOrderMatcher, startTs, targetTs, 100)
+	if err != nil {
+		log.Error("table trigger ddl events fetch failed",
+			zap.Uint32("keyspaceID", stat.info.GetTableSpan().KeyspaceID),
+			zap.Stringer("dispatcherID", stat.id), zap.Error(err))
+		return
+	}
+	stat.receivedResolvedTs.Store(endTs)
+	for _, e := range ddlEvents {
+		if targetTs != 0 && e.FinishedTs > targetTs {
+			break
+		}
+		ep := &e
+		c.sendDDL(ctx, remoteID, ep, stat)
+	}
+	if targetTs != 0 {
+		endTs = min(endTs, targetTs)
+	}
+	if endTs > startTs {
+		// Only advance over the interval covered by this page.
+		c.sendResolvedTs(stat, endTs)
 	}
 }
 
@@ -503,6 +522,13 @@ func (c *eventBroker) getScanTaskRequestResult(task scanTask) scanTaskRequestRes
 			failpoint.Return(scanTaskRequestResult{})
 		}
 	})
+	targetTs := task.info.GetTargetTs()
+	if targetTs != 0 && task.sentResolvedTs.Load() >= targetTs {
+		if task.sentResolvedTs.Load() == targetTs {
+			c.sendSignalResolvedTs(task)
+		}
+		return scanTaskRequestResult{}
+	}
 	// 1. Get the range and resume cursor of the dispatcher.
 	request, needScan := task.getScanRequest()
 	if !needScan {
@@ -511,6 +537,12 @@ func (c *eventBroker) getScanTaskRequestResult(task scanTask) scanTaskRequestRes
 	}
 	dataRange := &request.Range
 	receivedResolvedTs := dataRange.CommitTsEnd
+	if targetTs != 0 {
+		receivedResolvedTs = min(receivedResolvedTs, targetTs)
+		if dataRange.CommitTsStart > targetTs {
+			return scanTaskRequestResult{}
+		}
+	}
 
 	keyspaceMeta := common.KeyspaceMeta{
 		ID:   task.info.GetTableSpan().KeyspaceID,
@@ -530,7 +562,9 @@ func (c *eventBroker) getScanTaskRequestResult(task scanTask) scanTaskRequestRes
 	hasPendingDDLEventInCurrentRange := dataRange.CommitTsStart < ddlState.MaxEventCommitTs &&
 		ddlState.MaxEventCommitTs <= commitTsEndBeforeWindow
 	nextSyncPointTs := task.nextSyncPoint.Load()
-	hasPendingSyncPointEventInCurrentRange := task.enableSyncPoint && commitTsEndBeforeWindow > nextSyncPointTs
+	hasPendingSyncPointEventInCurrentRange := task.enableSyncPoint &&
+		(commitTsEndBeforeWindow > nextSyncPointTs ||
+			targetTs != 0 && nextSyncPointTs == targetTs && commitTsEndBeforeWindow >= targetTs)
 	scanMaxTs := task.changefeedStat.getScanMaxTs()
 	if scanMaxTs > 0 {
 		dataRange.CommitTsEnd = min(dataRange.CommitTsEnd, scanMaxTs)
@@ -586,6 +620,13 @@ func (c *eventBroker) getScanTaskRequestResult(task scanTask) scanTaskRequestRes
 	// can resume later transactions sharing commit-ts C.
 	if hasResumeCursor && dataRange.CommitTsEnd < dataRange.CommitTsStart {
 		dataRange.CommitTsEnd = dataRange.CommitTsStart
+	}
+
+	// The adaptive window's local barrier advance and cursor restoration above
+	// may enlarge the range. The target is a hard bound on every actual scan,
+	// including empty-range progress and same-commit-ts continuations.
+	if targetTs != 0 {
+		dataRange.CommitTsEnd = min(dataRange.CommitTsEnd, targetTs)
 	}
 
 	if dataRange.CommitTsEnd <= dataRange.CommitTsStart {
@@ -694,6 +735,9 @@ func (c *eventBroker) sendHandshakeIfNeed(task scanTask) {
 	// Send handshake event to channel before calling `setHandshaked`
 	// This ensures the handshake event precedes any subsequent data events.
 	task.setHandshaked()
+	if targetTs := task.info.GetTargetTs(); targetTs != 0 && task.startTs == targetTs {
+		c.sendResolvedTs(task, targetTs)
+	}
 }
 
 // hasSyncPointEventBeforeTs checks if there is any sync point events before the given ts.
@@ -704,11 +748,12 @@ func (c *eventBroker) hasSyncPointEventsBeforeTs(ts uint64, d *dispatcherStat) b
 // emitSyncPointEventIfNeeded emits a sync point event if the current ts is greater than the next sync point, and updates the next sync point.
 // We need call this function every time we send a event(whether dml/ddl/resolvedTs),
 // thus to ensure the sync point event is in correct order for each dispatcher.
-func (c *eventBroker) emitSyncPointEventIfNeeded(ts uint64, d *dispatcherStat, remoteID node.ID) {
+// A resolved watermark includes its own syncpoint after all data at that timestamp.
+func (c *eventBroker) emitSyncPointEventIfNeeded(ts uint64, d *dispatcherStat, remoteID node.ID, inclusive bool) {
 	if !d.enableSyncPoint || d.syncPointInterval <= 0 {
 		return
 	}
-	for d.enableSyncPoint && ts > d.nextSyncPoint.Load() {
+	for d.enableSyncPoint && (ts > d.nextSyncPoint.Load() || inclusive && ts == d.nextSyncPoint.Load()) {
 		commitTs := d.nextSyncPoint.Load()
 		nextTs := oracle.GoTimeToTS(oracle.GetTimeFromTS(commitTs).Add(d.syncPointInterval))
 		if nextTs <= commitTs {

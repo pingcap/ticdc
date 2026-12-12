@@ -410,12 +410,13 @@ func (s *resumeNormalServer) GetEtcdClient() etcd.CDCEtcdClient {
 func (s *resumeNormalServer) GetMaintainerManager() *maintainer.Manager { return nil }
 
 type resumeNormalCoordinator struct {
-	resumeCalled bool
-	info         *config.ChangeFeedInfo
-	status       *config.ChangeFeedStatus
-	listInfos    []*config.ChangeFeedInfo
-	listStatuses []*config.ChangeFeedStatus
-	updated      *config.ChangeFeedInfo
+	resumeCalled  bool
+	info          *config.ChangeFeedInfo
+	status        *config.ChangeFeedStatus
+	listInfos     []*config.ChangeFeedInfo
+	listStatuses  []*config.ChangeFeedStatus
+	updated       *config.ChangeFeedInfo
+	persistedInfo *config.ChangeFeedInfo
 }
 
 func (c *resumeNormalCoordinator) Stop() {}
@@ -441,10 +442,75 @@ func (c *resumeNormalCoordinator) GetChangefeed(ctx context.Context, changefeedD
 }
 
 func (c *resumeNormalCoordinator) GetPersistedChangefeedInfo(ctx context.Context, id common.ChangeFeedID) (*config.ChangeFeedInfo, error) {
+	if c.persistedInfo != nil {
+		return c.persistedInfo.Clone()
+	}
 	return &config.ChangeFeedInfo{
 		ChangefeedID: id,
 		State:        config.StateNormal,
 	}, nil
+}
+
+func TestChangefeedTargetTsValidation(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, tc := range []struct {
+		name      string
+		resume    bool
+		target    uint64
+		overwrite uint64
+		refused   bool
+	}{
+		{name: "update before checkpoint", target: 99, refused: true},
+		{name: "update at checkpoint", target: 100},
+		{name: "update after checkpoint", target: 101},
+		{name: "resume before checkpoint", resume: true, target: 99, refused: true},
+		{name: "resume overwrite beyond target", resume: true, target: 100, overwrite: 101, refused: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			info := &config.ChangeFeedInfo{
+				ChangefeedID: common.NewChangefeedID4Test("default", "test"), StartTs: 80,
+				State: config.StateStopped, SinkURI: "blackhole://", Config: config.GetDefaultReplicaConfig(),
+			}
+			if tc.resume {
+				info.TargetTs = tc.target
+			}
+			co := &resumeNormalCoordinator{info: info, persistedInfo: info, status: &config.ChangeFeedStatus{CheckpointTs: 100}}
+			srv := mock.NewMockServer(gomock.NewController(t))
+			srv.EXPECT().GetCoordinator().Return(co, nil)
+			if !tc.refused {
+				srv.EXPECT().GetPdClient().Return(&gc.MockPDClient{ClusterID: 1}).AnyTimes()
+			}
+			h := &OpenAPIV2{server: srv}
+			body := map[string]uint64{"target_ts": tc.target}
+			if tc.resume {
+				body = map[string]uint64{"overwrite_checkpoint_ts": tc.overwrite}
+			}
+			data, err := json.Marshal(body)
+			require.NoError(t, err)
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/changefeeds/test", strings.NewReader(string(data)))
+			c.Params = gin.Params{{Key: api.APIOpVarChangefeedID, Value: "test"}}
+			c.Set("ctx-keyspace", &keyspacepb.KeyspaceMeta{State: keyspacepb.KeyspaceState_ENABLED})
+			if tc.resume {
+				h.ResumeChangefeed(c)
+			} else {
+				h.UpdateChangefeed(c)
+			}
+			if tc.refused {
+				require.Len(t, c.Errors, 1)
+				require.Nil(t, co.updated)
+				require.False(t, co.resumeCalled)
+				if tc.resume {
+					require.True(t, errors.ErrTargetTsBeforeStartTs.Equal(c.Errors.Last().Err))
+				} else {
+					require.True(t, errors.ErrChangefeedUpdateRefused.Equal(c.Errors.Last().Err))
+				}
+			} else {
+				require.Empty(t, c.Errors)
+				require.Equal(t, tc.target, co.updated.TargetTs)
+			}
+		})
+	}
 }
 
 func (c *resumeNormalCoordinator) CreateChangefeed(ctx context.Context, info *config.ChangeFeedInfo) error {

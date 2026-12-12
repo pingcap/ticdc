@@ -859,6 +859,10 @@ func (h *OpenAPIV2) ResumeChangefeed(c *gin.Context) {
 		newCheckpointTs = cfg.OverwriteCheckpointTs
 		overwriteCheckpointTs = true
 	}
+	if cfInfo.TargetTs != 0 && newCheckpointTs > cfInfo.TargetTs {
+		_ = c.Error(errors.ErrTargetTsBeforeStartTs.GenWithStackByArgs(cfInfo.TargetTs, newCheckpointTs))
+		return
+	}
 	middleware.SetChangefeedOperationDetails(c, fmt.Sprintf(
 		"overwrite_checkpoint_ts=%t new_checkpoint_ts=%d", overwriteCheckpointTs, newCheckpointTs))
 
@@ -1062,6 +1066,12 @@ func (h *OpenAPIV2) UpdateChangefeed(c *gin.Context) {
 			_ = c.Error(errors.ErrChangefeedUpdateRefused.GenWithStack(
 				"can not update target_ts:%d less than start_ts:%d",
 				updateCfConfig.TargetTs, oldCfInfo.StartTs))
+			return
+		}
+		if updateCfConfig.TargetTs < status.CheckpointTs {
+			_ = c.Error(errors.ErrChangefeedUpdateRefused.GenWithStack(
+				"can not update target_ts:%d less than checkpoint_ts:%d",
+				updateCfConfig.TargetTs, status.CheckpointTs))
 			return
 		}
 		oldCfInfo.TargetTs = updateCfConfig.TargetTs

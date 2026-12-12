@@ -505,7 +505,9 @@ func (p *persistentStorage) fetchTableDDLEvents(dispatcherID common.DispatcherID
 	return events, nil
 }
 
-func (p *persistentStorage) fetchTableTriggerDDLEvents(tableFilter filter.Filter, txnOrderMatcher *ordering.TxnOrderMatcher, start uint64, limit int) ([]commonEvent.DDLEvent, error) {
+func (p *persistentStorage) fetchTableTriggerDDLEvents(
+	tableFilter filter.Filter, txnOrderMatcher *ordering.TxnOrderMatcher, start, end uint64, limit int,
+) ([]commonEvent.DDLEvent, error) {
 	// fast check
 	p.mu.RLock()
 	if len(p.tableTriggerDDLHistory) == 0 || start >= p.tableTriggerDDLHistory[len(p.tableTriggerDDLHistory)-1] {
@@ -528,6 +530,9 @@ func (p *persistentStorage) fetchTableTriggerDDLEvents(tableFilter filter.Filter
 			return events, nil
 		}
 		for i := index; i < len(p.tableTriggerDDLHistory); i++ {
+			if end != 0 && p.tableTriggerDDLHistory[i] > end {
+				break
+			}
 			allTargetTs = append(allTargetTs, p.tableTriggerDDLHistory[i])
 			if len(allTargetTs) >= limit-len(events) {
 				break
@@ -544,6 +549,7 @@ func (p *persistentStorage) fetchTableTriggerDDLEvents(tableFilter filter.Filter
 		p.mu.RLock()
 		if allTargetTs[0] < p.gcTs {
 			p.mu.RUnlock()
+			storageSnap.Close()
 			return nil, fmt.Errorf("startTs %d is smaller than gcTs %d", allTargetTs[0], p.gcTs)
 		}
 		p.mu.RUnlock()
@@ -551,6 +557,7 @@ func (p *persistentStorage) fetchTableTriggerDDLEvents(tableFilter filter.Filter
 			rawEvent := readPersistedDDLEventWithEncryption(storageSnap, ts, p.encryptionManager, p.keyspaceID)
 			ddlEvent, ok, err := buildDDLEvent(&rawEvent, tableFilter, txnOrderMatcher, common.DDLSpanTableID)
 			if err != nil {
+				storageSnap.Close()
 				return nil, errors.Trace(err)
 			}
 			if ok {

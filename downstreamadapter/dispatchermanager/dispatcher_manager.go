@@ -344,6 +344,7 @@ func NewDispatcherManager(
 	// Create shared info for all dispatchers
 	sharedInfo := dispatcher.NewSharedInfo(
 		manager.changefeedID,
+		manager.config.TargetTS,
 		manager.config.IsLowLatencyMode(),
 		manager.config.BDRMode,
 		manager.config.EnableActiveActive,
@@ -559,7 +560,9 @@ func (e *DispatcherManager) InitalizeTableTriggerEventDispatcher(schemaInfo []*h
 	return nil
 }
 
-func (e *DispatcherManager) getTableRecoveryInfoFromMysqlSink(tableIds, startTsList []int64, removeDDLTs bool) ([]int64, []bool, []bool, error) {
+func (e *DispatcherManager) getTableRecoveryInfoFromMysqlSink(
+	tableIds, startTsList []int64, removeDDLTs bool,
+) ([]int64, []bool, []bool, error) {
 	var (
 		newStartTsList []int64
 		err            error
@@ -567,7 +570,9 @@ func (e *DispatcherManager) getTableRecoveryInfoFromMysqlSink(tableIds, startTsL
 	skipSyncpointAtStartTsList := make([]bool, len(startTsList))
 	skipDMLAsStartTsList := make([]bool, len(startTsList))
 	if e.sink.SinkType() == common.MysqlSinkType {
-		newStartTsList, skipSyncpointAtStartTsList, skipDMLAsStartTsList, err = e.sink.(*mysql.Sink).GetTableRecoveryInfo(tableIds, startTsList, removeDDLTs)
+		newStartTsList, skipSyncpointAtStartTsList, skipDMLAsStartTsList, err = e.sink.(*mysql.Sink).GetTableRecoveryInfo(
+			tableIds, startTsList, removeDDLTs,
+		)
 		if err != nil {
 			return nil, nil, nil, err
 		}
@@ -579,6 +584,18 @@ func (e *DispatcherManager) getTableRecoveryInfoFromMysqlSink(tableIds, startTsL
 		)
 	} else {
 		newStartTsList = startTsList
+	}
+	targetTs := e.config.TargetTS
+	for idx, startTs := range newStartTsList {
+		requiredTs := uint64(startTs)
+		if skipDMLAsStartTsList[idx] {
+			// Recovery must replay the unfinished DDL at startTs+1.
+			requiredTs++
+		}
+		if targetTs != 0 && requiredTs > targetTs {
+			return nil, nil, nil, errors.WrapChangefeedUnretryableErr(
+				errors.ErrTargetTsBeforeStartTs.GenWithStackByArgs(targetTs, requiredTs))
+		}
 	}
 	return newStartTsList, skipSyncpointAtStartTsList, skipDMLAsStartTsList, nil
 }
@@ -611,7 +628,9 @@ func (e *DispatcherManager) newEventDispatchers(infos map[common.DispatcherID]di
 	//
 	// We batch the creation for the dispatchers to batch the recovery info query when sink is mysql-class,
 	// which reduces the time cost.
-	newStartTsList, skipSyncpointAtStartTsList, skipDMLAsStartTsList, err := e.getTableRecoveryInfoFromMysqlSink(tableIds, startTsList, removeDDLTs)
+	newStartTsList, skipSyncpointAtStartTsList, skipDMLAsStartTsList, err := e.getTableRecoveryInfoFromMysqlSink(
+		tableIds, startTsList, removeDDLTs,
+	)
 	if err != nil {
 		return errors.Trace(err)
 	}

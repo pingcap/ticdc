@@ -543,7 +543,9 @@ func (c *Controller) loadBootstrapAddedTables(
 	addedTables := make(map[int64]bootstrapAddedTable)
 	// Keep tracking each candidate after an add: a later drop can invalidate it.
 	for cursor := startTs; cursor < endTs; {
-		events, resolvedTs, err := schemaStore.FetchTableTriggerDDLEvents(c.keyspaceMeta, dispatcherID, f, txnOrderMatcher, cursor, 100)
+		events, resolvedTs, err := schemaStore.FetchTableTriggerDDLEvents(
+			c.keyspaceMeta, dispatcherID, f, txnOrderMatcher, cursor, endTs, 100,
+		)
 		if err != nil {
 			return nil, err
 		}
