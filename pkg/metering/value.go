@@ -36,14 +36,9 @@ func fixedValueWidthV1(typeCode byte) uint64 {
 	}
 }
 
+// sumColumnV1 inspects only [start, end) because BatchDMLEvent shares one chunk across events.
 func sumColumnV1(col *chunk.Column, start, end int, sizeAt func(int) uint64) uint64 {
 	var total uint64
-	if !col.HasNull() {
-		for r := start; r < end; r++ {
-			total += sizeAt(r)
-		}
-		return total
-	}
 	for r := start; r < end; r++ {
 		if col.IsNull(r) {
 			total++
@@ -58,11 +53,10 @@ func MeasureColumnV1(col *chunk.Column, start, end int, typeCode byte) uint64 {
 	if col == nil || start >= end {
 		return 0
 	}
-	width := fixedValueWidthV1(typeCode)
-	if width > 0 && (width == 1 || !col.HasNull()) {
-		return uint64(end-start) * width
-	}
-	if width > 0 {
+	if width := fixedValueWidthV1(typeCode); width > 0 {
+		if width == 1 {
+			return uint64(end - start)
+		}
 		return sumColumnV1(col, start, end, func(int) uint64 {
 			return width
 		})
