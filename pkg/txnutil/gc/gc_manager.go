@@ -30,6 +30,8 @@ import (
 	pd "github.com/tikv/pd/client"
 	"go.uber.org/atomic"
 	"go.uber.org/zap"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // Manager is an interface for gc manager
@@ -41,6 +43,9 @@ type Manager interface {
 	CheckStaleCheckpointTs(keyspaceID uint32, changefeedID common.ChangeFeedID, checkpointTs common.Ts) error
 	// TryUpdateKeyspaceGCBarrier tries to update gc barrier of a keyspace
 	TryUpdateKeyspaceGCBarrier(ctx context.Context, keyspaceID uint32, keyspaceName string, checkpointTs common.Ts) error
+	// TryDeleteKeyspaceGCBarrier reports whether the barrier was removed or was already absent.
+	// It returns false if a protected keyspace shares the same GC scope.
+	TryDeleteKeyspaceGCBarrier(ctx context.Context, keyspace common.KeyspaceMeta, protectedKeyspaces map[uint32]struct{}) (bool, error)
 }
 
 // keyspaceGCBarrierInfo is the gc info for a keyspace
@@ -226,4 +231,35 @@ func (m *gcManager) TryUpdateKeyspaceGCBarrier(ctx context.Context, keyspaceID u
 	cdcGcBarrierMetric.Set(float64(oracle.ExtractPhysical(checkpointTs)))
 
 	return nil
+}
+
+func (m *gcManager) TryDeleteKeyspaceGCBarrier(ctx context.Context, keyspace common.KeyspaceMeta, protectedKeyspaces map[uint32]struct{}) (bool, error) {
+	if len(protectedKeyspaces) > 0 {
+		state, err := m.pdClient.GetGCStatesClient(keyspace.ID).GetGCState(ctx)
+		// Older PD servers implement the per-keyspace service safepoint v2
+		// API without the GC state API or GC scope redirection.
+		if err != nil && !(useLegacySafePointInNextGen() && status.Code(err) == codes.Unimplemented) {
+			return false, errors.WrapError(errors.ErrGetGCBarrierFailed, err)
+		}
+		if err == nil && !state.IsKeyspaceLevelGC {
+			// PD redirects keyspaces without independent GC to a shared scope.
+			for protectedID := range protectedKeyspaces {
+				protected, err := m.pdClient.GetGCStatesClient(protectedID).GetGCState(ctx)
+				if err != nil {
+					return false, errors.WrapError(errors.ErrGetGCBarrierFailed, err)
+				}
+				if protected.KeyspaceID == state.KeyspaceID {
+					return false, nil
+				}
+			}
+		}
+	}
+
+	if err := UnifyDeleteGcSafepoint(ctx, m.pdClient, keyspace.ID, m.gcServiceID); err != nil {
+		return false, errors.WrapError(errors.ErrDeleteServiceSafepointFailed, err)
+	}
+	m.keyspaceGCBarrierInfoMap.Delete(keyspace.ID)
+	minGCBarrierGauge.DeleteLabelValues(keyspace.Name)
+	cdcGCBarrierGauge.DeleteLabelValues(keyspace.Name)
+	return true, nil
 }

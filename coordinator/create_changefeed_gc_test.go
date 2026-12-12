@@ -268,10 +268,6 @@ func TestRemoveLastChangefeedDeletesSafepoint(t *testing.T) {
 		stopChangefeedWaitInterval = original
 	}(stopChangefeedWaitInterval)
 	stopChangefeedWaitInterval = 10 * time.Millisecond
-	if !kerneltype.IsClassic() {
-		t.Skip("classic mode only")
-	}
-
 	ctrl := gomock.NewController(t)
 	backend := mock_changefeed.NewMockBackend(ctrl)
 	gcManager := gc.NewMockManager(ctrl)
@@ -281,6 +277,7 @@ func TestRemoveLastChangefeedDeletesSafepoint(t *testing.T) {
 	cfID := common.NewChangeFeedIDWithName("test", common.DefaultKeyspaceName)
 	cf := changefeed.NewChangefeed(cfID, &config.ChangeFeedInfo{
 		ChangefeedID: cfID,
+		KeyspaceID:   1,
 		Config:       config.GetDefaultReplicaConfig(),
 		State:        config.StateNormal,
 		SinkURI:      "mysql://127.0.0.1:3306",
@@ -291,10 +288,26 @@ func TestRemoveLastChangefeedDeletesSafepoint(t *testing.T) {
 		SetChangefeedProgress(gomock.Any(), cfID, config.ProgressRemoving).
 		Return(nil).
 		Times(1)
-	gcManager.EXPECT().
-		TryDeleteServiceGCSafepoint(gomock.Any()).
-		Return(nil).
-		Times(1)
+	if kerneltype.IsClassic() {
+		gcManager.EXPECT().TryDeleteServiceGCSafepoint(gomock.Any()).Return(nil)
+	} else {
+		otherID := common.NewChangeFeedIDWithName("other-feed", "other-keyspace")
+		other := changefeed.NewChangefeed(otherID, &config.ChangeFeedInfo{
+			ChangefeedID: otherID,
+			KeyspaceID:   2,
+			Config:       config.GetDefaultReplicaConfig(),
+			State:        config.StateNormal,
+			SinkURI:      "mysql://127.0.0.1:3306",
+		}, 201, true)
+		changefeedDB.AddReplicatingMaintainer(other, "node1")
+		keyspace := common.KeyspaceMeta{ID: 1, Name: cfID.Keyspace()}
+		protected := map[uint32]struct{}{2: {}}
+		gomock.InOrder(
+			gcManager.EXPECT().TryDeleteKeyspaceGCBarrier(gomock.Any(), keyspace, protected).Return(false, context.DeadlineExceeded),
+			gcManager.EXPECT().TryUpdateKeyspaceGCBarrier(gomock.Any(), uint32(2), otherID.Keyspace(), uint64(200)).Return(nil),
+			gcManager.EXPECT().TryDeleteKeyspaceGCBarrier(gomock.Any(), keyspace, protected).Return(true, nil),
+		)
+	}
 
 	cpCh := make(chan uint64, 1)
 	errCh := make(chan error, 1)
@@ -313,6 +326,10 @@ func TestRemoveLastChangefeedDeletesSafepoint(t *testing.T) {
 
 	require.NoError(t, <-errCh)
 	require.Equal(t, uint64(101), <-cpCh)
+	if kerneltype.IsNextGen() {
+		require.NoError(t, co.updateAllKeyspaceGcBarriers(context.Background()))
+		require.Empty(t, co.pendingKeyspaceGCDeletes)
+	}
 }
 
 func TestConcurrentChangefeedReplaceKeepsSafepoint(t *testing.T) {
@@ -321,10 +338,6 @@ func TestConcurrentChangefeedReplaceKeepsSafepoint(t *testing.T) {
 		stopChangefeedWaitInterval = original
 	}(stopChangefeedWaitInterval)
 	stopChangefeedWaitInterval = 10 * time.Millisecond
-	if !kerneltype.IsClassic() {
-		t.Skip("classic mode only")
-	}
-
 	for i := 0; i < 5; i++ {
 		ctrl := gomock.NewController(t)
 		backend := mock_changefeed.NewMockBackend(ctrl)
@@ -335,6 +348,7 @@ func TestConcurrentChangefeedReplaceKeepsSafepoint(t *testing.T) {
 		oldID := common.NewChangeFeedIDWithName("old", common.DefaultKeyspaceName)
 		oldCF := changefeed.NewChangefeed(oldID, &config.ChangeFeedInfo{
 			ChangefeedID: oldID,
+			KeyspaceID:   1,
 			Config:       config.GetDefaultReplicaConfig(),
 			State:        config.StateNormal,
 			SinkURI:      "mysql://127.0.0.1:3306",
@@ -359,13 +373,11 @@ func TestConcurrentChangefeedReplaceKeepsSafepoint(t *testing.T) {
 			CreateChangefeed(gomock.Any(), gomock.Any()).
 			Return(nil).
 			Times(1)
-		gcManager.EXPECT().
-			TryDeleteServiceGCSafepoint(gomock.Any()).
-			Times(0)
-		gcManager.EXPECT().
-			TryUpdateServiceGCSafepoint(gomock.Any(), common.Ts(newInfo.StartTs-1)).
-			Return(nil).
-			Times(1)
+		if kerneltype.IsClassic() {
+			gcManager.EXPECT().TryUpdateServiceGCSafepoint(gomock.Any(), newInfo.StartTs-1).Return(nil)
+		} else {
+			gcManager.EXPECT().TryUpdateKeyspaceGCBarrier(gomock.Any(), newInfo.KeyspaceID, newID.Keyspace(), newInfo.StartTs-1).Return(nil)
+		}
 		gcManager.EXPECT().
 			CheckStaleCheckpointTs(newInfo.KeyspaceID, newID, newInfo.StartTs).
 			Return(nil).

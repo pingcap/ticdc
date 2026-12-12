@@ -32,12 +32,18 @@ function clear_gc_worker_safepoint() {
 	ETCDCTL_API=3 etcdctl --endpoints=$pd_addr del /pd/$pd_cluster_id/gc/safe_point/service/ticdc
 }
 
+function get_safepoint_key() {
+	local pd_addr=$1 prefix=$2 keys
+	keys=$(ETCDCTL_API=3 etcdctl --endpoints="$pd_addr" get "$prefix" --prefix --keys-only) || return 1
+	grep -E '/ticdc-default-[0-9]+$' <<<"$keys"
+}
+
 function check_safepoint_cleared() {
-	pd_addr=$1
-	pd_cluster_id=$2
-	query=$(ETCDCTL_API=3 etcdctl --endpoints=$pd_addr get /pd/$pd_cluster_id/gc/safe_point/service/ticdc)
-	if [ ! -z "$query" ]; then
-		echo "gc safepoint is not cleared: $query"
+	local pd_addr=$1 safepoint_key=$2 query
+	query=$(ETCDCTL_API=3 etcdctl --endpoints="$pd_addr" get "$safepoint_key" --keys-only) || return 1
+	if [ -n "$query" ]; then
+		echo "gc safepoint is not cleared: $safepoint_key"
+		return 1
 	fi
 }
 
@@ -68,14 +74,50 @@ function check_safepoint_equal() {
 }
 
 export -f get_safepoint
+export -f get_safepoint_key
 export -f check_safepoint_forward
 export -f check_safepoint_cleared
 export -f check_safepoint_equal
 export -f clear_gc_worker_safepoint
 
+function run_next_gen() {
+	rm -rf "$WORK_DIR" && mkdir -p "$WORK_DIR"
+	start_tidb_cluster --workdir "$WORK_DIR"
+
+	local pd_addr="http://$UP_PD_HOST_1:$UP_PD_PORT_1" server="http://$CDC_HOST:$CDC_PORT"
+	local pd_cluster_id keyspace_id keyspace_prefix safepoint_key legacy first second
+	pd_cluster_id=$(curl -fsS "$pd_addr/pd/api/v1/cluster" | grep -oE '"id"[[:space:]]*:[[:space:]]*[0-9]+' | grep -oE '[0-9]+$')
+	keyspace_id=$(curl -fsS "$pd_addr/pd/api/v2/keyspaces/$KEYSPACE_NAME" | jq -er '.id')
+	printf -v keyspace_prefix '/pd/%s/keyspaces/service_safe_point/%08d/ticdc-default-' "$pd_cluster_id" "$keyspace_id"
+
+	export GO_FAILPOINTS='github.com/pingcap/ticdc/coordinator/InjectUpdateGCTickerInterval=return(5)'
+	for legacy in 0 1; do
+		LEGACY_SAFEPOINT=$legacy run_cdc_server --workdir "$WORK_DIR" --binary "$CDC_BINARY" \
+			--addr "$CDC_HOST:$CDC_PORT" --pd "$pd_addr" --logsuffix "-legacy-$legacy"
+		first="gc-first-$legacy"
+		second="gc-last-$legacy"
+		cdc_cli_changefeed create --server="$server" --changefeed-id="$first" --sink-uri=blackhole://
+		cdc_cli_changefeed create --server="$server" --changefeed-id="$second" --sink-uri=blackhole://
+
+		# PD stores both native GC barriers and legacy service safepoints under this prefix.
+		# Match the coordinator's exact key and exclude temporary creation barriers.
+		ensure 5 get_safepoint_key "$pd_addr" "$keyspace_prefix"
+		safepoint_key=$(get_safepoint_key "$pd_addr" "$keyspace_prefix")
+		cdc_cli_changefeed remove --server="$server" --changefeed-id="$first"
+		[ -n "$(ETCDCTL_API=3 etcdctl --endpoints="$pd_addr" get "$safepoint_key" --keys-only)" ]
+		cdc_cli_changefeed remove --server="$server" --changefeed-id="$second"
+		ensure 5 check_safepoint_cleared "$pd_addr" "$safepoint_key"
+		cleanup_process "$CDC_BINARY"
+	done
+}
+
 function run() {
 	if [ "$NEXT_GEN" = 1 ]; then
-		exit 0
+		if [ "$SINK_TYPE" != "mysql" ]; then
+			exit 0
+		fi
+		run_next_gen
+		return
 	fi
 
 	rm -rf $WORK_DIR && mkdir -p $WORK_DIR
@@ -138,8 +180,9 @@ function run() {
 	ensure $MAX_RETRIES check_safepoint_forward $pd_addr $pd_cluster_id $start_safepoint
 
 	# remove all changefeeds, the safe_point will be cleared
+	safepoint_key=$(get_safepoint_key "$pd_addr" "/pd/$pd_cluster_id/gc/safe_point/service/ticdc-default-")
 	cdc_cli_changefeed remove --changefeed-id=$changefeed_id2 --pd=$pd_addr
-	ensure $MAX_RETRIES check_safepoint_cleared $pd_addr $pd_cluster_id
+	ensure 5 check_safepoint_cleared "$pd_addr" "$safepoint_key"
 
 	cleanup_process $CDC_BINARY
 }

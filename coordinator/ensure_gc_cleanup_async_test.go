@@ -49,6 +49,10 @@ func (noopGCManager) TryUpdateKeyspaceGCBarrier(ctx context.Context, keyspaceID 
 	return nil
 }
 
+func (noopGCManager) TryDeleteKeyspaceGCBarrier(ctx context.Context, keyspace common.KeyspaceMeta, protectedKeyspaces map[uint32]struct{}) (bool, error) {
+	return true, nil
+}
+
 type blockingPdClient struct {
 	pd.Client
 
