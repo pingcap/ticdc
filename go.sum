@@ -801,6 +801,8 @@ github.com/pingcap/tidb-dashboard v0.0.0-20260316045729-aa6178a60657 h1:o/epSPBA
 github.com/pingcap/tidb-dashboard v0.0.0-20260316045729-aa6178a60657/go.mod h1:3C4RKDXCp3OtN0EsL4Qec3/LFXyJsWITsLCmvNV3bZ4=
 github.com/pingcap/tidb/pkg/parser v0.0.0-20261027125829-02dffa3bcf3f h1:WySlsCNPiapq++IkufUZTAMEfTLdDapYrry8H0RtFXc=
 github.com/pingcap/tidb/pkg/parser v0.0.0-20261027125829-02dffa3bcf3f/go.mod h1:YXpaDltOQJ+5wGbVvVO697axnkRkY82FxsUrNmT84JA=
+github.com/pingcap/tidb/pkg/parser v0.0.0-20261211211926-a2188e086a0b h1:zKC+WHaUncBACSfR5AeYqvRyVD7WDA/wjvjwI/aBJ4g=
+github.com/pingcap/tidb/pkg/parser v0.0.0-20261211211926-a2188e086a0b/go.mod h1:XEb47aWhoyxiATE2QINEetOfdbwsauNVGBKReBloGAU=
 github.com/pingcap/tiflow v0.0.0-20261124125452-fefa5a2d6e81 h1:BNWVZbv3cx5ffbO9fiN0WZu+VasMgw+MrA6VAxqtQSU=
 github.com/pingcap/tiflow v0.0.0-20261124125452-fefa5a2d6e81/go.mod h1:exO62xDQdiB/d3RYsjp+Ljgo/VBTVf/j8yFRj8cVfwE=
 github.com/pingcap/tipb v0.0.0-20261006155659-59b678398b17 h1:GalvMypJTiQvfc6p8fs7OS0z+X9O5ZAN+hTZ67QpTYM=
