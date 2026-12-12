@@ -15,9 +15,6 @@
 package metering
 
 import (
-	"sync"
-	"sync/atomic"
-
 	"github.com/pingcap/ticdc/downstreamadapter/sink/columnselector"
 	"github.com/pingcap/ticdc/pkg/common"
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
@@ -30,11 +27,15 @@ type measuredColumn struct {
 	typeCode byte
 }
 
+// TableColumnCache caches selected columns for the latest TableInfo on a single-table caller.
+type TableColumnCache struct {
+	tableInfo *common.TableInfo
+	cols      []measuredColumn
+}
+
 type Meter struct {
-	selectors        *columnselector.ColumnSelectors
-	addBytes         func(uint64)
-	tableColumns     sync.Map // *common.TableInfo -> []measuredColumn
-	cachedTableCount atomic.Int64
+	selectors *columnselector.ColumnSelectors
+	addBytes  func(uint64)
 }
 
 func NewMeter(
@@ -62,29 +63,22 @@ func NewMeter(
 	}, nil
 }
 
-func (m *Meter) AttachDMLPostFlush(events []*commonEvent.DMLEvent) {
+func (m *Meter) AttachDMLPostFlush(events []*commonEvent.DMLEvent, cache *TableColumnCache) {
 	if m == nil {
 		return
 	}
-	var (
-		lastTableInfo *common.TableInfo
-		cols          []measuredColumn
-	)
 	for _, event := range events {
-		if event.TableInfo != lastTableInfo {
-			lastTableInfo = event.TableInfo
-			cols = m.measuredColumns(lastTableInfo)
+		if event.TableInfo != cache.tableInfo {
+			cache.tableInfo = event.TableInfo
+			cache.cols = m.measuredColumns(event.TableInfo)
 		}
-		if bytes := measureDMLEvent(event, cols); bytes > 0 {
+		if bytes := measureDMLEvent(event, cache.cols); bytes > 0 {
 			event.AddPostFlushFunc(func() { m.addBytes(bytes) })
 		}
 	}
 }
 
 func (m *Meter) measuredColumns(tableInfo *common.TableInfo) []measuredColumn {
-	if cached, ok := m.tableColumns.Load(tableInfo); ok {
-		return cached.([]measuredColumn)
-	}
 	selector := m.selectors.GetForTableInfo(tableInfo)
 	schemaCols := tableInfo.GetColumns()
 	cols := make([]measuredColumn, 0, len(schemaCols))
@@ -96,13 +90,6 @@ func (m *Meter) measuredColumns(tableInfo *common.TableInfo) []measuredColumn {
 			offset:   int32(idx),
 			typeCode: col.GetType(),
 		})
-	}
-	const maxCachedTables = 4096
-	if m.cachedTableCount.Load() >= maxCachedTables && m.cachedTableCount.Swap(0) >= maxCachedTables {
-		m.tableColumns.Clear()
-	}
-	if _, loaded := m.tableColumns.LoadOrStore(tableInfo, cols); !loaded {
-		m.cachedTableCount.Add(1)
 	}
 	return cols
 }

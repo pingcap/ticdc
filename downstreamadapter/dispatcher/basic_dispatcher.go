@@ -21,6 +21,7 @@ import (
 
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/log"
+	"github.com/pingcap/ticdc/downstreamadapter/metering"
 	"github.com/pingcap/ticdc/downstreamadapter/sink"
 	"github.com/pingcap/ticdc/eventpb"
 	"github.com/pingcap/ticdc/heartbeatpb"
@@ -235,6 +236,8 @@ type BasicDispatcher struct {
 	// table schema is compatible with the current replication mode configuration.
 	// Only when the initial case or a ddl event is received, we will reset tableModeCompatibilityChecked to check the compatibility.
 	tableModeCompatibilityChecked bool
+
+	meteringCache metering.TableColumnCache
 }
 
 func NewBasicDispatcher(
@@ -325,7 +328,7 @@ func (d *BasicDispatcher) AddDMLEventsToSink(events []*commonEvent.DMLEvent, wak
 		d.tableProgress.Add(event)
 	}
 	if common.IsDefaultMode(d.mode) {
-		d.sharedInfo.AttachTrafficMetering(filteredEvents)
+		d.sharedInfo.AttachTrafficMetering(filteredEvents, &d.meteringCache)
 	}
 	for _, event := range filteredEvents {
 		d.sink.AddDMLEvent(event)

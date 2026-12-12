@@ -91,8 +91,8 @@ func (s *SharedInfo) SetTrafficMetering(meter *metering.Meter) {
 	s.trafficMetering = meter
 }
 
-func (s *SharedInfo) AttachTrafficMetering(events []*commonEvent.DMLEvent) {
-	s.trafficMetering.AttachDMLPostFlush(events)
+func (s *SharedInfo) AttachTrafficMetering(events []*commonEvent.DMLEvent, cache *metering.TableColumnCache) {
+	s.trafficMetering.AttachDMLPostFlush(events, cache)
 }
 
 // NewSharedInfo creates a new SharedInfo with the given parameters

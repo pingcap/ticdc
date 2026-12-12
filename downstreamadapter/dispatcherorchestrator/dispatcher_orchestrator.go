@@ -217,7 +217,7 @@ func (m *DispatcherOrchestrator) handleBootstrapRequest(
 		}
 		m.mutex.Lock()
 		delete(m.dispatcherManagers, cfId)
-		m.recordClosedMaintainerSnapshotLocked(
+		m.recordClosedMaintainerTombstoneLocked(
 			cfId,
 			manager.GetMaintainerEpoch(),
 			false,
@@ -712,7 +712,7 @@ func (m *DispatcherOrchestrator) handleCloseRequest(
 			response.DmEpoch = tombstone.dmEpoch
 			response.MeteringBytes = tombstone.meteringBytes
 		}
-		m.recordClosedMaintainerEpochLocked(cfId, req.MaintainerEpoch, req.Removed)
+		m.recordClosedMaintainerTombstoneLocked(cfId, req.MaintainerEpoch, req.Removed, 0, 0)
 	}
 	m.mutex.Unlock()
 
@@ -724,7 +724,7 @@ func (m *DispatcherOrchestrator) handleCloseRequest(
 		if manager.IsMaintainerRequestAllowed(from, req.MaintainerEpoch) {
 			// Preserve removal tombstones if bootstrap later retires this manager.
 			m.mutex.Lock()
-			m.recordClosedMaintainerEpochLocked(cfId, req.MaintainerEpoch, req.Removed)
+			m.recordClosedMaintainerTombstoneLocked(cfId, req.MaintainerEpoch, req.Removed, 0, 0)
 			m.mutex.Unlock()
 			if closed := manager.TryClose(req.Removed); closed {
 				dmEpoch := manager.GetDmEpoch()
@@ -733,7 +733,7 @@ func (m *DispatcherOrchestrator) handleCloseRequest(
 				response.MeteringBytes = meteringBytes
 				m.mutex.Lock()
 				delete(m.dispatcherManagers, cfId)
-				m.recordClosedMaintainerSnapshotLocked(cfId, req.MaintainerEpoch, req.Removed, dmEpoch, meteringBytes)
+				m.recordClosedMaintainerTombstoneLocked(cfId, req.MaintainerEpoch, req.Removed, dmEpoch, meteringBytes)
 				m.mutex.Unlock()
 				decGauge = true
 				response.Success = true
@@ -826,22 +826,11 @@ func (m *DispatcherOrchestrator) removeInitializingDispatcherManager(
 	}
 }
 
-// recordClosedMaintainerEpochLocked remembers closed maintainer generations so
-// later bootstrap requests from older owners cannot recreate a closed manager.
-func (m *DispatcherOrchestrator) recordClosedMaintainerEpochLocked(cfID common.ChangeFeedID, maintainerEpoch uint64, removed bool) {
-	if maintainerEpoch == 0 && !removed {
-		// Epoch 0 has no ordering information. Keep permanent tombstones only
-		// for removal so mixed-version resume can still bootstrap in compat mode.
-		return
-	}
-	closedEntry, ok := m.closedMaintainerEpochs[cfID]
-	if ok && closedEntry.maintainerEpoch >= maintainerEpoch {
-		return
-	}
-	m.closedMaintainerEpochs[cfID] = closedMaintainerTombstone{maintainerEpoch: maintainerEpoch}
-}
-
-func (m *DispatcherOrchestrator) recordClosedMaintainerSnapshotLocked(
+// recordClosedMaintainerTombstoneLocked remembers closed maintainer generations
+// (and, when dmEpoch != 0, the manager's final metering snapshot) so later
+// bootstrap requests from older owners cannot recreate a closed manager and
+// retried close requests return the final metering total.
+func (m *DispatcherOrchestrator) recordClosedMaintainerTombstoneLocked(
 	cfID common.ChangeFeedID,
 	maintainerEpoch uint64,
 	removed bool,
@@ -849,10 +838,13 @@ func (m *DispatcherOrchestrator) recordClosedMaintainerSnapshotLocked(
 	meteringBytes uint64,
 ) {
 	if maintainerEpoch == 0 && !removed {
+		// Epoch 0 has no ordering information. Keep permanent tombstones only
+		// for removal so mixed-version resume can still bootstrap in compat mode.
 		return
 	}
 	closedEntry, ok := m.closedMaintainerEpochs[cfID]
-	if ok && closedEntry.maintainerEpoch > maintainerEpoch {
+	if ok && (closedEntry.maintainerEpoch > maintainerEpoch ||
+		(closedEntry.maintainerEpoch == maintainerEpoch && dmEpoch == 0)) {
 		return
 	}
 	m.closedMaintainerEpochs[cfID] = closedMaintainerTombstone{

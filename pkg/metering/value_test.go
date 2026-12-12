@@ -182,7 +182,7 @@ func TestMeasureColumnV1Subranges(t *testing.T) {
 				chk.AppendRow(chunk.MutRowFromValues(v).ToRow())
 			}
 			col := chk.Column(0)
-			for start := 0; start <= len(tc.vals); start++ {
+			for start := range len(tc.vals) + 1 {
 				for end := start; end <= len(tc.vals); end++ {
 					var expected uint64
 					for r := start; r < end; r++ {
@@ -191,48 +191,6 @@ func TestMeasureColumnV1Subranges(t *testing.T) {
 					require.Equal(t, expected, MeasureColumnV1(col, start, end, tc.tp), "range [%d,%d)", start, end)
 				}
 			}
-		})
-	}
-}
-
-func BenchmarkMeasureColumnV1(b *testing.B) {
-	const rows = 1000
-	jsonValue, err := types.ParseBinaryJSONFromString(`{"a":1,"b":"xyz"}`)
-	require.NoError(b, err)
-
-	makeCol := func(tp byte, nullable bool, appendVal func(*chunk.Chunk, int)) *chunk.Column {
-		chk := chunk.NewChunkWithCapacity([]*types.FieldType{types.NewFieldType(tp)}, rows)
-		for r := range rows {
-			if nullable && r%10 == 0 {
-				chk.AppendNull(0)
-				continue
-			}
-			appendVal(chk, r)
-		}
-		return chk.Column(0)
-	}
-
-	cases := []struct {
-		name string
-		tp   byte
-		col  *chunk.Column
-	}{
-		{"fixed_nonnull", mysql.TypeLong, makeCol(mysql.TypeLong, false, func(c *chunk.Chunk, r int) { c.AppendInt64(0, int64(r)) })},
-		{"fixed_nullable", mysql.TypeLong, makeCol(mysql.TypeLong, true, func(c *chunk.Chunk, r int) { c.AppendInt64(0, int64(r)) })},
-		{"varchar_nonnull", mysql.TypeVarchar, makeCol(mysql.TypeVarchar, false, func(c *chunk.Chunk, _ int) { c.AppendString(0, "hello world") })},
-		{"json_nonnull", mysql.TypeJSON, makeCol(mysql.TypeJSON, false, func(c *chunk.Chunk, _ int) { c.AppendJSON(0, jsonValue) })},
-		{"enum_nonnull", mysql.TypeEnum, makeCol(mysql.TypeEnum, false, func(c *chunk.Chunk, _ int) { c.AppendEnum(0, types.Enum{Name: "large", Value: 2}) })},
-	}
-
-	for _, tc := range cases {
-		b.Run(tc.name+"/shared_chunk_1row_slices", func(b *testing.B) {
-			var sink uint64
-			for b.Loop() {
-				for r := range rows {
-					sink += MeasureColumnV1(tc.col, r, r+1, tc.tp)
-				}
-			}
-			_ = sink
 		})
 	}
 }

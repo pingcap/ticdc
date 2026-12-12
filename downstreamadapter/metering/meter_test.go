@@ -97,7 +97,7 @@ func TestNewMeterAndColumnSelector(t *testing.T) {
 
 	tableInfo := newTestTableInfo()
 	ev := newTestDMLEvent(tableInfo)
-	m.AttachDMLPostFlush([]*commonEvent.DMLEvent{ev})
+	m.AttachDMLPostFlush([]*commonEvent.DMLEvent{ev}, new(TableColumnCache))
 	ev.PostFlush()
 
 	enabledServerCfg := config.GetDefaultServerConfig().Clone()
@@ -117,7 +117,8 @@ func TestNewMeterAndColumnSelector(t *testing.T) {
 		require.NotNil(t, mqMeter)
 		ev1 := newTestDMLEvent(tableInfo)
 		ev2 := newTestDMLEvent(otherTableInfo)
-		mqMeter.AttachDMLPostFlush([]*commonEvent.DMLEvent{ev1, ev2})
+		var cache TableColumnCache
+		mqMeter.AttachDMLPostFlush([]*commonEvent.DMLEvent{ev1, ev2}, &cache)
 		ev1.PostFlush()
 		ev2.PostFlush()
 		require.Equal(t, uint64(15), mqBytes.Load())
@@ -128,7 +129,7 @@ func TestNewMeterAndColumnSelector(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, mysqlMeter)
 	mysqlEv := newTestDMLEvent(tableInfo)
-	mysqlMeter.AttachDMLPostFlush([]*commonEvent.DMLEvent{mysqlEv})
+	mysqlMeter.AttachDMLPostFlush([]*commonEvent.DMLEvent{mysqlEv}, new(TableColumnCache))
 	row, ok := mysqlEv.GetNextRow()
 	require.True(t, ok)
 	require.Equal(t, int64(1), row.Row.GetInt64(0))
@@ -186,7 +187,7 @@ func TestMeterBatchOffset(t *testing.T) {
 	var counter atomic.Uint64
 	meter := &Meter{addBytes: func(n uint64) { counter.Add(n) }}
 	events := []*commonEvent.DMLEvent{ev1, ev2}
-	meter.AttachDMLPostFlush(events)
+	meter.AttachDMLPostFlush(events, new(TableColumnCache))
 
 	ev1.PostFlush()
 	ev2.PostFlush()

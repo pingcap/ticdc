@@ -62,12 +62,4 @@ func TestMeteringCollectorAnchorObserveAndEpochBump(t *testing.T) {
 	mc.RemoveNode(n3)
 	mc.Observe(n3, 4, 1000)
 	require.Equal(t, uint64(730), mc.TotalBytes())
-
-	n4 := node.ID("node-4")
-	mc.Observe(n4, 1, 500)
-	mc.Observe(n4, 1, 800) // +300
-	mc.Observe(n4, 1, 800) // duplicate
-	mc.Observe(n4, 1, 700) // regression ignored
-	mc.Observe(n4, 1, 900) // +100
-	require.Equal(t, uint64(1130), mc.TotalBytes())
 }

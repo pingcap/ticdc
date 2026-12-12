@@ -155,6 +155,9 @@ func (u *Uploader) write(ctx context.Context, data *meteringCommon.MeteringData)
 	return errors.WrapError(errors.ErrExternalStorageAPI, util.MaskSensitiveDataInURLError(err))
 }
 
+// httpStatusCoder matches errors exposing an HTTP status code (such as AWS S3
+// smithy responses) to fail fast on 401/403/404; providers whose SDK errors do
+// not implement this interface fall back to the 5-try retry limit.
 type httpStatusCoder interface {
 	error
 	HTTPStatusCode() int

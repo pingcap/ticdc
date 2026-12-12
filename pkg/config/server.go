@@ -390,9 +390,34 @@ func validateMeteringConfig(c *config.MeteringConfig) error {
 		return nil
 	}
 	switch c.Type {
-	case storage.ProviderTypeS3, storage.ProviderTypeCOS, storage.ProviderTypeAzure:
+	case storage.ProviderTypeS3:
 		if strings.TrimSpace(c.Bucket) == "" {
 			return cerror.ErrInvalidServerOption.GenWithStack("metering bucket must not be empty for %s", c.Type)
+		}
+		return nil
+	case storage.ProviderTypeCOS:
+		if strings.TrimSpace(c.Bucket) == "" {
+			return cerror.ErrInvalidServerOption.GenWithStack("metering bucket must not be empty for %s", c.Type)
+		}
+		if strings.TrimSpace(c.Region) == "" && strings.TrimSpace(c.Endpoint) == "" {
+			return cerror.ErrInvalidServerOption.GenWithStack("metering region or endpoint must not be empty for %s", c.Type)
+		}
+		return nil
+	case storage.ProviderTypeAzure:
+		if strings.TrimSpace(c.Bucket) == "" {
+			return cerror.ErrInvalidServerOption.GenWithStack("metering bucket must not be empty for %s", c.Type)
+		}
+		accountName := ""
+		accountKey := ""
+		if c.Azure != nil {
+			accountName = strings.TrimSpace(c.Azure.AccountName)
+			accountKey = strings.TrimSpace(c.Azure.AccountKey)
+		}
+		if strings.TrimSpace(c.Endpoint) == "" && accountName == "" {
+			return cerror.ErrInvalidServerOption.GenWithStack("metering endpoint or azure.account-name must not be empty for %s", c.Type)
+		}
+		if accountKey != "" && accountName == "" {
+			return cerror.ErrInvalidServerOption.GenWithStack("metering azure.account-name must not be empty when azure.account-key is set")
 		}
 		return nil
 	case storage.ProviderTypeOSS:

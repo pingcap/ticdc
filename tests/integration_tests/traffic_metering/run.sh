@@ -166,11 +166,32 @@ function run() {
 	fi
 	s3cmd_metering mb "s3://$METERING_BUCKET" || true
 
+	local server_cfg="$WORK_DIR/server.toml"
+	cat >"$server_cfg" <<EOF
+cluster-id = "$METERING_CLUSTER_ID"
+
+[debug]
+enable-kafka-franz-go = true
+
+[metering]
+type = "s3"
+region = "us-east-1"
+bucket = "$METERING_BUCKET"
+prefix = "$METERING_PREFIX"
+endpoint = "http://$S3_ENDPOINT"
+shared-pool-id = "$METERING_POOL_ID"
+
+[metering.aws]
+s3-force-path-style = true
+access-key = "$MINIO_ACCESS_KEY"
+secret-access-key = "$MINIO_SECRET_KEY"
+EOF
+
 	local pd_url="http://${UP_PD_HOST_1}:${UP_PD_PORT_1}"
 	run_cdc_server --workdir "$WORK_DIR" --binary "$CDC_BINARY" --logsuffix "1" \
-		--addr "127.0.0.1:8300" --pd "$pd_url" --config "$CUR/conf/server.toml" --cluster-id "$METERING_CLUSTER_ID"
+		--addr "127.0.0.1:8300" --pd "$pd_url" --config "$server_cfg" --cluster-id "$METERING_CLUSTER_ID"
 	run_cdc_server --workdir "$WORK_DIR" --binary "$CDC_BINARY" --logsuffix "2" \
-		--addr "127.0.0.1:8301" --pd "$pd_url" --config "$CUR/conf/server.toml" --cluster-id "$METERING_CLUSTER_ID"
+		--addr "127.0.0.1:8301" --pd "$pd_url" --config "$server_cfg" --cluster-id "$METERING_CLUSTER_ID"
 
 	ensure 15 "curl -sf http://127.0.0.1:8300/api/v2/captures | jq -e '.items | length == 2'"
 	local coord1
