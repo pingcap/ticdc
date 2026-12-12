@@ -238,7 +238,7 @@ func (m *gcManager) TryDeleteKeyspaceGCBarrier(ctx context.Context, keyspace com
 		state, err := m.pdClient.GetGCStatesClient(keyspace.ID).GetGCState(ctx)
 		// Older PD servers implement the per-keyspace service safepoint v2
 		// API without the GC state API or GC scope redirection.
-		if err != nil && !(useLegacySafePointInNextGen() && status.Code(err) == codes.Unimplemented) {
+		if err != nil && (!useLegacySafePointInNextGen() || status.Code(err) != codes.Unimplemented) {
 			return false, errors.WrapError(errors.ErrGetGCBarrierFailed, err)
 		}
 		if err == nil && !state.IsKeyspaceLevelGC {
