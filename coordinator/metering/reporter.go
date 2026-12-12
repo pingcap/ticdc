@@ -102,11 +102,6 @@ func (r *Reporter) reportTick(ctx context.Context, tickTime time.Time) error {
 	return err
 }
 
-func (r *Reporter) reportAt(ctx context.Context, reportTime time.Time) error {
-	records, total := r.accumulator.snapshot()
-	return r.uploadBatch(ctx, reportTime.Truncate(time.Minute).Unix(), records, total)
-}
-
 func (r *Reporter) uploadBatch(ctx context.Context, ts int64, records []metering.Record, total uint64) error {
 	if len(records) == 0 {
 		return nil
@@ -150,17 +145,14 @@ func (r *Reporter) flushOnShutdown(interruptedTS int64, interruptedRecords []met
 	// Start from the next whole-minute slot because the current minute is typically already
 	// occupied by the periodic upload (OverwriteExisting = false). On ErrFileExists from rapid
 	// failovers, advance by 1 minute per retry (up to 5 tries within the 10s shutdown budget).
-	flushTS := time.Now().Truncate(time.Minute).Add(time.Minute)
-	if flushTS.Unix() == interruptedTS {
-		flushTS = flushTS.Add(time.Minute)
-	}
-
+	flushTS := time.Now().Truncate(time.Minute)
 	err := retry.Do(ctx, func() error {
-		err := r.reportAt(ctx, flushTS)
-		if errors.Is(err, writer.ErrFileExists) {
+		flushTS = flushTS.Add(time.Minute)
+		if flushTS.Unix() == interruptedTS {
 			flushTS = flushTS.Add(time.Minute)
 		}
-		return err
+		records, total := r.accumulator.snapshot()
+		return r.uploadBatch(ctx, flushTS.Unix(), records, total)
 	}, retry.WithMaxTries(5),
 		retry.WithIsRetryableErr(func(err error) bool {
 			return errors.Is(err, writer.ErrFileExists)

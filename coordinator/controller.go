@@ -732,7 +732,7 @@ func (c *Controller) handleSingleMaintainerStatus(
 		}
 	}
 	acceptMoveOriginCheckpoint := c.operatorController.AcceptsMoveOriginStopStatus(cfID, from, status)
-	acceptStopStatus := c.operatorController.AcceptsStopStatus(cfID, from, status)
+	acceptStopStatus, stopRemovesChangefeed := c.operatorController.AcceptsStopStatus(cfID, from, status)
 	handoffCheckpointAdvanced := false
 	if acceptMoveOriginCheckpoint &&
 		cf != nil &&
@@ -751,6 +751,9 @@ func (c *Controller) handleSingleMaintainerStatus(
 	// Do not finish the add operator before the initial marker is persisted;
 	// advance a move only after its handoff checkpoint is visible.
 	c.operatorController.UpdateOperatorStatus(cfID, from, status)
+	if stopRemovesChangefeed {
+		c.metering.Forget(cfID)
+	}
 
 	if cf == nil {
 		c.handleNonExistentChangefeed(cfID, from, status)
@@ -937,9 +940,11 @@ func (c *Controller) finishBootstrap(ctx context.Context, runningChangefeeds map
 		if !ok {
 			// The changefeed is not running on other nodes, add it to changefeedDB.
 			// We will create this changefeed later.
-			// Pre-anchor (0, 0) so the first heartbeat (epoch >= 1) from the newly
-			// scheduled maintainer bills from 0 instead of being treated as a takeover anchor.
-			c.metering.Observe(cfID, 0, 0)
+			if cfMeta.Status.Progress != config.ProgressRemoving {
+				// Pre-anchor (0, 0) so the first heartbeat (epoch >= 1) from the newly
+				// scheduled maintainer bills from 0 instead of being treated as a takeover anchor.
+				c.metering.Observe(cfID, 0, 0)
+			}
 			cf := changefeed.NewChangefeed(cfID, cfMeta.Info, cfMeta.Status.CheckpointTs, false)
 			if shouldRunChangefeed(cf.GetInfo().State) {
 				c.changefeedDB.AddAbsentChangefeed(cf)
@@ -1178,7 +1183,6 @@ func (c *Controller) RemoveChangefeed(ctx context.Context, id common.ChangeFeedI
 			log.Info("wait for stop changefeed operator finished", zap.Int("count", count), zap.Any("id", id))
 		}
 	}
-	c.metering.Forget(id)
 	return cf.GetStatus().CheckpointTs, nil
 }
 

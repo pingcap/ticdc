@@ -428,21 +428,25 @@ func (oc *Controller) AcceptsMoveOriginStopStatus(
 }
 
 // AcceptsStopStatus reports whether status is the terminal report currently
-// expected from a stopping changefeed's active maintainer placement.
+// expected from a stopping changefeed's active maintainer placement, and
+// whether that stop operator removes the changefeed.
 func (oc *Controller) AcceptsStopStatus(
 	id common.ChangeFeedID,
 	from node.ID,
 	status *heartbeatpb.MaintainerStatus,
-) bool {
+) (accepted bool, removed bool) {
 	oc.mu.RLock()
 	defer oc.mu.RUnlock()
 
 	op, ok := oc.operators[id]
 	if !ok {
-		return false
+		return false, false
 	}
 	stopOp, ok := op.OP.(*StopChangefeedOperator)
-	return ok && stopOp.acceptsStopStatus(from, status)
+	if !ok || !stopOp.acceptsStopStatus(from, status) {
+		return false, false
+	}
+	return true, stopOp.changefeedRemoved
 }
 
 // OnNodeRemoved is called when a node is offline,

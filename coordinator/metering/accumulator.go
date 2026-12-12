@@ -64,12 +64,6 @@ func (m *accumulator) observe(cfID common.ChangeFeedID, maintainerEpoch, totalBy
 		}
 		return
 	}
-	if item.removed {
-		item.maintainerEpoch = maintainerEpoch
-		item.lastTotal = totalBytes
-		item.removed = false
-		return
-	}
 	switch {
 	case maintainerEpoch > item.maintainerEpoch:
 		if totalBytes > 0 {
