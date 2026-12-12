@@ -23,6 +23,7 @@ import (
 	"github.com/pingcap/log"
 	"github.com/pingcap/ticdc/coordinator/changefeed"
 	"github.com/pingcap/ticdc/coordinator/drain"
+	"github.com/pingcap/ticdc/coordinator/metering"
 	"github.com/pingcap/ticdc/coordinator/operator"
 	coscheduler "github.com/pingcap/ticdc/coordinator/scheduler"
 	"github.com/pingcap/ticdc/heartbeatpb"
@@ -119,6 +120,8 @@ type Controller struct {
 	// membership removal closed the active session. It preserves v1 API polling
 	// semantics so late polls still observe success instead of capture-not-exist.
 	drainCompleted *drainCompletedState
+
+	metering *metering.Reporter
 }
 
 type changefeedChange struct {
@@ -729,6 +732,7 @@ func (c *Controller) handleSingleMaintainerStatus(
 		}
 	}
 	acceptMoveOriginCheckpoint := c.operatorController.AcceptsMoveOriginStopStatus(cfID, from, status)
+	acceptStopStatus, stopRemovesChangefeed := c.operatorController.AcceptsStopStatus(cfID, from, status)
 	handoffCheckpointAdvanced := false
 	if acceptMoveOriginCheckpoint &&
 		cf != nil &&
@@ -738,10 +742,18 @@ func (c *Controller) handleSingleMaintainerStatus(
 		// with the checkpoint that preceded the terminal origin report.
 		handoffCheckpointAdvanced = cf.AdvanceCheckpointTs(status.CheckpointTs)
 	}
+	if acceptMoveOriginCheckpoint || acceptStopStatus {
+		// Terminal statuses for move/pause/delete cannot reach the normal Observe path
+		// once the changefeed is unowned or removed from changefeedDB.
+		c.metering.Observe(cfID, status.MaintainerEpoch, status.MeteringBytes)
+	}
 
 	// Do not finish the add operator before the initial marker is persisted;
 	// advance a move only after its handoff checkpoint is visible.
 	c.operatorController.UpdateOperatorStatus(cfID, from, status)
+	if stopRemovesChangefeed {
+		c.metering.Forget(cfID)
+	}
 
 	if cf == nil {
 		c.handleNonExistentChangefeed(cfID, from, status)
@@ -774,8 +786,8 @@ func (c *Controller) handleSingleMaintainerStatus(
 		return nil
 	}
 
-	change := c.updateChangefeedStatus(cf, cfID, status)
-	return change
+	c.metering.Observe(cf.ID, status.MaintainerEpoch, status.MeteringBytes)
+	return c.updateChangefeedStatus(cf, cfID, status)
 }
 
 // markChangefeedBootstrapped serializes the acknowledgement with API lifecycle
@@ -928,6 +940,11 @@ func (c *Controller) finishBootstrap(ctx context.Context, runningChangefeeds map
 		if !ok {
 			// The changefeed is not running on other nodes, add it to changefeedDB.
 			// We will create this changefeed later.
+			if cfMeta.Status.Progress != config.ProgressRemoving {
+				// Pre-anchor (0, 0) so the first heartbeat (epoch >= 1) from the newly
+				// scheduled maintainer bills from 0 instead of being treated as a takeover anchor.
+				c.metering.Observe(cfID, 0, 0)
+			}
 			cf := changefeed.NewChangefeed(cfID, cfMeta.Info, cfMeta.Status.CheckpointTs, false)
 			if shouldRunChangefeed(cf.GetInfo().State) {
 				c.changefeedDB.AddAbsentChangefeed(cf)
@@ -939,6 +956,7 @@ func (c *Controller) finishBootstrap(ctx context.Context, runningChangefeeds map
 				zap.String("changefeed", cfID.String()),
 				zap.String("node", rm.nodeID.String()),
 				zap.String("status", common.FormatMaintainerStatus(rm.status)))
+			c.metering.Observe(cfID, rm.status.MaintainerEpoch, rm.status.MeteringBytes)
 			cf := changefeed.NewChangefeed(cfID, cfMeta.Info, rm.status.CheckpointTs, false)
 			c.changefeedDB.AddReplicatingMaintainer(cf, rm.nodeID)
 		}
@@ -1126,6 +1144,9 @@ func (c *Controller) CreateChangefeed(ctx context.Context, info *config.ChangeFe
 		return errors.Trace(err)
 	}
 	cf := changefeed.NewChangefeed(info.ChangefeedID, info, info.StartTs, true)
+	// Pre-anchor (0, 0) so the first heartbeat (epoch >= 1) from the newly
+	// scheduled maintainer bills from 0 instead of being treated as a takeover anchor.
+	c.metering.Observe(info.ChangefeedID, 0, 0)
 	if info.State == config.StateStopped {
 		c.changefeedDB.AddStoppedChangefeed(cf)
 	} else {

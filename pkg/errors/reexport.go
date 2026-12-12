@@ -52,3 +52,7 @@ var (
 	Unwrap           = perrors.Unwrap
 	RedactLogEnabled = &perrors.RedactLogEnabled
 )
+
+func AsType[E error](err error) (E, bool) {
+	return errors.AsType[E](err)
+}

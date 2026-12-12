@@ -1,0 +1,105 @@
+// Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package metering
+
+import (
+	"github.com/pingcap/ticdc/downstreamadapter/sink/columnselector"
+	"github.com/pingcap/ticdc/pkg/common"
+	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
+	"github.com/pingcap/ticdc/pkg/config"
+	"github.com/pingcap/ticdc/pkg/metering"
+)
+
+type measuredColumn struct {
+	offset   int32
+	typeCode byte
+}
+
+// TableColumnCache caches selected columns for the latest TableInfo on a single-table caller.
+type TableColumnCache struct {
+	tableInfo *common.TableInfo
+	cols      []measuredColumn
+}
+
+type Meter struct {
+	selectors *columnselector.ColumnSelectors
+	addBytes  func(uint64)
+}
+
+func NewMeter(
+	sinkType common.SinkType,
+	cfConfig *config.ChangefeedConfig,
+	addBytes func(uint64),
+) (*Meter, error) {
+	if !metering.IsEnabled(config.GetGlobalServerConfig().Metering) {
+		return nil, nil
+	}
+	var (
+		selectors *columnselector.ColumnSelectors
+		err       error
+	)
+	switch sinkType {
+	case common.KafkaSinkType, common.PulsarSinkType, common.CloudStorageSinkType:
+		selectors, err = columnselector.New(cfConfig.SinkConfig, cfConfig.CaseSensitive)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return &Meter{
+		selectors: selectors,
+		addBytes:  addBytes,
+	}, nil
+}
+
+func (m *Meter) AttachDMLPostFlush(events []*commonEvent.DMLEvent, cache *TableColumnCache) {
+	if m == nil {
+		return
+	}
+	for _, event := range events {
+		if event.TableInfo != cache.tableInfo {
+			cache.tableInfo = event.TableInfo
+			cache.cols = m.measuredColumns(event.TableInfo)
+		}
+		if bytes := measureDMLEvent(event, cache.cols); bytes > 0 {
+			event.AddPostFlushFunc(func() { m.addBytes(bytes) })
+		}
+	}
+}
+
+func (m *Meter) measuredColumns(tableInfo *common.TableInfo) []measuredColumn {
+	selector := m.selectors.GetForTableInfo(tableInfo)
+	schemaCols := tableInfo.GetColumns()
+	cols := make([]measuredColumn, 0, len(schemaCols))
+	for idx, col := range schemaCols {
+		if col.IsVirtualGenerated() || !selector.Select(col) {
+			continue
+		}
+		cols = append(cols, measuredColumn{
+			offset:   int32(idx),
+			typeCode: col.GetType(),
+		})
+	}
+	return cols
+}
+
+func measureDMLEvent(event *commonEvent.DMLEvent, cols []measuredColumn) uint64 {
+	start := event.PreviousTotalOffset
+	end := start + len(event.RowTypes)
+	var total uint64
+	for _, col := range cols {
+		total += metering.MeasureColumnV1(event.Rows.Column(int(col.offset)), start, end, col.typeCode)
+	}
+	return total
+}

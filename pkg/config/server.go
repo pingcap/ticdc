@@ -24,6 +24,8 @@ import (
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/log"
+	"github.com/pingcap/metering_sdk/config"
+	"github.com/pingcap/metering_sdk/storage"
 	cerror "github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/security"
 	"github.com/pingcap/ticdc/pkg/util"
@@ -165,6 +167,13 @@ type ServerConfig struct {
 	Encryption *EncryptionConfig    `toml:"encryption" json:"encryption"`
 	Debug      *DebugConfig         `toml:"debug" json:"debug"`
 	ClusterID  string               `toml:"cluster-id" json:"cluster-id"`
+
+	// Metering intentionally reuses github.com/pingcap/metering_sdk/config.MeteringConfig
+	// so the [metering] TOML schema stays aligned with PD (see pd/server/config/config.go).
+	// Treat any metering_sdk upgrade as configuration compatibility-sensitive and audit
+	// MaskedForDisplay whenever new provider credential fields are added.
+	Metering *config.MeteringConfig `toml:"metering" json:"metering,omitempty"`
+
 	// Deprecated: we don't use this field anymore.
 	GcTunerMemoryThreshold uint64  `toml:"gc-tuner-memory-threshold" json:"gc-tuner-memory-threshold"`
 	MemoryLimitPercentage  float64 `toml:"memory-limit-percentage" json:"memory-limit-percentage"`
@@ -206,6 +215,38 @@ func (c *ServerConfig) MaskedForDisplay() *ServerConfig {
 		return nil
 	}
 	masked := *c
+	if c.Metering != nil {
+		m := *c.Metering
+		m.Endpoint = util.MaskSensitiveDataInURIForError(m.Endpoint)
+		if c.Metering.AWS != nil {
+			aws := *c.Metering.AWS
+			aws.AccessKey = maskConfiguredSecret(aws.AccessKey)
+			aws.SecretAccessKey = maskConfiguredSecret(aws.SecretAccessKey)
+			aws.SessionToken = maskConfiguredSecret(aws.SessionToken)
+			m.AWS = &aws
+		}
+		if c.Metering.OSS != nil {
+			oss := *c.Metering.OSS
+			oss.AccessKey = maskConfiguredSecret(oss.AccessKey)
+			oss.SecretAccessKey = maskConfiguredSecret(oss.SecretAccessKey)
+			oss.SessionToken = maskConfiguredSecret(oss.SessionToken)
+			m.OSS = &oss
+		}
+		if c.Metering.COS != nil {
+			cos := *c.Metering.COS
+			cos.AccessKey = maskConfiguredSecret(cos.AccessKey)
+			cos.SecretAccessKey = maskConfiguredSecret(cos.SecretAccessKey)
+			cos.SessionToken = maskConfiguredSecret(cos.SessionToken)
+			m.COS = &cos
+		}
+		if c.Metering.Azure != nil {
+			azure := *c.Metering.Azure
+			azure.AccountKey = maskConfiguredSecret(azure.AccountKey)
+			azure.SASToken = maskConfiguredSecret(azure.SASToken)
+			m.Azure = &azure
+		}
+		masked.Metering = &m
+	}
 	if c.Encryption != nil {
 		encryption := *c.Encryption
 		masked.Encryption = &encryption
@@ -338,7 +379,57 @@ func (c *ServerConfig) ValidateAndAdjust() error {
 	if err = c.Debug.ValidateAndAdjust(); err != nil {
 		return errors.Trace(err)
 	}
-	return nil
+	return validateMeteringConfig(c.Metering)
+}
+
+func validateMeteringConfig(c *config.MeteringConfig) error {
+	if c == nil || c.Type == "" {
+		return nil
+	}
+	switch c.Type {
+	case storage.ProviderTypeS3:
+		if strings.TrimSpace(c.Bucket) == "" {
+			return cerror.ErrInvalidServerOption.GenWithStack("metering bucket must not be empty for %s", c.Type)
+		}
+		return nil
+	case storage.ProviderTypeCOS:
+		if strings.TrimSpace(c.Bucket) == "" {
+			return cerror.ErrInvalidServerOption.GenWithStack("metering bucket must not be empty for %s", c.Type)
+		}
+		if strings.TrimSpace(c.Region) == "" && strings.TrimSpace(c.Endpoint) == "" {
+			return cerror.ErrInvalidServerOption.GenWithStack("metering region or endpoint must not be empty for %s", c.Type)
+		}
+		return nil
+	case storage.ProviderTypeAzure:
+		if strings.TrimSpace(c.Bucket) == "" {
+			return cerror.ErrInvalidServerOption.GenWithStack("metering bucket must not be empty for %s", c.Type)
+		}
+		accountName := ""
+		accountKey := ""
+		if c.Azure != nil {
+			accountName = strings.TrimSpace(c.Azure.AccountName)
+			accountKey = strings.TrimSpace(c.Azure.AccountKey)
+		}
+		if strings.TrimSpace(c.Endpoint) == "" && accountName == "" {
+			return cerror.ErrInvalidServerOption.GenWithStack("metering endpoint or azure.account-name must not be empty for %s", c.Type)
+		}
+		if accountKey != "" && accountName == "" {
+			return cerror.ErrInvalidServerOption.GenWithStack("metering azure.account-name must not be empty when azure.account-key is set")
+		}
+		return nil
+	case storage.ProviderTypeOSS:
+		if strings.TrimSpace(c.Bucket) == "" {
+			return cerror.ErrInvalidServerOption.GenWithStack("metering bucket must not be empty for %s", c.Type)
+		}
+		if strings.TrimSpace(c.Region) == "" {
+			return cerror.ErrInvalidServerOption.GenWithStack("metering region must not be empty for %s", c.Type)
+		}
+		return nil
+	case storage.ProviderTypeLocalFS:
+		return nil
+	default:
+		return cerror.ErrInvalidServerOption.GenWithStack("unsupported metering storage type: %s", c.Type)
+	}
 }
 
 // GetDefaultServerConfig returns the default server config

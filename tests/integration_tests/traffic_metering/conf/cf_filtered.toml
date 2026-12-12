@@ -1,0 +1,4 @@
+[sink]
+column-selectors = [
+    { matcher = ["metering_it.t_wide"], columns = ["*", "!payload"] },
+]

@@ -20,17 +20,24 @@ import (
 	"testing"
 	"time"
 
+	meteringconfig "github.com/pingcap/metering_sdk/config"
 	"github.com/pingcap/ticdc/downstreamadapter/dispatcher"
 	"github.com/pingcap/ticdc/downstreamadapter/dispatchermanager"
 	"github.com/pingcap/ticdc/downstreamadapter/eventcollector"
 	"github.com/pingcap/ticdc/heartbeatpb"
 	"github.com/pingcap/ticdc/pkg/common"
 	appcontext "github.com/pingcap/ticdc/pkg/common/context"
+	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/config"
 	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/messaging"
 	"github.com/pingcap/ticdc/pkg/node"
 	"github.com/pingcap/ticdc/pkg/pdutil"
+	"github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
+	"github.com/pingcap/tidb/pkg/types"
+	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/stretchr/testify/require"
 )
 
@@ -194,7 +201,7 @@ func newTestDispatcherOrchestrator() *DispatcherOrchestrator {
 	orchestrator := &DispatcherOrchestrator{
 		dispatcherManagers:             make(map[common.ChangeFeedID]*dispatchermanager.DispatcherManager),
 		initializingDispatcherManagers: make(map[common.ChangeFeedID]*dispatchermanager.DispatcherManager),
-		closedMaintainerEpochs:         make(map[common.ChangeFeedID]uint64),
+		closedMaintainerEpochs:         make(map[common.ChangeFeedID]closedMaintainerTombstone),
 		shards:                         make([]*orchestratorShard, dispatcherOrchestratorShardCount),
 	}
 	for i := range orchestrator.shards {
@@ -624,6 +631,7 @@ func TestBootstrapResponseRestoresCurrentOperatorsAndStaleRemoves(t *testing.T) 
 		100,
 		node.ID("current-maintainer"),
 		2,
+		1,
 		false,
 		nil,
 	)
@@ -686,6 +694,7 @@ func TestBootstrapResponseUsesSpanSnapshotForStaleRemove(t *testing.T) {
 		100,
 		node.ID("current-maintainer"),
 		2,
+		1,
 		false,
 		nil,
 	)
@@ -745,6 +754,7 @@ func TestHandleBootstrapTriggerMismatchKeepsOldMaintainerOwner(t *testing.T) {
 		100,
 		node.ID("old-maintainer"),
 		2,
+		1,
 		false,
 		nil,
 	)
@@ -754,7 +764,7 @@ func TestHandleBootstrapTriggerMismatchKeepsOldMaintainerOwner(t *testing.T) {
 	orchestrator := &DispatcherOrchestrator{
 		mc:                     mc,
 		dispatcherManagers:     map[common.ChangeFeedID]*dispatchermanager.DispatcherManager{cfID: manager},
-		closedMaintainerEpochs: make(map[common.ChangeFeedID]uint64),
+		closedMaintainerEpochs: make(map[common.ChangeFeedID]closedMaintainerTombstone),
 	}
 
 	err = orchestrator.handleBootstrapRequest(node.ID("new-maintainer"), &heartbeatpb.MaintainerBootstrapRequest{
@@ -799,6 +809,7 @@ func TestHandleBootstrapNilTriggerRejectsExistingTableTrigger(t *testing.T) {
 		100,
 		node.ID("old-maintainer"),
 		2,
+		1,
 		false,
 		nil,
 	)
@@ -808,7 +819,7 @@ func TestHandleBootstrapNilTriggerRejectsExistingTableTrigger(t *testing.T) {
 	orchestrator := &DispatcherOrchestrator{
 		mc:                     mc,
 		dispatcherManagers:     map[common.ChangeFeedID]*dispatchermanager.DispatcherManager{cfID: manager},
-		closedMaintainerEpochs: make(map[common.ChangeFeedID]uint64),
+		closedMaintainerEpochs: make(map[common.ChangeFeedID]closedMaintainerTombstone),
 	}
 
 	err = orchestrator.handleBootstrapRequest(node.ID("new-maintainer"), &heartbeatpb.MaintainerBootstrapRequest{
@@ -864,6 +875,7 @@ func TestHandleCloseRequestAcksStaleMaintainerEpoch(t *testing.T) {
 		100,
 		node.ID("current-maintainer"),
 		2,
+		1,
 		false,
 		nil,
 	)
@@ -873,7 +885,7 @@ func TestHandleCloseRequestAcksStaleMaintainerEpoch(t *testing.T) {
 	orchestrator := &DispatcherOrchestrator{
 		mc:                     mc,
 		dispatcherManagers:     map[common.ChangeFeedID]*dispatchermanager.DispatcherManager{cfID: manager},
-		closedMaintainerEpochs: make(map[common.ChangeFeedID]uint64),
+		closedMaintainerEpochs: make(map[common.ChangeFeedID]closedMaintainerTombstone),
 	}
 	err = orchestrator.handleCloseRequest(node.ID("old-maintainer"), &heartbeatpb.MaintainerCloseRequest{
 		ChangefeedID:    cfID.ToPB(),
@@ -1013,7 +1025,7 @@ func TestHandleBootstrapRequestRejectsStaleEpochAfterManagerClose(t *testing.T) 
 			msg := requireMessage(t, mc.GetMessageChannel(), "close response was not sent")
 			require.False(t, msg.Message[0].(*heartbeatpb.MaintainerCloseResponse).Success)
 			require.Contains(t, orchestrator.closedMaintainerEpochs, cfID)
-			require.Equal(t, tc.oldEpoch, orchestrator.closedMaintainerEpochs[cfID])
+			require.Equal(t, tc.oldEpoch, orchestrator.closedMaintainerEpochs[cfID].maintainerEpoch)
 			require.Eventually(t, func() bool {
 				return manager.TryClose(false)
 			}, time.Second, 10*time.Millisecond)
@@ -1044,6 +1056,7 @@ func TestHandlePostBootstrapWritePathClosedReleasesMaintainerFence(t *testing.T)
 		100,
 		node.ID("current-maintainer"),
 		2,
+		1,
 		false,
 		nil,
 	)
@@ -1053,7 +1066,7 @@ func TestHandlePostBootstrapWritePathClosedReleasesMaintainerFence(t *testing.T)
 	orchestrator := &DispatcherOrchestrator{
 		mc:                     mc,
 		dispatcherManagers:     map[common.ChangeFeedID]*dispatchermanager.DispatcherManager{cfID: manager},
-		closedMaintainerEpochs: make(map[common.ChangeFeedID]uint64),
+		closedMaintainerEpochs: make(map[common.ChangeFeedID]closedMaintainerTombstone),
 	}
 	manager.LocalFence()
 
@@ -1096,6 +1109,7 @@ func TestHandlePostBootstrapMissingTriggerReportsError(t *testing.T) {
 		100,
 		node.ID("current-maintainer"),
 		2,
+		1,
 		false,
 		nil,
 	)
@@ -1105,7 +1119,7 @@ func TestHandlePostBootstrapMissingTriggerReportsError(t *testing.T) {
 	orchestrator := &DispatcherOrchestrator{
 		mc:                     mc,
 		dispatcherManagers:     map[common.ChangeFeedID]*dispatchermanager.DispatcherManager{cfID: manager},
-		closedMaintainerEpochs: make(map[common.ChangeFeedID]uint64),
+		closedMaintainerEpochs: make(map[common.ChangeFeedID]closedMaintainerTombstone),
 	}
 
 	err = orchestrator.handlePostBootstrapRequest(node.ID("current-maintainer"), &heartbeatpb.MaintainerPostBootstrapRequest{
@@ -1232,8 +1246,8 @@ func TestHandleBootstrapRequestRejectsClosedOlderMaintainerEpoch(t *testing.T) {
 	orchestrator := &DispatcherOrchestrator{
 		mc:                 messaging.NewMockMessageCenter(),
 		dispatcherManagers: make(map[common.ChangeFeedID]*dispatchermanager.DispatcherManager),
-		closedMaintainerEpochs: map[common.ChangeFeedID]uint64{
-			cfID: 2,
+		closedMaintainerEpochs: map[common.ChangeFeedID]closedMaintainerTombstone{
+			cfID: {maintainerEpoch: 2},
 		},
 	}
 	err := orchestrator.handleBootstrapRequest(node.ID("old-maintainer"), &heartbeatpb.MaintainerBootstrapRequest{
@@ -1250,7 +1264,7 @@ func TestHandleBootstrapRequestRejectsMalformedConfig(t *testing.T) {
 	orchestrator := &DispatcherOrchestrator{
 		mc:                     messaging.NewMockMessageCenter(),
 		dispatcherManagers:     make(map[common.ChangeFeedID]*dispatchermanager.DispatcherManager),
-		closedMaintainerEpochs: make(map[common.ChangeFeedID]uint64),
+		closedMaintainerEpochs: make(map[common.ChangeFeedID]closedMaintainerTombstone),
 	}
 
 	err := orchestrator.handleBootstrapRequest(node.ID("maintainer"), &heartbeatpb.MaintainerBootstrapRequest{
@@ -1270,7 +1284,7 @@ func TestHandleBootstrapRequestRejectsMismatchedConfigIdentity(t *testing.T) {
 	orchestrator := &DispatcherOrchestrator{
 		mc:                     messaging.NewMockMessageCenter(),
 		dispatcherManagers:     make(map[common.ChangeFeedID]*dispatchermanager.DispatcherManager),
-		closedMaintainerEpochs: make(map[common.ChangeFeedID]uint64),
+		closedMaintainerEpochs: make(map[common.ChangeFeedID]closedMaintainerTombstone),
 	}
 
 	err = orchestrator.handleBootstrapRequest(node.ID("maintainer"), &heartbeatpb.MaintainerBootstrapRequest{
@@ -1288,7 +1302,7 @@ func TestHandleCloseRequestDoesNotRecordEpochZeroTombstoneForCompatClose(t *test
 	orchestrator := &DispatcherOrchestrator{
 		mc:                     messaging.NewMockMessageCenter(),
 		dispatcherManagers:     make(map[common.ChangeFeedID]*dispatchermanager.DispatcherManager),
-		closedMaintainerEpochs: make(map[common.ChangeFeedID]uint64),
+		closedMaintainerEpochs: make(map[common.ChangeFeedID]closedMaintainerTombstone),
 	}
 
 	err := orchestrator.handleCloseRequest(node.ID("compat-maintainer"), &heartbeatpb.MaintainerCloseRequest{
@@ -1309,7 +1323,7 @@ func TestHandleCloseRequestRecordsEpochZeroTombstoneForRemovedChangefeed(t *test
 	orchestrator := &DispatcherOrchestrator{
 		mc:                     messaging.NewMockMessageCenter(),
 		dispatcherManagers:     make(map[common.ChangeFeedID]*dispatchermanager.DispatcherManager),
-		closedMaintainerEpochs: make(map[common.ChangeFeedID]uint64),
+		closedMaintainerEpochs: make(map[common.ChangeFeedID]closedMaintainerTombstone),
 	}
 
 	err = orchestrator.handleCloseRequest(node.ID("compat-maintainer"), &heartbeatpb.MaintainerCloseRequest{
@@ -1320,7 +1334,7 @@ func TestHandleCloseRequestRecordsEpochZeroTombstoneForRemovedChangefeed(t *test
 	require.NoError(t, err)
 	closedEpoch, ok := orchestrator.closedMaintainerEpochs[cfID]
 	require.True(t, ok)
-	require.Zero(t, closedEpoch)
+	require.Zero(t, closedEpoch.maintainerEpoch)
 
 	err = orchestrator.handleBootstrapRequest(node.ID("compat-maintainer"), &heartbeatpb.MaintainerBootstrapRequest{
 		ChangefeedID:    cfID.ToPB(),
@@ -1329,6 +1343,169 @@ func TestHandleCloseRequestRecordsEpochZeroTombstoneForRemovedChangefeed(t *test
 	})
 	require.NoError(t, err)
 	require.Empty(t, orchestrator.dispatcherManagers)
+}
+
+func TestDispatcherOrchestratorMeteringLifecycle(t *testing.T) {
+	original := config.GetGlobalServerConfig()
+	t.Cleanup(func() { config.StoreGlobalServerConfig(original) })
+	cfg := config.GetDefaultServerConfig()
+	cfg.Metering = &meteringconfig.MeteringConfig{Type: "s3"}
+	config.StoreGlobalServerConfig(cfg)
+
+	mc := messaging.NewMockMessageCenter()
+	setupBootstrapTestServices(t, mc, true)
+
+	cf1 := common.NewChangeFeedIDWithName("cf-1", "default")
+	configBytes1, err := json.Marshal(newBootstrapResponseTestChangefeedConfig(cf1))
+	require.NoError(t, err)
+
+	waitBootstrapResponse := func(message string) *heartbeatpb.MaintainerBootstrapResponse {
+		t.Helper()
+		deadline := time.After(time.Second)
+		ch := mc.GetMessageChannel()
+		for {
+			select {
+			case msg := <-ch:
+				if len(msg.Message) == 0 {
+					continue
+				}
+				if resp, ok := msg.Message[0].(*heartbeatpb.MaintainerBootstrapResponse); ok {
+					return resp
+				}
+			case <-deadline:
+				require.FailNow(t, message)
+			}
+		}
+	}
+
+	orch1 := newTestDispatcherOrchestrator()
+	orch1.mc = mc
+	require.NoError(t, orch1.handleBootstrapRequest(node.ID("maintainer-1"), &heartbeatpb.MaintainerBootstrapRequest{
+		ChangefeedID:                  cf1.ToPB(),
+		Config:                        configBytes1,
+		TableTriggerEventDispatcherId: common.NewDispatcherID().ToPB(),
+		StartTs:                       100,
+		MaintainerEpoch:               1,
+	}))
+	bootResp1 := waitBootstrapResponse("bootstrap response was not sent")
+	require.Equal(t, uint64(1), bootResp1.DmEpoch)
+	require.Zero(t, bootResp1.MeteringBytes)
+	manager1 := orch1.dispatcherManagers[cf1]
+	require.NotNil(t, manager1)
+	cleanupDispatcherManager(t, manager1)
+
+	tableInfo := common.WrapTableInfo("test", &model.TableInfo{
+		ID:   100,
+		Name: ast.NewCIStr("t"),
+		Columns: []*model.ColumnInfo{{
+			ID:        1,
+			Name:      ast.NewCIStr("id"),
+			FieldType: *types.NewFieldType(mysql.TypeLong),
+			State:     model.StatePublic,
+		}},
+		State: model.StatePublic,
+	})
+	chk := chunk.NewChunkWithCapacity(tableInfo.GetFieldSlice(), 1)
+	chk.AppendInt64(0, 1)
+	tableTrigger := manager1.GetTableTriggerEventDispatcher()
+	require.NotNil(t, tableTrigger)
+	ok := tableTrigger.AddDMLEventsToSink([]*commonEvent.DMLEvent{{
+		DispatcherID: tableTrigger.GetId(),
+		TableInfo:    tableInfo,
+		Rows:         chk,
+		RowTypes:     []common.RowType{common.RowTypeInsert},
+		Length:       1,
+		CommitTs:     101,
+	}}, func() {})
+	require.True(t, ok)
+	require.Eventually(t, func() bool {
+		return manager1.GetMeteringBytes() == 4
+	}, time.Second, 10*time.Millisecond)
+
+	drainMessages := func() {
+		ch := mc.GetMessageChannel()
+		for {
+			select {
+			case <-ch:
+			default:
+				return
+			}
+		}
+	}
+	var closeResp *heartbeatpb.MaintainerCloseResponse
+	require.Eventually(t, func() bool {
+		if err := orch1.handleCloseRequest(node.ID("maintainer-1"), &heartbeatpb.MaintainerCloseRequest{
+			ChangefeedID:    cf1.ToPB(),
+			MaintainerEpoch: 1,
+		}); err != nil {
+			return false
+		}
+		for {
+			select {
+			case msg := <-mc.GetMessageChannel():
+				resp, ok := msg.Message[0].(*heartbeatpb.MaintainerCloseResponse)
+				if ok && resp.Success {
+					closeResp = resp
+					return true
+				}
+			case <-time.After(100 * time.Millisecond):
+				return false
+			}
+		}
+	}, time.Second, 10*time.Millisecond)
+	require.Equal(t, uint64(1), closeResp.DmEpoch)
+	require.Equal(t, uint64(4), closeResp.MeteringBytes)
+	require.NotContains(t, orch1.dispatcherManagers, cf1)
+	drainMessages()
+
+	require.NoError(t, orch1.handleCloseRequest(node.ID("maintainer-1"), &heartbeatpb.MaintainerCloseRequest{
+		ChangefeedID:    cf1.ToPB(),
+		MaintainerEpoch: 1,
+	}))
+	retryResp := requireMessage(t, mc.GetMessageChannel(), "retried close response was not sent").Message[0].(*heartbeatpb.MaintainerCloseResponse)
+	require.True(t, retryResp.Success)
+	require.Equal(t, uint64(1), retryResp.DmEpoch)
+	require.Equal(t, uint64(4), retryResp.MeteringBytes)
+
+	require.NoError(t, orch1.handleCloseRequest(node.ID("maintainer-2"), &heartbeatpb.MaintainerCloseRequest{
+		ChangefeedID:    cf1.ToPB(),
+		MaintainerEpoch: 2,
+	}))
+	newerResp := requireMessage(t, mc.GetMessageChannel(), "newer close response was not sent").Message[0].(*heartbeatpb.MaintainerCloseResponse)
+	require.True(t, newerResp.Success)
+	require.Zero(t, newerResp.DmEpoch)
+	require.Zero(t, newerResp.MeteringBytes)
+
+	require.NoError(t, orch1.handleBootstrapRequest(node.ID("maintainer-2"), &heartbeatpb.MaintainerBootstrapRequest{
+		ChangefeedID:    cf1.ToPB(),
+		Config:          configBytes1,
+		StartTs:         100,
+		MaintainerEpoch: 3,
+	}))
+	bootResp2 := waitBootstrapResponse("recreate bootstrap response was not sent")
+	require.Equal(t, uint64(2), bootResp2.DmEpoch)
+	require.Zero(t, bootResp2.MeteringBytes)
+	manager2 := orch1.dispatcherManagers[cf1]
+	require.NotNil(t, manager2)
+	cleanupDispatcherManager(t, manager2)
+	drainMessages()
+
+	cf2 := common.NewChangeFeedIDWithName("cf-2", "default")
+	configBytes2, err := json.Marshal(newBootstrapResponseTestChangefeedConfig(cf2))
+	require.NoError(t, err)
+	orch2 := newTestDispatcherOrchestrator()
+	orch2.mc = mc
+	require.NoError(t, orch2.handleBootstrapRequest(node.ID("maintainer-3"), &heartbeatpb.MaintainerBootstrapRequest{
+		ChangefeedID:    cf2.ToPB(),
+		Config:          configBytes2,
+		StartTs:         100,
+		MaintainerEpoch: 1,
+	}))
+	bootResp3 := waitBootstrapResponse("independent orchestrator bootstrap response was not sent")
+	require.Equal(t, uint64(1), bootResp3.DmEpoch)
+	manager3 := orch2.dispatcherManagers[cf2]
+	require.NotNil(t, manager3)
+	cleanupDispatcherManager(t, manager3)
 }
 
 func newBootstrapResponseTestChangefeedConfig(cfID common.ChangeFeedID) *config.ChangefeedConfig {

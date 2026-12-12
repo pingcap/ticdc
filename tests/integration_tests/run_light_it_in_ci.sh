@@ -46,7 +46,7 @@ mysql_groups=(
 	# G06
 	'http_api http_api_compatibility http_api_tls_old_arch fail_over_ddl_G synced_status same_upstream_downstream'
 	# G07
-	'fail_over_ddl_H changefeed_update_config synced_status_with_redo redo_apply_table_route'
+	'fail_over_ddl_H changefeed_update_config synced_status_with_redo redo_apply_table_route traffic_metering'
 	# G08
 	'capture_session_done_during_task changefeed_dup_error_restart mysql_sink_retry fail_over_ddl_I table_route'
 	# G09
@@ -77,7 +77,7 @@ kafka_groups=(
 	# G02
 	'new_ci_collation savepoint fail_over_ddl_C'
 	# G03
-	'kv_client_stream_reconnect  fail_over_ddl_D'
+	'kv_client_stream_reconnect  fail_over_ddl_D traffic_metering'
 	# G04
 	'ci_collation_compatibility resourcecontrol fail_over_ddl_E'
 	# G05
@@ -115,7 +115,7 @@ pulsar_groups=(
 	# G02
 	'new_ci_collation savepoint fail_over_ddl_C'
 	# G03
-	'kv_client_stream_reconnect  fail_over_ddl_D'
+	'kv_client_stream_reconnect  fail_over_ddl_D traffic_metering'
 	# G04
 	'ci_collation_compatibility resourcecontrol fail_over_ddl_E'
 	# G05
@@ -159,7 +159,7 @@ storage_groups=(
 	# G05
 	'vector simple partition_table fail_over_ddl_F conflict_key_generated_column wide_table'
 	# G06
-	'lossy_ddl fail_over_ddl_G'
+	'lossy_ddl fail_over_ddl_G traffic_metering'
 	# G07
 	'storage_cleanup fail_over_ddl_H changefeed_update_config'
 	# G08

@@ -18,10 +18,12 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/pingcap/ticdc/downstreamadapter/metering"
 	"github.com/pingcap/ticdc/downstreamadapter/syncpoint"
 	"github.com/pingcap/ticdc/eventpb"
 	"github.com/pingcap/ticdc/heartbeatpb"
 	"github.com/pingcap/ticdc/pkg/common"
+	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/config"
 	"github.com/pingcap/ticdc/pkg/routing"
 	"github.com/prometheus/client_golang/prometheus"
@@ -81,6 +83,16 @@ type SharedInfo struct {
 	// metricHandleDDLHis records each DDL handling time duration,
 	// which includes the time of executing the DDL and waiting for the DDL to be resolved.
 	metricHandleDDLHis prometheus.Observer
+
+	trafficMetering *metering.Meter
+}
+
+func (s *SharedInfo) SetTrafficMetering(meter *metering.Meter) {
+	s.trafficMetering = meter
+}
+
+func (s *SharedInfo) AttachTrafficMetering(events []*commonEvent.DMLEvent, cache *metering.TableColumnCache) {
+	s.trafficMetering.AttachDMLPostFlush(events, cache)
 }
 
 // NewSharedInfo creates a new SharedInfo with the given parameters

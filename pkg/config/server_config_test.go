@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/BurntSushi/toml"
+	"github.com/pingcap/metering_sdk/config"
 	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/stretchr/testify/require"
 )
@@ -36,6 +37,90 @@ func TestServerConfigMarshal(t *testing.T) {
 	err = conf2.Unmarshal([]byte(b))
 	require.NoError(t, err)
 	require.Equal(t, conf, conf2)
+}
+
+func TestServerMeteringConfig(t *testing.T) {
+	t.Parallel()
+	cfg := GetDefaultServerConfig()
+	require.Nil(t, cfg.Metering)
+	md, err := toml.Decode(`
+[metering]
+type = "s3"
+region = "us-west-2"
+bucket = "metering-bucket"
+shared-pool-id = "pool1"
+[metering.aws]
+access-key = "test-access"
+secret-access-key = "test-secret"
+session-token = "test-token"
+`, cfg)
+	require.NoError(t, err)
+	require.Empty(t, md.Undecoded())
+	require.NoError(t, cfg.ValidateAndAdjust())
+	clone := cfg.Clone()
+	require.Equal(t, cfg, clone)
+	clone.Metering.AWS.SecretAccessKey = "changed"
+	require.Equal(t, "test-secret", cfg.Metering.AWS.SecretAccessKey)
+	cfg.Metering.Endpoint = "https://user:endpoint-secret@s3.us-west-2.amazonaws.com?token=url-secret&region=west"
+	cfg.Metering.Azure = &config.MeteringAzureConfig{
+		AccountName: "azure-acct",
+		AccountKey:  "azure-key-secret",
+		SASToken:    "azure-sas-secret",
+	}
+	logged := cfg.String()
+	for _, secret := range []string{
+		"test-access", "test-secret", "test-token",
+		"endpoint-secret", "url-secret", "azure-key-secret", "azure-sas-secret",
+	} {
+		require.NotContains(t, logged, secret)
+	}
+	for _, visible := range []string{
+		`"type":"s3"`, `"region":"us-west-2"`, `"bucket":"metering-bucket"`, `"shared-pool-id":"pool1"`,
+		`"access-key":"xxxxx"`, `"secret-access-key":"xxxxx"`, `"session-token":"xxxxx"`,
+		`"account-name":"azure-acct"`, `"account-key":"xxxxx"`, `"sas-token":"xxxxx"`,
+		`token=xxxxx`, `region=west`,
+	} {
+		require.Contains(t, logged, visible)
+	}
+	require.Equal(t, "test-secret", cfg.Metering.AWS.SecretAccessKey)
+
+	for _, tc := range []struct {
+		m       *config.MeteringConfig
+		wantErr string
+	}{
+		{m: &config.MeteringConfig{Bucket: "unused"}},
+		{m: config.NewMeteringConfig().WithLocalFS(t.TempDir())},
+		{m: config.NewMeteringConfig().WithOSS("cn-hangzhou", "bkt")},
+		{m: config.NewMeteringConfig().WithCOS("ap-guangzhou", "bkt")},
+		{m: &config.MeteringConfig{Type: "cos", Bucket: "bkt", Endpoint: "https://cos.example.com"}},
+		{m: config.NewMeteringConfig().WithAzure("acct", "bkt")},
+		{m: &config.MeteringConfig{Type: "azure", Bucket: "bkt", Endpoint: "https://acct.blob.core.windows.net"}},
+		{m: &config.MeteringConfig{Type: "unknown"}, wantErr: "unsupported metering storage type"},
+		{m: &config.MeteringConfig{Type: "gcs", Bucket: "bkt"}, wantErr: "unsupported metering storage type"},
+		{m: &config.MeteringConfig{Type: "s3"}, wantErr: "metering bucket must not be empty"},
+		{m: &config.MeteringConfig{Type: "cos"}, wantErr: "metering bucket must not be empty"},
+		{m: &config.MeteringConfig{Type: "cos", Bucket: "bkt"}, wantErr: "metering region or endpoint must not be empty"},
+		{m: &config.MeteringConfig{Type: "azure"}, wantErr: "metering bucket must not be empty"},
+		{m: &config.MeteringConfig{Type: "azure", Bucket: "bkt"}, wantErr: "metering endpoint or azure.account-name must not be empty"},
+		{m: &config.MeteringConfig{
+			Type:     "azure",
+			Bucket:   "bkt",
+			Endpoint: "https://acct.blob.core.windows.net",
+			Azure:    &config.MeteringAzureConfig{AccountKey: "key"},
+		}, wantErr: "metering azure.account-name must not be empty"},
+		{m: &config.MeteringConfig{Type: "oss", Region: "cn-hangzhou"}, wantErr: "metering bucket must not be empty"},
+		{m: &config.MeteringConfig{Type: "oss", Bucket: "bkt"}, wantErr: "metering region must not be empty"},
+	} {
+		c := GetDefaultServerConfig()
+		c.Metering = tc.m
+		err := c.ValidateAndAdjust()
+		if tc.wantErr != "" {
+			require.ErrorIs(t, err, errors.ErrInvalidServerOption)
+			require.ErrorContains(t, err, tc.wantErr)
+			continue
+		}
+		require.NoError(t, err)
+	}
 }
 
 func TestServerConfigStringMasksKMSCredentials(t *testing.T) {

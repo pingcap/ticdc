@@ -1,0 +1,17 @@
+cluster-id = "cdc-it-cluster"
+
+[debug]
+enable-kafka-franz-go = true
+
+[metering]
+type = "s3"
+region = "us-east-1"
+bucket = "meteringbucket"
+prefix = "it-prefix"
+endpoint = "http://127.0.0.1:9000"
+shared-pool-id = "pool-it-1"
+
+[metering.aws]
+s3-force-path-style = true
+access-key = "cdcs3accesskey"
+secret-access-key = "cdcs3secretkey"
