@@ -826,10 +826,15 @@ func (m *DispatcherOrchestrator) removeInitializingDispatcherManager(
 	}
 }
 
-// recordClosedMaintainerTombstoneLocked remembers closed maintainer generations
-// (and, when dmEpoch != 0, the manager's final metering snapshot) so later
-// bootstrap requests from older owners cannot recreate a closed manager and
-// retried close requests return the final metering total.
+// recordClosedMaintainerTombstoneLocked records the highest closed maintainer
+// epoch and, once a manager finishes closing, its final metering snapshot.
+//
+// Callers fall into two cases:
+//   - Pre-close or retried close requests without a closed manager pass
+//     dmEpoch == 0; they advance maintainerEpoch without overwriting an
+//     existing snapshot for the same epoch.
+//   - Completed closes pass the closed manager's monotonic dmEpoch (>= 1) and
+//     final meteringBytes so retried close responses still report the total.
 func (m *DispatcherOrchestrator) recordClosedMaintainerTombstoneLocked(
 	cfID common.ChangeFeedID,
 	maintainerEpoch uint64,
@@ -842,16 +847,18 @@ func (m *DispatcherOrchestrator) recordClosedMaintainerTombstoneLocked(
 		// for removal so mixed-version resume can still bootstrap in compat mode.
 		return
 	}
-	closedEntry, ok := m.closedMaintainerEpochs[cfID]
-	if ok && (closedEntry.maintainerEpoch > maintainerEpoch ||
-		(closedEntry.maintainerEpoch == maintainerEpoch && dmEpoch == 0)) {
+	entry, ok := m.closedMaintainerEpochs[cfID]
+	if ok && entry.maintainerEpoch > maintainerEpoch {
 		return
 	}
-	m.closedMaintainerEpochs[cfID] = closedMaintainerTombstone{
-		maintainerEpoch: maintainerEpoch,
-		dmEpoch:         dmEpoch,
-		meteringBytes:   meteringBytes,
+	if !ok || maintainerEpoch > entry.maintainerEpoch {
+		entry = closedMaintainerTombstone{maintainerEpoch: maintainerEpoch}
 	}
+	if dmEpoch > entry.dmEpoch {
+		entry.dmEpoch = dmEpoch
+		entry.meteringBytes = meteringBytes
+	}
+	m.closedMaintainerEpochs[cfID] = entry
 }
 
 func createBootstrapResponse(
