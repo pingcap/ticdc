@@ -379,10 +379,7 @@ func (c *ServerConfig) ValidateAndAdjust() error {
 	if err = c.Debug.ValidateAndAdjust(); err != nil {
 		return errors.Trace(err)
 	}
-	if err = validateMeteringConfig(c.Metering); err != nil {
-		return err
-	}
-	return nil
+	return validateMeteringConfig(c.Metering)
 }
 
 func validateMeteringConfig(c *config.MeteringConfig) error {
