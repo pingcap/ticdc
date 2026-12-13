@@ -34,6 +34,7 @@ import (
 type SharedInfo struct {
 	// Basic configuration
 	changefeedID         common.ChangeFeedID
+	targetTs             uint64
 	lowLatencyMode       bool
 	timezone             string
 	bdrMode              bool
@@ -88,6 +89,7 @@ type SharedInfo struct {
 // NewSharedInfo creates a new SharedInfo with the given parameters
 func NewSharedInfo(
 	changefeedID common.ChangeFeedID,
+	targetTs uint64,
 	lowLatencyMode bool,
 	timezone string,
 	bdrMode bool,
@@ -107,6 +109,7 @@ func NewSharedInfo(
 ) *SharedInfo {
 	sharedInfo := &SharedInfo{
 		changefeedID:             changefeedID,
+		targetTs:                 targetTs,
 		lowLatencyMode:           lowLatencyMode,
 		timezone:                 timezone,
 		bdrMode:                  bdrMode,
@@ -216,6 +219,10 @@ func (d *BasicDispatcher) GetIntegrityConfig() *eventpb.IntegrityConfig {
 
 func (d *BasicDispatcher) GetStartTs() uint64 {
 	return atomic.LoadUint64(&d.startTs)
+}
+
+func (d *BasicDispatcher) GetTargetTs() uint64 {
+	return d.sharedInfo.targetTs
 }
 
 func (d *BasicDispatcher) SetSkipSyncpointAtStartTs(skipSyncpointAtStartTs bool) {
