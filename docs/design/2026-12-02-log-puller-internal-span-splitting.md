@@ -1,40 +1,37 @@
 # Log Puller Internal Span Splitting
 
-This document describes the implemented server-level mechanism for pulling one
-large subscription through several internal key ranges. The caller keeps one
-subscription ID, one event consumer, and one resolved timestamp for its original
-range. The puller gives each internal range its own Region tracking and event
-processing path, then combines their consumed progress.
+A single dispatcher can own a table range spanning millions of TiKV Regions.
+The Log Puller can divide that range into **child spans** that process events
+independently. The caller still owns one **logical subscription** with one ID,
+one event consumer, and one resolved timestamp for the entire range.
 
-## 1. Motivation and scope
+## 1. Why split inside the puller?
 
-A table that cannot be split at the dispatcher level can still cover a very
-large number of TiKV Regions. The motivating workload has approximately
-1.5 million Regions and 200 MB/s of traffic, with persistent puller resolved-ts
-lag. These figures describe the workload that motivated the change; they are
-not a benchmark result for this implementation.
+The motivating workload had about 1.5 million Regions and 200 MB/s of traffic
+on a table that could not be split across dispatchers. Its resolved timestamp
+persistently lagged behind the upstream.
 
-Previously, one subscribed span held the Region range lock and event buffer
-for the entire range and used one dynamic-stream path. An asynchronous consumer
-completion could hold up that path, and span-wide progress calculations covered
-all its Regions. Internal splitting reduces the number of Regions in each such
-span and allows other paths to continue while one awaits consumer completion.
+With one event processing path, an asynchronous write to EventStore can block
+the next batch from any Region in the subscription. Computing progress for the
+span also requires tracking the minimum across all its Regions. Giving each
+child its own event path, buffer, and Region range lock lets other children
+continue while one waits for a write. Each child computes progress over a
+smaller range.
 
-The change is owned by `logservice/logpuller`. Maintainer dispatcher placement,
-EventStore subscription identity and storage, TiKV data-scan behavior, scan
-admission, and downstream transaction handling retain their existing mechanisms.
-All children share the client's memory quota and request scheduling resources.
+Splitting inside the puller leaves dispatcher placement unchanged. The puller
+preserves three invariants for the caller.
 
-Splitting does not reduce the total number of Regions or the incoming data rate.
-The original subscription's resolved timestamp still depends on its slowest
-child. The implementation does not promise a throughput increase proportional
-to the number of children.
+- Every key in the original range belongs to **exactly one child**, even as
+  TiKV splits and merges Regions.
+- The parent reports the **minimum consumed progress** across all children.
+- The caller can cancel the entire subscription by its **original ID** at any
+  point, including while the puller is choosing boundaries.
 
-## 2. Configuration
+## 2. Split policy
 
-The public server configuration is defined by
-[`PullerSplitConfig`](../../pkg/config/puller.go) and illustrated in
-[`server.toml`](../../server.toml):
+The policy applies to each `Subscribe` call, which may cover only part of a
+table. The subscription client reads the [server settings](../../server.toml)
+at construction. All changefeeds using that client share the following defaults.
 
 ```toml
 [puller.span-split]
@@ -43,357 +40,179 @@ region-threshold = 500000
 region-count-per-span = 100000
 ```
 
-| Setting | Meaning |
-| --- | --- |
-| `enabled` | Enables Region discovery for the initial split decision. Disabled by default. |
-| `region-threshold` | Split only when the original subscription covers strictly more Regions than this value. |
-| `region-count-per-span` | Target Region count for each internal span when its boundaries are selected. |
+When disabled, the puller uses the original span and skips the planning pass.
+When enabled, it splits only if the observed Region count **exceeds**
+`region-threshold`. The separate `region-count-per-span` target lets the server
+keep smaller subscriptions intact while dividing large ones into much smaller
+ranges. Both counts must be positive, and the target must be at most the
+threshold, even when splitting is disabled.
 
-Both counts must be positive, and `region-count-per-span` must not exceed
-`region-threshold`. Validation applies even when the feature is disabled.
+With splitting enabled and the default counts, a subscription covering exactly
+500,000 Regions keeps one span. A subscription covering 1.5 million Regions
+gets 15 children. A subscription recreated on another server uses that server's
+policy.
 
-The subscription client copies these settings at construction. They apply to
-new subscriptions for all changefeeds using that client. They are outside
-`[debug.puller]` and are not changefeed settings. Servers should use consistent
-settings so a change in subscription placement does not change the policy.
-There is no runtime rebalance or reconfiguration of an existing subscription.
+## 3. Planning and activation
 
-This is a server resource policy: the caller's range and output contract remain
-the same while local Region tracking granularity changes. The public switch,
-split threshold, and separate per-span target allow controlled rollout.
+The puller records the caller's ID before queuing asynchronous initialization.
+A bounded queue and a limit on concurrent initializations apply backpressure
+when many subscriptions start together.
 
-With splitting enabled and the defaults above, exactly 500,000 Regions retain
-one span; 1,500,000 Regions produce 15 internal spans. The original range can
-already be a portion of a table: the policy applies to each Subscribe call.
+### Choosing boundaries
 
-## 3. Subscription model and identity
+The planner walks Region metadata in key order, loading one batch at a time.
+It retries load failures and gaps from the first uncovered key. For a target
+of K Regions per span, it records a boundary after every K Regions. The first
+and last spans use the original subscription's start and end keys, even if
+those keys fall inside Regions.
 
-| Object | Responsibility |
-| --- | --- |
-| `logicalSubscription` | Represents one Subscribe call, plans its ranges, and holds the activation state shared by the client's activation and cancellation paths. |
-| `subscribedSpan` | Holds a key range's Region range lock, event buffer, start timestamp, and callbacks. Registered instances receive Region events. |
-| `spanSplitPlan` | Counts Regions and retains candidate child boundaries for one original range. |
-| `splitSubscription` | Groups the children, forwards their events to the original consumer, aggregates consumed progress, and coordinates their removal. |
+For example, suppose the subscription covers `[a,z)`, the threshold is four
+Regions, and the target is three. The planner observes seven Regions.
 
-`logicalSubscriptions` maps the caller's ID to one stable
-`logicalSubscription`. The entry remains the same while the subscription is
-queued, planning, active, or stopping. There is no separate pending-subscription
-map or map-to-map transition during activation.
+| Child | Regions in key order | Child range |
+| --- | --- | --- |
+| A | `[a,d)`, `[d,h)`, `[h,m)` | `[a,m)` |
+| B | `[m,p)`, `[p,r)`, `[r,t)` | `[m,t)` |
+| C | `[t,z)` | `[t,z)` |
 
-The existing `spanRegistry` contains the spans actually receiving Region events.
-An unsplit subscription registers its original span. A split subscription
-registers only its children; the original `subscribedSpan` retains the caller's
-range, callbacks, and cancellation flag.
+The planner can choose these boundaries in one pass without retaining the
+full Region list. The trade-off is a potentially small last child, such as C.
+If the count stays at or below the threshold, the planner discards all
+candidate boundaries.
 
-For example, a caller ID of 100 can identify a logical subscription whose
-internal spans use IDs 101 through 115. The caller continues to cancel ID 100.
-Every child receives a fresh ID, including the first child.
+### Registering the complete range
 
-Callers and children obtain IDs through `AllocSubscriptionID`, which uses one
-package-level `atomic.Uint64`. EventStore and the DDL fetcher already use this
-allocator. Allocation is shared across client instances in the same process;
-concurrent caller and child allocations can interleave without collisions.
-IDs need not be consecutive within a group. This guarantee requires callers to
-use the allocator rather than inventing IDs passed directly to Subscribe.
+Planning reads metadata only. Once the plan is complete, the puller registers
+the selected spans before scheduling the first Region request. This ensures
+that a fast child cannot advance the parent while another child is still
+missing from the progress calculation.
 
-## 4. Initialization and Region scheduling
+An unsplit subscription receives events under the caller's ID. For a split
+subscription, only the children receive Region events. Each gets a fresh ID
+from the same process-wide allocator as the caller and inherits the original
+`startTs`, BDR filtering, scan priority policy, and resolved timestamp interval.
+The parent retains the caller's ID, range, and callbacks.
+
+Only the key boundaries pass from planning to scheduling. The scheduler
+discovers the current Regions for each selected range, so the planner can
+work without a consistent snapshot of TiKV topology. The boundaries stay
+fixed for the subscription's lifetime, even if Region counts change before
+the first request or during recovery.
+
+## 4. Coverage through Region splits and merges
+
+Each TiKV request covers the intersection of the current Region and the owning
+child span. TiKV filters events using the request's `StartKey` and `EndKey`.
+The puller routes events by the pair `(subscriptionID, regionID)`.
+
+Suppose TiKV merges `[h,m)` and `[m,p)` from the example into Region R.
+The two children now request different parts of the same Region.
+
+| Child | Request ID | Region | Requested range |
+| --- | --- | --- | --- |
+| A | A's subscription ID | R | `[h,m)` |
+| B | B's subscription ID | R | `[m,p)` |
+
+The half-open ranges assign key `m` only to B. The same intersection rule
+applies when a Region splits or a retry discovers a different layout. The
+puller can recover each child independently without moving boundaries or
+deduplicating events across children.
+
+During recovery, the child's range lock retains progress for uncovered keys.
+If only one replacement Region has caught up, the remaining range still
+constrains the child's resolved timestamp and therefore the parent's.
+
+## 5. Event delivery and resolved timestamps
 
 ```mermaid
-flowchart TD
-    A[Subscribe: register logical subscription] --> B[subscriptionCh]
-    B --> C[logicalSubscription.planSpans]
-    C --> D{Splitting enabled?}
-    D -->|No| E[Select original span]
-    D -->|Yes| F[Count Regions and record candidate boundaries]
-    F --> G{Region count exceeds threshold?}
-    G -->|No| E
-    G -->|Yes| H[Select internal spans]
-    E --> I[subscriptionClient: activate all selected spans]
-    H --> I
-    I --> J[Ordinary range tasks in rangeTaskCh]
-    J --> K[Existing Region discovery and request scheduling]
+flowchart LR
+    A["A [a,m)"] -->|batches| D[Shared event consumer]
+    B["B [m,t)"] -->|batches| D
+    C["C [t,z)"] -->|batches| D
+    A -->|consumed progress| M[Minimum across all children]
+    B -->|consumed progress| M
+    C -->|consumed progress| M
+    M --> P[Parent resolved timestamp]
 ```
 
-Subscribe stores the logical subscription before enqueueing it. Initialization
-is asynchronous for both enabled and disabled configurations. `subscriptionCh`
-has capacity 1024, and `handleSubscriptions` limits concurrent initialization to
-1024 tasks. A full queue applies backpressure to Subscribe.
+### Independent completion
 
-Once initialization has selected the spans, `subscriptionClient.activateSubscription`
-registers all their event paths and Region tracking before any initial Region
-task is submitted. Each child inherits the original startTs, BDR filtering,
-base scan priority, resolved-ts advance interval, and priority-policy lag threshold.
+The puller serializes calls to the original event consumer. Once a call
+returns, another child can submit a batch even if the first batch is still
+being processed. A slow synchronous call can still delay all children.
 
-`logicalSubscription.planSpans` receives the Region cache and split configuration,
-and returns key ranges and the observed Region count. Planning only reads
-metadata; it does not create child subscriptions, register event paths, or submit
-tasks. `handleSubscriptions` passes the ranges to `activateSubscription`, then
-converts each activated span to an ordinary `rangeTask` and submits it to the
-client queue. Activation checks the stopped flag under the same mutex used by
-Unsubscribe, so cancellation between planning and activation registers nothing.
-The logical subscription has no dependency on `subscriptionClient` or an
-initialization interface. Resource registration, cancellation, queue backpressure,
-and task construction belong to the client. `handleRangeTasks` only
-discovers Regions and schedules requests for these concrete ranges. It has no
-logical-subscription field or split-planning branch.
-Its existing concurrency limit is independent of the initialization limit.
+- If the consumer returns `false`, the child can report the batch's progress
+  immediately.
+- If the consumer returns `true`, the child waits for the completion callback
+  before reporting that progress and processing the next batch.
 
-### Region enumeration and boundary selection
+Batches from different children may interleave. For example, a transaction
+that writes keys in A and B can reach the consumer in separate batches.
+EventStore stores both under the original subscription ID in the same Pebble
+DB. The parent resolved timestamp tells the caller how far the entire range
+has progressed.
 
-Region enumeration lives in `region_discovery.go` as package functions with an
-explicit Region cache dependency. `forEachRegion` takes a subscribed span and
-visits its full range, obtaining the range, subscription ID, and stopped flag
-from that object. Scheduling and retry
-tasks use `forEachRegionInRange` with explicit bounds, which may cover only part
-of the owning span. Both use `RegionCache.BatchLoadRegionsWithKeyRange` with a
-batch limit of 1024. The traversal visits a contiguous cover in key order,
-retries gaps and load errors, and observes context cancellation and the
-subscription's stopped flag.
-Planning uses the visitor to count Regions; scheduling uses it to create
-Region requests.
+### Computing safe progress
 
-`spanSplitPlan.originalSpan` is the original range, including its table and
-keyspace IDs. `startKey` is the beginning of the next candidate child. Each
-`region-count-per-span` Regions, the plan copies the boundary keys into a new
-`TableSpan`. Boundaries are clipped to the original end key. After discovery,
-`finish` returns either the original range or the candidates plus any tail.
+A child may observe a resolved timestamp from TiKV before the consumer has
+finished writing the corresponding events. Its diagnostic resolved timestamp
+can therefore run ahead of its **consumed progress**, the timestamp it reports
+after the consumer finishes. Only the latter is safe to publish.
 
-The current algorithm fills spans to the target count and leaves a potentially
-smaller final span. For 1,500,001 Regions with a target of 100,000, it produces
-15 spans of 100,000 Regions and a tail of one Region, based on the observed
-layout. It does not evenly distribute that total across 16 spans. Even
-distribution would require changing the planning algorithm; it is not provided
-by the present implementation.
+The parent waits for a first report from every child before publishing the
+minimum. This distinguishes a child that has reported `startTs` from one
+that has yet to initialize. In the example below, `startTs = 100` and the
+columns for A, B, and C show their latest consumed progress.
 
-Even distribution requires knowing the total before choosing boundaries. It
-could retain the full Region list, or count first and select boundaries in a
-second traversal. Those options trade temporary metadata retention against
-another discovery pass; neither is implemented here.
+| Event | A | B | C | Parent resolved timestamp |
+| --- | --- | --- | --- | --- |
+| A and B report, C is still initializing | 100 | 130 | — | No report |
+| C reports while A's write through 140 is pending | 100 | 130 | 150 | 100 |
+| B advances independently | 100 | 160 | 150 | 100 |
+| A's write completes | 140 | 160 | 150 | 140 |
 
-The boundaries remain fixed after initialization. Region counts are observations
-made during traversal, not a transactionally frozen snapshot of TiKV topology.
-Subsequent Region changes can alter the counts within each fixed range.
+The first published value may equal `startTs`. Subsequent values must increase.
+A single publisher per split subscription reads the latest progress of every
+child and calls the parent callback in order. Children record their progress
+and signal the publisher without waiting for it. Multiple signals can share
+one minimum calculation because the latest values remain available. This can
+skip intermediate timestamps without dropping data batches or completions.
 
-Planning retains candidate boundaries rather than a full Region slice. However,
-the underlying calls still populate the shared RegionCache. After planning,
-ordinary Region scheduling traverses the selected ranges again, so enabling the
-feature adds a complete metadata discovery pass even below the split threshold.
-This pass reads Region metadata and does not perform another TiKV data scan.
+## 6. Cancellation and cleanup
 
-The maintainer's
-[`regionCountSplitter`](../../maintainer/split/region_count_splitter.go) uses
-`LoadRegionsInKeyRange`, which wraps repeated batch loads and returns a complete
-Region slice for its evenly distributed split calculation. Using the batch
-interface here reuses puller discovery and permits processing each batch without
-retaining that full slice. Both interfaces still enumerate Region metadata.
+Activation and cancellation are mutually exclusive. If cancellation wins,
+a queued or completed plan cannot create event paths. If activation wins,
+cancellation sees the complete set of registered spans.
 
-## 5. Event delivery and consumed progress
-
-Each child has its own RangeLock, KV event cache, and dynamic-stream path. A
-path provides independent ordering and waiting for its events; it does not
-imply a dedicated worker or goroutine per child.
-
-The children's data callbacks call `splitSubscription.consume`, which invokes
-the original consumer. `consumeMu` serializes these invocations and is released
-when the consumer returns. It is not held until asynchronous processing finishes.
-
-The existing consumer contract is preserved:
-
-- Returning `true` means the event handler waits for the supplied completion
-  callback before reporting that batch's progress and waking the child's path.
-- Returning `false` lets the event handler complete the batch immediately.
-
-Thus child A can await a completion callback while child B processes another
-batch. A slow synchronous invocation of the shared consumer can still hold
-`consumeMu` and delay the other children. All events continue to use the
-original EventStore consumer and storage identity.
-
-`splitSubscription.updateProgress` receives progress through each child's
-existing `advanceResolvedTs` callback. For a batch requiring asynchronous
-consumption, the event handler invokes this callback after consumer completion.
-It updates the child's consumed progress under `mu`, then sends a nonblocking
-notification to a channel with capacity one. The latest timestamps remain in
-the child state, so multiple notifications can be coalesced without losing
-progress. Data batches and their completion callbacks are not coalesced here.
-
-Each active split subscription starts one progress goroutine after registering
-all children. Its `run` loop receives notifications and calls `advanceResolvedTs`
-to compute and publish the aggregate. Child completion callbacks do not compute
-the minimum or invoke the original progress callback. They can return and wake
-their event paths even while the original progress callback is still running.
-An unsplit subscription does not create this goroutine.
-
-Aggregation uses consumed-progress reports rather than directly reading the
-Region range locks or the child's diagnostic resolved-ts field.
-
-Each child starts with startTs and a `ready=false` marker. The first report sets
-`ready=true`. The parent reports no resolved timestamp until every child has
-reported at least once, then reports the minimum consumed progress:
-
-```text
-Children A=1200, B=1300, C=1400 -> parent reports 1200
-B advances to 1500            -> parent remains at 1200
-A advances to 1250            -> parent reports 1250
-```
-
-Child progress is monotonically increased. The first aggregate report may equal
-startTs; subsequent reports must exceed the previously reported minimum.
-Only the progress goroutine accesses the last reported aggregate and invokes
-the caller's progress callback, preserving notification order without a second
-progress mutex. Coalescing can skip intermediate timestamps; the next report
-reflects the latest minimum once all children are ready. There is no polling
-interval or intentional timer delay.
-
-## 6. Region split, merge, and key-range correctness
-
-Child spans form adjacent, non-overlapping half-open ranges covering the
-original subscription. Every Region request uses the intersection of its
-Region range and its child's range. The intersection is carried in the TiKV
-ChangeDataRequest's StartKey and EndKey.
-
-For example, children A=`[a,m)` and B=`[m,z)` can later share a merged Region
-R=`[h,t)`. Their requests then have the same Region ID but different request IDs
-and ranges:
-
-| Child | Region | Requested range |
+| State at cancellation | Action | When the caller's ID is removed |
 | --- | --- | --- |
-| A | R | `[h,m)` |
-| B | R | `[m,t)` |
+| Queued or planning | Mark the subscription stopped and discard any plan. | Immediately |
+| Active, unsplit | Deregister the original span's Region requests. | When its ranges drain |
+| Active, split | Stop the publisher and deregister every child's Region requests. | When the last child's ranges drain |
 
-The key `m` belongs only to B. The protocol relies on TiKV filtering events to
-the requested key range. Puller state and event routing use the pair
-`(subscriptionID, regionID)`, allowing the same Region to belong to multiple
-independent requests. Region recovery retains the owning child and recomputes
-intersections when rediscovering Regions. The aggregation layer adds no data
-deduplication and preserves the existing retry semantics.
+As each span releases its last Region range, the puller removes its event path.
+Stopping a child can trigger this cleanup synchronously, so the parent releases
+the lock protecting child membership before stopping individual children.
 
-## 7. Cancellation and removal
+`Unsubscribe` returns without waiting for outstanding consumer completions or
+the publisher to exit. This allows the progress callback to cancel its own
+subscription. Late completions cannot advance a stopped parent. A callback
+already in progress may finish after cancellation.
 
-Registration and activation are separate. A logical subscription is discoverable
-by Unsubscribe as soon as Subscribe stores it, including before initialization.
-`logicalSubscription.mu` serializes activation with cancellation:
+## 7. Resource costs and limits
 
-| State when canceled | Action | Removal of logical entry |
-| --- | --- | --- |
-| Queued or planning, `active=false` | Mark the original span stopped. | Immediate conditional removal. |
-| Active, unsplit | Stop the original span through the existing Region deregistration path. | After its Region ranges drain. |
-| Active, split | Mark the parent stopped and stop every child. | After all children drain. |
+Enabling splitting adds one full **metadata pass** at startup even below the
+threshold. It adds no TiKV data scan. For N Regions and target size K, the
+planner retains up to ⌈N/K⌉ candidate ranges plus one batch of metadata. The
+shared Region cache and active Region state still scale with N.
 
-If cancellation acquires the lock first, a later activation sees the stopped
-flag and registers nothing. If activation acquires it first, cancellation sees
-the complete registered set and stops that set. A queued initializer may retain
-the object after its map entry is removed; the stopped flag prevents it from
-recreating event paths.
+Each child adds an event path, buffer, range lock, and progress entry.
+Recording progress costs O(1) per report. Computing the minimum costs O(S)
+for S children. A smaller target reduces the Region count per path but
+increases the number of paths and aggregation work.
 
-`onTableDrained` removes a span's event path and `spanRegistry` entry. For a
-child, it also removes that child from `splitSubscription.children`. Once the
-parent is stopped and the child set is empty, the original logical entry is
-removed. Deletion checks object identity and uses `CompareAndDelete`, so an old
-cleanup does not unconditionally delete whichever entry currently has that ID.
-This does not establish support for duplicate concurrent Subscribe calls with
-the same ID.
-
-The locks have distinct responsibilities:
-
-| Lock | Protected behavior |
-| --- | --- |
-| `logicalSubscription.mu` | Activation, the active/split fields, and cancellation's choice of cleanup path. |
-| `splitSubscription.mu` | Child membership and per-child consumed progress. |
-| `consumeMu` | Invocation of the shared event consumer. |
-
-Progress reporting releases the child-state mutex before invoking caller code,
-which may call Unsubscribe. Inline consumer completion only records progress
-and sends a nonblocking notification, allowing it to return while `consumeMu`
-is held. Child stopping happens outside the child-state mutex because an empty
-RangeLock can synchronously call back into `drained`.
-
-Stopping the group closes its stop channel once, under the same mutex and
-stopped-state transition used for child cleanup. The progress goroutine exits
-on that signal or client-context cancellation. The notification channel remains
-open, so a delayed completion cannot send to a closed channel. Unsubscribe does
-not wait for the goroutine, allowing the original progress callback to cancel
-its own subscription without waiting on itself.
-
-Unsubscribe remains asynchronous. Draining concerns Region range ownership and
-event-path removal; it does not wait for all outstanding EventStore completion
-callbacks. Such callbacks can retain objects after removal. Progress updates
-check the parent's stopped state, but cancellation does not join callbacks that
-have already entered caller code. Client Close retains the existing lifecycle.
-
-## 8. Observability and resource cost
-
-Successful splitting logs the original subscription ID, table ID, observed
-Region count, and child count. The existing puller debug snapshot lists actual
-registered spans. Child entries include `parent_subscription_id`; unsplit
-entries omit that field.
-
-```text
-GET /debug/puller?subscription_limit=20&region_limit=1&keyspace=default
-```
-
-The API returns a bounded selection of the slowest local subscriptions, capped
-at 20. Large groups may not be fully represented in one snapshot. A child's
-`initialized` and diagnostic resolved-ts fields do not by themselves prove that
-all consumer writes are complete. End-to-end checks also need the changefeed
-checkpoint and downstream data.
-
-For N Regions and S children, the planner retains O(S) boundary records plus
-temporary batch metadata. The shared RegionCache and the eventual Region states
-still scale with N. Each child adds an event path, a buffer, and progress state.
-Each split group also owns one progress goroutine and its notification/stop
-channels. Recording a child's progress takes O(1) work; each aggregate update
-scans S child progress entries, with repeated notifications coalesced. Region-wide
-calculations within a child cover a smaller range, but total CPU and memory
-savings depend on the workload. Strict balancing by Region count, balancing by
-traffic, and dynamic child resizing remain outside this implementation.
-
-## 9. Implementation and validation
-
-| File | Role |
-| --- | --- |
-| [`logical_subscription.go`](../../logservice/logpuller/logical_subscription.go) | Logical subscription state and metadata-only range planning. |
-| [`split_subscription.go`](../../logservice/logpuller/split_subscription.go) | Boundary planning, child creation, forwarding, progress aggregation, and group cleanup. |
-| [`region_discovery.go`](../../logservice/logpuller/region_discovery.go) | Batched Region enumeration and metadata retry shared by planning and request scheduling. |
-| [`subscription_client.go`](../../logservice/logpuller/subscription_client.go) | Subscribe/Unsubscribe entry points, initialization queue processing, span activation, Region request scheduling, and drain callbacks. |
-| [`debug.go`](../../logservice/logpuller/debug.go) | Child-to-parent debug identity. |
-
-Focused unit tests cover configuration validation, threshold boundaries,
-continuous range coverage, child IDs and inherited settings, cancellation
-before planning, between planning and activation, and after activation;
-side-effect-free planning, retry subrange discovery, concurrent activation/cancellation,
-blocked queue cancellation, asynchronous and inline completion, concurrent progress, and
-independent dynamic-stream paths. They also simulate replacement Regions within
-a child and verify that incomplete recovery holds back the aggregate.
-The concurrent-progress test blocks the original callback while children report
-new progress and acknowledge inline, then verifies that the single publisher
-reports the latest minimum and can unsubscribe from its own callback.
-
-The MySQL integration case
-[`puller_span_split`](../../tests/integration_tests/puller_span_split/run.sh)
-runs in MySQL heavy CI with one CDC server and one table split into 16 Regions.
-It sets the Region threshold and per-span target to 2 and disables maintainer
-table splitting.
-
-1. The test commits 12,288 rows after startTs and before feed creation. The
-   data covers 768 rows per Region and both sides of every internal boundary.
-2. It checks that the puller debug API reports eight initialized children with
-   distinct IDs and one parent. Each child must own a pair of adjacent Regions
-   from TiDB's ordered Region list. The table and its trigger still have one
-   dispatcher each.
-3. After the initial scan, one transaction updates all rows, deletes 4,096 rows,
-   and inserts 4,096 new keys across all eight spans.
-
-After each write phase the test waits for the checkpoint to reach a subsequent
-TSO and compares every row upstream and downstream.
-
-The current tests do not directly exercise a Region merge across child
-boundaries. A dedicated regression for the shared-Region example above remains
-useful follow-up coverage. The integration case verifies functional behavior.
-Performance at 1.5 million Regions and 200 MB/s remains unverified.
-
-### Focused validation commands
-
-```sh
-go test -race -tags=intest ./logservice/logpuller -count=1 -timeout=180s
-make integration_test_mysql CASE=puller_span_split
-```
+Children share workers, scan admission, and the
+[puller memory quota](2026-08-12-ticdc-log-puller-memory-quota.md).
+Splitting by Region count cannot guarantee balanced write traffic or spread a
+single subscription's writes across Pebble DBs. The slowest child still
+limits progress for the entire range.
