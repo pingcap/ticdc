@@ -26,18 +26,13 @@ const (
 	// MiB/hour. An unfinished scan with no rows leaves it at 6 MiB/hour.
 	scanDensityDecreaseWeight = 0.1
 
-	// scanPredictionSafetyFactor accounts for uneven writes across Regions.
-	// Suppose Regions A and B of the same table are both one hour behind.
-	// A returns 6 MiB, so we predict 6 MiB for B. With the default settings,
-	// we count 2 * 6 = 12 MiB against the scan quota before starting B.
-	// If B returns 9 MiB, the extra 3 MiB is already in the budget.
-	// The lag-based estimate caps how much quota we reserve.
+	// scanPredictionSafetyFactor is the safety multiplier for the density estimate.
+	// scaledBytes = scanPredictionSafetyFactor * bytesPerSecond * lagSeconds
 	scanPredictionSafetyFactor = 2
 
-	// scanEstimateFloorDivisor sets the reservation floor to scanBaseSize
-	// divided by this value (at least one byte). At the same 6 MiB/hour,
-	// ten minutes of lag predicts 1 MiB. Doubling gives 2 MiB, so the default
-	// floor of 8/2 = 4 MiB applies.
+	// scanEstimateFloorDivisor sets the floor for the density estimate.
+	// floorBytes = max(1, scanBaseSize / scanEstimateFloorDivisor)
+	// reservedBytes = min(lagEstimate, ceil(max(floorBytes, scaledBytes)))
 	scanEstimateFloorDivisor = 2
 )
 
