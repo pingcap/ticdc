@@ -18,16 +18,9 @@ import (
 	"testing"
 	"time"
 
-<<<<<<< HEAD
-	"github.com/pingcap/log"
-=======
-	"github.com/cockroachdb/pebble"
 	"github.com/golang/mock/gomock"
 	"github.com/pingcap/log"
-	"github.com/pingcap/ticdc/heartbeatpb"
-	"github.com/pingcap/ticdc/logservice/logpuller"
 	"github.com/pingcap/ticdc/logservice/schemastore/mock"
->>>>>>> 005bde888 (eventservice: enforce target-ts in event delivery (#7093))
 	"github.com/pingcap/ticdc/pkg/common"
 	appcontext "github.com/pingcap/ticdc/pkg/common/context"
 	"github.com/pingcap/ticdc/pkg/config"
@@ -40,14 +33,6 @@ import (
 	"go.uber.org/zap"
 )
 
-<<<<<<< HEAD
-func TestSchemaReadsRespectCallerCancellation(t *testing.T) {
-	keyspaceStore := &keyspaceSchemaStore{}
-	store := &schemaStore{
-		keyspaceSchemaStoreMap: map[uint32]*keyspaceSchemaStore{
-			common.DefaultKeyspace.ID: keyspaceStore,
-		},
-=======
 func TestTableTriggerBoundPrecedesEventConstruction(t *testing.T) {
 	for _, filtered := range []bool{false, true} {
 		t.Run(map[bool]string{false: "full page", true: "filtered history"}[filtered], func(t *testing.T) {
@@ -104,18 +89,12 @@ func TestTableTriggerBoundPrecedesEventConstruction(t *testing.T) {
 	}
 }
 
-type trackingSubscriptionClient struct {
-	nextID        atomic.Uint64
-	mu            sync.Mutex
-	subscriptions map[logpuller.SubscriptionID]struct{}
-	priorities    map[logpuller.SubscriptionID]logpuller.ScanPriorityLevel
-}
-
-func newTrackingSubscriptionClient() *trackingSubscriptionClient {
-	return &trackingSubscriptionClient{
-		subscriptions: make(map[logpuller.SubscriptionID]struct{}),
-		priorities:    make(map[logpuller.SubscriptionID]logpuller.ScanPriorityLevel),
->>>>>>> 005bde888 (eventservice: enforce target-ts in event delivery (#7093))
+func TestSchemaReadsRespectCallerCancellation(t *testing.T) {
+	keyspaceStore := &keyspaceSchemaStore{}
+	store := &schemaStore{
+		keyspaceSchemaStoreMap: map[uint32]*keyspaceSchemaStore{
+			common.DefaultKeyspace.ID: keyspaceStore,
+		},
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()

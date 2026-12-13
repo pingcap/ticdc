@@ -16,7 +16,6 @@ package dispatchermanager
 import (
 	"context"
 	"testing"
-	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/pingcap/ticdc/downstreamadapter/sink/mysql"
@@ -50,7 +49,7 @@ func TestDispatcherRecoveryTargetTs(t *testing.T) {
 			cfg := mysqlconfig.New()
 			cfg.EnableDDLTs = true
 			cfg.WorkerCount = 1
-			sink := mysql.NewMySQLSink(context.Background(), manager.changefeedID, cfg, db, false, false, time.Minute, 0)
+			sink := mysql.NewMySQLSink(context.Background(), manager.changefeedID, cfg, db, false, 0)
 			manager.sink = sink
 			t.Cleanup(func() {
 				sink.Close()

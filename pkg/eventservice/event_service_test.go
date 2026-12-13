@@ -209,11 +209,7 @@ type mockEventStore struct {
 	dispatcherMap            sync.Map // key is common.DispatcherID, value is span
 	spansMap                 sync.Map // key is *heartbeatpb.TableSpan
 	unregisterCount          atomic.Uint64
-<<<<<<< HEAD
-=======
-	registerDispatcherHook   func() bool
 	getIteratorHook          func(eventstore.ScanRequest)
->>>>>>> 005bde888 (eventservice: enforce target-ts in event delivery (#7093))
 }
 
 func newMockEventStore(resolvedTsUpdateInterval int) *mockEventStore {
@@ -617,57 +613,6 @@ func (m *mockDispatcherInfo) GetTxnAtomicity() config.AtomicityLevel {
 	return config.DefaultAtomicityLevel()
 }
 
-<<<<<<< HEAD
-=======
-func TestMsgToDispatcherInfoRejectsMalformedRequests(t *testing.T) {
-	dispatcherID := common.NewDispatcherID().ToPB()
-	changefeedID := common.NewChangeFeedIDWithName("test", common.DefaultKeyspaceName).ToPB()
-	validRemove := &messaging.DispatcherRequest{DispatcherRequest: &eventpb.DispatcherRequest{
-		ActionType:   eventpb.ActionType_ACTION_TYPE_REMOVE,
-		DispatcherId: dispatcherID,
-		ChangefeedId: changefeedID,
-		TableSpan:    &heartbeatpb.TableSpan{TableID: 1},
-		ServerId:     "sender",
-	}}
-	validRegister := &messaging.DispatcherRequest{DispatcherRequest: &eventpb.DispatcherRequest{
-		ActionType:   eventpb.ActionType_ACTION_TYPE_REGISTER,
-		DispatcherId: dispatcherID,
-		ChangefeedId: changefeedID,
-		TableSpan:    &heartbeatpb.TableSpan{TableID: 1},
-		ServerId:     "sender",
-		FilterConfig: &eventpb.FilterConfig{FilterConfig: &eventpb.InnerFilterConfig{
-			Rules: []string{"*.*"},
-		}},
-	}}
-	forgedRegister := &messaging.DispatcherRequest{DispatcherRequest: &eventpb.DispatcherRequest{
-		ActionType:   eventpb.ActionType_ACTION_TYPE_REGISTER,
-		DispatcherId: dispatcherID,
-		ChangefeedId: changefeedID,
-		TableSpan:    &heartbeatpb.TableSpan{TableID: 1},
-		ServerId:     "other-sender",
-		FilterConfig: &eventpb.FilterConfig{FilterConfig: &eventpb.InnerFilterConfig{
-			Rules: []string{"*.*"},
-		}},
-	}}
-
-	infos := msgToDispatcherInfo(&messaging.TargetMessage{From: node.ID("sender"), Message: []messaging.IOTypeT{
-		nil,
-		&commonEvent.DispatcherHeartbeat{},
-		&messaging.DispatcherRequest{},
-		&messaging.DispatcherRequest{DispatcherRequest: &eventpb.DispatcherRequest{
-			ActionType: eventpb.ActionType_ACTION_TYPE_REGISTER,
-		}},
-		&messaging.DispatcherRequest{DispatcherRequest: &eventpb.DispatcherRequest{
-			ActionType: eventpb.ActionType_ACTION_TYPE_REGISTER,
-			TableSpan:  &heartbeatpb.TableSpan{TableID: 1},
-		}},
-		forgedRegister,
-		validRemove,
-		validRegister,
-	}})
-	require.Equal(t, []DispatcherInfo{validRemove, validRegister}, infos)
-}
-
 func TestEmitSyncPointEventNonPositiveIntervalDoesNotLoop(t *testing.T) {
 	info := newMockDispatcherInfo(t, 100, common.NewDispatcherID(), 1, eventpb.ActionType_ACTION_TYPE_REGISTER)
 	cfStatus := newChangefeedStatusForTest(t, info)
@@ -726,7 +671,6 @@ func TestEmitSyncPointEventAtResolvedTs(t *testing.T) {
 	}
 }
 
->>>>>>> 005bde888 (eventservice: enforce target-ts in event delivery (#7093))
 func newChangefeedStatusForTest(t testing.TB, info DispatcherInfo) *changefeedStatus {
 	t.Helper()
 

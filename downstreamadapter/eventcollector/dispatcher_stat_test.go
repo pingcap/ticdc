@@ -1876,6 +1876,9 @@ func TestDispatcherRequestsCarryTargetTs(t *testing.T) {
 		stat.session.newDispatcherRegisterRequest("remote", true),
 		stat.session.newDispatcherResetRequest("remote", 90, 2),
 	} {
+		// Preserve both existing release fields alongside the new target field.
+		request.DispatcherRequest.EnableIgnoreUpdateOnlyColumns = true
+		request.LowLatencyMode = true
 		encoded, err := request.Marshal()
 		require.NoError(t, err)
 		decoded := messaging.DispatcherRequest{DispatcherRequest: &eventpb.DispatcherRequest{}}
@@ -1883,6 +1886,8 @@ func TestDispatcherRequestsCarryTargetTs(t *testing.T) {
 		require.Equal(t, uint64(100), decoded.GetTargetTs())
 		require.Equal(t, request.StartTs, decoded.StartTs)
 		require.Equal(t, request.OnlyReuse, decoded.OnlyReuse)
+		require.True(t, decoded.DispatcherRequest.EnableIgnoreUpdateOnlyColumns)
+		require.True(t, decoded.LowLatencyMode)
 	}
 	// An older sender without the field still means unbounded replication.
 	encoded, err := (&eventpb.DispatcherRequest{StartTs: 80}).Marshal()

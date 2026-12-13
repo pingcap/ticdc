@@ -483,16 +483,11 @@ func (s *schemaStore) FetchTableDDLEvents(
 }
 
 // FetchTableTriggerDDLEvents returns the next ddl events which finishedTs are within the range (start, end]
-<<<<<<< HEAD
-func (s *schemaStore) FetchTableTriggerDDLEvents(keyspaceMeta common.KeyspaceMeta, dispatcherID common.DispatcherID, tableFilter filter.Filter, txnOrderMatcher *ordering.TxnOrderMatcher, start uint64, limit int) ([]commonEvent.DDLEvent, uint64, error) {
-	store, err := s.getKeyspaceSchemaStore(context.Background(), keyspaceMeta)
-=======
 func (s *schemaStore) FetchTableTriggerDDLEvents(
-	keyspaceMeta common.KeyspaceMeta, _ common.DispatcherID, tableFilter filter.Filter,
+	keyspaceMeta common.KeyspaceMeta, dispatcherID common.DispatcherID, tableFilter filter.Filter,
 	txnOrderMatcher *ordering.TxnOrderMatcher, start, end uint64, limit int,
 ) ([]commonEvent.DDLEvent, uint64, error) {
-	store, err := s.acquireKeyspaceSchemaStore(context.Background(), keyspaceMeta)
->>>>>>> 005bde888 (eventservice: enforce target-ts in event delivery (#7093))
+	store, err := s.getKeyspaceSchemaStore(context.Background(), keyspaceMeta)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -520,21 +515,17 @@ func (s *schemaStore) FetchTableTriggerDDLEvents(
 	if len(events) > 0 && events[len(events)-1].FinishedTs > currentResolvedTs {
 		resolvedTs = events[len(events)-1].FinishedTs
 	}
-<<<<<<< HEAD
+	if end != 0 {
+		resolvedTs = min(resolvedTs, end)
+	}
 	log.Debug("FetchTableTriggerDDLEvents end",
 		zap.Any("keyspace", keyspaceMeta),
 		zap.Stringer("dispatcherID", dispatcherID),
 		zap.Uint64("start", start),
 		zap.Int("limit", limit),
-		zap.Uint64("end", end),
+		zap.Uint64("end", resolvedTs),
 		zap.Any("events", events))
-	return events, end, nil
-=======
-	if end != 0 {
-		resolvedTs = min(resolvedTs, end)
-	}
 	return events, resolvedTs, nil
->>>>>>> 005bde888 (eventservice: enforce target-ts in event delivery (#7093))
 }
 
 // RegisterKeyspace register a keyspace to fetch table ddl

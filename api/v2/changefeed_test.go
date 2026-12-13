@@ -409,14 +409,6 @@ func (s *resumeNormalServer) GetEtcdClient() etcd.CDCEtcdClient {
 func (s *resumeNormalServer) GetMaintainerManager() *maintainer.Manager { return nil }
 
 type resumeNormalCoordinator struct {
-<<<<<<< HEAD
-	info         *config.ChangeFeedInfo
-	status       *config.ChangeFeedStatus
-	listInfos    []*config.ChangeFeedInfo
-	listStatuses []*config.ChangeFeedStatus
-	updated      *config.ChangeFeedInfo
-	resumeCalled bool
-=======
 	resumeCalled  bool
 	info          *config.ChangeFeedInfo
 	status        *config.ChangeFeedStatus
@@ -424,7 +416,6 @@ type resumeNormalCoordinator struct {
 	listStatuses  []*config.ChangeFeedStatus
 	updated       *config.ChangeFeedInfo
 	persistedInfo *config.ChangeFeedInfo
->>>>>>> 005bde888 (eventservice: enforce target-ts in event delivery (#7093))
 }
 
 func (c *resumeNormalCoordinator) Stop() {}
