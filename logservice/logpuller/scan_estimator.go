@@ -21,15 +21,20 @@ import (
 )
 
 const (
-	// scanDensityDecreaseWeight is the weight of a successful scan's lower
-	// density observation. Partial scans may only raise the estimate.
+	// scanDensityDecreaseWeight controls how fast density falls. If the estimate
+	// is 6 MiB/hour, a successful empty scan lowers it to 0.9*6 + 0.1*0 = 5.4
+	// MiB/hour. An unfinished scan with no rows leaves it at 6 MiB/hour.
 	scanDensityDecreaseWeight = 0.1
 
-	// scanPredictionSafetyFactor adds headroom to density-based memory predictions.
+	// scanPredictionSafetyFactor leaves room for a busier Region. At 6 MiB/hour,
+	// a Region one hour behind is expected to return 6 MiB, so we reserve
+	// 2*6 = 12 MiB, subject to the lag-based cap.
 	scanPredictionSafetyFactor = 2
 
-	// scanEstimateFloorDivisor sets the minimum density-based reservation to
-	// scanBaseSize divided by this value, with a minimum of one byte.
+	// scanEstimateFloorDivisor sets the reservation floor to scanBaseSize
+	// divided by this value (at least one byte). At the same 6 MiB/hour,
+	// ten minutes of lag predicts 1 MiB. Doubling gives 2 MiB, so the default
+	// floor of 8/2 = 4 MiB applies.
 	scanEstimateFloorDivisor = 2
 )
 
@@ -49,16 +54,19 @@ type tableScanDensity struct {
 	subscriptions int
 }
 
-// scanWriteDensity estimates per-Region initial-scan bytes per second of
-// historical lag, including row structures, keys, values and old values. It is
-// shared at table or controller scope, rather than summed across Regions.
+// scanWriteDensity estimates how many bytes one Region returns per second of
+// historical lag. A scan that covers one hour and returns 6 MiB contributes
+// a sample of 6 MiB/hour, even if receiving those rows takes only two seconds.
+// The table and controller each use these samples to predict future scans.
 // Updates are approximate: a contended sample is dropped without retrying.
 // Partial scans may only raise density; successful scans may lower it gradually.
 type scanWriteDensity struct {
 	// rateBits holds the float64 bits of the estimated bytes per second.
 	rateBits atomic.Uint64
-	// observed enables density-based reservations after a successful scan,
-	// or after a table inherits a completed global observation.
+	// observed distinguishes an unknown rate from a measured zero. Before the
+	// first successful scan, zero means we still use the lag-based estimate.
+	// After a successful empty scan, zero can justify the reservation floor.
+	// A new table can also inherit a completed global observation.
 	observed atomic.Bool
 }
 
@@ -90,7 +98,8 @@ func (d *scanWriteDensity) observe(rate float64, complete bool) {
 type scanObservation struct {
 	// lag is fixed before publishing the request, not the scan duration.
 	lag time.Duration
-	// bytes counts row memory before the first INITIALIZED marker.
+	// bytes counts row structures, keys, values and old values up to the first
+	// INITIALIZED marker. In [A, B, INITIALIZED, C], only A and B count.
 	bytes uint64
 	// initialized publishes the final byte count to successful completion.
 	// It records receipt of the marker, not successful processing.
