@@ -370,28 +370,30 @@ reports the latest minimum and can unsubscribe from its own callback.
 
 The MySQL integration case
 [`puller_span_split`](../../tests/integration_tests/puller_span_split/run.sh)
-uses one CDC server, one table, four explicitly created Regions, and 12 rows.
+runs in MySQL heavy CI with one CDC server and one table split into 16 Regions.
 It sets the Region threshold and per-span target to 2 and disables maintainer
-table splitting. It then:
+table splitting.
 
-1. Confirms multiple initialized children with unique IDs and one parent through
-   the debug API, while the dispatcher count remains one table plus its trigger.
-2. Verifies rows committed after startTs and before feed creation, exercising
-   initial scanning across the internal ranges and their boundary keys.
-3. Executes a transaction containing updates, deletes, and inserts across those
-   ranges, waits for the checkpoint to pass a subsequent TSO, and compares every
-   final row with its expected value.
+1. The test commits 12,288 rows after startTs and before feed creation. The
+   data covers 768 rows per Region and both sides of every internal boundary.
+2. It checks that the puller debug API reports eight initialized children with
+   distinct IDs and one parent. Each child must own a pair of adjacent Regions
+   from TiDB's ordered Region list. The table and its trigger still have one
+   dispatcher each.
+3. After the initial scan, one transaction updates all rows, deletes 4,096 rows,
+   and inserts 4,096 new keys across all eight spans.
 
-The case is registered in MySQL light CI and has passed locally with TiDB/TiKV
-8.5. The branch's logpuller package race tests have also passed. Standard entry
-points are:
+After each write phase the test waits for the checkpoint to reach a subsequent
+TSO and compares every row upstream and downstream.
+
+The current tests do not directly exercise a Region merge across child
+boundaries. A dedicated regression for the shared-Region example above remains
+useful follow-up coverage. The integration case verifies functional behavior.
+Performance at 1.5 million Regions and 200 MB/s remains unverified.
+
+### Focused validation commands
 
 ```sh
 go test -race -tags=intest ./logservice/logpuller -count=1 -timeout=180s
 make integration_test_mysql CASE=puller_span_split
 ```
-
-The current tests do not directly exercise a Region merge across child
-boundaries. A dedicated regression for the shared-Region example above remains
-useful follow-up coverage. No 1.5-million-Region, 200-MB/s performance validation
-has been completed; the small integration case establishes functional behavior.
