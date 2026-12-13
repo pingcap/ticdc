@@ -91,32 +91,26 @@ func (r *regionReq) observeEntries(entries *cdcpb.Event_Entries_) {
 	if r.released.Load() || r.initialized.Load() || r.lag <= 0 {
 		return
 	}
-	initialized := false
 	for _, row := range entries.Entries.GetEntries() {
 		if row.Type == cdcpb.Event_INITIALIZED {
-			initialized = true
-			break
+			// Publish the final byte count before handing the marker to the handler.
+			r.initialized.Store(true)
+			return
 		}
 		size := uint64(regionRowSize(row))
 		r.bytes += min(size, math.MaxUint64-r.bytes)
 	}
-	// Partial scans provide a lower bound. They may only raise density.
-	r.controller.memoryQuota.observeScan(r.regionInfo.subscribedSpan,
-		float64(r.bytes)/r.lag.Seconds(), false)
-	if initialized {
-		// No later receive may change bytes after publishing this marker.
-		r.initialized.Store(true)
-	}
 }
 
-// completeObservation allows density to decrease only after successful initialization.
+// completeObservation submits one sample only after the handler successfully
+// processes INITIALIZED. Failed attempts discard their local byte counts.
 func (r *regionReq) completeObservation(successful bool) {
 	if !successful || !r.initialized.Load() {
 		return
 	}
 	// Loading initialized above acquires the receiver's final bytes and lag.
 	r.controller.memoryQuota.observeScan(r.regionInfo.subscribedSpan,
-		float64(r.bytes)/r.lag.Seconds(), true)
+		float64(r.bytes)/r.lag.Seconds())
 }
 
 // regionAdmissionController owns one request worker's pending queue and

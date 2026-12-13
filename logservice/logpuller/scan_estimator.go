@@ -57,14 +57,15 @@ type tableScanDensity struct {
 // a sample of 6 MiB/hour, even if receiving those rows takes only two seconds.
 // The table and controller each use these samples to predict future scans.
 // Updates are approximate: a contended sample is dropped without retrying.
-// Partial scans may only raise density; successful scans may lower it gradually.
+// Only successful scans contribute samples. Higher rates take effect directly,
+// while lower rates reduce the estimate gradually.
 type scanWriteDensity struct {
 	// rateBits holds the float64 bits of the estimated bytes per second.
 	rateBits atomic.Uint64
 	// observed distinguishes an unknown rate from a measured zero. Before the
 	// first successful scan, zero means we still use the lag-based estimate.
 	// After a successful empty scan, zero can justify the reservation floor.
-	// A new table can also inherit a completed global observation.
+	// Tables without a successful scan use the global estimate.
 	observed atomic.Bool
 }
 
@@ -72,27 +73,26 @@ func (d *scanWriteDensity) bytesPerSecond() float64 {
 	return math.Float64frombits(d.rateBits.Load())
 }
 
-func (d *scanWriteDensity) observe(rate float64, complete bool) {
+func (d *scanWriteDensity) observe(rate float64, fallback *scanWriteDensity) {
 	previous := d.rateBits.Load()
 	current := math.Float64frombits(previous)
-	if rate <= current {
-		if !complete {
-			return
-		}
+	if fallback != nil && !d.observed.Load() {
+		// Smooth the first table sample against the global estimate used for
+		// admission. An empty scan then lowers that estimate by only 10%.
+		current = max(current, fallback.bytesPerSecond())
+	}
+	if rate < current {
 		rate = current + scanDensityDecreaseWeight*(rate-current)
 	}
 	// A competing update is good enough for prediction. Do not wait or spin;
 	// CAS also prevents a stale cold sample from overwriting a newer hot one.
 	d.rateBits.CompareAndSwap(previous, math.Float64bits(rate))
-	if complete {
-		d.observed.Store(true)
-	}
+	d.observed.Store(true)
 }
 
 // scanObservation tracks one admission lease's initial scan. Lag is fixed before
 // publication; only the receiver writes bytes. Completion reads the final count
 // after the atomic INITIALIZED marker publishes it. Abort does not read it.
-// No mutex is needed, and hot observations precede event-memory admission.
 type scanObservation struct {
 	// lag is fixed before publishing the request, not the scan duration.
 	lag time.Duration

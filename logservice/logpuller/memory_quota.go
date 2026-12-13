@@ -379,22 +379,12 @@ func (c *memoryQuotaController) unregisterSpan(span *subscribedSpan) {
 	}
 }
 
-// observeScan updates table and global density without waiting for admission
-// or other receivers. Contended density updates may be dropped.
-func (c *memoryQuotaController) observeScan(span *subscribedSpan, rate float64, complete bool) {
+// observeScan updates both estimates from a successfully initialized Region.
+func (c *memoryQuotaController) observeScan(span *subscribedSpan, rate float64) {
 	if table := span.scanDensity.Load(); table != nil {
-		// Seed a new table from the same global prior used for its first scans.
-		// A single cold completion then lowers that prior gradually.
-		if !table.density.observed.Load() {
-			observed := c.scanDensity.observed.Load()
-			table.density.observe(c.scanDensity.bytesPerSecond(), false)
-			if observed {
-				table.density.observed.Store(true)
-			}
-		}
-		table.density.observe(rate, complete)
+		table.density.observe(rate, &c.scanDensity)
 	}
-	c.scanDensity.observe(rate, complete)
+	c.scanDensity.observe(rate, nil)
 }
 
 func (c *memoryQuotaController) estimateScanSizeLocked(region regionInfo, currentTs uint64) uint64 {

@@ -240,16 +240,18 @@ The Puller learns write density from received initial-scan rows. Each request
 records its lag immediately before sending and counts row structures, keys,
 values and old values until the first `INITIALIZED` marker. Its observed density
 is accumulated bytes divided by that lag in seconds. Rows following the marker
-are excluded, including rows in the same batch. Observations occur before
-event-memory admission so hot scans raise future estimates even while reception
-is blocked.
+are excluded, including rows in the same batch. The receiver only accumulates
+bytes locally. Once the handler successfully processes `INITIALIZED`, the request
+submits one sample. Aborted attempts and zero-lag requests contribute no sample.
+Retries start with a fresh byte count.
 
 One density value is shared by subscribed spans of each `(keyspace, table)`.
-New tables use the Puller's global density until their own observations arrive.
-Higher density observations raise either statistic without smoothing when the
-atomic update succeeds. Successful scan completion lowers density using
-`D = 0.9 * D + 0.1 * observedDensity`. Partial
-and failed scans only raise density. Zero-lag requests provide no observation.
+New tables use the Puller's global density until their first successful scan.
+That scan uses the global estimate as the starting point for the table update.
+Higher samples raise the estimate immediately. Lower samples reduce it using
+`D = 0.9 * D + 0.1 * observedDensity`. A hot scan can therefore be underestimated
+until initialization succeeds. Event memory accounting and backpressure remain
+active throughout the scan.
 Table statistics are removed when the last subscribed span drains. The global
 statistic remains available to subsequent subscriptions.
 

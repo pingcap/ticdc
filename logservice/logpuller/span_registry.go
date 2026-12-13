@@ -78,7 +78,7 @@ type subscribedSpan struct {
 	baseScanPriority ScanPriorityLevel
 	priorityPolicy   scanPriorityPolicy
 	// scanDensity is shared by subscribed spans of the same table. Atomic access
-	// lets reception observe density while subscription cleanup detaches it.
+	// lets scan completion update density while subscription cleanup detaches it.
 	scanDensity atomic.Pointer[tableScanDensity]
 }
 
