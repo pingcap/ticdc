@@ -40,6 +40,7 @@ type DispatcherService interface {
 	GetId() common.DispatcherID
 	GetMode() int64
 	GetStartTs() uint64
+	GetTargetTs() uint64
 	GetBDRMode() bool
 	GetChangefeedID() common.ChangeFeedID
 	IsLowLatencyMode() bool
