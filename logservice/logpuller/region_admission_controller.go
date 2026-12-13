@@ -20,6 +20,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/pingcap/kvproto/pkg/cdcpb"
 	"github.com/pingcap/log"
 	"github.com/pingcap/ticdc/pkg/pdutil"
 	"github.com/pingcap/ticdc/utils/heap"
@@ -77,6 +78,44 @@ func (r *regionReq) release(successful bool) bool {
 	r.completeObservation(successful)
 	r.controller.release(r.scanBytes)
 	return true
+}
+
+// startObservation fixes the historical lag used by this request's observations.
+func (r *regionReq) startObservation(currentTs uint64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.lag = regionScanLag(currentTs, r.regionInfo.resolvedTs())
+}
+
+// observeEntries counts initial-scan rows before event-memory admission can block.
+func (r *regionReq) observeEntries(entries *cdcpb.Event_Entries_) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.released.Load() || r.initialized || r.lag <= 0 {
+		return
+	}
+	for _, row := range entries.Entries.GetEntries() {
+		if row.Type == cdcpb.Event_INITIALIZED {
+			r.initialized = true
+			break
+		}
+		size := uint64(regionRowSize(row))
+		r.bytes += min(size, math.MaxUint64-r.bytes)
+	}
+	// Partial scans provide a lower bound. They may only raise density.
+	r.controller.memoryQuota.observeScan(r.regionInfo.subscribedSpan,
+		float64(r.bytes)/r.lag.Seconds(), false)
+}
+
+// completeObservation allows density to decrease only after successful initialization.
+func (r *regionReq) completeObservation(successful bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !successful || !r.initialized || r.lag <= 0 {
+		return
+	}
+	r.controller.memoryQuota.observeScan(r.regionInfo.subscribedSpan,
+		float64(r.bytes)/r.lag.Seconds(), true)
 }
 
 // regionAdmissionController owns one request worker's pending queue and

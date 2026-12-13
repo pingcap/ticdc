@@ -15,35 +15,49 @@
 package logpuller
 
 import (
-	"math"
 	"sync"
 	"time"
-
-	"github.com/pingcap/kvproto/pkg/cdcpb"
 )
 
 const (
-	scanDensityDecreaseWeight  = 0.1
+	// scanDensityDecreaseWeight is the weight of a successful scan's lower
+	// density observation. Partial scans may only raise the estimate.
+	scanDensityDecreaseWeight = 0.1
+
+	// scanPredictionSafetyFactor adds headroom to density-based memory predictions.
 	scanPredictionSafetyFactor = 2
-	scanEstimateFloorDivisor   = 2
+
+	// scanEstimateFloorDivisor sets the minimum density-based reservation to
+	// scanBaseSize divided by this value, with a minimum of one byte.
+	scanEstimateFloorDivisor = 2
 )
 
+// scanTableKey identifies the table whose subscribed spans share one density
+// estimate. Including the keyspace keeps equal table IDs in different keyspaces
+// independent.
 type scanTableKey struct {
 	keyspaceID uint32
 	tableID    int64
 }
 
+// tableScanDensity holds the shared estimate for one table. The quota controller
+// guards it with scanMu and removes it after the last subscribed span drains.
 type tableScanDensity struct {
-	density       scanWriteDensity
+	density scanWriteDensity
+	// subscriptions counts subscribed spans, not in-flight Region scans.
 	subscriptions int
 }
 
-// scanWriteDensity stores bytes per second of historical time, including row
-// structures, keys, values and old values. Hot observations take effect
-// immediately. Only a complete scan can lower the estimate.
+// scanWriteDensity estimates per-Region initial-scan bytes per second of
+// historical lag, including row structures, keys, values and old values. It is
+// shared at table or controller scope, rather than summed across Regions.
+// Hot observations take effect immediately; only successful scans can lower it.
+// The owning quota controller guards access with scanMu.
 type scanWriteDensity struct {
 	bytesPerSecond float64
-	observed       bool
+	// observed enables density-based reservations once a successful scan has
+	// supplied a complete observation, or a table inherits that global prior.
+	observed bool
 }
 
 func (d *scanWriteDensity) observe(rate float64, complete bool) {
@@ -57,89 +71,17 @@ func (d *scanWriteDensity) observe(rate float64, complete bool) {
 	}
 }
 
-func (c *memoryQuotaController) registerSpan(span *subscribedSpan) {
-	c.scanMu.Lock()
-	defer c.scanMu.Unlock()
-	key := scanTableKey{keyspaceID: span.span.KeyspaceID, tableID: span.span.TableID}
-	table := c.tableDensity[key]
-	if table == nil {
-		table = &tableScanDensity{}
-		c.tableDensity[key] = table
-	}
-	table.subscriptions++
-	span.scanDensity = table
-}
-
-func (c *memoryQuotaController) unregisterSpan(span *subscribedSpan) {
-	c.scanMu.Lock()
-	defer c.scanMu.Unlock()
-	table := span.scanDensity
-	if table == nil {
-		return
-	}
-	table.subscriptions--
-	if table.subscriptions == 0 {
-		delete(c.tableDensity, scanTableKey{keyspaceID: span.span.KeyspaceID, tableID: span.span.TableID})
-	}
-	span.scanDensity = nil
-}
-
-func (c *memoryQuotaController) observeScan(span *subscribedSpan, rate float64, complete bool) {
-	c.scanMu.Lock()
-	defer c.scanMu.Unlock()
-	if table := span.scanDensity; table != nil {
-		// Seed a new table from the same global prior used for its first scans.
-		// A single cold completion then lowers that prior gradually.
-		if !table.density.observed {
-			table.density.bytesPerSecond = max(table.density.bytesPerSecond, c.scanDensity.bytesPerSecond)
-			table.density.observed = c.scanDensity.observed
-		}
-		table.density.observe(rate, complete)
-	}
-	c.scanDensity.observe(rate, complete)
-}
-
-// scanObservation is owned by one admission lease. The receiver counts rows
-// before event-memory admission, so a hot scan can raise future reservations
-// even while event reception is blocked. mu serializes reception with cleanup.
+// scanObservation tracks one admission lease's initial scan. The receiver counts
+// rows before event-memory admission, so hot scans can raise future reservations
+// even while reception is blocked. Observations stop at the first INITIALIZED
+// marker; only successful initialization permits a complete density update.
 type scanObservation struct {
-	mu          sync.Mutex
-	lag         time.Duration
-	bytes       uint64
+	// mu serializes event reception with request completion and abort.
+	mu sync.Mutex
+	// lag is fixed immediately before sending the request, not scan duration.
+	lag time.Duration
+	// bytes counts row memory before the first INITIALIZED marker.
+	bytes uint64
+	// initialized records receipt of the marker, not successful processing.
 	initialized bool
-}
-
-func (r *regionReq) startObservation(currentTs uint64) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.lag = regionScanLag(currentTs, r.regionInfo.resolvedTs())
-}
-
-func (r *regionReq) observeEntries(entries *cdcpb.Event_Entries_) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.released.Load() || r.initialized || r.lag <= 0 {
-		return
-	}
-	for _, row := range entries.Entries.GetEntries() {
-		if row.Type == cdcpb.Event_INITIALIZED {
-			r.initialized = true
-			break
-		}
-		size := uint64(regionRowSize(row))
-		r.bytes += min(size, math.MaxUint64-r.bytes)
-	}
-	// Partial scans provide a lower bound. They may only raise density.
-	r.controller.memoryQuota.observeScan(r.regionInfo.subscribedSpan,
-		float64(r.bytes)/r.lag.Seconds(), false)
-}
-
-func (r *regionReq) completeObservation(successful bool) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if !successful || !r.initialized || r.lag <= 0 {
-		return
-	}
-	r.controller.memoryQuota.observeScan(r.regionInfo.subscribedSpan,
-		float64(r.bytes)/r.lag.Seconds(), true)
 }

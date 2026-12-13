@@ -351,6 +351,51 @@ func (c *memoryQuotaController) refreshAdmissionAndNotify() {
 	c.scanMu.Unlock()
 }
 
+// registerSpan attaches a subscription to its table's shared density statistics.
+func (c *memoryQuotaController) registerSpan(span *subscribedSpan) {
+	c.scanMu.Lock()
+	defer c.scanMu.Unlock()
+	key := scanTableKey{keyspaceID: span.span.KeyspaceID, tableID: span.span.TableID}
+	table := c.tableDensity[key]
+	if table == nil {
+		table = &tableScanDensity{}
+		c.tableDensity[key] = table
+	}
+	table.subscriptions++
+	span.scanDensity = table
+}
+
+// unregisterSpan drops table statistics after the last subscribed span drains.
+func (c *memoryQuotaController) unregisterSpan(span *subscribedSpan) {
+	c.scanMu.Lock()
+	defer c.scanMu.Unlock()
+	table := span.scanDensity
+	if table == nil {
+		return
+	}
+	table.subscriptions--
+	if table.subscriptions == 0 {
+		delete(c.tableDensity, scanTableKey{keyspaceID: span.span.KeyspaceID, tableID: span.span.TableID})
+	}
+	span.scanDensity = nil
+}
+
+// observeScan updates table and global density from the same scan observation.
+func (c *memoryQuotaController) observeScan(span *subscribedSpan, rate float64, complete bool) {
+	c.scanMu.Lock()
+	defer c.scanMu.Unlock()
+	if table := span.scanDensity; table != nil {
+		// Seed a new table from the same global prior used for its first scans.
+		// A single cold completion then lowers that prior gradually.
+		if !table.density.observed {
+			table.density.bytesPerSecond = max(table.density.bytesPerSecond, c.scanDensity.bytesPerSecond)
+			table.density.observed = c.scanDensity.observed
+		}
+		table.density.observe(rate, complete)
+	}
+	c.scanDensity.observe(rate, complete)
+}
+
 func (c *memoryQuotaController) estimateScanSizeLocked(region regionInfo, currentTs uint64) uint64 {
 	raw := float64(c.scanEstimate) * scanLagFactor(region.resolvedTs(), currentTs)
 	estimate := uint64(math.MaxUint64)
