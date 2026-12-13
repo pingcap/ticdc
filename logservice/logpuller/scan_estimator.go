@@ -26,9 +26,12 @@ const (
 	// MiB/hour. An unfinished scan with no rows leaves it at 6 MiB/hour.
 	scanDensityDecreaseWeight = 0.1
 
-	// scanPredictionSafetyFactor leaves room for a busier Region. At 6 MiB/hour,
-	// a Region one hour behind is expected to return 6 MiB, so we reserve
-	// 2*6 = 12 MiB, subject to the lag-based cap.
+	// scanPredictionSafetyFactor accounts for uneven writes across Regions.
+	// Suppose Regions A and B of the same table are both one hour behind.
+	// A returns 6 MiB, so we predict 6 MiB for B. With the default settings,
+	// we count 2 * 6 = 12 MiB against the scan quota before starting B.
+	// If B returns 9 MiB, the extra 3 MiB is already in the budget.
+	// The lag-based estimate caps how much quota we reserve.
 	scanPredictionSafetyFactor = 2
 
 	// scanEstimateFloorDivisor sets the reservation floor to scanBaseSize
