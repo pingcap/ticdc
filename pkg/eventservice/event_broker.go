@@ -409,7 +409,7 @@ func (c *eventBroker) tickTableTriggerDispatchers(ctx context.Context) error {
 		case <-ctx.Done():
 			return context.Cause(ctx)
 		case <-ticker.C:
-			c.tableTriggerDispatchers.Range(func(_, value interface{}) bool {
+			c.tableTriggerDispatchers.Range(func(_, value any) bool {
 				c.sendTableTriggerEvents(ctx, value.(*atomic.Pointer[dispatcherStat]).Load())
 				return true
 			})

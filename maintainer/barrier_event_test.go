@@ -269,7 +269,7 @@ func TestRecoverDDLBarrierCompletionCoverage(t *testing.T) {
 				if tc.done {
 					require.Contains(t, event.reportedDispatchers, spans.GetTasksByTableID(3)[0].ID, "preserve bootstrap DONE")
 				}
-				for round := 0; round < 2; round++ {
+				for range 2 {
 					// Drop the first PASS wave. Both recipients must remain retryable.
 					event.lastResendTime = time.Now().Add(-2 * time.Second)
 					event.lastStatusReceivedTime = event.lastResendTime

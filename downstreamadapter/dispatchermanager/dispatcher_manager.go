@@ -561,7 +561,7 @@ func (e *DispatcherManager) InitalizeTableTriggerEventDispatcher(schemaInfo []*h
 }
 
 func (e *DispatcherManager) getTableRecoveryInfoFromMysqlSink(
-	tableIds, startTsList []int64, removeDDLTs bool,
+	tableIDs, startTsList []int64, removeDDLTs bool,
 ) ([]int64, []bool, []bool, error) {
 	var (
 		newStartTsList []int64
@@ -571,7 +571,7 @@ func (e *DispatcherManager) getTableRecoveryInfoFromMysqlSink(
 	skipDMLAsStartTsList := make([]bool, len(startTsList))
 	if e.sink.SinkType() == common.MysqlSinkType {
 		newStartTsList, skipSyncpointAtStartTsList, skipDMLAsStartTsList, err = e.sink.(*mysql.Sink).GetTableRecoveryInfo(
-			tableIds, startTsList, removeDDLTs,
+			tableIDs, startTsList, removeDDLTs,
 		)
 		if err != nil {
 			return nil, nil, nil, err

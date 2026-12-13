@@ -549,7 +549,7 @@ func (p *persistentStorage) fetchTableTriggerDDLEvents(
 		p.mu.RLock()
 		if allTargetTs[0] < p.gcTs {
 			p.mu.RUnlock()
-			storageSnap.Close()
+			_ = storageSnap.Close()
 			return nil, fmt.Errorf("startTs %d is smaller than gcTs %d", allTargetTs[0], p.gcTs)
 		}
 		p.mu.RUnlock()
@@ -557,7 +557,7 @@ func (p *persistentStorage) fetchTableTriggerDDLEvents(
 			rawEvent := readPersistedDDLEventWithEncryption(storageSnap, ts, p.encryptionManager, p.keyspaceID)
 			ddlEvent, ok, err := buildDDLEvent(&rawEvent, tableFilter, txnOrderMatcher, common.DDLSpanTableID)
 			if err != nil {
-				storageSnap.Close()
+				_ = storageSnap.Close()
 				return nil, errors.Trace(err)
 			}
 			if ok {
