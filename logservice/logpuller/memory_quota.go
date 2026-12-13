@@ -153,8 +153,8 @@ type memoryQuotaController struct {
 	eventNotifier *eventMemoryNotifier
 	scanWaiters   atomic.Int64
 
-	// scanMu guards scan admission state, density statistics and scanReady.
-	// Initial-scan observations also take this lock before event-memory admission.
+	// scanMu guards scan admission state, table subscription counts and scanReady.
+	// Density observations use atomics and do not acquire this lock.
 	scanMu sync.Mutex
 	// scanUsed tracks the estimated memory of all admitted initial scans.
 	scanUsed uint64
@@ -171,8 +171,8 @@ type memoryQuotaController struct {
 	hardLimit              uint64
 
 	scanEstimate uint64
-	// Density statistics share scanMu with admission. Table entries live for as
-	// long as at least one span of that table is subscribed.
+	// Density values use atomics. scanMu guards tableDensity membership and
+	// subscription counts; entries live until the last subscribed span drains.
 	scanDensity  scanWriteDensity
 	tableDensity map[scanTableKey]*tableScanDensity
 }
@@ -362,14 +362,14 @@ func (c *memoryQuotaController) registerSpan(span *subscribedSpan) {
 		c.tableDensity[key] = table
 	}
 	table.subscriptions++
-	span.scanDensity = table
+	span.scanDensity.Store(table)
 }
 
 // unregisterSpan drops table statistics after the last subscribed span drains.
 func (c *memoryQuotaController) unregisterSpan(span *subscribedSpan) {
 	c.scanMu.Lock()
 	defer c.scanMu.Unlock()
-	table := span.scanDensity
+	table := span.scanDensity.Swap(nil)
 	if table == nil {
 		return
 	}
@@ -377,19 +377,20 @@ func (c *memoryQuotaController) unregisterSpan(span *subscribedSpan) {
 	if table.subscriptions == 0 {
 		delete(c.tableDensity, scanTableKey{keyspaceID: span.span.KeyspaceID, tableID: span.span.TableID})
 	}
-	span.scanDensity = nil
 }
 
-// observeScan updates table and global density from the same scan observation.
+// observeScan updates table and global density without waiting for admission
+// or other receivers. Contended density updates may be dropped.
 func (c *memoryQuotaController) observeScan(span *subscribedSpan, rate float64, complete bool) {
-	c.scanMu.Lock()
-	defer c.scanMu.Unlock()
-	if table := span.scanDensity; table != nil {
+	if table := span.scanDensity.Load(); table != nil {
 		// Seed a new table from the same global prior used for its first scans.
 		// A single cold completion then lowers that prior gradually.
-		if !table.density.observed {
-			table.density.bytesPerSecond = max(table.density.bytesPerSecond, c.scanDensity.bytesPerSecond)
-			table.density.observed = c.scanDensity.observed
+		if !table.density.observed.Load() {
+			observed := c.scanDensity.observed.Load()
+			table.density.observe(c.scanDensity.bytesPerSecond(), false)
+			if observed {
+				table.density.observed.Store(true)
+			}
 		}
 		table.density.observe(rate, complete)
 	}
@@ -412,16 +413,16 @@ func (c *memoryQuotaController) estimateScanSizeLocked(region regionInfo, curren
 	if estimate == 0 {
 		estimate = c.scanEstimate
 	}
-	density := c.scanDensity
-	if table := region.subscribedSpan.scanDensity; table != nil && table.density.observed {
-		density = table.density
+	density := &c.scanDensity
+	if table := region.subscribedSpan.scanDensity.Load(); table != nil && table.density.observed.Load() {
+		density = &table.density
 	}
-	if !density.observed {
+	if !density.observed.Load() {
 		return estimate
 	}
 	lag := regionScanLag(currentTs, region.resolvedTs()).Seconds()
 	predicted := math.Max(float64(max(c.scanEstimate/scanEstimateFloorDivisor, 1)),
-		scanPredictionSafetyFactor*density.bytesPerSecond*lag)
+		scanPredictionSafetyFactor*density.bytesPerSecond()*lag)
 	if predicted >= float64(estimate) {
 		return estimate
 	}

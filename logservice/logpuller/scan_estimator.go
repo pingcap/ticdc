@@ -15,7 +15,8 @@
 package logpuller
 
 import (
-	"sync"
+	"math"
+	"sync/atomic"
 	"time"
 )
 
@@ -40,8 +41,8 @@ type scanTableKey struct {
 	tableID    int64
 }
 
-// tableScanDensity holds the shared estimate for one table. The quota controller
-// guards it with scanMu and removes it after the last subscribed span drains.
+// tableScanDensity holds the shared estimate for one table. Density observations
+// use atomics; scanMu protects the subscription count and map membership.
 type tableScanDensity struct {
 	density scanWriteDensity
 	// subscriptions counts subscribed spans, not in-flight Region scans.
@@ -51,37 +52,47 @@ type tableScanDensity struct {
 // scanWriteDensity estimates per-Region initial-scan bytes per second of
 // historical lag, including row structures, keys, values and old values. It is
 // shared at table or controller scope, rather than summed across Regions.
-// Hot observations take effect immediately; only successful scans can lower it.
-// The owning quota controller guards access with scanMu.
+// Updates are approximate: a contended sample is dropped without retrying.
+// Partial scans may only raise density; successful scans may lower it gradually.
 type scanWriteDensity struct {
-	bytesPerSecond float64
-	// observed enables density-based reservations once a successful scan has
-	// supplied a complete observation, or a table inherits that global prior.
-	observed bool
+	// rateBits holds the float64 bits of the estimated bytes per second.
+	rateBits atomic.Uint64
+	// observed enables density-based reservations after a successful scan,
+	// or after a table inherits a completed global observation.
+	observed atomic.Bool
+}
+
+func (d *scanWriteDensity) bytesPerSecond() float64 {
+	return math.Float64frombits(d.rateBits.Load())
 }
 
 func (d *scanWriteDensity) observe(rate float64, complete bool) {
-	if rate > d.bytesPerSecond {
-		d.bytesPerSecond = rate
-	} else if complete {
-		d.bytesPerSecond += scanDensityDecreaseWeight * (rate - d.bytesPerSecond)
+	previous := d.rateBits.Load()
+	current := math.Float64frombits(previous)
+	if rate <= current {
+		if !complete {
+			return
+		}
+		rate = current + scanDensityDecreaseWeight*(rate-current)
 	}
+	// A competing update is good enough for prediction. Do not wait or spin;
+	// CAS also prevents a stale cold sample from overwriting a newer hot one.
+	d.rateBits.CompareAndSwap(previous, math.Float64bits(rate))
 	if complete {
-		d.observed = true
+		d.observed.Store(true)
 	}
 }
 
-// scanObservation tracks one admission lease's initial scan. The receiver counts
-// rows before event-memory admission, so hot scans can raise future reservations
-// even while reception is blocked. Observations stop at the first INITIALIZED
-// marker; only successful initialization permits a complete density update.
+// scanObservation tracks one admission lease's initial scan. Lag is fixed before
+// publication; only the receiver writes bytes. Completion reads the final count
+// after the atomic INITIALIZED marker publishes it. Abort does not read it.
+// No mutex is needed, and hot observations precede event-memory admission.
 type scanObservation struct {
-	// mu serializes event reception with request completion and abort.
-	mu sync.Mutex
-	// lag is fixed immediately before sending the request, not scan duration.
+	// lag is fixed before publishing the request, not the scan duration.
 	lag time.Duration
 	// bytes counts row memory before the first INITIALIZED marker.
 	bytes uint64
-	// initialized records receipt of the marker, not successful processing.
-	initialized bool
+	// initialized publishes the final byte count to successful completion.
+	// It records receipt of the marker, not successful processing.
+	initialized atomic.Bool
 }

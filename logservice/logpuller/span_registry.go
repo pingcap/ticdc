@@ -77,9 +77,9 @@ type subscribedSpan struct {
 	// baseScanPriority is the minimum priority for every Region in this subscription.
 	baseScanPriority ScanPriorityLevel
 	priorityPolicy   scanPriorityPolicy
-	// scanDensity is shared by subscribed spans of the same table. Access is
-	// guarded by memoryQuotaController.scanMu.
-	scanDensity *tableScanDensity
+	// scanDensity is shared by subscribed spans of the same table. Atomic access
+	// lets reception observe density while subscription cleanup detaches it.
+	scanDensity atomic.Pointer[tableScanDensity]
 }
 
 // spanRegistry tracks subscribed spans and owns span-level background maintenance.

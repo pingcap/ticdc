@@ -246,11 +246,19 @@ is blocked.
 
 One density value is shared by subscribed spans of each `(keyspace, table)`.
 New tables use the Puller's global density until their own observations arrive.
-Both statistics rise immediately for higher observed density. Successful scan
-completion lowers density using `D = 0.9 * D + 0.1 * observedDensity`. Partial
+Higher density observations raise either statistic without smoothing when the
+atomic update succeeds. Successful scan completion lowers density using
+`D = 0.9 * D + 0.1 * observedDensity`. Partial
 and failed scans only raise density. Zero-lag requests provide no observation.
 Table statistics are removed when the last subscribed span drains. The global
 statistic remains available to subsequent subscriptions.
+
+Density observations do not acquire mutexes. Shared estimates use atomic loads
+and one CAS attempt per update; a competing update may drop the sample without
+retrying. Rates and the completed-observation flag are approximate snapshots.
+The receiver owns each request's byte count and publishes its final value with
+an atomic `INITIALIZED` flag. Abort does not read that count. Table membership
+and scan reservations still use the existing admission lock, outside observation.
 
 With an observed density `D`, the reservation is computed as follows.
 

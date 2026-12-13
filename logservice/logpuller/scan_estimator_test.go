@@ -93,9 +93,9 @@ func TestScanDensityAdmission(t *testing.T) {
 		quota.ReleaseScan(bytes)
 	}
 	quota.observeScan(span, 0, false)
-	rate := span.scanDensity.density.bytesPerSecond
+	rate := span.scanDensity.Load().density.bytesPerSecond()
 	quota.observeScan(span, 0, true)
-	require.InDelta(t, rate*0.9, span.scanDensity.density.bytesPerSecond, 1e-9)
+	require.InDelta(t, rate*0.9, span.scanDensity.Load().density.bytesPerSecond(), 1e-9)
 
 	// Actual event pressure still blocks cold scans.
 	quota.observeScan(span, 0, true)
@@ -114,13 +114,13 @@ func TestScanDensityTableSharingAndFallback(t *testing.T) {
 	for _, span := range []*subscribedSpan{first, second, other, otherKeyspace} {
 		quota.registerSpan(span)
 	}
-	require.Same(t, first.scanDensity, second.scanDensity)
-	require.NotSame(t, first.scanDensity, otherKeyspace.scanDensity)
+	require.Same(t, first.scanDensity.Load(), second.scanDensity.Load())
+	require.NotSame(t, first.scanDensity.Load(), otherKeyspace.scanDensity.Load())
 	quota.observeScan(first, 100, true)
 	quota.observeScan(other, 0, true)
-	require.Equal(t, float64(100), second.scanDensity.density.bytesPerSecond)
-	require.Equal(t, float64(90), other.scanDensity.density.bytesPerSecond)
-	require.False(t, otherKeyspace.scanDensity.density.observed)
+	require.Equal(t, float64(100), second.scanDensity.Load().density.bytesPerSecond())
+	require.Equal(t, float64(90), other.scanDensity.Load().density.bytesPerSecond())
+	require.False(t, otherKeyspace.scanDensity.Load().density.observed.Load())
 
 	currentTs := setTestQuotaSpanLag(otherKeyspace, 24*time.Hour)
 	region := newTestQuotaRegion(otherKeyspace)
@@ -136,7 +136,7 @@ func TestScanDensityTableSharingAndFallback(t *testing.T) {
 	quota.unregisterSpan(other)
 	quota.unregisterSpan(otherKeyspace)
 	require.Empty(t, quota.tableDensity)
-	require.True(t, quota.scanDensity.observed)
+	require.True(t, quota.scanDensity.observed.Load())
 }
 
 func TestScanObservationLifecycle(t *testing.T) {
@@ -168,15 +168,15 @@ func TestScanObservationLifecycle(t *testing.T) {
 			worker.dispatchRegionChangeEvents([]*cdcpb.Event{{RegionId: 1, RequestId: 1, Event: entries}})
 			pushed := <-ds.eventCh
 			require.Equal(t, uint64(regionRowSize(row)), request.bytes)
-			require.False(t, quota.scanDensity.observed)
+			require.False(t, quota.scanDensity.observed.Load())
 			if successful {
 				state.setInitialized()
 			} else {
 				state.abortScanIfNeeded()
 			}
-			require.Equal(t, successful, quota.scanDensity.observed)
+			require.Equal(t, successful, quota.scanDensity.observed.Load())
 			rate := float64(regionRowSize(row)) / request.lag.Seconds()
-			require.Equal(t, rate, quota.scanDensity.bytesPerSecond)
+			require.Equal(t, rate, quota.scanDensity.bytesPerSecond())
 			require.False(t, request.finish())
 			require.False(t, request.abort())
 			quota.ReleaseEvent(pushed.memoryBytes)
@@ -198,6 +198,7 @@ func TestScanObservationBeforeEventBackpressure(t *testing.T) {
 	}
 	region := prepareRegionForSendTest(createTestRegionInfo(1, 1))
 	region.lockedRangeState.ResolvedTs.Store(oracle.GoTimeToTS(time.Now().Add(-time.Hour)))
+	quota.registerSpan(region.subscribedSpan)
 	request := admitRegionRequest(t, controller, region)
 	request.startObservation(oracle.GoTimeToTS(time.Now()))
 	state := newRegionFeedState(region, 1, worker, request, nil)
@@ -220,16 +221,139 @@ func TestScanObservationBeforeEventBackpressure(t *testing.T) {
 		quota.ReleaseEvent((<-ds.eventCh).memoryBytes)
 	})
 	require.Eventually(t, func() bool {
-		quota.scanMu.Lock()
-		defer quota.scanMu.Unlock()
-		return quota.scanDensity.bytesPerSecond > 0 && quota.eventNotifier.waiters.Load() > 0
+		return quota.scanDensity.bytesPerSecond() > 0 && quota.eventNotifier.waiters.Load() > 0
 	}, time.Second, time.Millisecond)
 
 	// Cleanup can race with a receiver holding the request pointer.
 	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() { defer wg.Done(); state.abortScanIfNeeded() }()
-	go func() { defer wg.Done(); request.observeEntries(&cdcpb.Event_Entries_{}) }()
+	wg.Go(func() { state.abortScanIfNeeded() })
+	wg.Go(func() {
+		request.observeEntries(&cdcpb.Event_Entries_{Entries: &cdcpb.Event_Entries{Entries: []*cdcpb.Event_Row{
+			{Type: cdcpb.Event_PREWRITE, Value: []byte("late row")},
+		}}})
+	})
+	wg.Go(func() { quota.unregisterSpan(region.subscribedSpan) })
 	wg.Wait()
 	require.Zero(t, getMemoryQuotaTestState(quota).scanUsed)
+}
+
+func TestScanObservationWithoutAdmissionLock(t *testing.T) {
+	controller := newTestRegionAdmissionController(10, 1)
+	quota := controller.memoryQuota
+	region := prepareRegionForSendTest(createTestRegionInfo(1, 1))
+	region.lockedRangeState.ResolvedTs.Store(oracle.GoTimeToTS(time.Now().Add(-time.Hour)))
+	quota.registerSpan(region.subscribedSpan)
+	request := admitRegionRequest(t, controller, region)
+	request.startObservation(oracle.GoTimeToTS(time.Now()))
+	t.Cleanup(func() { request.abort() })
+	row := &cdcpb.Event_Row{Type: cdcpb.Event_PREWRITE, Value: []byte("value")}
+
+	// Reception and successful observation must finish even while admission
+	// owns scanMu. The timeout detects accidental reintroduction of this lock.
+	quota.scanMu.Lock()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		request.observeEntries(&cdcpb.Event_Entries_{Entries: &cdcpb.Event_Entries{Entries: []*cdcpb.Event_Row{
+			row,
+			{Type: cdcpb.Event_INITIALIZED},
+			{Type: cdcpb.Event_COMMITTED, Value: make([]byte, 1024)},
+		}}})
+		request.completeObservation(true)
+	}()
+	completed := false
+	select {
+	case <-done:
+		completed = true
+	case <-time.After(5 * time.Second):
+	}
+	quota.scanMu.Unlock()
+	<-done
+	require.True(t, completed, "density observations waited for the admission lock")
+	require.Equal(t, uint64(regionRowSize(row)), request.bytes)
+	require.True(t, quota.scanDensity.observed.Load())
+	require.Positive(t, quota.scanDensity.bytesPerSecond())
+}
+
+func TestScanDensityConcurrentObservations(t *testing.T) {
+	const (
+		workers = 8
+		samples = 1000
+		mib     = uint64(1024 * 1024)
+	)
+	quota := newMemoryQuotaController(1024*mib, 8*mib)
+	first := newTestQuotaSpan(1)
+	second := newTestQuotaSpan(2)
+	first.span.TableID = 1
+	second.span.TableID = 1
+	quota.registerSpan(first)
+	quota.registerSpan(second)
+	require.Same(t, first.scanDensity.Load(), second.scanDensity.Load())
+	currentTs := setTestQuotaSpanLag(second, 24*time.Hour)
+	region := newTestQuotaRegion(second)
+	original, _, ok := quota.AcquireScan(region, currentTs)
+	require.True(t, ok)
+	quota.ReleaseScan(original)
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for worker := range workers {
+		wg.Go(func() {
+			<-start
+			span := first
+			if worker%2 == 0 {
+				span = second
+			}
+			for sample := range samples {
+				quota.observeScan(span, float64(sample+worker), sample%8 == 0)
+			}
+		})
+	}
+	close(start)
+	// Detaching a span may race with a receiver retaining its table pointer.
+	quota.unregisterSpan(first)
+	for range samples {
+		bytes, _, admitted := quota.AcquireScan(region, currentTs)
+		require.True(t, admitted)
+		require.GreaterOrEqual(t, bytes, 4*mib)
+		require.LessOrEqual(t, bytes, original)
+		quota.ReleaseScan(bytes)
+	}
+	wg.Wait()
+	require.True(t, quota.scanDensity.observed.Load())
+	require.GreaterOrEqual(t, quota.scanDensity.bytesPerSecond(), float64(0))
+	require.LessOrEqual(t, quota.scanDensity.bytesPerSecond(), float64(samples+workers))
+	require.True(t, second.scanDensity.Load().density.observed.Load())
+	quota.unregisterSpan(second)
+	require.Empty(t, quota.tableDensity)
+}
+
+func BenchmarkScanDensityObservation(b *testing.B) {
+	for _, parallel := range []bool{false, true} {
+		name := "serial"
+		if parallel {
+			name = "parallel"
+		}
+		b.Run(name, func(b *testing.B) {
+			quota := newMemoryQuotaController(1024*1024*1024, 8*1024*1024)
+			span := newTestQuotaSpan(1)
+			quota.registerSpan(span)
+			quota.observeScan(span, 0, true)
+			b.ReportAllocs()
+			b.ResetTimer()
+			if parallel {
+				b.RunParallel(func(pb *testing.PB) {
+					sample := 0
+					for pb.Next() {
+						sample++
+						quota.observeScan(span, float64(sample), sample%8 == 0)
+					}
+				})
+			} else {
+				for sample := range b.N {
+					quota.observeScan(span, float64(sample), sample%8 == 0)
+				}
+			}
+		})
+	}
 }
