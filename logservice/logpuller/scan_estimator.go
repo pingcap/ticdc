@@ -21,10 +21,10 @@ import (
 )
 
 const (
-	// scanDensityDecreaseWeight controls how fast density falls. If the estimate
-	// is 6 MiB/hour, a successful empty scan lowers it to 0.9*6 + 0.1*0 = 5.4
-	// MiB/hour. An unfinished scan with no rows leaves it at 6 MiB/hour.
-	scanDensityDecreaseWeight = 0.1
+	// scanDensityUpdateWeight is the weight of each new sample in the moving
+	// average. Starting from a measured zero, a 100 MiB/hour sample raises the
+	// estimate to 10 MiB/hour. The next empty scan lowers it to 9 MiB/hour.
+	scanDensityUpdateWeight = 0.1
 
 	// scanPredictionSafetyFactor is the safety multiplier for the density estimate.
 	// scaledBytes = scanPredictionSafetyFactor * bytesPerSecond * lagSeconds
@@ -57,8 +57,7 @@ type tableScanDensity struct {
 // a sample of 6 MiB/hour, even if receiving those rows takes only two seconds.
 // The table and controller each use these samples to predict future scans.
 // Updates are approximate: a contended sample is dropped without retrying.
-// Only successful scans contribute samples. Higher rates take effect directly,
-// while lower rates reduce the estimate gradually.
+// Successful scans use the same exponential moving average for rises and falls.
 type scanWriteDensity struct {
 	// rateBits holds the float64 bits of the estimated bytes per second.
 	rateBits atomic.Uint64
@@ -76,16 +75,17 @@ func (d *scanWriteDensity) bytesPerSecond() float64 {
 func (d *scanWriteDensity) observe(rate float64, fallback *scanWriteDensity) {
 	previous := d.rateBits.Load()
 	current := math.Float64frombits(previous)
-	if fallback != nil && !d.observed.Load() {
-		// Smooth the first table sample against the global estimate used for
-		// admission. An empty scan then lowers that estimate by only 10%.
-		current = max(current, fallback.bytesPerSecond())
+	hasEstimate := d.observed.Load()
+	// Seed a new table from the global estimate. Without either estimate,
+	// the first successful sample initializes the average at its full value.
+	if !hasEstimate && fallback != nil && fallback.observed.Load() {
+		current = fallback.bytesPerSecond()
+		hasEstimate = true
 	}
-	if rate < current {
-		rate = current + scanDensityDecreaseWeight*(rate-current)
+	if hasEstimate {
+		rate = current + scanDensityUpdateWeight*(rate-current)
 	}
-	// A competing update is good enough for prediction. Do not wait or spin;
-	// CAS also prevents a stale cold sample from overwriting a newer hot one.
+	// Drop the sample if another scan updated the estimate in the meantime.
 	d.rateBits.CompareAndSwap(previous, math.Float64bits(rate))
 	d.observed.Store(true)
 }

@@ -246,12 +246,16 @@ submits one sample. Aborted attempts and zero-lag requests contribute no sample.
 Retries start with a fresh byte count.
 
 One density value is shared by subscribed spans of each `(keyspace, table)`.
-New tables use the Puller's global density until their first successful scan.
-That scan uses the global estimate as the starting point for the table update.
-Higher samples raise the estimate immediately. Lower samples reduce it using
-`D = 0.9 * D + 0.1 * observedDensity`. A hot scan can therefore be underestimated
-until initialization succeeds. Event memory accounting and backpressure remain
-active throughout the scan.
+The first successful sample initializes the density when no estimate exists.
+New tables use the Puller's global estimate as the starting point for their
+first update. Both table and global estimates use the same exponential moving
+average for increases and decreases, `D = 0.9 * D + 0.1 * observedDensity`.
+For example, after an empty scan, a sample of 100 MiB/hour raises the estimate
+to 10 MiB/hour. Another empty scan lowers it to 9 MiB/hour.
+
+A sustained increase in writes can take several successful scans to show up
+in reservations. Event memory accounting and backpressure remain active
+throughout the scan.
 Table statistics are removed when the last subscribed span drains. The global
 statistic remains available to subsequent subscriptions.
 

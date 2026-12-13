@@ -54,8 +54,10 @@ func TestScanDensityAdmission(t *testing.T) {
 		quota.ReleaseScan(bytes)
 	}
 
-	// The same density produces larger reservations for older checkpoints.
-	quota.observeScan(span, float64(8*mib)/(24*time.Hour).Seconds())
+	// After an empty scan, an 80 MiB sample raises the 24-hour estimate to
+	// 8 MiB. The same density produces larger reservations for older checkpoints.
+	hotRate := float64(80*mib) / (24 * time.Hour).Seconds()
+	quota.observeScan(span, hotRate)
 	for _, tc := range []struct {
 		lag      time.Duration
 		expected uint64
@@ -70,8 +72,9 @@ func TestScanDensityAdmission(t *testing.T) {
 		quota.ReleaseScan(bytes)
 	}
 
-	// A completed hot scan raises reservations for subsequent requests.
-	quota.observeScan(span, float64(original)/(24*time.Hour).Seconds())
+	// A second hot sample raises the estimate to 15.2 MiB per 24 hours.
+	// Doubling it now exceeds the lag-based cap.
+	quota.observeScan(span, hotRate)
 	var hotLeases []uint64
 	for {
 		bytes, _, ok := quota.AcquireScan(region, currentTs)
@@ -97,6 +100,24 @@ func TestScanDensityAdmission(t *testing.T) {
 	quota.ReleaseEvent(quota.pauseLowPriorityLimit)
 }
 
+func TestScanDensitySmoothsHotRegion(t *testing.T) {
+	quota := newMemoryQuotaController(1024*1024*1024, 8*1024*1024)
+	span := newTestQuotaSpan(1)
+	quota.registerSpan(span)
+	table := &span.scanDensity.Load().density
+	const mibPerHour = 1024 * 1024 / 3600.0
+	quota.observeScan(span, 0)
+	for _, tc := range []struct{ sample, expected float64 }{
+		{100, 10},
+		{0, 9},
+		{100, 18.1},
+	} {
+		quota.observeScan(span, tc.sample*mibPerHour)
+		require.InDelta(t, tc.expected, table.bytesPerSecond()/mibPerHour, 1e-9)
+		require.InDelta(t, tc.expected, quota.scanDensity.bytesPerSecond()/mibPerHour, 1e-9)
+	}
+}
+
 func TestScanDensityTableSharingAndFallback(t *testing.T) {
 	quota := newMemoryQuotaController(1024*1024*1024, 8*1024*1024)
 	first := &subscribedSpan{span: heartbeatpb.TableSpan{TableID: 1}}
@@ -120,6 +141,10 @@ func TestScanDensityTableSharingAndFallback(t *testing.T) {
 	estimate := quota.estimateScanSizeLocked(region, currentTs)
 	quota.scanMu.Unlock()
 	require.Equal(t, uint64(2*90*24*3600), estimate)
+	// A new table's first hot sample also uses the global estimate of 90.
+	quota.observeScan(otherKeyspace, 190)
+	require.Equal(t, float64(100), otherKeyspace.scanDensity.Load().density.bytesPerSecond())
+	require.Equal(t, float64(100), quota.scanDensity.bytesPerSecond())
 	quota.unregisterSpan(first)
 	require.Len(t, quota.tableDensity, 3)
 	quota.unregisterSpan(second)
