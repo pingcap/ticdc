@@ -36,10 +36,13 @@ import (
 	"github.com/pingcap/ticdc/pkg/pdutil"
 	"github.com/pingcap/ticdc/pkg/txnutil/gc"
 	"github.com/pingcap/ticdc/server/watcher"
+	"github.com/pingcap/ticdc/utils/chann"
+	"github.com/pingcap/ticdc/utils/threadpool"
 	"github.com/stretchr/testify/require"
 	pdgc "github.com/tikv/pd/client/clients/gc"
 	"github.com/tikv/pd/client/constants"
 	"go.uber.org/atomic"
+	"golang.org/x/sync/semaphore"
 )
 
 func newTestCoordinatorWithGCManager(
@@ -78,8 +81,9 @@ func newTestCoordinatorWithGCManager(
 		gcManager:  gcManager,
 		pdClock:    pdutil.NewClock4Test(),
 
-		gcCleaner:   gccleaner.New(nil),
-		gcCleanupCh: make(chan struct{}, 1),
+		gcCleaner:     gccleaner.New(nil),
+		gcCleanupCh:   make(chan struct{}, 1),
+		classicGCLock: semaphore.NewWeighted(1),
 	}
 	return co, changefeedDB
 }
@@ -374,6 +378,21 @@ func TestClassicGCRefreshWaitsForDeletion(t *testing.T) {
 	require.NoError(t, <-refreshed)
 }
 
+func TestClassicGCCleanupCanTimeOutWaitingForRefresh(t *testing.T) {
+	if !kerneltype.IsClassic() {
+		t.Skip("classic mode only")
+	}
+	synctest.Test(t, func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		co, _ := newTestCoordinatorWithGCManager(t, mock_changefeed.NewMockBackend(ctrl), gc.NewMockManager(ctrl))
+		require.NoError(t, co.classicGCLock.Acquire(context.Background(), 1))
+		defer co.classicGCLock.Release(1)
+		ctx, cancel := context.WithTimeout(context.Background(), gcBarrierCleanupTimeout)
+		defer cancel()
+		require.ErrorIs(t, co.deleteGlobalGCSafepointIfUnused(ctx), context.DeadlineExceeded)
+	})
+}
+
 func TestNextGenGCRefreshUsesOldestCheckpointInKeyspace(t *testing.T) {
 	if !kerneltype.IsNextGen() {
 		t.Skip("next-gen mode only")
@@ -483,11 +502,41 @@ func TestNextGenSharedGCScopeCleanupReusesResolutions(t *testing.T) {
 	require.NoError(t, err)
 	finished.State = config.StateFinished
 	feed.SetInfo(finished)
-	resolve(active)
+	for _, keyspace := range []common.KeyspaceMeta{first, second, active} {
+		resolve(keyspace)
+	}
 	manager.EXPECT().DeleteKeyspaceGCBarrier(gomock.Any(), constants.NullKeyspaceID, gomock.InAnyOrder([]common.KeyspaceMeta{first, second, active})).Return(nil)
 	_, err = co.updateAllKeyspaceGcBarriers(context.Background())
 	require.NoError(t, err)
 	require.Empty(t, co.knownKeyspaceGCBarriers)
+}
+
+func TestNextGenGCCleanupRechecksScopeAfterFailedDelete(t *testing.T) {
+	if !kerneltype.IsNextGen() {
+		t.Skip("next-gen mode only")
+	}
+	ctrl := gomock.NewController(t)
+	manager := gc.NewMockManager(ctrl)
+	co, db := newTestCoordinatorWithGCManager(t, mock_changefeed.NewMockBackend(ctrl), manager)
+	removed := common.KeyspaceMeta{ID: 1, Name: "removed"}
+	active := common.KeyspaceMeta{ID: 2, Name: "active"}
+	co.knownKeyspaceGCBarriers = map[common.KeyspaceMeta]*uint32{removed: nil}
+	id := common.NewChangeFeedIDWithName("feed", active.Name)
+	db.AddAbsentChangefeed(changefeed.NewChangefeed(id, &config.ChangeFeedInfo{
+		ChangefeedID: id, KeyspaceID: active.ID, State: config.StateNormal, Config: config.GetDefaultReplicaConfig(),
+	}, 100, false))
+
+	gomock.InOrder(
+		manager.EXPECT().ResolveKeyspaceGCScope(gomock.Any(), removed.ID).Return(removed.ID, nil),
+		manager.EXPECT().DeleteKeyspaceGCBarrier(gomock.Any(), removed.ID, []common.KeyspaceMeta{removed}).Return(context.DeadlineExceeded),
+		manager.EXPECT().ResolveKeyspaceGCScope(gomock.Any(), removed.ID).Return(constants.NullKeyspaceID, nil),
+		manager.EXPECT().ResolveKeyspaceGCScope(gomock.Any(), removed.ID).Return(constants.NullKeyspaceID, nil),
+		manager.EXPECT().ResolveKeyspaceGCScope(gomock.Any(), active.ID).Return(constants.NullKeyspaceID, nil),
+	)
+	for range 3 {
+		co.cleanupGCBarriers(context.Background())
+		require.Contains(t, co.knownKeyspaceGCBarriers, removed)
+	}
 }
 
 func TestNextGenGCCleanupMakesProgressWhenScopeDiscoveryTimesOut(t *testing.T) {
@@ -649,8 +698,17 @@ func TestRemoveLastChangefeedDeletesSafepoint(t *testing.T) {
 		SetChangefeedProgress(gomock.Any(), cfID, config.ProgressRemoving).
 		Return(nil).
 		Times(1)
+	var deleted atomic.Bool
 	if kerneltype.IsClassic() {
-		gcManager.EXPECT().TryDeleteServiceGCSafepoint(gomock.Any()).Return(nil)
+		co.mc = messaging.NewMockMessageCenter()
+		co.eventCh = chann.NewAutoDrainChann[*Event]()
+		co.controller.taskScheduler = threadpool.NewThreadPool(1)
+		_, co.cancel = context.WithCancel(context.Background())
+		t.Cleanup(co.Stop)
+		gcManager.EXPECT().TryDeleteServiceGCSafepoint(gomock.Any()).DoAndReturn(func(context.Context) error {
+			deleted.Store(true)
+			return nil
+		})
 	} else {
 		otherID := common.NewChangeFeedIDWithName("other-feed", "other-keyspace")
 		other := changefeed.NewChangefeed(otherID, &config.ChangeFeedInfo{
@@ -668,6 +726,7 @@ func TestRemoveLastChangefeedDeletesSafepoint(t *testing.T) {
 			gcManager.EXPECT().DeleteKeyspaceGCBarrier(gomock.Any(), keyspace.ID, []common.KeyspaceMeta{keyspace}).Return(context.DeadlineExceeded),
 			gcManager.EXPECT().ResolveKeyspaceGCScope(gomock.Any(), otherKeyspace.ID).Return(otherKeyspace.ID, nil),
 			gcManager.EXPECT().TryUpdateKeyspaceGCBarrier(gomock.Any(), otherKeyspace.ID, []common.KeyspaceMeta{otherKeyspace}, uint64(200)).Return(true, nil),
+			gcManager.EXPECT().ResolveKeyspaceGCScope(gomock.Any(), keyspace.ID).Return(keyspace.ID, nil),
 			gcManager.EXPECT().DeleteKeyspaceGCBarrier(gomock.Any(), keyspace.ID, []common.KeyspaceMeta{keyspace}).Return(nil),
 		)
 	}
@@ -689,20 +748,27 @@ func TestRemoveLastChangefeedDeletesSafepoint(t *testing.T) {
 
 	require.NoError(t, <-errCh)
 	require.Equal(t, uint64(101), <-cpCh)
+	if kerneltype.IsClassic() {
+		// Stop before the coordinator event loop can perform any cleanup.
+		co.Stop()
+		require.True(t, deleted.Load())
+		return
+	}
 	select {
 	case <-co.gcCleanupCh:
 	default:
 		t.Fatal("removal did not wake GC cleanup")
 	}
 	co.cleanupGCBarriers(context.Background())
-	if kerneltype.IsNextGen() {
-		_, err := co.updateAllKeyspaceGcBarriers(context.Background())
-		require.NoError(t, err)
-		require.NotContains(t, co.knownKeyspaceGCBarriers, common.KeyspaceMeta{ID: 1, Name: cfID.Keyspace()})
-	}
+	_, err := co.updateAllKeyspaceGcBarriers(context.Background())
+	require.NoError(t, err)
+	require.NotContains(t, co.knownKeyspaceGCBarriers, common.KeyspaceMeta{ID: 1, Name: cfID.Keyspace()})
 }
 
-func TestRemoveChangefeedReturnsWhileGCRefreshInFlight(t *testing.T) {
+func TestNextGenRemoveChangefeedReturnsWhileGCRefreshInFlight(t *testing.T) {
+	if !kerneltype.IsNextGen() {
+		t.Skip("next-gen mode only")
+	}
 	original := stopChangefeedWaitInterval
 	stopChangefeedWaitInterval = time.Millisecond
 	t.Cleanup(func() { stopChangefeedWaitInterval = original })
@@ -734,41 +800,22 @@ func TestRemoveChangefeedReturnsWhileGCRefreshInFlight(t *testing.T) {
 			return ctx.Err()
 		}
 	}
-	if kerneltype.IsClassic() {
-		gomock.InOrder(
-			manager.EXPECT().TryUpdateServiceGCSafepoint(gomock.Any(), uint64(99)).
-				DoAndReturn(func(ctx context.Context, _ uint64) (bool, error) {
-					err := blockRefresh(ctx)
-					return err == nil, err
-				}),
-			manager.EXPECT().TryDeleteServiceGCSafepoint(gomock.Any()).DoAndReturn(func(ctx context.Context) error {
+	gomock.InOrder(
+		manager.EXPECT().ResolveKeyspaceGCScope(gomock.Any(), keyspace.ID).
+			DoAndReturn(func(ctx context.Context, _ uint32) (uint32, error) { return keyspace.ID, blockRefresh(ctx) }),
+		manager.EXPECT().TryUpdateKeyspaceGCBarrier(gomock.Any(), keyspace.ID, []common.KeyspaceMeta{keyspace}, uint64(99)).Return(true, nil),
+		manager.EXPECT().ResolveKeyspaceGCScope(gomock.Any(), keyspace.ID).Return(keyspace.ID, nil),
+		manager.EXPECT().DeleteKeyspaceGCBarrier(gomock.Any(), keyspace.ID, []common.KeyspaceMeta{keyspace}).
+			DoAndReturn(func(ctx context.Context, _ uint32, _ []common.KeyspaceMeta) error {
 				deleted <- ctx.Err()
 				return ctx.Err()
 			}),
-		)
-	} else {
-		gomock.InOrder(
-			manager.EXPECT().ResolveKeyspaceGCScope(gomock.Any(), keyspace.ID).
-				DoAndReturn(func(ctx context.Context, _ uint32) (uint32, error) { return keyspace.ID, blockRefresh(ctx) }),
-			manager.EXPECT().TryUpdateKeyspaceGCBarrier(gomock.Any(), keyspace.ID, []common.KeyspaceMeta{keyspace}, uint64(99)).Return(true, nil),
-			manager.EXPECT().ResolveKeyspaceGCScope(gomock.Any(), keyspace.ID).Return(keyspace.ID, nil),
-			manager.EXPECT().DeleteKeyspaceGCBarrier(gomock.Any(), keyspace.ID, []common.KeyspaceMeta{keyspace}).
-				DoAndReturn(func(ctx context.Context, _ uint32, _ []common.KeyspaceMeta) error {
-					deleted <- ctx.Err()
-					return ctx.Err()
-				}),
-		)
-	}
+	)
 	runDone, refreshDone := make(chan error, 1), make(chan error, 1)
 	go func() { runDone <- co.run(ctx) }()
 	go func() {
-		if kerneltype.IsClassic() {
-			_, err := co.updateGlobalGcSafepoint(ctx)
-			refreshDone <- err
-		} else {
-			_, err := co.updateAllKeyspaceGcBarriers(ctx)
-			refreshDone <- err
-		}
+		_, err := co.updateAllKeyspaceGcBarriers(ctx)
+		refreshDone <- err
 	}()
 	select {
 	case <-started:

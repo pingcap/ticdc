@@ -235,6 +235,85 @@ func TestPruneIdleKeyspaces(t *testing.T) {
 	require.NotContains(t, store.tombstoneKeyspaces, meta.ID)
 }
 
+func TestRetireIdleKeyspaceDoesNotBlockAnotherKeyspaceSchemaRead(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	idleCtx, cancelIdle := context.WithCancel(ctx)
+	defer cancelIdle()
+	idle := common.KeyspaceMeta{ID: 1, Name: "idle"}
+	active := common.KeyspaceMeta{ID: 2, Name: "active"}
+	idleStore := &keyspaceSchemaStore{
+		ctx: idleCtx, cancel: cancelIdle, gcKeeper: &schemaStoreGCKeeper{keyspaceMeta: idle},
+	}
+
+	const tableID = 21
+	tableInfo := common.WrapTableInfo("test", &model.TableInfo{ID: tableID, Name: ast.NewCIStr("items")})
+	versions := newEmptyVersionedTableInfoStore(tableID)
+	versions.addInitialTableInfo(tableInfo, 100)
+	versions.setTableInfoInitialized()
+	activeStore := &keyspaceSchemaStore{
+		ctx:         ctx,
+		dataStorage: &persistentStorage{tableInfoStoreMap: map[int64]*versionedTableInfoStore{tableID: versions}},
+	}
+	activeStore.resolvedTs.Store(100)
+
+	mockCtrl := gomock.NewController(t)
+	etcdCli := etcd.NewMockClient(mockCtrl)
+	cdcEtcd := etcd.NewMockCDCEtcdClient(mockCtrl)
+	cdcEtcd.EXPECT().GetClusterID().Return("test-cluster")
+	cdcEtcd.EXPECT().GetEtcdClient().Return(etcdCli)
+	started, release, retired := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	prefix := etcd.GetEtcdKeyChangeFeedList("test-cluster", idle.Name) + "/"
+	etcdCli.EXPECT().Get(gomock.Any(), prefix, gomock.Any(), gomock.Any()).
+		DoAndReturn(func(ctx context.Context, _ string, _ ...clientv3.OpOption) (*clientv3.GetResponse, error) {
+			close(started)
+			select {
+			case <-release:
+				return &clientv3.GetResponse{Count: 1}, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		})
+	store := &schemaStore{
+		ctx: ctx, cancel: cancel, etcdCli: cdcEtcd,
+		keyspaceSchemaStoreMap: map[uint32]*keyspaceSchemaStore{idle.ID: idleStore, active.ID: activeStore},
+	}
+	go func() {
+		store.retireIdleKeyspace(ctx, idleStore)
+		close(retired)
+	}()
+	defer func() {
+		close(release)
+		<-retired
+	}()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("retirement did not reach the metadata recheck")
+	}
+
+	type result struct {
+		info *common.TableInfo
+		err  error
+	}
+	read := make(chan result, 1)
+	go func() {
+		info, err := store.GetTableInfo(ctx, active, tableID, 100)
+		read <- result{info: info, err: err}
+	}()
+	select {
+	case res := <-read:
+		require.NoError(t, res.err)
+		require.Same(t, tableInfo, res.info)
+	case <-time.After(time.Second):
+		t.Fatal("metadata recheck blocked a schema read in another keyspace")
+	}
+
+	idleRequestCtx, cancelIdleRequest := context.WithCancel(ctx)
+	cancelIdleRequest()
+	require.ErrorIs(t, store.RegisterKeyspace(idleRequestCtx, idle), context.Canceled)
+}
+
 func TestRemoveTombstoneKeyspace(t *testing.T) {
 	const keyspaceID = uint32(42)
 	keyspaceMeta := common.KeyspaceMeta{ID: keyspaceID, Name: "tombstone-keyspace"}

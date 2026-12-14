@@ -29,6 +29,7 @@ import (
 	pd "github.com/tikv/pd/client"
 	pdgc "github.com/tikv/pd/client/clients/gc"
 	"go.uber.org/atomic"
+	"golang.org/x/sync/semaphore"
 )
 
 type noopGCManager struct{}
@@ -175,6 +176,7 @@ func TestTryClearEnsureGCSafepointDoesNotBlockChangefeedChanges(t *testing.T) {
 		gcCleaner:          gccleaner.New(pdClient),
 		lastTickTime:       time.Now(),
 		gcTickInterval:     100 * time.Millisecond,
+		classicGCLock:      semaphore.NewWeighted(1),
 	}
 
 	cfID := common.NewChangeFeedIDWithName("test", common.DefaultKeyspaceName)

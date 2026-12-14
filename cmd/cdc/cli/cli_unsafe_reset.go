@@ -79,6 +79,18 @@ func (o *unsafeResetOptions) run(cmd *cobra.Command) error {
 		return errors.Trace(err)
 	}
 
+	var keyspaceNameMap map[string]struct{}
+	if kerneltype.IsNextGen() {
+		_, infoMap, err := o.etcdClient.GetChangeFeeds(ctx)
+		if err != nil {
+			return errors.Trace(err)
+		}
+		keyspaceNameMap = make(map[string]struct{})
+		for key := range infoMap {
+			keyspaceNameMap[key.Keyspace] = struct{}{}
+		}
+	}
+
 	err = o.etcdClient.ClearAllCDCInfo(ctx)
 	if err != nil {
 		return errors.Trace(err)
@@ -95,16 +107,6 @@ func (o *unsafeResetOptions) run(cmd *cobra.Command) error {
 			return errors.Trace(err)
 		}
 	} else {
-		// Next gen mode, remove gc barriers
-		_, infoMap, err := o.etcdClient.GetChangeFeeds(ctx)
-		if err != nil {
-			return errors.Trace(err)
-		}
-
-		keyspaceNameMap := make(map[string]struct{})
-		for key := range infoMap {
-			keyspaceNameMap[key.Keyspace] = struct{}{}
-		}
 		removeKeyspaceGCBarrier(ctx, o.pdClient, o.etcdClient.GetGCServiceID(), keyspaceNameMap)
 	}
 
@@ -139,7 +141,7 @@ func removeKeyspaceGCBarrier(ctx context.Context, pdCli pd.Client, serviceID str
 			log.Warn("load keyspace error", zap.String("keyspace", keyspace), zap.Error(err))
 			continue
 		}
-		err = gc.UnifyDeleteGcSafepoint(ctx, pdCli, keyspaceMeta.GetId(), serviceID)
+		err = gc.DeleteCoordinatorGCSafepoint(ctx, pdCli, keyspaceMeta.GetId(), serviceID)
 		if err != nil {
 			log.Warn("DeleteGcSafepoint error", zap.Uint32("keyspaceID", keyspaceMeta.GetId()), zap.String("keyspace", keyspace), zap.String("serviceID", serviceID), zap.Error(err))
 			continue

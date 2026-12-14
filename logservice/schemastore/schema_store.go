@@ -395,31 +395,20 @@ func (s *schemaStore) Name() string {
 // acquireKeyspaceSchemaStore returns a store with its lifecycle read lock held.
 // The caller must call store.release when it no longer accesses the store.
 func (s *schemaStore) acquireKeyspaceSchemaStore(ctx context.Context, keyspaceMeta common.KeyspaceMeta) (*keyspaceSchemaStore, error) {
-	s.keyspaceLocker.RLock()
-	store, ok := s.keyspaceSchemaStoreMap[keyspaceMeta.ID]
-	if ok && !store.acquire() {
-		ok = false
-	}
-	s.keyspaceLocker.RUnlock()
-	if ok {
-		return store, nil
-	}
+	for {
+		s.keyspaceLocker.RLock()
+		store := s.keyspaceSchemaStoreMap[keyspaceMeta.ID]
+		if store != nil && store.retirementDone == nil && store.acquire() {
+			s.keyspaceLocker.RUnlock()
+			return store, nil
+		}
+		s.keyspaceLocker.RUnlock()
 
-	if err := s.RegisterKeyspace(ctx, keyspaceMeta); err != nil {
-		return nil, err
+		// Registration waits if this keyspace is being checked for retirement.
+		if err := s.RegisterKeyspace(ctx, keyspaceMeta); err != nil {
+			return nil, err
+		}
 	}
-
-	s.keyspaceLocker.RLock()
-	store, ok = s.keyspaceSchemaStoreMap[keyspaceMeta.ID]
-	if ok && !store.acquire() {
-		ok = false
-	}
-	s.keyspaceLocker.RUnlock()
-	if ok {
-		return store, nil
-	}
-
-	return nil, errors.ErrKeyspaceNotFound.FastGenByArgs(keyspaceMeta.ID)
 }
 
 func (s *schemaStore) Run(ctx context.Context) error {
@@ -832,30 +821,43 @@ func (s *schemaStore) retireIdleKeyspace(ctx context.Context, store *keyspaceSch
 		s.keyspaceLocker.Unlock()
 		return
 	}
-	// Recheck persisted metadata while local callers are excluded. A new
-	// changefeed may have been persisted and begun using this store since the
-	// first read. A canceled store only needs its keeper deletion retried.
-	if store.ctx.Err() == nil && (store.inUse() || !s.keyspaceHasNoChangefeeds(ctx, meta)) {
+	if store.ctx.Err() == nil && store.inUse() {
 		s.keyspaceLocker.Unlock()
 		return
 	}
+	// Reserve this keyspace while rechecking metadata. Readers and table
+	// registration for other keyspaces remain free to acquire their stores.
 	done := make(chan struct{})
 	store.retirementDone = done
+	s.keyspaceLocker.Unlock()
+	keeperRemoved := false
+	defer func() {
+		s.keyspaceLocker.Lock()
+		defer s.keyspaceLocker.Unlock()
+		if keeperRemoved && s.keyspaceSchemaStoreMap[meta.ID] == store {
+			delete(s.keyspaceSchemaStoreMap, meta.ID)
+		}
+		store.retirementDone = nil
+		close(done)
+	}()
+
+	// A canceled store only needs its keeper deletion retried.
+	if store.ctx.Err() == nil && !s.keyspaceHasNoChangefeeds(ctx, meta) {
+		return
+	}
+
+	s.keyspaceLocker.Lock()
+	if ctx.Err() != nil || s.ctx.Err() != nil || s.keyspaceSchemaStoreMap[meta.ID] != store {
+		s.keyspaceLocker.Unlock()
+		return
+	}
 	store.cancel()
 	s.keyspaceLocker.Unlock()
 
 	if err := store.close(); err != nil {
 		log.Warn("close idle schema store failed", zap.Any("keyspace", meta), zap.Error(err))
 	}
-	err := closeSchemaStoreGCKeeper(meta.ID, store.gcKeeper)
-
-	s.keyspaceLocker.Lock()
-	defer s.keyspaceLocker.Unlock()
-	if err == nil && s.keyspaceSchemaStoreMap[meta.ID] == store {
-		delete(s.keyspaceSchemaStoreMap, meta.ID)
-	}
-	store.retirementDone = nil
-	close(done)
+	keeperRemoved = closeSchemaStoreGCKeeper(meta.ID, store.gcKeeper) == nil
 }
 
 func (s *schemaStore) newInitializationContext(ctx context.Context) (context.Context, context.CancelFunc) {

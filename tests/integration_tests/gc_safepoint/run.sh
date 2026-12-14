@@ -38,7 +38,7 @@ function clear_gc_worker_safepoint() {
 function get_safepoint_key() {
 	local pd_addr=$1 prefix=$2 keys
 	keys=$(ETCDCTL_API=3 etcdctl --endpoints="$pd_addr" get "$prefix" --prefix --keys-only) || return 1
-	grep -E '/ticdc-default-[0-9]+$' <<<"$keys"
+	grep -E '/ticdc-default-[0-9]+(-keyspace-[0-9]+)?$' <<<"$keys"
 }
 
 function get_creation_protection_key() {
@@ -96,7 +96,7 @@ function check_native_resume_gc_boundary() {
 
 function resume_and_check_gc_protection() {
 	local pd_addr=$1 server=$2 changefeed=$3 safepoint_key=$4 keyspace=$5 native=$6
-	local resume_prefix="${safepoint_key}-resuming-${keyspace}_${changefeed}-"
+	local resume_prefix="${safepoint_key%-keyspace-*}-resuming-${keyspace}_${changefeed}-"
 	local resume_key resume_ts expected actual
 	enable_failpoint --name "$SKIP_GC_UPDATE_FAILPOINT" --expr 'return(true)'
 	resume_key=$(ETCDCTL_API=3 etcdctl --endpoints="$pd_addr" get "$resume_prefix" --prefix --keys-only)
@@ -215,6 +215,7 @@ function run_next_gen() {
 		# Match the coordinator's exact key and exclude temporary creation barriers.
 		ensure 5 get_safepoint_key "$pd_addr" "${keyspace_prefix}ticdc-default-"
 		safepoint_key=$(get_safepoint_key "$pd_addr" "${keyspace_prefix}ticdc-default-")
+		[[ "$safepoint_key" == *"-keyspace-$keyspace_id" ]]
 		keeper_key=$(get_schema_store_keeper_key "$pd_addr" "${keyspace_prefix}cdc_schema_store-keeper-")
 		cdc_cli_changefeed pause --server="$server" --changefeed-id="$first"
 		ensure 5 check_changefeed_state "$pd_addr" "$first" stopped null
@@ -336,8 +337,8 @@ function run() {
 	disable_failpoint --name "$SKIP_GC_UPDATE_FAILPOINT"
 	ensure 8 check_safepoint_cleared "$pd_addr" "$new_create_key"
 	cdc_cli_changefeed remove --pd="$pd_addr" --changefeed-id="$changefeed_id"
-
 	cleanup_process $CDC_BINARY
+	check_safepoint_cleared "$pd_addr" "$safepoint_key"
 }
 
 trap 'stop_test $WORK_DIR' EXIT
