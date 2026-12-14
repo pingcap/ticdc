@@ -605,6 +605,9 @@ func (c *coordinator) updateGCSafepoint(ctx context.Context) error {
 	if !c.Initialized() {
 		return nil
 	}
+	failpoint.Inject("SkipGCSafepointUpdate", func() {
+		failpoint.Return(nil)
+	})
 	// Cleanup added during this tick must wait for a later successful update.
 	c.gcCleaner.BeginGCTick()
 	var err error
