@@ -36,7 +36,6 @@ type cachedFastFlush struct {
 // All methods are single-goroutine owned by Conductor.
 type FastFlushPolicy struct {
 	allowDDL             bool
-	partitionZero        bool
 	outputRawChangeEvent bool
 	router               *eventrouter.EventRouter
 	tableMatcher         func(info *common.TableInfo, partition int32) bool
@@ -47,7 +46,8 @@ type FastFlushPolicy struct {
 
 // NewFastFlushPolicy constructs the runtime fast-flush policy from source topology
 // and routing rules. A nil policy allows fast flush unconditionally unless a table
-// is dynamically gated at runtime.
+// is dynamically gated at runtime. When DDLs are dispatched only to partition zero,
+// fast flush is disabled because a table's rows may arrive from other partitions.
 func NewFastFlushPolicy(
 	sourceType source.Kind,
 	reader source.Reader,
@@ -66,16 +66,11 @@ func NewFastFlushPolicy(
 		return &FastFlushPolicy{allowDDL: false}
 	}
 
-	partitionZero := config.ResolveDDLDispatchRule(protocol, replicaConfig.Sink.DDLDispatchRule) == config.DDLDispatchRulePartitionZero
-	hasSplit := hasSplittingKafkaDispatchRule(replicaConfig)
-	if !partitionZero && !hasSplit {
-		return nil
+	if config.ResolveDDLDispatchRule(protocol, replicaConfig.Sink.DDLDispatchRule) == config.DDLDispatchRulePartitionZero {
+		return &FastFlushPolicy{allowDDL: false}
 	}
-	if !hasSplit {
-		return &FastFlushPolicy{
-			allowDDL:      true,
-			partitionZero: partitionZero,
-		}
+	if !hasSplittingKafkaDispatchRule(replicaConfig) {
+		return nil
 	}
 
 	router := reader.(interface {
@@ -83,7 +78,6 @@ func NewFastFlushPolicy(
 	}).EventRouter()
 	return &FastFlushPolicy{
 		allowDDL:             true,
-		partitionZero:        partitionZero,
 		outputRawChangeEvent: replicaConfig.Sink.KafkaConfig.GetOutputRawChangeEvent(),
 		router:               router,
 		cache:                make(map[int64]cachedFastFlush),
@@ -107,9 +101,6 @@ func (p *FastFlushPolicy) AllowTable(info *common.TableInfo, partitionID int32) 
 	if !p.allowDDL {
 		return false
 	}
-	if p.partitionZero && partitionID != 0 {
-		return false
-	}
 	if p.router == nil || info == nil {
 		return p.router == nil
 	}
@@ -130,7 +121,7 @@ func (p *FastFlushPolicy) AllowTable(info *common.TableInfo, partitionID int32) 
 	case *partition.TablePartitionGenerator:
 		allowed = true
 	case *partition.IndexValuePartitionGenerator:
-		allowed = !p.partitionZero && !p.outputRawChangeEvent && g.IndexName == "" && !hasSecondaryUniqueKey(info)
+		allowed = !p.outputRawChangeEvent && g.IndexName == "" && !hasSecondaryUniqueKey(info)
 	default:
 		allowed = false
 	}
