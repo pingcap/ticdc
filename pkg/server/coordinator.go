@@ -38,7 +38,7 @@ type Coordinator interface {
 	// GetPersistedChangefeedInfo returns the latest backend-persisted changefeed info.
 	GetPersistedChangefeedInfo(ctx context.Context, id common.ChangeFeedID) (*config.ChangeFeedInfo, error)
 	// CreateChangefeed creates a new changefeed
-	CreateChangefeed(ctx context.Context, info *config.ChangeFeedInfo) error
+	CreateChangefeed(ctx context.Context, info *config.ChangeFeedInfo, gcServiceID string) error
 	// RemoveChangefeed gets a changefeed
 	RemoveChangefeed(ctx context.Context, id common.ChangeFeedID) (uint64, error)
 	// PauseChangefeed pauses a changefeed

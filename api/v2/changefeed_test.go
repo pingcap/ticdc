@@ -447,7 +447,7 @@ func (c *resumeNormalCoordinator) GetPersistedChangefeedInfo(ctx context.Context
 	}, nil
 }
 
-func (c *resumeNormalCoordinator) CreateChangefeed(ctx context.Context, info *config.ChangeFeedInfo) error {
+func (c *resumeNormalCoordinator) CreateChangefeed(ctx context.Context, info *config.ChangeFeedInfo, gcServiceID string) error {
 	return nil
 }
 

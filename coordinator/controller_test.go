@@ -758,15 +758,15 @@ func TestResumeChangefeed(t *testing.T) {
 	changefeedDB.AddStoppedChangefeed(cf)
 
 	// no changefeed
-	require.NotNil(t, controller.ResumeChangefeed(context.Background(), common.NewChangeFeedIDWithName("test2", common.DefaultKeyspaceName), 12, true))
+	require.NotNil(t, controller.ResumeChangefeed(context.Background(), common.NewChangeFeedIDWithName("test2", common.DefaultKeyspaceName), 12, true, ""))
 
 	backend.EXPECT().ResumeChangefeed(gomock.Any(), cfID, gomock.Any(), uint64(12)).
 		Return(nil, errors.New("failed")).Times(1)
-	require.NotNil(t, controller.ResumeChangefeed(context.Background(), cfID, 12, true))
+	require.NotNil(t, controller.ResumeChangefeed(context.Background(), cfID, 12, true, ""))
 	require.Equal(t, config.StateFailed, changefeedDB.GetByID(cfID).GetInfo().State)
 
-	expectResumeChangefeed(t, backend, cfID, cf, 12)
-	require.Nil(t, controller.ResumeChangefeed(context.Background(), cfID, 12, false))
+	expectResumeChangefeed(t, backend, cfID, cf, 1)
+	require.Nil(t, controller.ResumeChangefeed(context.Background(), cfID, 12, false, ""))
 	require.Equal(t, config.StateNormal, changefeedDB.GetByID(cfID).GetInfo().State)
 }
 
@@ -790,7 +790,7 @@ func TestResumeChangefeedNormalState(t *testing.T) {
 	}, 1, true)
 	changefeedDB.AddReplicatingMaintainer(cf, "node1")
 
-	err := controller.ResumeChangefeed(context.Background(), cfID, 12, true)
+	err := controller.ResumeChangefeed(context.Background(), cfID, 12, true, "")
 	require.True(t, errors.ErrChangefeedUpdateRefused.Equal(err))
 
 	changefeed := controller.changefeedDB.GetByID(cfID)
@@ -820,7 +820,7 @@ func TestResumeChangefeedOverwriteUpdatesLastSavedCheckpointTs(t *testing.T) {
 
 	newCheckpointTs := uint64(120)
 	expectResumeChangefeed(t, backend, cfID, cf, newCheckpointTs)
-	require.Nil(t, controller.ResumeChangefeed(context.Background(), cfID, newCheckpointTs, true))
+	require.Nil(t, controller.ResumeChangefeed(context.Background(), cfID, newCheckpointTs, true, ""))
 	require.Equal(t, newCheckpointTs, changefeedDB.GetByID(cfID).GetLastSavedCheckPointTs())
 }
 
@@ -857,7 +857,7 @@ func TestResumeChangefeedIgnoresStaleMaintainerErrorAndSchedules(t *testing.T) {
 	require.NotNil(t, err)
 
 	expectResumeChangefeed(t, backend, cfID, cf, 100)
-	require.NoError(t, controller.ResumeChangefeed(context.Background(), cfID, 100, false))
+	require.NoError(t, controller.ResumeChangefeed(context.Background(), cfID, 100, false, ""))
 
 	// The changefeed should be enqueued for scheduling and should not be blocked by the stale error.
 	waiting, _ := changefeedDB.GetWaitingSchedulingChangefeeds(10)
@@ -903,7 +903,7 @@ func TestResumeChangefeedUsesBackendReturnedInfo(t *testing.T) {
 			return backendInfo, nil
 		}).Times(1)
 
-	require.NoError(t, controller.ResumeChangefeed(context.Background(), cfID, 100, false))
+	require.NoError(t, controller.ResumeChangefeed(context.Background(), cfID, 100, false, ""))
 	require.Equal(t, "mysql://upstream:4000", changefeedDB.GetByID(cfID).GetInfo().SinkURI)
 	require.Equal(t, config.StateNormal, changefeedDB.GetByID(cfID).GetInfo().State)
 }

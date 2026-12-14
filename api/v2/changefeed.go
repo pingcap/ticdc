@@ -219,33 +219,18 @@ func (h *OpenAPIV2) CreateChangefeed(c *gin.Context) {
 
 	// Ensure the start ts is valid in the next 3600 seconds, aka 1 hour
 	const ensureTTL = 60 * 60
-	createGcServiceID := h.server.GetEtcdClient().GetEnsureGCServiceID(gc.EnsureGCServiceCreating)
-	if err = gc.EnsureChangefeedStartTsSafety(
-		ctx,
-		h.server.GetPdClient(),
-		createGcServiceID,
-		keyspaceMeta.GetId(),
-		changefeedID,
-		ensureTTL, cfg.StartTs); err != nil {
-		if !errors.ErrStartTsBeforeGC.Equal(err) {
-			_ = c.Error(errors.ErrPDEtcdAPIError.Wrap(err))
-			return
-		}
-		_ = c.Error(err)
-		return
-	}
+	createGcServiceID := h.newTemporaryGCServiceID(gc.EnsureGCServiceCreating, changefeedID)
 
 	defer func() {
 		if err == nil {
 			return
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		undoErr := gc.UndoEnsureChangefeedStartTsSafety(
+		undoErr := gc.UnifyDeleteGcSafepoint(
 			ctx,
 			pdClient,
 			keyspaceMeta.GetId(),
 			createGcServiceID,
-			changefeedID,
 		)
 		if undoErr != nil {
 			log.Warn("undo ensure changefeed start ts safety failed when creating the changefeed",
@@ -255,6 +240,14 @@ func (h *OpenAPIV2) CreateChangefeed(c *gin.Context) {
 		}
 		cancel()
 	}()
+	if err = gc.EnsureChangefeedStartTsSafetyWithServiceID(ctx, pdClient, createGcServiceID, keyspaceMeta.GetId(), ensureTTL, cfg.StartTs); err != nil {
+		if !errors.ErrStartTsBeforeGC.Equal(err) {
+			_ = c.Error(errors.ErrPDEtcdAPIError.Wrap(err))
+			return
+		}
+		_ = c.Error(err)
+		return
+	}
 
 	var kvStorage kv.Storage
 	keyspaceManager := appcontext.GetService[keyspace.Manager](appcontext.KeyspaceManager)
@@ -335,7 +328,7 @@ func (h *OpenAPIV2) CreateChangefeed(c *gin.Context) {
 		return
 	}
 
-	err = co.CreateChangefeed(ctx, info)
+	err = co.CreateChangefeed(ctx, info, createGcServiceID)
 	if err != nil {
 		_ = c.Error(err)
 		return
@@ -895,13 +888,9 @@ func (h *OpenAPIV2) ResumeChangefeed(c *gin.Context) {
 	}
 
 	// do not shadow err after this point
-	var resumeGcServiceID string
-	if newCheckpointTs != 0 {
-		prefix := h.server.GetEtcdClient().GetEnsureGCServiceID(gc.EnsureGCServiceResuming)
-		resumeGcServiceID = gc.ChangefeedGCServiceID(prefix, cfInfo.ChangefeedID) + "-" + uuid.NewString()
-	}
+	resumeGcServiceID := h.newTemporaryGCServiceID(gc.EnsureGCServiceResuming, cfInfo.ChangefeedID)
 	defer func() {
-		if err == nil || resumeGcServiceID == "" {
+		if err == nil {
 			return
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -1193,6 +1182,11 @@ func validateResumeChangefeedState(state config.FeedState) error {
 	)
 }
 
+func (h *OpenAPIV2) newTemporaryGCServiceID(tag string, id common.ChangeFeedID) string {
+	prefix := h.server.GetEtcdClient().GetEnsureGCServiceID(tag)
+	return gc.ChangefeedGCServiceID(prefix, id) + "-" + uuid.NewString()
+}
+
 // verifyResumeChangefeedConfig verifies the changefeed config before resuming a changefeed
 // overrideCheckpointTs is the checkpointTs of the changefeed that specified by the user.
 // or it is the checkpointTs of the changefeed before it is paused.
@@ -1218,9 +1212,7 @@ func verifyResumeChangefeedConfig(
 			"invalid checkpoint-ts %v, larger than current tso %v", overrideCheckpointTs, currentTSO)
 	}
 
-	// 1h is enough for resuming a changefeed.
-	gcTTL := int64(60 * 60)
-	err = gc.EnsureChangefeedStartTsSafetyWithServiceID(ctx, pdClient, gcServiceID, keyspaceID, gcTTL, overrideCheckpointTs)
+	err = gc.EnsureChangefeedStartTsSafetyWithServiceID(ctx, pdClient, gcServiceID, keyspaceID, gc.ChangefeedResumeGCTTL, overrideCheckpointTs)
 	if err != nil {
 		if !errors.ErrStartTsBeforeGC.Equal(err) {
 			return errors.ErrPDEtcdAPIError.Wrap(err)

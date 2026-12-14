@@ -74,7 +74,6 @@ import (
 type coordinator struct {
 	nodeInfo     *node.Info
 	version      int64
-	gcServiceID  string
 	lastTickTime time.Time
 
 	controller *Controller
@@ -118,7 +117,6 @@ func New(node *node.Info,
 	c := &coordinator{
 		version:        version,
 		nodeInfo:       node,
-		gcServiceID:    gcServiceID,
 		gcManager:      gc.NewManager(gcServiceID, pdClient),
 		gcCleaner:      gccleaner.New(pdClient),
 		gcTickInterval: time.Minute,
@@ -359,10 +357,13 @@ func (c *coordinator) checkStaleCheckpoints(ctx context.Context) {
 }
 
 func (c *coordinator) saveCheckpointTs(ctx context.Context, changes []*changefeedChange) error {
+	// Keep the checkpoint snapshot, persistence, and GC bookkeeping in the same
+	// critical section as resume, which can change the committed checkpoint.
+	c.controller.apiLock.RLock()
 	statusMap := make(map[common.ChangeFeedID]uint64)
 	cfsMap := make(map[common.ChangeFeedID]*changefeed.Changefeed)
 	for _, change := range changes {
-		if change.changeType == ChangeState {
+		if change.changeType == ChangeState || c.controller.getChangefeed(change.changefeed.ID) != change.changefeed {
 			continue
 		}
 		upCf := change.changefeed
@@ -370,21 +371,25 @@ func (c *coordinator) saveCheckpointTs(ctx context.Context, changes []*changefee
 		if upCf.GetLastSavedCheckPointTs() < reportedCheckpointTs {
 			statusMap[upCf.ID] = reportedCheckpointTs
 			cfsMap[upCf.ID] = upCf
-			c.checkStaleCheckpointTs(ctx, upCf, reportedCheckpointTs)
 		}
 	}
 	if len(statusMap) == 0 {
+		c.controller.apiLock.RUnlock()
 		return nil
 	}
 	err := c.controller.updateChangefeedCheckpointTs(ctx, statusMap)
 	if err != nil {
+		c.controller.apiLock.RUnlock()
 		log.Error("failed to update checkpointTs", zap.Error(err))
 		return errors.Trace(err)
 	}
-	// update the last saved checkpoint ts and send checkpointTs to maintainer
+	for id, cp := range statusMap {
+		cfsMap[id].SetLastSavedCheckPointTs(cp)
+	}
+	c.controller.apiLock.RUnlock()
 	for id, cp := range statusMap {
 		cf := cfsMap[id]
-		cf.SetLastSavedCheckPointTs(cp)
+		c.checkStaleCheckpointTs(ctx, cf, cp)
 		if cf.NeedCheckpointTsMessage() {
 			msg := cf.NewCheckpointTsMessage(cf.GetLastSavedCheckPointTs())
 			c.sendMessages([]*messaging.TargetMessage{msg})
@@ -393,12 +398,14 @@ func (c *coordinator) saveCheckpointTs(ctx context.Context, changes []*changefee
 	return nil
 }
 
-func (c *coordinator) CreateChangefeed(ctx context.Context, info *config.ChangeFeedInfo) error {
+func (c *coordinator) CreateChangefeed(ctx context.Context, info *config.ChangeFeedInfo, gcServiceID string) error {
 	if err := c.controller.CreateChangefeed(ctx, info); err != nil {
 		return err
 	}
 
-	c.gcCleaner.Add(info.KeyspaceID, gc.ChangefeedGCServiceID(c.gcServiceID+gc.EnsureGCServiceCreating, info.ChangefeedID))
+	if gcServiceID != "" {
+		c.gcCleaner.Add(info.ChangefeedID, info.KeyspaceID, gcServiceID)
+	}
 	return nil
 }
 
@@ -412,7 +419,7 @@ func (c *coordinator) RemoveChangefeed(ctx context.Context, id common.ChangeFeed
 			c.gcMu.Lock()
 			c.initKnownKeyspaceGCBarriers()
 			c.knownKeyspaceGCBarriers[common.KeyspaceMeta{ID: cf.GetKeyspaceID(), Name: id.Keyspace()}] = struct{}{}
-			c.clearUnusedKeyspaceGCBarriers(ctx)
+			c.clearUnusedKeyspaceGCBarriers(ctx, make(map[uint32]gcScopeResolution))
 			c.gcMu.Unlock()
 		}
 		return checkpointTs, err
@@ -439,11 +446,11 @@ func (c *coordinator) PauseChangefeed(ctx context.Context, id common.ChangeFeedI
 
 func (c *coordinator) ResumeChangefeed(ctx context.Context, id common.ChangeFeedID, newCheckpointTs uint64, overwriteCheckpointTs bool, gcServiceID string) error {
 	cf := c.controller.getChangefeed(id)
-	if err := c.controller.ResumeChangefeed(ctx, id, newCheckpointTs, overwriteCheckpointTs); err != nil {
+	if err := c.controller.ResumeChangefeed(ctx, id, newCheckpointTs, overwriteCheckpointTs, gcServiceID); err != nil {
 		return err
 	}
 	if gcServiceID != "" && cf != nil {
-		c.gcCleaner.Add(cf.GetKeyspaceID(), gcServiceID)
+		c.gcCleaner.Add(id, cf.GetKeyspaceID(), gcServiceID)
 	}
 	return nil
 }
@@ -509,7 +516,7 @@ func (c *coordinator) deleteGlobalGCSafepointIfUnused(ctx context.Context) error
 	return c.gcManager.TryDeleteServiceGCSafepoint(ctx)
 }
 
-func (c *coordinator) updateGlobalGcSafepoint(ctx context.Context) error {
+func (c *coordinator) updateGlobalGcSafepoint(ctx context.Context) (uint64, error) {
 	c.gcMu.Lock()
 	defer c.gcMu.Unlock()
 	c.controller.apiLock.RLock()
@@ -518,15 +525,18 @@ func (c *coordinator) updateGlobalGcSafepoint(ctx context.Context) error {
 		// Once there is no changefeed left, TiCDC should remove the cluster-level
 		// service safepoint instead of refreshing it to "now - 1".
 		defer c.controller.apiLock.RUnlock()
-		return c.gcManager.TryDeleteServiceGCSafepoint(ctx)
+		return math.MaxUint64, c.gcManager.TryDeleteServiceGCSafepoint(ctx)
 	}
 	c.controller.apiLock.RUnlock()
 	// When the changefeed starts up, CDC will do a snapshot read at
 	// (checkpointTs - 1) from TiKV, so (checkpointTs - 1) should be an upper
 	// bound for the GC safepoint.
 	gcSafepointUpperBound := minCheckpointTs - 1
-	err := c.gcManager.TryUpdateServiceGCSafepoint(ctx, gcSafepointUpperBound)
-	return errors.Trace(err)
+	protected, err := c.gcManager.TryUpdateServiceGCSafepoint(ctx, gcSafepointUpperBound)
+	if !protected {
+		return math.MaxUint64, errors.Trace(err)
+	}
+	return gcSafepointUpperBound, errors.Trace(err)
 }
 
 type gcScopeBarrier struct {
@@ -534,7 +544,21 @@ type gcScopeBarrier struct {
 	checkpointTs uint64
 }
 
-func (c *coordinator) updateAllKeyspaceGcBarriers(ctx context.Context) (map[uint32]struct{}, error) {
+type gcScopeResolution struct {
+	scopeID uint32
+	err     error
+}
+
+func (c *coordinator) resolveGCScope(ctx context.Context, resolved map[uint32]gcScopeResolution, keyspaceID uint32) (uint32, error) {
+	result, ok := resolved[keyspaceID]
+	if !ok {
+		result.scopeID, result.err = c.gcManager.ResolveKeyspaceGCScope(ctx, keyspaceID)
+		resolved[keyspaceID] = result
+	}
+	return result.scopeID, result.err
+}
+
+func (c *coordinator) updateAllKeyspaceGcBarriers(ctx context.Context) (map[uint32]uint64, error) {
 	c.gcMu.Lock()
 	defer c.gcMu.Unlock()
 	c.initKnownKeyspaceGCBarriers()
@@ -542,22 +566,22 @@ func (c *coordinator) updateAllKeyspaceGcBarriers(ctx context.Context) (map[uint
 	for meta := range barrierMap {
 		c.knownKeyspaceGCBarriers[meta] = struct{}{}
 	}
-	unprotected, err := c.updateGCScopeBarriers(ctx, maps.All(barrierMap))
+	resolved := make(map[uint32]gcScopeResolution, len(barrierMap))
+	barriers, err := c.updateGCScopeBarriers(ctx, maps.All(barrierMap), resolved)
 	if len(c.knownKeyspaceGCBarriers) > len(barrierMap) {
-		c.clearUnusedKeyspaceGCBarriers(ctx)
+		c.clearUnusedKeyspaceGCBarriers(ctx, resolved)
 	}
-	return unprotected, err
+	return barriers, err
 }
 
-func (c *coordinator) updateGCScopeBarriers(ctx context.Context, checkpoints iter.Seq2[common.KeyspaceMeta, uint64]) (map[uint32]struct{}, error) {
-	unprotected := make(map[uint32]struct{})
+func (c *coordinator) updateGCScopeBarriers(ctx context.Context, checkpoints iter.Seq2[common.KeyspaceMeta, uint64], resolved map[uint32]gcScopeResolution) (map[uint32]uint64, error) {
+	barriers := make(map[uint32]uint64)
 	scopes := make(map[uint32]*gcScopeBarrier)
 	var scopeErr error
 	for meta, checkpointTs := range checkpoints {
-		scopeID, err := c.gcManager.ResolveKeyspaceGCScope(ctx, meta.ID)
+		scopeID, err := c.resolveGCScope(ctx, resolved, meta.ID)
 		if err != nil {
 			log.Warn("resolve keyspace gc scope failed", zap.Uint32("keyspaceID", meta.ID), zap.Error(err))
-			unprotected[meta.ID] = struct{}{}
 			scopeErr = err
 			continue
 		}
@@ -579,14 +603,13 @@ func (c *coordinator) updateGCScopeBarriers(ctx context.Context, checkpoints ite
 				retErr = err
 			}
 			if protected {
-				continue
+				for _, keyspace := range barrier.keyspaces {
+					barriers[keyspace.ID] = barrier.checkpointTs - 1
+				}
 			}
 		}
-		for _, keyspace := range barrier.keyspaces {
-			unprotected[keyspace.ID] = struct{}{}
-		}
 	}
-	return unprotected, retErr
+	return barriers, retErr
 }
 
 // initKnownKeyspaceGCBarriers includes keyspaces restored with terminal feeds.
@@ -602,38 +625,83 @@ func (c *coordinator) initKnownKeyspaceGCBarriers() {
 }
 
 // clearUnusedKeyspaceGCBarriers runs with gcMu held.
-func (c *coordinator) clearUnusedKeyspaceGCBarriers(ctx context.Context) {
+func (c *coordinator) clearUnusedKeyspaceGCBarriers(ctx context.Context, resolved map[uint32]gcScopeResolution) {
 	if len(c.knownKeyspaceGCBarriers) == 0 || ctx.Err() != nil {
 		return
 	}
-
-	// Keep the set of protected keyspaces stable during deletion, including
-	// when a changefeed is created or resumed as the barrier is being released.
-	c.controller.apiLock.RLock()
-	defer c.controller.apiLock.RUnlock()
-	barrierMap := c.controller.calculateKeyspaceGCBarrier()
-	protected := make(map[uint32]struct{}, len(barrierMap))
-	for meta := range barrierMap {
-		protected[meta.ID] = struct{}{}
-	}
 	deleteCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
+
+	// Scope discovery can be slow. Do it outside apiLock and reuse the
+	// resolutions from the refresh when this is called during a tick.
+	active := c.controller.calculateKeyspaceGCBarrier()
+	candidates := make(map[uint32][]common.KeyspaceMeta)
 	for meta := range c.knownKeyspaceGCBarriers {
 		if deleteCtx.Err() != nil {
-			break
+			return
 		}
-		if _, ok := protected[meta.ID]; ok {
+		if _, ok := active[meta]; ok {
 			continue
 		}
-		deleted, err := c.gcManager.TryDeleteKeyspaceGCBarrier(deleteCtx, meta, protected)
+		scopeID, err := c.resolveGCScope(deleteCtx, resolved, meta.ID)
 		if err != nil {
-			log.Warn("failed to delete unused keyspace gc barrier, will retry",
-				zap.Uint32("keyspaceID", meta.ID), zap.String("keyspaceName", meta.Name), zap.Error(err))
+			log.Warn("resolve unused keyspace gc scope failed, will retry", zap.Uint32("keyspaceID", meta.ID), zap.Error(err))
+			continue
 		}
-		if deleted {
+		candidates[scopeID] = append(candidates[scopeID], meta)
+	}
+	if len(candidates[constants.NullKeyspaceID]) != 0 {
+		for meta := range active {
+			if deleteCtx.Err() != nil {
+				return
+			}
+			_, _ = c.resolveGCScope(deleteCtx, resolved, meta.ID)
+		}
+	}
+
+	c.controller.apiLock.RLock()
+	defer c.controller.apiLock.RUnlock()
+	// A new or resumed feed may have appeared during discovery. Its logical ID
+	// guards its own scope, and an unknown scope conservatively guards NullKeyspace.
+	protectedScopes := make(map[uint32]struct{})
+	for meta := range c.controller.calculateKeyspaceGCBarrier() {
+		protectedScopes[meta.ID] = struct{}{}
+		if result, ok := resolved[meta.ID]; ok && result.err == nil {
+			protectedScopes[result.scopeID] = struct{}{}
+		} else {
+			protectedScopes[constants.NullKeyspaceID] = struct{}{}
+		}
+	}
+	for scopeID, keyspaces := range candidates {
+		if deleteCtx.Err() != nil {
+			return
+		}
+		if _, ok := protectedScopes[scopeID]; ok {
+			continue
+		}
+		if err := c.gcManager.DeleteKeyspaceGCBarrier(deleteCtx, scopeID, keyspaces); err != nil {
+			log.Warn("failed to delete unused keyspace gc barrier, will retry", zap.Uint32("scopeID", scopeID), zap.Error(err))
+			continue
+		}
+		for _, meta := range keyspaces {
 			delete(c.knownKeyspaceGCBarriers, meta)
 		}
 	}
+}
+
+func (c *coordinator) finishGCTick(barrierForKeyspace func(uint32) (uint64, bool)) {
+	c.controller.apiLock.RLock()
+	defer c.controller.apiLock.RUnlock()
+	c.gcCleaner.OnGCTickFinished(func(id common.ChangeFeedID, keyspaceID uint32) bool {
+		cf := c.controller.getChangefeed(id)
+		if cf == nil || !cf.GetInfo().NeedBlockGC() {
+			return true
+		}
+		// Resume resets this durable checkpoint to the actual restart point.
+		// A later persisted checkpoint can safely subsume that protection.
+		barrierTS, installed := barrierForKeyspace(keyspaceID)
+		return installed && barrierTS < cf.GetLastSavedCheckPointTs()
+	})
 }
 
 // updateGCSafepoint update the gc safepoint
@@ -651,13 +719,17 @@ func (c *coordinator) updateGCSafepoint(ctx context.Context) error {
 	c.gcCleaner.BeginGCTick()
 	var err error
 	if kerneltype.IsNextGen() {
-		var unprotected map[uint32]struct{}
-		unprotected, err = c.updateAllKeyspaceGcBarriers(ctx)
-		c.gcCleaner.OnKeyspaceGCTickFinished(unprotected)
+		var barriers map[uint32]uint64
+		barriers, err = c.updateAllKeyspaceGcBarriers(ctx)
+		c.finishGCTick(func(keyspaceID uint32) (uint64, bool) {
+			ts, ok := barriers[keyspaceID]
+			return ts, ok
+		})
 	} else {
-		err = c.updateGlobalGcSafepoint(ctx)
+		var barrierTS uint64
+		barrierTS, err = c.updateGlobalGcSafepoint(ctx)
 		if err == nil {
-			c.gcCleaner.OnUpdateGCSafepointSucceeded()
+			c.finishGCTick(func(uint32) (uint64, bool) { return barrierTS, barrierTS != math.MaxUint64 })
 		}
 	}
 	if err != nil {

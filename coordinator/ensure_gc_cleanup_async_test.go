@@ -22,6 +22,7 @@ import (
 	"github.com/pingcap/ticdc/coordinator/changefeed"
 	"github.com/pingcap/ticdc/coordinator/gccleaner"
 	"github.com/pingcap/ticdc/pkg/common"
+	"github.com/pingcap/ticdc/pkg/config"
 	"github.com/pingcap/ticdc/pkg/pdutil"
 	"github.com/pingcap/ticdc/pkg/txnutil/gc"
 	"github.com/stretchr/testify/require"
@@ -34,8 +35,8 @@ type noopGCManager struct{}
 
 var _ gc.Manager = noopGCManager{}
 
-func (noopGCManager) TryUpdateServiceGCSafepoint(ctx context.Context, checkpointTs common.Ts) error {
-	return nil
+func (noopGCManager) TryUpdateServiceGCSafepoint(ctx context.Context, checkpointTs common.Ts) (bool, error) {
+	return true, nil
 }
 
 func (noopGCManager) TryDeleteServiceGCSafepoint(ctx context.Context) error {
@@ -54,8 +55,8 @@ func (noopGCManager) TryUpdateKeyspaceGCBarrier(ctx context.Context, scopeID uin
 	return true, nil
 }
 
-func (noopGCManager) TryDeleteKeyspaceGCBarrier(ctx context.Context, keyspace common.KeyspaceMeta, protectedKeyspaces map[uint32]struct{}) (bool, error) {
-	return true, nil
+func (noopGCManager) DeleteKeyspaceGCBarrier(ctx context.Context, scopeID uint32, keyspaces []common.KeyspaceMeta) error {
+	return nil
 }
 
 type blockingPdClient struct {
@@ -163,7 +164,6 @@ func TestTryClearEnsureGCSafepointDoesNotBlockChangefeedChanges(t *testing.T) {
 			initialized:  atomic.NewBool(true),
 			changefeedDB: changefeed.NewChangefeedDB(1),
 		},
-		gcServiceID:        "test-gc-service",
 		gcManager:          noopGCManager{},
 		pdClient:           pdClient,
 		pdClock:            pdutil.NewClock4Test(),
@@ -174,7 +174,7 @@ func TestTryClearEnsureGCSafepointDoesNotBlockChangefeedChanges(t *testing.T) {
 	}
 
 	cfID := common.NewChangeFeedIDWithName("test", common.DefaultKeyspaceName)
-	co.gcCleaner.Add(1, gc.ChangefeedGCServiceID("test-gc-service"+gc.EnsureGCServiceCreating, cfID))
+	co.gcCleaner.Add(cfID, 1, gc.ChangefeedGCServiceID("test-gc-service"+gc.EnsureGCServiceCreating, cfID))
 
 	errCh := make(chan error, 2)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -198,4 +198,45 @@ func TestTryClearEnsureGCSafepointDoesNotBlockChangefeedChanges(t *testing.T) {
 	case <-time.After(200 * time.Millisecond):
 		require.FailNow(t, "changefeedChangeCh send blocked by tryClearEnsureGCSafepoint")
 	}
+}
+
+func TestTemporaryGCProtectionWaitsForCoveredCheckpoint(t *testing.T) {
+	client := &blockingPdClient{undoStarted: make(chan struct{}), releaseUndo: make(chan struct{})}
+	db := changefeed.NewChangefeedDB(1)
+	co := &coordinator{
+		controller: &Controller{changefeedDB: db},
+		gcCleaner:  gccleaner.New(client),
+	}
+	id := common.NewChangeFeedIDWithName("old-checkpoint", common.DefaultKeyspaceName)
+	feed := changefeed.NewChangefeed(id, &config.ChangeFeedInfo{
+		ChangefeedID: id, KeyspaceID: 1, State: config.StateStopped, Config: config.GetDefaultReplicaConfig(),
+	}, 100, false)
+	db.AddStoppedChangefeed(feed)
+	co.gcCleaner.Add(id, 1, "current-resume")
+	removed := common.NewChangeFeedIDWithName("removed", common.DefaultKeyspaceName)
+	co.gcCleaner.Add(removed, 1, "already-removed")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	done := make(chan error, 1)
+	go func() { done <- co.gcCleaner.Run(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		require.NoError(t, <-done)
+	})
+
+	co.gcCleaner.BeginGCTick()
+	co.finishGCTick(func(uint32) (uint64, bool) { return 199, true })
+	select {
+	case <-client.undoStarted:
+	case <-ctx.Done():
+		t.Fatal("the removed changefeed's cleanup did not reach PD")
+	}
+	// The ready batch was taken before the delete started. Only the
+	// removed feed's entry may be in that batch.
+	require.Equal(t, 1, co.gcCleaner.PendingLen())
+	close(client.releaseUndo)
+
+	co.gcCleaner.BeginGCTick()
+	co.finishGCTick(func(uint32) (uint64, bool) { return 99, true })
+	require.Eventually(t, func() bool { return co.gcCleaner.PendingLen() == 0 }, time.Second, 10*time.Millisecond)
 }

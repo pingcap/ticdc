@@ -28,7 +28,6 @@ import (
 	"github.com/pingcap/ticdc/pkg/pdutil"
 	"github.com/tikv/client-go/v2/oracle"
 	pd "github.com/tikv/pd/client"
-	"github.com/tikv/pd/client/constants"
 	"go.uber.org/atomic"
 	"go.uber.org/zap"
 	"google.golang.org/grpc/codes"
@@ -38,7 +37,7 @@ import (
 // Manager is an interface for gc manager
 type Manager interface {
 	// TryUpdateServiceGCSafepoint tries to update TiCDC service GC safepoint.
-	TryUpdateServiceGCSafepoint(ctx context.Context, checkpointTs common.Ts) error
+	TryUpdateServiceGCSafepoint(ctx context.Context, checkpointTs common.Ts) (bool, error)
 	// TryDeleteServiceGCSafepoint removes the TiCDC service GC safepoint when no changefeed needs it.
 	TryDeleteServiceGCSafepoint(ctx context.Context) error
 	CheckStaleCheckpointTs(keyspaceID uint32, changefeedID common.ChangeFeedID, checkpointTs common.Ts) error
@@ -46,9 +45,8 @@ type Manager interface {
 	ResolveKeyspaceGCScope(ctx context.Context, keyspaceID uint32) (uint32, error)
 	// TryUpdateKeyspaceGCBarrier reports whether PD installed protection for the scope.
 	TryUpdateKeyspaceGCBarrier(ctx context.Context, scopeID uint32, keyspaces []common.KeyspaceMeta, checkpointTs common.Ts) (bool, error)
-	// TryDeleteKeyspaceGCBarrier reports whether the barrier was removed or was already absent.
-	// It returns false if a protected keyspace shares the same GC scope.
-	TryDeleteKeyspaceGCBarrier(ctx context.Context, keyspace common.KeyspaceMeta, protectedKeyspaces map[uint32]struct{}) (bool, error)
+	// DeleteKeyspaceGCBarrier deletes the barrier in an unused PD GC scope.
+	DeleteKeyspaceGCBarrier(ctx context.Context, scopeID uint32, keyspaces []common.KeyspaceMeta) error
 }
 
 // keyspaceGCBarrierInfo is the gc info for a keyspace
@@ -84,12 +82,12 @@ func NewManager(gcServiceID string, pdClient pd.Client) Manager {
 
 func (m *gcManager) TryUpdateServiceGCSafepoint(
 	ctx context.Context, checkpointTs common.Ts,
-) error {
+) (bool, error) {
 	minServiceGCSafepoint, err := SetServiceGCSafepoint(ctx, m.pdClient, m.gcServiceID, m.gcTTL, checkpointTs)
 	if err != nil {
 		log.Warn("update service gc safepoint failed", zap.Uint64("checkpointTs", checkpointTs),
 			zap.String("serviceID", m.gcServiceID), zap.Error(err))
-		return errors.WrapError(errors.ErrUpdateServiceSafepointFailed, err)
+		return false, errors.WrapError(errors.ErrUpdateServiceSafepointFailed, err)
 	}
 	failpoint.Inject("InjectActualGCSafePoint", func(val failpoint.Value) {
 		minServiceGCSafepoint = uint64(val.(int))
@@ -117,7 +115,7 @@ func (m *gcManager) TryUpdateServiceGCSafepoint(
 	m.lastSafePointTs.Store(minServiceGCSafepoint)
 	minServiceGCSafePointGauge.Set(float64(oracle.ExtractPhysical(minServiceGCSafepoint)))
 	cdcGCSafePointGauge.Set(float64(oracle.ExtractPhysical(checkpointTs)))
-	return nil
+	return checkpointTs >= minServiceGCSafepoint, nil
 }
 
 func (m *gcManager) TryDeleteServiceGCSafepoint(ctx context.Context) error {
@@ -247,31 +245,14 @@ func (m *gcManager) TryUpdateKeyspaceGCBarrier(ctx context.Context, scopeID uint
 	return setBarrierErr == nil && minGCBarrier <= checkpointTs, nil
 }
 
-func (m *gcManager) TryDeleteKeyspaceGCBarrier(ctx context.Context, keyspace common.KeyspaceMeta, protectedKeyspaces map[uint32]struct{}) (bool, error) {
-	if len(protectedKeyspaces) > 0 {
-		scopeID, err := m.ResolveKeyspaceGCScope(ctx, keyspace.ID)
-		if err != nil {
-			return false, err
-		}
-		if scopeID == constants.NullKeyspaceID {
-			// PD redirects keyspaces without independent GC to a shared scope.
-			for protectedID := range protectedKeyspaces {
-				protectedScope, err := m.ResolveKeyspaceGCScope(ctx, protectedID)
-				if err != nil {
-					return false, err
-				}
-				if protectedScope == scopeID {
-					return false, nil
-				}
-			}
-		}
+func (m *gcManager) DeleteKeyspaceGCBarrier(ctx context.Context, scopeID uint32, keyspaces []common.KeyspaceMeta) error {
+	if err := UnifyDeleteGcSafepoint(ctx, m.pdClient, scopeID, m.gcServiceID); err != nil {
+		return errors.WrapError(errors.ErrDeleteServiceSafepointFailed, err)
 	}
-
-	if err := UnifyDeleteGcSafepoint(ctx, m.pdClient, keyspace.ID, m.gcServiceID); err != nil {
-		return false, errors.WrapError(errors.ErrDeleteServiceSafepointFailed, err)
+	for _, keyspace := range keyspaces {
+		m.keyspaceGCBarrierInfoMap.Delete(keyspace.ID)
+		minGCBarrierGauge.DeleteLabelValues(keyspace.Name)
+		cdcGCBarrierGauge.DeleteLabelValues(keyspace.Name)
 	}
-	m.keyspaceGCBarrierInfoMap.Delete(keyspace.ID)
-	minGCBarrierGauge.DeleteLabelValues(keyspace.Name)
-	cdcGCBarrierGauge.DeleteLabelValues(keyspace.Name)
-	return true, nil
+	return nil
 }

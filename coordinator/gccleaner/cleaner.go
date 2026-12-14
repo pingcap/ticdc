@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/pingcap/log"
+	"github.com/pingcap/ticdc/pkg/common"
 	"github.com/pingcap/ticdc/pkg/txnutil/gc"
 	pd "github.com/tikv/pd/client"
 	"go.uber.org/zap"
@@ -36,6 +37,7 @@ type protection struct {
 }
 
 type pendingEntry struct {
+	changefeedID       common.ChangeFeedID
 	addedEpoch         uint64
 	lastSucceededEpoch uint64
 }
@@ -62,10 +64,10 @@ func New(pdClient pd.Client) *Cleaner {
 	}
 }
 
-func (c *Cleaner) Add(keyspaceID uint32, serviceID string) {
+func (c *Cleaner) Add(changefeedID common.ChangeFeedID, keyspaceID uint32, serviceID string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.pending[protection{keyspaceID: keyspaceID, serviceID: serviceID}] = pendingEntry{addedEpoch: c.updateEpoch}
+	c.pending[protection{keyspaceID: keyspaceID, serviceID: serviceID}] = pendingEntry{changefeedID: changefeedID, addedEpoch: c.updateEpoch}
 }
 
 func (c *Cleaner) BeginGCTick() {
@@ -74,16 +76,12 @@ func (c *Cleaner) BeginGCTick() {
 	c.mu.Unlock()
 }
 
-func (c *Cleaner) OnUpdateGCSafepointSucceeded() {
-	c.OnKeyspaceGCTickFinished(nil)
-}
-
-// OnKeyspaceGCTickFinished releases cleanup for scopes whose update succeeded
-// or that have no changefeed requiring GC protection.
-func (c *Cleaner) OnKeyspaceGCTickFinished(unprotectedKeyspaces map[uint32]struct{}) {
+// OnGCTickFinished releases cleanup once a tick has installed protection for
+// the feed's durable checkpoint or the feed no longer needs protection.
+func (c *Cleaner) OnGCTickFinished(canRelease func(common.ChangeFeedID, uint32) bool) {
 	c.mu.Lock()
 	for task, entry := range c.pending {
-		if _, blocked := unprotectedKeyspaces[task.keyspaceID]; !blocked {
+		if entry.addedEpoch < c.updateEpoch && canRelease(entry.changefeedID, task.keyspaceID) {
 			entry.lastSucceededEpoch = c.updateEpoch
 			c.pending[task] = entry
 		}
@@ -134,30 +132,35 @@ func (c *Cleaner) Run(ctx context.Context) error {
 	}
 }
 
-func (c *Cleaner) takeReady(maxTasks int) []protection {
+type readyProtection struct {
+	protection
+	changefeedID common.ChangeFeedID
+}
+
+func (c *Cleaner) takeReady(maxTasks int) []readyProtection {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	tasks := make([]protection, 0, maxTasks)
+	tasks := make([]readyProtection, 0, maxTasks)
 	for task, entry := range c.pending {
 		if len(tasks) >= maxTasks {
 			break
 		}
 		if entry.addedEpoch < entry.lastSucceededEpoch {
-			tasks = append(tasks, task)
+			tasks = append(tasks, readyProtection{task, entry.changefeedID})
 			delete(c.pending, task)
 		}
 	}
 	return tasks
 }
 
-func (c *Cleaner) requeue(tasks []protection) {
+func (c *Cleaner) requeue(tasks []readyProtection) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	for _, task := range tasks {
-		if _, exists := c.pending[task]; !exists {
-			c.pending[task] = pendingEntry{addedEpoch: c.updateEpoch}
+		if _, exists := c.pending[task.protection]; !exists {
+			c.pending[task.protection] = pendingEntry{changefeedID: task.changefeedID, addedEpoch: c.updateEpoch}
 		}
 	}
 }

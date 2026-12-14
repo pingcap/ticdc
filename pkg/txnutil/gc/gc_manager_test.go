@@ -46,7 +46,8 @@ func TestTryUpdateServiceGCSafepointReturnsErrorOnUpdateFailure(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 
-	err := m.TryUpdateServiceGCSafepoint(ctx, common.Ts(100))
+	written, err := m.TryUpdateServiceGCSafepoint(ctx, common.Ts(100))
+	require.False(t, written)
 	require.Error(t, err)
 	errCode, ok := cerrors.RFCCode(err)
 	require.True(t, ok)
@@ -69,8 +70,12 @@ func TestTryUpdateServiceGCSafepointAlwaysExecutesUpdate(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 
-	require.NoError(t, m.TryUpdateServiceGCSafepoint(ctx, common.Ts(100)))
-	require.NoError(t, m.TryUpdateServiceGCSafepoint(ctx, common.Ts(101)))
+	written, err := m.TryUpdateServiceGCSafepoint(ctx, common.Ts(100))
+	require.NoError(t, err)
+	require.True(t, written)
+	written, err = m.TryUpdateServiceGCSafepoint(ctx, common.Ts(101))
+	require.NoError(t, err)
+	require.True(t, written)
 	require.Equal(t, 2, updateCalls)
 }
 
@@ -88,10 +93,12 @@ func TestTryUpdateServiceGCSafepointDoesNotReturnSnapshotLost(t *testing.T) {
 	defer cancel()
 
 	checkpointTs := common.Ts(100)
-	require.NoError(t, m.TryUpdateServiceGCSafepoint(ctx, checkpointTs))
+	written, err := m.TryUpdateServiceGCSafepoint(ctx, checkpointTs)
+	require.NoError(t, err)
+	require.False(t, written)
 
 	cfID := common.NewChangeFeedIDWithName("test-changefeed", "test")
-	err := m.CheckStaleCheckpointTs(0, cfID, checkpointTs)
+	err = m.CheckStaleCheckpointTs(0, cfID, checkpointTs)
 	require.Error(t, err)
 	errCode, ok := cerrors.RFCCode(err)
 	require.True(t, ok)

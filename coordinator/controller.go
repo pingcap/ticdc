@@ -38,6 +38,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/node"
 	"github.com/pingcap/ticdc/pkg/pdutil"
 	"github.com/pingcap/ticdc/pkg/scheduler"
+	"github.com/pingcap/ticdc/pkg/txnutil/gc"
 	"github.com/pingcap/ticdc/pkg/util"
 	"github.com/pingcap/ticdc/server/watcher"
 	"github.com/pingcap/ticdc/utils/chann"
@@ -1209,6 +1210,7 @@ func (c *Controller) ResumeChangefeed(
 	id common.ChangeFeedID,
 	newCheckpointTs uint64,
 	overwriteCheckpointTs bool,
+	gcServiceID string,
 ) error {
 	c.apiLock.Lock()
 	defer c.apiLock.Unlock()
@@ -1229,8 +1231,14 @@ func (c *Controller) ResumeChangefeed(
 	}
 
 	checkpointTs := cf.GetStatus().CheckpointTs
-	if newCheckpointTs > 0 {
+	if overwriteCheckpointTs && newCheckpointTs > 0 {
 		checkpointTs = newCheckpointTs
+	} else if gcServiceID != "" && checkpointTs != newCheckpointTs && checkpointTs > 0 {
+		// The resume request validated an older view of the changefeed. Protect
+		// the checkpoint we will actually persist before scheduling it.
+		if err := gc.EnsureChangefeedStartTsSafetyWithServiceID(ctx, c.pdClient, gcServiceID, cf.GetKeyspaceID(), gc.ChangefeedResumeGCTTL, checkpointTs); err != nil {
+			return err
+		}
 	}
 	epoch := pdutil.GenerateChangefeedEpoch(ctx, c.pdClient)
 	info, err := c.backend.ResumeChangefeed(ctx, id, epoch, checkpointTs)
@@ -1248,9 +1256,7 @@ func (c *Controller) ResumeChangefeed(
 	if runningErr != nil {
 		return errors.New(runningErr.Message)
 	}
-	if overwriteCheckpointTs {
-		cf.SetLastSavedCheckPointTs(newCheckpointTs)
-	}
+	cf.SetLastSavedCheckPointTs(checkpointTs)
 	c.moveChangefeedToSchedulingQueue(id, true, overwriteCheckpointTs)
 	return nil
 }
@@ -1337,17 +1343,11 @@ func (c *Controller) GetPersistedChangefeedInfo(ctx context.Context, id common.C
 	return c.backend.GetChangefeedInfo(ctx, id)
 }
 
-// updateChangefeedCheckpointTs serializes checkpoint persistence with API
-// lifecycle changes. Pause and remove persist a non-none progress while holding
-// apiLock, so a checkpoint collected before that operation must not overwrite
-// the newer progress after the operation releases the lock.
+// updateChangefeedCheckpointTs persists the batch while the caller holds apiLock.
 func (c *Controller) updateChangefeedCheckpointTs(
 	ctx context.Context,
 	checkpointTsMap map[common.ChangeFeedID]uint64,
 ) error {
-	c.apiLock.RLock()
-	defer c.apiLock.RUnlock()
-
 	for id := range checkpointTsMap {
 		cf := c.changefeedDB.GetByID(id)
 		if cf == nil || !shouldRunChangefeed(cf.GetInfo().State) {
