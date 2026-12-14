@@ -40,11 +40,12 @@ type pendingEntry struct {
 	changefeedID       common.ChangeFeedID
 	addedEpoch         uint64
 	lastSucceededEpoch uint64
+	changefeedRemoved  bool
+	inFlight           bool
 }
 
 // Cleaner cleans up changefeed-level service GC safepoints/barriers set when creating or resuming changefeeds.
-// It is triggered after coordinator successfully updates the cluster-level GC state
-// (global GC safepoint on classic, or keyspace GC barrier on next-gen).
+// It is triggered when the coordinator takes over GC protection or a changefeed is removed.
 type Cleaner struct {
 	pdClient pd.Client
 
@@ -68,6 +69,23 @@ func (c *Cleaner) Add(changefeedID common.ChangeFeedID, keyspaceID uint32, servi
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.pending[protection{keyspaceID: keyspaceID, serviceID: serviceID}] = pendingEntry{changefeedID: changefeedID, addedEpoch: c.updateEpoch}
+}
+
+// OnChangefeedRemoved releases every tracked protection for the removed incarnation.
+func (c *Cleaner) OnChangefeedRemoved(id common.ChangeFeedID) {
+	c.mu.Lock()
+	wake := false
+	for task, entry := range c.pending {
+		if entry.changefeedID == id && !entry.changefeedRemoved {
+			entry.changefeedRemoved = true
+			c.pending[task] = entry
+			wake = true
+		}
+	}
+	c.mu.Unlock()
+	if wake {
+		c.trigger()
+	}
 }
 
 func (c *Cleaner) BeginGCTick() {
@@ -103,7 +121,13 @@ func (c *Cleaner) PendingLen() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	return len(c.pending)
+	count := 0
+	for _, entry := range c.pending {
+		if !entry.inFlight {
+			count++
+		}
+	}
+	return count
 }
 
 func (c *Cleaner) Run(ctx context.Context) error {
@@ -132,36 +156,44 @@ func (c *Cleaner) Run(ctx context.Context) error {
 	}
 }
 
-type readyProtection struct {
-	protection
-	changefeedID common.ChangeFeedID
-}
-
-func (c *Cleaner) takeReady(maxTasks int) []readyProtection {
+func (c *Cleaner) takeReady(maxTasks int) (tasks []protection, moreRemoved bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	tasks := make([]readyProtection, 0, maxTasks)
-	for task, entry := range c.pending {
-		if len(tasks) >= maxTasks {
-			break
-		}
-		if entry.addedEpoch < entry.lastSucceededEpoch {
-			tasks = append(tasks, readyProtection{task, entry.changefeedID})
-			delete(c.pending, task)
+	tasks = make([]protection, 0, maxTasks)
+	// Prioritize removed changefeeds so their cleanup can finish between ticks.
+	for _, removed := range []bool{true, false} {
+		for task, entry := range c.pending {
+			if entry.inFlight || entry.changefeedRemoved != removed {
+				continue
+			}
+			if !removed && entry.addedEpoch >= entry.lastSucceededEpoch {
+				continue
+			}
+			if len(tasks) == maxTasks {
+				return tasks, removed
+			}
+			tasks = append(tasks, task)
+			entry.inFlight = true
+			c.pending[task] = entry
 		}
 	}
-	return tasks
+	return tasks, false
 }
 
-func (c *Cleaner) requeue(tasks []readyProtection) {
+func (c *Cleaner) requeue(tasks []protection) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-
+	retryRemoved := false
 	for _, task := range tasks {
-		if _, exists := c.pending[task.protection]; !exists {
-			c.pending[task.protection] = pendingEntry{changefeedID: task.changefeedID, addedEpoch: c.updateEpoch}
-		}
+		entry := c.pending[task]
+		entry.inFlight = false
+		entry.addedEpoch = c.updateEpoch
+		c.pending[task] = entry
+		retryRemoved = retryRemoved || entry.changefeedRemoved
+	}
+	c.mu.Unlock()
+	if retryRemoved {
+		c.trigger()
 	}
 }
 
@@ -173,12 +205,15 @@ func (c *Cleaner) requeue(tasks []readyProtection) {
 // We intentionally return bool instead of error because the caller only needs to decide
 // whether to apply backoff and retry, while the error details are logged here.
 func (c *Cleaner) tryClearEnsureGCSafepoint(ctx context.Context) bool {
-	tasks := c.takeReady(maxTasksPerTick)
+	tasks, moreRemoved := c.takeReady(maxTasksPerTick)
 	for i, task := range tasks {
 		childCtx, cancel := context.WithTimeout(ctx, clearSafepointTimeout)
 		err := gc.UnifyDeleteGcSafepoint(childCtx, c.pdClient, task.keyspaceID, task.serviceID)
 		cancel()
 		if err == nil {
+			c.mu.Lock()
+			delete(c.pending, task)
+			c.mu.Unlock()
 			continue
 		}
 
@@ -187,6 +222,9 @@ func (c *Cleaner) tryClearEnsureGCSafepoint(ctx context.Context) bool {
 
 		c.requeue(tasks[i:])
 		return false
+	}
+	if moreRemoved {
+		c.trigger()
 	}
 	return true
 }

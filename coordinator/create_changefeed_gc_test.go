@@ -393,6 +393,33 @@ func TestClassicGCCleanupCanTimeOutWaitingForRefresh(t *testing.T) {
 	})
 }
 
+func TestClassicPeriodicGCDeletionTimesOutAndRetries(t *testing.T) {
+	if !kerneltype.IsClassic() {
+		t.Skip("classic mode only")
+	}
+	synctest.Test(t, func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		manager := gc.NewMockManager(ctrl)
+		co, _ := newTestCoordinatorWithGCManager(t, mock_changefeed.NewMockBackend(ctrl), manager)
+		gomock.InOrder(
+			manager.EXPECT().TryDeleteServiceGCSafepoint(gomock.Any()).DoAndReturn(func(ctx context.Context) error {
+				deadline, ok := ctx.Deadline()
+				require.True(t, ok)
+				require.Equal(t, gcBarrierCleanupTimeout, time.Until(deadline))
+				<-ctx.Done()
+				return ctx.Err()
+			}),
+			manager.EXPECT().TryDeleteServiceGCSafepoint(gomock.Any()).Return(nil),
+		)
+
+		ctx := context.Background()
+		require.ErrorIs(t, co.updateGCSafepoint(ctx), context.DeadlineExceeded)
+		require.True(t, co.controller.apiLock.TryLock(), "timed out cleanup still holds the API lock")
+		co.controller.apiLock.Unlock()
+		require.NoError(t, co.updateGCSafepoint(ctx))
+	})
+}
+
 func TestNextGenGCRefreshUsesOldestCheckpointInKeyspace(t *testing.T) {
 	if !kerneltype.IsNextGen() {
 		t.Skip("next-gen mode only")

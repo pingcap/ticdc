@@ -424,14 +424,34 @@ func (c *coordinator) CreateChangefeed(ctx context.Context, info *config.ChangeF
 	}
 
 	if gcServiceID != "" {
-		c.gcCleaner.Add(info.ChangefeedID, info.KeyspaceID, gcServiceID)
+		c.trackTemporaryGCProtection(info.ChangefeedID, info.KeyspaceID, gcServiceID)
 	}
 	return nil
 }
 
+func (c *coordinator) trackTemporaryGCProtection(id common.ChangeFeedID, keyspaceID uint32, serviceID string) {
+	c.gcCleaner.Add(id, keyspaceID, serviceID)
+
+	// The changefeed can be removed between committing create or resume and
+	// handing its temporary protection to the cleaner.
+	if c.controller.getChangefeed(id) == nil {
+		// GetOperator takes the same lock that guards removing the feed from the
+		// scheduler and installing its stop operator.
+		op := c.controller.operatorController.GetOperator(id)
+		if op == nil || op.IsFinished() {
+			c.gcCleaner.OnChangefeedRemoved(id)
+		}
+	}
+}
+
 func (c *coordinator) RemoveChangefeed(ctx context.Context, id common.ChangeFeedID) (uint64, error) {
+	cf := c.controller.getChangefeed(id)
+	checkpointTs, err := c.controller.RemoveChangefeed(ctx, id)
+	if err == nil {
+		c.gcCleaner.OnChangefeedRemoved(id)
+	}
+
 	if kerneltype.IsClassic() {
-		checkpointTs, err := c.controller.RemoveChangefeed(ctx, id)
 		if err != nil {
 			return 0, err
 		}
@@ -445,8 +465,6 @@ func (c *coordinator) RemoveChangefeed(ctx context.Context, id common.ChangeFeed
 		return checkpointTs, nil
 	}
 
-	cf := c.controller.getChangefeed(id)
-	checkpointTs, err := c.controller.RemoveChangefeed(ctx, id)
 	// A request can time out after the stop operator removed the feed from
 	// the scheduler. Queue cleanup in that case as well.
 	if cf != nil && (err == nil || c.controller.getChangefeed(id) == nil) {
@@ -474,7 +492,7 @@ func (c *coordinator) ResumeChangefeed(ctx context.Context, id common.ChangeFeed
 		return err
 	}
 	if gcServiceID != "" && cf != nil {
-		c.gcCleaner.Add(id, cf.GetKeyspaceID(), gcServiceID)
+		c.trackTemporaryGCProtection(id, cf.GetKeyspaceID(), gcServiceID)
 	}
 	return nil
 }
@@ -567,7 +585,9 @@ func (c *coordinator) updateGlobalGcSafepoint(ctx context.Context) (uint64, erro
 		// Once there is no changefeed left, TiCDC should remove the cluster-level
 		// service safepoint instead of refreshing it to "now - 1".
 		defer c.controller.apiLock.RUnlock()
-		return math.MaxUint64, c.gcManager.TryDeleteServiceGCSafepoint(ctx)
+		deleteCtx, cancel := context.WithTimeout(ctx, gcBarrierCleanupTimeout)
+		defer cancel()
+		return math.MaxUint64, c.gcManager.TryDeleteServiceGCSafepoint(deleteCtx)
 	}
 	c.controller.apiLock.RUnlock()
 	// When the changefeed starts up, CDC will do a snapshot read at

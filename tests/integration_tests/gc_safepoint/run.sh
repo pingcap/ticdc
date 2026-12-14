@@ -122,6 +122,26 @@ function resume_and_check_gc_protection() {
 	ensure 5 check_changefeed_state "$pd_addr" "$changefeed" normal null
 }
 
+function remove_and_check_temporary_gc_protection() {
+	local pd_addr=$1 server=$2 changefeed=$3 safepoint_key=$4 keyspace=$5
+	local create_key resume_key resume_ts
+	printf 'pause = true\n' >"$WORK_DIR/remove-gc-feed.toml"
+	enable_failpoint --name "$SKIP_GC_UPDATE_FAILPOINT" --expr 'return(true)'
+	cdc_cli_changefeed create --server="$server" --changefeed-id="$changefeed" --sink-uri=blackhole:// \
+		--config="$WORK_DIR/remove-gc-feed.toml"
+	create_key=$(get_creation_protection_key "$pd_addr" "$safepoint_key" "$keyspace" "$changefeed")
+	resume_ts=$(run_cdc_cli_tso_query "$UP_PD_HOST_1" "$UP_PD_PORT_1")
+	cdc_cli_changefeed resume --server="$server" --changefeed-id="$changefeed" \
+		--overwrite-checkpoint-ts="$resume_ts" --no-confirm
+	resume_key=$(ETCDCTL_API=3 etcdctl --endpoints="$pd_addr" get "${safepoint_key}-resuming-${keyspace}_${changefeed}-" --prefix --keys-only)
+	[ -n "$resume_key" ]
+	cdc_cli_changefeed remove --server="$server" --changefeed-id="$changefeed"
+	ensure 8 check_safepoint_cleared "$pd_addr" "$create_key"
+	ensure 8 check_safepoint_cleared "$pd_addr" "$resume_key"
+	[ -n "$(ETCDCTL_API=3 etcdctl --endpoints="$pd_addr" get "$safepoint_key" --keys-only)" ]
+	disable_failpoint --name "$SKIP_GC_UPDATE_FAILPOINT"
+}
+
 function get_schema_store_keeper_key() {
 	local pd_addr=$1 prefix=$2 keys
 	keys=$(ETCDCTL_API=3 etcdctl --endpoints="$pd_addr" get "$prefix" --prefix --keys-only) || return 1
@@ -219,6 +239,7 @@ function run_next_gen() {
 		cdc_cli_changefeed pause --server="$server" --changefeed-id="$first"
 		ensure 5 check_changefeed_state "$pd_addr" "$first" stopped null
 		resume_and_check_gc_protection "$pd_addr" "$server" "$first" "$safepoint_key" "$KEYSPACE_NAME" "$((1 - legacy))"
+		remove_and_check_temporary_gc_protection "$pd_addr" "$server" "gc-remove-$legacy" "$safepoint_key" "$KEYSPACE_NAME"
 		cdc_cli_changefeed remove --server="$server" --changefeed-id="$first"
 		[ -n "$(ETCDCTL_API=3 etcdctl --endpoints="$pd_addr" get "$safepoint_key" --keys-only)" ]
 		[ -n "$(ETCDCTL_API=3 etcdctl --endpoints="$pd_addr" get "$keeper_key" --keys-only)" ]
@@ -307,6 +328,7 @@ function run() {
 	# Resume registers a temporary safepoint until the coordinator can take over.
 	safepoint_key=$(get_safepoint_key "$pd_addr" "$service_prefix")
 	resume_and_check_gc_protection "$pd_addr" "http://$CDC_HOST:$CDC_PORT" "$changefeed_id" "$safepoint_key" default 0
+	remove_and_check_temporary_gc_protection "$pd_addr" "http://$CDC_HOST:$CDC_PORT" gc-remove "$safepoint_key" default
 	start_safepoint=$(get_safepoint $pd_addr $pd_cluster_id)
 	ensure $MAX_RETRIES check_safepoint_forward $pd_addr $pd_cluster_id $start_safepoint
 
