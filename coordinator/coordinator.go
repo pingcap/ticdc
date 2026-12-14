@@ -15,6 +15,8 @@ package coordinator
 
 import (
 	"context"
+	"iter"
+	"maps"
 	"math"
 	"sync"
 	"time"
@@ -37,6 +39,7 @@ import (
 	"github.com/pingcap/ticdc/server/watcher"
 	"github.com/pingcap/ticdc/utils/chann"
 	pd "github.com/tikv/pd/client"
+	"github.com/tikv/pd/client/constants"
 	"go.uber.org/atomic"
 	"go.uber.org/zap"
 	"golang.org/x/sync/errgroup"
@@ -117,7 +120,7 @@ func New(node *node.Info,
 		nodeInfo:       node,
 		gcServiceID:    gcServiceID,
 		gcManager:      gc.NewManager(gcServiceID, pdClient),
-		gcCleaner:      gccleaner.New(pdClient, gcServiceID),
+		gcCleaner:      gccleaner.New(pdClient),
 		gcTickInterval: time.Minute,
 		lastTickTime:   time.Now(),
 
@@ -395,7 +398,7 @@ func (c *coordinator) CreateChangefeed(ctx context.Context, info *config.ChangeF
 		return err
 	}
 
-	c.gcCleaner.Add(info.ChangefeedID, info.KeyspaceID, gc.EnsureGCServiceCreating)
+	c.gcCleaner.Add(info.KeyspaceID, gc.ChangefeedGCServiceID(c.gcServiceID+gc.EnsureGCServiceCreating, info.ChangefeedID))
 	return nil
 }
 
@@ -434,14 +437,13 @@ func (c *coordinator) PauseChangefeed(ctx context.Context, id common.ChangeFeedI
 	return c.controller.PauseChangefeed(ctx, id)
 }
 
-func (c *coordinator) ResumeChangefeed(ctx context.Context, id common.ChangeFeedID, newCheckpointTs uint64, overwriteCheckpointTs bool) error {
+func (c *coordinator) ResumeChangefeed(ctx context.Context, id common.ChangeFeedID, newCheckpointTs uint64, overwriteCheckpointTs bool, gcServiceID string) error {
 	cf := c.controller.getChangefeed(id)
 	if err := c.controller.ResumeChangefeed(ctx, id, newCheckpointTs, overwriteCheckpointTs); err != nil {
 		return err
 	}
-	// The API registers temporary GC protection for any nonzero resume checkpoint.
-	if newCheckpointTs != 0 && cf != nil {
-		c.gcCleaner.Add(id, cf.GetKeyspaceID(), gc.EnsureGCServiceResuming)
+	if gcServiceID != "" && cf != nil {
+		c.gcCleaner.Add(cf.GetKeyspaceID(), gcServiceID)
 	}
 	return nil
 }
@@ -527,25 +529,62 @@ func (c *coordinator) updateGlobalGcSafepoint(ctx context.Context) error {
 	return errors.Trace(err)
 }
 
+type gcScopeBarrier struct {
+	keyspaces    []common.KeyspaceMeta
+	checkpointTs uint64
+}
+
 func (c *coordinator) updateAllKeyspaceGcBarriers(ctx context.Context) (map[uint32]struct{}, error) {
 	c.gcMu.Lock()
 	defer c.gcMu.Unlock()
 	c.initKnownKeyspaceGCBarriers()
-	unprotected := make(map[uint32]struct{})
-	var retErr error
 	barrierMap := c.controller.calculateKeyspaceGCBarrier()
-	for meta, checkpointTs := range barrierMap {
+	for meta := range barrierMap {
 		c.knownKeyspaceGCBarriers[meta] = struct{}{}
-		protected, err := c.gcManager.TryUpdateKeyspaceGCBarrier(ctx, meta.ID, meta.Name, checkpointTs-1)
-		if err != nil {
-			retErr = err
-		}
-		if !protected {
-			unprotected[meta.ID] = struct{}{}
-		}
 	}
+	unprotected, err := c.updateGCScopeBarriers(ctx, maps.All(barrierMap))
 	if len(c.knownKeyspaceGCBarriers) > len(barrierMap) {
 		c.clearUnusedKeyspaceGCBarriers(ctx)
+	}
+	return unprotected, err
+}
+
+func (c *coordinator) updateGCScopeBarriers(ctx context.Context, checkpoints iter.Seq2[common.KeyspaceMeta, uint64]) (map[uint32]struct{}, error) {
+	unprotected := make(map[uint32]struct{})
+	scopes := make(map[uint32]*gcScopeBarrier)
+	var scopeErr error
+	for meta, checkpointTs := range checkpoints {
+		scopeID, err := c.gcManager.ResolveKeyspaceGCScope(ctx, meta.ID)
+		if err != nil {
+			log.Warn("resolve keyspace gc scope failed", zap.Uint32("keyspaceID", meta.ID), zap.Error(err))
+			unprotected[meta.ID] = struct{}{}
+			scopeErr = err
+			continue
+		}
+		barrier := scopes[scopeID]
+		if barrier == nil {
+			barrier = &gcScopeBarrier{checkpointTs: checkpointTs}
+			scopes[scopeID] = barrier
+		}
+		barrier.checkpointTs = min(barrier.checkpointTs, checkpointTs)
+		barrier.keyspaces = append(barrier.keyspaces, meta)
+	}
+
+	retErr := scopeErr
+	for scopeID, barrier := range scopes {
+		// An unresolved keyspace could share this scope and require an older snapshot.
+		if scopeID != constants.NullKeyspaceID || scopeErr == nil {
+			protected, err := c.gcManager.TryUpdateKeyspaceGCBarrier(ctx, scopeID, barrier.keyspaces, barrier.checkpointTs-1)
+			if err != nil {
+				retErr = err
+			}
+			if protected {
+				continue
+			}
+		}
+		for _, keyspace := range barrier.keyspaces {
+			unprotected[keyspace.ID] = struct{}{}
+		}
 	}
 	return unprotected, retErr
 }

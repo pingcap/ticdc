@@ -80,7 +80,7 @@ func TestTryUpdateKeyspaceGCBarrierDoesNotReturnSnapshotLost(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 
-	protected, err := m.TryUpdateKeyspaceGCBarrier(ctx, keyspaceID, keyspaceName, checkpointTs)
+	protected, err := m.TryUpdateKeyspaceGCBarrier(ctx, keyspaceID, []common.KeyspaceMeta{{ID: keyspaceID, Name: keyspaceName}}, checkpointTs)
 	require.NoError(t, err)
 	require.False(t, protected)
 
@@ -130,7 +130,7 @@ func TestTryUpdateKeyspaceGCBarrierUsesServiceSafePointV2WhenEnabled(t *testing.
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 
-	protected, err := manager.TryUpdateKeyspaceGCBarrier(ctx, keyspaceID, keyspaceName, checkpointTs)
+	protected, err := manager.TryUpdateKeyspaceGCBarrier(ctx, keyspaceID, []common.KeyspaceMeta{{ID: keyspaceID, Name: keyspaceName}}, checkpointTs)
 	require.NoError(t, err)
 	require.True(t, protected)
 	require.Equal(t, 1, setServiceSafePointV2Calls)
@@ -225,7 +225,7 @@ func TestTryUpdateKeyspaceGCBarrierDoesNotUseServiceSafePointV2WhenDisabled(t *t
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 
-	protected, err := manager.TryUpdateKeyspaceGCBarrier(ctx, keyspaceID, keyspaceName, checkpointTs)
+	protected, err := manager.TryUpdateKeyspaceGCBarrier(ctx, keyspaceID, []common.KeyspaceMeta{{ID: keyspaceID, Name: keyspaceName}}, checkpointTs)
 	require.False(t, protected)
 	require.Error(t, err)
 	errCode, ok := cerrors.RFCCode(err)

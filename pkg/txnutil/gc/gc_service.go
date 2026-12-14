@@ -47,11 +47,20 @@ func EnsureChangefeedStartTsSafety(
 	changefeedID common.ChangeFeedID,
 	TTL int64, startTs uint64,
 ) error {
-	gcServiceID := gcServiceIDPrefix + changefeedID.Keyspace() + "_" + changefeedID.Name()
+	return EnsureChangefeedStartTsSafetyWithServiceID(ctx, pdCli, ChangefeedGCServiceID(gcServiceIDPrefix, changefeedID), keyspaceID, TTL, startTs)
+}
+
+// ChangefeedGCServiceID returns the service ID for a changefeed using the given prefix.
+func ChangefeedGCServiceID(prefix string, id common.ChangeFeedID) string {
+	return prefix + id.Keyspace() + "_" + id.Name()
+}
+
+// EnsureChangefeedStartTsSafetyWithServiceID installs protection under the supplied service ID.
+func EnsureChangefeedStartTsSafetyWithServiceID(ctx context.Context, pdCli pd.Client, gcServiceID string, keyspaceID uint32, ttl int64, startTs uint64) error {
 	if kerneltype.IsClassic() {
-		return ensureChangefeedStartTsSafetyClassic(ctx, pdCli, gcServiceID, TTL, startTs)
+		return ensureChangefeedStartTsSafetyClassic(ctx, pdCli, gcServiceID, ttl, startTs)
 	}
-	return ensureChangefeedStartTsSafetyNextGen(ctx, pdCli, gcServiceID, keyspaceID, TTL, startTs)
+	return ensureChangefeedStartTsSafetyNextGen(ctx, pdCli, gcServiceID, keyspaceID, ttl, startTs)
 }
 
 func ensureChangefeedStartTsSafetyClassic(ctx context.Context, pdCli GCServiceClient, gcServiceID string, ttl int64, startTs uint64) error {
@@ -110,7 +119,7 @@ func UndoEnsureChangefeedStartTsSafety(
 	gcServiceIDPrefix string,
 	changefeedID common.ChangeFeedID,
 ) error {
-	gcServiceID := gcServiceIDPrefix + changefeedID.Keyspace() + "_" + changefeedID.Name()
+	gcServiceID := ChangefeedGCServiceID(gcServiceIDPrefix, changefeedID)
 	log.Info("undo ensure changefeed start ts safety", zap.String("gcServiceID", gcServiceID))
 	err := UnifyDeleteGcSafepoint(ctx, pdCli, keyspaceID, gcServiceID)
 	if err != nil {

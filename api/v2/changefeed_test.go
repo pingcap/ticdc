@@ -459,7 +459,7 @@ func (c *resumeNormalCoordinator) PauseChangefeed(ctx context.Context, id common
 	return nil
 }
 
-func (c *resumeNormalCoordinator) ResumeChangefeed(ctx context.Context, id common.ChangeFeedID, newCheckpointTs uint64, overwriteCheckpointTs bool) error {
+func (c *resumeNormalCoordinator) ResumeChangefeed(ctx context.Context, id common.ChangeFeedID, newCheckpointTs uint64, overwriteCheckpointTs bool, gcServiceID string) error {
 	c.resumeCalled = true
 	return nil
 }

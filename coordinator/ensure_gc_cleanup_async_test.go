@@ -46,7 +46,11 @@ func (noopGCManager) CheckStaleCheckpointTs(keyspaceID uint32, changefeedID comm
 	return nil
 }
 
-func (noopGCManager) TryUpdateKeyspaceGCBarrier(ctx context.Context, keyspaceID uint32, keyspaceName string, checkpointTs common.Ts) (bool, error) {
+func (noopGCManager) ResolveKeyspaceGCScope(ctx context.Context, keyspaceID uint32) (uint32, error) {
+	return keyspaceID, nil
+}
+
+func (noopGCManager) TryUpdateKeyspaceGCBarrier(ctx context.Context, scopeID uint32, keyspaces []common.KeyspaceMeta, checkpointTs common.Ts) (bool, error) {
 	return true, nil
 }
 
@@ -164,13 +168,13 @@ func TestTryClearEnsureGCSafepointDoesNotBlockChangefeedChanges(t *testing.T) {
 		pdClient:           pdClient,
 		pdClock:            pdutil.NewClock4Test(),
 		changefeedChangeCh: make(chan []*changefeedChange),
-		gcCleaner:          gccleaner.New(pdClient, "test-gc-service"),
+		gcCleaner:          gccleaner.New(pdClient),
 		lastTickTime:       time.Now(),
 		gcTickInterval:     100 * time.Millisecond,
 	}
 
 	cfID := common.NewChangeFeedIDWithName("test", common.DefaultKeyspaceName)
-	co.gcCleaner.Add(cfID, 1, gc.EnsureGCServiceCreating)
+	co.gcCleaner.Add(1, gc.ChangefeedGCServiceID("test-gc-service"+gc.EnsureGCServiceCreating, cfID))
 
 	errCh := make(chan error, 2)
 	ctx, cancel := context.WithCancel(context.Background())

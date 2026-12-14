@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	"github.com/pingcap/kvproto/pkg/keyspacepb"
 	"github.com/pingcap/log"
 	"github.com/pingcap/ticdc/api/middleware"
@@ -894,28 +895,21 @@ func (h *OpenAPIV2) ResumeChangefeed(c *gin.Context) {
 	}
 
 	// do not shadow err after this point
-	resumeGcServiceID := h.server.GetEtcdClient().GetEnsureGCServiceID(gc.EnsureGCServiceResuming)
-	if err = verifyResumeChangefeedConfig(
-		ctx,
-		h.server.GetPdClient(),
-		resumeGcServiceID,
-		keyspaceMeta.GetId(),
-		cfInfo.ChangefeedID,
-		newCheckpointTs); err != nil {
-		_ = c.Error(err)
-		return
+	var resumeGcServiceID string
+	if newCheckpointTs != 0 {
+		prefix := h.server.GetEtcdClient().GetEnsureGCServiceID(gc.EnsureGCServiceResuming)
+		resumeGcServiceID = gc.ChangefeedGCServiceID(prefix, cfInfo.ChangefeedID) + "-" + uuid.NewString()
 	}
 	defer func() {
-		if err == nil {
+		if err == nil || resumeGcServiceID == "" {
 			return
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		undoErr := gc.UndoEnsureChangefeedStartTsSafety(
+		undoErr := gc.UnifyDeleteGcSafepoint(
 			ctx,
 			h.server.GetPdClient(),
 			keyspaceMeta.GetId(),
 			resumeGcServiceID,
-			cfInfo.ChangefeedID,
 		)
 		if undoErr != nil {
 			log.Warn("undo ensure changefeed start ts safety failed when resuming the changefeed",
@@ -925,6 +919,10 @@ func (h *OpenAPIV2) ResumeChangefeed(c *gin.Context) {
 		}
 		cancel()
 	}()
+	if err = verifyResumeChangefeedConfig(ctx, h.server.GetPdClient(), resumeGcServiceID, keyspaceMeta.GetId(), newCheckpointTs); err != nil {
+		_ = c.Error(err)
+		return
+	}
 
 	var (
 		eligibleTables   []common.TableName
@@ -965,7 +963,7 @@ func (h *OpenAPIV2) ResumeChangefeed(c *gin.Context) {
 		}
 	}
 
-	err = co.ResumeChangefeed(ctx, cfInfo.ChangefeedID, newCheckpointTs, overwriteCheckpointTs)
+	err = co.ResumeChangefeed(ctx, cfInfo.ChangefeedID, newCheckpointTs, overwriteCheckpointTs, resumeGcServiceID)
 	if err != nil {
 		_ = c.Error(err)
 		return
@@ -1204,7 +1202,6 @@ func verifyResumeChangefeedConfig(
 	pdClient pd.Client,
 	gcServiceID string,
 	keyspaceID uint32,
-	changefeedID common.ChangeFeedID,
 	overrideCheckpointTs uint64,
 ) error {
 	if overrideCheckpointTs == 0 {
@@ -1223,13 +1220,7 @@ func verifyResumeChangefeedConfig(
 
 	// 1h is enough for resuming a changefeed.
 	gcTTL := int64(60 * 60)
-	err = gc.EnsureChangefeedStartTsSafety(
-		ctx,
-		pdClient,
-		gcServiceID,
-		keyspaceID,
-		changefeedID,
-		gcTTL, overrideCheckpointTs)
+	err = gc.EnsureChangefeedStartTsSafetyWithServiceID(ctx, pdClient, gcServiceID, keyspaceID, gcTTL, overrideCheckpointTs)
 	if err != nil {
 		if !errors.ErrStartTsBeforeGC.Equal(err) {
 			return errors.ErrPDEtcdAPIError.Wrap(err)

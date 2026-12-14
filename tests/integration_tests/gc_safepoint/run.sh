@@ -68,8 +68,8 @@ function check_resume_protection_handoff() {
 }
 
 function check_native_resume_gc_boundary() {
-	local pd_addr=$1 server=$2 changefeed=$3 resume_key=$4
-	local gc_ts output
+	local pd_addr=$1 server=$2 changefeed=$3 resume_prefix=$4
+	local gc_ts output reported_ts keys
 	gc_ts=$(cdc cli unsafe verify-gc-safepoint --pd="$pd_addr" --keyspace="$KEYSPACE_NAME" |
 		sed -nE 's/.*snapshot-ts: ([0-9]+),.*/\1/p')
 	[[ "$gc_ts" =~ ^[1-9][0-9]*$ ]]
@@ -78,26 +78,30 @@ function check_native_resume_gc_boundary() {
 		echo "resume unexpectedly succeeded at the current txn safepoint $gc_ts"
 		return 1
 	fi
-	if [[ "$output" != *"ErrStartTsBeforeGC"* || "$output" != *"GC safepoint at $gc_ts"* ]]; then
+	reported_ts=$(sed -nE 's/.*GC safepoint at ([0-9]+).*/\1/p' <<<"$output" | head -n1)
+	if [[ "$output" != *"ErrStartTsBeforeGC"* || ! "$reported_ts" =~ ^[0-9]+$ || $reported_ts -lt $gc_ts ]]; then
 		echo "$output"
 		return 1
 	fi
-	check_safepoint_cleared "$pd_addr" "$resume_key"
+	keys=$(ETCDCTL_API=3 etcdctl --endpoints="$pd_addr" get "$resume_prefix" --prefix --keys-only)
+	[ -z "$keys" ]
 	check_changefeed_state "$pd_addr" "$changefeed" stopped null
 }
 
 function resume_and_check_gc_protection() {
 	local pd_addr=$1 server=$2 changefeed=$3 safepoint_key=$4 keyspace=$5 native=$6
-	local resume_key="${safepoint_key}-resuming-${keyspace}_${changefeed}"
-	local resume_ts expected actual
+	local resume_prefix="${safepoint_key}-resuming-${keyspace}_${changefeed}-"
+	local resume_key resume_ts expected actual
 	enable_failpoint --name "$SKIP_GC_UPDATE_FAILPOINT" --expr 'return(true)'
-	check_safepoint_cleared "$pd_addr" "$resume_key"
+	resume_key=$(ETCDCTL_API=3 etcdctl --endpoints="$pd_addr" get "$resume_prefix" --prefix --keys-only)
+	[ -z "$resume_key" ]
 	if [ "$native" = 1 ]; then
-		check_native_resume_gc_boundary "$pd_addr" "$server" "$changefeed" "$resume_key"
+		check_native_resume_gc_boundary "$pd_addr" "$server" "$changefeed" "$resume_prefix"
 	fi
 	resume_ts=$(run_cdc_cli_tso_query "$UP_PD_HOST_1" "$UP_PD_PORT_1")
 	cdc_cli_changefeed resume --server="$server" --changefeed-id="$changefeed" \
 		--overwrite-checkpoint-ts="$resume_ts" --no-confirm
+	resume_key=$(ETCDCTL_API=3 etcdctl --endpoints="$pd_addr" get "$resume_prefix" --prefix --keys-only)
 	expected=$resume_ts
 	if [ "$native" = 1 ]; then
 		expected=$((resume_ts - 1))
@@ -120,6 +124,11 @@ function get_schema_store_keeper_key() {
 
 function check_schema_store_table_registered() {
 	grep -Fq '["register table"]' "$1"
+}
+
+function check_bootstrap_finished() {
+	local log_file=$1 changefeed=$2
+	grep -F '["send bootstrap messages finished"]' "$log_file" | grep -F "$changefeed" | grep -qF '[tables=1]'
 }
 
 function check_safepoint_forward() {
@@ -152,6 +161,7 @@ export -f get_safepoint
 export -f get_safepoint_key
 export -f get_schema_store_keeper_key
 export -f check_schema_store_table_registered
+export -f check_bootstrap_finished
 export -f check_safepoint_forward
 export -f check_safepoint_cleared
 export -f get_service_safepoint_ts
@@ -164,6 +174,7 @@ function run_next_gen() {
 	start_tidb_cluster --workdir "$WORK_DIR"
 	run_sql 'CREATE DATABASE gc_safepoint; CREATE TABLE gc_safepoint.items (id INT PRIMARY KEY); INSERT INTO gc_safepoint.items VALUES (1);' "$UP_TIDB_HOST" "$UP_TIDB_PORT"
 	printf 'pause = true\n' >"$WORK_DIR/paused-feed.toml"
+	printf '[sink]\nsend-all-bootstrap-at-start = true\n' >"$WORK_DIR/bootstrap-feed.toml"
 
 	local pd_addr="http://$UP_PD_HOST_1:$UP_PD_PORT_1" server="http://$CDC_HOST:$CDC_PORT"
 	local pd_cluster_id keyspace_id keyspace_prefix safepoint_key keeper_key legacy first second start_ts target_ts
@@ -178,8 +189,17 @@ function run_next_gen() {
 		first="gc-first-$legacy"
 		second="gc-last-$legacy"
 		cdc_cli_changefeed create --server="$server" --changefeed-id="$first" --sink-uri=blackhole://
-		cdc_cli_changefeed create --server="$server" --changefeed-id="$second" --sink-uri=blackhole://
+		if [ "$SINK_TYPE" = kafka ]; then
+			cdc_cli_changefeed create --server="$server" --changefeed-id="$second" \
+				--sink-uri="kafka://127.0.0.1:9092/ticdc-gc-bootstrap-$legacy-$RANDOM?protocol=simple&partition-num=1" \
+				--config="$WORK_DIR/bootstrap-feed.toml"
+		else
+			cdc_cli_changefeed create --server="$server" --changefeed-id="$second" --sink-uri=blackhole://
+		fi
 		ensure 10 check_schema_store_table_registered "$WORK_DIR/cdc-legacy-$legacy.log"
+		if [ "$SINK_TYPE" = kafka ]; then
+			ensure 8 check_bootstrap_finished "$WORK_DIR/cdc-legacy-$legacy.log" "$second"
+		fi
 
 		# PD stores both native GC barriers and legacy service safepoints under this prefix.
 		# Match the coordinator's exact key and exclude temporary creation barriers.
@@ -216,7 +236,7 @@ function run_next_gen() {
 
 function run() {
 	if [ "$NEXT_GEN" = 1 ]; then
-		if [ "$SINK_TYPE" != "mysql" ]; then
+		if [ "$SINK_TYPE" != mysql ] && [ "$SINK_TYPE" != kafka ]; then
 			exit 0
 		fi
 		run_next_gen
