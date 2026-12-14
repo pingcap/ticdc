@@ -167,6 +167,28 @@ func TestCleanerGating(t *testing.T) {
 	require.Equal(t, int32(1), client.callCount.Load())
 }
 
+func TestKeyspaceGCTickAllowsCleanupAfterPartialSuccess(t *testing.T) {
+	client := &countingPdClient{}
+	cleaner := New(client, "test-gc-service")
+	first := common.NewChangeFeedIDWithName("first", "healthy")
+	second := common.NewChangeFeedIDWithName("second", "unprotected")
+	cleaner.Add(first, 1, gc.EnsureGCServiceResuming)
+	cleaner.Add(second, 2, gc.EnsureGCServiceResuming)
+
+	cleaner.BeginGCTick()
+	cleaner.OnKeyspaceGCTickFinished(map[uint32]struct{}{2: {}})
+	require.True(t, cleaner.tryClearEnsureGCSafepoint(context.Background()))
+	require.Equal(t, int32(1), client.callCount.Load())
+	require.NotContains(t, cleaner.pending, first)
+	require.Contains(t, cleaner.pending, second)
+
+	cleaner.BeginGCTick()
+	cleaner.OnKeyspaceGCTickFinished(nil)
+	require.True(t, cleaner.tryClearEnsureGCSafepoint(context.Background()))
+	require.Equal(t, int32(2), client.callCount.Load())
+	require.Empty(t, cleaner.pending)
+}
+
 func TestTryClearDoesNotUndoTaskAddedInSameTick(t *testing.T) {
 	client := &countingPdClient{}
 	cleaner := New(client, "test-gc-service")

@@ -29,6 +29,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/pdutil"
 	"github.com/stretchr/testify/require"
 	pdgc "github.com/tikv/pd/client/clients/gc"
+	"github.com/tikv/pd/client/constants"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -79,10 +80,12 @@ func TestTryUpdateKeyspaceGCBarrierDoesNotReturnSnapshotLost(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 
-	require.NoError(t, m.TryUpdateKeyspaceGCBarrier(ctx, keyspaceID, keyspaceName, checkpointTs))
+	protected, err := m.TryUpdateKeyspaceGCBarrier(ctx, keyspaceID, keyspaceName, checkpointTs)
+	require.NoError(t, err)
+	require.False(t, protected)
 
 	cfID := common.NewChangeFeedIDWithName("test-changefeed", keyspaceName)
-	err := m.CheckStaleCheckpointTs(keyspaceID, cfID, checkpointTs)
+	err = m.CheckStaleCheckpointTs(keyspaceID, cfID, checkpointTs)
 	require.Error(t, err)
 	errCode, ok := cerrors.RFCCode(err)
 	require.True(t, ok)
@@ -127,7 +130,9 @@ func TestTryUpdateKeyspaceGCBarrierUsesServiceSafePointV2WhenEnabled(t *testing.
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 
-	require.NoError(t, manager.TryUpdateKeyspaceGCBarrier(ctx, keyspaceID, keyspaceName, checkpointTs))
+	protected, err := manager.TryUpdateKeyspaceGCBarrier(ctx, keyspaceID, keyspaceName, checkpointTs)
+	require.NoError(t, err)
+	require.True(t, protected)
 	require.Equal(t, 1, setServiceSafePointV2Calls)
 	require.Equal(t, 1, getMinServiceSafePointV2Calls)
 
@@ -220,7 +225,8 @@ func TestTryUpdateKeyspaceGCBarrierDoesNotUseServiceSafePointV2WhenDisabled(t *t
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 
-	err := manager.TryUpdateKeyspaceGCBarrier(ctx, keyspaceID, keyspaceName, checkpointTs)
+	protected, err := manager.TryUpdateKeyspaceGCBarrier(ctx, keyspaceID, keyspaceName, checkpointTs)
+	require.False(t, protected)
 	require.Error(t, err)
 	errCode, ok := cerrors.RFCCode(err)
 	require.True(t, ok)
@@ -237,7 +243,7 @@ func TestDeleteKeyspaceGCBarrierRespectsSharedGCScope(t *testing.T) {
 	pdClient := &MockPDClient{
 		GetGCStatesClientFunc: func(id uint32) pdgc.GCStatesClient {
 			if id == 1 || id == 2 {
-				return sharedScope.GetGCStatesClient(0)
+				return sharedScope.GetGCStatesClient(constants.NullKeyspaceID)
 			}
 			return (&mockPdClientForServiceGCSafePoint{}).GetGCStatesClient(id)
 		},

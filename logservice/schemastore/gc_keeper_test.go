@@ -280,7 +280,7 @@ func assertSchemaStoreBarrierTS(t *testing.T, state *schemaStoreGCMockState, ser
 		require.Equal(t, expected, state.legacyServiceSafePoint[serviceID])
 		return
 	}
-	require.Equal(t, expected, state.gcBarriers[serviceID])
+	require.Equal(t, expected-1, state.gcBarriers[serviceID])
 }
 
 func minSchemaStoreServiceSafePoint(state *schemaStoreGCMockState) uint64 {

@@ -21,18 +21,22 @@ import (
 	"time"
 
 	"github.com/cockroachdb/pebble"
+	"github.com/golang/mock/gomock"
 	"github.com/pingcap/log"
 	"github.com/pingcap/ticdc/heartbeatpb"
 	"github.com/pingcap/ticdc/logservice/logpuller"
 	"github.com/pingcap/ticdc/pkg/common"
 	appcontext "github.com/pingcap/ticdc/pkg/common/context"
 	"github.com/pingcap/ticdc/pkg/config"
+	"github.com/pingcap/ticdc/pkg/config/kerneltype"
 	cerror "github.com/pingcap/ticdc/pkg/errors"
+	"github.com/pingcap/ticdc/pkg/etcd"
 	"github.com/pingcap/ticdc/pkg/filter"
 	"github.com/pingcap/ticdc/pkg/pdutil"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/stretchr/testify/require"
+	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.uber.org/zap"
 )
 
@@ -153,6 +157,82 @@ func TestSchemaStoreRejectsRegistrationAfterClose(t *testing.T) {
 
 	require.NoError(t, store.Close(context.Background()))
 	require.ErrorIs(t, store.RegisterKeyspace(context.Background(), keyspaceMeta), context.Canceled)
+}
+
+func TestPruneIdleKeyspaces(t *testing.T) {
+	if kerneltype.IsClassic() {
+		t.Skip("classic uses a shared schema store for the default keyspace")
+	}
+	originalConfig := config.GetGlobalServerConfig()
+	cfg := originalConfig.Clone()
+	cfg.EnableLegacySafePoint = true
+	config.StoreGlobalServerConfig(cfg)
+	t.Cleanup(func() { config.StoreGlobalServerConfig(originalConfig) })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	keyspaceCtx, cancelKeyspace := context.WithCancel(ctx)
+	defer cancelKeyspace()
+	meta := common.KeyspaceMeta{ID: 42, Name: "keyspace42"}
+	pdCli, gcState := newMockGCServiceClientForSchemaStoreGC(t)
+	keeper := newSchemaStoreGCKeeper(pdCli, meta)
+	require.NoError(t, keeper.initialize(ctx, 100))
+	subClient := newTrackingSubscriptionClient()
+	fetcher := newDDLJobFetcher(keyspaceCtx, subClient, nil, meta.ID, nil, nil)
+	subID := subClient.AllocSubscriptionID()
+	subClient.Subscribe(subID, heartbeatpb.TableSpan{}, 0, nil, nil, 0, false, logpuller.ScanPriorityLow)
+	fetcher.resolvedTsTracker.resolvedTsItemMap[subID] = &resolvedTsItem{}
+	keyspaceStore := &keyspaceSchemaStore{
+		ctx: keyspaceCtx, cancel: cancelKeyspace, ddlJobFetcher: fetcher, gcKeeper: keeper,
+	}
+
+	mockCtrl := gomock.NewController(t)
+	etcdCli := etcd.NewMockClient(mockCtrl)
+	cdcEtcd := etcd.NewMockCDCEtcdClient(mockCtrl)
+	cdcEtcd.EXPECT().GetClusterID().Return("test-cluster").AnyTimes()
+	cdcEtcd.EXPECT().GetEtcdClient().Return(etcdCli).AnyTimes()
+	prefix := etcd.GetEtcdKeyChangeFeedList("test-cluster", meta.Name) + "/"
+	lookup := func(count int64, err error) *gomock.Call {
+		return etcdCli.EXPECT().Get(gomock.Any(), prefix, gomock.Any(), gomock.Any()).
+			Return(&clientv3.GetResponse{Count: count}, err)
+	}
+	store := &schemaStore{
+		ctx: ctx, cancel: cancel, etcdCli: cdcEtcd,
+		keyspaceSchemaStoreMap: map[uint32]*keyspaceSchemaStore{meta.ID: keyspaceStore},
+	}
+
+	lookup(1, nil)
+	store.pruneIdleKeyspaces(ctx)
+	lookup(0, context.DeadlineExceeded)
+	store.pruneIdleKeyspaces(ctx)
+	// An in-flight caller keeps its store even after metadata has been removed.
+	require.True(t, keyspaceStore.acquire())
+	lookup(0, nil)
+	store.pruneIdleKeyspaces(ctx)
+	keyspaceStore.release()
+	// Another changefeed is created between selecting and rechecking the candidate.
+	gomock.InOrder(lookup(0, nil), lookup(1, nil))
+	store.pruneIdleKeyspaces(ctx)
+	require.NoError(t, keyspaceCtx.Err())
+	require.True(t, subClient.contains(subID))
+	require.Contains(t, gcState.legacyServiceSafePoint, keeper.serviceID())
+
+	deleteKeeper := pdCli.DeleteServiceSafePointV2Func
+	pdCli.DeleteServiceSafePointV2Func = func(context.Context, uint32, string) (uint64, error) {
+		return 0, context.Canceled
+	}
+	gomock.InOrder(lookup(0, nil), lookup(0, nil))
+	store.pruneIdleKeyspaces(ctx)
+	require.ErrorIs(t, keyspaceCtx.Err(), context.Canceled)
+	require.False(t, subClient.contains(subID))
+	require.Contains(t, gcState.legacyServiceSafePoint, keeper.serviceID())
+	require.Same(t, keyspaceStore, store.keyspaceSchemaStoreMap[meta.ID])
+
+	pdCli.DeleteServiceSafePointV2Func = deleteKeeper
+	store.pruneIdleKeyspaces(ctx)
+	require.NotContains(t, gcState.legacyServiceSafePoint, keeper.serviceID())
+	require.NotContains(t, store.keyspaceSchemaStoreMap, meta.ID)
+	require.NotContains(t, store.tombstoneKeyspaces, meta.ID)
 }
 
 func TestRemoveTombstoneKeyspace(t *testing.T) {

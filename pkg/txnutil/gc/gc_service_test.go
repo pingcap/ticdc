@@ -116,13 +116,19 @@ func TestCheckSafetyOfStartTs(t *testing.T) {
 		0,
 		common.NewChangeFeedIDWithName("changefeed1", "default"), TTL, 50)
 	require.True(t, cerror.ErrStartTsBeforeGC.Equal(errors.Cause(err)))
+	err = EnsureChangefeedStartTsSafety(ctx, pdCli,
+		"ticdc-creating-",
+		0,
+		common.NewChangeFeedIDWithName("changefeed1", "default"), TTL, pdCli.txnSafePoint)
+	require.True(t, cerror.ErrStartTsBeforeGC.Equal(errors.Cause(err)))
+	require.NotContains(t, pdCli.gcBarriers, "ticdc-creating-default_changefeed1")
 
 	err = EnsureChangefeedStartTsSafety(ctx, pdCli,
 		"ticdc-creating-",
 		0,
 		common.NewChangeFeedIDWithName("changefeed2", "default"), TTL, 65)
 	require.NoError(t, err)
-	require.Equal(t, uint64(65), pdCli.gcBarriers["ticdc-creating-default_changefeed2"])
+	require.Equal(t, uint64(64), pdCli.gcBarriers["ticdc-creating-default_changefeed2"])
 
 	err = UndoEnsureChangefeedStartTsSafety(ctx, pdCli,
 		0,

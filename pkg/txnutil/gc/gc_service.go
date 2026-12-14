@@ -76,13 +76,25 @@ func ensureChangefeedStartTsSafetyClassic(ctx context.Context, pdCli GCServiceCl
 }
 
 func ensureChangefeedStartTsSafetyNextGen(ctx context.Context, pdCli pd.Client, gcServiceID string, keyspaceID uint32, ttl int64, startTs uint64) error {
-	minServiceGCTs, err := setKeyspaceGCSafepoint(ctx, pdCli, keyspaceID, gcServiceID, ttl, startTs)
+	legacy := useLegacySafePointInNextGen()
+	barrierTS := startTs
+	if !legacy && startTs > 0 {
+		// PD accepts a barrier equal to its txn safepoint. The snapshot we
+		// need to protect is at startTs - 1.
+		barrierTS = startTs - 1
+	}
+	minServiceGCTs, err := setKeyspaceGCSafepoint(ctx, pdCli, keyspaceID, gcServiceID, ttl, barrierTS)
 	if err != nil {
+		if !legacy && errors.IsGCBarrierTSBehindTxnSafePointError(err) {
+			if txnSafePoint, getErr := getKeyspaceGCSafepoint(ctx, pdCli, keyspaceID); getErr == nil {
+				minServiceGCTs = txnSafePoint
+			}
+		}
 		return errors.ErrStartTsBeforeGC.GenWithStackByArgs(startTs, minServiceGCTs)
 	}
 	// When legacy safepoint is enabled in next-gen, the logic should follow
 	// the classic architecture.
-	if useLegacySafePointInNextGen() {
+	if legacy {
 		if startTs > 0 && startTs < minServiceGCTs+1 {
 			return errors.ErrStartTsBeforeGC.GenWithStackByArgs(startTs, minServiceGCTs)
 		}

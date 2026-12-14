@@ -28,6 +28,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/pdutil"
 	"github.com/tikv/client-go/v2/oracle"
 	pd "github.com/tikv/pd/client"
+	"github.com/tikv/pd/client/constants"
 	"go.uber.org/atomic"
 	"go.uber.org/zap"
 	"google.golang.org/grpc/codes"
@@ -41,8 +42,8 @@ type Manager interface {
 	// TryDeleteServiceGCSafepoint removes the TiCDC service GC safepoint when no changefeed needs it.
 	TryDeleteServiceGCSafepoint(ctx context.Context) error
 	CheckStaleCheckpointTs(keyspaceID uint32, changefeedID common.ChangeFeedID, checkpointTs common.Ts) error
-	// TryUpdateKeyspaceGCBarrier tries to update gc barrier of a keyspace
-	TryUpdateKeyspaceGCBarrier(ctx context.Context, keyspaceID uint32, keyspaceName string, checkpointTs common.Ts) error
+	// TryUpdateKeyspaceGCBarrier reports whether PD installed protection for the keyspace.
+	TryUpdateKeyspaceGCBarrier(ctx context.Context, keyspaceID uint32, keyspaceName string, checkpointTs common.Ts) (bool, error)
 	// TryDeleteKeyspaceGCBarrier reports whether the barrier was removed or was already absent.
 	// It returns false if a protected keyspace shares the same GC scope.
 	TryDeleteKeyspaceGCBarrier(ctx context.Context, keyspace common.KeyspaceMeta, protectedKeyspaces map[uint32]struct{}) (bool, error)
@@ -191,17 +192,31 @@ func (m *gcManager) checkStaleCheckPointTsGlobal(changefeedID common.ChangeFeedI
 	return checkStaleCheckpointTs(changefeedID, checkpointTs, m.pdClock, m.isTiCDCBlockGC.Load(), m.lastSafePointTs.Load(), m.gcTTL)
 }
 
-func (m *gcManager) TryUpdateKeyspaceGCBarrier(ctx context.Context, keyspaceID uint32, keyspaceName string, checkpointTs common.Ts) error {
+func (m *gcManager) resolveKeyspaceGCScope(ctx context.Context, keyspaceID uint32) (uint32, error) {
+	state, err := m.pdClient.GetGCStatesClient(keyspaceID).GetGCState(ctx)
+	if err == nil {
+		return state.KeyspaceID, nil
+	}
+	// Older PD servers implement service safepoint v2 per keyspace without
+	// the GC state API or GC scope redirection.
+	if useLegacySafePointInNextGen() && status.Code(err) == codes.Unimplemented {
+		return keyspaceID, nil
+	}
+	return 0, errors.WrapError(errors.ErrGetGCBarrierFailed, err)
+}
+
+func (m *gcManager) TryUpdateKeyspaceGCBarrier(ctx context.Context, keyspaceID uint32, keyspaceName string, checkpointTs common.Ts) (bool, error) {
 	_, setBarrierErr := setKeyspaceGCSafepoint(ctx, m.pdClient, keyspaceID, m.gcServiceID, m.gcTTL, checkpointTs)
 	if setBarrierErr != nil && !errors.IsGCBarrierTSBehindTxnSafePointError(setBarrierErr) {
 		log.Warn("update keyspace gc barrier failed",
 			zap.Uint32("keyspaceID", keyspaceID), zap.Uint64("checkpointTs", checkpointTs),
 			zap.String("serviceID", m.gcServiceID), zap.Error(setBarrierErr))
-		return errors.WrapError(errors.ErrUpdateGCBarrierFailed, setBarrierErr)
+		return false, errors.WrapError(errors.ErrUpdateGCBarrierFailed, setBarrierErr)
 	}
 	minGCBarrier, err := UnifyGetServiceGCSafepoint(ctx, m.pdClient, keyspaceID, m.gcServiceID)
 	if err != nil {
-		return err
+		log.Warn("failed to read keyspace gc state after barrier update", zap.Uint32("keyspaceID", keyspaceID), zap.Error(err))
+		return false, err
 	}
 
 	failpoint.Inject("InjectActualGCSafePoint", func(val failpoint.Value) {
@@ -223,32 +238,25 @@ func (m *gcManager) TryUpdateKeyspaceGCBarrier(ctx context.Context, keyspaceID u
 		isTiCDCBlockGC:  minGCBarrier == checkpointTs,
 	}
 	m.keyspaceGCBarrierInfoMap.Store(keyspaceID, newBarrierInfo)
-
-	minGCBarrierMetric := minGCBarrierGauge.WithLabelValues(keyspaceName)
-	minGCBarrierMetric.Set(float64(oracle.ExtractPhysical(minGCBarrier)))
-
-	cdcGcBarrierMetric := cdcGCBarrierGauge.WithLabelValues(keyspaceName)
-	cdcGcBarrierMetric.Set(float64(oracle.ExtractPhysical(checkpointTs)))
-
-	return nil
+	minGCBarrierGauge.WithLabelValues(keyspaceName).Set(float64(oracle.ExtractPhysical(minGCBarrier)))
+	cdcGCBarrierGauge.WithLabelValues(keyspaceName).Set(float64(oracle.ExtractPhysical(checkpointTs)))
+	return setBarrierErr == nil && minGCBarrier <= checkpointTs, nil
 }
 
 func (m *gcManager) TryDeleteKeyspaceGCBarrier(ctx context.Context, keyspace common.KeyspaceMeta, protectedKeyspaces map[uint32]struct{}) (bool, error) {
 	if len(protectedKeyspaces) > 0 {
-		state, err := m.pdClient.GetGCStatesClient(keyspace.ID).GetGCState(ctx)
-		// Older PD servers implement the per-keyspace service safepoint v2
-		// API without the GC state API or GC scope redirection.
-		if err != nil && (!useLegacySafePointInNextGen() || status.Code(err) != codes.Unimplemented) {
-			return false, errors.WrapError(errors.ErrGetGCBarrierFailed, err)
+		scopeID, err := m.resolveKeyspaceGCScope(ctx, keyspace.ID)
+		if err != nil {
+			return false, err
 		}
-		if err == nil && !state.IsKeyspaceLevelGC {
+		if scopeID == constants.NullKeyspaceID {
 			// PD redirects keyspaces without independent GC to a shared scope.
 			for protectedID := range protectedKeyspaces {
-				protected, err := m.pdClient.GetGCStatesClient(protectedID).GetGCState(ctx)
+				protectedScope, err := m.resolveKeyspaceGCScope(ctx, protectedID)
 				if err != nil {
-					return false, errors.WrapError(errors.ErrGetGCBarrierFailed, err)
+					return false, err
 				}
-				if protected.KeyspaceID == state.KeyspaceID {
+				if protectedScope == scopeID {
 					return false, nil
 				}
 			}

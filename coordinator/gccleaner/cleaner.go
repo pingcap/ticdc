@@ -39,6 +39,8 @@ type task struct {
 
 type pendingEntry struct {
 	keyspaceID uint32
+	// Only tags added before the last successful GC update are ready.
+	lastSucceededEpoch uint64
 
 	// We intentionally track creating/resuming separately instead of storing a single "tag".
 	//
@@ -71,9 +73,6 @@ type Cleaner struct {
 	mu sync.Mutex
 	// updateEpoch increases at the beginning of each coordinator GC tick.
 	updateEpoch uint64
-	// lastSucceededEpoch is updated after a successful GC safepoint update.
-	// Only tasks added before this epoch are safe to undo.
-	lastSucceededEpoch uint64
 	// changefeedID -> entry
 	pending map[common.ChangeFeedID]*pendingEntry
 
@@ -124,8 +123,18 @@ func (c *Cleaner) BeginGCTick() {
 }
 
 func (c *Cleaner) OnUpdateGCSafepointSucceeded() {
+	c.OnKeyspaceGCTickFinished(nil)
+}
+
+// OnKeyspaceGCTickFinished releases cleanup for scopes whose update succeeded
+// or that have no changefeed requiring GC protection.
+func (c *Cleaner) OnKeyspaceGCTickFinished(unprotectedKeyspaces map[uint32]struct{}) {
 	c.mu.Lock()
-	c.lastSucceededEpoch = c.updateEpoch
+	for _, entry := range c.pending {
+		if _, blocked := unprotectedKeyspaces[entry.keyspaceID]; !blocked {
+			entry.lastSucceededEpoch = c.updateEpoch
+		}
+	}
 	c.mu.Unlock()
 
 	c.trigger()
@@ -180,12 +189,12 @@ func (c *Cleaner) takeReady(maxTasks int) []task {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	epoch := c.lastSucceededEpoch
 	tasks := make([]task, 0, maxTasks)
 	for changefeedID, entry := range c.pending {
 		if len(tasks) >= maxTasks {
 			break
 		}
+		epoch := entry.lastSucceededEpoch
 		if entry.creating && entry.creatingAtEpoch < epoch && len(tasks) < maxTasks {
 			tasks = append(tasks, task{
 				changefeedID: changefeedID,

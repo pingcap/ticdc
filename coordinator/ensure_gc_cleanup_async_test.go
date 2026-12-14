@@ -27,6 +27,7 @@ import (
 	"github.com/stretchr/testify/require"
 	pd "github.com/tikv/pd/client"
 	pdgc "github.com/tikv/pd/client/clients/gc"
+	"go.uber.org/atomic"
 )
 
 type noopGCManager struct{}
@@ -45,8 +46,8 @@ func (noopGCManager) CheckStaleCheckpointTs(keyspaceID uint32, changefeedID comm
 	return nil
 }
 
-func (noopGCManager) TryUpdateKeyspaceGCBarrier(ctx context.Context, keyspaceID uint32, keyspaceName string, checkpointTs common.Ts) error {
-	return nil
+func (noopGCManager) TryUpdateKeyspaceGCBarrier(ctx context.Context, keyspaceID uint32, keyspaceName string, checkpointTs common.Ts) (bool, error) {
+	return true, nil
 }
 
 func (noopGCManager) TryDeleteKeyspaceGCBarrier(ctx context.Context, keyspace common.KeyspaceMeta, protectedKeyspaces map[uint32]struct{}) (bool, error) {
@@ -155,6 +156,7 @@ func TestTryClearEnsureGCSafepointDoesNotBlockChangefeedChanges(t *testing.T) {
 
 	co := &coordinator{
 		controller: &Controller{
+			initialized:  atomic.NewBool(true),
 			changefeedDB: changefeed.NewChangefeedDB(1),
 		},
 		gcServiceID:        "test-gc-service",

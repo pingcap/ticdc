@@ -82,9 +82,10 @@ type coordinator struct {
 	gcTickInterval time.Duration
 	gcCleaner      *gccleaner.Cleaner
 
-	// Serialize Next-Gen barrier refreshes with removal and retry.
-	keyspaceGCMu             sync.Mutex
-	pendingKeyspaceGCDeletes map[common.KeyspaceMeta]struct{}
+	// Serialize shared GC protection updates with deletion.
+	gcMu sync.Mutex
+	// Includes keyspaces that may still have a barrier after losing their last protecting changefeed.
+	knownKeyspaceGCBarriers map[common.KeyspaceMeta]struct{}
 
 	pdClient pd.Client
 	pdClock  pdutil.Clock
@@ -214,13 +215,7 @@ func (c *coordinator) run(ctx context.Context) error {
 		case <-ctx.Done():
 			return context.Cause(ctx)
 		case <-gcTicker.C:
-			// BeginGCTick must happen before updateGCSafepoint so tasks added in this tick
-			// will not be undone by the same tick.
-			c.gcCleaner.BeginGCTick()
-			err := c.updateGCSafepoint(ctx)
-			if err == nil {
-				c.gcCleaner.OnUpdateGCSafepointSucceeded()
-			}
+			_ = c.updateGCSafepoint(ctx)
 			now := time.Now()
 			coordinatorCounter.Add(float64(now.Sub(c.lastTickTime)) / float64(time.Second))
 			c.lastTickTime = now
@@ -411,13 +406,11 @@ func (c *coordinator) RemoveChangefeed(ctx context.Context, id common.ChangeFeed
 		// The request can time out while the stop operator is still running,
 		// after the changefeed has already been removed from the scheduler.
 		if cf != nil && (err == nil || c.controller.getChangefeed(id) == nil) {
-			c.keyspaceGCMu.Lock()
-			if c.pendingKeyspaceGCDeletes == nil {
-				c.pendingKeyspaceGCDeletes = make(map[common.KeyspaceMeta]struct{})
-			}
-			c.pendingKeyspaceGCDeletes[common.KeyspaceMeta{ID: cf.GetKeyspaceID(), Name: id.Keyspace()}] = struct{}{}
+			c.gcMu.Lock()
+			c.initKnownKeyspaceGCBarriers()
+			c.knownKeyspaceGCBarriers[common.KeyspaceMeta{ID: cf.GetKeyspaceID(), Name: id.Keyspace()}] = struct{}{}
 			c.clearUnusedKeyspaceGCBarriers(ctx)
-			c.keyspaceGCMu.Unlock()
+			c.gcMu.Unlock()
 		}
 		return checkpointTs, err
 	}
@@ -426,14 +419,10 @@ func (c *coordinator) RemoveChangefeed(ctx context.Context, id common.ChangeFeed
 	if err != nil {
 		return 0, err
 	}
-	if c.controller.calculateGlobalGCSafepoint() != math.MaxUint64 {
-		return checkpointTs, nil
-	}
-
 	// Delete the cluster-level safepoint as soon as the last changefeed is gone.
 	// This closes the window where the final coordinator could exit before the
 	// next periodic GC reconcile tick gets a chance to clean it up.
-	if err := c.tryDeleteGlobalGCSafepoint(ctx); err != nil {
+	if err := c.deleteGlobalGCSafepointIfUnused(ctx); err != nil {
 		log.Warn("failed to delete global gc safepoint after removing last changefeed",
 			zap.String("changefeed", id.String()),
 			zap.Error(err))
@@ -507,20 +496,29 @@ func (c *coordinator) sendMessages(msgs []*messaging.TargetMessage) {
 	}
 }
 
-func (c *coordinator) tryDeleteGlobalGCSafepoint(ctx context.Context) error {
-	if !kerneltype.IsClassic() {
+func (c *coordinator) deleteGlobalGCSafepointIfUnused(ctx context.Context) error {
+	c.gcMu.Lock()
+	defer c.gcMu.Unlock()
+	c.controller.apiLock.RLock()
+	defer c.controller.apiLock.RUnlock()
+	if c.controller.calculateGlobalGCSafepoint() != math.MaxUint64 {
 		return nil
 	}
-	return errors.Trace(c.gcManager.TryDeleteServiceGCSafepoint(ctx))
+	return c.gcManager.TryDeleteServiceGCSafepoint(ctx)
 }
 
 func (c *coordinator) updateGlobalGcSafepoint(ctx context.Context) error {
+	c.gcMu.Lock()
+	defer c.gcMu.Unlock()
+	c.controller.apiLock.RLock()
 	minCheckpointTs := c.controller.calculateGlobalGCSafepoint()
 	if minCheckpointTs == math.MaxUint64 {
 		// Once there is no changefeed left, TiCDC should remove the cluster-level
 		// service safepoint instead of refreshing it to "now - 1".
-		return c.tryDeleteGlobalGCSafepoint(ctx)
+		defer c.controller.apiLock.RUnlock()
+		return c.gcManager.TryDeleteServiceGCSafepoint(ctx)
 	}
+	c.controller.apiLock.RUnlock()
 	// When the changefeed starts up, CDC will do a snapshot read at
 	// (checkpointTs - 1) from TiKV, so (checkpointTs - 1) should be an upper
 	// bound for the GC safepoint.
@@ -529,27 +527,44 @@ func (c *coordinator) updateGlobalGcSafepoint(ctx context.Context) error {
 	return errors.Trace(err)
 }
 
-func (c *coordinator) updateAllKeyspaceGcBarriers(ctx context.Context) error {
-	c.keyspaceGCMu.Lock()
-	defer c.keyspaceGCMu.Unlock()
-	barrierMap := c.controller.calculateKeyspaceGCBarrier()
-
+func (c *coordinator) updateAllKeyspaceGcBarriers(ctx context.Context) (map[uint32]struct{}, error) {
+	c.gcMu.Lock()
+	defer c.gcMu.Unlock()
+	c.initKnownKeyspaceGCBarriers()
+	unprotected := make(map[uint32]struct{})
 	var retErr error
-	for meta, barrierTS := range barrierMap {
-		if err := c.updateKeyspaceGcBarrier(ctx, meta, barrierTS); err != nil {
-			log.Warn("update keyspace gc barrier failed",
-				zap.Uint32("keyspaceID", meta.ID), zap.String("keyspaceName", meta.Name),
-				zap.Uint64("barrierTS", barrierTS), zap.Error(err))
+	barrierMap := c.controller.calculateKeyspaceGCBarrier()
+	for meta, checkpointTs := range barrierMap {
+		c.knownKeyspaceGCBarriers[meta] = struct{}{}
+		protected, err := c.gcManager.TryUpdateKeyspaceGCBarrier(ctx, meta.ID, meta.Name, checkpointTs-1)
+		if err != nil {
 			retErr = err
 		}
+		if !protected {
+			unprotected[meta.ID] = struct{}{}
+		}
 	}
-	c.clearUnusedKeyspaceGCBarriers(ctx)
-	return retErr
+	if len(c.knownKeyspaceGCBarriers) > len(barrierMap) {
+		c.clearUnusedKeyspaceGCBarriers(ctx)
+	}
+	return unprotected, retErr
 }
 
-// clearUnusedKeyspaceGCBarriers runs with keyspaceGCMu held.
+// initKnownKeyspaceGCBarriers includes keyspaces restored with terminal feeds.
+// gcMu must be held.
+func (c *coordinator) initKnownKeyspaceGCBarriers() {
+	if c.knownKeyspaceGCBarriers != nil {
+		return
+	}
+	c.knownKeyspaceGCBarriers = make(map[common.KeyspaceMeta]struct{})
+	for _, cf := range c.controller.changefeedDB.GetAllChangefeeds() {
+		c.knownKeyspaceGCBarriers[common.KeyspaceMeta{ID: cf.GetKeyspaceID(), Name: cf.ID.Keyspace()}] = struct{}{}
+	}
+}
+
+// clearUnusedKeyspaceGCBarriers runs with gcMu held.
 func (c *coordinator) clearUnusedKeyspaceGCBarriers(ctx context.Context) {
-	if len(c.pendingKeyspaceGCDeletes) == 0 || ctx.Err() != nil {
+	if len(c.knownKeyspaceGCBarriers) == 0 || ctx.Err() != nil {
 		return
 	}
 
@@ -564,12 +579,11 @@ func (c *coordinator) clearUnusedKeyspaceGCBarriers(ctx context.Context) {
 	}
 	deleteCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	for meta := range c.pendingKeyspaceGCDeletes {
+	for meta := range c.knownKeyspaceGCBarriers {
 		if deleteCtx.Err() != nil {
 			break
 		}
 		if _, ok := protected[meta.ID]; ok {
-			delete(c.pendingKeyspaceGCDeletes, meta)
 			continue
 		}
 		deleted, err := c.gcManager.TryDeleteKeyspaceGCBarrier(deleteCtx, meta, protected)
@@ -578,28 +592,31 @@ func (c *coordinator) clearUnusedKeyspaceGCBarriers(ctx context.Context) {
 				zap.Uint32("keyspaceID", meta.ID), zap.String("keyspaceName", meta.Name), zap.Error(err))
 		}
 		if deleted {
-			delete(c.pendingKeyspaceGCDeletes, meta)
+			delete(c.knownKeyspaceGCBarriers, meta)
 		}
 	}
-}
-
-func (c *coordinator) updateKeyspaceGcBarrier(
-	ctx context.Context, meta common.KeyspaceMeta, barrierTS uint64,
-) error {
-	barrierTsUpperBound := barrierTS - 1
-	err := c.gcManager.TryUpdateKeyspaceGCBarrier(ctx, meta.ID, meta.Name, barrierTsUpperBound)
-	return errors.Trace(err)
 }
 
 // updateGCSafepoint update the gc safepoint
 // On next gen, we should update the gc barrier for all keyspaces
 // Otherwise we should update the global gc safepoint
 func (c *coordinator) updateGCSafepoint(ctx context.Context) error {
+	// Until bootstrap finishes, the in-memory set of changefeeds is incomplete.
+	if !c.Initialized() {
+		return nil
+	}
+	// Cleanup added during this tick must wait for a later successful update.
+	c.gcCleaner.BeginGCTick()
 	var err error
 	if kerneltype.IsNextGen() {
-		err = c.updateAllKeyspaceGcBarriers(ctx)
+		var unprotected map[uint32]struct{}
+		unprotected, err = c.updateAllKeyspaceGcBarriers(ctx)
+		c.gcCleaner.OnKeyspaceGCTickFinished(unprotected)
 	} else {
 		err = c.updateGlobalGcSafepoint(ctx)
+		if err == nil {
+			c.gcCleaner.OnUpdateGCSafepointSucceeded()
+		}
 	}
 	if err != nil {
 		return err

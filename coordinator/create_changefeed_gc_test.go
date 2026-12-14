@@ -202,8 +202,8 @@ func TestUpdateGCSafepointCallsGCManagerUpdate(t *testing.T) {
 					Return(nil).Times(1)
 			} else {
 				gcManager.EXPECT().
-					TryUpdateKeyspaceGCBarrier(gomock.Any(), gomock.Any(), gomock.Any(), info.StartTs-1).
-					Return(nil).Times(1)
+					TryUpdateKeyspaceGCBarrier(gomock.Any(), info.KeyspaceID, cfID.Keyspace(), info.StartTs-1).
+					Return(true, nil).Times(1)
 			}
 			gcManager.EXPECT().
 				CheckStaleCheckpointTs(info.KeyspaceID, cfID, info.StartTs).
@@ -255,7 +255,7 @@ func TestUpdateGCSafepointChecksFailedChangefeedGCTTL(t *testing.T) {
 	} else {
 		gcManager.EXPECT().
 			TryUpdateKeyspaceGCBarrier(gomock.Any(), info.KeyspaceID, cfID.Keyspace(), checkpointTs-1).
-			Return(nil).Times(1)
+			Return(true, nil).Times(1)
 	}
 	ttlErr := errors.ErrGCTTLExceeded.GenWithStackByArgs(checkpointTs, cfID)
 	gcManager.EXPECT().
@@ -297,6 +297,138 @@ func TestUpdateGCSafepointDeletesServiceSafepointWhenNoChangefeed(t *testing.T) 
 	require.NoError(t, co.updateGCSafepoint(context.Background()))
 }
 
+func TestGCUpdateWaitsForBootstrap(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	co, db := newTestCoordinatorWithGCManager(t, mock_changefeed.NewMockBackend(ctrl), gc.NewMockManager(ctrl))
+	co.controller.initialized.Store(false)
+	ctx := context.Background()
+	require.NoError(t, co.updateGCSafepoint(ctx))
+
+	// Loading only one feed must also leave the previous owner's GC protection in place.
+	id := common.NewChangeFeedIDWithName("partially-loaded", common.DefaultKeyspaceName)
+	db.AddAbsentChangefeed(changefeed.NewChangefeed(id, &config.ChangeFeedInfo{
+		ChangefeedID: id, KeyspaceID: 1, State: config.StateNormal, Config: config.GetDefaultReplicaConfig(),
+	}, 200, false))
+	require.NoError(t, co.updateGCSafepoint(ctx))
+}
+
+func TestClassicGCRefreshWaitsForDeletion(t *testing.T) {
+	if !kerneltype.IsClassic() {
+		t.Skip("classic mode only")
+	}
+	ctrl := gomock.NewController(t)
+	manager := gc.NewMockManager(ctrl)
+	co, db := newTestCoordinatorWithGCManager(t, mock_changefeed.NewMockBackend(ctrl), manager)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	deleteStarted := make(chan struct{})
+	releaseDelete := make(chan struct{})
+	manager.EXPECT().TryDeleteServiceGCSafepoint(gomock.Any()).DoAndReturn(func(ctx context.Context) error {
+		close(deleteStarted)
+		select {
+		case <-releaseDelete:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	})
+	refreshStarted := make(chan struct{})
+	manager.EXPECT().TryUpdateServiceGCSafepoint(gomock.Any(), uint64(199)).DoAndReturn(func(context.Context, uint64) error {
+		close(refreshStarted)
+		return nil
+	})
+	deleted := make(chan error, 1)
+	go func() { deleted <- co.deleteGlobalGCSafepointIfUnused(ctx) }()
+	select {
+	case <-deleteStarted:
+	case <-ctx.Done():
+		t.Fatal("deletion did not reach PD")
+	}
+
+	id := common.NewChangeFeedIDWithName("new", common.DefaultKeyspaceName)
+	db.AddAbsentChangefeed(changefeed.NewChangefeed(id, &config.ChangeFeedInfo{
+		ChangefeedID: id, State: config.StateNormal, Config: config.GetDefaultReplicaConfig(),
+	}, 200, false))
+	refreshed := make(chan error, 1)
+	go func() { refreshed <- co.updateGlobalGcSafepoint(ctx) }()
+	select {
+	case <-refreshStarted:
+		t.Fatal("refresh reached PD before the previous deletion completed")
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(releaseDelete)
+	require.NoError(t, <-deleted)
+	require.NoError(t, <-refreshed)
+}
+
+func TestNextGenGCRefreshUsesOldestCheckpointInKeyspace(t *testing.T) {
+	if !kerneltype.IsNextGen() {
+		t.Skip("next-gen mode only")
+	}
+	ctrl := gomock.NewController(t)
+	manager := gc.NewMockManager(ctrl)
+	co, db := newTestCoordinatorWithGCManager(t, mock_changefeed.NewMockBackend(ctrl), manager)
+	keyspace := common.KeyspaceMeta{ID: 1, Name: "test-keyspace"}
+	for _, checkpointTs := range []uint64{100, 200} {
+		id := common.NewChangeFeedIDWithName(fmt.Sprintf("feed-%d", checkpointTs), keyspace.Name)
+		db.AddAbsentChangefeed(changefeed.NewChangefeed(id, &config.ChangeFeedInfo{
+			ChangefeedID: id, KeyspaceID: keyspace.ID, State: config.StateNormal, Config: config.GetDefaultReplicaConfig(),
+		}, checkpointTs, false))
+	}
+
+	manager.EXPECT().TryUpdateKeyspaceGCBarrier(gomock.Any(), keyspace.ID, keyspace.Name, uint64(99)).Return(true, nil)
+	blocked, err := co.updateAllKeyspaceGcBarriers(context.Background())
+	require.NoError(t, err)
+	require.Empty(t, blocked)
+
+	manager.EXPECT().TryUpdateKeyspaceGCBarrier(gomock.Any(), keyspace.ID, keyspace.Name, uint64(99)).Return(false, context.DeadlineExceeded)
+	blocked, err = co.updateAllKeyspaceGcBarriers(context.Background())
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Contains(t, blocked, keyspace.ID)
+}
+
+func TestNextGenTerminalChangefeedReleasesKeyspaceGCBarrier(t *testing.T) {
+	if !kerneltype.IsNextGen() {
+		t.Skip("next-gen mode only")
+	}
+	for _, state := range []config.FeedState{config.StateFinished, config.StateFailed} {
+		t.Run(string(state), func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			manager := gc.NewMockManager(ctrl)
+			co, db := newTestCoordinatorWithGCManager(t, mock_changefeed.NewMockBackend(ctrl), manager)
+			id := common.NewChangeFeedIDWithName("feed", common.DefaultKeyspaceName)
+			keyspace := common.KeyspaceMeta{ID: 1, Name: id.Keyspace()}
+			info := &config.ChangeFeedInfo{
+				ChangefeedID: id, KeyspaceID: keyspace.ID, State: config.StateNormal, Config: config.GetDefaultReplicaConfig(),
+			}
+			cf := changefeed.NewChangefeed(id, info, 100, false)
+			db.AddAbsentChangefeed(cf)
+			ctx := context.Background()
+			manager.EXPECT().TryUpdateKeyspaceGCBarrier(gomock.Any(), keyspace.ID, keyspace.Name, uint64(99)).Return(true, nil)
+			_, err := co.updateAllKeyspaceGcBarriers(ctx)
+			require.NoError(t, err)
+
+			terminal, err := info.Clone()
+			require.NoError(t, err)
+			terminal.State = state
+			if state == config.StateFailed {
+				terminal.Error = &config.RunningError{Code: string(errors.ErrGCTTLExceeded.ID())}
+			}
+			cf.SetInfo(terminal)
+			manager.EXPECT().TryDeleteKeyspaceGCBarrier(gomock.Any(), keyspace, gomock.Len(0)).Return(true, nil)
+			_, err = co.updateAllKeyspaceGcBarriers(ctx)
+			require.NoError(t, err)
+			require.Empty(t, co.knownKeyspaceGCBarriers)
+
+			// A new owner can retry cleanup using the restored terminal feed.
+			co.knownKeyspaceGCBarriers = nil
+			manager.EXPECT().TryDeleteKeyspaceGCBarrier(gomock.Any(), keyspace, gomock.Len(0)).Return(true, nil)
+			_, err = co.updateAllKeyspaceGcBarriers(ctx)
+			require.NoError(t, err)
+		})
+	}
+}
+
 func TestRemoveLastChangefeedDeletesSafepoint(t *testing.T) {
 	// The operator finishes in milliseconds, do not wait a second for it.
 	defer func(original time.Duration) {
@@ -336,10 +468,11 @@ func TestRemoveLastChangefeedDeletesSafepoint(t *testing.T) {
 		}, 201, true)
 		changefeedDB.AddReplicatingMaintainer(other, "node1")
 		keyspace := common.KeyspaceMeta{ID: 1, Name: cfID.Keyspace()}
+		otherKeyspace := common.KeyspaceMeta{ID: 2, Name: otherID.Keyspace()}
 		protected := map[uint32]struct{}{2: {}}
 		gomock.InOrder(
 			gcManager.EXPECT().TryDeleteKeyspaceGCBarrier(gomock.Any(), keyspace, protected).Return(false, context.DeadlineExceeded),
-			gcManager.EXPECT().TryUpdateKeyspaceGCBarrier(gomock.Any(), uint32(2), otherID.Keyspace(), uint64(200)).Return(nil),
+			gcManager.EXPECT().TryUpdateKeyspaceGCBarrier(gomock.Any(), otherKeyspace.ID, otherKeyspace.Name, uint64(200)).Return(true, nil),
 			gcManager.EXPECT().TryDeleteKeyspaceGCBarrier(gomock.Any(), keyspace, protected).Return(true, nil),
 		)
 	}
@@ -362,8 +495,9 @@ func TestRemoveLastChangefeedDeletesSafepoint(t *testing.T) {
 	require.NoError(t, <-errCh)
 	require.Equal(t, uint64(101), <-cpCh)
 	if kerneltype.IsNextGen() {
-		require.NoError(t, co.updateAllKeyspaceGcBarriers(context.Background()))
-		require.Empty(t, co.pendingKeyspaceGCDeletes)
+		_, err := co.updateAllKeyspaceGcBarriers(context.Background())
+		require.NoError(t, err)
+		require.NotContains(t, co.knownKeyspaceGCBarriers, common.KeyspaceMeta{ID: 1, Name: cfID.Keyspace()})
 	}
 }
 
@@ -411,7 +545,7 @@ func TestConcurrentChangefeedReplaceKeepsSafepoint(t *testing.T) {
 		if kerneltype.IsClassic() {
 			gcManager.EXPECT().TryUpdateServiceGCSafepoint(gomock.Any(), newInfo.StartTs-1).Return(nil)
 		} else {
-			gcManager.EXPECT().TryUpdateKeyspaceGCBarrier(gomock.Any(), newInfo.KeyspaceID, newID.Keyspace(), newInfo.StartTs-1).Return(nil)
+			gcManager.EXPECT().TryUpdateKeyspaceGCBarrier(gomock.Any(), newInfo.KeyspaceID, newID.Keyspace(), newInfo.StartTs-1).Return(true, nil)
 		}
 		gcManager.EXPECT().
 			CheckStaleCheckpointTs(newInfo.KeyspaceID, newID, newInfo.StartTs).
