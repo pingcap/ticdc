@@ -446,14 +446,13 @@ func (c *coordinator) PauseChangefeed(ctx context.Context, id common.ChangeFeedI
 }
 
 func (c *coordinator) ResumeChangefeed(ctx context.Context, id common.ChangeFeedID, newCheckpointTs uint64, overwriteCheckpointTs bool) error {
+	cf := c.controller.getChangefeed(id)
 	if err := c.controller.ResumeChangefeed(ctx, id, newCheckpointTs, overwriteCheckpointTs); err != nil {
 		return err
 	}
-	if overwriteCheckpointTs {
-		cf := c.controller.getChangefeed(id)
-		if cf != nil {
-			c.gcCleaner.Add(id, cf.GetKeyspaceID(), gc.EnsureGCServiceResuming)
-		}
+	// The API registers temporary GC protection for any nonzero resume checkpoint.
+	if newCheckpointTs != 0 && cf != nil {
+		c.gcCleaner.Add(id, cf.GetKeyspaceID(), gc.EnsureGCServiceResuming)
 	}
 	return nil
 }

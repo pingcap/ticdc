@@ -142,6 +142,41 @@ func TestCreateChangefeedDoesNotUpdateGCSafepoint(t *testing.T) {
 	}
 }
 
+func TestResumeChangefeedQueuesGCCleanup(t *testing.T) {
+	const checkpointTs uint64 = 100
+	for _, test := range []struct {
+		name                  string
+		resumeCheckpointTs    uint64
+		overwriteCheckpointTs bool
+		pendingCleanup        int
+	}{
+		{name: "ordinary resume", resumeCheckpointTs: checkpointTs, pendingCleanup: 1},
+		{name: "overwrite resume", resumeCheckpointTs: checkpointTs + 10, overwriteCheckpointTs: true, pendingCleanup: 1},
+		{name: "no temporary protection"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			backend := mock_changefeed.NewMockBackend(ctrl)
+			co, db := newTestCoordinatorWithGCManager(t, backend, gc.NewMockManager(ctrl))
+			id := common.NewChangeFeedIDWithName("resume", common.DefaultKeyspaceName)
+			info := &config.ChangeFeedInfo{
+				ChangefeedID: id,
+				KeyspaceID:   1,
+				State:        config.StateFailed,
+				Error:        &config.RunningError{Code: string(errors.ErrTableRouteConflict.ID())},
+				Config:       config.GetDefaultReplicaConfig(),
+				SinkURI:      "mysql://127.0.0.1:3306",
+			}
+			cf := changefeed.NewChangefeed(id, info, checkpointTs, false)
+			db.AddStoppedChangefeed(cf)
+			expectResumeChangefeed(t, backend, id, cf, max(checkpointTs, test.resumeCheckpointTs))
+
+			require.NoError(t, co.ResumeChangefeed(context.Background(), id, test.resumeCheckpointTs, test.overwriteCheckpointTs))
+			require.Equal(t, test.pendingCleanup, co.gcCleaner.PendingLen())
+		})
+	}
+}
+
 func TestUpdateGCSafepointCallsGCManagerUpdate(t *testing.T) {
 	for _, state := range []config.FeedState{config.StateNormal, config.StateStopped} {
 		t.Run(string(state), func(t *testing.T) {
