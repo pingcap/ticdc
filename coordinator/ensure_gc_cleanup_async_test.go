@@ -55,6 +55,10 @@ func (noopGCManager) TryUpdateKeyspaceGCBarrier(ctx context.Context, scopeID uin
 	return true, nil
 }
 
+func (noopGCManager) RenewSharedGCBarrier(context.Context) error {
+	return nil
+}
+
 func (noopGCManager) DeleteKeyspaceGCBarrier(ctx context.Context, scopeID uint32, keyspaces []common.KeyspaceMeta) error {
 	return nil
 }

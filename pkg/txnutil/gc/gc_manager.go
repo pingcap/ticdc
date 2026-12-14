@@ -28,6 +28,8 @@ import (
 	"github.com/pingcap/ticdc/pkg/pdutil"
 	"github.com/tikv/client-go/v2/oracle"
 	pd "github.com/tikv/pd/client"
+	pdgc "github.com/tikv/pd/client/clients/gc"
+	"github.com/tikv/pd/client/constants"
 	"go.uber.org/atomic"
 	"go.uber.org/zap"
 	"google.golang.org/grpc/codes"
@@ -45,6 +47,8 @@ type Manager interface {
 	ResolveKeyspaceGCScope(ctx context.Context, keyspaceID uint32) (uint32, error)
 	// TryUpdateKeyspaceGCBarrier reports whether PD installed protection for the scope.
 	TryUpdateKeyspaceGCBarrier(ctx context.Context, scopeID uint32, keyspaces []common.KeyspaceMeta, checkpointTs common.Ts) (bool, error)
+	// RenewSharedGCBarrier extends the TTL of the existing shared barrier.
+	RenewSharedGCBarrier(ctx context.Context) error
 	// DeleteKeyspaceGCBarrier deletes the barrier in an unused PD GC scope.
 	DeleteKeyspaceGCBarrier(ctx context.Context, scopeID uint32, keyspaces []common.KeyspaceMeta) error
 }
@@ -243,6 +247,30 @@ func (m *gcManager) TryUpdateKeyspaceGCBarrier(ctx context.Context, scopeID uint
 		cdcGCBarrierGauge.WithLabelValues(keyspace.Name).Set(float64(oracle.ExtractPhysical(checkpointTs)))
 	}
 	return setBarrierErr == nil && minGCBarrier <= checkpointTs, nil
+}
+
+func (m *gcManager) RenewSharedGCBarrier(ctx context.Context) error {
+	scopeID := constants.NullKeyspaceID
+	// Read the confirmed timestamp from PD so this also works after an owner change.
+	state, err := m.pdClient.GetGCStatesClient(scopeID).GetGCState(ctx, pdgc.ExcludeGCBarriers(false))
+	if err != nil {
+		if useLegacySafePointInNextGen() && status.Code(err) == codes.Unimplemented {
+			// Older PD has no shared scope or GC state API.
+			return nil
+		}
+		return errors.WrapError(errors.ErrGetGCBarrierFailed, err)
+	}
+	barriers, err := state.GetGCBarriers()
+	if err != nil {
+		return errors.WrapError(errors.ErrGetGCBarrierFailed, err)
+	}
+	for _, barrier := range barriers {
+		if barrier.BarrierID == m.gcServiceID {
+			_, err = setKeyspaceGCSafepoint(ctx, m.pdClient, scopeID, m.gcServiceID, m.gcTTL, barrier.BarrierTS)
+			return errors.WrapError(errors.ErrUpdateGCBarrierFailed, err)
+		}
+	}
+	return nil
 }
 
 func (m *gcManager) DeleteKeyspaceGCBarrier(ctx context.Context, scopeID uint32, keyspaces []common.KeyspaceMeta) error {

@@ -233,6 +233,81 @@ func TestTryUpdateKeyspaceGCBarrierDoesNotUseServiceSafePointV2WhenDisabled(t *t
 	require.Equal(t, cerrors.ErrUpdateGCBarrierFailed.RFCCode(), errCode)
 }
 
+type renewingGCStatesClient struct {
+	pdgc.GCStatesClient
+	get func(...pdgc.GCStatesAPIOption) pdgc.GCState
+	set func(string, uint64, time.Duration)
+}
+
+func (c renewingGCStatesClient) GetGCState(_ context.Context, opts ...pdgc.GCStatesAPIOption) (pdgc.GCState, error) {
+	return c.get(opts...), nil
+}
+
+func (c renewingGCStatesClient) SetGCBarrier(_ context.Context, id string, ts uint64, ttl time.Duration) (*pdgc.GCBarrierInfo, error) {
+	c.set(id, ts, ttl)
+	return pdgc.NewGCBarrierInfo(id, ts, ttl, time.Now()), nil
+}
+
+func TestRenewSharedGCBarrierKeepsConfirmedTimestamp(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		name := "native"
+		if legacy {
+			name = "legacy"
+		}
+		t.Run(name, func(t *testing.T) {
+			setEnableLegacySafePointForTest(t, legacy)
+			const serviceID = "test-service"
+			const ttl = 60
+			const barrierTS = 99
+			pdBarriers := []*pdgc.GCBarrierInfo{
+				pdgc.NewGCBarrierInfo("other-service", 80, time.Second, time.Now()),
+				pdgc.NewGCBarrierInfo(serviceID, barrierTS, time.Second, time.Now()),
+			}
+			setCalls := 0
+			set := func(id string, ts uint64, actualTTL time.Duration) {
+				require.Equal(t, serviceID, id)
+				require.EqualValues(t, barrierTS, ts)
+				require.Equal(t, ttl*time.Second, actualTTL)
+				setCalls++
+			}
+			pdClient := &MockPDClient{
+				GetGCStatesClientFunc: func(id uint32) pdgc.GCStatesClient {
+					require.EqualValues(t, constants.NullKeyspaceID, id)
+					return renewingGCStatesClient{
+						get: func(opts ...pdgc.GCStatesAPIOption) pdgc.GCState {
+							options := pdgc.DefaultGCStatesAPIOptions()
+							for _, opt := range opts {
+								opt(&options)
+							}
+							require.False(t, options.ExcludeGCBarriers)
+							return pdgc.NewGCStateWithGCBarriers(id, 70, 60, pdBarriers)
+						},
+						set: func(id string, ts uint64, actualTTL time.Duration) {
+							require.False(t, legacy)
+							set(id, ts, actualTTL)
+						},
+					}
+				},
+				SetServiceSafePointV2Func: func(_ context.Context, scopeID uint32, id string, ttl int64, ts uint64) (uint64, error) {
+					require.True(t, legacy)
+					require.EqualValues(t, constants.NullKeyspaceID, scopeID)
+					set(id, ts, time.Duration(ttl)*time.Second)
+					return 70, nil
+				},
+			}
+			// The owner has no cached state and can renew directly from PD.
+			manager := &gcManager{pdClient: pdClient, gcServiceID: serviceID, gcTTL: ttl}
+			for range 3 {
+				require.NoError(t, manager.RenewSharedGCBarrier(context.Background()))
+			}
+			require.Equal(t, 3, setCalls)
+			pdBarriers = pdBarriers[:1]
+			require.NoError(t, manager.RenewSharedGCBarrier(context.Background()))
+			require.Equal(t, 3, setCalls)
+		})
+	}
+}
+
 func TestDeleteKeyspaceGCBarrierClearsSharedScopeAndAliasCache(t *testing.T) {
 	setEnableLegacySafePointForTest(t, false)
 	const serviceID = "test-service"

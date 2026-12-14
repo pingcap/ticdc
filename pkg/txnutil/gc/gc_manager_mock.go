@@ -63,6 +63,20 @@ func (mr *MockManagerMockRecorder) DeleteKeyspaceGCBarrier(ctx, scopeID, keyspac
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteKeyspaceGCBarrier", reflect.TypeOf((*MockManager)(nil).DeleteKeyspaceGCBarrier), ctx, scopeID, keyspaces)
 }
 
+// RenewSharedGCBarrier mocks base method.
+func (m *MockManager) RenewSharedGCBarrier(ctx context.Context) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "RenewSharedGCBarrier", ctx)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// RenewSharedGCBarrier indicates an expected call of RenewSharedGCBarrier.
+func (mr *MockManagerMockRecorder) RenewSharedGCBarrier(ctx interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RenewSharedGCBarrier", reflect.TypeOf((*MockManager)(nil).RenewSharedGCBarrier), ctx)
+}
+
 // ResolveKeyspaceGCScope mocks base method.
 func (m *MockManager) ResolveKeyspaceGCScope(ctx context.Context, keyspaceID uint32) (uint32, error) {
 	m.ctrl.T.Helper()
