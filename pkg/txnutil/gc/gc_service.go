@@ -361,19 +361,6 @@ func UnifyDeleteGcSafepoint(ctx context.Context, pdCli GCServiceClient, keyspace
 	return deleteKeyspaceGCSafepoint(ctx, pdCli, keyspaceID, serviceID)
 }
 
-// DeleteCoordinatorGCSafepoint removes the coordinator's protection for a
-// logical keyspace. It is used by the manual GC cleanup commands.
-func DeleteCoordinatorGCSafepoint(ctx context.Context, pdClient GCServiceClient, keyspaceID uint32, serviceID string) error {
-	if kerneltype.IsClassic() {
-		return UnifyDeleteGcSafepoint(ctx, pdClient, keyspaceID, serviceID)
-	}
-	scopeID, err := resolveKeyspaceGCScope(ctx, pdClient, keyspaceID)
-	if err != nil {
-		return err
-	}
-	return deleteKeyspaceGCSafepoint(ctx, pdClient, scopeID, coordinatorGCBarrierID(serviceID, scopeID))
-}
-
 func useLegacySafePointInNextGen() bool {
 	return !kerneltype.IsClassic() && config.GetGlobalServerConfig().EnableLegacySafePoint
 }

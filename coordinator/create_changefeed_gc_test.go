@@ -465,7 +465,7 @@ func TestNextGenSharedGCScopeUsesMinimumCheckpoint(t *testing.T) {
 	}
 }
 
-func TestNextGenSharedGCScopeCleanupReusesResolutions(t *testing.T) {
+func TestNextGenSharedGCScopeCleanupWaitsForLastChangefeed(t *testing.T) {
 	if !kerneltype.IsNextGen() {
 		t.Skip("next-gen mode only")
 	}
@@ -490,9 +490,7 @@ func TestNextGenSharedGCScopeCleanupReusesResolutions(t *testing.T) {
 			return constants.NullKeyspaceID, nil
 		})
 	}
-	for _, keyspace := range []common.KeyspaceMeta{first, second, active} {
-		resolve(keyspace)
-	}
+	resolve(active)
 	manager.EXPECT().TryUpdateKeyspaceGCBarrier(gomock.Any(), constants.NullKeyspaceID, []common.KeyspaceMeta{active}, uint64(99)).Return(true, nil)
 	_, err := co.updateAllKeyspaceGcBarriers(context.Background())
 	require.NoError(t, err)
@@ -517,26 +515,46 @@ func TestNextGenGCCleanupRechecksScopeAfterFailedDelete(t *testing.T) {
 	}
 	ctrl := gomock.NewController(t)
 	manager := gc.NewMockManager(ctrl)
-	co, db := newTestCoordinatorWithGCManager(t, mock_changefeed.NewMockBackend(ctrl), manager)
+	co, _ := newTestCoordinatorWithGCManager(t, mock_changefeed.NewMockBackend(ctrl), manager)
 	removed := common.KeyspaceMeta{ID: 1, Name: "removed"}
-	active := common.KeyspaceMeta{ID: 2, Name: "active"}
 	co.knownKeyspaceGCBarriers = map[common.KeyspaceMeta]*uint32{removed: nil}
-	id := common.NewChangeFeedIDWithName("feed", active.Name)
-	db.AddAbsentChangefeed(changefeed.NewChangefeed(id, &config.ChangeFeedInfo{
-		ChangefeedID: id, KeyspaceID: active.ID, State: config.StateNormal, Config: config.GetDefaultReplicaConfig(),
-	}, 100, false))
 
 	gomock.InOrder(
 		manager.EXPECT().ResolveKeyspaceGCScope(gomock.Any(), removed.ID).Return(removed.ID, nil),
 		manager.EXPECT().DeleteKeyspaceGCBarrier(gomock.Any(), removed.ID, []common.KeyspaceMeta{removed}).Return(context.DeadlineExceeded),
 		manager.EXPECT().ResolveKeyspaceGCScope(gomock.Any(), removed.ID).Return(constants.NullKeyspaceID, nil),
 		manager.EXPECT().ResolveKeyspaceGCScope(gomock.Any(), removed.ID).Return(constants.NullKeyspaceID, nil),
-		manager.EXPECT().ResolveKeyspaceGCScope(gomock.Any(), active.ID).Return(constants.NullKeyspaceID, nil),
+		manager.EXPECT().DeleteKeyspaceGCBarrier(gomock.Any(), constants.NullKeyspaceID, []common.KeyspaceMeta{removed}).Return(nil),
 	)
-	for range 3 {
-		co.cleanupGCBarriers(context.Background())
-		require.Contains(t, co.knownKeyspaceGCBarriers, removed)
+	ctx := context.Background()
+	co.cleanupGCBarriers(ctx)
+	require.Contains(t, co.knownKeyspaceGCBarriers, removed)
+	co.cleanupGCBarriers(ctx)
+	require.Contains(t, co.knownKeyspaceGCBarriers, removed)
+	co.cleanupGCBarriers(ctx)
+	require.Empty(t, co.knownKeyspaceGCBarriers)
+}
+
+func TestNextGenGCCleanupRechecksChangefeedsBeforeDelete(t *testing.T) {
+	if !kerneltype.IsNextGen() {
+		t.Skip("next-gen mode only")
 	}
+	ctrl := gomock.NewController(t)
+	manager := gc.NewMockManager(ctrl)
+	co, db := newTestCoordinatorWithGCManager(t, mock_changefeed.NewMockBackend(ctrl), manager)
+	removed := common.KeyspaceMeta{ID: 1, Name: "removed"}
+	co.knownKeyspaceGCBarriers = map[common.KeyspaceMeta]*uint32{removed: nil}
+	manager.EXPECT().ResolveKeyspaceGCScope(gomock.Any(), removed.ID).DoAndReturn(func(context.Context, uint32) (uint32, error) {
+		// A logical keyspace can be redirected to shared GC by PD after discovery.
+		// A newly added changefeed in another keyspace must also guard the deletion.
+		id := common.NewChangeFeedIDWithName("feed", "active")
+		db.AddAbsentChangefeed(changefeed.NewChangefeed(id, &config.ChangeFeedInfo{
+			ChangefeedID: id, KeyspaceID: 2, State: config.StateNormal, Config: config.GetDefaultReplicaConfig(),
+		}, 100, false))
+		return removed.ID, nil
+	})
+	co.cleanupGCBarriers(context.Background())
+	require.Contains(t, co.knownKeyspaceGCBarriers, removed)
 }
 
 func TestNextGenGCCleanupMakesProgressWhenScopeDiscoveryTimesOut(t *testing.T) {
@@ -710,22 +728,10 @@ func TestRemoveLastChangefeedDeletesSafepoint(t *testing.T) {
 			return nil
 		})
 	} else {
-		otherID := common.NewChangeFeedIDWithName("other-feed", "other-keyspace")
-		other := changefeed.NewChangefeed(otherID, &config.ChangeFeedInfo{
-			ChangefeedID: otherID,
-			KeyspaceID:   2,
-			Config:       config.GetDefaultReplicaConfig(),
-			State:        config.StateNormal,
-			SinkURI:      "mysql://127.0.0.1:3306",
-		}, 201, true)
-		changefeedDB.AddReplicatingMaintainer(other, "node1")
 		keyspace := common.KeyspaceMeta{ID: 1, Name: cfID.Keyspace()}
-		otherKeyspace := common.KeyspaceMeta{ID: 2, Name: otherID.Keyspace()}
 		gomock.InOrder(
 			gcManager.EXPECT().ResolveKeyspaceGCScope(gomock.Any(), keyspace.ID).Return(keyspace.ID, nil),
 			gcManager.EXPECT().DeleteKeyspaceGCBarrier(gomock.Any(), keyspace.ID, []common.KeyspaceMeta{keyspace}).Return(context.DeadlineExceeded),
-			gcManager.EXPECT().ResolveKeyspaceGCScope(gomock.Any(), otherKeyspace.ID).Return(otherKeyspace.ID, nil),
-			gcManager.EXPECT().TryUpdateKeyspaceGCBarrier(gomock.Any(), otherKeyspace.ID, []common.KeyspaceMeta{otherKeyspace}, uint64(200)).Return(true, nil),
 			gcManager.EXPECT().ResolveKeyspaceGCScope(gomock.Any(), keyspace.ID).Return(keyspace.ID, nil),
 			gcManager.EXPECT().DeleteKeyspaceGCBarrier(gomock.Any(), keyspace.ID, []common.KeyspaceMeta{keyspace}).Return(nil),
 		)

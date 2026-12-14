@@ -536,7 +536,7 @@ func (c *coordinator) cleanupGCBarriers(ctx context.Context) {
 	c.gcMu.Lock()
 	defer c.gcMu.Unlock()
 	c.collectRemovedGCKeyspaces()
-	c.clearUnusedKeyspaceGCBarriers(ctx, make(map[uint32]gcScopeResolution))
+	c.clearUnusedKeyspaceGCBarriers(ctx)
 }
 
 func (c *coordinator) deleteGlobalGCSafepointIfUnused(ctx context.Context) error {
@@ -611,7 +611,7 @@ func (c *coordinator) updateAllKeyspaceGcBarriers(ctx context.Context) (map[uint
 	resolved := make(map[uint32]gcScopeResolution, len(barrierMap))
 	barriers, err := c.updateGCScopeBarriers(ctx, maps.All(barrierMap), resolved)
 	if len(c.knownKeyspaceGCBarriers) > len(barrierMap) {
-		c.clearUnusedKeyspaceGCBarriers(ctx, resolved)
+		c.clearUnusedKeyspaceGCBarriers(ctx)
 	}
 	return barriers, err
 }
@@ -684,8 +684,8 @@ func (c *coordinator) collectRemovedGCKeyspaces() {
 }
 
 // clearUnusedKeyspaceGCBarriers runs with gcMu held.
-func (c *coordinator) clearUnusedKeyspaceGCBarriers(ctx context.Context, resolved map[uint32]gcScopeResolution) {
-	if len(c.knownKeyspaceGCBarriers) == 0 || ctx.Err() != nil {
+func (c *coordinator) clearUnusedKeyspaceGCBarriers(ctx context.Context) {
+	if len(c.knownKeyspaceGCBarriers) == 0 || ctx.Err() != nil || len(c.controller.calculateKeyspaceGCBarrier()) != 0 {
 		return
 	}
 
@@ -693,16 +693,8 @@ func (c *coordinator) clearUnusedKeyspaceGCBarriers(ctx context.Context, resolve
 	// delay all deletions. Resume discovery after the last attempted keyspace.
 	discoveryCtx, cancelDiscovery := context.WithTimeout(ctx, gcBarrierCleanupTimeout)
 	defer cancelDiscovery()
-	active := c.controller.calculateKeyspaceGCBarrier()
 	candidates := make(map[uint32][]common.KeyspaceMeta)
-	var inactive []common.KeyspaceMeta
-	for meta := range c.knownKeyspaceGCBarriers {
-		if _, ok := active[meta]; ok {
-			c.knownKeyspaceGCBarriers[meta] = nil
-			continue
-		}
-		inactive = append(inactive, meta)
-	}
+	inactive := slices.Collect(maps.Keys(c.knownKeyspaceGCBarriers))
 	slices.SortFunc(inactive, func(a, b common.KeyspaceMeta) int { return cmp.Compare(a.ID, b.ID) })
 	start := sort.Search(len(inactive), func(i int) bool { return inactive[i].ID > c.lastGCCleanupLookupID })
 	for i := range inactive {
@@ -711,7 +703,7 @@ func (c *coordinator) clearUnusedKeyspaceGCBarriers(ctx context.Context, resolve
 		}
 		meta := inactive[(start+i)%len(inactive)]
 		c.lastGCCleanupLookupID = meta.ID
-		scopeID, err := c.resolveGCScope(discoveryCtx, resolved, meta.ID)
+		scopeID, err := c.gcManager.ResolveKeyspaceGCScope(discoveryCtx, meta.ID)
 		if err != nil {
 			log.Warn("resolve unused keyspace gc scope failed, will retry", zap.Uint32("keyspaceID", meta.ID), zap.Error(err))
 			continue
@@ -724,14 +716,6 @@ func (c *coordinator) clearUnusedKeyspaceGCBarriers(ctx context.Context, resolve
 		}
 		candidates[scopeID] = append(candidates[scopeID], meta)
 	}
-	if len(candidates[constants.NullKeyspaceID]) != 0 {
-		for meta := range active {
-			if discoveryCtx.Err() != nil {
-				break
-			}
-			_, _ = c.resolveGCScope(discoveryCtx, resolved, meta.ID)
-		}
-	}
 	cancelDiscovery()
 
 	deleteCtx, cancelDelete := context.WithTimeout(ctx, gcBarrierCleanupTimeout)
@@ -740,7 +724,7 @@ func (c *coordinator) clearUnusedKeyspaceGCBarriers(ctx context.Context, resolve
 		if deleteCtx.Err() != nil {
 			return
 		}
-		deleted, err := c.deleteUnusedGCScope(deleteCtx, scopeID, keyspaces, resolved)
+		deleted, err := c.deleteUnusedGCScope(deleteCtx, scopeID, keyspaces)
 		if err != nil {
 			log.Warn("failed to delete unused keyspace gc barrier, will retry", zap.Uint32("scopeID", scopeID), zap.Error(err))
 		}
@@ -752,23 +736,13 @@ func (c *coordinator) clearUnusedKeyspaceGCBarriers(ctx context.Context, resolve
 	}
 }
 
-func (c *coordinator) deleteUnusedGCScope(ctx context.Context, scopeID uint32, keyspaces []common.KeyspaceMeta, resolved map[uint32]gcScopeResolution) (bool, error) {
+func (c *coordinator) deleteUnusedGCScope(ctx context.Context, scopeID uint32, keyspaces []common.KeyspaceMeta) (bool, error) {
 	c.controller.apiLock.RLock()
 	defer c.controller.apiLock.RUnlock()
-	// Recheck before each deletion because a changefeed may have been created or resumed.
-	for meta := range c.controller.calculateKeyspaceGCBarrier() {
-		if scopeID == meta.ID {
-			return false, nil
-		}
-		result, ok := resolved[meta.ID]
-		// An active keyspace without a confirmed scope could be in NullKeyspace.
-		if ok && result.err == nil {
-			if scopeID == result.scopeID {
-				return false, nil
-			}
-		} else if scopeID == constants.NullKeyspaceID {
-			return false, nil
-		}
+	// PD can redirect a deletion after discovery. With a common barrier ID,
+	// any live protection may be in the new scope, so check again under apiLock.
+	if len(c.controller.calculateKeyspaceGCBarrier()) != 0 {
+		return false, nil
 	}
 	err := c.gcManager.DeleteKeyspaceGCBarrier(ctx, scopeID, keyspaces)
 	return err == nil, err

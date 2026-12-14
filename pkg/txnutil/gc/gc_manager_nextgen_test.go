@@ -118,7 +118,7 @@ func TestTryUpdateKeyspaceGCBarrierUsesServiceSafePointV2WhenEnabled(t *testing.
 		) (uint64, error) {
 			setServiceSafePointV2Calls++
 			require.Equal(t, keyspaceID, id)
-			require.Equal(t, "test-service-keyspace-1", serviceID)
+			require.Equal(t, "test-service", serviceID)
 			require.Equal(t, manager.gcTTL, ttl)
 			require.Equal(t, uint64(checkpointTs), safePoint)
 			return safePoint, nil
@@ -337,38 +337,29 @@ func TestDeleteKeyspaceGCBarrierClearsSharedScopeAndAliasCache(t *testing.T) {
 	}
 }
 
-func TestDeleteRedirectedKeyspaceBarrierPreservesSharedBarrier(t *testing.T) {
-	for _, legacy := range []bool{false, true} {
-		name := "native"
-		if legacy {
-			name = "legacy"
-		}
-		t.Run(name, func(t *testing.T) {
-			setEnableLegacySafePointForTest(t, legacy)
-			const serviceID = "test-service"
-			removed := common.KeyspaceMeta{ID: 1, Name: "removed"}
-			shared := &mockPdClientForServiceGCSafePoint{gcBarriers: map[string]uint64{
-				serviceID: 99,
-			}}
-			// PD now redirects the formerly independent keyspace. The request
-			// must address only the barrier ID for the intended scope.
-			pdClient := &MockPDClient{
-				GetGCStatesClientFunc: func(scopeID uint32) pdgc.GCStatesClient {
-					require.False(t, legacy)
-					require.Equal(t, removed.ID, scopeID)
-					return shared.GetGCStatesClient(constants.NullKeyspaceID)
-				},
-				DeleteServiceSafePointV2Func: func(ctx context.Context, scopeID uint32, id string) (uint64, error) {
-					require.Equal(t, removed.ID, scopeID)
-					_, err := shared.GetGCStatesClient(constants.NullKeyspaceID).DeleteGCBarrier(ctx, id)
-					return 0, err
-				},
-			}
-			manager := &gcManager{pdClient: pdClient, gcServiceID: serviceID}
-			require.NoError(t, manager.DeleteKeyspaceGCBarrier(context.Background(), removed.ID, []common.KeyspaceMeta{removed}))
-			require.Equal(t, map[string]uint64{serviceID: 99}, shared.gcBarriers)
-		})
+func TestNativeKeyspaceGCBarrierUsesCoordinatorServiceID(t *testing.T) {
+	setEnableLegacySafePointForTest(t, false)
+	const serviceID = "test-service"
+	keyspace := common.KeyspaceMeta{ID: 1, Name: "test-keyspace"}
+	pdState := &mockPdClientForServiceGCSafePoint{
+		gcBarriers:   make(map[string]uint64),
+		txnSafePoint: 50,
 	}
+	pdClient := &MockPDClient{
+		GetGCStatesClientFunc: func(scopeID uint32) pdgc.GCStatesClient {
+			require.Equal(t, keyspace.ID, scopeID)
+			return pdState.GetGCStatesClient(scopeID)
+		},
+	}
+	manager := &gcManager{pdClient: pdClient, gcServiceID: serviceID, gcTTL: 60}
+	ctx := context.Background()
+	installed, err := manager.TryUpdateKeyspaceGCBarrier(ctx, keyspace.ID, []common.KeyspaceMeta{keyspace}, 99)
+	require.NoError(t, err)
+	require.True(t, installed)
+	require.Equal(t, map[string]uint64{serviceID: 99}, pdState.gcBarriers)
+
+	require.NoError(t, manager.DeleteKeyspaceGCBarrier(ctx, keyspace.ID, []common.KeyspaceMeta{keyspace}))
+	require.Empty(t, pdState.gcBarriers)
 }
 
 func TestGetAndDeleteKeyspaceGCSafepointUseServiceSafePointV2WhenEnabled(t *testing.T) {
@@ -393,7 +384,7 @@ func TestGetAndDeleteKeyspaceGCSafepointUseServiceSafePointV2WhenEnabled(t *test
 		DeleteServiceSafePointV2Func: func(ctx context.Context, id uint32, sid string) (uint64, error) {
 			deleteServiceSafePointV2Calls++
 			require.Equal(t, keyspaceID, id)
-			require.Equal(t, serviceID+"-keyspace-1", sid)
+			require.Equal(t, serviceID, sid)
 			return minSafePoint, nil
 		},
 	}
@@ -411,8 +402,7 @@ func TestGetAndDeleteKeyspaceGCSafepointUseServiceSafePointV2WhenEnabled(t *test
 	require.NoError(t, err)
 	require.Equal(t, keyspaceID, scopeID)
 	require.NoError(t, manager.DeleteKeyspaceGCBarrier(ctx, scopeID, []common.KeyspaceMeta{{ID: keyspaceID, Name: "test"}}))
-	require.NoError(t, DeleteCoordinatorGCSafepoint(ctx, pdClient, keyspaceID, serviceID))
-	require.Equal(t, 2, deleteServiceSafePointV2Calls)
+	require.Equal(t, 1, deleteServiceSafePointV2Calls)
 }
 
 type unsupportedGCStatesClient struct{}

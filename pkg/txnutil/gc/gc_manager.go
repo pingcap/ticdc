@@ -15,7 +15,6 @@ package gc
 
 import (
 	"context"
-	"strconv"
 	"sync"
 	"time"
 
@@ -198,11 +197,7 @@ func (m *gcManager) checkStaleCheckPointTsGlobal(changefeedID common.ChangeFeedI
 }
 
 func (m *gcManager) ResolveKeyspaceGCScope(ctx context.Context, keyspaceID uint32) (uint32, error) {
-	return resolveKeyspaceGCScope(ctx, m.pdClient, keyspaceID)
-}
-
-func resolveKeyspaceGCScope(ctx context.Context, pdClient GCServiceClient, keyspaceID uint32) (uint32, error) {
-	state, err := pdClient.GetGCStatesClient(keyspaceID).GetGCState(ctx)
+	state, err := m.pdClient.GetGCStatesClient(keyspaceID).GetGCState(ctx)
 	if err == nil {
 		return state.KeyspaceID, nil
 	}
@@ -214,25 +209,15 @@ func resolveKeyspaceGCScope(ctx context.Context, pdClient GCServiceClient, keysp
 	return 0, errors.WrapError(errors.ErrGetGCBarrierFailed, err)
 }
 
-// coordinatorGCBarrierID binds an independent barrier to its intended scope.
-// PD may redirect an RPC to the shared scope if the keyspace configuration changes.
-func coordinatorGCBarrierID(serviceID string, scopeID uint32) string {
-	if scopeID == constants.NullKeyspaceID {
-		return serviceID
-	}
-	return serviceID + "-keyspace-" + strconv.FormatUint(uint64(scopeID), 10)
-}
-
 func (m *gcManager) TryUpdateKeyspaceGCBarrier(ctx context.Context, scopeID uint32, keyspaces []common.KeyspaceMeta, checkpointTs common.Ts) (bool, error) {
-	barrierID := coordinatorGCBarrierID(m.gcServiceID, scopeID)
-	_, setBarrierErr := setKeyspaceGCSafepoint(ctx, m.pdClient, scopeID, barrierID, m.gcTTL, checkpointTs)
+	_, setBarrierErr := setKeyspaceGCSafepoint(ctx, m.pdClient, scopeID, m.gcServiceID, m.gcTTL, checkpointTs)
 	if setBarrierErr != nil && !errors.IsGCBarrierTSBehindTxnSafePointError(setBarrierErr) {
 		log.Warn("update keyspace gc barrier failed",
 			zap.Uint32("keyspaceID", scopeID), zap.Uint64("checkpointTs", checkpointTs),
-			zap.String("serviceID", barrierID), zap.Error(setBarrierErr))
+			zap.String("serviceID", m.gcServiceID), zap.Error(setBarrierErr))
 		return false, errors.WrapError(errors.ErrUpdateGCBarrierFailed, setBarrierErr)
 	}
-	minGCBarrier, err := UnifyGetServiceGCSafepoint(ctx, m.pdClient, scopeID, barrierID)
+	minGCBarrier, err := UnifyGetServiceGCSafepoint(ctx, m.pdClient, scopeID, m.gcServiceID)
 	if err != nil {
 		log.Warn("failed to read keyspace gc state after barrier update", zap.Uint32("keyspaceID", scopeID), zap.Error(err))
 		return false, err
@@ -247,7 +232,7 @@ func (m *gcManager) TryUpdateKeyspaceGCBarrier(ctx context.Context, scopeID uint
 			zap.Uint32("keyspaceID", scopeID),
 			zap.Uint64("checkpointTs", checkpointTs),
 			zap.Uint64("minGCBarrier", minGCBarrier),
-			zap.String("serviceID", barrierID),
+			zap.String("serviceID", m.gcServiceID),
 			zap.Error(setBarrierErr))
 	}
 	// if the min checkpoint ts is equal to the current gc barrier ts, it means
@@ -289,7 +274,7 @@ func (m *gcManager) RenewSharedGCBarrier(ctx context.Context) error {
 }
 
 func (m *gcManager) DeleteKeyspaceGCBarrier(ctx context.Context, scopeID uint32, keyspaces []common.KeyspaceMeta) error {
-	if err := UnifyDeleteGcSafepoint(ctx, m.pdClient, scopeID, coordinatorGCBarrierID(m.gcServiceID, scopeID)); err != nil {
+	if err := UnifyDeleteGcSafepoint(ctx, m.pdClient, scopeID, m.gcServiceID); err != nil {
 		return errors.WrapError(errors.ErrDeleteServiceSafepointFailed, err)
 	}
 	for _, keyspace := range keyspaces {
