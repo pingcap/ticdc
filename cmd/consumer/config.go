@@ -23,6 +23,7 @@ import (
 	"github.com/pingcap/ticdc/cmd/consumer/source"
 	cmdutil "github.com/pingcap/ticdc/cmd/util"
 	"github.com/pingcap/ticdc/pkg/config"
+	"github.com/pingcap/ticdc/pkg/filter"
 	"github.com/pingcap/ticdc/pkg/sink/codec/common"
 	"github.com/pingcap/ticdc/pkg/util"
 	"go.uber.org/zap"
@@ -95,6 +96,9 @@ func loadReplicaConfig(configFile string, upstreamURI *url.URL, opts *options) *
 	if configFile != "" {
 		if err := cmdutil.StrictDecodeFile(configFile, "consumer", replicaConfig); err != nil {
 			log.Panic("consumer configuration loading failed", zap.String("configFile", configFile), zap.Error(err))
+		}
+		if _, err := filter.VerifyTableRules(replicaConfig.Filter); err != nil {
+			log.Panic("consumer filter rules are invalid", zap.Error(err))
 		}
 	}
 

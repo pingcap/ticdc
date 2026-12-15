@@ -702,9 +702,9 @@ func (c *Conductor) drainTransaction(q *tableQueue, w *writer.Writer) (int, int6
 
 	for {
 		entry := c.popDMLEntry(q)
-		w.AddDML(entry.event, entry.partition)
 		rows += int(entry.event.Len())
 		bytes += entry.event.Rows.MemoryUsage()
+		w.AddDML(entry.event, entry.partition)
 
 		// Keep every row of a transaction together so a large transaction can
 		// exceed roundRows/roundBytes instead of being split across flush

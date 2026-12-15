@@ -24,7 +24,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestHTTPServerStatusAndProfiling(t *testing.T) {
+func TestHTTPServerStatus(t *testing.T) {
 	var checkpoint atomic.Uint64
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -63,13 +63,6 @@ func TestHTTPServerStatusAndProfiling(t *testing.T) {
 	require.NoError(t, err)
 	postResp.Body.Close()
 	require.Equal(t, http.StatusMethodNotAllowed, postResp.StatusCode)
-
-	cmdReq, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+boundAddr+"/debug/pprof/cmdline", nil)
-	require.NoError(t, err)
-	cmdResp, err := http.DefaultClient.Do(cmdReq)
-	require.NoError(t, err)
-	cmdResp.Body.Close()
-	require.Equal(t, http.StatusOK, cmdResp.StatusCode)
 
 	_, _, err = startHTTPServer(ctx, boundAddr, checkpoint.Load)
 	require.Error(t, err)

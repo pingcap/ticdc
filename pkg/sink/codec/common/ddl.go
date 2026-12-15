@@ -246,7 +246,7 @@ func GetBlockedTables(
 		return &commonEvent.InfluencedTables{
 			InfluenceType: commonEvent.InfluenceTypeDB,
 		}
-	case timodel.ActionCreateView:
+	case timodel.ActionCreateView, timodel.ActionAddForeignKey:
 		return &commonEvent.InfluencedTables{
 			InfluenceType: commonEvent.InfluenceTypeAll,
 		}
@@ -255,7 +255,7 @@ func GetBlockedTables(
 		timodel.ActionAddColumn, timodel.ActionDropColumn,
 		timodel.ActionModifyColumn, timodel.ActionSetDefaultValue,
 		timodel.ActionAddIndex, timodel.ActionDropIndex, timodel.ActionRenameIndex,
-		timodel.ActionAddForeignKey, timodel.ActionDropForeignKey,
+		timodel.ActionDropForeignKey,
 		timodel.ActionAddPrimaryKey, timodel.ActionDropPrimaryKey,
 		timodel.ActionModifyTableCharsetAndCollate, timodel.ActionModifyTableComment, timodel.ActionAlterIndexVisibility,
 		timodel.ActionRebaseAutoID, timodel.ActionMultiSchemaChange, timodel.ActionDropView,

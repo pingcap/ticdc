@@ -123,17 +123,12 @@ func (c *consumer) start(ctx context.Context) error {
 	defer c.decoder.Close()
 	defer c.reader.Close()
 
-	var serveHTTP func() error
+	g, ctx := errgroup.WithContext(ctx)
 	if c.httpAddr != "" {
-		var err error
-		_, serveHTTP, err = startHTTPServer(ctx, c.httpAddr, c.conductor.Checkpoint)
+		_, serveHTTP, err := startHTTPServer(ctx, c.httpAddr, c.conductor.Checkpoint)
 		if err != nil {
 			return err
 		}
-	}
-
-	g, ctx := errgroup.WithContext(ctx)
-	if serveHTTP != nil {
 		g.Go(serveHTTP)
 	}
 
