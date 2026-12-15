@@ -519,6 +519,13 @@ func (c *eventBroker) getScanTaskRequestResult(task scanTask) scanTaskRequestRes
 
 	// 2. Constrain the data range by the ddl state of the table.
 	ddlState, err := c.schemaStore.GetTableDDLEventState(keyspaceMeta, task.info.GetTableSpan().TableID)
+	if errors.ShouldFailChangefeed(err) {
+		// The table trigger may run on a different capture.
+		c.sendDDL(c.ctx, node.ID(task.info.GetServerID()), &event.DDLEvent{
+			Version: event.DDLEventVersion1, FinishedTs: task.sentResolvedTs.Load(), Err: err.Error(),
+		}, task)
+		return scanTaskRequestResult{}
+	}
 	if err != nil {
 		log.Error("GetTableDDLEventState failed", zap.Uint32("keyspaceID", task.info.GetTableSpan().KeyspaceID), zap.Int64("tableID", task.info.GetTableSpan().TableID), zap.Error(err))
 		return scanTaskRequestResult{}
@@ -1310,7 +1317,7 @@ func (c *eventBroker) scanSchemaBlockedDispatchers(lastSchemaResolvedTs map[comm
 			return true
 		}
 
-		ddlState, err := c.schemaStore.GetTableDDLEventState(keyspaceMeta, d.info.GetTableSpan().TableID)
+		ddlState, err := c.schemaStore.GetTableDDLEventState(keyspaceMeta, common.DDLSpanTableID)
 		if err != nil {
 			bucket.dirty.Store(true)
 			return true

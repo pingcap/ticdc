@@ -55,7 +55,7 @@ type SchemaStore interface {
 	// info cache.
 	GetTableInfo(ctx context.Context, keyspaceMeta common.KeyspaceMeta, tableID int64, ts uint64) (*common.TableInfo, error)
 
-	// TODO: how to respect tableFilter
+	// The DDL span returns the shared frontier. Physical spans also check permanent schema failures.
 	GetTableDDLEventState(keyspaceMeta common.KeyspaceMeta, tableID int64) (DDLEventState, error)
 
 	// FetchTableDDLEvents returns the next ddl events which finishedTs are within the range (start, end]
@@ -100,7 +100,7 @@ type keyspaceSchemaStore struct {
 	// pendingResolvedTs is the largest resolvedTs the pending ddl events
 	pendingResolvedTs atomic.Uint64
 	// resolvedTs is the largest resolvedTs of all applied ddl events
-	// Invariant: resolvedTs >= pendingResolvedTs
+	// Invariant: resolvedTs <= pendingResolvedTs
 	resolvedTs atomic.Uint64
 
 	// the following two fields are used to filter out duplicate ddl events
@@ -111,8 +111,9 @@ type keyspaceSchemaStore struct {
 	// max schemaVersion of all applied ddl events
 	schemaVersion int64
 
-	schemaErrorMu sync.RWMutex
-	schemaErrors  []schemaStoreError
+	ingestionStopped atomic.Bool
+	schemaErrorMu    sync.RWMutex
+	schemaErrors     []schemaStoreError
 }
 
 func (s *keyspaceSchemaStore) acquire() bool {
@@ -161,6 +162,11 @@ func (s *keyspaceSchemaStore) close() error {
 
 const schemaStoreGCDeleteTimeout = 10 * time.Second
 
+func isPermanentSchemaError(err error) bool {
+	return errors.ShouldFailChangefeed(err) || errors.Is(err, errors.ErrSnapshotSchemaNotFound) ||
+		errors.Is(err, errors.ErrSchemaStorageTableMiss) || drivererror.ErrTxnAbortedByGC.Equal(errors.Cause(err)) || isGCLifeTimeError(err)
+}
+
 func (s *keyspaceSchemaStore) tryUpdateResolvedTs() {
 	pendingTs := s.pendingResolvedTs.Load()
 	resolvedTs := s.resolvedTs.Load()
@@ -171,7 +177,7 @@ func (s *keyspaceSchemaStore) tryUpdateResolvedTs() {
 		schemaStoreResolvedTsLagGauge.Set(resolvedLag)
 	}()
 
-	if pendingTs <= resolvedTs {
+	if s.ingestionStopped.Load() || pendingTs <= resolvedTs {
 		return
 	}
 	resolvedEvents := s.unsortedCache.fetchSortedDDLEventBeforeTS(pendingTs)
@@ -199,6 +205,18 @@ func (s *keyspaceSchemaStore) tryUpdateResolvedTs() {
 				zap.Uint64("storeFinishedDDLTS", s.finishedDDLTs))
 			continue
 		}
+		if event.Err == nil {
+			skip, dependencyErr := s.failedDependency(event.Job)
+			if dependencyErr != nil {
+				s.recordSchemaError(event.CommitTs, 0, 0, dependencyErr)
+				s.ingestionStopped.Store(true)
+				pendingTs = resolvedTs
+				break
+			}
+			if skip {
+				continue
+			}
+		}
 		log.Info("handle a ddl job",
 			zap.Int64("schemaID", event.Job.SchemaID),
 			zap.String("schemaName", event.Job.SchemaName),
@@ -222,9 +240,22 @@ func (s *keyspaceSchemaStore) tryUpdateResolvedTs() {
 			}
 		}
 		if err != nil {
-			if event.Err != nil || errors.Is(err, errors.ErrChangefeedUnretryable) || errors.Is(err, errors.ErrSnapshotSchemaNotFound) ||
-				errors.Is(err, errors.ErrSchemaStorageTableMiss) || drivererror.ErrTxnAbortedByGC.Equal(errors.Cause(err)) {
-				s.recordSchemaError(event.CommitTs, event.Job.SchemaID, event.Job.TableID, err)
+			if event.Err != nil || isPermanentSchemaError(err) {
+				// Only a scoped refresh can be isolated before any mutation.
+				// Publish the fence before advancing the shared watermark.
+				var schemaID, tableID int64
+				if event.Job.Type == model.ActionRefreshMeta && event.Job.SchemaID > 0 {
+					schemaID, tableID = event.Job.SchemaID, event.Job.TableID
+				}
+				failure := s.recordSchemaError(event.CommitTs, schemaID, tableID, err)
+				log.Error("schema ingestion failed permanently", zap.Uint64("commitTs", event.CommitTs),
+					zap.Int64("schemaID", failure.SchemaID), zap.Int64("tableID", failure.TableID), zap.String("errorCode", string(errors.ErrorCode(err))))
+				if failure.SchemaID > 0 {
+					continue
+				}
+				s.ingestionStopped.Store(true)
+				pendingTs = resolvedTs
+				break
 			}
 			// Keep failed and later events for retry. They are removed from cache when fetched.
 			for _, pendingEvent := range resolvedEvents[idx:] {
@@ -274,6 +305,9 @@ func (s *keyspaceSchemaStore) tryUpdateResolvedTs() {
 
 // TODO tenfyzhong 2025-09-13 13:40:26 use a chan to decoupling
 func (s *keyspaceSchemaStore) writeDDLEvent(ddlEvent DDLJobWithCommitTs) {
+	if s.ingestionStopped.Load() {
+		return
+	}
 	log.Debug("write ddl event",
 		zap.Int64("schemaID", ddlEvent.Job.SchemaID),
 		zap.Int64("tableID", ddlEvent.Job.TableID),
@@ -331,6 +365,7 @@ func (s *keyspaceSchemaStore) waitResolvedTs(
 		schemaStoreWaitResolvedTsDurationHist.Observe(time.Since(start).Seconds())
 	}()
 	for {
+		resolved := s.resolvedTs.Load()
 		failure := s.schemaErrorForTable(tableID, ts)
 		if tableID == 0 {
 			failure = s.schemaErrorForFilter(tableFilter)
@@ -338,7 +373,7 @@ func (s *keyspaceSchemaStore) waitResolvedTs(
 		if failure != nil && failure.Ts <= ts {
 			return failure.Err
 		}
-		if s.resolvedTs.Load() >= ts {
+		if resolved >= ts {
 			return nil
 		}
 		select {
@@ -522,9 +557,8 @@ func (s *schemaStore) RegisterTable(ctx context.Context, keyspaceMeta common.Key
 			return errors.WrapError(errors.ErrPDEtcdAPIError, err)
 		}
 		if startTs < safePoint {
-			err = errors.ErrSnapshotLostByGC.GenWithStackByArgs(startTs, safePoint)
-			store.recordSchemaError(startTs, 0, tableID, err)
-			return err
+			// GC loss belongs to this registration, not to shared schema ingestion.
+			return errors.ErrSnapshotLostByGC.GenWithStackByArgs(startTs, safePoint)
 		}
 	}
 	schemaStoreResolvedRegisterTableGauge.Inc()
@@ -572,6 +606,14 @@ func (s *schemaStore) GetTableDDLEventState(keyspaceMeta common.KeyspaceMeta, ta
 	defer store.release()
 
 	resolvedTs := store.resolvedTs.Load()
+	// The broker polls the keyspace frontier to wake parked dispatchers.
+	// Each physical scan checks its own fence after waking.
+	if tableID == common.DDLSpanTableID {
+		return DDLEventState{ResolvedTs: resolvedTs}, nil
+	}
+	if failure := store.schemaErrorForTable(tableID, resolvedTs); failure != nil {
+		return DDLEventState{}, failure.Err
+	}
 	maxEventCommitTs := store.dataStorage.getMaxEventCommitTs(tableID, resolvedTs)
 	return DDLEventState{
 		ResolvedTs:       resolvedTs,
@@ -590,6 +632,9 @@ func (s *schemaStore) FetchTableDDLEvents(
 	defer store.release()
 
 	currentResolvedTs := store.resolvedTs.Load()
+	if failure := store.schemaErrorForTable(tableID, end); failure != nil {
+		return nil, failure.Err
+	}
 	if end > currentResolvedTs {
 		log.Warn("end should not be greater than current resolved ts",
 			zap.Any("keyspace", keyspaceMeta),
@@ -614,16 +659,15 @@ func (s *schemaStore) FetchTableTriggerDDLEvents(keyspaceMeta common.KeyspaceMet
 		return nil, 0, err
 	}
 	defer store.release()
+	currentResolvedTs := store.resolvedTs.Load()
 	if failure := store.schemaErrorForFilter(tableFilter); failure != nil {
 		// Error delivery must not publish a resolved timestamp across the failed
-		// metadata event, including errors found while admitting a new table.
+		// metadata event.
 		return []commonEvent.DDLEvent{{
 			Version: commonEvent.DDLEventVersion1, FinishedTs: max(start, failure.Ts), Err: failure.Err.Error(),
 		}}, start, nil
 	}
 
-	// must get resolved ts first
-	currentResolvedTs := store.resolvedTs.Load()
 	if currentResolvedTs <= start {
 		return nil, currentResolvedTs, nil
 	}
@@ -633,16 +677,24 @@ func (s *schemaStore) FetchTableTriggerDDLEvents(keyspaceMeta common.KeyspaceMet
 		return nil, 0, err
 	}
 
-	if len(events) == limit {
+	// The history may grow during the scan. Never publish newer events
+	// before observing the corresponding ingestion fences.
+	for i := range events {
+		if events[i].FinishedTs > currentResolvedTs {
+			return events[:i], currentResolvedTs, nil
+		}
+		if events[i].Err != "" {
+			end := start
+			if i > 0 {
+				end = events[i-1].FinishedTs
+			}
+			return events[:i+1], end, nil
+		}
+	}
+	if len(events) == limit && limit > 0 {
 		return events, events[limit-1].FinishedTs, nil
 	}
-	end := currentResolvedTs
-	// after we get currentResolvedTs, there may be new ddl events with FinishedTs > currentResolvedTs
-	// so we need to extend the end to include these new ddl events
-	if len(events) > 0 && events[len(events)-1].FinishedTs > currentResolvedTs {
-		end = events[len(events)-1].FinishedTs
-	}
-	return events, end, nil
+	return events, currentResolvedTs, nil
 }
 
 // RegisterKeyspace register a keyspace to fetch table ddl

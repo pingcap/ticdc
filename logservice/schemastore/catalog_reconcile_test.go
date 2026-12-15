@@ -18,6 +18,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/pingcap/ticdc/pkg/common"
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/config"
 	"github.com/pingcap/ticdc/pkg/filter"
@@ -95,6 +96,22 @@ func TestPitrCatalogReconcileScopeAndReplay(t *testing.T) {
 			require.True(t, ok)
 			require.Equal(t, event.NeedDroppedTables, retiring.NeedDroppedTables)
 			require.Equal(t, event.NeedAddedTables, retiring.NeedAddedTables)
+			for _, added := range event.NeedAddedTables {
+				require.NotContains(t, []int64{103, 1042, 201, 301}, added.TableID)
+			}
+			if tc.schema == 0 {
+				cached, found := p.catalogIndexes.Load(version.Ver)
+				require.True(t, found)
+				indexed := cached.(*catalogIndex).forTable(103, nil)
+				require.Len(t, indexed.Catalog, 1)
+				require.Len(t, indexed.Catalog[0].Tables, 1)
+				require.Empty(t, indexed.CatalogBefore)
+				events, err := p.fetchTableDDLEvents(common.NewDispatcherID(), 103, nil, nil, 0, version.Ver)
+				require.NoError(t, err)
+				require.Len(t, events, 1)
+				require.Empty(t, events[0].NeedAddedTables)
+				require.Equal(t, "stable", events[0].TableInfo.GetTableName())
+			}
 			if tc.table == 0 {
 				require.Equal(t, int64(100), p.tableMap[201].SchemaID)
 				if p.databaseMap[200] != nil {
@@ -211,6 +228,12 @@ func TestPitrCatalogSchemaMoveWithoutDrops(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, ok)
 	require.Equal(t, trigger.UpdatedSchemas, physical.UpdatedSchemas)
+	require.Empty(t, trigger.NeedAddedTables)
+	raw.CatalogBefore = raw.Catalog
+	stable, _, err := buildDDLEventForCatalog(raw, nil, 0)
+	require.NoError(t, err)
+	require.Empty(t, stable.NeedAddedTables)
+	require.Nil(t, stable.TableNameChange)
 	// An ordinary addition still needs no barrier.
 	raw.CatalogBefore = nil
 	trigger, _, err = buildDDLEventForCatalog(raw, nil, 0)
@@ -226,11 +249,12 @@ func TestPitrCatalogTableEventsAfterWins(t *testing.T) {
 		}}},
 		Catalog: []SchemaCatalog{{SchemaID: 2, SchemaName: "b", Tables: []*model.TableInfo{newEligibleTableInfoForTest(20, "new")}}},
 	}
-	events := catalogTableEvents(raw)
-	require.Len(t, events, 2)
-	info, deleted := extractTableInfoForCatalog(events[20], 20)
+	index := newCatalogIndex(raw)
+	live := index.single(index.after[20], false)
+	gone := index.single(index.before[21], true)
+	info, deleted := extractTableInfoForCatalog(&live, 20)
 	require.False(t, deleted)
 	require.Equal(t, "new", info.GetTableName())
-	_, deleted = extractTableInfoForCatalog(events[21], 21)
+	_, deleted = extractTableInfoForCatalog(&gone, 21)
 	require.True(t, deleted)
 }

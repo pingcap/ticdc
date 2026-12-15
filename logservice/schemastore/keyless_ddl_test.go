@@ -627,6 +627,7 @@ func TestKeylessRepairUnknownHistoryFailsExplicitly(t *testing.T) {
 			events, end, err := schema.FetchTableTriggerDDLEvents(common.DefaultKeyspace, common.NewDispatcherID(), f, nil, boundary.Ver, 10)
 			require.NoError(t, err)
 			if tc.wantError {
+				require.Equal(t, boundary.Ver, end)
 				require.Len(t, events, 1)
 				require.Contains(t, events[0].Err, "cannot prove keyless repair history")
 				require.Equal(t, before+1, reads)
@@ -643,6 +644,16 @@ func TestKeylessRepairUnknownHistoryFailsExplicitly(t *testing.T) {
 			}
 		})
 	}
+	oldCtx := p.ctx
+	canceled, cancel := context.WithCancel(oldCtx)
+	cancel()
+	p.ctx = canceled
+	retryFilter, err := filter.NewFilter(&config.FilterConfig{Rules: []string{"test.*"}}, "", false, false)
+	require.NoError(t, err)
+	retryEvents, _, err := schema.FetchTableTriggerDDLEvents(common.DefaultKeyspace, common.NewDispatcherID(), retryFilter, nil, boundary.Ver, 10)
+	p.ctx = oldCtx
+	require.ErrorIs(t, err, context.Canceled)
+	require.Empty(t, retryEvents)
 	failName := "github.com/pingcap/ticdc/logservice/schemastore/failKeylessHistoryRecovery"
 	require.NoError(t, failpoint.Enable(failName, "return(200)"))
 	defer failpoint.Disable(failName)

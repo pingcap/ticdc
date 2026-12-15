@@ -421,6 +421,20 @@ func (d *dispatcherStat) handleSingleDataEvents(events []dispatcher.DispatcherEv
 			zap.Stringer("currentEventService", d.session.getEventServiceID()))
 		return false
 	}
+	// An unsuccessful local REGISTER has no stream yet. Only accept its
+	// unsequenced failure while the matching registration is still pending.
+	if ddl, ok := events[0].Event.(*commonEvent.DDLEvent); ok && ddl.Err != "" && ddl.Seq == 0 && ddl.Epoch == 0 {
+		conn := &d.session.connState
+		conn.RLock()
+		pending := !conn.removed && conn.localReadyPending && *from == d.session.localServerID && ddl.FinishedTs == d.target.GetStartTs()
+		conn.RUnlock()
+		if pending {
+			if target, ok := d.target.(interface{ HandleError(error) }); ok {
+				target.HandleError(ddl.GetError())
+			}
+		}
+		return false
+	}
 	if !d.verifyEventSequence(events[0], state) {
 		d.session.resetCurrentEventService()
 		return false

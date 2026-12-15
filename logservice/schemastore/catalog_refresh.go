@@ -162,9 +162,20 @@ func (p *persistentStorage) reloadCatalogWithAdmission(
 	})
 	// Narrow each version-store update once, rather than scanning the catalog
 	// again for every registered physical table while holding p.mu.
-	for id, event := range catalogTableEvents(raw) {
+	index := newCatalogIndex(raw)
+	p.catalogIndexes.Store(ts, index)
+	for id, entry := range index.before {
+		if _, kept := index.after[id]; !kept {
+			if store := p.tableInfoStoreMap[id]; store != nil {
+				event := index.single(entry, true)
+				store.applyDDL(&event)
+			}
+		}
+	}
+	for id, entry := range index.after {
 		if store := p.tableInfoStoreMap[id]; store != nil {
-			store.applyDDL(event)
+			event := index.single(entry, false)
+			store.applyDDL(&event)
 		}
 	}
 	updateSchemaMetadataForCatalog(updateSchemaMetadataFuncArgs{
@@ -338,7 +349,7 @@ func buildDDLEventForCatalog(raw *PersistedDDLEvent, f filter.Filter, tableID in
 		Version: commonEvent.DDLEventVersion1, Type: raw.Type,
 		StartTs: raw.StartTs, FinishedTs: raw.FinishedTs, NotSync: true,
 	}
-	if raw.CatalogAdmission {
+	if raw.CatalogAdmission && (tableID == common.DDLSpanTableID || len(raw.CatalogBefore) > 0) {
 		applyCatalogScheduling(raw, f, &ddl)
 	}
 	if tableID != common.DDLSpanTableID {
@@ -353,10 +364,13 @@ func buildDDLEventForCatalog(raw *PersistedDDLEvent, f filter.Filter, tableID in
 		// the version store alone does not refresh a remote collector's cache.
 		for _, db := range raw.Catalog {
 			for _, info := range db.Tables {
-				if info.IsView() || slices.Contains(db.NewTableIDs, info.ID) {
+				if info.IsView() {
 					continue
 				}
 				if info.ID == tableID || (isPartitionTable(info) && slices.Contains(getAllPartitionIDs(info), tableID)) {
+					if slices.Contains(db.NewTableIDs, info.ID) {
+						return commonEvent.DDLEvent{}, false, nil
+					}
 					ddl.SchemaID, ddl.SchemaName, ddl.TableName = db.SchemaID, db.SchemaName, info.Name.O
 					return ddl, true, nil
 				}
@@ -364,10 +378,6 @@ func buildDDLEventForCatalog(raw *PersistedDDLEvent, f filter.Filter, tableID in
 		}
 		return commonEvent.DDLEvent{}, false, nil
 	}
-	if !raw.CatalogAdmission {
-		return ddl, true, nil
-	}
-
 	return ddl, true, nil
 }
 
@@ -432,6 +442,10 @@ func (p *persistentStorage) isCatalogAdmissionAt(tableID int64, ts uint64) bool 
 		p.mu.RUnlock()
 		return false
 	}
+	if idx, ok := p.catalogIndexes.Load(ts); ok {
+		p.mu.RUnlock()
+		return idx.(*catalogIndex).raw.CatalogAdmission
+	}
 	snap := p.db.NewSnapshot()
 	p.mu.RUnlock()
 	defer func() { _ = snap.Close() }()
@@ -439,29 +453,64 @@ func (p *persistentStorage) isCatalogAdmissionAt(tableID int64, ts uint64) bool 
 	return model.ActionType(raw.Type) == model.ActionRefreshMeta && raw.CatalogAdmission
 }
 
-func catalogTableEvents(raw *PersistedDDLEvent) map[int64]*PersistedDDLEvent {
-	result := make(map[int64]*PersistedDDLEvent)
-	for _, before := range []bool{true, false} {
-		catalogs := raw.Catalog
-		if before {
-			catalogs = raw.CatalogBefore
-		}
-		for _, db := range catalogs {
+// catalogIndex shares immutable metadata across table scans at one refresh.
+// Retiring and moving spans still need the full, filter-specific barrier.
+type catalogIndex struct {
+	raw    *PersistedDDLEvent
+	after  map[int64]catalogEntry
+	before map[int64]catalogEntry
+}
+type catalogEntry struct {
+	db    *SchemaCatalog
+	info  *model.TableInfo
+	added bool
+}
+
+func newCatalogIndex(raw *PersistedDDLEvent) *catalogIndex {
+	index := func(dbs []SchemaCatalog) map[int64]catalogEntry {
+		result := make(map[int64]catalogEntry)
+		for i := range dbs {
+			db := &dbs[i]
+			// The serialized copy has already been committed to Pebble.
+			db.TableValues = nil
+			added := make(map[int64]bool, len(db.NewTableIDs))
+			for _, id := range db.NewTableIDs {
+				added[id] = true
+			}
 			for _, info := range db.Tables {
-				event := *raw
-				event.Catalog, event.CatalogBefore = nil, nil
-				entry := []SchemaCatalog{{SchemaID: db.SchemaID, SchemaName: db.SchemaName, Tables: []*model.TableInfo{info}}}
-				if before {
-					event.CatalogBefore = entry
-				} else {
-					event.Catalog = entry
-				}
 				for _, id := range catalogPhysicalIDs(info) {
-					// The after catalog is authoritative for surviving IDs.
-					result[id] = &event
+					result[id] = catalogEntry{db, info, added[info.ID]}
 				}
 			}
 		}
+		return result
 	}
-	return result
+	return &catalogIndex{raw: raw, after: index(raw.Catalog), before: index(raw.CatalogBefore)}
+}
+
+func (idx *catalogIndex) forTable(id int64, f filter.Filter) PersistedDDLEvent {
+	after, ok := idx.after[id]
+	if !ok {
+		return *idx.raw
+	}
+	if before, exists := idx.before[id]; exists && (before.db.SchemaID != after.db.SchemaID ||
+		(catalogEligible(f, *before.db, before.info) && !catalogEligible(f, *after.db, after.info))) {
+		return *idx.raw
+	}
+	return idx.single(after, false)
+}
+
+func (idx *catalogIndex) single(entry catalogEntry, deleted bool) PersistedDDLEvent {
+	raw := *idx.raw
+	db := SchemaCatalog{SchemaID: entry.db.SchemaID, SchemaName: entry.db.SchemaName, Tables: []*model.TableInfo{entry.info}}
+	if entry.added {
+		db.NewTableIDs = []int64{entry.info.ID}
+	}
+	raw.Catalog, raw.CatalogBefore = nil, nil
+	if deleted {
+		raw.CatalogBefore = []SchemaCatalog{db}
+	} else {
+		raw.Catalog = []SchemaCatalog{db}
+	}
+	return raw
 }

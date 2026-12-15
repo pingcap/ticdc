@@ -178,19 +178,20 @@ func TestPitrRegisterChecksUpstreamGC(t *testing.T) {
 	require.NoError(t, err)
 	events, end, err := store.FetchTableTriggerDDLEvents(common.DefaultKeyspace, common.NewDispatcherID(), affected, nil, 100, 100)
 	require.NoError(t, err)
-	require.Equal(t, uint64(100), end)
-	require.Len(t, events, 1)
-	require.Contains(t, events[0].Err, "GC")
+	require.Equal(t, uint64(1000), end)
+	require.Empty(t, events)
+	require.Empty(t, local.schemaErrors)
+	require.NoError(t, local.waitResolvedTs(ctx, 0, 500, 0, affected))
+	require.NoError(t, store.RegisterTable(ctx, common.DefaultKeyspace, 20, 500))
+	require.NoError(t, p.unregisterTable(20))
 	unrelated, err := filter.NewFilter(&config.FilterConfig{Rules: []string{"unrelated.*"}}, "", false, false)
 	require.NoError(t, err)
 	require.Nil(t, local.schemaErrorForFilter(unrelated))
-	// The GC loss above is terminal. The following checks model a fresh attempt.
-	local.schemaErrors = nil
 	pdClient.UpdateGCSafePointFunc = func(context.Context, uint64) (uint64, error) {
 		return 99, errors.ErrPDEtcdAPIError.GenWithStackByArgs()
 	}
 	require.Error(t, store.RegisterTable(ctx, common.DefaultKeyspace, 20, 100))
-	require.Empty(t, p.tableRegisteredCount)
+	require.Zero(t, p.tableRegisteredCount[20])
 	pdClient.UpdateGCSafePointFunc = func(context.Context, uint64) (uint64, error) { return 100, nil }
 	require.NoError(t, store.RegisterTable(ctx, common.DefaultKeyspace, 20, 100))
 	require.NoError(t, p.unregisterTable(20))
@@ -207,4 +208,36 @@ func TestPitrCatalogRepairRejectsTableOnlyDDLCollision(t *testing.T) {
 	snap := p.db.NewSnapshot()
 	defer snap.Close()
 	require.Equal(t, byte(model.ActionAddColumn), readPersistedDDLEvent(snap, 100).Type)
+}
+
+func TestCatalogRevivesPhysicalID(t *testing.T) {
+	db := []SchemaCatalog{{SchemaID: 10, SchemaName: "db", Tables: []*model.TableInfo{newEligibleTableInfoForTest(20, "t")}}}
+	p := newPersistentStorageForTest(t.TempDir(), nil)
+	defer p.close()
+	live := newEmptyVersionedTableInfoStore(20)
+	live.setTableInfoInitialized()
+	for _, raw := range []*PersistedDDLEvent{
+		{FinishedTs: 90, Catalog: db}, {FinishedTs: 100, CatalogBefore: db}, {FinishedTs: 110, Catalog: db},
+	} {
+		raw.Type, raw.CatalogAdmission = byte(model.ActionRefreshMeta), true
+		require.NoError(t, writePersistedDDLEvent(p.db, raw))
+		p.tablesDDLHistory[20] = append(p.tablesDDLHistory[20], raw.FinishedTs)
+		live.applyDDL(raw)
+	}
+	for ts, count := range map[uint64]int{99: 1, 105: 0, 110: 1} {
+		tables, err := p.getAllPhysicalTables(ts, nil, nil)
+		require.NoError(t, err)
+		require.Len(t, tables, count)
+	}
+	rebuilt := newEmptyVersionedTableInfoStore(20)
+	require.NoError(t, p.buildVersionedTableInfoStore(rebuilt))
+	for _, v := range []*versionedTableInfoStore{live, rebuilt} {
+		_, err := v.getTableInfo(99)
+		require.NoError(t, err)
+		require.False(t, v.gc(105))
+		_, err = v.getTableInfo(105)
+		require.ErrorAs(t, err, new(*TableDeletedError))
+		_, err = v.getTableInfo(110)
+		require.NoError(t, err)
+	}
 }

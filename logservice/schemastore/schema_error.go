@@ -15,12 +15,15 @@
 package schemastore
 
 import (
+	"strings"
+
 	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/filter"
+	"github.com/pingcap/tidb/pkg/meta/model"
 )
 
-// schemaStoreError is delivered through the table trigger's ordinary DDL error
-// path. It does not freeze checkpoint or require an external restore task.
+// A terminal ingestion error fences the affected metadata until the store
+// is rebuilt from a fresh upstream snapshot. Registration errors are private.
 type schemaStoreError struct {
 	Ts                    uint64
 	SchemaID, TableID     int64
@@ -28,11 +31,11 @@ type schemaStoreError struct {
 	Err                   error
 }
 
-func (s *keyspaceSchemaStore) recordSchemaError(ts uint64, schemaID, tableID int64, err error) {
+func (s *keyspaceSchemaStore) recordSchemaError(ts uint64, schemaID, tableID int64, err error) schemaStoreError {
 	failure := schemaStoreError{Ts: ts, SchemaID: schemaID, TableID: tableID, Err: errors.WrapChangefeedUnretryableErr(err)}
 	if p := s.dataStorage; p != nil {
 		p.mu.RLock()
-		if table := p.logicalTableInfo(tableID); table != nil {
+		if table := p.tableMap[p.logicalTableID(tableID)]; table != nil {
 			failure.SchemaID = table.SchemaID
 			failure.TableName = table.Name
 		}
@@ -41,14 +44,21 @@ func (s *keyspaceSchemaStore) recordSchemaError(ts uint64, schemaID, tableID int
 		}
 		p.mu.RUnlock()
 	}
+	if failure.SchemaName == "" {
+		// Without a stable name no filter can safely exclude this failure.
+		failure.SchemaID, failure.TableID = 0, 0
+	} else if failure.TableName == "" {
+		failure.TableID = 0
+	}
 	s.schemaErrorMu.Lock()
 	defer s.schemaErrorMu.Unlock()
 	for _, previous := range s.schemaErrors {
-		if previous.Ts == ts && previous.SchemaID == failure.SchemaID && previous.TableID == tableID {
-			return
+		if previous.Ts == ts && previous.SchemaID == failure.SchemaID && previous.TableID == failure.TableID {
+			return previous
 		}
 	}
 	s.schemaErrors = append(s.schemaErrors, failure)
+	return failure
 }
 
 func (s *keyspaceSchemaStore) schemaErrorForFilter(f filter.Filter) *schemaStoreError {
@@ -75,9 +85,11 @@ func (s *keyspaceSchemaStore) schemaErrorForTable(tableID int64, ts uint64) *sch
 		return nil
 	}
 	var schemaID int64
+	logicalID := tableID
 	if p := s.dataStorage; p != nil {
 		p.mu.RLock()
-		if info := p.logicalTableInfo(tableID); info != nil {
+		logicalID = p.logicalTableID(tableID)
+		if info := p.tableMap[logicalID]; info != nil {
 			schemaID = info.SchemaID
 		}
 		p.mu.RUnlock()
@@ -86,22 +98,58 @@ func (s *keyspaceSchemaStore) schemaErrorForTable(tableID int64, ts uint64) *sch
 		if failure.Ts > ts {
 			continue
 		}
-		if failure.TableID == tableID || (failure.TableID == 0 && (failure.SchemaID <= 0 || failure.SchemaID == schemaID)) {
+		if failure.TableID == tableID || failure.TableID == logicalID || (failure.TableID == 0 && (failure.SchemaID <= 0 || failure.SchemaID == schemaID)) {
 			return &failure
 		}
 	}
 	return nil
 }
 
-// logicalTableInfo requires p.mu and resolves partition metadata to its owner.
-func (p *persistentStorage) logicalTableInfo(tableID int64) *BasicTableInfo {
-	if info := p.tableMap[tableID]; info != nil {
-		return info
-	}
-	for logicalID, partitions := range p.partitionMap {
-		if _, ok := partitions[tableID]; ok {
-			return p.tableMap[logicalID]
+// logicalTableID requires p.mu and resolves partitions to their owner.
+func (p *persistentStorage) logicalTableID(tableID int64) int64 {
+	if tableID > 0 && p.tableMap[tableID] == nil {
+		for logicalID, partitions := range p.partitionMap {
+			if _, ok := partitions[tableID]; ok {
+				return logicalID
+			}
 		}
 	}
-	return nil
+	return tableID
+}
+
+// Do not apply subsequent jobs against stale metadata. Jobs wholly inside a
+// failed scope are already fenced. A cross-scope operation cannot be split.
+func (s *keyspaceSchemaStore) failedDependency(job *model.Job) (skip bool, err error) {
+	s.schemaErrorMu.RLock()
+	defer s.schemaErrorMu.RUnlock()
+	for _, failure := range s.schemaErrors {
+		sameDB := job.SchemaID == failure.SchemaID
+		touches := sameDB && (job.TableID <= 0 || failure.TableID == 0 || job.TableID == failure.TableID)
+		if failure.TableID != 0 && job.TableID == failure.TableID {
+			touches = true
+		}
+		if job.Type == model.ActionRefreshMeta && job.SchemaID <= 0 {
+			return false, failure.Err
+		}
+		for _, ref := range job.InvolvingSchemaInfo {
+			if (ref.Database == model.InvolvingAll || strings.EqualFold(ref.Database, failure.SchemaName)) &&
+				(failure.TableID == 0 || ref.Table == model.InvolvingAll || strings.EqualFold(ref.Table, failure.TableName)) {
+				touches = true
+			}
+		}
+		switch job.Type {
+		case model.ActionRenameTable, model.ActionRenameTables, model.ActionExchangeTablePartition:
+			if touches || len(job.InvolvingSchemaInfo) == 0 {
+				return false, failure.Err
+			}
+		}
+		if !touches {
+			continue
+		}
+		if sameDB && (failure.TableID == 0 || job.TableID == failure.TableID) {
+			return true, nil
+		}
+		return false, failure.Err
+	}
+	return false, nil
 }

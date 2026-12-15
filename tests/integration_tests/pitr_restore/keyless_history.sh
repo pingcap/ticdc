@@ -53,9 +53,10 @@ function test_keyless_history() {
 			echo '[filter]'
 			echo "rules = [\"kh_$kind.*\"]"
 		} >"$WORK_DIR/kh-$kind.toml"
-		cdc_cli_changefeed create --server "$CDC_ADDR" --changefeed-id "kh-$kind" \
+		cdc_cli_changefeed create --no-confirm --server "$CDC_ADDR" --changefeed-id "kh-$kind" \
 			--start-ts "$start" --sink-uri="mysql://root@${DOWN_TIDB_HOST}:${DOWN_TIDB_PORT}/" \
-			--config "$WORK_DIR/kh-$kind.toml"
+			--config "$WORK_DIR/kh-$kind.toml" || return 1
+		cdc_cli_changefeed query --server "$CDC_ADDR" --changefeed-id "kh-$kind" >/dev/null || return 1
 		wait_for 30 history_feed_caught_up "kh-$kind" "$start"
 	done
 	for kind in ok bad force; do

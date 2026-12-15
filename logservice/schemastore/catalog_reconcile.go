@@ -120,26 +120,45 @@ func (p *persistentStorage) captureCatalogBefore(raw *PersistedDDLEvent, schemaI
 	return nil
 }
 
+func catalogEligible(f filter.Filter, db SchemaCatalog, info *model.TableInfo) bool {
+	return !info.IsView() && !info.IsSequence() && (f == nil ||
+		(!f.ShouldIgnoreTable(db.SchemaName, info.Name.O) && f.IsEligibleTable(common.WrapTableInfo(db.SchemaName, info))))
+}
+
 // applyCatalogScheduling uses the existing DDL barrier for retiring or moving spans.
 // New spans join at R through the usual add-table ACK/checkpoint protection.
 func applyCatalogScheduling(raw *PersistedDDLEvent, f filter.Filter, ddl *commonEvent.DDLEvent) {
 	after := make(map[int64]int64)
 	afterNames := make(map[commonEvent.SchemaTableName]bool)
-	eligible := func(db SchemaCatalog, info *model.TableInfo) bool {
-		return !info.IsView() && !info.IsSequence() && (f == nil ||
-			(!f.ShouldIgnoreTable(db.SchemaName, info.Name.O) && f.IsEligibleTable(common.WrapTableInfo(db.SchemaName, info))))
+	before := make(map[int64]bool)
+	beforeNames := make(map[commonEvent.SchemaTableName]bool)
+	for _, db := range raw.CatalogBefore {
+		for _, info := range db.Tables {
+			if !catalogEligible(f, db, info) {
+				continue
+			}
+			beforeNames[commonEvent.SchemaTableName{SchemaName: db.SchemaName, TableName: info.Name.O}] = true
+			for _, id := range catalogPhysicalIDs(info) {
+				before[id] = true
+			}
+		}
 	}
-	ddl.TableNameChange = &commonEvent.TableNameChange{}
+	var names commonEvent.TableNameChange
 	for _, db := range raw.Catalog {
 		for _, info := range db.Tables {
-			if !eligible(db, info) {
+			if !catalogEligible(f, db, info) {
 				continue
 			}
 			name := commonEvent.SchemaTableName{SchemaName: db.SchemaName, TableName: info.Name.O}
 			afterNames[name] = true
-			ddl.TableNameChange.AddName = append(ddl.TableNameChange.AddName, name)
+			if !beforeNames[name] {
+				names.AddName = append(names.AddName, name)
+			}
 			for _, id := range catalogPhysicalIDs(info) {
 				after[id] = db.SchemaID
+				if before[id] {
+					continue
+				}
 				ddl.NeedAddedTables = append(ddl.NeedAddedTables, commonEvent.Table{
 					SchemaID: db.SchemaID, TableID: id, Splitable: isSplitable(info), Restored: true,
 				})
@@ -149,12 +168,12 @@ func applyCatalogScheduling(raw *PersistedDDLEvent, f filter.Filter, ddl *common
 	var dropped []int64
 	for _, db := range raw.CatalogBefore {
 		for _, info := range db.Tables {
-			if !eligible(db, info) {
+			name := commonEvent.SchemaTableName{SchemaName: db.SchemaName, TableName: info.Name.O}
+			if !beforeNames[name] {
 				continue
 			}
-			name := commonEvent.SchemaTableName{SchemaName: db.SchemaName, TableName: info.Name.O}
 			if !afterNames[name] {
-				ddl.TableNameChange.DropName = append(ddl.TableNameChange.DropName, name)
+				names.DropName = append(names.DropName, name)
 			}
 			for _, id := range catalogPhysicalIDs(info) {
 				current, exists := after[id]
@@ -167,6 +186,9 @@ func applyCatalogScheduling(raw *PersistedDDLEvent, f filter.Filter, ddl *common
 				}
 			}
 		}
+	}
+	if len(names.AddName)+len(names.DropName) > 0 {
+		ddl.TableNameChange = &names
 	}
 	if len(dropped) > 0 {
 		slices.Sort(dropped)

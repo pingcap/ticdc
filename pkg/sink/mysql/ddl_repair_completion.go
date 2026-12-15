@@ -16,6 +16,7 @@ package mysql
 
 import (
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/pingcap/ticdc/pkg/common"
@@ -74,13 +75,16 @@ func repairDDLComplete(query, definition, schema string) (bool, error) {
 			}
 			constraints[repairConstraintKey(spec.Constraint)] = spec.Constraint
 		case ast.AlterTableAddColumns, ast.AlterTableModifyColumn, ast.AlterTableChangeColumn:
-			if len(spec.NewConstraints) != 0 || (spec.Position != nil && spec.Position.Tp != ast.ColumnPositionNone) {
+			if len(spec.NewConstraints) != 0 || !repairColumnPositionMatches(spec, table.Cols) {
 				return false, nil
 			}
 			if spec.Tp == ast.AlterTableChangeColumn {
 				columns[spec.OldColumnName.Name.L] = nil
 			}
 			for _, column := range spec.NewColumns {
+				if !verifyInlineKeys(column, table.Constraints) {
+					return false, nil
+				}
 				columns[column.Name.Name.L] = column
 			}
 		case ast.AlterTableDropColumn:
@@ -144,6 +148,62 @@ func repairDDLComplete(query, definition, schema string) (bool, error) {
 		}
 	}
 	return len(constraints)+len(columns) > 0, nil
+}
+
+// SHOW CREATE moves inline keys into the table constraint list. Verify the
+// entire key before removing the inline option from the column comparison.
+func verifyInlineKeys(column *ast.ColumnDef, constraints []*ast.Constraint) bool {
+	options := column.Options[:0]
+	primary, notNull := false, false
+	for _, opt := range column.Options {
+		if opt.Tp != ast.ColumnOptionPrimaryKey && opt.Tp != ast.ColumnOptionUniqKey {
+			notNull = notNull || opt.Tp == ast.ColumnOptionNotNull
+			options = append(options, opt)
+			continue
+		}
+		pk := opt.Tp == ast.ColumnOptionPrimaryKey
+		primary = primary || pk
+		if !slices.ContainsFunc(constraints, func(c *ast.Constraint) bool {
+			if pk {
+				if c.Tp != ast.ConstraintPrimaryKey {
+					return false
+				}
+			} else if c.Tp != ast.ConstraintUniq && c.Tp != ast.ConstraintUniqKey && c.Tp != ast.ConstraintUniqIndex {
+				return false
+			}
+			return len(c.Keys) == 1 && c.Keys[0].Column != nil && c.Keys[0].Column.Name.L == column.Name.Name.L &&
+				c.Keys[0].Length <= 0 && !c.Keys[0].Desc && (c.Option == nil || c.Option.Visibility != ast.IndexVisibilityInvisible)
+		}) {
+			return false
+		}
+	}
+	if primary && !notNull {
+		options = append(options, &ast.ColumnOption{Tp: ast.ColumnOptionNotNull})
+	}
+	column.Options = options
+	return true
+}
+
+func repairColumnPositionMatches(spec *ast.AlterTableSpec, cols []*ast.ColumnDef) bool {
+	pos := spec.Position
+	if pos == nil || pos.Tp == ast.ColumnPositionNone {
+		return true
+	}
+	start := 0
+	if pos.Tp == ast.ColumnPositionAfter && pos.RelativeColumn != nil {
+		start = 1 + slices.IndexFunc(cols, func(c *ast.ColumnDef) bool { return c.Name.Name.L == pos.RelativeColumn.Name.L })
+		if start == 0 {
+			return false
+		}
+	} else if pos.Tp != ast.ColumnPositionFirst {
+		return false
+	}
+	for i, c := range spec.NewColumns {
+		if start+i >= len(cols) || cols[start+i].Name.Name.L != c.Name.Name.L {
+			return false
+		}
+	}
+	return true
 }
 
 func repairConstraintKey(c *ast.Constraint) string {
@@ -228,6 +288,22 @@ func repairColumnDefinition(c *ast.ColumnDef) (string, error) {
 		if option.Tp == ast.ColumnOptionNull ||
 			(option.Tp == ast.ColumnOptionDefaultValue && option.Expr != nil && option.Expr.GetType().GetType() == parsermysql.TypeNull) {
 			continue
+		}
+		// TiDB quotes integer defaults in SHOW CREATE. Normalize only exact
+		// integer literals, never string columns or arbitrary SQL expressions.
+		if option.Tp == ast.ColumnOptionDefaultValue && parsermysql.IsIntegerType(c.Tp.GetType()) {
+			if literal, ok := option.Expr.(ast.ValueExpr); ok {
+				if str, ok := literal.GetValue().(string); ok {
+					if n, err := strconv.ParseInt(str, 10, 64); err == nil {
+						options = append(options, "DEFAULT "+strconv.FormatInt(n, 10))
+						continue
+					}
+					if n, err := strconv.ParseUint(str, 10, 64); err == nil {
+						options = append(options, "DEFAULT "+strconv.FormatUint(n, 10))
+						continue
+					}
+				}
+			}
 		}
 		value, err := restoreRepairDefinition(option)
 		if err != nil {

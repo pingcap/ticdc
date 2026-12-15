@@ -191,6 +191,8 @@ func TestPitrRefreshFailureReportsWithoutRegistry(t *testing.T) {
 	})
 	local.tryUpdateResolvedTs()
 	require.Equal(t, uint64(90), local.resolvedTs.Load())
+	require.True(t, local.ingestionStopped.Load())
+	require.Empty(t, local.unsortedCache.fetchSortedDDLEventBeforeTS(120))
 	s := &schemaStore{keyspaceSchemaStoreMap: map[uint32]*keyspaceSchemaStore{0: local}}
 	events, end, err := s.FetchTableTriggerDDLEvents(common.DefaultKeyspace, common.NewDispatcherID(), nil, nil, 90, 100)
 	require.NoError(t, err)
@@ -267,4 +269,87 @@ func TestPitrSnapshotReadRetryKeepsBoundary(t *testing.T) {
 	require.Equal(t, boundary.Ver, ddl.FinishedTs)
 	require.Len(t, ddl.NeedAddedTables, 1)
 	require.True(t, ddl.NeedAddedTables[0].Restored)
+}
+
+func TestFailedRefreshIsolatesProgress(t *testing.T) {
+	for _, id := range []int64{0, 20} {
+		t.Run(fmt.Sprint(id), func(t *testing.T) {
+			p := newPersistentStorageForTest(t.TempDir(), []mockDBInfo{
+				{dbInfo: &model.DBInfo{ID: 1, Name: ast.NewCIStr("shop")}, tables: []*model.TableInfo{newEligibleTableInfoForTest(20, "t")}},
+				{dbInfo: &model.DBInfo{ID: 2, Name: ast.NewCIStr("other")}, tables: []*model.TableInfo{newEligibleTableInfoForTest(30, "t")}},
+			})
+			defer p.close()
+			s := &keyspaceSchemaStore{ctx: t.Context(), pdClock: pdutil.NewClock4Test(), dataStorage: p, unsortedCache: newDDLCache()}
+			s.resolvedTs.Store(90)
+			s.pendingResolvedTs.Store(130)
+			s.unsortedCache.addDDLEvent(DDLJobWithCommitTs{
+				CommitTs: 100, Job: &model.Job{
+					Type: model.ActionRefreshMeta, SchemaID: 1, TableID: id, BinlogInfo: &model.HistoryInfo{FinishedTS: 100, SchemaVersion: 1},
+				},
+				Err: errors.ErrSnapshotLostByGC.GenWithStackByArgs(100, 101),
+			})
+			for _, job := range []*model.Job{buildCreateTableJobForTest(1, 20, "t", 110), buildCreateTableJobForTest(2, 31, "new_table", 120)} {
+				job.BinlogInfo.SchemaVersion = int64(job.BinlogInfo.FinishedTS)
+				s.unsortedCache.addDDLEvent(DDLJobWithCommitTs{Job: job, CommitTs: job.BinlogInfo.FinishedTS})
+			}
+			s.tryUpdateResolvedTs()
+			require.Empty(t, s.unsortedCache.fetchSortedDDLEventBeforeTS(130))
+			require.Equal(t, uint64(130), s.resolvedTs.Load())
+			require.Len(t, s.schemaErrors, 1)
+			require.Contains(t, p.tableMap, int64(31))
+			_, err := s.failedDependency(&model.Job{Type: model.ActionRenameTable, SchemaID: 2, TableID: 20})
+			require.Error(t, err)
+			_, err = s.failedDependency(&model.Job{Type: model.ActionRefreshMeta})
+			require.Error(t, err)
+			store := &schemaStore{keyspaceSchemaStoreMap: map[uint32]*keyspaceSchemaStore{0: s}}
+			_, err = store.GetTableDDLEventState(common.DefaultKeyspace, 20)
+			require.True(t, errors.ShouldFailChangefeed(err))
+			shared, err := store.GetTableDDLEventState(common.DefaultKeyspace, common.DDLSpanTableID)
+			require.NoError(t, err)
+			require.Equal(t, uint64(130), shared.ResolvedTs)
+			healthy, err := store.GetTableDDLEventState(common.DefaultKeyspace, 30)
+			require.NoError(t, err)
+			require.Equal(t, uint64(130), healthy.ResolvedTs)
+			for _, db := range []string{"shop", "other"} {
+				f, err := filter.NewFilter(&config.FilterConfig{Rules: []string{db + ".*"}}, "", false, false)
+				require.NoError(t, err)
+				events, end, err := store.FetchTableTriggerDDLEvents(common.DefaultKeyspace, common.NewDispatcherID(), f, nil, 90, 100)
+				require.NoError(t, err)
+				require.Len(t, events, 1)
+				if db == "shop" {
+					require.NotEmpty(t, events[0].Err)
+					require.Equal(t, uint64(90), end)
+				} else {
+					require.Empty(t, events[0].Err)
+					require.Equal(t, uint64(120), events[0].FinishedTs)
+					require.Equal(t, uint64(130), end)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkCatalogDispatcherLookup(b *testing.B) {
+	for _, size := range []int{1000, 10000} {
+		b.Run(fmt.Sprint(size), func(b *testing.B) {
+			db := SchemaCatalog{SchemaID: 1, SchemaName: "shop"}
+			for i := 1; i <= size; i++ {
+				db.Tables = append(db.Tables, newEligibleTableInfoForTest(int64(i), fmt.Sprintf("t%d", i)))
+			}
+			raw := &PersistedDDLEvent{
+				Type: byte(model.ActionRefreshMeta), CatalogAdmission: true,
+				Catalog: []SchemaCatalog{db}, CatalogBefore: []SchemaCatalog{db}, FinishedTs: 100,
+			}
+			p := &persistentStorage{}
+			p.catalogIndexes.Store(uint64(100), newCatalogIndex(raw))
+			b.ReportAllocs()
+			for b.Loop() {
+				entry := p.readTableDDL(nil, 100, int64(size), nil)
+				_, ok, err := buildTableDDLEvent(&entry, nil, nil, int64(size))
+				if err != nil || !ok {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }

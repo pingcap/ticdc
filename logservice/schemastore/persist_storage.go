@@ -103,6 +103,7 @@ type persistentStorage struct {
 
 	// FinishedTs -> recovered proof, independent of changefeed filters.
 	keylessRepairProofs sync.Map
+	catalogIndexes      sync.Map // refresh timestamp -> *catalogIndex, evicted with DDL history
 
 	// tableID -> versioned store
 	// it just contains tables which is used by dispatchers
@@ -337,6 +338,23 @@ func (p *persistentStorage) getTableInfo(tableID int64, ts uint64) (*common.Tabl
 	return store.getTableInfo(ts)
 }
 
+func (p *persistentStorage) readTableDDL(snap *pebble.Snapshot, ts uint64, id int64, f filter.Filter) PersistedDDLEvent {
+	if cached, ok := p.catalogIndexes.Load(ts); ok {
+		return cached.(*catalogIndex).forTable(id, f)
+	}
+	raw := readPersistedDDLEventWithEncryption(snap, ts, p.encryptionManager, p.keyspaceID)
+	if model.ActionType(raw.Type) != model.ActionRefreshMeta {
+		return raw
+	}
+	idx := newCatalogIndex(&raw)
+	p.mu.RLock()
+	if ts > p.gcTs {
+		p.catalogIndexes.LoadOrStore(ts, idx)
+	}
+	p.mu.RUnlock()
+	return idx.forTable(id, f)
+}
+
 // getTableInfoAtTs reads the table schema at ts without
 // reconstructing every retained version for tables without local dispatchers.
 func (p *persistentStorage) getTableInfoAtTs(tableID int64, ts uint64) (*common.TableInfo, error) {
@@ -364,7 +382,7 @@ func (p *persistentStorage) getTableInfoAtTs(tableID int64, ts uint64) (*common.
 	}()
 
 	for _, version := range slices.Backward(history) {
-		event := readPersistedDDLEventWithEncryption(storageSnap, version, p.encryptionManager, p.keyspaceID)
+		event := p.readTableDDL(storageSnap, version, tableID, nil)
 		handler := allDDLHandlers[model.ActionType(event.Type)]
 		tableInfo, deleted := handler.extractTableInfoFunc(&event, tableID)
 		if tableInfo != nil {
@@ -437,7 +455,7 @@ func (p *persistentStorage) fetchTableDDLEvents(dispatcherID common.DispatcherID
 	// TODO: if the first event is a create table ddl, return error?
 	events := make([]commonEvent.DDLEvent, 0, len(allTargetTs))
 	for _, ts := range allTargetTs {
-		rawEvent := readPersistedDDLEventWithEncryption(storageSnap, ts, p.encryptionManager, p.keyspaceID)
+		rawEvent := p.readTableDDL(storageSnap, ts, tableID, tableFilter)
 		ddlEvent, ok, err := buildTableDDLEvent(&rawEvent, tableFilter, txnOrderMatcher, tableID)
 		if err != nil {
 			return nil, errors.Trace(err)
@@ -509,10 +527,15 @@ func (p *persistentStorage) fetchTableTriggerDDLEvents(tableFilter filter.Filter
 		for _, ts := range allTargetTs {
 			rawEvent := readPersistedDDLEventWithEncryption(storageSnap, ts, p.encryptionManager, p.keyspaceID)
 			if err := p.resolveKeylessRepairDDL(&rawEvent, tableFilter); err != nil {
+				_ = storageSnap.Close()
+				if isPermanentSchemaError(err) {
+					err = errors.WrapChangefeedUnretryableErr(err)
+				} else if errors.Is(err, errors.ErrMetaOpFailed) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					return nil, err
+				}
 				events = append(events, commonEvent.DDLEvent{
 					Version: commonEvent.DDLEventVersion1, FinishedTs: rawEvent.FinishedTs, Err: err.Error(),
 				})
-				_ = storageSnap.Close()
 				return events, nil //nolint:nilerr // The DDL event delivers the error only to this changefeed.
 			}
 			ddlEvent, ok, err := buildDDLEvent(&rawEvent, tableFilter, txnOrderMatcher, common.DDLSpanTableID)
@@ -556,7 +579,7 @@ func (p *persistentStorage) buildVersionedTableInfoStore(store *versionedTableIn
 	}
 
 	for _, version := range allDDLFinishedTs {
-		ddlEvent := readPersistedDDLEventWithEncryption(storageSnap, version, p.encryptionManager, p.keyspaceID)
+		ddlEvent := p.readTableDDL(storageSnap, version, tableID, nil)
 		store.applyDDLFromPersistStorage(&ddlEvent)
 	}
 	store.setTableInfoInitialized()
@@ -647,6 +670,12 @@ func (p *persistentStorage) cleanObsoleteDataInMemory(gcTs uint64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.gcTs = gcTs
+	p.catalogIndexes.Range(func(key, _ any) bool {
+		if key.(uint64) <= gcTs {
+			p.catalogIndexes.Delete(key)
+		}
+		return true
+	})
 	p.keylessRepairProofs.Range(func(key, _ any) bool {
 		if key.(uint64) <= gcTs {
 			p.keylessRepairProofs.Delete(key)

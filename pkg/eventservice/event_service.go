@@ -28,6 +28,7 @@ import (
 	appcontext "github.com/pingcap/ticdc/pkg/common/context"
 	"github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/config"
+	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/integrity"
 	"github.com/pingcap/ticdc/pkg/liveness"
 	"github.com/pingcap/ticdc/pkg/messaging"
@@ -318,8 +319,27 @@ func (s *eventService) registerDispatcher(ctx context.Context, info DispatcherIn
 	s.brokersMu.Unlock()
 	defer s.registering.Dec()
 
-	// FIXME: Send message to the dispatcherManager to handle the error.
 	err := c.addDispatcher(info)
+	if errors.ShouldFailChangefeed(err) {
+		topic := messaging.EventCollectorTopic
+		if common.IsRedoMode(info.GetMode()) {
+			topic = messaging.RedoEventCollectorTopic
+		}
+		// REGISTER precedes READY and the first sequenced handshake. A failed
+		// remote reuse probe must not abort an independent local registration.
+		var reply messaging.IOTypeT
+		if info.IsOnlyReuse() {
+			rejected := event.NewNotReusableEvent(info.GetID())
+			reply = &rejected
+		} else {
+			reply = &event.DDLEvent{
+				Version: event.DDLEventVersion1, DispatcherID: info.GetID(),
+				FinishedTs: info.GetStartTs(), Err: err.Error(),
+			}
+		}
+		c.sendMsg(ctx, messaging.NewSingleTargetMessage(node.ID(info.GetServerID()), topic, reply), nil)
+		return
+	}
 	if err != nil {
 		log.Error("add dispatcher to eventBroker failed", zap.Stringer("dispatcherID", info.GetID()), zap.Error(err))
 	}
