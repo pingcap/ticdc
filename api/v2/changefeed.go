@@ -199,7 +199,6 @@ func (h *OpenAPIV2) CreateChangefeed(c *gin.Context) {
 		return
 	}
 
-	// do not shadow err after this point
 	pdClient := h.server.GetPdClient()
 	if err = hasRunningImport(ctx, h.server.GetEtcdClient().GetEtcdClient(), pdClient.GetClusterID(ctx)); err != nil {
 		_ = c.Error(err)
@@ -221,8 +220,9 @@ func (h *OpenAPIV2) CreateChangefeed(c *gin.Context) {
 	const ensureTTL = 60 * 60
 	createGcServiceID := h.newTemporaryGCServiceID(gc.EnsureGCServiceCreating, changefeedID)
 
+	gcProtectionHandedOff := false
 	defer func() {
-		if err == nil {
+		if gcProtectionHandedOff {
 			return
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -333,6 +333,7 @@ func (h *OpenAPIV2) CreateChangefeed(c *gin.Context) {
 		_ = c.Error(err)
 		return
 	}
+	gcProtectionHandedOff = true
 
 	log.Info("create changefeed successfully",
 		zap.String("changefeedID", info.ChangefeedID.Name()),

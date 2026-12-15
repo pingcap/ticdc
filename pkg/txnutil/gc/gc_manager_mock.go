@@ -50,46 +50,17 @@ func (mr *MockManagerMockRecorder) CheckStaleCheckpointTs(keyspaceID, changefeed
 }
 
 // DeleteKeyspaceGCBarrier mocks base method.
-func (m *MockManager) DeleteKeyspaceGCBarrier(ctx context.Context, scopeID uint32, keyspaces []common.KeyspaceMeta) error {
+func (m *MockManager) DeleteKeyspaceGCBarrier(ctx context.Context, keyspace common.KeyspaceMeta) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "DeleteKeyspaceGCBarrier", ctx, scopeID, keyspaces)
+	ret := m.ctrl.Call(m, "DeleteKeyspaceGCBarrier", ctx, keyspace)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
 // DeleteKeyspaceGCBarrier indicates an expected call of DeleteKeyspaceGCBarrier.
-func (mr *MockManagerMockRecorder) DeleteKeyspaceGCBarrier(ctx, scopeID, keyspaces interface{}) *gomock.Call {
+func (mr *MockManagerMockRecorder) DeleteKeyspaceGCBarrier(ctx, keyspace interface{}) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteKeyspaceGCBarrier", reflect.TypeOf((*MockManager)(nil).DeleteKeyspaceGCBarrier), ctx, scopeID, keyspaces)
-}
-
-// RenewSharedGCBarrier mocks base method.
-func (m *MockManager) RenewSharedGCBarrier(ctx context.Context) error {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "RenewSharedGCBarrier", ctx)
-	ret0, _ := ret[0].(error)
-	return ret0
-}
-
-// RenewSharedGCBarrier indicates an expected call of RenewSharedGCBarrier.
-func (mr *MockManagerMockRecorder) RenewSharedGCBarrier(ctx interface{}) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RenewSharedGCBarrier", reflect.TypeOf((*MockManager)(nil).RenewSharedGCBarrier), ctx)
-}
-
-// ResolveKeyspaceGCScope mocks base method.
-func (m *MockManager) ResolveKeyspaceGCScope(ctx context.Context, keyspaceID uint32) (uint32, error) {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "ResolveKeyspaceGCScope", ctx, keyspaceID)
-	ret0, _ := ret[0].(uint32)
-	ret1, _ := ret[1].(error)
-	return ret0, ret1
-}
-
-// ResolveKeyspaceGCScope indicates an expected call of ResolveKeyspaceGCScope.
-func (mr *MockManagerMockRecorder) ResolveKeyspaceGCScope(ctx, keyspaceID interface{}) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ResolveKeyspaceGCScope", reflect.TypeOf((*MockManager)(nil).ResolveKeyspaceGCScope), ctx, keyspaceID)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteKeyspaceGCBarrier", reflect.TypeOf((*MockManager)(nil).DeleteKeyspaceGCBarrier), ctx, keyspace)
 }
 
 // TryDeleteServiceGCSafepoint mocks base method.
@@ -107,18 +78,18 @@ func (mr *MockManagerMockRecorder) TryDeleteServiceGCSafepoint(ctx interface{}) 
 }
 
 // TryUpdateKeyspaceGCBarrier mocks base method.
-func (m *MockManager) TryUpdateKeyspaceGCBarrier(ctx context.Context, scopeID uint32, keyspaces []common.KeyspaceMeta, checkpointTs common.Ts) (bool, error) {
+func (m *MockManager) TryUpdateKeyspaceGCBarrier(ctx context.Context, keyspace common.KeyspaceMeta, checkpointTs common.Ts) (bool, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "TryUpdateKeyspaceGCBarrier", ctx, scopeID, keyspaces, checkpointTs)
+	ret := m.ctrl.Call(m, "TryUpdateKeyspaceGCBarrier", ctx, keyspace, checkpointTs)
 	ret0, _ := ret[0].(bool)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // TryUpdateKeyspaceGCBarrier indicates an expected call of TryUpdateKeyspaceGCBarrier.
-func (mr *MockManagerMockRecorder) TryUpdateKeyspaceGCBarrier(ctx, scopeID, keyspaces, checkpointTs interface{}) *gomock.Call {
+func (mr *MockManagerMockRecorder) TryUpdateKeyspaceGCBarrier(ctx, keyspace, checkpointTs interface{}) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "TryUpdateKeyspaceGCBarrier", reflect.TypeOf((*MockManager)(nil).TryUpdateKeyspaceGCBarrier), ctx, scopeID, keyspaces, checkpointTs)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "TryUpdateKeyspaceGCBarrier", reflect.TypeOf((*MockManager)(nil).TryUpdateKeyspaceGCBarrier), ctx, keyspace, checkpointTs)
 }
 
 // TryUpdateServiceGCSafepoint mocks base method.

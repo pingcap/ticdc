@@ -48,19 +48,11 @@ func (noopGCManager) CheckStaleCheckpointTs(keyspaceID uint32, changefeedID comm
 	return nil
 }
 
-func (noopGCManager) ResolveKeyspaceGCScope(ctx context.Context, keyspaceID uint32) (uint32, error) {
-	return keyspaceID, nil
-}
-
-func (noopGCManager) TryUpdateKeyspaceGCBarrier(ctx context.Context, scopeID uint32, keyspaces []common.KeyspaceMeta, checkpointTs common.Ts) (bool, error) {
+func (noopGCManager) TryUpdateKeyspaceGCBarrier(ctx context.Context, keyspace common.KeyspaceMeta, checkpointTs common.Ts) (bool, error) {
 	return true, nil
 }
 
-func (noopGCManager) RenewSharedGCBarrier(context.Context) error {
-	return nil
-}
-
-func (noopGCManager) DeleteKeyspaceGCBarrier(ctx context.Context, scopeID uint32, keyspaces []common.KeyspaceMeta) error {
+func (noopGCManager) DeleteKeyspaceGCBarrier(ctx context.Context, keyspace common.KeyspaceMeta) error {
 	return nil
 }
 

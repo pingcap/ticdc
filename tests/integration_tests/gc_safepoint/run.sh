@@ -11,6 +11,7 @@
 # 7. Resume installs temporary GC protection and releases it after the coordinator takes over
 # 8. Next-Gen clears the coordinator barrier when the last changefeed finishes
 # 9. Next-Gen clears one keyspace's barrier while another keyspace still replicates
+# 10. Rejecting a same-cluster create request clears its temporary GC protection
 # The test supports multiple sink types (kafka, storage, pulsar, mysql) and includes data sync verification.
 
 set -eu
@@ -46,6 +47,21 @@ function get_creation_protection_key() {
 	local pd_addr=$1 prefix=$2 keyspace=$3 changefeed=$4 keys
 	keys=$(ETCDCTL_API=3 etcdctl --endpoints="$pd_addr" get "$prefix" --prefix --keys-only) || return 1
 	grep -F -- "-creating-${keyspace}_${changefeed}-" <<<"$keys"
+}
+
+function reject_same_upstream_and_check_gc_protection() {
+	local pd_addr=$1 server=$2 prefix=$3 keyspace=$4 changefeed=gc-rejected-create result keys
+	if result=$(cdc_cli_changefeed create --server="$server" --changefeed-id="$changefeed" \
+		--sink-uri="mysql://root@${UP_TIDB_HOST}:${UP_TIDB_PORT}/" 2>&1) ||
+		[[ "$result" != *"CDC:ErrSameUpstreamDownstream"* ]]; then
+		echo "Expected create to fail with ErrSameUpstreamDownstream, got: $result"
+		return 1
+	fi
+	keys=$(ETCDCTL_API=3 etcdctl --endpoints="$pd_addr" get "$prefix" --prefix --keys-only) || return 1
+	if grep -Fq -- "-creating-${keyspace}_${changefeed}-" <<<"$keys"; then
+		echo "Rejected create left its temporary GC protection in PD"
+		return 1
+	fi
 }
 
 function check_safepoint_cleared() {
@@ -218,6 +234,7 @@ function run_next_gen() {
 	for legacy in 0 1; do
 		LEGACY_SAFEPOINT=$legacy run_cdc_server --workdir "$WORK_DIR" --binary "$CDC_BINARY" \
 			--addr "$CDC_HOST:$CDC_PORT" --pd "$pd_addr" --logsuffix "-legacy-$legacy"
+		reject_same_upstream_and_check_gc_protection "$pd_addr" "$server" "${keyspace_prefix}ticdc-default-" "$KEYSPACE_NAME"
 		first="gc-first-$legacy"
 		second="gc-last-$legacy"
 		enable_failpoint --name "$SKIP_GC_UPDATE_FAILPOINT" --expr 'return(true)'
@@ -313,6 +330,7 @@ function run() {
 	pd_cluster_id=$(curl -s $pd_addr/pd/api/v1/cluster | grep -oE "id\":\s[0-9]+" | grep -oE "[0-9]+")
 	local service_prefix="/pd/$pd_cluster_id/gc/safe_point/service/ticdc-default-"
 	local old_create_key new_create_key
+	reject_same_upstream_and_check_gc_protection "$pd_addr" "http://$CDC_HOST:$CDC_PORT" "$service_prefix" default
 	enable_failpoint --name "$SKIP_GC_UPDATE_FAILPOINT" --expr 'return(true)'
 	changefeed_id=$(cdc_cli_changefeed create --pd=$pd_addr --sink-uri="$SINK_URI" | grep '^ID:' | head -n1 | awk '{print $2}')
 	old_create_key=$(get_creation_protection_key "$pd_addr" "$service_prefix" default "$changefeed_id")
