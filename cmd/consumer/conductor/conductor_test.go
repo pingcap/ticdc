@@ -260,9 +260,8 @@ func TestConductorConfirmPositions(t *testing.T) {
 
 	acceptAndRecord := func(e event.Event, partition int32, ackPos source.AckPosition) {
 		marker := c.accept(&decode.Future{
-			Events:    []event.Event{e},
-			Partition: partition,
-			AckPos:    ackPos,
+			Events: []event.Event{e},
+			AckPos: ackPos,
 		})
 		c.confirm.record(marker, partition, ackPos)
 	}
@@ -382,20 +381,20 @@ func TestConductorGlobalWatermarkGateOrdering(t *testing.T) {
 
 	c.advanceWatermark(140, 0)
 	require.NoError(t, c.flush(t.Context(), w))
-	require.NoError(t, w.Drain(t.Context()))
+	w.SyncCheckpoint()
 	require.Equal(t, []string{"t2:dml@130#1"}, rec.snapshot())
 	require.Equal(t, uint64(140), w.Checkpoint())
 
 	c.advanceWatermark(150, 0)
 	require.NoError(t, c.flush(t.Context(), w))
-	require.NoError(t, w.Drain(t.Context()))
+	w.SyncCheckpoint()
 	require.Equal(t, []string{"t2:dml@130#1", "t1:dml@150#2", "t1:ddl@150"}, rec.snapshot())
 	require.Equal(t, []string{"delete", "insert"}, order150)
 	require.Equal(t, uint64(150), w.Checkpoint())
 
 	c.advanceWatermark(160, 0)
 	require.NoError(t, c.flush(t.Context(), w))
-	require.NoError(t, w.Drain(t.Context()))
+	w.SyncCheckpoint()
 	require.Equal(t, []string{"t2:dml@130#1", "t1:dml@150#2", "t1:ddl@150", "t1:dml@160#1"}, rec.snapshot())
 	require.Equal(t, uint64(160), w.Checkpoint())
 	require.Empty(t, c.readyHeap)
@@ -420,7 +419,7 @@ func TestConductorFlushUnblockedWithoutWatermark(t *testing.T) {
 	c.acceptEvent(newInsertDML(t3, 260, 1, 2), 1)
 
 	require.NoError(t, c.flush(t.Context(), w))
-	require.NoError(t, w.Drain(t.Context()))
+	w.SyncCheckpoint()
 	require.Equal(t, []string{
 		"t3:ddl@210",
 		"t1:dml@180#1",
@@ -433,7 +432,7 @@ func TestConductorFlushUnblockedWithoutWatermark(t *testing.T) {
 	c.advanceWatermark(200, 0)
 	c.advanceWatermark(200, 1)
 	require.NoError(t, c.flush(t.Context(), w))
-	require.NoError(t, w.Drain(t.Context()))
+	w.SyncCheckpoint()
 	require.Equal(t, []string{
 		"t3:ddl@210",
 		"t1:dml@180#1",
@@ -466,33 +465,32 @@ func TestConductorSimpleWaitingWatermarkAndWakeup(t *testing.T) {
 
 	// Buffer known-schema t1@100, then park missing-schema t1@360 in c.waiting.
 	h.acceptPayloads(t,
-		&source.Payload{Partition: 0, Offset: 1, Value: bootMsg.Value},
-		&source.Payload{Partition: 0, Offset: 2, Value: val100},
+		&source.Payload{AckPos: source.AckPosition{Partition: 0, Offset: 1}, Value: bootMsg.Value},
+		&source.Payload{AckPos: source.AckPosition{Partition: 0, Offset: 2}, Value: val100},
 	)
 	require.GreaterOrEqual(t, c.pendingDML[1].heapIndex, 0)
 
-	h.acceptPayloads(t, &source.Payload{Partition: 1, Offset: 1, Value: val360})
+	h.acceptPayloads(t, &source.Payload{AckPos: source.AckPosition{Partition: 1, Offset: 1}, Value: val360})
 	require.Equal(t, uint64(360), c.waiting.minTs)
 	require.Negative(t, c.pendingDML[1].heapIndex)
 
-	// Advancing watermarks past waiting ts (380 >= 360): effectiveWatermark/ReleasedWatermark cap at 359
+	// Advancing watermarks past waiting ts (380 >= 360): effectiveWatermark caps at 359
 	// and buffered t1@100 keeps checkpoint < 100.
 	c.advanceWatermark(380, 0)
 	c.advanceWatermark(380, 1)
 	require.NoError(t, c.flush(t.Context(), w))
-	require.NoError(t, w.Drain(t.Context()))
+	w.SyncCheckpoint()
 	require.Equal(t, uint64(359), c.effectiveWatermark())
-	require.Equal(t, uint64(359), h.group.ReleasedSchemaWatermark())
 	require.Less(t, w.Checkpoint(), uint64(100))
 
 	// Wake with ALTER@350 and advance watermark past 360: all buffered/woken rows flush with zero drops.
-	h.acceptPayloads(t, &source.Payload{Partition: 1, Offset: 2, Value: alterMsg.Value})
+	h.acceptPayloads(t, &source.Payload{AckPos: source.AckPosition{Partition: 1, Offset: 2}, Value: alterMsg.Value})
 	require.Zero(t, c.waiting.count)
 	require.Zero(t, c.waiting.minTs)
 	c.advanceWatermark(400, 0)
 	c.advanceWatermark(400, 1)
 	require.NoError(t, c.flush(t.Context(), w))
-	require.NoError(t, w.Drain(t.Context()))
+	w.SyncCheckpoint()
 
 	writtenRows, droppedRows := w.Stats()
 	require.Equal(t, int64(2), writtenRows)
@@ -503,14 +501,8 @@ func TestConductorSimpleWaitingWatermarkAndWakeup(t *testing.T) {
 }
 
 func TestConductorFastFlushPerTablePruneAndGatedTables(t *testing.T) {
-	fastFlush := &FastFlushPolicy{
-		allowDDL: true,
-		tableMatcher: func(info *common.TableInfo, _ int32) bool {
-			// Model index-value(PK): fast-flush multi-partition db1.t1 while gating db1.t2.
-			return info.GetSchemaName() != "db1" || info.GetTableName() != "t2"
-		},
-	}
-	c := New(stubReader(2), nil, 0, fastFlush)
+	c := New(stubReader(2), nil, 0, nil)
+	c.gateTable(2)
 	w, rec := newRecordingWriter(t)
 
 	t1 := newTestSchemaTableInfo("db1", 1, "t1", 100, "id", "v")
@@ -524,7 +516,7 @@ func TestConductorFastFlushPerTablePruneAndGatedTables(t *testing.T) {
 	c.acceptEvent(newInsertDML(t2, 250, 3, 30), 0)
 
 	require.NoError(t, c.flush(t.Context(), w))
-	require.NoError(t, w.Drain(t.Context()))
+	w.SyncCheckpoint()
 	require.Equal(t, []string{"t1:dml@150#1", "t1:dml@200#1"}, rec.snapshot())
 	require.Equal(t, uint64(100), w.Checkpoint())
 
@@ -542,7 +534,7 @@ func TestConductorFastFlushPerTablePruneAndGatedTables(t *testing.T) {
 	c.acceptEvent(newInsertDML(t1, 180, 9, 90), 1)
 	c.advanceWatermark(250, 1)
 	require.NoError(t, c.flush(t.Context(), w))
-	require.NoError(t, w.Drain(t.Context()))
+	w.SyncCheckpoint()
 	require.Equal(t, []string{"t1:dml@180#1", "t2:dml@250#1"}, rec.snapshot())
 }
 
@@ -612,13 +604,13 @@ func TestConductorDynamicFileMultiDispatcher(t *testing.T) {
 	_, gated := c.gatedTables[1]
 	require.True(t, gated)
 	require.NoError(t, c.flush(t.Context(), w))
-	require.NoError(t, w.Drain(t.Context()))
+	w.SyncCheckpoint()
 	require.Equal(t, []string{"t1:ddl@120", "t2:dml@160#1"}, rec.snapshot())
 
 	rec.reset()
 	c.advanceWatermark(150, 0)
 	require.NoError(t, c.flush(t.Context(), w))
-	require.NoError(t, w.Drain(t.Context()))
+	w.SyncCheckpoint()
 	require.Equal(t, []string{"t1:dml@140#1", "t1:dml@150#1"}, rec.snapshot())
 }
 
@@ -664,9 +656,9 @@ func TestConductorRunAdvancesCheckpointWhenIdle(t *testing.T) {
 		},
 	}
 	require.NoError(t, h.group.Add(t.Context(), []*source.Payload{
-		{Partition: 0, Offset: 1, Value: bootMsg.Value, AckPos: source.AckPosition{Partition: 0, Offset: 1}},
-		{Partition: 0, Offset: 2, Value: dmlVal, AckPos: source.AckPosition{Partition: 0, Offset: 2}},
-		{Partition: 0, Offset: 3, Value: resolvedMsg.Value, AckPos: source.AckPosition{Partition: 0, Offset: 3}},
+		{Value: bootMsg.Value, AckPos: source.AckPosition{Partition: 0, Offset: 1}},
+		{Value: dmlVal, AckPos: source.AckPosition{Partition: 0, Offset: 2}},
+		{Value: resolvedMsg.Value, AckPos: source.AckPosition{Partition: 0, Offset: 3}},
 	}))
 
 	<-acked
@@ -680,20 +672,20 @@ func TestConductorRunAdvancesCheckpointWhenIdle(t *testing.T) {
 	h2.acceptEvent(newAlterTableDDL("test", "t1", 1, 150), 0)
 	h2.advanceWatermark(140, 0)
 	require.NoError(t, h2.flush(t.Context(), w2))
-	require.NoError(t, w2.Drain(t.Context()))
+	w2.SyncCheckpoint()
 	h2.publishCheckpoint(w2)
 	require.Equal(t, uint64(140), w2.Checkpoint())
 	require.Equal(t, uint64(140), h2.Checkpoint())
 
 	h2.advanceWatermark(160, 0)
 	w2.Advance(160, 0)
-	require.NoError(t, w2.Drain(t.Context()))
+	w2.SyncCheckpoint()
 	h2.publishCheckpoint(w2)
 	require.Equal(t, uint64(160), w2.Checkpoint())
 	require.Equal(t, uint64(149), h2.Checkpoint())
 
 	require.NoError(t, h2.flush(t.Context(), w2))
-	require.NoError(t, w2.Drain(t.Context()))
+	w2.SyncCheckpoint()
 	h2.publishCheckpoint(w2)
 	require.Equal(t, uint64(160), h2.Checkpoint())
 }

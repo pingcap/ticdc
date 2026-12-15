@@ -306,14 +306,10 @@ func colLayoutFromMap(col, keyPayload map[string]any) debeziumColLayout {
 	name := col["field"].(string)
 	tidbType := col["tidb_type"].(string)
 	optional := col["optional"].(bool)
-	var typeName, allowed string
-	switch parseTiDBType(tidbType, optional).GetType() {
-	case mysql.TypeDatetime:
-		typeName, _ = col["name"].(string)
-	case mysql.TypeEnum, mysql.TypeSet:
-		if params, ok := col["parameters"].(map[string]any); ok {
-			allowed, _ = params["allowed"].(string)
-		}
+	typeName, _ := col["name"].(string)
+	var allowed string
+	if params, ok := col["parameters"].(map[string]any); ok {
+		allowed, _ = params["allowed"].(string)
 	}
 	_, isPK := keyPayload[name]
 	return debeziumColLayout{

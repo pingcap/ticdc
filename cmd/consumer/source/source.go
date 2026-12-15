@@ -61,17 +61,15 @@ const (
 
 // Payload is one unit of encoded source data and its transport acknowledgement.
 type Payload struct {
-	Kind      PayloadKind
-	Partition int32
-	Key       []byte
-	Value     []byte
-	Offset    int64
+	Kind  PayloadKind
+	Key   []byte
+	Value []byte
 
 	// File is set for storage inputs that decode one file with its schema.
 	File *File
 	// Watermark marks a completed storage scan.
 	Watermark uint64
-	// AckPos carries the transport coordinates used by Acker.Ack.
+	// AckPos carries the partition, offset, and transport coordinates used by Acker.Ack.
 	AckPos AckPosition
 }
 

@@ -15,12 +15,12 @@
 package writer
 
 import (
-	"slices"
+	"reflect"
 
 	"github.com/pingcap/ticdc/pkg/common"
 	"github.com/pingcap/ticdc/pkg/common/event"
+	"github.com/pingcap/ticdc/pkg/integrity"
 	codecCommon "github.com/pingcap/ticdc/pkg/sink/codec/common"
-	timodel "github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 )
 
@@ -41,31 +41,23 @@ func canMergeDML(prev, dml *event.DMLEvent) bool {
 }
 
 func mergeDMLEvent(dst, src *event.DMLEvent) {
-	dstRowTypeCount := len(dst.RowTypes)
-	srcRowTypeCount := len(src.RowTypes)
 	dst.Rows.Append(src.Rows, 0, src.Rows.NumRows())
 	codecCommon.ReleaseDMLEventRows(src)
 	dst.RowTypes = append(dst.RowTypes, src.RowTypes...)
-	dst.RowKeys = appendOptionalDMLValues(dst.RowKeys, src.RowKeys, dstRowTypeCount, srcRowTypeCount)
 	// Checksums track logical rows (Length), whereas updates occupy two physical rows.
-	dst.Checksum = appendOptionalDMLValues(dst.Checksum, src.Checksum, int(dst.Length), int(src.Length))
+	if len(dst.Checksum) != 0 || len(src.Checksum) != 0 {
+		if len(dst.Checksum) == 0 {
+			dst.Checksum = make([]*integrity.Checksum, int(dst.Length))
+		}
+		srcChecksum := src.Checksum
+		if len(srcChecksum) == 0 {
+			srcChecksum = make([]*integrity.Checksum, int(src.Length))
+		}
+		dst.Checksum = append(dst.Checksum, srcChecksum...)
+	}
 	dst.Length += src.Length
 	dst.ApproximateSize += src.ApproximateSize
-	dst.PostTxnEnqueued = append(dst.PostTxnEnqueued, src.PostTxnEnqueued...)
 	dst.PostTxnFlushed = append(dst.PostTxnFlushed, src.PostTxnFlushed...)
-}
-
-func appendOptionalDMLValues[T any](dst, src []T, dstCount, srcCount int) []T {
-	if len(dst) == 0 && len(src) == 0 {
-		return nil
-	}
-	if len(dst) == 0 {
-		dst = make([]T, dstCount)
-	}
-	if len(src) == 0 {
-		src = make([]T, srcCount)
-	}
-	return append(dst, src...)
 }
 
 func rebuildDML(dml *event.DMLEvent, keep []bool, physicalRows int) *event.DMLEvent {
@@ -75,9 +67,6 @@ func rebuildDML(dml *event.DMLEvent, keep []bool, physicalRows int) *event.DMLEv
 	filtered.Rows = chunk.NewChunkWithCapacity(dml.TableInfo.GetFieldSlice(), physicalRows)
 	if len(dml.PostTxnFlushed) != 0 {
 		filtered.AddPostFlushFunc(dml.PostFlush)
-	}
-	if len(dml.PostTxnEnqueued) != 0 {
-		filtered.AddPostEnqueueFunc(dml.PostEnqueue)
 	}
 
 	var physicalOffset int
@@ -90,9 +79,6 @@ func rebuildDML(dml *event.DMLEvent, keep []bool, physicalRows int) *event.DMLEv
 		if retain {
 			filtered.Rows.Append(dml.Rows, dml.PreviousTotalOffset+physicalOffset, dml.PreviousTotalOffset+physicalOffset+width)
 			filtered.RowTypes = append(filtered.RowTypes, dml.RowTypes[physicalOffset:physicalOffset+width]...)
-			if len(dml.RowKeys) != 0 {
-				filtered.RowKeys = append(filtered.RowKeys, dml.RowKeys[physicalOffset:physicalOffset+width]...)
-			}
 			if len(dml.Checksum) != 0 {
 				filtered.Checksum = append(filtered.Checksum, dml.Checksum[index])
 			}
@@ -106,42 +92,6 @@ func rebuildDML(dml *event.DMLEvent, keep []bool, physicalRows int) *event.DMLEv
 	return filtered
 }
 
-func sameColumnInfo(a, b *timodel.ColumnInfo) bool {
-	if a == b {
-		return true
-	}
-	return a.ID == b.ID &&
-		a.Offset == b.Offset &&
-		a.State == b.State &&
-		a.Hidden == b.Hidden &&
-		a.Version == b.Version &&
-		a.Name.O == b.Name.O &&
-		a.GetType() == b.GetType() &&
-		a.GetFlag() == b.GetFlag() &&
-		a.GetFlen() == b.GetFlen() &&
-		a.GetDecimal() == b.GetDecimal() &&
-		a.GetCharset() == b.GetCharset() &&
-		a.GetCollate() == b.GetCollate() &&
-		slices.Equal(a.GetElems(), b.GetElems())
-}
-
-func sameIndexInfo(a, b *timodel.IndexInfo) bool {
-	if a == b {
-		return true
-	}
-	return a.ID == b.ID &&
-		a.Name.O == b.Name.O &&
-		a.Primary == b.Primary &&
-		a.Unique == b.Unique &&
-		a.State == b.State &&
-		slices.EqualFunc(a.Columns, b.Columns, func(ca, cb *timodel.IndexColumn) bool {
-			if ca == cb {
-				return true
-			}
-			return ca.Offset == cb.Offset && ca.Length == cb.Length && ca.Name.O == cb.Name.O
-		})
-}
-
 func sameTableSchema(a, b *common.TableInfo) bool {
 	if a == b {
 		return true
@@ -149,6 +99,6 @@ func sameTableSchema(a, b *common.TableInfo) bool {
 	return a.GetUpdateTS() == b.GetUpdateTS() &&
 		a.GetSchemaName() == b.GetSchemaName() &&
 		a.GetTableName() == b.GetTableName() &&
-		slices.EqualFunc(a.GetColumns(), b.GetColumns(), sameColumnInfo) &&
-		slices.EqualFunc(a.GetIndices(), b.GetIndices(), sameIndexInfo)
+		reflect.DeepEqual(a.GetColumns(), b.GetColumns()) &&
+		reflect.DeepEqual(a.GetIndices(), b.GetIndices())
 }

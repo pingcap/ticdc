@@ -300,7 +300,7 @@ func (d *decoder) assembleHandleKeyOnlyDMLEvent(
 	// This layout describes the snapshot rows, where enum and set columns are
 	// labels instead of the index or bitmask used on the wire, so it must not
 	// become the shared layout of ordinary messages.
-	return d.canalJSONMessage2DMLEvent(result, false)
+	return buildCanalDMLEvent(d.queryTableInfo(result, false), result)
 }
 
 // NextDMLEvent implements the Decoder interface
@@ -333,7 +333,7 @@ func (d *decoder) decodeDMLMessage(msg canalJSONMessageInterface) *commonEvent.D
 			return d.assembleClaimCheckDMLEvent(ctx, message.Extensions.ClaimCheckLocation)
 		}
 	}
-	return d.canalJSONMessage2DMLEvent(msg, true)
+	return buildCanalDMLEvent(d.queryTableInfo(msg, true), msg)
 }
 
 func buildCanalDMLEvent(tableInfo *commonType.TableInfo, msg canalJSONMessageInterface) *commonEvent.DMLEvent {
@@ -375,12 +375,6 @@ func buildCanalDMLEvent(tableInfo *commonType.TableInfo, msg canalJSONMessageInt
 		log.Panic("unknown event type for the DML event", zap.Any("eventType", msg.eventType()))
 	}
 	return result
-}
-
-func (d *decoder) canalJSONMessage2DMLEvent(
-	msg canalJSONMessageInterface, cacheable bool,
-) *commonEvent.DMLEvent {
-	return buildCanalDMLEvent(d.queryTableInfo(msg, cacheable), msg)
 }
 
 // NextDDLEvent implements the Decoder interface

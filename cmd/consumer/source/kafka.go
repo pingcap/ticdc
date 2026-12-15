@@ -18,12 +18,10 @@ import (
 	"cmp"
 	"context"
 	"crypto/tls"
-	"maps"
 	"math"
 	"net/url"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/pingcap/log"
@@ -58,8 +56,7 @@ type kafkaReader struct {
 	client     *kgo.Client
 	topic      string
 	partitions int32
-	routeMu    sync.Mutex
-	routeCache atomic.Pointer[map[event.SchemaTableName]kafkaRouteEntry]
+	routeCache sync.Map // map[event.SchemaTableName]kafkaRouteEntry
 }
 
 // EventRouter returns the partition router owned by this Kafka reader.
@@ -115,16 +112,13 @@ func newKafkaReader(ctx context.Context, opts Options) *kafkaReader {
 
 	partitions := int32(len(topicMetadata.Partitions))
 	log.Info("kafka consumer initialized", zap.String("topic", topic), zap.Int32("partitions", partitions))
-	r := &kafkaReader{
+	return &kafkaReader{
 		protocol:   codecConfig.Protocol,
 		router:     router,
 		client:     client,
 		topic:      topic,
 		partitions: partitions,
 	}
-	emptyRoutes := make(map[event.SchemaTableName]kafkaRouteEntry)
-	r.routeCache.Store(&emptyRoutes)
-	return r
 }
 
 func (c *kafkaReader) Partitions() int32 {
@@ -168,10 +162,8 @@ func (c *kafkaReader) Read(ctx context.Context) ([]*Payload, error) {
 		p := &elems[i]
 		i++
 		*p = Payload{
-			Partition: record.Partition,
-			Key:       record.Key,
-			Value:     record.Value,
-			Offset:    record.Offset,
+			Key:   record.Key,
+			Value: record.Value,
 			AckPos: AckPosition{
 				Partition:   record.Partition,
 				Offset:      record.Offset,
@@ -216,17 +208,8 @@ func kafkaTLSConfig(upstreamURI *url.URL, tlsOpts TLSOptions) *tls.Config {
 }
 
 func (c *kafkaReader) routeForTable(key event.SchemaTableName, info *common.TableInfo, part int32, offset int64, commitTs uint64) kafkaRouteEntry {
-	routes := *c.routeCache.Load()
-	if entry, found := routes[key]; found {
-		return entry
-	}
-
-	c.routeMu.Lock()
-	defer c.routeMu.Unlock()
-
-	routes = *c.routeCache.Load()
-	if entry, found := routes[key]; found {
-		return entry
+	if cached, found := c.routeCache.Load(key); found {
+		return cached.(kafkaRouteEntry)
 	}
 
 	generator := c.router.GetPartitionGenerator(key.SchemaName, key.TableName)
@@ -243,9 +226,7 @@ func (c *kafkaReader) routeForTable(key event.SchemaTableName, info *common.Tabl
 		entry = kafkaRouteEntry{gen: generator}
 	}
 
-	next := maps.Clone(routes)
-	next[key] = entry
-	c.routeCache.Store(&next)
+	c.routeCache.Store(key, entry)
 	return entry
 }
 

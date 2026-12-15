@@ -67,7 +67,7 @@ type pendingDML struct {
 type Writer struct {
 	// target is the downstream sink receiving DMLs, DDLs, and checkpoints.
 	target sink.Sink
-	// pendingDML buffers queued DML events awaiting the next Flush, Drain, or WriteDDL.
+	// pendingDML buffers queued DML events awaiting the next Flush or WriteDDL.
 	pendingDML []pendingDML
 	// mutations holds active per-table row dedup state for replay filtering.
 	mutations mutationStore
@@ -82,10 +82,8 @@ type Writer struct {
 	writtenRows atomic.Int64
 	// droppedRows counts cumulative rows dropped as durable or active replays.
 	droppedRows int64
-	// onWait is a test hook invoked right before waitUntil blocks on in-flight work.
-	onWait func()
 
-	// mu guards all in-flight maps, counters, min-CommitTs tracker, and notification channels.
+	// mu guards all in-flight maps, counters, and notification channels.
 	mu sync.Mutex
 	// nextInFlightID assigns monotonic IDs to submitted in-flight DML batches.
 	nextInFlightID uint64
@@ -93,12 +91,8 @@ type Writer struct {
 	inFlight map[uint64]inFlightDML
 	// inFlightTables tracks per-table active submission count and schema for schema-change serialization.
 	inFlightTables map[int64]*inFlightTable
-	// inFlightPartitions tracks per-(table, partition) active count and min CommitTs.
-	inFlightPartitions map[tablePartition]*inFlightPartition
 	// inFlightBytes sums encoded bytes across active in-flight DML submissions.
 	inFlightBytes int64
-	// inFlightMin caches the minimum CommitTs across all active inFlight items.
-	inFlightMin tsMinTracker
 	// waitCh wakes waitUntil when an in-flight batch completes.
 	waitCh chan struct{}
 	// doneCh wakes Conductor's event loop on any in-flight completion.
@@ -125,13 +119,12 @@ func New(ctx context.Context, downstreamURI string, replicaConfig *config.Replic
 // NewWithSink creates a writer backed by target.
 func NewWithSink(target sink.Sink) *Writer {
 	return &Writer{
-		target:             target,
-		mutations:          newMutationStore(),
-		inFlight:           make(map[uint64]inFlightDML),
-		inFlightTables:     make(map[int64]*inFlightTable),
-		inFlightPartitions: make(map[tablePartition]*inFlightPartition),
-		waitCh:             make(chan struct{}, 1),
-		doneCh:             make(chan struct{}, 1),
+		target:         target,
+		mutations:      newMutationStore(),
+		inFlight:       make(map[uint64]inFlightDML),
+		inFlightTables: make(map[int64]*inFlightTable),
+		waitCh:         make(chan struct{}, 1),
+		doneCh:         make(chan struct{}, 1),
 	}
 }
 
@@ -189,7 +182,7 @@ func (w *Writer) Done() <-chan struct{} {
 
 // SyncCheckpoint computes the monotonic durable checkpoint from Conductor's
 // scheduling bound (watermark and pending) clamped by Writer's buffered/in-flight
-// state (pendingDML, inFlightMin, and per-table/partition dedup bounds), then
+// state (pendingDML, in-flight DMLs, and per-table/partition dedup bounds), then
 // publishes it downstream and reclaims covered dedup keys. Note that Conductor
 // additionally clamps any CommitTs confirmed upstream to pendingDDL[0]-1 so
 // source acks stay behind unapplied DDL barriers.
@@ -225,19 +218,6 @@ func (w *Writer) SyncCheckpoint() {
 		}
 	}
 	w.mutations.advanceTableCheckpoints(globalCheckpoint, w.pendingDML, inFlightBounds)
-}
-
-// Drain submits pending DMLs, waits for all in-flight DMLs to finish flushing,
-// and advances the checkpoint.
-func (w *Writer) Drain(ctx context.Context) error {
-	if err := w.submitPendingDML(ctx); err != nil {
-		return err
-	}
-	if err := w.drainInFlight(ctx); err != nil {
-		return err
-	}
-	w.SyncCheckpoint()
-	return nil
 }
 
 // InFlight returns the current number of in-flight DML events and bytes.
@@ -289,7 +269,7 @@ func (w *Writer) WriteDDL(ctx context.Context, block *event.DDLEvent) error {
 	if err := w.submitPendingDML(ctx); err != nil {
 		return err
 	}
-	if err := w.drainInFlight(ctx); err != nil {
+	if err := w.waitUntil(ctx, func() bool { return len(w.inFlight) == 0 }); err != nil {
 		return err
 	}
 	// Reset per-table watermarks for DDLs that rename or swap table identities across

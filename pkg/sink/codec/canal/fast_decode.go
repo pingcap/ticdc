@@ -188,13 +188,6 @@ func (f *canalFastDecoder) parseMessage(
 		dataRaw      []byte
 		oldRaw       []byte
 	)
-	mark := func(bit uint16) bool {
-		if seen&bit != 0 {
-			return false
-		}
-		seen |= bit
-		return true
-	}
 
 	for {
 		field, hasMore, fOK := f.jr.NextObjectKey(&f.keyScratch)
@@ -208,31 +201,31 @@ func (f *canalFastDecoder) parseMessage(
 		switch common.UnsafeBytesToString(field) {
 		case "database":
 			s, sOK := f.jr.ReadStringBytes(&f.schemaScratch)
-			if !mark(1<<0) || !sOK {
+			if !common.MarkBit(&seen, 1<<0) || !sOK {
 				return 0, false
 			}
 			schemaBytes = s
 		case "table":
 			s, sOK := f.jr.ReadStringBytes(&f.tableScratch)
-			if !mark(1<<1) || !sOK {
+			if !common.MarkBit(&seen, 1<<1) || !sOK {
 				return 0, false
 			}
 			tableBytes = s
 		case "pkNames":
 			var pkOK bool
 			pkNamesRaw, pkOK = f.jr.ReadRawSlice(raw)
-			if !mark(1<<2) || !pkOK {
+			if !common.MarkBit(&seen, 1<<2) || !pkOK {
 				return 0, false
 			}
 		case "isDdl":
 			v, vOK := f.jr.ReadBool()
-			if !mark(1<<3) || !vOK {
+			if !common.MarkBit(&seen, 1<<3) || !vOK {
 				return 0, false
 			}
 			isDDL = v
 		case "type":
 			tp, ok := f.jr.ReadStringBytes(&f.valScratch)
-			if !mark(1<<4) || !ok {
+			if !common.MarkBit(&seen, 1<<4) || !ok {
 				return 0, false
 			}
 			switch common.UnsafeBytesToString(tp) {
@@ -248,23 +241,23 @@ func (f *canalFastDecoder) parseMessage(
 		case "mysqlType":
 			var ok bool
 			mysqlTypeRaw, ok = f.jr.ReadRawSlice(raw)
-			if !mark(1<<5) || !ok {
+			if !common.MarkBit(&seen, 1<<5) || !ok {
 				return 0, false
 			}
 		case "data":
 			var ok bool
 			dataRaw, ok = f.jr.ReadRawSlice(raw)
-			if !mark(1<<6) || !ok {
+			if !common.MarkBit(&seen, 1<<6) || !ok {
 				return 0, false
 			}
 		case "old":
 			var ok bool
 			oldRaw, ok = f.jr.ReadRawSlice(raw)
-			if !mark(1<<7) || !ok {
+			if !common.MarkBit(&seen, 1<<7) || !ok {
 				return 0, false
 			}
 		case "_tidb":
-			if !mark(1 << 8) {
+			if !common.MarkBit(&seen, 1<<8) {
 				return 0, false
 			}
 			if !enableTiDBExtension {
@@ -377,14 +370,7 @@ func (f *canalFastDecoder) parseTiDBExtension() (commitTs uint64, bail bool, ok 
 		return 0, false, false
 	}
 	dec := f.jr.Decoder()
-	var seen uint8
-	mark := func(bit uint8) bool {
-		if seen&bit != 0 {
-			return false
-		}
-		seen |= bit
-		return true
-	}
+	var seen uint16
 	for {
 		field, hasMore, fOK := f.jr.NextObjectKey(&f.keyScratch)
 		if !fOK {
@@ -396,13 +382,13 @@ func (f *canalFastDecoder) parseTiDBExtension() (commitTs uint64, bail bool, ok 
 		switch common.UnsafeBytesToString(field) {
 		case "commitTs":
 			v, vOK := f.jr.ReadUint64()
-			if !mark(1<<0) || !vOK {
+			if !common.MarkBit(&seen, 1<<0) || !vOK {
 				return 0, false, false
 			}
 			commitTs = v
 		case "watermarkTs":
 			v, vOK := f.jr.ReadUint64()
-			if !mark(1<<1) || !vOK {
+			if !common.MarkBit(&seen, 1<<1) || !vOK {
 				return 0, false, false
 			}
 			if v != 0 {
@@ -410,7 +396,7 @@ func (f *canalFastDecoder) parseTiDBExtension() (commitTs uint64, bail bool, ok 
 			}
 		case "onlyHandleKey":
 			v, vOK := f.jr.ReadBool()
-			if !mark(1<<2) || !vOK {
+			if !common.MarkBit(&seen, 1<<2) || !vOK {
 				return 0, false, false
 			}
 			if v {
@@ -418,7 +404,7 @@ func (f *canalFastDecoder) parseTiDBExtension() (commitTs uint64, bail bool, ok 
 			}
 		case "claimCheckLocation":
 			s, sOK := f.jr.ReadStringBytes(&f.valScratch)
-			if !mark(1<<3) || !sOK {
+			if !common.MarkBit(&seen, 1<<3) || !sOK {
 				return 0, false, false
 			}
 			if len(s) != 0 {
@@ -493,10 +479,7 @@ func (f *canalFastDecoder) matchesMySQLTypes(
 	}
 	hintIdx := 0
 	count := 0
-	var (
-		seenMask  uint64
-		seenExtra map[int]struct{}
-	)
+	seen := make([]bool, len(columns))
 	for {
 		colName, hasMore, ok := f.jr.NextObjectKey(&f.keyScratch)
 		if !ok {
@@ -506,24 +489,10 @@ func (f *canalFastDecoder) matchesMySQLTypes(
 			return count, eventType == canal.EventType_DELETE || count == len(layout.mysqlTypes)
 		}
 		idx, found := common.LookupFastColIndex(colName, columns, layout.colMap, &hintIdx)
-		if !found {
+		if !found || seen[idx] {
 			return 0, false
 		}
-		if idx < 64 {
-			bit := uint64(1) << idx
-			if seenMask&bit != 0 {
-				return 0, false
-			}
-			seenMask |= bit
-		} else {
-			if seenExtra == nil {
-				seenExtra = make(map[int]struct{})
-			}
-			if _, dup := seenExtra[idx]; dup {
-				return 0, false
-			}
-			seenExtra[idx] = struct{}{}
-		}
+		seen[idx] = true
 		valType, ok := f.jr.ReadStringBytes(&f.valScratch)
 		if !ok || common.UnsafeBytesToString(valType) != layout.mysqlTypes[idx] {
 			return 0, false

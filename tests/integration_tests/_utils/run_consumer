@@ -14,6 +14,7 @@ pulsar*) consumer_id=pulsar-test-subscription ;;
 esac
 
 args=(
+	# Port 0 allocates a free ephemeral port so concurrent consumers do not collide on 6060.
 	--addr "127.0.0.1:0"
 	--upstream-uri "$upstream_uri"
 	--downstream-uri "mysql://root@${DOWN_TIDB_HOST:-127.0.0.1}:${DOWN_TIDB_PORT:-3306}/?enable-ddl-ts=false"

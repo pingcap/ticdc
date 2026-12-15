@@ -19,7 +19,7 @@ import (
 	"encoding/json"
 	"net"
 	"net/http"
-	"net/http/pprof" //nolint:gosec // pprof routes are registered only when --enable-profiling is set.
+	"net/http/pprof" //nolint:gosec // pprof routes are served alongside /status on the consumer HTTP server.
 	"time"
 
 	"github.com/pingcap/log"
@@ -33,54 +33,37 @@ type statusResponse struct {
 	CheckpointTs uint64 `json:"checkpoint_ts"`
 }
 
-func newHTTPHandler(checkpoint func() uint64, enableProfiling bool) http.Handler {
+func startHTTPServer(ctx context.Context, addr string, checkpoint func() uint64) (string, func() error, error) {
+	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", addr)
+	if err != nil {
+		return "", nil, err
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /status", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(statusResponse{CheckpointTs: checkpoint()})
 	})
-	if enableProfiling {
-		mux.HandleFunc("/debug/pprof/", pprof.Index)
-		mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
-		mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
-		mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
-		mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
-	}
-	return mux
-}
+	mux.HandleFunc("/debug/pprof/", pprof.Index)
+	mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
+	mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
+	mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
+	mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
 
-func startHTTPServer(
-	ctx context.Context,
-	addr string,
-	enableProfiling bool,
-	checkpoint func() uint64,
-) (string, func() error, error) {
-	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", addr)
-	if err != nil {
-		return "", nil, err
-	}
 	server := &http.Server{
-		Handler:           newHTTPHandler(checkpoint, enableProfiling),
+		Handler:           mux,
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 	boundAddr := ln.Addr().String()
-	log.Info("consumer HTTP server listening",
-		zap.String("addr", boundAddr),
-		zap.Bool("profiling", enableProfiling))
+	log.Info("consumer HTTP server listening", zap.String("addr", boundAddr))
 
 	return boundAddr, func() error {
-		serveDone := make(chan struct{})
-		go func() {
-			select {
-			case <-ctx.Done():
-				shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				defer cancel()
-				_ = server.Shutdown(shutdownCtx)
-			case <-serveDone:
-			}
-		}()
+		stop := context.AfterFunc(ctx, func() {
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = server.Shutdown(shutdownCtx)
+		})
+		defer stop()
 		err := server.Serve(ln)
-		close(serveDone)
 		if errors.Is(err, http.ErrServerClosed) {
 			return nil
 		}

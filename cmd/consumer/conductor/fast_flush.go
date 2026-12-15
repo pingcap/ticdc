@@ -38,9 +38,6 @@ type FastFlushPolicy struct {
 	allowDDL             bool
 	outputRawChangeEvent bool
 	router               *eventrouter.EventRouter
-	tableMatcher         func(info *common.TableInfo, partition int32) bool
-	lastInfo             *common.TableInfo
-	lastAllowed          bool
 	cache                map[int64]cachedFastFlush
 }
 
@@ -89,29 +86,18 @@ func (p *FastFlushPolicy) AllowDDL() bool {
 	return p == nil || p.allowDDL
 }
 
-// AllowTable reports whether DML rows for info arriving from partition may flush
-// ahead of effectiveWatermark.
-func (p *FastFlushPolicy) AllowTable(info *common.TableInfo, partitionID int32) bool {
+// AllowTable reports whether DML rows for info may flush ahead of effectiveWatermark.
+func (p *FastFlushPolicy) AllowTable(info *common.TableInfo) bool {
 	if p == nil {
 		return true
 	}
-	if p.tableMatcher != nil {
-		return p.tableMatcher(info, partitionID)
-	}
 	if !p.allowDDL {
 		return false
-	}
-	if p.router == nil || info == nil {
-		return p.router == nil
-	}
-	if info == p.lastInfo {
-		return p.lastAllowed
 	}
 
 	tableID := info.TableName.TableID
 	if tableID != 0 {
 		if entry, ok := p.cache[tableID]; ok && entry.info == info {
-			p.lastInfo, p.lastAllowed = info, entry.allowed
 			return entry.allowed
 		}
 	}
@@ -132,7 +118,6 @@ func (p *FastFlushPolicy) AllowTable(info *common.TableInfo, partitionID int32) 
 			allowed: allowed,
 		}
 	}
-	p.lastInfo, p.lastAllowed = info, allowed
 	return allowed
 }
 
@@ -141,9 +126,6 @@ func (p *FastFlushPolicy) evictTable(tableID int64) {
 		return
 	}
 	delete(p.cache, tableID)
-	if p.lastInfo != nil && p.lastInfo.TableName.TableID == tableID {
-		p.lastInfo = nil
-	}
 }
 
 func (p *FastFlushPolicy) evictTables(barrier ddlBarrier) {
@@ -156,12 +138,6 @@ func (p *FastFlushPolicy) evictTables(barrier ddlBarrier) {
 			TableName:  entry.info.GetTableName(),
 		})
 	})
-	if p.lastInfo != nil && barrier.matchesTable(p.lastInfo.TableName.TableID, event.SchemaTableName{
-		SchemaName: p.lastInfo.GetSchemaName(),
-		TableName:  p.lastInfo.GetTableName(),
-	}) {
-		p.lastInfo = nil
-	}
 }
 
 func (p *FastFlushPolicy) evictSchema(schema string) {
@@ -171,9 +147,6 @@ func (p *FastFlushPolicy) evictSchema(schema string) {
 	maps.DeleteFunc(p.cache, func(_ int64, entry cachedFastFlush) bool {
 		return strings.EqualFold(entry.info.GetSchemaName(), schema)
 	})
-	if p.lastInfo != nil && strings.EqualFold(p.lastInfo.GetSchemaName(), schema) {
-		p.lastInfo = nil
-	}
 }
 
 func (p *FastFlushPolicy) evictAll() {
@@ -181,7 +154,6 @@ func (p *FastFlushPolicy) evictAll() {
 		return
 	}
 	clear(p.cache)
-	p.lastInfo = nil
 }
 
 func hasSplittingKafkaDispatchRule(replicaConfig *config.ReplicaConfig) bool {

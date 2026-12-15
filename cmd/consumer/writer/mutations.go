@@ -88,22 +88,14 @@ func newMutationStore() mutationStore {
 	return s
 }
 
-func (s *mutationStore) ensureTable(key tablePartition) *tableMutations {
-	tm := s.tables[key]
-	if tm == nil {
-		tm = &tableMutations{}
-		s.tables[key] = tm
-	}
-	return tm
-}
-
 func (s *mutationStore) advanceTable(key tablePartition, watermark, pending, globalCheckpoint uint64) {
 	tm := s.tables[key]
 	if tm == nil {
 		if watermark <= globalCheckpoint {
 			return
 		}
-		tm = s.ensureTable(key)
+		tm = &tableMutations{}
+		s.tables[key] = tm
 	}
 	tm.watermark = max(tm.watermark, watermark)
 	tm.pending = pending
@@ -357,7 +349,8 @@ func (s *mutationStore) filterRows(dml *event.DMLEvent, partition int32, globalC
 			}
 			if retain {
 				if tm == nil {
-					tm = s.ensureTable(partKey)
+					tm = &tableMutations{}
+					s.tables[partKey] = tm
 				}
 				bucket = s.recordKey(tm, bucket, bid, key)
 			}

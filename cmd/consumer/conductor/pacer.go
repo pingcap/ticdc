@@ -35,8 +35,6 @@ type pacer struct {
 	pauser source.Pauser
 	// watermarks tracks the latest ResolvedTs per partition (empty when unpartitioned).
 	watermarks []uint64
-	// wmGen increments each time the corresponding partition watermark advances.
-	wmGen []uint64
 	// anyWMGen increments whenever any partition watermark advances.
 	anyWMGen uint64
 	// paused records current partition pause state to avoid redundant Pause/Resume calls.
@@ -62,7 +60,6 @@ func newPacer(reader source.Reader, pauseBytes int64) *pacer {
 	return &pacer{
 		pauser:      pauser,
 		watermarks:  make([]uint64, count),
-		wmGen:       make([]uint64, count),
 		paused:      make([]bool, count),
 		pauseBytes:  pauseBytes,
 		resumeBytes: pauseBytes / 2,
@@ -80,7 +77,6 @@ func (p *pacer) advance(id int32, ts uint64) {
 		return
 	}
 	p.watermarks[id] = ts
-	p.wmGen[id]++
 	p.anyWMGen++
 	if int(id) != p.minIdx {
 		return

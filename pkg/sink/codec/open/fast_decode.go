@@ -19,8 +19,6 @@ import (
 	"encoding/base64"
 	"io"
 	"strconv"
-	"strings"
-	"unicode/utf8"
 
 	commonType "github.com/pingcap/ticdc/pkg/common"
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
@@ -116,14 +114,7 @@ func (f *fastRowDecoder) tryDecodeMessageKey(b []byte, dst *messageKey, ptnBuf *
 	}
 
 	dec := f.jr.Decoder()
-	var seen uint8
-	mark := func(bit uint8) bool {
-		if seen&bit != 0 {
-			return false
-		}
-		seen |= bit
-		return true
-	}
+	var seen uint16
 	for {
 		field, hasMore, ok := f.jr.NextObjectKey(&f.keyScratch)
 		if !ok {
@@ -137,30 +128,30 @@ func (f *fastRowDecoder) tryDecodeMessageKey(b []byte, dst *messageKey, ptnBuf *
 		switch common.UnsafeBytesToString(field) {
 		case "ts":
 			v, ok := f.jr.ReadUint64()
-			if !mark(1<<0) || !ok {
+			if !common.MarkBit(&seen, 1<<0) || !ok {
 				return false
 			}
 			dst.Ts = v
 		case "scm":
 			s, ok := f.jr.ReadStringBytes(&f.keyScratch)
-			if !mark(1<<1) || !ok {
+			if !common.MarkBit(&seen, 1<<1) || !ok {
 				return false
 			}
 			dst.Schema = assignCachedString(s, &f.lastSchema)
 		case "tbl":
 			s, ok := f.jr.ReadStringBytes(&f.keyScratch)
-			if !mark(1<<2) || !ok {
+			if !common.MarkBit(&seen, 1<<2) || !ok {
 				return false
 			}
 			dst.Table = assignCachedString(s, &f.lastTable)
 		case "rid":
 			v, ok := f.jr.ReadInt64()
-			if !mark(1<<3) || !ok {
+			if !common.MarkBit(&seen, 1<<3) || !ok {
 				return false
 			}
 			dst.RowID = v
 		case "ptn":
-			if !mark(1 << 4) {
+			if !common.MarkBit(&seen, 1<<4) {
 				return false
 			}
 			if dec.PeekKind() == 'n' {
@@ -178,19 +169,19 @@ func (f *fastRowDecoder) tryDecodeMessageKey(b []byte, dst *messageKey, ptnBuf *
 			dst.Partition = ptnBuf
 		case "t":
 			v, ok := f.jr.ReadInt64()
-			if !mark(1<<5) || !ok {
+			if !common.MarkBit(&seen, 1<<5) || !ok {
 				return false
 			}
 			dst.Type = common.MessageType(v)
 		case "ohk":
 			v, ok := f.jr.ReadBool()
-			if !mark(1<<6) || !ok {
+			if !common.MarkBit(&seen, 1<<6) || !ok {
 				return false
 			}
 			dst.OnlyHandleKey = v
 		case "ccl":
 			s, ok := f.jr.ReadStringBytes(&f.keyScratch)
-			if !mark(1<<7) || !ok {
+			if !common.MarkBit(&seen, 1<<7) || !ok {
 				return false
 			}
 			dst.ClaimCheckLocation = string(s)
@@ -473,14 +464,7 @@ func (f *fastRowDecoder) parseColObject(data []byte, fc *fastCol) (colType byte,
 		return 0, 0, false
 	}
 	dec := f.jr.Decoder()
-	var seen uint8
-	mark := func(bit uint8) bool {
-		if seen&bit != 0 {
-			return false
-		}
-		seen |= bit
-		return true
-	}
+	var seen uint16
 	for {
 		field, hasMore, fOK := f.jr.NextObjectKey(&f.keyScratch)
 		if !fOK {
@@ -496,27 +480,32 @@ func (f *fastRowDecoder) parseColObject(data []byte, fc *fastCol) (colType byte,
 		switch field[0] {
 		case 't':
 			v, vOK := f.jr.ReadUint64()
-			if !mark(1<<0) || !vOK || v > 0xff {
+			if !common.MarkBit(&seen, 1<<0) || !vOK || v > 0xff {
 				return 0, 0, false
 			}
 			colType = byte(v)
 		case 'f':
 			v, vOK := f.jr.ReadUint64()
-			if !mark(1<<1) || !vOK {
+			if !common.MarkBit(&seen, 1<<1) || !vOK {
 				return 0, 0, false
 			}
 			colFlag = v
 		case 'h':
 			raw, err := dec.ReadValue()
-			if !mark(1<<2) || err != nil || len(raw) == 0 || (raw[0] != 'n' && raw[0] != 't' && raw[0] != 'f') {
+			if !common.MarkBit(&seen, 1<<2) || err != nil || len(raw) == 0 || (raw[0] != 'n' && raw[0] != 't' && raw[0] != 'f') {
 				return 0, 0, false
 			}
 		case 'v':
-			if !mark(1 << 3) {
+			if !common.MarkBit(&seen, 1<<3) {
 				return 0, 0, false
 			}
 			raw, err := dec.ReadValue()
 			if err != nil || len(raw) == 0 {
+				return 0, 0, false
+			}
+			end := int(dec.InputOffset())
+			start := end - len(raw)
+			if start < 0 || end > len(data) {
 				return 0, 0, false
 			}
 			switch raw[0] {
@@ -527,11 +516,6 @@ func (f *fastRowDecoder) parseColObject(data []byte, fc *fastCol) (colType byte,
 					return 0, 0, false
 				}
 				if bytes.IndexByte(raw, '\\') < 0 {
-					end := int(dec.InputOffset())
-					start := end - len(raw)
-					if start < 0 || end > len(data) {
-						return 0, 0, false
-					}
 					fc.off = uint32(start + 1)
 					fc.length = uint32(len(raw) - 2)
 					fc.kind = valStringRaw
@@ -544,11 +528,6 @@ func (f *fastRowDecoder) parseColObject(data []byte, fc *fastCol) (colType byte,
 				}
 				fc.kind = valStringArena
 			case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
-				end := int(dec.InputOffset())
-				start := end - len(raw)
-				if start < 0 || end > len(data) {
-					return 0, 0, false
-				}
 				fc.off = uint32(start)
 				fc.length = uint32(len(raw))
 				fc.kind = valNumberRaw
@@ -559,36 +538,6 @@ func (f *fastRowDecoder) parseColObject(data []byte, fc *fastCol) (colType byte,
 			return 0, 0, false
 		}
 	}
-}
-
-func unquoteBinaryToBuf(dst, raw []byte) ([]byte, bool) {
-	dst = dst[:0]
-	s := common.UnsafeBytesToString(raw)
-	for len(s) > 0 {
-		if i := strings.IndexAny(s, "\\\"\n"); i < 0 {
-			dst = append(dst, s...)
-			return dst, true
-		} else if i > 0 {
-			if s[i] != '\\' {
-				return nil, false
-			}
-			dst = append(dst, s[:i]...)
-			s = s[i:]
-		} else if s[0] != '\\' {
-			return nil, false
-		}
-		c, multibyte, tail, err := strconv.UnquoteChar(s, '"')
-		if err != nil {
-			return nil, false
-		}
-		if multibyte {
-			dst = utf8.AppendRune(dst, c)
-		} else {
-			dst = append(dst, byte(c))
-		}
-		s = tail
-	}
-	return dst, true
 }
 
 func (f *fastRowDecoder) appendFastCol(
@@ -624,12 +573,13 @@ func (f *fastRowDecoder) appendFastCol(
 			chk.AppendBytes(idx, raw)
 			return true
 		}
-		decoded, ok := unquoteBinaryToBuf(f.decodeBuf, raw)
-		if !ok {
+		f.decodeBuf = append(append(append(f.decodeBuf[:0], '"'), raw...), '"')
+		unquoted, err := strconv.Unquote(common.UnsafeBytesToString(f.decodeBuf))
+		if err != nil {
 			return false
 		}
-		f.decodeBuf = common.ResetScratch(decoded)
-		chk.AppendBytes(idx, decoded)
+		f.decodeBuf = common.ResetScratch(f.decodeBuf)
+		chk.AppendString(idx, unquoted)
 		return true
 
 	case mysql.TypeTinyBlob, mysql.TypeMediumBlob, mysql.TypeLongBlob, mysql.TypeBlob:

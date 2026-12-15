@@ -29,15 +29,14 @@ import (
 
 type options struct {
 	// Common options shared across Kafka, Pulsar, and Storage sources.
-	upstreamURI     string
-	downstreamURI   string
-	configFile      string
-	consumerID      string
-	logFile         string
-	logLevel        string
-	timezone        string
-	addr            string
-	enableProfiling bool
+	upstreamURI   string
+	downstreamURI string
+	configFile    string
+	consumerID    string
+	logFile       string
+	logLevel      string
+	timezone      string
+	addr          string
 
 	// Kafka options for consumer group, Avro/Debezium schema lookup, and upstream row lookup.
 	consumerGroupID   string
@@ -112,7 +111,6 @@ func newCommand() *cobra.Command {
 	flags.StringVar(&options.logFile, "log-file", "cdc_consumer.log", "log file path")
 	flags.StringVar(&options.logLevel, "log-level", "info", "log level")
 	flags.StringVar(&options.timezone, "tz", "System", "consumer time zone")
-	flags.BoolVar(&options.enableProfiling, "enable-profiling", false, "enable pprof endpoints on the HTTP server")
 	flags.StringVar(&options.addr, "addr", defaultHTTPAddr, "HTTP server listen address (disabled if empty)")
 
 	// Kafka options (consumer group, Avro schema registry, and handle-key-only / claim-check upstream lookup).

@@ -18,6 +18,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/golang/mock/gomock"
 	"github.com/pingcap/ticdc/downstreamadapter/sink/mock"
@@ -107,7 +108,6 @@ func TestWriterReplayDedupAndPartialFilter(t *testing.T) {
 		common.RowTypeUpdate, common.RowTypeUpdate,
 		common.RowTypeInsert,
 	}
-	batch.RowKeys = [][]byte{[]byte("k1"), []byte("k2-pre"), []byte("k2-post"), []byte("k3")}
 	batch.Checksum = []*integrity.Checksum{{Current: 1}, {Previous: 2, Current: 22}, {Current: 3}}
 	batch.Length = 3
 
@@ -156,7 +156,6 @@ func TestWriterReplayDedupAndPartialFilter(t *testing.T) {
 	require.NotSame(t, batch, filtered)
 	require.Equal(t, int32(2), filtered.Len())
 	require.Equal(t, []common.RowType{common.RowTypeUpdate, common.RowTypeUpdate, common.RowTypeInsert}, filtered.RowTypes)
-	require.Equal(t, [][]byte{[]byte("k2-pre"), []byte("k2-post"), []byte("k3")}, filtered.RowKeys)
 	require.Equal(t, []*integrity.Checksum{{Previous: 2, Current: 22}, {Current: 3}}, filtered.Checksum)
 
 	w.Advance(200, 0)
@@ -176,11 +175,8 @@ func TestWriterAddDMLMerge(t *testing.T) {
 	t1Second := newInsertDML(t1Info, 300, 3, 30)
 
 	var events []string
-	ins1.AddPostEnqueueFunc(func() { events = append(events, "t1-1:enq") })
 	ins1.AddPostFlushFunc(func() { events = append(events, "t1-1:flush") })
-	upd1.AddPostEnqueueFunc(func() { events = append(events, "t1-u2:enq") })
 	upd1.AddPostFlushFunc(func() { events = append(events, "t1-u2:flush") })
-	t1Second.AddPostEnqueueFunc(func() { events = append(events, "t1-3:enq") })
 	t1Second.AddPostFlushFunc(func() { events = append(events, "t1-3:flush") })
 
 	ctrl := gomock.NewController(t)
@@ -188,7 +184,6 @@ func TestWriterAddDMLMerge(t *testing.T) {
 	flushedByTable := make(map[int64]*event.DMLEvent)
 	target.EXPECT().AddDMLEvent(gomock.Any()).Do(func(dml *event.DMLEvent) {
 		flushedByTable[dml.PhysicalTableID] = dml
-		dml.PostEnqueue()
 		dml.PostFlush()
 	}).Times(2)
 	target.EXPECT().AddCheckpointTs(uint64(300)).Times(1)
@@ -213,7 +208,6 @@ func TestWriterAddDMLMerge(t *testing.T) {
 	require.Equal(t, 4, t1Merged.Rows.NumRows())
 	require.Equal(t, common.DispatcherID{Low: uint64(ins1.PhysicalTableID)}, t1Merged.DispatcherID)
 	require.Equal(t, []string{
-		"t1-1:enq", "t1-u2:enq", "t1-3:enq",
 		"t1-1:flush", "t1-u2:flush", "t1-3:flush",
 	}, events)
 
@@ -328,14 +322,7 @@ func TestWriterAsyncBarriers(t *testing.T) {
 		}).Times(1),
 	)
 
-	waiting := make(chan struct{}, 1)
 	w := NewWithSink(target)
-	w.onWait = func() {
-		select {
-		case waiting <- struct{}{}:
-		default:
-		}
-	}
 	w.AddDML(t1V1, 0)
 	w.AddDML(t2A, 0)
 	require.NoError(t, w.Flush(t.Context()))
@@ -349,9 +336,9 @@ func TestWriterAsyncBarriers(t *testing.T) {
 		flushDone <- w.Flush(t.Context())
 	}()
 	select {
-	case <-waiting:
 	case err := <-flushDone:
 		t.Fatalf("expected t1 schema change to block on prior in-flight schema, got %v", err)
+	case <-time.After(20 * time.Millisecond):
 	}
 
 	mu.Lock()
@@ -372,9 +359,9 @@ func TestWriterAsyncBarriers(t *testing.T) {
 		ddlDone <- w.WriteDDL(t.Context(), ddlEvent)
 	}()
 	select {
-	case <-waiting:
 	case err := <-ddlDone:
 		t.Fatalf("expected WriteDDL to block on in-flight DMLs, got %v", err)
+	case <-time.After(20 * time.Millisecond):
 	}
 	firstT2.PostFlush()
 	secondT1.PostFlush()

@@ -228,9 +228,7 @@ func GetBlockedTables(
 				ddl.BlockedTableNames = appendDDLTableNames(ddl.BlockedTableNames, ddl.SchemaName, s.Tables...)
 			}
 		}
-		if accessor != nil {
-			blockedTableIDs = accessor.GetBlockedTables(ddl.SchemaName, ddl.TableName)
-		}
+		fallthrough
 	default:
 		if accessor != nil {
 			blockedTableIDs = accessor.GetBlockedTables(ddl.SchemaName, ddl.TableName)

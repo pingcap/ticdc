@@ -32,7 +32,6 @@ import (
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
-	"github.com/pingcap/tidb/pkg/parser/types"
 	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/stretchr/testify/require"
@@ -1752,46 +1751,12 @@ func BenchmarkCanalJSONQueryTableInfo50Cols(b *testing.B) {
 	}
 }
 
-func benchmarkCanalJSONTableInfo() *commonType.TableInfo {
-	intFT := types.NewFieldType(mysql.TypeLong)
-	intFT.AddFlag(mysql.PriKeyFlag | mysql.NotNullFlag)
-	varFT := types.NewFieldType(mysql.TypeVarchar)
-	return commonType.WrapTableInfo("test", &model.TableInfo{
-		ID:         1,
-		Name:       ast.NewCIStr("sbtest1"),
-		PKIsHandle: true,
-		UpdateTS:   100,
-		Columns: []*model.ColumnInfo{
-			{ID: 1, Name: ast.NewCIStr("id"), Offset: 0, FieldType: *intFT, State: model.StatePublic, Version: model.CurrLatestColumnInfoVersion},
-			{ID: 2, Name: ast.NewCIStr("k"), Offset: 1, FieldType: *intFT, State: model.StatePublic, Version: model.CurrLatestColumnInfoVersion},
-			{ID: 3, Name: ast.NewCIStr("c"), Offset: 2, FieldType: *varFT, State: model.StatePublic, Version: model.CurrLatestColumnInfoVersion},
-			{ID: 4, Name: ast.NewCIStr("pad"), Offset: 3, FieldType: *varFT, State: model.StatePublic, Version: model.CurrLatestColumnInfoVersion},
-		},
-	})
-}
-
 func benchmarkCanalJSONRows(tb testing.TB, cfg *common.Config) []*common.Message {
 	tb.Helper()
 	enc, err := NewJSONRowEventEncoder(cfg, nil)
 	require.NoError(tb, err)
 
-	tInfo := benchmarkCanalJSONTableInfo()
-	msgs := make([]*common.Message, 0, 16)
-	for i := range 16 {
-		chk := chunk.NewChunkWithCapacity(tInfo.GetFieldSlice(), 1)
-		chk.AppendInt64(0, int64(i+1))
-		chk.AppendInt64(1, int64(i*10))
-		chk.AppendString(2, "68487932199-96439406143-93774651418-31628894025-83583369881")
-		chk.AppendString(3, "29073486737-43615416984-26334895781-01146693622-56160255175")
-		require.NoError(tb, enc.AppendRowChangedEvent(tb.Context(), "topic", &commonEvent.RowEvent{
-			TableInfo:      tInfo,
-			CommitTs:       uint64(1000 + i),
-			Event:          commonEvent.RowChange{Row: chk.GetRow(0), RowType: commonType.RowTypeInsert},
-			ColumnSelector: columnselector.NewDefaultColumnSelector(),
-			Callback:       func() {},
-		}))
-		msgs = append(msgs, enc.Build()...)
-	}
+	msgs := common.EncodeSBTestMessages4Test(tb, enc, true)
 	require.Len(tb, msgs, 16)
 	return msgs
 }
@@ -2004,7 +1969,7 @@ func TestCanalJSONFastDecodeMatchesSlowPath(t *testing.T) {
 					}
 				}
 				require.NoError(t, json.Unmarshal(msgs[0].Value, slowMsg))
-				slowDML := decSlow.canalJSONMessage2DMLEvent(slowMsg, false)
+				slowDML := buildCanalDMLEvent(decSlow.queryTableInfo(slowMsg, false), slowMsg)
 
 				fastRow, ok := fastDML.GetNextRow()
 				require.True(t, ok, "row %d", i)

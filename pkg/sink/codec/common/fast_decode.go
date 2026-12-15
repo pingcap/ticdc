@@ -41,6 +41,15 @@ var (
 
 var allowDuplicateNamesOpts = []jsontext.Options{jsontext.AllowDuplicateNames(true)}
 
+// MarkBit sets bit in seen and reports false if it was already present.
+func MarkBit(seen *uint16, bit uint16) bool {
+	if *seen&bit != 0 {
+		return false
+	}
+	*seen |= bit
+	return true
+}
+
 // FastJSONReader wraps a reusable jsontext.Decoder for zero-reflection streaming JSON parsing.
 type FastJSONReader struct {
 	buf bytes.Buffer

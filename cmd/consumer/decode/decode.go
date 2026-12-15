@@ -65,11 +65,9 @@ type PendingRow struct {
 // the input populates its decoded events, pending rows, and transport metadata,
 // clears Payload to nil, and closes done; the conductor reads them after Ready.
 type Future struct {
-	Payload   *source.Payload
-	Events    []event.Event
-	Partition int32
-	Offset    int64
-	AckPos    source.AckPosition
+	Payload *source.Payload
+	Events  []event.Event
+	AckPos  source.AckPosition
 	// Pending holds parked DML rows whose table schema was absent when decoded so
 	// Conductor can park and wake them on its own goroutine.
 	Pending []PendingRow
@@ -210,19 +208,10 @@ func NewGroup(ctx context.Context, opts Options) *Group {
 	return group
 }
 
-// ReleasedSchemaWatermark returns the watermark through which schema versions have
-// been retired. Callers must invoke it from the single goroutine owning Conductor.
-func (d *Group) ReleasedSchemaWatermark() uint64 {
-	if d == nil || d.schemas == nil {
-		return 0
-	}
-	return d.schemas.ReleasedWatermark()
-}
-
 // ReleaseSchemasBefore retires cached schema versions strictly covered by watermark.
 // Callers must invoke it from the single goroutine owning Conductor.
 func (d *Group) ReleaseSchemasBefore(watermark uint64) {
-	if d == nil || d.schemas == nil {
+	if d == nil {
 		return
 	}
 	if watermark > d.schemas.ReleasedWatermark() {
@@ -308,8 +297,6 @@ func (d *Group) runDecoder(ctx context.Context, dec common.EventDecoder) error {
 			if err := d.decodeInput(ctx, dec, simpleDec, skipper, &storageState, f); err != nil {
 				return err
 			}
-			f.Partition = f.Payload.Partition
-			f.Offset = f.Payload.Offset
 			f.AckPos = f.Payload.AckPos
 			f.Bytes = int64(len(f.Payload.Key) + len(f.Payload.Value))
 			if f.Payload.File != nil && f.Payload.File.MultiDispatcher {
@@ -365,7 +352,7 @@ func (d *Group) DecodePending(item PendingRow, tableInfo *commonType.TableInfo, 
 
 func (d *Group) addRow(f *Future, dml *event.DMLEvent) {
 	if d.validator != nil {
-		d.validator.CheckDML(dml, f.Payload.Partition, f.Payload.Offset)
+		d.validator.CheckDML(dml, f.Payload.AckPos.Partition, f.Payload.AckPos.Offset)
 	}
 
 	f.Events = append(f.Events, dml)

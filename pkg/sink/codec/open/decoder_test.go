@@ -559,34 +559,7 @@ func BenchmarkOpenDecoderDML(b *testing.B) {
 	enc, err := NewBatchEncoder(cfg, nil)
 	require.NoError(b, err)
 
-	intFT := types.NewFieldType(mysql.TypeLong)
-	intFT.AddFlag(mysql.PriKeyFlag | mysql.NotNullFlag)
-	varFT := types.NewFieldType(mysql.TypeVarchar)
-	tInfo := commonType.WrapTableInfo("test", &timodel.TableInfo{
-		ID:         1,
-		Name:       ast.NewCIStr("sbtest1"),
-		PKIsHandle: true,
-		UpdateTS:   100,
-		Columns: []*timodel.ColumnInfo{
-			{ID: 1, Name: ast.NewCIStr("id"), Offset: 0, FieldType: *intFT, State: timodel.StatePublic, Version: timodel.CurrLatestColumnInfoVersion},
-			{ID: 2, Name: ast.NewCIStr("k"), Offset: 1, FieldType: *intFT, State: timodel.StatePublic, Version: timodel.CurrLatestColumnInfoVersion},
-			{ID: 3, Name: ast.NewCIStr("c"), Offset: 2, FieldType: *varFT, State: timodel.StatePublic, Version: timodel.CurrLatestColumnInfoVersion},
-			{ID: 4, Name: ast.NewCIStr("pad"), Offset: 3, FieldType: *varFT, State: timodel.StatePublic, Version: timodel.CurrLatestColumnInfoVersion},
-		},
-	})
-	for i := range 16 {
-		chk := chunk.NewChunkWithCapacity(tInfo.GetFieldSlice(), 1)
-		chk.AppendInt64(0, int64(i+1))
-		chk.AppendInt64(1, int64(i*10))
-		chk.AppendString(2, "68487932199-96439406143-93774651418-31628894025-83583369881")
-		chk.AppendString(3, "29073486737-43615416984-26334895781-01146693622-56160255175")
-		require.NoError(b, enc.AppendRowChangedEvent(b.Context(), "topic", &commonEvent.RowEvent{
-			TableInfo: tInfo, CommitTs: uint64(1000 + i),
-			Event:          commonEvent.RowChange{Row: chk.GetRow(0), RowType: commonType.RowTypeInsert},
-			ColumnSelector: columnselector.NewDefaultColumnSelector(), Callback: func() {},
-		}))
-	}
-	msgs := enc.Build()
+	msgs := common.EncodeSBTestMessages4Test(b, enc, false)
 	require.Len(b, msgs, 1)
 
 	dec := &decoder{config: cfg, cache: common.NewTableInfoProvider()}

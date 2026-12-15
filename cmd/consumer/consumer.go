@@ -39,12 +39,11 @@ import (
 const memoryLimitRatio = 0.8
 
 type consumer struct {
-	reader          source.Reader
-	decoder         *decode.Group
-	conductor       *conductor.Conductor
-	writer          *writer.Writer
-	httpAddr        string
-	enableProfiling bool
+	reader    source.Reader
+	decoder   *decode.Group
+	conductor *conductor.Conductor
+	writer    *writer.Writer
+	httpAddr  string
 }
 
 func newConsumer(ctx context.Context, options *options) *consumer {
@@ -101,7 +100,6 @@ func newConsumer(ctx context.Context, options *options) *consumer {
 	cond := conductor.New(reader, decoder, pauseBytes, fastFlush)
 	log.Info("consumer fast flush configured",
 		zap.Bool("fastFlush", fastFlush.AllowDDL()),
-		zap.Bool("perTableFastFlush", fastFlush != nil && fastFlush.AllowDDL()),
 		zap.String("sourceType", string(sourceType)),
 		zap.Int32("partitions", reader.Partitions()),
 		zap.String("protocol", codecConfig.Protocol.String()),
@@ -112,12 +110,11 @@ func newConsumer(ctx context.Context, options *options) *consumer {
 	decoder.SetDurableCheckpoint(w.Checkpoint)
 
 	c := &consumer{
-		reader:          reader,
-		decoder:         decoder,
-		conductor:       cond,
-		writer:          w,
-		httpAddr:        strings.TrimSpace(options.addr),
-		enableProfiling: options.enableProfiling,
+		reader:    reader,
+		decoder:   decoder,
+		conductor: cond,
+		writer:    w,
+		httpAddr:  strings.TrimSpace(options.addr),
 	}
 	return c
 }
@@ -129,7 +126,7 @@ func (c *consumer) start(ctx context.Context) error {
 	var serveHTTP func() error
 	if c.httpAddr != "" {
 		var err error
-		_, serveHTTP, err = startHTTPServer(ctx, c.httpAddr, c.enableProfiling, c.conductor.Checkpoint)
+		_, serveHTTP, err = startHTTPServer(ctx, c.httpAddr, c.conductor.Checkpoint)
 		if err != nil {
 			return err
 		}

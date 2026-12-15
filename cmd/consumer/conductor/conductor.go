@@ -65,12 +65,11 @@ type tableSourceKey struct {
 }
 
 type tableSourceEntry struct {
-	name             event.SchemaTableName
-	lastWMGen        uint64
-	lastWaitingMinTs uint64
-	lastDDLGen       uint64
-	lastPending      uint64
-	published        bool
+	name        event.SchemaTableName
+	lastWM      uint64
+	lastDDLGen  uint64
+	lastPending uint64
+	published   bool
 }
 
 // Conductor coordinates write ordering, DDL barriers, memory pacing, and
@@ -168,11 +167,11 @@ func (c *Conductor) gateTable(tableID int64) {
 	log.Warn("consumer table fast flush disabled at runtime", zap.Int64("tableID", tableID))
 }
 
-func (c *Conductor) canFastFlushTable(tableID int64, info *common.TableInfo, partition int32) bool {
+func (c *Conductor) canFastFlushTable(tableID int64, info *common.TableInfo) bool {
 	if _, gated := c.gatedTables[tableID]; gated {
 		return false
 	}
-	return c.fastFlush.AllowTable(info, partition)
+	return c.fastFlush.AllowTable(info)
 }
 
 func (c *Conductor) queueHeap(q *tableQueue) *tableHeap {
@@ -197,9 +196,8 @@ func (c *Conductor) Start(ctx context.Context, tasks <-chan *decode.Future, w *w
 }
 
 type acceptedPosition struct {
-	marker    uint64
-	partition int32
-	ackPos    source.AckPosition
+	marker uint64
+	ackPos source.AckPosition
 }
 
 // Checkpoint returns the latest durable checkpoint safe for external progress checks.
@@ -232,9 +230,8 @@ func (c *Conductor) run(ctx context.Context, tasks <-chan *decode.Future, w *wri
 		inBytes += f.Bytes
 		c.skippedRows += f.SkippedRows
 		accepted = append(accepted, acceptedPosition{
-			marker:    c.accept(f),
-			partition: f.Partition,
-			ackPos:    f.AckPos,
+			marker: c.accept(f),
+			ackPos: f.AckPos,
 		})
 		return nil
 	}
@@ -275,7 +272,7 @@ func (c *Conductor) run(ctx context.Context, tasks <-chan *decode.Future, w *wri
 
 			c.publishCheckpoint(w)
 			for _, pos := range accepted {
-				c.confirm.record(pos.marker, pos.partition, pos.ackPos)
+				c.confirm.record(pos.marker, pos.ackPos.Partition, pos.ackPos)
 			}
 			clear(accepted)
 			accepted = accepted[:0]
@@ -362,9 +359,9 @@ func (c *Conductor) accept(future *decode.Future) uint64 {
 	}
 	var marker uint64
 	for _, e := range future.Events {
-		marker = max(marker, c.acceptEvent(e, future.Partition))
+		marker = max(marker, c.acceptEvent(e, future.AckPos.Partition))
 	}
-	marker = max(marker, c.acceptPending(future.Pending, future.Partition, future.Offset))
+	marker = max(marker, c.acceptPending(future.Pending, future.AckPos.Partition, future.AckPos.Offset))
 	c.decoder.ReleaseSchemasBefore(c.effectiveWatermark())
 	return marker
 }
@@ -482,7 +479,7 @@ func (c *Conductor) rowBlockedByDDL(tableID int64, entry queuedDML) bool {
 }
 
 func (c *Conductor) recordTableSource(dml *event.DMLEvent, partition int32) {
-	if len(c.pacer.watermarks) == 0 || !c.canFastFlushTable(dml.PhysicalTableID, dml.TableInfo, partition) {
+	if len(c.pacer.watermarks) == 0 || !c.canFastFlushTable(dml.PhysicalTableID, dml.TableInfo) {
 		return
 	}
 	name := event.SchemaTableName{
@@ -517,7 +514,7 @@ func (c *Conductor) rowBlocked(tableID int64, entry queuedDML) bool {
 		return true
 	}
 	info := entry.event.TableInfo
-	return c.canFastFlushTable(tableID, info, entry.partition) && c.waiting.hasTable(info)
+	return c.canFastFlushTable(tableID, info) && c.waiting.hasTable(info)
 }
 
 func (c *Conductor) parkQueue(q *tableQueue) {
@@ -537,7 +534,7 @@ func (c *Conductor) syncTable(q *tableQueue) {
 		return
 	}
 	delete(c.parkedDML, q.tableID)
-	q.gated = !c.canFastFlushTable(q.tableID, q.entries[0].event.TableInfo, q.entries[0].partition)
+	q.gated = !c.canFastFlushTable(q.tableID, q.entries[0].event.TableInfo)
 	heap.Push(c.queueHeap(q), q)
 }
 
@@ -687,15 +684,6 @@ func (c *Conductor) popDDLAt(index int) ddlBarrier {
 	c.ddlGen++
 
 	if len(c.parkedDML) == 0 {
-		return head
-	}
-
-	if head.scope == ddlScopeTables && len(head.tables) == 0 {
-		for _, id := range head.tableIDs {
-			if q := c.parkedDML[id]; q != nil {
-				c.syncTable(q)
-			}
-		}
 		return head
 	}
 
@@ -858,23 +846,21 @@ func (c *Conductor) advanceWriter(w *writer.Writer) {
 }
 
 func (c *Conductor) advanceTableWriter(w *writer.Writer, key tableSourceKey, entry *tableSourceEntry, waitingMinTs, globalDDLTs uint64) {
-	wmGen := c.pacer.wmGen[key.partition]
+	tableWM := c.pacer.watermarks[key.partition]
+	if waitingMinTs != 0 {
+		tableWM = min(tableWM, waitingMinTs-1)
+	}
 	var dmlPending uint64
 	if q := c.pendingDML[key.tableID]; q != nil {
 		dmlPending = q.entries[0].commitTs
 	}
 	if entry.published &&
-		wmGen == entry.lastWMGen &&
-		waitingMinTs == entry.lastWaitingMinTs &&
+		tableWM == entry.lastWM &&
 		c.ddlGen == entry.lastDDLGen &&
 		dmlPending == entry.lastPending {
 		return
 	}
 
-	tableWM := c.pacer.watermarks[key.partition]
-	if waitingMinTs != 0 {
-		tableWM = min(tableWM, waitingMinTs-1)
-	}
 	tablePending := dmlPending
 	if globalDDLTs != 0 {
 		tablePending = earliest(tablePending, globalDDLTs)
@@ -884,8 +870,7 @@ func (c *Conductor) advanceTableWriter(w *writer.Writer, key tableSourceKey, ent
 		}
 	}
 	w.AdvanceTable(key.tableID, key.partition, tableWM, tablePending)
-	entry.lastWMGen = wmGen
-	entry.lastWaitingMinTs = waitingMinTs
+	entry.lastWM = tableWM
 	entry.lastDDLGen = c.ddlGen
 	entry.lastPending = dmlPending
 	entry.published = true

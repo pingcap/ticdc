@@ -69,14 +69,14 @@ func TestDecodeGroupPreservesOrder(t *testing.T) {
 			`{"id":0,"database":"test","table":"t1","pkNames":["id"],"isDdl":false,"type":"INSERT","es":1,"ts":1,"sql":"","sqlType":{"id":4},"mysqlType":{"id":"int"},"data":[{"id":"1"}],"old":null,"_tidb":{"commitTs":%d}}`,
 			100+i,
 		)
-		payloads = append(payloads, &source.Payload{Partition: part, Value: val})
+		payloads = append(payloads, &source.Payload{AckPos: source.AckPosition{Partition: part}, Value: val})
 	}
 	require.NoError(t, group.Add(t.Context(), payloads))
 
 	for i, part := range partitions {
 		f := <-group.Output()
 		require.NoError(t, f.Ready(t.Context()))
-		require.Equal(t, part, f.Partition)
+		require.Equal(t, part, f.AckPos.Partition)
 		require.Len(t, f.Events, 1)
 		dml := f.Events[0].(*event.DMLEvent)
 		dml.PostFlush()
@@ -149,9 +149,9 @@ func TestDecodeGroupOpenSkipAndDDLSchemaChange(t *testing.T) {
 	group.SetDurableCheckpoint(func() uint64 { return 120 })
 
 	require.NoError(t, group.Add(t.Context(), []*source.Payload{
-		{Partition: 0, Offset: 1, Key: batch1[0].Key, Value: batch1[0].Value},
-		{Partition: 0, Offset: 2, Key: ddlMsg.Key, Value: ddlMsg.Value},
-		{Partition: 0, Offset: 3, Key: batch2[0].Key, Value: batch2[0].Value},
+		{AckPos: source.AckPosition{Partition: 0, Offset: 1}, Key: batch1[0].Key, Value: batch1[0].Value},
+		{AckPos: source.AckPosition{Partition: 0, Offset: 2}, Key: ddlMsg.Key, Value: ddlMsg.Value},
+		{AckPos: source.AckPosition{Partition: 0, Offset: 3}, Key: batch2[0].Key, Value: batch2[0].Value},
 	}))
 
 	f1 := <-group.Output()
