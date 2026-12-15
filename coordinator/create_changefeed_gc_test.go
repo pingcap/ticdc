@@ -139,7 +139,7 @@ func TestCreateChangefeedDoesNotUpdateGCSafepoint(t *testing.T) {
 			if state == config.StateStopped {
 				cf := changefeedDB.GetByID(cfID)
 				expectResumeChangefeed(t, backend, cfID, cf, info.StartTs)
-				require.NoError(t, co.ResumeChangefeed(context.Background(), cfID, 0, false, ""))
+				require.NoError(t, co.ResumeChangefeed(context.Background(), cfID, info.StartTs, false, "test-resume"))
 				require.Equal(t, config.StateNormal, cf.GetInfo().State)
 				require.Equal(t, info.StartTs, cf.GetStatus().CheckpointTs)
 				require.Equal(t, 0, changefeedDB.GetStoppedSize())
@@ -155,11 +155,9 @@ func TestResumeChangefeedQueuesGCCleanup(t *testing.T) {
 		name                  string
 		resumeCheckpointTs    uint64
 		overwriteCheckpointTs bool
-		pendingCleanup        int
 	}{
-		{name: "ordinary resume", resumeCheckpointTs: checkpointTs, pendingCleanup: 1},
-		{name: "overwrite resume", resumeCheckpointTs: checkpointTs + 10, overwriteCheckpointTs: true, pendingCleanup: 1},
-		{name: "no temporary protection"},
+		{name: "ordinary resume", resumeCheckpointTs: checkpointTs},
+		{name: "overwrite resume", resumeCheckpointTs: checkpointTs + 10, overwriteCheckpointTs: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			ctrl := gomock.NewController(t)
@@ -176,14 +174,9 @@ func TestResumeChangefeedQueuesGCCleanup(t *testing.T) {
 			}
 			cf := changefeed.NewChangefeed(id, info, checkpointTs, false)
 			db.AddStoppedChangefeed(cf)
-			expectResumeChangefeed(t, backend, id, cf, max(checkpointTs, test.resumeCheckpointTs))
-
-			var serviceID string
-			if test.resumeCheckpointTs != 0 {
-				serviceID = "test-gc-service-resuming-default_resume-attempt"
-			}
-			require.NoError(t, co.ResumeChangefeed(context.Background(), id, test.resumeCheckpointTs, test.overwriteCheckpointTs, serviceID))
-			require.Equal(t, test.pendingCleanup, co.gcCleaner.PendingLen())
+			expectResumeChangefeed(t, backend, id, cf, test.resumeCheckpointTs)
+			require.NoError(t, co.ResumeChangefeed(context.Background(), id, test.resumeCheckpointTs, test.overwriteCheckpointTs, "test-resume"))
+			require.Equal(t, 1, co.gcCleaner.PendingLen())
 		})
 	}
 }
@@ -958,7 +951,7 @@ func TestPausedCreationFirstBootstrap(t *testing.T) {
 			}
 			db.AddStoppedChangefeed(cf)
 			expectResumeChangefeed(t, backend, id, cf, 100)
-			require.NoError(t, co.ResumeChangefeed(context.Background(), id, 0, false, ""))
+			require.NoError(t, co.ResumeChangefeed(context.Background(), id, 100, false, "test-resume"))
 			request := func() *heartbeatpb.AddMaintainerRequest {
 				return cf.NewAddMaintainerMessage("owner").Message[0].(*heartbeatpb.AddMaintainerRequest)
 			}

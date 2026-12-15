@@ -467,9 +467,7 @@ func (c *coordinator) CreateChangefeed(ctx context.Context, info *config.ChangeF
 		return err
 	}
 
-	if gcServiceID != "" {
-		c.trackTemporaryGCProtection(info.ChangefeedID, info.KeyspaceID, gcServiceID)
-	}
+	c.trackTemporaryGCProtection(info.ChangefeedID, info.KeyspaceID, gcServiceID)
 	return nil
 }
 
@@ -535,7 +533,7 @@ func (c *coordinator) ResumeChangefeed(ctx context.Context, id common.ChangeFeed
 	if err := c.controller.ResumeChangefeed(ctx, id, newCheckpointTs, overwriteCheckpointTs, gcServiceID); err != nil {
 		return err
 	}
-	if gcServiceID != "" && cf != nil {
+	if cf != nil {
 		c.trackTemporaryGCProtection(id, cf.GetKeyspaceID(), gcServiceID)
 	}
 	return nil
