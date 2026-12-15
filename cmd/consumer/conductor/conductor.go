@@ -156,7 +156,6 @@ func (c *Conductor) gateTable(tableID int64) {
 	maps.DeleteFunc(c.tableSources, func(key tableSourceKey, _ *tableSourceEntry) bool {
 		return key.tableID == tableID
 	})
-	c.fastFlush.evictTable(tableID)
 	if q := c.pendingDML[tableID]; q != nil && !q.gated {
 		q.gated = true
 		if q.heapIndex >= 0 {
@@ -167,11 +166,11 @@ func (c *Conductor) gateTable(tableID int64) {
 	log.Warn("consumer table fast flush disabled at runtime", zap.Int64("tableID", tableID))
 }
 
-func (c *Conductor) canFastFlushTable(tableID int64, info *common.TableInfo) bool {
+func (c *Conductor) canFastFlushTable(tableID int64, info *common.TableInfo, partition int32) bool {
 	if _, gated := c.gatedTables[tableID]; gated {
 		return false
 	}
-	return c.fastFlush.AllowTable(info)
+	return c.fastFlush.AllowTable(info, partition)
 }
 
 func (c *Conductor) queueHeap(q *tableQueue) *tableHeap {
@@ -479,7 +478,7 @@ func (c *Conductor) rowBlockedByDDL(tableID int64, entry queuedDML) bool {
 }
 
 func (c *Conductor) recordTableSource(dml *event.DMLEvent, partition int32) {
-	if len(c.pacer.watermarks) == 0 || !c.canFastFlushTable(dml.PhysicalTableID, dml.TableInfo) {
+	if len(c.pacer.watermarks) == 0 || !c.canFastFlushTable(dml.PhysicalTableID, dml.TableInfo, partition) {
 		return
 	}
 	name := event.SchemaTableName{
@@ -499,14 +498,12 @@ func (c *Conductor) deleteTableSources(barrier ddlBarrier) {
 	maps.DeleteFunc(c.tableSources, func(key tableSourceKey, entry *tableSourceEntry) bool {
 		return barrier.matchesTable(key.tableID, entry.name)
 	})
-	c.fastFlush.evictTables(barrier)
 }
 
 func (c *Conductor) deleteSchemaTableSources(schema string) {
 	maps.DeleteFunc(c.tableSources, func(_ tableSourceKey, entry *tableSourceEntry) bool {
 		return strings.EqualFold(entry.name.SchemaName, schema)
 	})
-	c.fastFlush.evictSchema(schema)
 }
 
 func (c *Conductor) rowBlocked(tableID int64, entry queuedDML) bool {
@@ -514,7 +511,7 @@ func (c *Conductor) rowBlocked(tableID int64, entry queuedDML) bool {
 		return true
 	}
 	info := entry.event.TableInfo
-	return c.canFastFlushTable(tableID, info) && c.waiting.hasTable(info)
+	return c.canFastFlushTable(tableID, info, entry.partition) && c.waiting.hasTable(info)
 }
 
 func (c *Conductor) parkQueue(q *tableQueue) {
@@ -534,7 +531,7 @@ func (c *Conductor) syncTable(q *tableQueue) {
 		return
 	}
 	delete(c.parkedDML, q.tableID)
-	q.gated = !c.canFastFlushTable(q.tableID, q.entries[0].event.TableInfo)
+	q.gated = !c.canFastFlushTable(q.tableID, q.entries[0].event.TableInfo, q.entries[0].partition)
 	heap.Push(c.queueHeap(q), q)
 }
 
@@ -748,7 +745,6 @@ func (c *Conductor) flush(ctx context.Context, w *writer.Writer) error {
 			switch model.ActionType(readyDDL.Type) {
 			case model.ActionRenameTable, model.ActionRenameTables, model.ActionExchangeTablePartition:
 				clear(c.tableSources)
-				c.fastFlush.evictAll()
 			}
 			c.advanceWriter(w)
 			if err := w.WriteDDL(ctx, readyDDL); err != nil {

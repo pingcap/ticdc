@@ -15,19 +15,20 @@
 package conductor
 
 import (
-	"maps"
 	"strings"
+	"weak"
 
 	"github.com/pingcap/ticdc/cmd/consumer/source"
 	"github.com/pingcap/ticdc/downstreamadapter/sink/eventrouter"
 	"github.com/pingcap/ticdc/downstreamadapter/sink/eventrouter/partition"
 	"github.com/pingcap/ticdc/pkg/common"
-	"github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/config"
 )
 
+const maxFastFlushCacheEntries = 4096
+
 type cachedFastFlush struct {
-	info    *common.TableInfo
+	info    weak.Pointer[common.TableInfo]
 	allowed bool
 }
 
@@ -36,6 +37,7 @@ type cachedFastFlush struct {
 // All methods are single-goroutine owned by Conductor.
 type FastFlushPolicy struct {
 	allowDDL             bool
+	partitionZero        bool
 	outputRawChangeEvent bool
 	router               *eventrouter.EventRouter
 	cache                map[int64]cachedFastFlush
@@ -44,7 +46,8 @@ type FastFlushPolicy struct {
 // NewFastFlushPolicy constructs the runtime fast-flush policy from source topology
 // and routing rules. A nil policy allows fast flush unconditionally unless a table
 // is dynamically gated at runtime. When DDLs are dispatched only to partition zero,
-// fast flush is disabled because a table's rows may arrive from other partitions.
+// independent CREATE DDLs and non-splitting tables landing on partition zero remain
+// fast-flush eligible.
 func NewFastFlushPolicy(
 	sourceType source.Kind,
 	reader source.Reader,
@@ -63,11 +66,16 @@ func NewFastFlushPolicy(
 		return &FastFlushPolicy{allowDDL: false}
 	}
 
-	if config.ResolveDDLDispatchRule(protocol, replicaConfig.Sink.DDLDispatchRule) == config.DDLDispatchRulePartitionZero {
-		return &FastFlushPolicy{allowDDL: false}
-	}
-	if !hasSplittingKafkaDispatchRule(replicaConfig) {
+	partitionZero := config.ResolveDDLDispatchRule(protocol, replicaConfig.Sink.DDLDispatchRule) == config.DDLDispatchRulePartitionZero
+	hasSplit := hasSplittingKafkaDispatchRule(replicaConfig)
+	if !partitionZero && !hasSplit {
 		return nil
+	}
+	if !hasSplit {
+		return &FastFlushPolicy{
+			allowDDL:      true,
+			partitionZero: true,
+		}
 	}
 
 	router := reader.(interface {
@@ -75,6 +83,7 @@ func NewFastFlushPolicy(
 	}).EventRouter()
 	return &FastFlushPolicy{
 		allowDDL:             true,
+		partitionZero:        partitionZero,
 		outputRawChangeEvent: replicaConfig.Sink.KafkaConfig.GetOutputRawChangeEvent(),
 		router:               router,
 		cache:                make(map[int64]cachedFastFlush),
@@ -86,18 +95,22 @@ func (p *FastFlushPolicy) AllowDDL() bool {
 	return p == nil || p.allowDDL
 }
 
-// AllowTable reports whether DML rows for info may flush ahead of effectiveWatermark.
-func (p *FastFlushPolicy) AllowTable(info *common.TableInfo) bool {
+// AllowTable reports whether DML rows for info arriving on partitionID may flush
+// ahead of effectiveWatermark.
+func (p *FastFlushPolicy) AllowTable(info *common.TableInfo, partitionID int32) bool {
 	if p == nil {
 		return true
 	}
-	if !p.allowDDL {
+	if !p.allowDDL || (p.partitionZero && partitionID != 0) {
 		return false
+	}
+	if p.router == nil {
+		return true
 	}
 
 	tableID := info.TableName.TableID
 	if tableID != 0 {
-		if entry, ok := p.cache[tableID]; ok && entry.info == info {
+		if entry, ok := p.cache[tableID]; ok && entry.info.Value() == info {
 			return entry.allowed
 		}
 	}
@@ -107,53 +120,21 @@ func (p *FastFlushPolicy) AllowTable(info *common.TableInfo) bool {
 	case *partition.TablePartitionGenerator:
 		allowed = true
 	case *partition.IndexValuePartitionGenerator:
-		allowed = !p.outputRawChangeEvent && g.IndexName == "" && !hasSecondaryUniqueKey(info)
+		allowed = !p.partitionZero && !p.outputRawChangeEvent && g.IndexName == "" && !hasSecondaryUniqueKey(info)
 	default:
 		allowed = false
 	}
 
 	if tableID != 0 {
+		if len(p.cache) >= maxFastFlushCacheEntries {
+			clear(p.cache)
+		}
 		p.cache[tableID] = cachedFastFlush{
-			info:    info,
+			info:    weak.Make(info),
 			allowed: allowed,
 		}
 	}
 	return allowed
-}
-
-func (p *FastFlushPolicy) evictTable(tableID int64) {
-	if p == nil || tableID == 0 {
-		return
-	}
-	delete(p.cache, tableID)
-}
-
-func (p *FastFlushPolicy) evictTables(barrier ddlBarrier) {
-	if p == nil {
-		return
-	}
-	maps.DeleteFunc(p.cache, func(tableID int64, entry cachedFastFlush) bool {
-		return barrier.matchesTable(tableID, event.SchemaTableName{
-			SchemaName: entry.info.GetSchemaName(),
-			TableName:  entry.info.GetTableName(),
-		})
-	})
-}
-
-func (p *FastFlushPolicy) evictSchema(schema string) {
-	if p == nil {
-		return
-	}
-	maps.DeleteFunc(p.cache, func(_ int64, entry cachedFastFlush) bool {
-		return strings.EqualFold(entry.info.GetSchemaName(), schema)
-	})
-}
-
-func (p *FastFlushPolicy) evictAll() {
-	if p == nil {
-		return
-	}
-	clear(p.cache)
 }
 
 func hasSplittingKafkaDispatchRule(replicaConfig *config.ReplicaConfig) bool {
