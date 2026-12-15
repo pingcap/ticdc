@@ -155,12 +155,16 @@ func TestTxnOrderScanReportsInvalidTable(t *testing.T) {
 		rename bool
 		split  bool
 		want   string
+		target uint64
 	}{
 		{name: "partitioned DML", start: partitioned, rule: "test.partitioned", want: "does not support partitioned table test.partitioned"},
 		{name: "rename split span", start: original, rule: "test.ordered", rename: true, split: true, want: "does not support split spans for table test.ordered"},
 		{name: "ordered DML on split span", start: renamed, rule: "test.ordered", split: true, want: "does not support split spans for table test.ordered"},
 		{name: "rename complete span", start: original, rule: "test.ordered", rename: true},
 		{name: "rename unmatched split span", start: original, rule: "test.unrelated", rename: true, split: true},
+		{name: "invalid rename before target", start: original, rule: "test.ordered", rename: true, split: true, target: renamed.FinishedTs + 10, want: "does not support split spans"},
+		{name: "invalid rename at target", start: original, rule: "test.ordered", rename: true, split: true, target: renamed.FinishedTs, want: "does not support split spans"},
+		{name: "invalid rename beyond target", start: original, rule: "test.ordered", rename: true, split: true, target: renamed.FinishedTs - 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			broker, store, schema, _ := newEventBrokerForTest()
@@ -168,6 +172,7 @@ func TestTxnOrderScanReportsInvalidTable(t *testing.T) {
 
 			info := newMockDispatcherInfoForTest(t)
 			info.epoch = 1
+			info.targetTs = tc.target
 			info.filterConfig.TxnOrderTables = []string{tc.rule}
 			info.startTs = tc.start.FinishedTs
 			tableID := tc.start.TableInfo.TableName.TableID
@@ -191,6 +196,11 @@ func TestTxnOrderScanReportsInvalidTable(t *testing.T) {
 					StartTs: info.startTs + 1, CRTs: endTs, Key: span.StartKey,
 				}))
 			}
+			if tc.want != "" {
+				// A scan failure is stamped with the range bound, not the
+				// failing DDL/DML timestamp.
+				endTs += 20
+			}
 			schema.resolvedTs, schema.maxDDLCommitTs = endTs, endTs
 			stat.receivedResolvedTs.Store(endTs)
 			stat.eventStoreCommitTs.Store(endTs)
@@ -203,6 +213,13 @@ func TestTxnOrderScanReportsInvalidTable(t *testing.T) {
 			stat.scanState = dispatcherScanQueued
 			broker.doScan(t.Context(), stat)
 			messages := broker.getMessageCh(stat.messageWorkerIndex, false)
+			if tc.target != 0 && tc.target < renamed.FinishedTs {
+				require.Len(t, messages, 1)
+				resolved := (<-messages).resolvedTsEvent
+				require.Equal(t, tc.target, resolved.ResolvedTs)
+				require.Equal(t, tc.target, stat.sentResolvedTs.Load())
+				return
+			}
 			if tc.want == "" {
 				require.NotEmpty(t, messages)
 				ddl := (<-messages).e.(*event.DDLEvent)
@@ -218,6 +235,11 @@ func TestTxnOrderScanReportsInvalidTable(t *testing.T) {
 			require.NoError(t, decoded.Unmarshal(data))
 			require.ErrorContains(t, decoded.GetError(), tc.want)
 			require.True(t, errors.ShouldFailChangefeed(decoded.GetError()))
+			expectedEnd := endTs
+			if tc.target != 0 {
+				expectedEnd = min(expectedEnd, tc.target)
+			}
+			require.Equal(t, expectedEnd, decoded.FinishedTs)
 			require.Equal(t, info.startTs, stat.sentResolvedTs.Load())
 			require.Equal(t, broker.scanLimitInBytes, quota.Load())
 		})

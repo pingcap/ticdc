@@ -124,6 +124,7 @@ func createTestManager(t *testing.T) *DispatcherManager {
 	defaultAtomicity := config.DefaultAtomicityLevel()
 	manager.sharedInfo = dispatcher.NewSharedInfo(
 		manager.changefeedID,
+		manager.config.TargetTS,
 		false,
 		manager.config.BDRMode,
 		false, // outputRawChangeEvent
@@ -269,7 +270,7 @@ func (s *bootstrapSchemaStoreForTest) FetchTableTriggerDDLEvents(
 	dispatcherID common.DispatcherID,
 	tableFilter filter.Filter,
 	txnOrderMatcher *ordering.TxnOrderMatcher,
-	start uint64,
+	start, end uint64,
 	limit int,
 ) ([]event.DDLEvent, uint64, error) {
 	return nil, 0, nil

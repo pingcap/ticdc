@@ -150,6 +150,7 @@ func newTestSharedInfo(
 ) *SharedInfo {
 	return NewSharedInfo(
 		common.NewChangefeedID(common.DefaultKeyspaceName),
+		0,
 		false,
 		false,
 		false,
@@ -242,6 +243,50 @@ func TestTxnOrderDDLErrorReachesDispatcher(t *testing.T) {
 		require.True(t, errors.ShouldFailChangefeed(err))
 	default:
 		t.Fatal("expected the validation failure in the dispatcher error channel")
+	}
+}
+
+func TestDispatcherActivationAtStartTs(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		startTs         uint64
+		targetTs        uint64
+		activateAtStart bool
+	}{
+		{name: "at target", startTs: 100, targetTs: 100, activateAtStart: true},
+		{name: "before target", startTs: 100, targetTs: 200},
+		{name: "unbounded", startTs: 0, targetTs: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			span := common.TableIDToComparableSpan(getTestingKeyspaceID(), 1)
+			d := newDispatcherForTest(newDispatcherTestSink(t, common.MysqlSinkType).Sink(), &span)
+			d.SetStartTs(tc.startTs)
+			d.sharedInfo.targetTs = tc.targetTs
+			statuses := d.sharedInfo.GetStatusesChan()
+			from := node.NewID()
+			sendResolved := func(ts uint64) {
+				event := commonEvent.NewResolvedEvent(ts, d.GetId(), 1)
+				d.HandleEvents([]DispatcherEvent{NewDispatcherEvent(&from, event)}, func() {})
+			}
+
+			sendResolved(tc.startTs)
+			if !tc.activateAtStart {
+				require.Equal(t, heartbeatpb.ComponentState_Initializing, d.GetComponentStatus())
+				require.Empty(t, statuses)
+				sendResolved(tc.startTs + 1)
+			}
+			require.Equal(t, heartbeatpb.ComponentState_Working, d.GetComponentStatus())
+			defer d.Remove()
+			require.Len(t, statuses, 1)
+			status := <-statuses
+			require.Equal(t, heartbeatpb.ComponentState_Working, status.ComponentStatus)
+			if tc.activateAtStart {
+				require.Equal(t, tc.targetTs, status.CheckpointTs)
+				// Repeated terminal watermarks must not report Working again.
+				sendResolved(tc.startTs)
+				require.Empty(t, statuses)
+			}
+		})
 	}
 }
 

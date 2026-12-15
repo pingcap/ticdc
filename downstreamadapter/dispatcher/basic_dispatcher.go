@@ -40,6 +40,7 @@ type DispatcherService interface {
 	GetId() common.DispatcherID
 	GetMode() int64
 	GetStartTs() uint64
+	GetTargetTs() uint64
 	GetBDRMode() bool
 	GetChangefeedID() common.ChangeFeedID
 	IsLowLatencyMode() bool
@@ -351,10 +352,12 @@ func (d *BasicDispatcher) PassBlockEventToSink(event commonEvent.BlockEvent) {
 func (d *BasicDispatcher) isFirstEvent(event commonEvent.Event) bool {
 	if d.componentStatus.Get() == heartbeatpb.ComponentState_Initializing {
 		switch event.GetType() {
-		case commonEvent.TypeResolvedEvent, commonEvent.TypeDMLEvent, commonEvent.TypeDDLEvent:
-			if event.GetCommitTs() > d.startTs {
-				return true
-			}
+		case commonEvent.TypeResolvedEvent:
+			// A dispatcher recovered at the target will never receive a later watermark.
+			ts := event.GetCommitTs()
+			return ts > d.startTs || (ts != 0 && ts == d.startTs && ts == d.GetTargetTs())
+		case commonEvent.TypeDMLEvent, commonEvent.TypeDDLEvent:
+			return event.GetCommitTs() > d.startTs
 		// the first syncpoint event can be same as startTs
 		case commonEvent.TypeSyncPointEvent:
 			if event.GetCommitTs() >= d.startTs {
