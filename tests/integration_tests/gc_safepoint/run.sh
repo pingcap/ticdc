@@ -10,6 +10,7 @@
 # 6. Safepoint is cleared when all changefeeds are removed
 # 7. Resume installs temporary GC protection and releases it after the coordinator takes over
 # 8. Next-Gen clears the coordinator barrier when the last changefeed finishes
+# 9. Next-Gen clears one keyspace's barrier while another keyspace still replicates
 # The test supports multiple sink types (kafka, storage, pulsar, mysql) and includes data sync verification.
 
 set -eu
@@ -205,9 +206,13 @@ function run_next_gen() {
 	local pd_addr="http://$UP_PD_HOST_1:$UP_PD_PORT_1" server="http://$CDC_HOST:$CDC_PORT"
 	local pd_cluster_id keyspace_id keyspace_prefix safepoint_key keeper_key legacy first second start_ts target_ts
 	local old_create_key new_create_key
+	local peer_keyspace=gc-safepoint-peer peer_keyspace_id peer_keyspace_prefix peer_safepoint_key peer_feed
 	pd_cluster_id=$(curl -fsS "$pd_addr/pd/api/v1/cluster" | grep -oE '"id"[[:space:]]*:[[:space:]]*[0-9]+' | grep -oE '[0-9]+$')
 	keyspace_id=$(curl -fsS "$pd_addr/pd/api/v2/keyspaces/$KEYSPACE_NAME" | jq -er '.id')
 	printf -v keyspace_prefix '/pd/%s/keyspaces/service_safe_point/%08d/' "$pd_cluster_id" "$keyspace_id"
+	peer_keyspace_id=$(jq -nc --arg name "$peer_keyspace" '{name:$name, config:{gc_management_type:"keyspace_level"}}' |
+		curl -fsS -H 'Content-Type: application/json' --data @- "$pd_addr/pd/api/v2/keyspaces" | jq -er '.id')
+	printf -v peer_keyspace_prefix '/pd/%s/keyspaces/service_safe_point/%08d/' "$pd_cluster_id" "$peer_keyspace_id"
 
 	export GO_FAILPOINTS='github.com/pingcap/ticdc/coordinator/InjectUpdateGCTickerInterval=return(5)'
 	for legacy in 0 1; do
@@ -240,11 +245,16 @@ function run_next_gen() {
 		ensure 5 check_changefeed_state "$pd_addr" "$first" stopped null
 		resume_and_check_gc_protection "$pd_addr" "$server" "$first" "$safepoint_key" "$KEYSPACE_NAME" "$((1 - legacy))"
 		remove_and_check_temporary_gc_protection "$pd_addr" "$server" "gc-remove-$legacy" "$safepoint_key" "$KEYSPACE_NAME"
+		peer_feed="gc-peer-$legacy"
+		KEYSPACE_NAME="$peer_keyspace" cdc_cli_changefeed create --server="$server" --changefeed-id="$peer_feed" --sink-uri=blackhole://
+		peer_safepoint_key="${peer_keyspace_prefix}${safepoint_key##*/}"
+		ensure 5 get_safepoint_key "$pd_addr" "${peer_keyspace_prefix}ticdc-default-"
 		cdc_cli_changefeed remove --server="$server" --changefeed-id="$first"
 		[ -n "$(ETCDCTL_API=3 etcdctl --endpoints="$pd_addr" get "$safepoint_key" --keys-only)" ]
 		[ -n "$(ETCDCTL_API=3 etcdctl --endpoints="$pd_addr" get "$keeper_key" --keys-only)" ]
 		cdc_cli_changefeed remove --server="$server" --changefeed-id="$second"
 		ensure 5 check_safepoint_cleared "$pd_addr" "$safepoint_key"
+		[ -n "$(ETCDCTL_API=3 etcdctl --endpoints="$pd_addr" get "$peer_safepoint_key" --keys-only)" ]
 		ensure 16 check_safepoint_cleared "$pd_addr" "$keeper_key"
 
 		# Observe the coordinator barrier while paused, then let the feed finish.
@@ -267,6 +277,8 @@ function run_next_gen() {
 		[ -n "$(ETCDCTL_API=3 etcdctl --endpoints="$pd_addr" get "$keeper_key" --keys-only)" ]
 		cdc_cli_changefeed remove --server="$server" --changefeed-id="$first"
 		ensure 16 check_safepoint_cleared "$pd_addr" "$keeper_key"
+		KEYSPACE_NAME="$peer_keyspace" cdc_cli_changefeed remove --server="$server" --changefeed-id="$peer_feed"
+		ensure 5 check_safepoint_cleared "$pd_addr" "$peer_safepoint_key"
 		cleanup_process "$CDC_BINARY"
 	done
 }

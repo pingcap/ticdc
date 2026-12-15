@@ -492,6 +492,57 @@ func TestNextGenSharedGCScopeUsesMinimumCheckpoint(t *testing.T) {
 	}
 }
 
+func TestNextGenGCScopeCleanupWithAnotherActiveKeyspace(t *testing.T) {
+	if !kerneltype.IsNextGen() {
+		t.Skip("next-gen mode only")
+	}
+	removed := common.KeyspaceMeta{ID: 1, Name: "removed"}
+	active := common.KeyspaceMeta{ID: 2, Name: "active"}
+	for _, test := range []struct {
+		name         string
+		removedScope uint32
+		activeScope  uint32
+		shouldDelete bool
+	}{
+		{name: "independent", removedScope: removed.ID, activeScope: active.ID, shouldDelete: true},
+		{name: "unified", removedScope: constants.NullKeyspaceID, activeScope: constants.NullKeyspaceID},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			for _, periodic := range []bool{false, true} {
+				name := "on removal"
+				if periodic {
+					name = "periodic"
+				}
+				t.Run(name, func(t *testing.T) {
+					ctrl := gomock.NewController(t)
+					manager := gc.NewMockManager(ctrl)
+					co, db := newTestCoordinatorWithGCManager(t, mock_changefeed.NewMockBackend(ctrl), manager)
+					co.removedGCKeyspaces = map[common.KeyspaceMeta]struct{}{removed: {}}
+					id := common.NewChangeFeedIDWithName("feed", active.Name)
+					db.AddAbsentChangefeed(changefeed.NewChangefeed(id, &config.ChangeFeedInfo{
+						ChangefeedID: id, KeyspaceID: active.ID, State: config.StateNormal, Config: config.GetDefaultReplicaConfig(),
+					}, 100, false))
+					manager.EXPECT().ResolveKeyspaceGCScope(gomock.Any(), active.ID).Return(test.activeScope, nil)
+					manager.EXPECT().ResolveKeyspaceGCScope(gomock.Any(), removed.ID).Return(test.removedScope, nil)
+					if test.shouldDelete {
+						manager.EXPECT().DeleteKeyspaceGCBarrier(gomock.Any(), test.removedScope, []common.KeyspaceMeta{removed}).Return(nil)
+					}
+					if periodic {
+						manager.EXPECT().TryUpdateKeyspaceGCBarrier(gomock.Any(), test.activeScope, []common.KeyspaceMeta{active}, uint64(99)).Return(true, nil)
+						written, err := co.updateAllKeyspaceGcBarriers(context.Background())
+						require.NoError(t, err)
+						require.Equal(t, map[uint32]uint64{active.ID: 99}, written)
+					} else {
+						co.cleanupGCBarriers(context.Background())
+					}
+					_, pending := co.knownKeyspaceGCBarriers[removed]
+					require.Equal(t, !test.shouldDelete, pending)
+				})
+			}
+		})
+	}
+}
+
 func TestNextGenSharedGCScopeCleanupWaitsForLastChangefeed(t *testing.T) {
 	if !kerneltype.IsNextGen() {
 		t.Skip("next-gen mode only")
@@ -517,7 +568,9 @@ func TestNextGenSharedGCScopeCleanupWaitsForLastChangefeed(t *testing.T) {
 			return constants.NullKeyspaceID, nil
 		})
 	}
-	resolve(active)
+	for _, keyspace := range []common.KeyspaceMeta{first, second, active} {
+		resolve(keyspace)
+	}
 	manager.EXPECT().TryUpdateKeyspaceGCBarrier(gomock.Any(), constants.NullKeyspaceID, []common.KeyspaceMeta{active}, uint64(99)).Return(true, nil)
 	_, err := co.updateAllKeyspaceGcBarriers(context.Background())
 	require.NoError(t, err)
