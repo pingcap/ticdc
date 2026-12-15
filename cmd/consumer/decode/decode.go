@@ -22,6 +22,7 @@ import (
 	"context"
 	"database/sql"
 	"net/url"
+	"runtime"
 	"strings"
 	"time"
 
@@ -46,8 +47,9 @@ import (
 )
 
 const (
-	decoderQueueSize  = 32
-	decodeConcurrency = 16
+	decoderQueueSize     = 32
+	minDecodeConcurrency = 4
+	maxDecodeConcurrency = 16
 )
 
 // PendingRow is a protocol-neutral handle for a DML row waiting for its schema version.
@@ -135,17 +137,18 @@ func NewGroup(ctx context.Context, opts Options) *Group {
 	codecConfig := opts.CodecConfig
 
 	// MQ buffers single messages across the shared pool, whereas storage queues
-	// whole data files; cap storage backlog to decodeConcurrency files.
+	// whole data files; cap storage backlog to decoder concurrency.
+	concurrency := min(maxDecodeConcurrency, max(minDecodeConcurrency, runtime.GOMAXPROCS(0)*2))
 	queueSize := decoderQueueSize
 	if kind == source.KindStorage {
-		queueSize = decodeConcurrency
+		queueSize = concurrency
 	}
 
 	group := &Group{
 		codecConfig: codecConfig,
 		validator:   opts.Validator,
 		schemas:     common.NewTableInfoProvider(),
-		decoders:    make([]common.EventDecoder, decodeConcurrency),
+		decoders:    make([]common.EventDecoder, concurrency),
 		input:       make(chan *Future, queueSize),
 		output:      make(chan *Future, queueSize),
 	}

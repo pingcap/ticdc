@@ -183,21 +183,25 @@ func resolveConsumerID(opts *options) string {
 	return "consumer_" + uuid.New().String()
 }
 
+func pauseBytesForMemoryLimit(limit int64) int64 {
+	return min(int64(512<<20), max(int64(64<<20), limit/6))
+}
+
 func configureMemoryLimit() int64 {
 	if existing := debug.SetMemoryLimit(-1); existing != math.MaxInt64 {
-		return min(int64(1<<30), max(int64(64<<20), existing/4))
+		return pauseBytesForMemoryLimit(existing)
 	}
 	total, err := util.GetMemoryLimit()
 	if err != nil || total == 0 {
-		return 1 << 30
+		return 512 << 20
 	}
 	limit := int64(float64(total) * memoryLimitRatio)
 	if limit <= 0 {
-		return 1 << 30
+		return 512 << 20
 	}
 	debug.SetMemoryLimit(limit)
 	log.Info("consumer memory limit configured",
 		zap.Uint64("totalMemoryBytes", total),
 		zap.Int64("goMemLimitBytes", limit))
-	return min(int64(1<<30), max(int64(64<<20), limit/4))
+	return pauseBytesForMemoryLimit(limit)
 }

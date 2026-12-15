@@ -107,7 +107,7 @@ To confirm external progress safely under concurrent or out-of-order downstream 
 
 `pacer` regulates source reading under memory pressure by tracking combined `conductor` buffered bytes (`bufferedBytes`) and active `writer` dedup memory (`mutationBytes`):
 
-- **Thresholds and hysteresis**: Throttling enables at `pauseBytes` and disables at `resumeBytes`, defaulting to `1 GiB` pause and `512 MiB` resume on multi-GiB hosts and scaling down with `GOMEMLIMIT` via $\min(1\text{ GiB}, \max(64\text{ MiB}, \text{GOMEMLIMIT}/4))$ with `resumeBytes = pauseBytes / 2`.
+- **Thresholds and hysteresis**: Throttling enables at `pauseBytes` and disables at `resumeBytes`, defaulting to `512 MiB` pause and `256 MiB` resume on multi-GiB hosts and scaling down with `GOMEMLIMIT` via $\min(512\text{ MiB}, \max(64\text{ MiB}, \text{GOMEMLIMIT}/6))$ with `resumeBytes = pauseBytes / 2`.
 - **Tied minimum-watermark serialization**: While throttling is active, only the single lowest-ID partition at `minWatermark` (`id == minIdx`, preferring partition 0 on a tie) stays unpaused; ahead partitions and tied siblings pause until `minIdx` advances, reducing worst-case concurrent buffered watermark intervals to one partition at the cost of lower aggregate ingestion throughput while throttled.
 - **Deadlock-prevention exemption and worst-case bound**: When throttling is active, partitions with `resolved <= maxWaitingTs` stay unpaused so missing `Simple` schemas and DDLs can arrive. Because this exemption bypasses `pendingBytes` pausing to prevent deadlock, during a stalled global watermark worst-case memory is bounded by the exempted single partition's backlog before the required DDL or watermark arrives.
 

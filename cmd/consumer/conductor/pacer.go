@@ -25,7 +25,7 @@ import (
 const (
 	// pausePendingBytes forms the default high-water mark for buffered memory before
 	// pausing faster partitions; resume occurs at pausePendingBytes / 2.
-	pausePendingBytes int64 = 1 << 30
+	pausePendingBytes int64 = 512 << 20
 )
 
 // pacer tracks per-stream resolved watermarks and pauses streams that cannot
