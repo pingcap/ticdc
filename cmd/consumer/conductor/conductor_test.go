@@ -673,4 +673,27 @@ func TestConductorRunAdvancesCheckpointWhenIdle(t *testing.T) {
 	cancel()
 	require.ErrorIs(t, <-conductorDone, context.Canceled)
 	require.Equal(t, uint64(100), w.Checkpoint())
+	require.Equal(t, uint64(100), h.c.Checkpoint())
+
+	// Pending DDL barrier clamps Conductor.Checkpoint until the DDL itself flushes.
+	h2, w2, _ := newRecordedConductor(t, 1, false)
+	h2.acceptEvent(newAlterTableDDL("test", "t1", 1, 150), 0)
+	h2.advanceWatermark(140, 0)
+	require.NoError(t, h2.flush(t.Context(), w2))
+	require.NoError(t, w2.Drain(t.Context()))
+	h2.publishCheckpoint(w2)
+	require.Equal(t, uint64(140), w2.Checkpoint())
+	require.Equal(t, uint64(140), h2.Checkpoint())
+
+	h2.advanceWatermark(160, 0)
+	w2.Advance(160, 0)
+	require.NoError(t, w2.Drain(t.Context()))
+	h2.publishCheckpoint(w2)
+	require.Equal(t, uint64(160), w2.Checkpoint())
+	require.Equal(t, uint64(149), h2.Checkpoint())
+
+	require.NoError(t, h2.flush(t.Context(), w2))
+	require.NoError(t, w2.Drain(t.Context()))
+	h2.publishCheckpoint(w2)
+	require.Equal(t, uint64(160), h2.Checkpoint())
 }

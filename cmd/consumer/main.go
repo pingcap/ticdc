@@ -16,8 +16,6 @@ package main
 
 import (
 	"context"
-	"net/http"
-	_ "net/http/pprof" //nolint:gosec // pprof is served on 127.0.0.1 only and gated by --enable-profiling.
 	"os"
 	"os/signal"
 	"syscall"
@@ -29,8 +27,6 @@ import (
 	"go.uber.org/zap"
 )
 
-const profileAddress = "127.0.0.1:6060"
-
 type options struct {
 	// Common options shared across Kafka, Pulsar, and Storage sources.
 	upstreamURI     string
@@ -40,6 +36,7 @@ type options struct {
 	logFile         string
 	logLevel        string
 	timezone        string
+	addr            string
 	enableProfiling bool
 
 	// Kafka options for consumer group, Avro/Debezium schema lookup, and upstream row lookup.
@@ -96,18 +93,6 @@ func newCommand() *cobra.Command {
 		Args:          cobra.NoArgs,
 		RunE: func(command *cobra.Command, _ []string) error {
 			ctx := command.Context()
-			if options.enableProfiling {
-				server := &http.Server{
-					Addr:              profileAddress,
-					ReadHeaderTimeout: 5 * time.Second,
-				}
-				go func() {
-					if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-						log.Warn("consumer profiling server failed", zap.Error(err))
-					}
-				}()
-			}
-
 			return newConsumer(ctx, options).start(ctx)
 		},
 	}
@@ -127,7 +112,8 @@ func newCommand() *cobra.Command {
 	flags.StringVar(&options.logFile, "log-file", "cdc_consumer.log", "log file path")
 	flags.StringVar(&options.logLevel, "log-level", "info", "log level")
 	flags.StringVar(&options.timezone, "tz", "System", "consumer time zone")
-	flags.BoolVar(&options.enableProfiling, "enable-profiling", false, "enable pprof on "+profileAddress)
+	flags.BoolVar(&options.enableProfiling, "enable-profiling", false, "enable pprof endpoints on the HTTP server")
+	flags.StringVar(&options.addr, "addr", defaultHTTPAddr, "HTTP server listen address (disabled if empty)")
 
 	// Kafka options (consumer group, Avro schema registry, and handle-key-only / claim-check upstream lookup).
 	flags.StringVar(&options.consumerGroupID, "consumer-group-id", "",

@@ -39,10 +39,12 @@ import (
 const memoryLimitRatio = 0.8
 
 type consumer struct {
-	reader    source.Reader
-	decoder   *decode.Group
-	conductor *conductor.Conductor
-	writer    *writer.Writer
+	reader          source.Reader
+	decoder         *decode.Group
+	conductor       *conductor.Conductor
+	writer          *writer.Writer
+	httpAddr        string
+	enableProfiling bool
 }
 
 func newConsumer(ctx context.Context, options *options) *consumer {
@@ -110,16 +112,33 @@ func newConsumer(ctx context.Context, options *options) *consumer {
 	decoder.SetDurableCheckpoint(w.Checkpoint)
 
 	c := &consumer{
-		reader:    reader,
-		decoder:   decoder,
-		conductor: cond,
-		writer:    w,
+		reader:          reader,
+		decoder:         decoder,
+		conductor:       cond,
+		writer:          w,
+		httpAddr:        strings.TrimSpace(options.addr),
+		enableProfiling: options.enableProfiling,
 	}
 	return c
 }
 
 func (c *consumer) start(ctx context.Context) error {
+	defer c.decoder.Close()
+	defer c.reader.Close()
+
+	var serveHTTP func() error
+	if c.httpAddr != "" {
+		var err error
+		_, serveHTTP, err = startHTTPServer(ctx, c.httpAddr, c.enableProfiling, c.conductor.Checkpoint)
+		if err != nil {
+			return err
+		}
+	}
+
 	g, ctx := errgroup.WithContext(ctx)
+	if serveHTTP != nil {
+		g.Go(serveHTTP)
+	}
 
 	g.Go(func() error {
 		return c.readSource(ctx)
@@ -137,10 +156,7 @@ func (c *consumer) start(ctx context.Context) error {
 		return c.writer.Start(ctx)
 	})
 
-	err := g.Wait()
-	c.reader.Close()
-	c.decoder.Close()
-	return err
+	return g.Wait()
 }
 
 func (c *consumer) readSource(ctx context.Context) error {

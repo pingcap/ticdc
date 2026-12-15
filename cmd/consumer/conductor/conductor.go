@@ -23,6 +23,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/pingcap/log"
@@ -75,10 +76,12 @@ type tableSourceEntry struct {
 // Conductor coordinates write ordering, DDL barriers, memory pacing, and
 // checkpoint confirmation.
 //
-// All fields except confirm are owned exclusively by the single run goroutine.
+// All fields except confirm and checkpoint are owned exclusively by the single run goroutine.
 type Conductor struct {
 	// confirm tracks thread-safe per-partition ack state shared with the confirm loop.
 	confirm confirmTracker
+	// checkpoint stores the latest durable checkpoint safe for external queries.
+	checkpoint atomic.Uint64
 	// waiting parks DMLs waiting for missing schema versions.
 	waiting waitingBuffer
 	// notifier wakes Cloud Storage scans during DDL barrier waits when non-nil.
@@ -199,6 +202,17 @@ type acceptedPosition struct {
 	ackPos    source.AckPosition
 }
 
+// Checkpoint returns the latest durable checkpoint safe for external progress checks.
+func (c *Conductor) Checkpoint() uint64 {
+	return c.checkpoint.Load()
+}
+
+func (c *Conductor) publishCheckpoint(w *writer.Writer) {
+	cp := c.confirmCheckpoint(w.Checkpoint())
+	c.checkpoint.Store(cp)
+	c.confirm.observeCheckpoint(cp)
+}
+
 func (c *Conductor) run(ctx context.Context, tasks <-chan *decode.Future, w *writer.Writer) error {
 	var (
 		inBytes     int64
@@ -234,7 +248,7 @@ func (c *Conductor) run(ctx context.Context, tasks <-chan *decode.Future, w *wri
 		case <-writerDone:
 			w.SyncCheckpoint()
 			c.syncPacer(w)
-			c.confirm.observeCheckpoint(c.confirmCheckpoint(w.Checkpoint()))
+			c.publishCheckpoint(w)
 		case future := <-tasks:
 			if err := acceptFuture(future); err != nil {
 				return err
@@ -259,7 +273,7 @@ func (c *Conductor) run(ctx context.Context, tasks <-chan *decode.Future, w *wri
 			}
 			c.syncPacer(w)
 
-			c.confirm.observeCheckpoint(c.confirmCheckpoint(w.Checkpoint()))
+			c.publishCheckpoint(w)
 			for _, pos := range accepted {
 				c.confirm.record(pos.marker, pos.partition, pos.ackPos)
 			}
