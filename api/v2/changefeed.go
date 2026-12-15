@@ -240,7 +240,7 @@ func (h *OpenAPIV2) CreateChangefeed(c *gin.Context) {
 		}
 		cancel()
 	}()
-	if err = gc.EnsureChangefeedStartTsSafetyWithServiceID(ctx, pdClient, createGcServiceID, keyspaceMeta.GetId(), ensureTTL, cfg.StartTs); err != nil {
+	if err = gc.EnsureChangefeedStartTsSafety(ctx, pdClient, createGcServiceID, keyspaceMeta.GetId(), ensureTTL, cfg.StartTs); err != nil {
 		if !errors.ErrStartTsBeforeGC.Equal(err) {
 			_ = c.Error(errors.ErrPDEtcdAPIError.Wrap(err))
 			return
@@ -1185,6 +1185,7 @@ func validateResumeChangefeedState(state config.FeedState) error {
 
 func (h *OpenAPIV2) newTemporaryGCServiceID(tag string, id common.ChangeFeedID) string {
 	prefix := h.server.GetEtcdClient().GetEnsureGCServiceID(tag)
+	// An earlier attempt may still have a cleanup request in flight for this name.
 	return gc.ChangefeedGCServiceID(prefix, id) + "-" + uuid.NewString()
 }
 
@@ -1213,7 +1214,7 @@ func verifyResumeChangefeedConfig(
 			"invalid checkpoint-ts %v, larger than current tso %v", overrideCheckpointTs, currentTSO)
 	}
 
-	err = gc.EnsureChangefeedStartTsSafetyWithServiceID(ctx, pdClient, gcServiceID, keyspaceID, gc.ChangefeedResumeGCTTL, overrideCheckpointTs)
+	err = gc.EnsureChangefeedStartTsSafety(ctx, pdClient, gcServiceID, keyspaceID, gc.ChangefeedResumeGCTTL, overrideCheckpointTs)
 	if err != nil {
 		if !errors.ErrStartTsBeforeGC.Equal(err) {
 			return errors.ErrPDEtcdAPIError.Wrap(err)

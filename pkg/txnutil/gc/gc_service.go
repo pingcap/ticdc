@@ -40,25 +40,13 @@ const (
 	ChangefeedResumeGCTTL = 60 * 60
 )
 
-// EnsureChangefeedStartTsSafety checks if the startTs less than the minimum of
-// service GC safepoint and this function will update the service GC to startTs
-func EnsureChangefeedStartTsSafety(
-	ctx context.Context, pdCli pd.Client,
-	gcServiceIDPrefix string,
-	keyspaceID uint32,
-	changefeedID common.ChangeFeedID,
-	TTL int64, startTs uint64,
-) error {
-	return EnsureChangefeedStartTsSafetyWithServiceID(ctx, pdCli, ChangefeedGCServiceID(gcServiceIDPrefix, changefeedID), keyspaceID, TTL, startTs)
-}
-
 // ChangefeedGCServiceID returns the service ID for a changefeed using the given prefix.
 func ChangefeedGCServiceID(prefix string, id common.ChangeFeedID) string {
 	return prefix + id.Keyspace() + "_" + id.Name()
 }
 
-// EnsureChangefeedStartTsSafetyWithServiceID installs protection under the supplied service ID.
-func EnsureChangefeedStartTsSafetyWithServiceID(ctx context.Context, pdCli pd.Client, gcServiceID string, keyspaceID uint32, ttl int64, startTs uint64) error {
+// EnsureChangefeedStartTsSafety protects the start snapshot under the supplied service ID.
+func EnsureChangefeedStartTsSafety(ctx context.Context, pdCli pd.Client, gcServiceID string, keyspaceID uint32, ttl int64, startTs uint64) error {
 	if kerneltype.IsClassic() {
 		return ensureChangefeedStartTsSafetyClassic(ctx, pdCli, gcServiceID, ttl, startTs)
 	}

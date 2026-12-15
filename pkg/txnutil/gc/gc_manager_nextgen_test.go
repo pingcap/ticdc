@@ -150,7 +150,7 @@ func TestEnsureChangefeedStartTsSafetyUsesServiceSafePointV2WhenEnabled(t *testi
 		keyspaceID = uint32(1)
 		startTs    = uint64(99)
 	)
-	changefeedID := common.NewChangeFeedIDWithName("test-changefeed", "default")
+	const serviceID = "test-service-default_test-changefeed"
 
 	testCases := []struct {
 		name         string
@@ -177,10 +177,10 @@ func TestEnsureChangefeedStartTsSafetyUsesServiceSafePointV2WhenEnabled(t *testi
 					return nil
 				},
 				SetServiceSafePointV2Func: func(
-					ctx context.Context, id uint32, serviceID string, ttl int64, safePoint uint64,
+					ctx context.Context, id uint32, gcServiceID string, ttl int64, safePoint uint64,
 				) (uint64, error) {
 					require.Equal(t, keyspaceID, id)
-					require.Equal(t, "test-service-default_test-changefeed", serviceID)
+					require.Equal(t, serviceID, gcServiceID)
 					require.Equal(t, int64(60), ttl)
 					require.Equal(t, startTs, safePoint)
 					return tc.minSafePoint, nil
@@ -188,7 +188,7 @@ func TestEnsureChangefeedStartTsSafetyUsesServiceSafePointV2WhenEnabled(t *testi
 			}
 
 			err := EnsureChangefeedStartTsSafety(
-				context.Background(), pdClient, "test-service-", keyspaceID, changefeedID, 60, startTs)
+				context.Background(), pdClient, serviceID, keyspaceID, 60, startTs)
 			if tc.expectedErr == "" {
 				require.NoError(t, err)
 				return

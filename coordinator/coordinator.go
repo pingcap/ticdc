@@ -649,8 +649,10 @@ func (c *coordinator) updateAllKeyspaceGcBarriers(ctx context.Context) (map[uint
 	c.gcMu.Lock()
 	defer c.gcMu.Unlock()
 	c.collectRemovedGCKeyspaces()
-	// Next-Gen uses keyspace-level GC. PD stores the coordinator barrier for
-	// each keyspace ID separately.
+	// A TiCDC cluster runs in one kernel mode. Classic uses the unified GC
+	// scope. In a supported Next-Gen deployment, each keyspace keeps
+	// gc_management_type=keyspace_level while TiCDC is running, so PD uses that
+	// keyspace ID as the scope of its coordinator barrier.
 	checkpoints := c.controller.calculateKeyspaceGCBarrier()
 	barriers := make(map[uint32]uint64, len(checkpoints))
 	var barriersMu sync.Mutex
@@ -733,7 +735,9 @@ func (c *coordinator) clearUnusedKeyspaceGCBarriers(ctx context.Context) {
 func (c *coordinator) deleteUnusedKeyspaceGCBarrier(ctx context.Context, keyspace common.KeyspaceMeta) (bool, error) {
 	c.controller.apiLock.RLock()
 	defer c.controller.apiLock.RUnlock()
-	// Recheck in case the API created or resumed a feed since collecting candidates.
+	// With stable keyspace-level GC in Next-Gen, only changefeeds in this
+	// keyspace depend on its barrier. Hold apiLock through the deletion to
+	// serialize the recheck with a concurrent create or resume.
 	for meta := range c.controller.calculateKeyspaceGCBarrier() {
 		if meta.ID == keyspace.ID {
 			return false, nil

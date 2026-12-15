@@ -80,9 +80,8 @@ func (k *schemaStoreGCKeeper) refreshWithTs(ctx context.Context, ts uint64) erro
 	return gc.EnsureChangefeedStartTsSafety(
 		ctx,
 		k.pdCli,
-		k.gcServiceIDTag,
+		gc.ChangefeedGCServiceID(k.gcServiceIDTag, k.gcServiceIDParts),
 		k.keyspaceMeta.ID,
-		k.gcServiceIDParts,
 		defaultGcServiceTTL,
 		startTs,
 	)
