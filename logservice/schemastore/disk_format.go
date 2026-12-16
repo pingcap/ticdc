@@ -1126,6 +1126,7 @@ func loadPhysicalTableTraitsAtTs(
 	snapVersion uint64,
 	physicalTableID int64,
 	ddlHistory []uint64,
+	catalogs map[uint64]*catalogIndex,
 	tableFilter filter.Filter,
 	encMgr encryption.EncryptionManager,
 	keyspaceID uint32,
@@ -1135,7 +1136,20 @@ func loadPhysicalTableTraitsAtTs(
 		return physicalTableTraits{}, err
 	}
 	for _, version := range ddlHistory {
-		ddlEvent := readPersistedDDLEventWithEncryption(storageSnap, version, encMgr, keyspaceID)
+		var ddlEvent PersistedDDLEvent
+		if idx := catalogs[version]; idx != nil {
+			// Trait reconstruction needs only this physical table, even for
+			// moves and deletions. Scheduling barriers are built separately.
+			if entry, ok := idx.after[physicalTableID]; ok {
+				ddlEvent = idx.single(entry, false)
+			} else if entry, ok := idx.before[physicalTableID]; ok {
+				ddlEvent = idx.single(entry, true)
+			} else {
+				continue
+			}
+		} else {
+			ddlEvent = readPersistedDDLEventWithEncryption(storageSnap, version, encMgr, keyspaceID)
+		}
 		store.applyDDLFromPersistStorage(&ddlEvent)
 	}
 	store.setTableInfoInitialized()
@@ -1193,6 +1207,7 @@ func loadAllPhysicalTablesAtTs(
 		log.Fatal("new iterator failed", zap.Error(err))
 	}
 	defer snapIter.Close()
+	catalogs := make(map[uint64]*catalogIndex)
 	tablesDDLHistory := make(map[int64][]uint64)
 	tableTriggerDDLHistory := make([]uint64, 0)
 	for snapIter.First(); snapIter.Valid(); snapIter.Next() {
@@ -1205,6 +1220,11 @@ func loadAllPhysicalTablesAtTs(
 				zap.Error(err))
 		}
 		ddlEvent := unmarshalPersistedDDLEvent(ddlValue)
+		// Reuse the catalog decoded by this snapshot's iterator, not a second
+		// full decode per table or a cache from a different Pebble revision.
+		if model.ActionType(ddlEvent.Type) == model.ActionRefreshMeta {
+			catalogs[ddlEvent.FinishedTs] = newCatalogIndex(&ddlEvent)
+		}
 		handler, ok := allDDLHandlers[model.ActionType(ddlEvent.Type)]
 		if !ok {
 			log.Panic("unknown ddl type", zap.Any("ddlType", ddlEvent.Type), zap.String("query", ddlEvent.Query))
@@ -1253,7 +1273,7 @@ func loadAllPhysicalTablesAtTs(
 		ddlHistory := tablesDDLHistory[physicalTableID]
 		if !ok || len(ddlHistory) > 0 {
 			traits, err = loadPhysicalTableTraitsAtTs(
-				storageSnap, gcTs, snapVersion, physicalTableID, ddlHistory,
+				storageSnap, gcTs, snapVersion, physicalTableID, ddlHistory, catalogs,
 				tableFilter, encMgr, keyspaceID)
 			if err != nil {
 				return nil, err

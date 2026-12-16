@@ -15,6 +15,7 @@
 package schemastore
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/pingcap/tidb/pkg/meta/model"
@@ -62,6 +63,14 @@ func TestPitrCatalogDiskReplay(t *testing.T) {
 	require.Equal(t, map[int64]bool{400: true, 500: true}, p.databaseMap[101].Tables)
 	require.Contains(t, p.partitionMap[500], int64(501))
 	require.Contains(t, p.partitionMap[500], int64(502))
+	tables, err := p.getAllPhysicalTables(1000, nil, nil)
+	require.NoError(t, err)
+	var physicalIDs []int64
+	for _, table := range tables {
+		physicalIDs = append(physicalIDs, table.TableID)
+	}
+	require.ElementsMatch(t, []int64{200, 300, 400, 501, 502}, physicalIDs)
+
 	for _, id := range []int64{501, 502} {
 		info, err := p.getTableInfoAtTs(id, 1000)
 		require.NoError(t, err)
@@ -90,4 +99,25 @@ func TestPitrCatalogDiskReplay(t *testing.T) {
 		restoredIDs = append(restoredIDs, table.TableID)
 	}
 	require.ElementsMatch(t, []int64{300, 400, 501, 502}, restoredIDs)
+}
+
+func BenchmarkBootstrapRefreshCatalog(b *testing.B) {
+	for _, n := range []int{100, 1000} {
+		b.Run(fmt.Sprint(n), func(b *testing.B) {
+			p := newPersistentStorageForTest(b.TempDir(), nil)
+			defer p.close()
+			catalog := SchemaCatalog{SchemaID: 1, SchemaName: "shop"}
+			for i := range n {
+				catalog.Tables = append(catalog.Tables, newEligibleTableInfoForTest(int64(i+10), fmt.Sprintf("t%d", i)))
+			}
+			raw := PersistedDDLEvent{Type: byte(model.ActionRefreshMeta), CatalogAdmission: true, Catalog: []SchemaCatalog{catalog}, FinishedTs: 100, StartTs: 100}
+			require.NoError(b, writePersistedDDLEventWithEncryption(p.db, &raw, nil, 0))
+			b.ReportAllocs()
+			for b.Loop() {
+				tables, err := p.getAllPhysicalTables(100, nil, nil)
+				require.NoError(b, err)
+				require.Len(b, tables, n)
+			}
+		})
+	}
 }

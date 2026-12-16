@@ -55,8 +55,8 @@ type SchemaStore interface {
 	// info cache.
 	GetTableInfo(ctx context.Context, keyspaceMeta common.KeyspaceMeta, tableID int64, ts uint64) (*common.TableInfo, error)
 
-	// The DDL span returns the shared frontier. Physical spans also check permanent schema failures.
-	GetTableDDLEventState(keyspaceMeta common.KeyspaceMeta, tableID int64) (DDLEventState, error)
+	// The DDL span returns the shared frontier. Physical spans check failures through targetTs (zero means unbounded).
+	GetTableDDLEventState(keyspaceMeta common.KeyspaceMeta, tableID int64, targetTs uint64) (DDLEventState, error)
 
 	// FetchTableDDLEvents returns the next ddl events which finishedTs are within the range (start, end]
 	// The caller must ensure end <= current resolvedTs
@@ -84,6 +84,7 @@ type keyspaceSchemaStore struct {
 	cancel        context.CancelFunc
 	ddlJobFetcher *ddlJobFetcher
 	gcKeeper      *schemaStoreGCKeeper
+	stopGCRenewal context.CancelFunc
 	pdClock       pdutil.Clock
 
 	// lifecycleMu prevents the persistent storage from being closed while a
@@ -172,6 +173,20 @@ func isPermanentSchemaError(err error) bool {
 		errors.Is(err, errors.ErrSchemaStorageTableMiss) || drivererror.ErrTxnAbortedByGC.Equal(errors.Cause(err)) || isGCLifeTimeError(err)
 }
 
+func (s *keyspaceSchemaStore) stopIngestion(resolvedTs, failedTs uint64) uint64 {
+	s.ingestionStopped.Store(true)
+	// Keep the store readable for bounded feeds, but let the PD barrier expire.
+	if s.stopGCRenewal != nil {
+		s.stopGCRenewal()
+	}
+	// The sorted batch proves everything strictly before the failure has
+	// been ingested. Never publish a partial commit at failedTs.
+	if failedTs > resolvedTs {
+		return failedTs - 1
+	}
+	return resolvedTs
+}
+
 func (s *keyspaceSchemaStore) tryUpdateResolvedTs() {
 	pendingTs := s.pendingResolvedTs.Load()
 	resolvedTs := s.resolvedTs.Load()
@@ -214,8 +229,7 @@ func (s *keyspaceSchemaStore) tryUpdateResolvedTs() {
 			skip, dependencyErr := s.failedDependency(event.Job)
 			if dependencyErr != nil {
 				s.recordSchemaError(event.CommitTs, 0, 0, dependencyErr)
-				s.ingestionStopped.Store(true)
-				pendingTs = resolvedTs
+				pendingTs = s.stopIngestion(resolvedTs, event.CommitTs)
 				break
 			}
 			if skip {
@@ -248,18 +262,19 @@ func (s *keyspaceSchemaStore) tryUpdateResolvedTs() {
 			if event.Err != nil || isPermanentSchemaError(err) {
 				// Only a scoped refresh can be isolated before any mutation.
 				// Publish the fence before advancing the shared watermark.
-				var schemaID, tableID int64
+				var schemaID int64
 				if event.Job.Type == model.ActionRefreshMeta && event.Job.SchemaID > 0 {
-					schemaID, tableID = event.Job.SchemaID, event.Job.TableID
+					// A restore can rename the table. Its old name cannot rule
+					// out a filter that selects the restored name.
+					schemaID = event.Job.SchemaID
 				}
-				failure := s.recordSchemaError(event.CommitTs, schemaID, tableID, err)
+				failure := s.recordSchemaError(event.CommitTs, schemaID, 0, err)
 				log.Error("schema ingestion failed permanently", zap.Uint64("commitTs", event.CommitTs),
 					zap.Int64("schemaID", failure.SchemaID), zap.Int64("tableID", failure.TableID), zap.String("errorCode", string(errors.ErrorCode(err))))
 				if failure.SchemaID > 0 {
 					continue
 				}
-				s.ingestionStopped.Store(true)
-				pendingTs = resolvedTs
+				pendingTs = s.stopIngestion(resolvedTs, event.CommitTs)
 				break
 			}
 			// Keep failed and later events for retry. They are removed from cache when fetched.
@@ -566,13 +581,16 @@ func (s *schemaStore) RegisterTable(ctx context.Context, keyspaceMeta common.Key
 			return errors.ErrSnapshotLostByGC.GenWithStackByArgs(startTs, safePoint)
 		}
 	}
+	if err = store.dataStorage.registerTable(tableID, startTs); err != nil {
+		return err
+	}
 	schemaStoreResolvedRegisterTableGauge.Inc()
 	log.Info("register table",
 		zap.Any("keyspace", keyspaceMeta),
 		zap.Int64("tableID", tableID),
 		zap.Uint64("startTs", startTs),
 		zap.Uint64("resolvedTs", store.resolvedTs.Load()))
-	return store.dataStorage.registerTable(tableID, startTs)
+	return nil
 }
 
 func (s *schemaStore) UnregisterTable(keyspaceMeta common.KeyspaceMeta, tableID int64) error {
@@ -603,7 +621,7 @@ func (s *schemaStore) GetTableInfo(ctx context.Context, keyspaceMeta common.Keys
 	return store.dataStorage.getTableInfo(tableID, ts)
 }
 
-func (s *schemaStore) GetTableDDLEventState(keyspaceMeta common.KeyspaceMeta, tableID int64) (DDLEventState, error) {
+func (s *schemaStore) GetTableDDLEventState(keyspaceMeta common.KeyspaceMeta, tableID int64, targetTs uint64) (DDLEventState, error) {
 	store, err := s.acquireKeyspaceSchemaStore(context.Background(), keyspaceMeta)
 	if err != nil {
 		return DDLEventState{}, err
@@ -616,7 +634,16 @@ func (s *schemaStore) GetTableDDLEventState(keyspaceMeta common.KeyspaceMeta, ta
 	if tableID == common.DDLSpanTableID {
 		return DDLEventState{ResolvedTs: resolvedTs}, nil
 	}
-	if failure := store.schemaErrorForTable(tableID, resolvedTs); failure != nil {
+	if targetTs != 0 {
+		resolvedTs = min(resolvedTs, targetTs)
+	}
+	// A terminal failure can sit *above* the last reachable frontier.
+	// Check the feed's inclusive target independently of that frontier.
+	through := targetTs
+	if through == 0 {
+		through = ^uint64(0)
+	}
+	if failure := store.schemaErrorForTable(tableID, through); failure != nil {
 		return DDLEventState{}, failure.Err
 	}
 	maxEventCommitTs := store.dataStorage.getMaxEventCommitTs(tableID, resolvedTs)
@@ -759,7 +786,9 @@ func (s *schemaStore) RegisterKeyspace(
 		_ = closeSchemaStoreGCKeeper(keyspaceMeta.ID, gcKeeper)
 		return err
 	}
+	gcCtx, stopGCRenewal := context.WithCancel(keyspaceCtx)
 	store := &keyspaceSchemaStore{
+		stopGCRenewal: stopGCRenewal,
 		ctx:           keyspaceCtx,
 		cancel:        cancelKeyspace,
 		gcKeeper:      gcKeeper,
@@ -824,7 +853,7 @@ func (s *schemaStore) RegisterKeyspace(
 	// After initialization, keep advancing the GC barrier with the schema store's
 	// durable resolvedTs so the retained DDL history always covers local reads.
 	store.gcKeeper.run(
-		keyspaceCtx,
+		gcCtx,
 		func() uint64 { return store.resolvedTs.Load() },
 		func() { s.removeTombstoneKeyspace(keyspaceMeta, store) },
 	)

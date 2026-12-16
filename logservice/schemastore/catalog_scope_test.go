@@ -183,6 +183,9 @@ func TestPitrRefreshFailureReportsWithoutRegistry(t *testing.T) {
 	p := newPersistentStorageForTest(t.TempDir(), nil)
 	defer p.close()
 	local := &keyspaceSchemaStore{ctx: context.Background(), pdClock: pdutil.NewClock4Test(), dataStorage: p, unsortedCache: newDDLCache()}
+	gcCtx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	local.stopGCRenewal = cancel
 	local.resolvedTs.Store(90)
 	local.pendingResolvedTs.Store(120)
 	local.unsortedCache.addDDLEvent(DDLJobWithCommitTs{
@@ -190,7 +193,8 @@ func TestPitrRefreshFailureReportsWithoutRegistry(t *testing.T) {
 		Err: errors.ErrUnmarshalFailed.GenWithStackByArgs(),
 	})
 	local.tryUpdateResolvedTs()
-	require.Equal(t, uint64(90), local.resolvedTs.Load())
+	require.Equal(t, uint64(99), local.resolvedTs.Load())
+	require.ErrorIs(t, gcCtx.Err(), context.Canceled)
 	require.True(t, local.ingestionStopped.Load())
 	require.Empty(t, local.unsortedCache.fetchSortedDDLEventBeforeTS(120))
 	s := &schemaStore{keyspaceSchemaStoreMap: map[uint32]*keyspaceSchemaStore{0: local}}
@@ -203,7 +207,14 @@ func TestPitrRefreshFailureReportsWithoutRegistry(t *testing.T) {
 	local.recordSchemaError(100, 0, 0, errors.ErrUnmarshalFailed.GenWithStackByArgs())
 	require.Len(t, local.schemaErrors, 1)
 	// A failure beyond the requested end must not block a bounded changefeed.
-	local.resolvedTs.Store(99)
+	require.NoError(t, local.waitResolvedTs(t.Context(), 0, 99, 0, nil))
+	for _, target := range []uint64{0, 100, 101} {
+		_, err = s.GetTableDDLEventState(common.DefaultKeyspace, 20, target)
+		require.True(t, errors.ShouldFailChangefeed(err))
+	}
+	bounded, err := s.GetTableDDLEventState(common.DefaultKeyspace, 20, 98)
+	require.NoError(t, err)
+	require.EqualValues(t, 98, bounded.ResolvedTs)
 	events, end, err = s.FetchTableTriggerDDLEvents(common.DefaultKeyspace, common.NewDispatcherID(), nil, nil, 90, 98, 100)
 	require.NoError(t, err)
 	require.Empty(t, events)
@@ -288,6 +299,9 @@ func TestFailedRefreshIsolatesProgress(t *testing.T) {
 			defer p.close()
 			s := &keyspaceSchemaStore{ctx: t.Context(), pdClock: pdutil.NewClock4Test(), dataStorage: p, unsortedCache: newDDLCache()}
 			s.resolvedTs.Store(90)
+			gcCtx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			s.stopGCRenewal = cancel
 			s.pendingResolvedTs.Store(130)
 			s.unsortedCache.addDDLEvent(DDLJobWithCommitTs{
 				CommitTs: 100, Job: &model.Job{
@@ -303,18 +317,27 @@ func TestFailedRefreshIsolatesProgress(t *testing.T) {
 			require.Empty(t, s.unsortedCache.fetchSortedDDLEventBeforeTS(130))
 			require.Equal(t, uint64(130), s.resolvedTs.Load())
 			require.Len(t, s.schemaErrors, 1)
+			require.NoError(t, gcCtx.Err(), "a scoped failure must keep the shared GC barrier")
+			renamed, err := filter.NewFilter(&config.FilterConfig{Rules: []string{"shop.restored"}}, "", false, false)
+			require.NoError(t, err)
+			require.NotNil(t, s.schemaErrorForFilter(renamed), "the old table name does not exclude a restored name")
 			require.Contains(t, p.tableMap, int64(31))
-			_, err := s.failedDependency(&model.Job{Type: model.ActionRenameTable, SchemaID: 2, TableID: 20})
+			_, err = s.failedDependency(&model.Job{Type: model.ActionRenameTable, SchemaID: 2, TableID: 20})
 			require.Error(t, err)
 			_, err = s.failedDependency(&model.Job{Type: model.ActionRefreshMeta})
 			require.Error(t, err)
 			store := &schemaStore{keyspaceSchemaStoreMap: map[uint32]*keyspaceSchemaStore{0: s}}
-			_, err = store.GetTableDDLEventState(common.DefaultKeyspace, 20)
+			bounded, err := store.GetTableDDLEventState(common.DefaultKeyspace, 20, 99)
+			require.NoError(t, err)
+			require.EqualValues(t, 99, bounded.ResolvedTs)
+			_, err = store.GetTableDDLEventState(common.DefaultKeyspace, 20, 100)
 			require.True(t, errors.ShouldFailChangefeed(err))
-			shared, err := store.GetTableDDLEventState(common.DefaultKeyspace, common.DDLSpanTableID)
+			_, err = store.GetTableDDLEventState(common.DefaultKeyspace, 20, 0)
+			require.True(t, errors.ShouldFailChangefeed(err))
+			shared, err := store.GetTableDDLEventState(common.DefaultKeyspace, common.DDLSpanTableID, 0)
 			require.NoError(t, err)
 			require.Equal(t, uint64(130), shared.ResolvedTs)
-			healthy, err := store.GetTableDDLEventState(common.DefaultKeyspace, 30)
+			healthy, err := store.GetTableDDLEventState(common.DefaultKeyspace, 30, 0)
 			require.NoError(t, err)
 			require.Equal(t, uint64(130), healthy.ResolvedTs)
 			for _, db := range []string{"shop", "other"} {
@@ -359,4 +382,18 @@ func BenchmarkCatalogDispatcherLookup(b *testing.B) {
 			}
 		})
 	}
+}
+
+func TestRegistrationAfterLocalGCReportsSnapshotLoss(t *testing.T) {
+	p := newPersistentStorageForTest(t.TempDir(), nil)
+	defer p.close()
+	p.gcTs = 101
+	local := &keyspaceSchemaStore{ctx: t.Context(), dataStorage: p}
+	local.resolvedTs.Store(120)
+	s := &schemaStore{keyspaceSchemaStoreMap: map[uint32]*keyspaceSchemaStore{0: local}}
+	err := s.RegisterTable(t.Context(), common.DefaultKeyspace, 20, 100)
+	require.True(t, errors.ErrSnapshotLostByGC.Equal(err))
+	require.True(t, errors.ShouldFailChangefeed(err))
+	require.Empty(t, p.tableRegisteredCount)
+	require.Empty(t, local.schemaErrors)
 }
