@@ -50,6 +50,7 @@ type Changefeed struct {
 	statusMu    sync.Mutex
 	backoff     *Backoff
 	failedEpoch uint64
+	简化
 }
 
 // NewChangefeed creates a new changefeed instance
