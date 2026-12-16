@@ -441,6 +441,9 @@ func (s *subscriptionClient) handleSubscriptions(ctx context.Context) error {
 					if err := ctx.Err(); err != nil {
 						return err
 					}
+					if sub.span.stopped.Load() {
+						return nil
+					}
 					s.scheduleRangeRequest(ctx, rangeTask{
 						span:           span.span,
 						subscribedSpan: span,

@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/pingcap/ticdc/heartbeatpb"
@@ -28,6 +29,19 @@ import (
 	"github.com/tikv/client-go/v2/testutils"
 	"github.com/tikv/client-go/v2/tikv"
 )
+
+func newThreeRegionCache(t *testing.T) *tikv.RegionCache {
+	t.Helper()
+	_, cluster, pd, _ := testutils.NewMockTiKV("", mockcopr.NewCoprRPCHandler())
+	t.Cleanup(pd.Close)
+	cluster.AddStore(1, "store-1")
+	cluster.Bootstrap(11, []uint64{1}, []uint64{2}, 2)
+	cluster.Split(11, 12, []byte("m"), []uint64{3}, 3)
+	cluster.Split(12, 13, []byte("t"), []uint64{4}, 4)
+	cache := tikv.NewRegionCache(pd)
+	t.Cleanup(cache.Close)
+	return cache
+}
 
 func TestSplitSubscriptionDiscovery(t *testing.T) {
 	for _, test := range []struct {
@@ -45,14 +59,7 @@ func TestSplitSubscriptionDiscovery(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			client, group := newSplitSubscriptionForTest(t, func([]common.RawKVEntry, func()) bool { return false }, func(uint64) {})
-			_, cluster, pd, _ := testutils.NewMockTiKV("", mockcopr.NewCoprRPCHandler())
-			t.Cleanup(pd.Close)
-			cluster.AddStore(1, "store-1")
-			cluster.Bootstrap(11, []uint64{1}, []uint64{2}, 2)
-			cluster.Split(11, 12, []byte("m"), []uint64{3}, 3)
-			cluster.Split(12, 13, []byte("t"), []uint64{4}, 4)
-			cache := tikv.NewRegionCache(pd)
-			t.Cleanup(cache.Close)
+			cache := newThreeRegionCache(t)
 			client.upstream.regionCache = cache
 			client.splitConfig.EnableSpanSplit = test.enabled
 			client.splitConfig.RegionThreshold = test.threshold
@@ -218,6 +225,38 @@ func TestSubscriptionInitializationCanceledWhileQueuing(t *testing.T) {
 	require.Empty(t, client.spanRegistry.spans)
 	_, exists := client.logicalSubscriptions.Load(parent.subID)
 	require.False(t, exists)
+}
+
+func TestUnsubscribeWhileQueuingChildSpans(t *testing.T) {
+	cache := newThreeRegionCache(t)
+	synctest.Test(t, func(t *testing.T) {
+		client, group := newSplitSubscriptionForTest(t, func([]common.RawKVEntry, func()) bool { return false }, func(uint64) {})
+		client.upstream.regionCache = cache
+		client.rangeTaskCh = make(chan rangeTask)
+		parent := group.parent
+		client.logicalSubscriptions.Delete(parent.subID)
+		client.Subscribe(parent.subID, parent.span, parent.startTs, parent.consumeKVEvents,
+			parent.advanceResolvedTs, 0, true, ScanPriorityHigh)
+		defer client.cancel()
+		done := make(chan error, 1)
+		go func() { done <- client.handleSubscriptions(client.ctx) }()
+
+		// Let the first task through and block the second send before canceling.
+		first := <-client.rangeTaskCh
+		require.Len(t, first.subscribedSpan.splitSubscription.children, 3)
+		synctest.Wait()
+		client.Unsubscribe(parent.subID)
+		// The in-flight send can finish, but the third child must never be queued.
+		<-client.rangeTaskCh
+		synctest.Wait()
+		select {
+		case <-client.rangeTaskCh:
+			t.Fatal("queued another child after unsubscribe")
+		default:
+		}
+		client.cancel()
+		require.ErrorIs(t, <-done, context.Canceled)
+	})
 }
 
 func TestSubscriptionCancelAfterActivation(t *testing.T) {
