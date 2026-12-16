@@ -151,6 +151,7 @@ func newTestSharedInfo(
 ) *SharedInfo {
 	return NewSharedInfo(
 		common.NewChangefeedID(common.DefaultKeyspaceName),
+		0,
 		false,
 		false,
 		enableActiveActive,

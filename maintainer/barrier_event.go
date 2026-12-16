@@ -514,8 +514,9 @@ func (be *BarrierEvent) sendPassAction(mode int64) []*messaging.TargetMessage {
 			be.rangeChecker.MarkCovered()
 			return nil
 		} else {
-			// writerDispatcher for DB Type is always table trigger dispatcher, so we need to add it too
-			writerDispatcherTask := be.spanController.GetTaskByID(be.writerDispatcher)
+			// DB barriers also include the table trigger dispatcher, even when
+			// recovery established completion without selecting a writer.
+			writerDispatcherTask := be.spanController.GetTaskByID(be.spanController.GetDDLDispatcherID())
 			if writerDispatcherTask != nil {
 				spans = append(spans, writerDispatcherTask)
 			}
@@ -563,6 +564,35 @@ func (be *BarrierEvent) sendPassAction(mode int64) []*messaging.TargetMessage {
 	return msgs
 }
 
+func (be *BarrierEvent) recoverFromDDLCompletion(replication *replica.SpanReplication) bool {
+	if be.isSyncPoint || replication == nil || !forwardBarrierEvent(replication, be) {
+		return false
+	}
+	if !be.selected.Load() {
+		// WAITING coverage proves readiness to write, not completion of PASS.
+		// Rebuild completion coverage so surviving WAITING dispatchers cannot
+		// make checkEventFinish remove the barrier before they receive PASS.
+		clear(be.reportedDispatchers)
+		if be.rangeChecker != nil {
+			be.rangeChecker.Reset()
+		}
+	}
+	if be.rangeChecker == nil {
+		if be.blockedDispatchers.InfluenceType == heartbeatpb.InfluenceType_DB {
+			be.createRangeCheckerForTypeDB()
+		} else {
+			be.createRangeCheckerForTypeAll()
+		}
+		// A selected event may already have bootstrap DONE reports even if
+		// the table trigger dispatcher was absent from the responses.
+		be.addDispatchersToRangeChecker()
+	}
+	be.selected.Store(true)
+	be.writerDispatcherAdvanced = true
+	be.markDispatcherEventDone(replication.ID)
+	return true
+}
+
 // check all related blocked dispatchers progress, to forward the progress of some block event,
 // to avoid the corner case that some dispatcher has forward checkpointTs.
 // See forwardBarrierEvent for the exact forwarding rules.
@@ -577,11 +607,23 @@ func (be *BarrierEvent) sendPassAction(mode int64) []*messaging.TargetMessage {
 //
 // So we add this check in resend, to provide a safety check for ddl event, avoid a block event is always blocked.
 func (be *BarrierEvent) checkBlockedDispatchers() {
+	// DB/All barriers always include the table trigger dispatcher, whose schema
+	// ID is not part of the affected database. Its recovered checkpoint restores
+	// the range checker when only a surviving table reported WAITING.
+	if !be.isSyncPoint && be.blockedDispatchers.InfluenceType != heartbeatpb.InfluenceType_Normal {
+		ddl := be.spanController.GetTaskByID(be.spanController.GetDDLDispatcherID())
+		if be.recoverFromDDLCompletion(ddl) {
+			return
+		}
+	}
 	switch be.blockedDispatchers.InfluenceType {
 	case heartbeatpb.InfluenceType_Normal:
 		for _, tableId := range be.blockedDispatchers.TableIDs {
 			replications := be.spanController.GetTasksByTableID(tableId)
 			for _, replication := range replications {
+				if be.recoverFromDDLCompletion(replication) {
+					return
+				}
 				if forwardBarrierEvent(replication, be) {
 					// one related table has forward checkpointTs, means the block event can be advanced
 					be.selected.Store(true)
@@ -602,6 +644,9 @@ func (be *BarrierEvent) checkBlockedDispatchers() {
 		schemaID := be.blockedDispatchers.SchemaID
 		replications := be.spanController.GetTasksBySchemaID(schemaID)
 		for _, replication := range replications {
+			if be.recoverFromDDLCompletion(replication) {
+				return
+			}
 			if forwardBarrierEvent(replication, be) {
 				// One related dispatcher has moved past the barrier, so the block event can advance.
 				be.selected.Store(true)
@@ -620,6 +665,9 @@ func (be *BarrierEvent) checkBlockedDispatchers() {
 	case heartbeatpb.InfluenceType_All:
 		replications := be.spanController.GetAllTasks()
 		for _, replication := range replications {
+			if be.recoverFromDDLCompletion(replication) {
+				return
+			}
 			if forwardBarrierEvent(replication, be) {
 				// One related dispatcher has moved past the barrier, so the block event can advance.
 				be.selected.Store(true)
@@ -639,13 +687,18 @@ func (be *BarrierEvent) checkBlockedDispatchers() {
 
 // forwardBarrierEvent returns true if `replication` is known to have passed `event`.
 //
-// We intentionally avoid `checkpointTs >= commitTs`: a dispatcher may be recreated with
-// `startTs == commitTs` and not skip the syncpoint at that ts, so it may report
-// `checkpointTs == commitTs` before the syncpoint is actually flushed. We only forward when the
-// replication is strictly beyond the barrier, or when ordering guarantees it (replication is in a
-// syncpoint barrier at the same ts while `event` is a DDL barrier).
+// A working dispatcher's checkpoint at a DDL timestamp includes that DDL. In
+// MySQL recovery, an unfinished DDL at T restarts at T-1, while a completed DDL
+// restarts at T. An unfinished syncpoint may restart at T as well, so equality
+// must never establish syncpoint completion. Initializing dispatchers only have
+// a requested start position and cannot establish completion through equality.
 func forwardBarrierEvent(replication *replica.SpanReplication, event *BarrierEvent) bool {
-	if replication.GetStatus().CheckpointTs > event.commitTs {
+	status := replication.GetStatus()
+	if status.CheckpointTs > event.commitTs {
+		return true
+	}
+	if !event.isSyncPoint && status.ComponentStatus == heartbeatpb.ComponentState_Working &&
+		status.CheckpointTs == event.commitTs {
 		return true
 	}
 

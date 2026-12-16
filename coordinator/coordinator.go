@@ -230,12 +230,12 @@ func (c *coordinator) run(ctx context.Context) error {
 	gcTicker := time.NewTicker(c.gcTickInterval)
 	defer gcTicker.Stop()
 	gcTicks := gcTicker.C
-	var gcRefreshed <-chan struct{}
+	var gcRefreshed <-chan map[uint32]keyspaceGCRefresh
 	if kerneltype.IsNextGen() {
 		// PD calls can take longer than processing a checkpoint batch. Use one
 		// worker for refresh and cleanup so they remain serialized.
 		gcCtx, cancelGC := context.WithCancel(ctx)
-		refreshed, done := make(chan struct{}, 1), make(chan struct{})
+		refreshed, done := make(chan map[uint32]keyspaceGCRefresh, 1), make(chan struct{})
 		go func() {
 			defer close(done)
 			c.runNextGenGC(gcCtx, gcTicker.C, refreshed)
@@ -254,8 +254,8 @@ func (c *coordinator) run(ctx context.Context) error {
 		case <-gcTicks:
 			_ = c.updateGCSafepoint(ctx)
 			c.recordGCTick()
-		case <-gcRefreshed:
-			c.checkStaleCheckpoints(ctx)
+		case states := <-gcRefreshed:
+			c.checkStaleCheckpoints(ctx, states)
 		case changes := <-c.changefeedChangeCh:
 			if err := c.saveCheckpointTs(ctx, changes); err != nil {
 				return errors.Trace(err)
@@ -271,18 +271,16 @@ func (c *coordinator) run(ctx context.Context) error {
 	}
 }
 
-func (c *coordinator) runNextGenGC(ctx context.Context, ticks <-chan time.Time, refreshed chan<- struct{}) {
+func (c *coordinator) runNextGenGC(ctx context.Context, ticks <-chan time.Time, refreshed chan<- map[uint32]keyspaceGCRefresh) {
 	for ctx.Err() == nil {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticks:
-			ok, err := c.refreshGCSafepoint(ctx)
-			if err == nil && ok {
-				// The coordinator checks the latest persisted checkpoints when it
-				// consumes this notification. One outstanding check is enough.
+			check, states, _ := c.refreshGCSafepoint(ctx)
+			if check {
 				select {
-				case refreshed <- struct{}{}:
+				case refreshed <- states:
 				default:
 				}
 			}
@@ -410,10 +408,13 @@ func (c *coordinator) checkStaleCheckpointTs(ctx context.Context, changefeed *ch
 
 // checkStaleCheckpoints also checks non-running changefeeds because their
 // checkpoints no longer advance and cannot trigger the heartbeat-driven check.
-func (c *coordinator) checkStaleCheckpoints(ctx context.Context) {
+func (c *coordinator) checkStaleCheckpoints(ctx context.Context, states map[uint32]keyspaceGCRefresh) {
 	for _, cf := range c.controller.changefeedDB.GetAllChangefeeds() {
 		info := cf.GetInfo()
 		if info == nil || !info.NeedBlockGC() {
+			continue
+		}
+		if _, refreshed := states[info.KeyspaceID]; kerneltype.IsNextGen() && !refreshed {
 			continue
 		}
 		c.checkStaleCheckpointTs(ctx, cf, cf.GetLastSavedCheckPointTs())
@@ -643,7 +644,14 @@ func (c *coordinator) updateGlobalGcSafepoint(ctx context.Context) (uint64, erro
 	return gcSafepointUpperBound, errors.Trace(err)
 }
 
-func (c *coordinator) updateAllKeyspaceGcBarriers(ctx context.Context) (map[uint32]uint64, error) {
+// A rejected barrier can still yield fresh PD state for detecting a lost
+// snapshot. Only installed barriers allow temporary protection to be released.
+type keyspaceGCRefresh struct {
+	barrierTS uint64
+	protected bool
+}
+
+func (c *coordinator) updateAllKeyspaceGcBarriers(ctx context.Context) (map[uint32]keyspaceGCRefresh, error) {
 	c.gcMu.Lock()
 	defer c.gcMu.Unlock()
 	c.collectRemovedGCKeyspaces()
@@ -652,7 +660,7 @@ func (c *coordinator) updateAllKeyspaceGcBarriers(ctx context.Context) (map[uint
 	// gc_management_type=keyspace_level while TiCDC is running, so PD uses that
 	// keyspace ID as the scope of its coordinator barrier.
 	checkpoints := c.controller.calculateKeyspaceGCBarrier()
-	barriers := make(map[uint32]uint64, len(checkpoints))
+	barriers := make(map[uint32]keyspaceGCRefresh, len(checkpoints))
 	var barriersMu sync.Mutex
 	var refreshes errgroup.Group
 	refreshes.SetLimit(gcBarrierRefreshConcurrency)
@@ -663,9 +671,9 @@ func (c *coordinator) updateAllKeyspaceGcBarriers(ctx context.Context) (map[uint
 				return err
 			}
 			protected, err := c.gcManager.TryUpdateKeyspaceGCBarrier(ctx, keyspace, checkpointTs-1)
-			if protected {
+			if err == nil {
 				barriersMu.Lock()
-				barriers[keyspace.ID] = checkpointTs - 1
+				barriers[keyspace.ID] = keyspaceGCRefresh{barrierTS: checkpointTs - 1, protected: protected}
 				barriersMu.Unlock()
 			}
 			return err
@@ -682,7 +690,11 @@ func (c *coordinator) updateAllKeyspaceGcBarriers(ctx context.Context) (map[uint
 // gcMu must be held.
 func (c *coordinator) collectRemovedGCKeyspaces() {
 	if c.knownKeyspaceGCBarriers == nil {
-		c.knownKeyspaceGCBarriers = make(map[common.KeyspaceMeta]struct{})
+		c.knownKeyspaceGCBarriers = c.controller.bootstrapRemovedKeyspaces
+		c.controller.bootstrapRemovedKeyspaces = nil
+		if c.knownKeyspaceGCBarriers == nil {
+			c.knownKeyspaceGCBarriers = make(map[common.KeyspaceMeta]struct{})
+		}
 		for _, cf := range c.controller.changefeedDB.GetAllChangefeeds() {
 			c.knownKeyspaceGCBarriers[common.KeyspaceMeta{ID: cf.GetKeyspaceID(), Name: cf.ID.Keyspace()}] = struct{}{}
 		}
@@ -762,38 +774,36 @@ func (c *coordinator) finishGCTick(barrierForKeyspace func(uint32) (uint64, bool
 // On next gen, we should update the gc barrier for all keyspaces
 // Otherwise we should update the global gc safepoint
 func (c *coordinator) updateGCSafepoint(ctx context.Context) error {
-	ok, err := c.refreshGCSafepoint(ctx)
-	if err == nil && ok {
-		c.checkStaleCheckpoints(ctx)
+	check, states, err := c.refreshGCSafepoint(ctx)
+	if check {
+		c.checkStaleCheckpoints(ctx, states)
 	}
 	return err
 }
 
-// refreshGCSafepoint reports whether a tick ran past the bootstrap and failpoint checks.
-func (c *coordinator) refreshGCSafepoint(ctx context.Context) (bool, error) {
+// refreshGCSafepoint reports whether to check stale checkpoints and, in
+// Next-Gen, which keyspaces have fresh GC state even on partial failure.
+func (c *coordinator) refreshGCSafepoint(ctx context.Context) (bool, map[uint32]keyspaceGCRefresh, error) {
 	// Until bootstrap finishes, the in-memory set of changefeeds is incomplete.
 	if !c.Initialized() {
-		return false, nil
+		return false, nil, nil
 	}
 	failpoint.Inject("SkipGCSafepointUpdate", func() {
-		failpoint.Return(false, nil)
+		failpoint.Return(false, nil, nil)
 	})
 	// Cleanup added during this tick must wait for a later successful update.
 	c.gcCleaner.BeginGCTick()
-	var err error
 	if kerneltype.IsNextGen() {
-		var barriers map[uint32]uint64
-		barriers, err = c.updateAllKeyspaceGcBarriers(ctx)
+		states, err := c.updateAllKeyspaceGcBarriers(ctx)
 		c.finishGCTick(func(keyspaceID uint32) (uint64, bool) {
-			ts, ok := barriers[keyspaceID]
-			return ts, ok
+			state := states[keyspaceID]
+			return state.barrierTS, state.protected
 		})
-	} else {
-		var barrierTS uint64
-		barrierTS, err = c.updateGlobalGcSafepoint(ctx)
-		if err == nil {
-			c.finishGCTick(func(uint32) (uint64, bool) { return barrierTS, barrierTS != math.MaxUint64 })
-		}
+		return len(states) > 0, states, err
 	}
-	return true, err
+	barrierTS, err := c.updateGlobalGcSafepoint(ctx)
+	if err == nil {
+		c.finishGCTick(func(uint32) (uint64, bool) { return barrierTS, barrierTS != math.MaxUint64 })
+	}
+	return err == nil, nil, err
 }

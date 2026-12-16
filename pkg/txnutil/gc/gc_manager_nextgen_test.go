@@ -158,10 +158,10 @@ func TestEnsureChangefeedStartTsSafetyUsesServiceSafePointV2WhenEnabled(t *testi
 		expectedErr  string
 	}{
 		{
-			name:         "reject start ts behind minimum safe point",
-			minSafePoint: 200,
+			name:         "reject start ts at minimum safe point",
+			minSafePoint: startTs,
 			expectedErr: "[CDC:ErrStartTsBeforeGC]fail to create or maintain changefeed " +
-				"because start-ts 99 is earlier than or equal to GC safepoint at 200",
+				"because start-ts 99 is earlier than or equal to GC safepoint at 99",
 		},
 		{
 			name:         "accept start ts bigger than the minimum safe point",
@@ -182,7 +182,7 @@ func TestEnsureChangefeedStartTsSafetyUsesServiceSafePointV2WhenEnabled(t *testi
 					require.Equal(t, keyspaceID, id)
 					require.Equal(t, serviceID, gcServiceID)
 					require.Equal(t, int64(60), ttl)
-					require.Equal(t, startTs, safePoint)
+					require.Equal(t, startTs-1, safePoint)
 					return tc.minSafePoint, nil
 				},
 			}
@@ -196,6 +196,28 @@ func TestEnsureChangefeedStartTsSafetyUsesServiceSafePointV2WhenEnabled(t *testi
 			require.EqualError(t, err, tc.expectedErr)
 		})
 	}
+}
+
+func TestLegacyTemporaryProtectionSurvivesCoordinatorRemoval(t *testing.T) {
+	setEnableLegacySafePointForTest(t, true)
+	const keyspaceID = 1
+	const startTs = 100
+	points := map[string]uint64{"coordinator": 90}
+	client := &MockPDClient{
+		SetServiceSafePointV2Func: func(_ context.Context, _ uint32, id string, _ int64, ts uint64) (uint64, error) {
+			points[id] = ts
+			return min(points["coordinator"], ts), nil
+		},
+		DeleteServiceSafePointV2Func: func(_ context.Context, _ uint32, id string) (uint64, error) {
+			delete(points, id)
+			return points["creating"], nil
+		},
+	}
+	// The previous feed disappears after validation but before the new feed
+	// becomes visible to the coordinator.
+	require.NoError(t, EnsureChangefeedStartTsSafety(t.Context(), client, "creating", keyspaceID, ChangefeedTemporaryGCTTL, startTs))
+	require.NoError(t, UnifyDeleteGcSafepoint(t.Context(), client, keyspaceID, "coordinator"))
+	require.Equal(t, map[string]uint64{"creating": startTs - 1}, points)
 }
 
 func TestTryUpdateKeyspaceGCBarrierDoesNotUseServiceSafePointV2WhenDisabled(t *testing.T) {

@@ -32,6 +32,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/common"
 	appcontext "github.com/pingcap/ticdc/pkg/common/context"
 	"github.com/pingcap/ticdc/pkg/config"
+	"github.com/pingcap/ticdc/pkg/config/kerneltype"
 	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/messaging"
 	"github.com/pingcap/ticdc/pkg/metrics"
@@ -82,6 +83,9 @@ type Controller struct {
 	// it's not affected by new node join the cluster.
 	initialized  *atomic.Bool
 	bootstrapper *bootstrap.Bootstrapper[heartbeatpb.CoordinatorBootstrapResponse]
+
+	// Published by initialized.Store(true) and consumed once by the GC worker.
+	bootstrapRemovedKeyspaces map[common.KeyspaceMeta]struct{}
 
 	nodeChanged struct {
 		sync.Mutex
@@ -949,6 +953,14 @@ func (c *Controller) finishBootstrap(ctx context.Context, runningChangefeeds map
 		switch cfMeta.Status.Progress {
 		case config.ProgressStopping, config.ProgressRemoving:
 			remove := cfMeta.Status.Progress == config.ProgressRemoving
+			if remove && kerneltype.IsNextGen() {
+				// Both stop paths erase the feed from the DB before the first GC tick.
+				if c.bootstrapRemovedKeyspaces == nil {
+					c.bootstrapRemovedKeyspaces = make(map[common.KeyspaceMeta]struct{})
+				}
+				keyspace := common.KeyspaceMeta{ID: cfMeta.Info.KeyspaceID, Name: cfID.Keyspace()}
+				c.bootstrapRemovedKeyspaces[keyspace] = struct{}{}
+			}
 			if !ok && len(staleMaintainers) > 0 {
 				c.changefeedDB.StopByChangefeedID(cfID, remove)
 			} else {

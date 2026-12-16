@@ -24,6 +24,7 @@ import (
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/config/kerneltype"
 	"github.com/pingcap/ticdc/utils/heap"
+	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/stretchr/testify/require"
 )
@@ -178,6 +179,45 @@ func TestDDLJobFetcherInputLegacyFormat(t *testing.T) {
 	require.Equal(t, uint64(101), cached[0].Job.StartTS)
 	require.Equal(t, uint64(202), cached[0].Job.BinlogInfo.FinishedTS)
 	require.Equal(t, int64(100), cached[0].Job.ID)
+}
+
+type blockingDDLStorage struct {
+	kv.Storage
+	started chan struct{}
+	release <-chan struct{}
+}
+
+func (s *blockingDDLStorage) CurrentVersion(scope string) (kv.Version, error) {
+	close(s.started)
+	<-s.release
+	return s.Storage.CurrentVersion(scope)
+}
+
+func TestDDLJobFetcherCanceledDuringInitialization(t *testing.T) {
+	helper := commonEvent.NewEventTestHelper(t)
+	t.Cleanup(helper.Close)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	storage := &blockingDDLStorage{Storage: helper.Storage(), started: make(chan struct{}), release: ctx.Done()}
+	fetcher := newDDLJobFetcher(ctx, newTrackingSubscriptionClient(), storage, common.DefaultKeyspaceID, nil, nil)
+	store := &keyspaceSchemaStore{ctx: ctx, cancel: cancel, ddlJobFetcher: fetcher}
+	entries := []common.RawKVEntry{{OpType: common.OpTypePut, Key: []byte("t")}}
+	done := make(chan bool, 1)
+	go func() { done <- fetcher.input(entries, nil) }()
+	select {
+	case <-storage.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("DDL metadata initialization did not start")
+	}
+	require.NoError(t, store.close())
+	select {
+	case await := <-done:
+		require.False(t, await)
+	case <-time.After(5 * time.Second):
+		t.Fatal("canceled DDL callback did not return")
+	}
+	require.Nil(t, fetcher.ddlTableInfo)
+	require.False(t, fetcher.input(entries, nil))
 }
 
 func TestDDLJobFetcherInputJobTableFormat(t *testing.T) {

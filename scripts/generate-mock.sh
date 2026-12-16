@@ -56,6 +56,7 @@ run_mockgen -source pkg/api/v2/processor.go -destination pkg/api/v2/mock/process
 run_mockgen -source pkg/api/v2/changefeed.go -destination pkg/api/v2/mock/changefeed_mock.go -package mock
 run_mockgen -source pkg/api/v2/api_client.go -destination pkg/api/v2/mock/api_client_mock.go -package mock
 run_mockgen -source logservice/logpuller/debug.go -destination logservice/logpuller/mock/debug_info_provider.go -package mock
+run_mockgen -source pkg/filter/filter.go -destination logservice/schemastore/mock/filter_mock.go -package mock
 run_mockgen -source pkg/sink/codec/simple/marshaller.go -destination pkg/sink/codec/simple/mock/marshaller.go
 run_mockgen -source pkg/sink/kafka/admin_client.go -destination pkg/sink/kafka/admin_client_mock.go -package kafka
 run_mockgen -source pkg/sink/kafka/factory.go -destination pkg/sink/kafka/factory_mock.go -package kafka
@@ -68,7 +69,6 @@ run_mockgen -source pkg/txnutil/gc/gc_manager.go -destination pkg/txnutil/gc/gc_
 run_mockgen -source pkg/txnutil/gc/gc_client.go -destination pkg/txnutil/gc/gc_client_mock.go -package gc
 run_mockgen -source pkg/redo/writer/writer.go -destination pkg/redo/writer/writer_mock.go -package writer
 run_mockgen -source downstreamadapter/sink/sink.go -destination downstreamadapter/sink/mock/sink_mock.go -package mock
-run_mockgen -source cmd/consumer/source/source.go -destination cmd/consumer/source/mock/source_mock.go -package mock
 run_mockgen -destination pkg/messaging/mock/message_center_mock.go -package mock github.com/pingcap/ticdc/pkg/messaging MessageCenter
 
 wait_for_batch

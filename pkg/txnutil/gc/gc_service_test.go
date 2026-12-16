@@ -59,7 +59,7 @@ func TestCheckSafetyOfStartTs(t *testing.T) {
 			"service1":                           60,
 			"service2":                           80,
 			"service3":                           70,
-			"ticdc-creating-default_changefeed2": 65,
+			"ticdc-creating-default_changefeed2": 64,
 		})
 		err = UndoEnsureChangefeedStartTsSafety(ctx, pdCli,
 			0,

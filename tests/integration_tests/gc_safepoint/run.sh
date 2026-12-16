@@ -125,10 +125,7 @@ function resume_and_check_gc_protection() {
 	cdc_cli_changefeed resume --server="$server" --changefeed-id="$changefeed" \
 		--overwrite-checkpoint-ts="$resume_ts" --no-confirm
 	resume_key=$(ETCDCTL_API=3 etcdctl --endpoints="$pd_addr" get "$resume_prefix" --prefix --keys-only)
-	expected=$resume_ts
-	if [ "$native" = 1 ]; then
-		expected=$((resume_ts - 1))
-	fi
+	expected=$((resume_ts - 1))
 	actual=$(get_service_safepoint_ts "$pd_addr" "$resume_key")
 	if [ "$actual" != "$expected" ]; then
 		echo "resume safepoint ${actual:-missing}, expected $expected"
