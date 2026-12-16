@@ -1156,10 +1156,9 @@ func TestRemoveLastChangefeedDeletesSafepoint(t *testing.T) {
 			return nil
 		})
 	} else {
+		// A new coordinator can inherit the PD barrier and lose the last feed
+		// before its first refresh. There is no previous tick to diff against.
 		keyspace := common.KeyspaceMeta{ID: 1, Name: cfID.Keyspace()}
-		gcManager.EXPECT().TryUpdateKeyspaceGCBarrier(gomock.Any(), keyspace, uint64(100)).Return(true, nil)
-		_, err := co.updateAllKeyspaceGcBarriers(t.Context())
-		require.NoError(t, err)
 		gcManager.EXPECT().DeleteKeyspaceGCBarrier(gomock.Any(), keyspace).Return(nil)
 	}
 
@@ -1186,9 +1185,11 @@ func TestRemoveLastChangefeedDeletesSafepoint(t *testing.T) {
 		require.True(t, deleted.Load())
 		return
 	}
-	// Next-Gen releases the previous barrier on the next GC tick.
-	_, err := co.updateAllKeyspaceGcBarriers(context.Background())
-	require.NoError(t, err)
+	// The first tick consumes the removal and the second must not repeat it.
+	for range 2 {
+		_, err := co.updateAllKeyspaceGcBarriers(t.Context())
+		require.NoError(t, err)
+	}
 	require.NotContains(t, co.previousKeyspaceCheckpoints, common.KeyspaceMeta{ID: 1, Name: cfID.Keyspace()})
 }
 

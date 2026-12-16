@@ -607,6 +607,14 @@ type keyspaceGCRefresh struct {
 
 func (c *coordinator) updateAllKeyspaceGcBarriers(ctx context.Context) (map[uint32]keyspaceGCRefresh, error) {
 	checkpoints := c.controller.calculateKeyspaceGCBarrier()
+	// A removal before the first tick has no previous snapshot. If a removal
+	// races this snapshot, any keyspace still in it is checked again next tick.
+	cleanup := c.controller.changefeedDB.TakePendingKeyspaceGCCleanup()
+	for keyspace := range c.previousKeyspaceCheckpoints {
+		if _, active := checkpoints[keyspace]; !active {
+			cleanup[keyspace] = struct{}{}
+		}
+	}
 	barriers := make(map[uint32]keyspaceGCRefresh, len(checkpoints))
 	var barriersMu sync.Mutex
 	var refreshes errgroup.Group
@@ -632,7 +640,7 @@ func (c *coordinator) updateAllKeyspaceGcBarriers(ctx context.Context) (map[uint
 	deleteCtx, cancel := context.WithTimeout(ctx, gcBarrierCleanupTimeout)
 	defer cancel()
 	failed := 0
-	for keyspace := range c.previousKeyspaceCheckpoints {
+	for keyspace := range cleanup {
 		if _, active := checkpoints[keyspace]; active {
 			continue
 		}
