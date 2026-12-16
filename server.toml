@@ -8,7 +8,7 @@
 enabled = true
 # Split a subscription only when its Region count exceeds this value (minimum 200000).
 region-threshold = 500000
-# Target Region count per internal span, from 50000 to region-threshold inclusive.
+# Target Region count per internal span (minimum 50000). This may exceed region-threshold.
 # The last span may contain fewer Regions.
 # Span boundaries stay fixed even if TiKV later splits or merges Regions.
 region-count-per-span = 100000

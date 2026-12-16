@@ -89,13 +89,13 @@ enabled = false
 		{500000, 100000, true},
 		{200000, 50000, true},
 		{200000, 200000, true},
+		{500000, 500001, true},
 		{199999, 50000, false},
 		{200000, 49999, false},
 		{0, 100000, false},
 		{-1, 100000, false},
 		{500000, 0, false},
 		{500000, -1, false},
-		{500000, 500001, false},
 	} {
 		cfg := GetDefaultServerConfig()
 		cfg.Debug.Puller.SpanSplit.RegionThreshold = test.threshold
@@ -103,6 +103,7 @@ enabled = false
 		err := cfg.ValidateAndAdjust()
 		if test.valid {
 			require.NoError(t, err)
+			require.Equal(t, test.perSpan, cfg.Debug.Puller.SpanSplit.RegionCountPerSpan)
 		} else {
 			require.True(t, errors.ErrInvalidServerOption.Equal(err))
 			require.ErrorContains(t, err, "debug.puller.span-split.")

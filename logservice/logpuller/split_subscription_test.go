@@ -36,16 +36,24 @@ import (
 func TestSpanSplitPlan(t *testing.T) {
 	for _, test := range []struct {
 		regions int
+		perSpan int
 		spans   int
 	}{
-		{1, 1}, {4, 1}, {5, 1}, {6, 3}, {7, 4},
+		{1, 2, 1},
+		{4, 2, 1},
+		{5, 2, 1},
+		{6, 2, 3},
+		{7, 2, 4},
+		{6, 7, 1},
+		{7, 7, 1},
+		{8, 7, 2},
 	} {
-		t.Run(fmt.Sprint(test.regions), func(t *testing.T) {
+		t.Run(fmt.Sprintf("regions=%d/perSpan=%d", test.regions, test.perSpan), func(t *testing.T) {
 			original := heartbeatpb.TableSpan{KeyspaceID: 9, TableID: 10, StartKey: []byte("b"), EndKey: []byte("y")}
 			plan := spanSplitPlan{
 				originalSpan: original,
 				startKey:     original.StartKey,
-				config:       config.PullerSplitConfig{RegionThreshold: 5, RegionCountPerSpan: 2},
+				config:       config.PullerSplitConfig{RegionThreshold: 5, RegionCountPerSpan: test.perSpan},
 			}
 			for i := 0; i < test.regions; i++ {
 				end := []byte{byte('c' + i)}

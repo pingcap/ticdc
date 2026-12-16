@@ -166,8 +166,8 @@ type PullerSplitConfig struct {
 	// EnableSpanSplit counts Regions at subscription creation and enables
 	// splitting when the count exceeds RegionThreshold. Enabled by default.
 	EnableSpanSplit bool `toml:"enabled" json:"enabled"`
-	// RegionThreshold is the Region count above which one subscription is split.
-	// A subscription covering exactly this many Regions keeps its original span.
+	// RegionThreshold is the Region count above which a subscription can split.
+	// Splitting requires more Regions than both RegionThreshold and RegionCountPerSpan.
 	RegionThreshold int `toml:"region-threshold" json:"region_threshold"`
 	// RegionCountPerSpan is the target number of Regions per internal span at
 	// creation; the last span may have fewer. The chosen key boundaries remain
@@ -184,15 +184,15 @@ func NewDefaultPullerSplitConfig() *PullerSplitConfig {
 	}
 }
 
-// Validate checks the minimum Region counts and rejects targets above the split threshold.
+// Validate checks the minimum Region counts for span splitting.
 func (c *PullerSplitConfig) Validate() error {
 	if c.RegionThreshold < 200000 {
 		return cerror.ErrInvalidServerOption.GenWithStackByArgs(
 			"debug.puller.span-split.region-threshold must be at least 200000")
 	}
-	if c.RegionCountPerSpan < 50000 || c.RegionCountPerSpan > c.RegionThreshold {
+	if c.RegionCountPerSpan < 50000 {
 		return cerror.ErrInvalidServerOption.GenWithStackByArgs(
-			"debug.puller.span-split.region-count-per-span must be at least 50000 and no greater than debug.puller.span-split.region-threshold")
+			"debug.puller.span-split.region-count-per-span must be at least 50000")
 	}
 	return nil
 }

@@ -40,17 +40,16 @@ region-threshold = 500000
 region-count-per-span = 100000
 ```
 
-The puller splits a subscription only when its Region count **exceeds**
-`region-threshold`. With the defaults, a subscription covering exactly
-500,000 Regions keeps one span. A subscription covering 1.5 million Regions
-gets 15 children, each with `region-count-per-span` Regions. A subscription
-recreated on another server uses that server's policy.
+The puller splits a subscription only when its Region count **exceeds both**
+`region-threshold` and `region-count-per-span`. With the defaults, a
+subscription covering exactly 500,000 Regions keeps one span. A subscription
+covering 1.5 million Regions gets 15 children with 100,000 Regions each.
+A subscription recreated on another server uses that server's policy.
 
 To skip the planning pass and keep the original span, set
 `debug.puller.span-split.enabled = false`. Even when splitting is disabled,
 `region-threshold` must be at least 200,000 and `region-count-per-span` must
-be between 50,000 and `region-threshold`, inclusive. The last span may
-contain fewer than 50,000 Regions.
+be at least 50,000. The last span may contain fewer than 50,000 Regions.
 
 ## 3. Planning and activation
 
