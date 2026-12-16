@@ -83,7 +83,7 @@ enabled = false
 
 	const (
 		thresholdErr = "[CDC:ErrInvalidServerOption]debug.puller.span-split.region-threshold must be at least 200000"
-		perSpanErr   = "[CDC:ErrInvalidServerOption]debug.puller.span-split.region-count-per-span must be at least 50000"
+		perSpanErr   = "[CDC:ErrInvalidServerOption]debug.puller.span-split.region-count-per-span must be at least 100000"
 	)
 	for _, test := range []struct {
 		threshold int
@@ -91,11 +91,11 @@ enabled = false
 		wantErr   string
 	}{
 		{500000, 100000, ""},
-		{200000, 50000, ""},
+		{200000, 100000, ""},
 		{200000, 200000, ""},
 		{500000, 500001, ""},
-		{199999, 50000, thresholdErr},
-		{200000, 49999, perSpanErr},
+		{199999, 100000, thresholdErr},
+		{200000, 99999, perSpanErr},
 		{0, 100000, thresholdErr},
 		{-1, 100000, thresholdErr},
 		{500000, 0, perSpanErr},

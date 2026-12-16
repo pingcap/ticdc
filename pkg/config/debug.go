@@ -189,9 +189,9 @@ func (c *PullerSplitConfig) Validate() error {
 		return errors.ErrInvalidServerOption.GenWithStack(
 			"debug.puller.span-split.region-threshold must be at least 200000")
 	}
-	if c.RegionCountPerSpan < 50000 {
+	if c.RegionCountPerSpan < 100000 {
 		return errors.ErrInvalidServerOption.GenWithStack(
-			"debug.puller.span-split.region-count-per-span must be at least 50000")
+			"debug.puller.span-split.region-count-per-span must be at least 100000")
 	}
 	return nil
 }

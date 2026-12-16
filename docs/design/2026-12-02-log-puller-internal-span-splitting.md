@@ -49,7 +49,7 @@ A subscription recreated on another server uses that server's policy.
 To skip the planning pass and keep the original span, set
 `debug.puller.span-split.enabled = false`. Even when splitting is disabled,
 `region-threshold` must be at least 200,000 and `region-count-per-span` must
-be at least 50,000. The last span may contain fewer than 50,000 Regions.
+be at least 100,000. The last span may contain fewer Regions than the target.
 
 ## 3. Planning and activation
 

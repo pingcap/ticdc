@@ -184,8 +184,9 @@ func NewSubscriptionClient(
 	subClient.splitConfig = pullerConfig.SpanSplit
 	failpoint.Inject("scaleDownSpanSplitRegionCounts", func() {
 		// Let the integration test exercise the minimum settings with 16 Regions.
-		subClient.splitConfig.RegionThreshold /= 25000
-		subClient.splitConfig.RegionCountPerSpan /= 25000
+		const scale = 50000
+		subClient.splitConfig.RegionThreshold /= scale
+		subClient.splitConfig.RegionCountPerSpan /= scale
 	})
 	subClient.memoryQuota = newMemoryQuotaController(
 		pullerConfig.MemoryQuota, pullerConfig.ScanBaseSize)
