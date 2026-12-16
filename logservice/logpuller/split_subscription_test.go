@@ -262,12 +262,10 @@ func testSplitSubscriptionAcknowledgedProgress(t *testing.T) {
 	}
 	checkProgress := func(expected uint64) {
 		t.Helper()
-		select {
-		case actual := <-published:
-			require.Equal(t, expected, actual)
-		case <-time.After(5 * time.Second):
-			t.Fatal("original subscription did not report consumed progress")
-		}
+		// A zero advance interval must not require the clock to advance.
+		synctest.Wait()
+		require.Len(t, published, 1)
+		require.Equal(t, expected, <-published)
 	}
 	spans := []heartbeatpb.TableSpan{
 		{TableID: 1, StartKey: []byte("a"), EndKey: []byte("m")},
@@ -334,6 +332,62 @@ func testSplitSubscriptionAcknowledgedProgress(t *testing.T) {
 	client.Unsubscribe(group.parent.subID)
 	callbacks[3]()
 	checkNoProgress()
+}
+
+func TestSplitSubscriptionAdvanceInterval(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		published := make(chan uint64, 4)
+		client, group := newSplitSubscriptionForTest(t, nil, func(ts uint64) {
+			published <- ts
+		})
+		group.parent.advanceInterval = 100
+		children := group.prepare([]heartbeatpb.TableSpan{
+			{TableID: 1, StartKey: []byte("a"), EndKey: []byte("m")},
+			{TableID: 1, StartKey: []byte("m"), EndKey: []byte("t")},
+			{TableID: 1, StartKey: []byte("t"), EndKey: []byte("z")},
+		})
+		left, middle, right := children[0], children[1], children[2]
+		check := func(expected ...uint64) {
+			t.Helper()
+			synctest.Wait()
+			require.Len(t, published, len(expected))
+			for _, ts := range expected {
+				require.Equal(t, ts, <-published)
+			}
+		}
+
+		// Each child reports every 100 ms, staggered by 40 ms. The first
+		// minimum is published as soon as the last child reports.
+		left.advanceResolvedTs(10)
+		time.Sleep(40 * time.Millisecond)
+		middle.advanceResolvedTs(20)
+		time.Sleep(40 * time.Millisecond)
+		right.advanceResolvedTs(30)
+		check(10)
+
+		// The minimum changes twice in the next interval.
+		// No further report is needed to publish the latest minimum on time.
+		time.Sleep(20 * time.Millisecond)
+		left.advanceResolvedTs(40)
+		check()
+		time.Sleep(40 * time.Millisecond)
+		middle.advanceResolvedTs(50)
+		check()
+		time.Sleep(39 * time.Millisecond)
+		check()
+		time.Sleep(time.Millisecond)
+		check(30)
+
+		// After an idle interval, progress is immediately eligible again.
+		time.Sleep(150 * time.Millisecond)
+		right.advanceResolvedTs(60)
+		check(40)
+		left.advanceResolvedTs(70)
+		check()
+		client.Unsubscribe(group.parent.subID)
+		time.Sleep(100 * time.Millisecond)
+		check()
+	})
 }
 
 func TestSplitSubscriptionConcurrentProgress(t *testing.T) {

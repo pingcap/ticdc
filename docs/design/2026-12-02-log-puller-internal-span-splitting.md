@@ -177,6 +177,12 @@ and signal the publisher without waiting for it. Multiple signals can share
 one minimum calculation because the latest values remain available. This can
 skip intermediate timestamps without dropping data batches or completions.
 
+The parent publishes the first minimum immediately. In normal mode it waits
+at least the configured advance interval between notifications, even when
+children report at different times. If progress arrives early, the publisher
+recomputes the minimum at the deadline without waiting for another report.
+Low-latency mode sets the interval to zero and skips this wait.
+
 ## 6. Cancellation and cleanup
 
 Activation and cancellation are mutually exclusive. If cancellation wins,

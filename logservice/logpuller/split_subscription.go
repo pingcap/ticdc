@@ -19,6 +19,7 @@ import (
 	"context"
 	"math"
 	"sync"
+	"time"
 
 	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/ticdc/heartbeatpb"
@@ -110,9 +111,12 @@ type splitSubscription struct {
 	children map[SubscriptionID]*splitSubscriptionProgress
 	// resolvedTs is the last minimum reported to the caller. notified records
 	// whether the first report has been sent, even if it equals parent.startTs.
+	// nextAdvance is the earliest time for the next report, or zero when
+	// the first report is pending or low-latency mode is enabled.
 	// Only the run goroutine accesses these fields.
-	resolvedTs uint64
-	notified   bool
+	resolvedTs  uint64
+	notified    bool
+	nextAdvance time.Time
 	// progressCh coalesces notifications that consumed child progress changed.
 	// The latest values remain in children, so a notification carries no timestamp.
 	progressCh chan struct{}
@@ -204,6 +208,13 @@ func (g *splitSubscription) updateProgress(id SubscriptionID, ts uint64) {
 // resolved timestamp and calls the original progress callback. It starts after
 // all children are registered and exits on unsubscribe or client cancellation.
 func (g *splitSubscription) run(ctx context.Context) {
+	var timer *time.Timer
+	var pending <-chan time.Time
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
 	for {
 		select {
 		case <-ctx.Done():
@@ -211,8 +222,28 @@ func (g *splitSubscription) run(ctx context.Context) {
 		case <-g.stopCh:
 			return
 		case <-g.progressCh:
-			g.advanceResolvedTs()
+			// Child reports can arrive at staggered offsets. Wait for the
+			// parent's deadline without extending it on later reports.
+			if pending != nil {
+				continue
+			}
+			var delay time.Duration
+			if !g.nextAdvance.IsZero() {
+				delay = time.Until(g.nextAdvance)
+			}
+			if delay > 0 {
+				if timer == nil {
+					timer = time.NewTimer(delay)
+				} else {
+					timer.Reset(delay)
+				}
+				pending = timer.C
+				continue
+			}
+		case <-pending:
+			pending = nil
 		}
+		g.advanceResolvedTs()
 	}
 }
 
@@ -240,6 +271,9 @@ func (g *splitSubscription) advanceResolvedTs() {
 	g.resolvedTs = minimum
 	g.notified = true
 	g.parent.recordResolvedTs(minimum)
+	if g.parent.advanceInterval > 0 {
+		g.nextAdvance = time.Now().Add(time.Duration(g.parent.advanceInterval) * time.Millisecond)
+	}
 	g.parent.advanceResolvedTs(minimum)
 }
 
