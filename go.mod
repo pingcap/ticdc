@@ -82,7 +82,7 @@ require (
 	github.com/spf13/pflag v1.0.10
 	github.com/stretchr/testify v1.12.1
 	github.com/thanhpk/randstr v1.0.6
-	github.com/tikv/client-go/v2 v2.0.8-0.20261026065932-c8df6cb58d57
+	github.com/tikv/client-go/v2 v2.0.8-0.20261214022525-7f54d8231795
 	github.com/tikv/pd v1.1.0-beta.0.20260604125942-9f1c47b1e851
 	github.com/tikv/pd/client v0.0.0-20261026064232-6f57b959b168
 	github.com/tinylib/msgp v1.5.0

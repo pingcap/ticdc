@@ -990,6 +990,8 @@ github.com/tidwall/tinyqueue v0.1.1 h1:SpNEvEggbpyN5DIReaJ2/1ndroY8iyEGxPYxoSaym
 github.com/tidwall/tinyqueue v0.1.1/go.mod h1:O/QNHwrnjqr6IHItYrzoHAKYhBkLI67Q096fQP5zMYw=
 github.com/tikv/client-go/v2 v2.0.8-0.20261026065932-c8df6cb58d57 h1:CMNNTiDT3j7TqD75nFVA+2AhBGA67OytOcDVjF+hkXw=
 github.com/tikv/client-go/v2 v2.0.8-0.20261026065932-c8df6cb58d57/go.mod h1:9PRG3r0nm23DK1lrzneYRFefRRXWYH+8O06rxSrSxRc=
+github.com/tikv/client-go/v2 v2.0.8-0.20261214022525-7f54d8231795 h1:rRnavUsC+DJ3fmpZgezTVRiuACCxT3MgtizKcgS4Te4=
+github.com/tikv/client-go/v2 v2.0.8-0.20261214022525-7f54d8231795/go.mod h1:9PRG3r0nm23DK1lrzneYRFefRRXWYH+8O06rxSrSxRc=
 github.com/tikv/pd v1.1.0-beta.0.20260604125942-9f1c47b1e851 h1:2beLPo1vMSw9gpdcC5Fam/P5HaXRPmX4TEN2fv+7nKE=
 github.com/tikv/pd v1.1.0-beta.0.20260604125942-9f1c47b1e851/go.mod h1:Pb3H0cSkdiEdj761wzNziNHFOLVYuQmNgxQKp35UoxQ=
 github.com/tikv/pd/client v0.0.0-20261026064232-6f57b959b168 h1:s4vBlmNzH7HI7ZQWGlRLY+3b0yNCC2KS1SxONDI5Qp0=
