@@ -97,12 +97,15 @@ run() {
 	check_replication
 
 	# One transaction modifies rows across the internal spans after initialization.
-	run_sql 'BEGIN;
+	mysql -h "$UP_TIDB_HOST" -P "$UP_TIDB_PORT" -uroot -e 'BEGIN;
 		UPDATE puller_span_split.t SET val = val + 100;
 		DELETE FROM puller_span_split.t WHERE id % 4 = 1;
 		INSERT INTO puller_span_split.t SELECT id + 2, id + 202 FROM puller_span_split.t WHERE id % 4 = 0;
-		COMMIT;' "$UP_TIDB_HOST" "$UP_TIDB_PORT"
+		COMMIT;'
 	check_replication
+	# The row count is unchanged. Check the ordered rows for the update of 0,
+	# deletion of 1 and insertion of 2 even if both sides still match.
+	head -n 2 "$WORK_DIR/upstream.tsv" | diff -u <(printf '0\t100\n2\t202\n') -
 	cleanup_process "$CDC_BINARY"
 }
 
