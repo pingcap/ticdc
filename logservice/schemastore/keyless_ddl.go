@@ -145,9 +145,8 @@ func (p *persistentStorage) loadKeylessRepairBase(event *PersistedDDLEvent) (boo
 // Successful proofs (including never-eligible tables) are cached per DDL, so
 // late discovery cannot overwrite another table lifetime's persisted state.
 func (p *persistentStorage) resolveKeylessRepairDDL(event *PersistedDDLEvent, f filter.Filter) error {
-	if f == nil || f.IsForceReplicateEnabled() ||
-		f.ShouldIgnoreTable(event.SchemaName, event.TableName) ||
-		!event.isKeylessRepairCandidate() || !event.hasOnlyKeylessRepairOperations() {
+	if !event.isKeylessRepairCandidate() || f == nil || f.IsForceReplicateEnabled() ||
+		f.ShouldIgnoreTable(event.SchemaName, event.TableName) || !event.hasOnlyKeylessRepairOperations() {
 		return nil
 	}
 	if proof, ok := p.keylessRepairProofs.Load(event.FinishedTs); ok {

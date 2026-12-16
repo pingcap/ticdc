@@ -15,9 +15,9 @@ package dispatchermanager
 
 import (
 	"context"
-	"math"
 	"time"
 
+	"github.com/pingcap/failpoint"
 	"github.com/pingcap/log"
 	"github.com/pingcap/ticdc/downstreamadapter/dispatcher"
 	"github.com/pingcap/ticdc/downstreamadapter/eventcollector"
@@ -182,19 +182,7 @@ func (e *DispatcherManager) newRedoDispatchers(infos map[common.DispatcherID]dis
 		return nil
 	}
 
-	if e.latestRedoWatermark.Get().CheckpointTs == 0 {
-		// If the checkpointTs is 0, means there is no dispatchers before. So we need to init it with the smallest startTs of these dispatchers
-		smallestStartTs := int64(math.MaxInt64)
-		for _, startTs := range startTsList {
-			if startTs < smallestStartTs {
-				smallestStartTs = startTs
-			}
-		}
-		e.latestRedoWatermark.Set(&heartbeatpb.Watermark{
-			CheckpointTs: uint64(smallestStartTs),
-			ResolvedTs:   uint64(smallestStartTs),
-		})
-	}
+	e.redoDispatcherMap.initializeWatermark(&e.latestRedoWatermark, startTsList)
 
 	for idx, id := range dispatcherIds {
 		rd := dispatcher.NewRedoDispatcher(
@@ -220,15 +208,18 @@ func (e *DispatcherManager) newRedoDispatchers(infos map[common.DispatcherID]dis
 			rd.Remove()
 			return newWritePathClosedError()
 		}
+		// Register progress and its generation before event delivery can report Working.
+		e.redoDispatcherMap.Set(rd.GetId(), rd)
 		if rd.IsTableTriggerDispatcher() {
 			e.SetTableTriggerRedoDispatcher(rd)
 		} else {
 			e.redoSchemaIDToDispatchers.Set(schemaIds[idx], id)
+			failpoint.Inject("beforeRegisterDispatcher", func() {
+				failpoint.Call("github.com/pingcap/ticdc/downstreamadapter/dispatchermanager/beforeRegisterDispatcher", rd)
+			})
 			appcontext.GetService[*eventcollector.EventCollector](appcontext.EventCollector).AddDispatcher(rd, e.redoQuota)
 		}
 
-		redoSeq := e.redoDispatcherMap.Set(rd.GetId(), rd)
-		rd.SetSeq(redoSeq)
 		e.writePathMu.Unlock()
 
 		if rd.IsTableTriggerDispatcher() {
@@ -296,11 +287,14 @@ func (e *DispatcherManager) mergeRedoDispatcher(dispatcherIDs []common.Dispatche
 		return nil
 	}
 	registerMergeDispatcher(e.changefeedID, dispatcherIDs, e.redoDispatcherMap, mergedDispatcherID, mergedDispatcher, e.redoSchemaIDToDispatchers, e.metricRedoEventDispatcherCount, e.redoQuota)
+	e.bindMergeOperator(mergedDispatcher)
 	e.writePathMu.Unlock()
 	return newMergeCheckTask(e, mergedDispatcher, dispatcherIDs)
 }
 
 func (e *DispatcherManager) cleanRedoDispatcher(id common.DispatcherID, schemaID int64) {
+	e.writePathMu.Lock()
+	defer e.writePathMu.Unlock()
 	e.redoDispatcherMap.Delete(id)
 	e.redoSchemaIDToDispatchers.Delete(schemaID, id)
 	e.currentOperatorMap.Delete(id)

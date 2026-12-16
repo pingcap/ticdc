@@ -194,7 +194,7 @@ func TestPitrRefreshFailureReportsWithoutRegistry(t *testing.T) {
 	require.True(t, local.ingestionStopped.Load())
 	require.Empty(t, local.unsortedCache.fetchSortedDDLEventBeforeTS(120))
 	s := &schemaStore{keyspaceSchemaStoreMap: map[uint32]*keyspaceSchemaStore{0: local}}
-	events, end, err := s.FetchTableTriggerDDLEvents(common.DefaultKeyspace, common.NewDispatcherID(), nil, nil, 90, 100)
+	events, end, err := s.FetchTableTriggerDDLEvents(common.DefaultKeyspace, common.NewDispatcherID(), nil, nil, 90, 0, 100)
 	require.NoError(t, err)
 	require.Equal(t, uint64(90), end)
 	require.Len(t, events, 1)
@@ -202,6 +202,13 @@ func TestPitrRefreshFailureReportsWithoutRegistry(t *testing.T) {
 	require.Error(t, local.waitResolvedTs(context.Background(), 0, 100, 0, nil))
 	local.recordSchemaError(100, 0, 0, errors.ErrUnmarshalFailed.GenWithStackByArgs())
 	require.Len(t, local.schemaErrors, 1)
+	// A failure beyond the requested end must not block a bounded changefeed.
+	local.resolvedTs.Store(99)
+	events, end, err = s.FetchTableTriggerDDLEvents(common.DefaultKeyspace, common.NewDispatcherID(), nil, nil, 90, 98, 100)
+	require.NoError(t, err)
+	require.Empty(t, events)
+	require.Equal(t, uint64(98), end)
+	local.resolvedTs.Store(90)
 	// A known table's terminal admission failure only stops feeds selecting it.
 	local.schemaErrors = nil
 	p.databaseMap[1] = &BasicDatabaseInfo{Name: "shop", Tables: map[int64]bool{2: true}}
@@ -313,7 +320,7 @@ func TestFailedRefreshIsolatesProgress(t *testing.T) {
 			for _, db := range []string{"shop", "other"} {
 				f, err := filter.NewFilter(&config.FilterConfig{Rules: []string{db + ".*"}}, "", false, false)
 				require.NoError(t, err)
-				events, end, err := store.FetchTableTriggerDDLEvents(common.DefaultKeyspace, common.NewDispatcherID(), f, nil, 90, 100)
+				events, end, err := store.FetchTableTriggerDDLEvents(common.DefaultKeyspace, common.NewDispatcherID(), f, nil, 90, 0, 100)
 				require.NoError(t, err)
 				require.Len(t, events, 1)
 				if db == "shop" {

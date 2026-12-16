@@ -45,6 +45,7 @@ var mockChangefeedID = common.NewChangeFeedIDWithName("dispatcher_stat_test", co
 type mockDispatcher struct {
 	dispatcher.EventDispatcher
 	startTs        uint64
+	targetTs       uint64
 	id             common.DispatcherID
 	changefeedID   common.ChangeFeedID
 	handleEvents   func(events []dispatcher.DispatcherEvent, wakeCallback func()) (block bool)
@@ -81,6 +82,10 @@ func newDispatcherStatForTest(target dispatcher.DispatcherService, readyCallback
 
 func (m *mockDispatcher) GetStartTs() uint64 {
 	return m.startTs
+}
+
+func (m *mockDispatcher) GetTargetTs() uint64 {
+	return m.targetTs
 }
 
 func (m *mockDispatcher) GetMode() int64 {
@@ -1857,6 +1862,31 @@ func TestDispatcherRequestsCarryLowLatencyMode(t *testing.T) {
 
 	require.True(t, stat.session.newDispatcherRegisterRequest("local", false).LowLatencyMode)
 	require.True(t, stat.session.newDispatcherResetRequest("local", 100, 1).LowLatencyMode)
+}
+
+func TestDispatcherRequestsCarryTargetTs(t *testing.T) {
+	mock := newMockDispatcher(common.NewDispatcherID(), 80)
+	mock.targetTs = 100
+	stat := newDispatcherStatForTest(mock, nil)
+	for _, request := range []*messaging.DispatcherRequest{
+		stat.session.newDispatcherRegisterRequest("local", false),
+		stat.session.newDispatcherRegisterRequest("remote", true),
+		stat.session.newDispatcherResetRequest("remote", 90, 2),
+	} {
+		encoded, err := request.Marshal()
+		require.NoError(t, err)
+		decoded := messaging.DispatcherRequest{DispatcherRequest: &eventpb.DispatcherRequest{}}
+		require.NoError(t, decoded.Unmarshal(encoded))
+		require.Equal(t, uint64(100), decoded.GetTargetTs())
+		require.Equal(t, request.StartTs, decoded.StartTs)
+		require.Equal(t, request.OnlyReuse, decoded.OnlyReuse)
+	}
+	// An older sender without the field still means unbounded replication.
+	encoded, err := (&eventpb.DispatcherRequest{StartTs: 80}).Marshal()
+	require.NoError(t, err)
+	var decoded eventpb.DispatcherRequest
+	require.NoError(t, decoded.Unmarshal(encoded))
+	require.Zero(t, decoded.GetTargetTs())
 }
 
 func TestCheckpointTsForEventServiceUsesCollectorObservedMaxTs(t *testing.T) {

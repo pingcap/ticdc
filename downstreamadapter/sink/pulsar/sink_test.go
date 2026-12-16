@@ -20,7 +20,6 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/pingcap/ticdc/downstreamadapter/sink/helper"
 	"github.com/pingcap/ticdc/downstreamadapter/sink/statistics"
 	"github.com/pingcap/ticdc/pkg/common"
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
@@ -59,9 +58,8 @@ func newPulsarSinkForTest(t *testing.T) (*sink, error) {
 		eventChan:        chann.NewUnlimitedChannelDefault[*commonEvent.DMLEvent](),
 		rowChan:          chann.NewUnlimitedChannelDefault[*commonEvent.MQRowEvent](),
 
-		protocol:      protocol,
-		partitionRule: helper.GetDDLDispatchRule(protocol),
-		comp:          comp,
+		protocol: protocol,
+		comp:     comp,
 
 		isNormal:   atomic.NewBool(true),
 		statistics: stats,

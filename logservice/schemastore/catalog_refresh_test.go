@@ -176,7 +176,7 @@ func TestPitrRegisterChecksUpstreamGC(t *testing.T) {
 	require.Empty(t, p.tableRegisteredCount)
 	affected, err := filter.NewFilter(&config.FilterConfig{Rules: []string{"db.*"}}, "", false, false)
 	require.NoError(t, err)
-	events, end, err := store.FetchTableTriggerDDLEvents(common.DefaultKeyspace, common.NewDispatcherID(), affected, nil, 100, 100)
+	events, end, err := store.FetchTableTriggerDDLEvents(common.DefaultKeyspace, common.NewDispatcherID(), affected, nil, 100, 0, 100)
 	require.NoError(t, err)
 	require.Equal(t, uint64(1000), end)
 	require.Empty(t, events)

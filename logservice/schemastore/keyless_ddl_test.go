@@ -81,7 +81,7 @@ func TestKeylessRepairDDLDeliveryAndReplay(t *testing.T) {
 				}
 				f, err := filter.NewFilter(cfg, "", false, tc.force)
 				require.NoError(t, err)
-				events, err := p.fetchTableTriggerDDLEvents(f, nil, create.BinlogInfo.FinishedTS, 20)
+				events, err := p.fetchTableTriggerDDLEvents(f, nil, create.BinlogInfo.FinishedTS, 0, 20)
 				require.NoError(t, err)
 				if tc.force || tc.exclude {
 					require.Empty(t, events)
@@ -125,7 +125,7 @@ func TestKeylessRepairDoesNotAdmitNeverEligibleTable(t *testing.T) {
 	require.NoError(t, p.handleDDLJob(index))
 	f, err := filter.NewFilter(&config.FilterConfig{Rules: []string{"test.*"}}, "", false, false)
 	require.NoError(t, err)
-	events, err := p.fetchTableTriggerDDLEvents(f, nil, create.BinlogInfo.FinishedTS, 10)
+	events, err := p.fetchTableTriggerDDLEvents(f, nil, create.BinlogInfo.FinishedTS, 0, 10)
 	require.NoError(t, err)
 	require.Empty(t, events)
 }
@@ -160,7 +160,7 @@ func TestKeylessRepairProvenanceSurvivesPartitionReplacementAndGC(t *testing.T) 
 			require.NoError(t, p.handleDDLJob(index))
 			f, err := filter.NewFilter(&config.FilterConfig{Rules: []string{"test.*"}}, "", false, false)
 			require.NoError(t, err)
-			events, err := p.fetchTableTriggerDDLEvents(f, nil, truncate.BinlogInfo.FinishedTS, 10)
+			events, err := p.fetchTableTriggerDDLEvents(f, nil, truncate.BinlogInfo.FinishedTS, 0, 10)
 			require.NoError(t, err)
 			require.Len(t, events, 1)
 			require.Equal(t, index.BinlogInfo.FinishedTS, events[0].FinishedTs)
@@ -262,7 +262,7 @@ func TestKeylessRepairDependencies(t *testing.T) {
 		}
 		f, err := filter.NewFilter(&config.FilterConfig{Rules: []string{"test.*"}}, "", false, false)
 		require.NoError(t, err)
-		events, err := p.fetchTableTriggerDDLEvents(f, nil, create.BinlogInfo.FinishedTS, 20)
+		events, err := p.fetchTableTriggerDDLEvents(f, nil, create.BinlogInfo.FinishedTS, 0, 20)
 		require.NoError(t, err)
 		var commits []uint64
 		for _, event := range events {
@@ -315,13 +315,13 @@ func TestKeylessRepairProductionInitialization(t *testing.T) {
 	require.NoError(t, p.handleDDLJob(goodIndex))
 	f, err := filter.NewFilter(&config.FilterConfig{Rules: []string{"test.*"}}, "", false, false)
 	require.NoError(t, err)
-	events, err := p.fetchTableTriggerDDLEvents(f, nil, boundary.Ver, 10)
+	events, err := p.fetchTableTriggerDDLEvents(f, nil, boundary.Ver, 0, 10)
 	require.NoError(t, err)
 	require.Len(t, events, 1)
 	require.Equal(t, goodIndex.BinlogInfo.FinishedTS, events[0].FinishedTs)
 	neverIndex := h.DDL2Job("alter table never_eligible add index idx_v(v)")
 	require.NoError(t, p.handleDDLJob(neverIndex))
-	events, err = p.fetchTableTriggerDDLEvents(f, nil, goodIndex.BinlogInfo.FinishedTS, 10)
+	events, err = p.fetchTableTriggerDDLEvents(f, nil, goodIndex.BinlogInfo.FinishedTS, 0, 10)
 	require.NoError(t, err)
 	require.Empty(t, events)
 	require.Contains(t, p.tableMap, never.TableID)
@@ -437,7 +437,7 @@ func TestKeylessRepairDeliveredLossSchema(t *testing.T) {
 			}
 			f, err := filter.NewFilter(cfg, "", false, false)
 			require.NoError(t, err)
-			events, err := p.fetchTableTriggerDDLEvents(f, nil, create.BinlogInfo.FinishedTS, 10)
+			events, err := p.fetchTableTriggerDDLEvents(f, nil, create.BinlogInfo.FinishedTS, 0, 10)
 			require.NoError(t, err)
 			if ignoreLoss {
 				require.Len(t, events, 1)
@@ -482,7 +482,7 @@ func TestKeylessRepairIgnoredLossSchema(t *testing.T) {
 					}
 					f, err := filter.NewFilter(cfg, "", false, false)
 					require.NoError(t, err)
-					events, err := p.fetchTableTriggerDDLEvents(f, nil, rename.BinlogInfo.FinishedTS, 10)
+					events, err := p.fetchTableTriggerDDLEvents(f, nil, rename.BinlogInfo.FinishedTS, 0, 10)
 					require.NoError(t, err)
 					if ignored {
 						require.Len(t, events, 1)
@@ -517,18 +517,18 @@ func TestKeylessRepairFreshCapture(t *testing.T) {
 	require.NoError(t, p.handleDDLJob(index))
 	f, err := filter.NewFilter(&config.FilterConfig{Rules: []string{"test.*"}}, "", false, false)
 	require.NoError(t, err)
-	events, err := p.fetchTableTriggerDDLEvents(f, nil, boundary.Ver, 10)
+	events, err := p.fetchTableTriggerDDLEvents(f, nil, boundary.Ver, 0, 10)
 	require.NoError(t, err)
 	require.Len(t, events, 1)
 	require.Equal(t, index.BinlogInfo.FinishedTS, events[0].FinishedTs)
 	require.Empty(t, events[0].Err)
 	require.Equal(t, 1, reads)
-	_, err = p.fetchTableTriggerDDLEvents(f, nil, boundary.Ver, 10)
+	_, err = p.fetchTableTriggerDDLEvents(f, nil, boundary.Ver, 0, 10)
 	require.NoError(t, err)
 	require.Equal(t, 1, reads, "proof must be cached for the same historical event")
 	never := h.DDL2Job("alter table never_eligible add index idx_v(v)")
 	require.NoError(t, p.handleDDLJob(never))
-	events, err = p.fetchTableTriggerDDLEvents(f, nil, index.BinlogInfo.FinishedTS, 10)
+	events, err = p.fetchTableTriggerDDLEvents(f, nil, index.BinlogInfo.FinishedTS, 0, 10)
 	require.NoError(t, err)
 	require.Empty(t, events)
 }
@@ -624,7 +624,7 @@ func TestKeylessRepairUnknownHistoryFailsExplicitly(t *testing.T) {
 			f, err := filter.NewFilter(&config.FilterConfig{Rules: tc.rules}, "", false, tc.force)
 			require.NoError(t, err)
 			before := reads
-			events, end, err := schema.FetchTableTriggerDDLEvents(common.DefaultKeyspace, common.NewDispatcherID(), f, nil, boundary.Ver, 10)
+			events, end, err := schema.FetchTableTriggerDDLEvents(common.DefaultKeyspace, common.NewDispatcherID(), f, nil, boundary.Ver, 0, 10)
 			require.NoError(t, err)
 			if tc.wantError {
 				require.Equal(t, boundary.Ver, end)
@@ -650,7 +650,7 @@ func TestKeylessRepairUnknownHistoryFailsExplicitly(t *testing.T) {
 	p.ctx = canceled
 	retryFilter, err := filter.NewFilter(&config.FilterConfig{Rules: []string{"test.*"}}, "", false, false)
 	require.NoError(t, err)
-	retryEvents, _, err := schema.FetchTableTriggerDDLEvents(common.DefaultKeyspace, common.NewDispatcherID(), retryFilter, nil, boundary.Ver, 10)
+	retryEvents, _, err := schema.FetchTableTriggerDDLEvents(common.DefaultKeyspace, common.NewDispatcherID(), retryFilter, nil, boundary.Ver, 0, 10)
 	p.ctx = oldCtx
 	require.ErrorIs(t, err, context.Canceled)
 	require.Empty(t, retryEvents)
@@ -659,7 +659,7 @@ func TestKeylessRepairUnknownHistoryFailsExplicitly(t *testing.T) {
 	defer failpoint.Disable(failName)
 	selected, err := filter.NewFilter(&config.FilterConfig{Rules: []string{"test.*"}}, "", false, false)
 	require.NoError(t, err)
-	events, _, err := schema.FetchTableTriggerDDLEvents(common.DefaultKeyspace, common.NewDispatcherID(), selected, nil, boundary.Ver, 10)
+	events, _, err := schema.FetchTableTriggerDDLEvents(common.DefaultKeyspace, common.NewDispatcherID(), selected, nil, boundary.Ver, 0, 10)
 	require.NoError(t, err)
 	require.Len(t, events, 1)
 	require.Contains(t, events[0].Err, "injected keyless repair history failure")
@@ -691,7 +691,7 @@ func TestKeylessRepairRecoveredLifetimeDoesNotInheritProof(t *testing.T) {
 	require.NoError(t, p.handleDDLJob(index))
 	f, err := filter.NewFilter(&config.FilterConfig{Rules: []string{"test.*"}}, "", false, false)
 	require.NoError(t, err)
-	events, err := p.fetchTableTriggerDDLEvents(f, nil, boundary.Ver, 10)
+	events, err := p.fetchTableTriggerDDLEvents(f, nil, boundary.Ver, 0, 10)
 	require.NoError(t, err)
 	require.Empty(t, events, "a recovered keyless lifetime cannot reuse pre-drop eligibility")
 }
@@ -732,7 +732,7 @@ func TestKeylessHistoryScanLimitIsChangefeedScoped(t *testing.T) {
 	for _, rules := range [][]string{{"other.*"}, {"test.*"}, {"other.*"}} {
 		f, err := filter.NewFilter(&config.FilterConfig{Rules: rules}, "", false, false)
 		require.NoError(t, err)
-		events, err := p.fetchTableTriggerDDLEvents(f, nil, boundary.Ver, 10)
+		events, err := p.fetchTableTriggerDDLEvents(f, nil, boundary.Ver, 0, 10)
 		require.NoError(t, err)
 		if rules[0] == "test.*" {
 			require.Len(t, events, 1)

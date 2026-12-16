@@ -71,41 +71,51 @@ func (w *Writer) prepareDMLs(events []*commonEvent.DMLEvent) (*preparedDMLs, err
 	dmls := dmlsPool.Get().(*preparedDMLs)
 	dmls.reset()
 
-	// calculate metrics
+	// Calculate metrics and check whether all events belong to the same table and schema version.
+	sameGroup := len(events) > 0
 	for _, event := range events {
 		dmls.rowCount += int(event.Len())
 		if len(dmls.tsPairs) == 0 || dmls.tsPairs[len(dmls.tsPairs)-1].startTs != event.StartTs {
 			dmls.tsPairs = append(dmls.tsPairs, tsPair{startTs: event.StartTs, commitTs: event.CommitTs})
 		}
 		dmls.approximateSize += event.GetSize()
+		if sameGroup && (event.GetTableID() != events[0].GetTableID() || event.TableInfo.GetUpdateTS() != events[0].TableInfo.GetUpdateTS()) {
+			sameGroup = false
+		}
 	}
 
-	// Step 1: group the events by table ID and updateTs
-	eventsGroupSortedByUpdateTs := groupEventsByTable(events)
-
-	// Step 2: prepare the dmls for each group
+	// Step 1 & 2: group the events by table ID and updateTs, then prepare DMLs.
 	var (
 		queryList    []string
 		argsList     [][]interface{}
 		rowTypesList []common.RowType
 	)
+	appendGroup := func(eventsInGroup []*commonEvent.DMLEvent) {
+		tableInfo := eventsInGroup[0].TableInfo
+		switch {
+		case w.cfg.EnableActiveActive:
+			queryList, argsList, rowTypesList = w.genActiveActiveSQL(tableInfo, eventsInGroup)
+		case w.cfg.hasDeleteFilter(tableInfo.GetSchemaName(), tableInfo.GetTableName()):
+			queryList, argsList, rowTypesList = w.generateSQLsWithDeleteFilter(eventsInGroup)
+		case !w.shouldGenBatchSQL(tableInfo, eventsInGroup):
+			queryList, argsList, rowTypesList = w.generateNormalSQLs(eventsInGroup)
+		default:
+			queryList, argsList, rowTypesList = w.generateBatchSQL(eventsInGroup)
+		}
+		dmls.sqls = append(dmls.sqls, queryList...)
+		dmls.values = append(dmls.values, argsList...)
+		dmls.rowTypes = append(dmls.rowTypes, rowTypesList...)
+	}
+
+	if sameGroup {
+		appendGroup(events)
+		return dmls, nil
+	}
+
+	eventsGroupSortedByUpdateTs := groupEventsByTable(events)
 	for _, sortedEventGroups := range eventsGroupSortedByUpdateTs {
 		for _, eventsInGroup := range sortedEventGroups {
-			tableInfo := eventsInGroup[0].TableInfo
-			if w.cfg.EnableActiveActive {
-				queryList, argsList, rowTypesList = w.genActiveActiveSQL(tableInfo, eventsInGroup)
-			} else if w.cfg.hasDeleteFilter(tableInfo.GetSchemaName(), tableInfo.GetTableName()) {
-				queryList, argsList, rowTypesList = w.generateSQLsWithDeleteFilter(eventsInGroup)
-			} else {
-				if !w.shouldGenBatchSQL(tableInfo, eventsInGroup) {
-					queryList, argsList, rowTypesList = w.generateNormalSQLs(eventsInGroup)
-				} else {
-					queryList, argsList, rowTypesList = w.generateBatchSQL(eventsInGroup)
-				}
-			}
-			dmls.sqls = append(dmls.sqls, queryList...)
-			dmls.values = append(dmls.values, argsList...)
-			dmls.rowTypes = append(dmls.rowTypes, rowTypesList...)
+			appendGroup(eventsInGroup)
 		}
 	}
 	return dmls, nil
@@ -128,21 +138,14 @@ func (w *Writer) generateSQLsWithDeleteFilter(events []*commonEvent.DMLEvent) ([
 		if event.Len() == 0 {
 			continue
 		}
-		var (
-			sqls  []string
-			vals  [][]any
-			types []common.RowType
-		)
-		inSafeMode := w.cfg.SafeMode || w.isInErrorCausedSafeMode || event.CommitTs <= event.ReplicatingTs
 		if canBatch && event.Len() > 1 {
-			if inSafeMode {
-				sqls, vals, types = w.generateSafeBatchSQLForSingleEvent(event)
-			} else {
-				sqls, vals, types = w.generateSQLForSingleEvent(event, false)
-			}
-		} else {
-			sqls, vals, types = w.generateNormalSQL(event)
+			sqls, vals, types := w.generateSQLForSingleEvent(event, w.isEventSafeMode(event))
+			queries = append(queries, sqls...)
+			args = append(args, vals...)
+			rowTypes = append(rowTypes, types...)
+			continue
 		}
+		sqls, vals, types := w.generateNormalSQL(event)
 		queries = append(queries, sqls...)
 		args = append(args, vals...)
 		rowTypes = append(rowTypes, types...)

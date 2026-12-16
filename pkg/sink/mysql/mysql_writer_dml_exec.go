@@ -18,6 +18,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"strings"
+	"sync"
 	"time"
 
 	dmysql "github.com/go-sql-driver/mysql"
@@ -30,6 +31,10 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"go.uber.org/zap"
 )
+
+// Cap pooled args at 16384 (~640 KiB at 40 B per driver.NamedValue) so oversized
+// wide-table spikes are GC'd while sync.Pool shares common buffers across writers and frees them when idle.
+const maxRetainedMultiStmtArgsCap = 16384
 
 // execDMLWithMaxRetries executes prepared DMLs with retry/backoff handling.
 func (w *Writer) execDMLWithMaxRetries(dmls *preparedDMLs) error {
@@ -206,20 +211,59 @@ func (w *Writer) sequenceExecute(
 	return nil
 }
 
+var multiStmtArgsPool = sync.Pool{
+	New: func() any {
+		buf := make([]driver.NamedValue, 0, 256)
+		return &buf
+	},
+}
+
+func buildMultiStmtTxnSQL(sqls []string) string {
+	sqlLen := len("BEGIN;") + len(";COMMIT;") + max(len(sqls)-1, 0)
+	for _, sqlStr := range sqls {
+		sqlLen += len(sqlStr)
+	}
+	var sqlBuilder strings.Builder
+	sqlBuilder.Grow(sqlLen)
+	sqlBuilder.WriteString("BEGIN;")
+	for i, sqlStr := range sqls {
+		if i > 0 {
+			sqlBuilder.WriteByte(';')
+		}
+		sqlBuilder.WriteString(sqlStr)
+	}
+	sqlBuilder.WriteString(";COMMIT;")
+	return sqlBuilder.String()
+}
+
 // multiStmtExecute runs SQLs using the multi-statements protocol with an implicit transaction.
 func (w *Writer) multiStmtExecute(
 	conn *sql.Conn,
 	dmls *preparedDMLs, writeTimeout time.Duration,
 ) error {
-	var multiStmtArgs []driver.NamedValue
+	totalArgs := 0
+	for _, values := range dmls.values {
+		totalArgs += len(values)
+	}
+	argsBufPtr := multiStmtArgsPool.Get().(*[]driver.NamedValue)
+	multiStmtArgs := (*argsBufPtr)[:0]
+	if cap(multiStmtArgs) < totalArgs {
+		multiStmtArgs = make([]driver.NamedValue, 0, totalArgs)
+	}
+	defer func() {
+		clear(multiStmtArgs)
+		if cap(multiStmtArgs) <= maxRetainedMultiStmtArgsCap {
+			*argsBufPtr = multiStmtArgs[:0]
+		}
+		multiStmtArgsPool.Put(argsBufPtr)
+	}()
 	for _, values := range dmls.values {
 		for _, value := range values {
 			multiStmtArgs = append(multiStmtArgs, driver.NamedValue{Ordinal: len(multiStmtArgs) + 1, Value: value})
 		}
 	}
-	multiStmtSQL := strings.Join(dmls.sqls, ";")
-	// we use BEGIN and COMMIT to ensure the transaction is atomic.
-	multiStmtSQLWithTxn := "BEGIN;" + multiStmtSQL + ";COMMIT;"
+
+	multiStmtSQLWithTxn := buildMultiStmtTxnSQL(dmls.sqls)
 
 	ctx, cancel := context.WithTimeout(w.ctx, writeTimeout)
 	defer cancel()

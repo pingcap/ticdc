@@ -117,3 +117,18 @@ func TestMultiStmtExecuteRedactsArgs(t *testing.T) {
 		})
 	}
 }
+
+func TestBuildMultiStmtTxnSQL(t *testing.T) {
+	t.Parallel()
+
+	require.Equal(
+		t,
+		"BEGIN;DELETE FROM t WHERE id = ?;COMMIT;",
+		buildMultiStmtTxnSQL([]string{"DELETE FROM t WHERE id = ?"}),
+	)
+	require.Equal(
+		t,
+		"BEGIN;INSERT INTO t VALUES (?,?);UPDATE t SET v = ? WHERE id = ?;COMMIT;",
+		buildMultiStmtTxnSQL([]string{"INSERT INTO t VALUES (?,?)", "UPDATE t SET v = ? WHERE id = ?"}),
+	)
+}

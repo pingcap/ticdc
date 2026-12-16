@@ -33,6 +33,7 @@ import (
 type SharedInfo struct {
 	// Basic configuration
 	changefeedID         common.ChangeFeedID
+	targetTs             uint64
 	lowLatencyMode       bool
 	bdrMode              bool
 	enableActiveActive   bool
@@ -65,7 +66,7 @@ type SharedInfo struct {
 	// Shared resources
 	// statusesChan is used to store the status of dispatchers when status changed
 	// and push to heartbeatRequestQueue
-	statusesChan chan TableSpanStatusWithSeq
+	statusesChan chan *heartbeatpb.TableSpanStatus
 	// blockStatusBuffer keeps block statuses for the dispatcher manager.
 	// Identical WAITING and DONE statuses are coalesced while pending to reduce local memory amplification.
 	blockStatusBuffer *BlockStatusBuffer
@@ -86,6 +87,7 @@ type SharedInfo struct {
 // NewSharedInfo creates a new SharedInfo with the given parameters
 func NewSharedInfo(
 	changefeedID common.ChangeFeedID,
+	targetTs uint64,
 	lowLatencyMode bool,
 	bdrMode bool,
 	enableActiveActive bool,
@@ -98,12 +100,13 @@ func NewSharedInfo(
 	router routing.Router,
 	eventCollectorBatchCount int,
 	eventCollectorBatchBytes int,
-	statusesChan chan TableSpanStatusWithSeq,
+	statusesChan chan *heartbeatpb.TableSpanStatus,
 	blockStatusBufferSize int,
 	errCh chan error,
 ) *SharedInfo {
 	sharedInfo := &SharedInfo{
 		changefeedID:             changefeedID,
+		targetTs:                 targetTs,
 		lowLatencyMode:           lowLatencyMode,
 		bdrMode:                  bdrMode,
 		enableActiveActive:       enableActiveActive,
@@ -178,10 +181,6 @@ func (d *BasicDispatcher) EnableSyncPoint() bool {
 	return d.sharedInfo.syncPointConfig != nil
 }
 
-func (d *BasicDispatcher) SetSeq(seq uint64) {
-	d.seq = seq
-}
-
 func (d *BasicDispatcher) GetBDRMode() bool {
 	return d.sharedInfo.bdrMode
 }
@@ -212,6 +211,10 @@ func (d *BasicDispatcher) GetIntegrityConfig() *eventpb.IntegrityConfig {
 
 func (d *BasicDispatcher) GetStartTs() uint64 {
 	return atomic.LoadUint64(&d.startTs)
+}
+
+func (d *BasicDispatcher) GetTargetTs() uint64 {
+	return d.sharedInfo.targetTs
 }
 
 func (d *BasicDispatcher) SetSkipSyncpointAtStartTs(skipSyncpointAtStartTs bool) {
@@ -292,7 +295,7 @@ func (s *SharedInfo) IsOutputRawChangeEvent() bool {
 	return s.outputRawChangeEvent
 }
 
-func (s *SharedInfo) GetStatusesChan() chan TableSpanStatusWithSeq {
+func (s *SharedInfo) GetStatusesChan() chan *heartbeatpb.TableSpanStatus {
 	return s.statusesChan
 }
 

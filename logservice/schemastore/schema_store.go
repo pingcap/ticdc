@@ -63,7 +63,12 @@ type SchemaStore interface {
 	// TODO: add a parameter limit
 	FetchTableDDLEvents(keyspaceMeta common.KeyspaceMeta, dispatcherID common.DispatcherID, tableID int64, tableFilter filter.Filter, txnOrderMatcher *ordering.TxnOrderMatcher, start, end uint64) ([]commonEvent.DDLEvent, error)
 
-	FetchTableTriggerDDLEvents(keyspaceMeta common.KeyspaceMeta, dispatcherID common.DispatcherID, tableFilter filter.Filter, txnOrderMatcher *ordering.TxnOrderMatcher, start uint64, limit int) ([]commonEvent.DDLEvent, uint64, error)
+	// FetchTableTriggerDDLEvents returns at most limit events in (start, end].
+	// An end of zero means unbounded. The returned watermark covers only this page.
+	FetchTableTriggerDDLEvents(
+		keyspaceMeta common.KeyspaceMeta, dispatcherID common.DispatcherID, tableFilter filter.Filter,
+		txnOrderMatcher *ordering.TxnOrderMatcher, start, end uint64, limit int,
+	) ([]commonEvent.DDLEvent, uint64, error)
 
 	// RegisterKeyspace register a keyspace to fetch table ddl
 	RegisterKeyspace(ctx context.Context, keyspaceMeta common.KeyspaceMeta) error
@@ -653,14 +658,20 @@ func (s *schemaStore) FetchTableDDLEvents(
 }
 
 // FetchTableTriggerDDLEvents returns the next ddl events which finishedTs are within the range (start, end]
-func (s *schemaStore) FetchTableTriggerDDLEvents(keyspaceMeta common.KeyspaceMeta, _ common.DispatcherID, tableFilter filter.Filter, txnOrderMatcher *ordering.TxnOrderMatcher, start uint64, limit int) ([]commonEvent.DDLEvent, uint64, error) {
+func (s *schemaStore) FetchTableTriggerDDLEvents(
+	keyspaceMeta common.KeyspaceMeta, _ common.DispatcherID, tableFilter filter.Filter,
+	txnOrderMatcher *ordering.TxnOrderMatcher, start, end uint64, limit int,
+) ([]commonEvent.DDLEvent, uint64, error) {
 	store, err := s.acquireKeyspaceSchemaStore(context.Background(), keyspaceMeta)
 	if err != nil {
 		return nil, 0, err
 	}
 	defer store.release()
 	currentResolvedTs := store.resolvedTs.Load()
-	if failure := store.schemaErrorForFilter(tableFilter); failure != nil {
+	if end != 0 {
+		currentResolvedTs = min(currentResolvedTs, end)
+	}
+	if failure := store.schemaErrorForFilter(tableFilter); failure != nil && (end == 0 || failure.Ts <= end) {
 		// Error delivery must not publish a resolved timestamp across the failed
 		// metadata event.
 		return []commonEvent.DDLEvent{{
@@ -672,17 +683,13 @@ func (s *schemaStore) FetchTableTriggerDDLEvents(keyspaceMeta common.KeyspaceMet
 		return nil, currentResolvedTs, nil
 	}
 
-	events, err := store.dataStorage.fetchTableTriggerDDLEvents(tableFilter, txnOrderMatcher, start, limit)
+	// Bound event construction by both the requested end and the ingestion watermark.
+	events, err := store.dataStorage.fetchTableTriggerDDLEvents(tableFilter, txnOrderMatcher, start, currentResolvedTs, limit)
 	if err != nil {
 		return nil, 0, err
 	}
 
-	// The history may grow during the scan. Never publish newer events
-	// before observing the corresponding ingestion fences.
 	for i := range events {
-		if events[i].FinishedTs > currentResolvedTs {
-			return events[:i], currentResolvedTs, nil
-		}
 		if events[i].Err != "" {
 			end := start
 			if i > 0 {
