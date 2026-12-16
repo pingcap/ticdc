@@ -55,7 +55,17 @@ func FreezeSchema(
 		if filter.IsSysSchema(db.Name.O) || f.ShouldIgnoreSchema(db.Name.O) {
 			continue
 		}
-		databaseAdded := false
+		if bundle.SQL != nil {
+			query, err := renderDDL(db, nil)
+			if err != nil {
+				return bundle, nil, err
+			}
+			data, err := json.Marshal(db)
+			if err != nil {
+				return bundle, nil, protocol.Wrap(err)
+			}
+			bundle.SQL.Databases = append(bundle.SQL.Databases, bootstrap.DatabaseSchema{Name: db.Name.O, Data: data, Query: query})
+		}
 		err = reader.IterTables(db.ID, func(t *model.TableInfo) error {
 			if err := ctx.Err(); err != nil {
 				return protocol.Wrap(err)
@@ -76,18 +86,6 @@ func FreezeSchema(
 					return err
 				}
 				bundle.SQL.Tables = append(bundle.SQL.Tables, logical)
-				if !databaseAdded {
-					query, err := renderDDL(db, nil)
-					if err != nil {
-						return err
-					}
-					data, err := json.Marshal(db)
-					if err != nil {
-						return protocol.Wrap(err)
-					}
-					bundle.SQL.Databases = append(bundle.SQL.Databases, bootstrap.DatabaseSchema{Name: db.Name.O, Data: data, Query: query})
-					databaseAdded = true
-				}
 			}
 			data, err := table.Marshal()
 			if err != nil {

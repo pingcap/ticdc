@@ -373,7 +373,7 @@ func (s *Service) execute(ctx context.Context, req request) error {
 		return protocol.Invalid("snapshot executor fenced")
 	}
 	server := config.GetGlobalServerConfig()
-	dir := filepath.Join(server.DataDir, "snapshot", cfg.ChangefeedID.ID().String())
+	dir := snapshotDir(server.DataDir, cfg.ChangefeedID)
 	if err = os.MkdirAll(dir, 0o700); err != nil {
 		return protocol.Wrap(err)
 	}
@@ -473,13 +473,17 @@ func (s *Service) freezeSchema(ctx context.Context, cfg *config.ChangefeedConfig
 	return FreezeSchema(ctx, storage, cfg.StartTS, cfg)
 }
 
+func snapshotDir(dataDir string, id common.ChangeFeedID) string {
+	return filepath.Join(dataDir, "snapshot", id.ID().String())
+}
+
 // TryStop participates in the existing cascade-close handshake. An old
 // maintainer must not interrupt a job adopted by a newer owner.
 func (s *Service) TryStop(id common.ChangeFeedID, epoch uint64, removed bool) bool {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if j := s.jobs[id]; j != nil {
 		if j.epoch > epoch {
+			s.mu.Unlock()
 			return true
 		}
 		j.cancel()
@@ -487,11 +491,18 @@ func (s *Service) TryStop(id common.ChangeFeedID, epoch uint64, removed bool) bo
 		case <-j.done:
 			delete(s.jobs, id)
 		default:
+			s.mu.Unlock()
 			return false
 		}
 	}
+	s.mu.Unlock()
 	if removed {
 		metrics.RemoveSnapshotMetrics(id.Keyspace(), id.Name())
+		// Removal is permanent. Include artifacts left by previous processes,
+		// and let the close handshake retry failed cleanup.
+		if err := os.RemoveAll(snapshotDir(config.GetGlobalServerConfig().DataDir, id)); err != nil {
+			return false
+		}
 	}
 	return true
 }

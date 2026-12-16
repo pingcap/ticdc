@@ -13,6 +13,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/common"
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/config"
+	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/metrics"
 	"github.com/pingcap/ticdc/pkg/sink/mysql"
 	"github.com/pingcap/ticdc/pkg/snapshot/bootstrap"
@@ -239,6 +240,40 @@ func tableDigest(previous string, id int64) string {
 	return protocol.Digest([]byte(previous + "/" + strconv.FormatInt(id, 10)))
 }
 
+// A snapshot-specific name makes CREATE retryable even if its result or the
+// subsequent etcd write is lost. Only RENAME may claim the final name.
+func stagedCreate(table bootstrap.TableSchema, name string) (string, error) {
+	stmt, err := parser.New().ParseOneStmt(table.Query, "", "")
+	if err != nil {
+		return "", protocol.Invalid("cannot parse frozen snapshot table (%T)", err)
+	}
+	create, ok := stmt.(*ast.CreateTableStmt)
+	if !ok {
+		return "", protocol.Invalid("invalid frozen snapshot table")
+	}
+	create.Table.Name = ast.NewCIStr(name)
+	create.IfNotExists = true
+	query, err := commonEvent.Restore(create)
+	if err != nil {
+		return "", protocol.Invalid("cannot render snapshot staging table (%T)", err)
+	}
+	return query, nil
+}
+
+func (t *mysqlTarget) tableID(ctx context.Context, schema, name string) (int64, error) {
+	var id int64
+	err := t.db.QueryRowContext(ctx,
+		"SELECT TIDB_TABLE_ID FROM information_schema.tables WHERE table_schema = ? AND table_name = ?",
+		schema, name).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil || id <= 0 {
+		return 0, protocol.Invalid("cannot verify snapshot target table identity (%T)", err)
+	}
+	return id, nil
+}
+
 func (t *mysqlTarget) prepare(ctx context.Context, bundle bootstrap.SchemaBundle, state *protocol.State, save func() error) error {
 	if bundle.SQL == nil {
 		return protocol.Invalid("missing frozen SQL schema")
@@ -248,25 +283,42 @@ func (t *mysqlTarget) prepare(ctx context.Context, bundle bootstrap.SchemaBundle
 			return err
 		}
 	}
-	if state.PreparedTables > len(bundle.SQL.Tables) {
+	if state.SnapshotID == "" || state.PreparedTables < 0 || state.PreparedTables > len(bundle.SQL.Tables) {
 		return protocol.Invalid("invalid snapshot target receipt")
 	}
 	var digest string
 	for i, table := range bundle.SQL.Tables {
-		// CREATE without IF NOT EXISTS is the arbiter when two snapshots race
-		// after preflight. Never adopt an existing table based on DDL alone.
+		stage := "_ticdc_" + protocol.Digest([]byte(state.SnapshotID + "/" + strconv.Itoa(i)))[:32]
 		fresh := i >= state.PreparedTables
+		var id int64
+		var err error
 		if fresh {
-			if err := t.exec(ctx, table.Query); err != nil {
+			query, err := stagedCreate(table, stage)
+			if err != nil {
+				return err
+			}
+			if err := t.exec(ctx, query); err != nil {
+				return err
+			}
+		} else {
+			id, err = t.tableID(ctx, table.Schema, table.Name)
+			if err != nil {
 				return err
 			}
 		}
-		var id int64
-		err := t.db.QueryRowContext(ctx,
-			"SELECT TIDB_TABLE_ID FROM information_schema.tables WHERE table_schema = ? AND table_name = ?",
-			table.Schema, table.Name).Scan(&id)
-		if err != nil || id <= 0 {
-			return protocol.Invalid("cannot verify snapshot target table identity (%T)", err)
+		// Only the last receipt may have been persisted before RENAME.
+		publish := id == 0
+		if publish {
+			if !fresh && i+1 != state.PreparedTables {
+				return protocol.Invalid("snapshot target table missing")
+			}
+			id, err = t.tableID(ctx, table.Schema, stage)
+			if err != nil {
+				return err
+			}
+			if id == 0 {
+				return protocol.Invalid("snapshot staging table missing")
+			}
 		}
 		digest = tableDigest(digest, id)
 		if fresh {
@@ -277,6 +329,19 @@ func (t *mysqlTarget) prepare(ctx context.Context, bundle bootstrap.SchemaBundle
 			}
 		} else if i+1 == state.PreparedTables && digest != state.TargetTableDigest {
 			return protocol.Invalid("snapshot target table identity changed")
+		}
+		if publish {
+			query := "RENAME TABLE " + common.QuoteSchema(table.Schema, stage) + " TO " + common.QuoteSchema(table.Schema, table.Name)
+			if err := t.exec(ctx, query); err != nil {
+				return err
+			}
+			actualID, err := t.tableID(ctx, table.Schema, table.Name)
+			if err != nil {
+				return err
+			}
+			if actualID != id {
+				return protocol.Invalid("snapshot target table identity changed")
+			}
 		}
 		var name, query string
 		err = t.db.QueryRowContext(ctx, "SHOW CREATE TABLE "+common.QuoteSchema(table.Schema, table.Name)).Scan(&name, &query)

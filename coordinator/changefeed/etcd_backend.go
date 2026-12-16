@@ -505,28 +505,47 @@ func (b *EtcdBackend) UpdateChangefeedCheckpointTs(ctx context.Context, cps map[
 	for id := range cps {
 		ids = append(ids, id)
 	}
+	client := b.etcdClient.GetEtcdClient()
+	cluster := b.etcdClient.GetClusterID()
 	for start := 0; start < len(ids); start += 128 {
+		batch := ids[start:min(start+128, len(ids))]
+		reads := make([]clientv3.Op, len(batch))
+		for i, id := range batch {
+			reads[i] = clientv3.OpGet(etcd.GetEtcdKeyJob(cluster, id.DisplayName))
+		}
 		saved := false
 		for range 20 {
-			var ops []clientv3.Op
-			var comparisons []clientv3.Cmp
-			for _, id := range ids[start:min(start+128, len(ids))] {
-				status, revision, err := b.etcdClient.GetChangeFeedStatus(ctx, id)
-				if err != nil {
-					return errors.Trace(err)
+			// Read the whole batch at one revision, including on CAS retries.
+			current, err := client.Txn(ctx, nil, reads, nil)
+			if err != nil {
+				return cerror.WrapError(cerror.ErrPDEtcdAPIError, err)
+			}
+			if len(current.Responses) != len(batch) {
+				return cerror.ErrMetaOpFailed.GenWithStackByArgs("incomplete checkpoint batch")
+			}
+			ops := make([]clientv3.Op, 0, len(batch))
+			comparisons := make([]clientv3.Cmp, 0, len(batch))
+			for i, id := range batch {
+				kvs := current.Responses[i].GetResponseRange().GetKvs()
+				if len(kvs) != 1 {
+					return cerror.ErrChangeFeedNotExists.GenWithStackByArgs(id.Name())
+				}
+				var status config.ChangeFeedStatus
+				if err := status.Unmarshal(kvs[0].Value); err != nil {
+					return err
 				}
 				status.CheckpointTs = max(status.CheckpointTs, cps[id])
 				value, err := status.Marshal()
 				if err != nil {
 					return err
 				}
-				key := etcd.GetEtcdKeyJob(b.etcdClient.GetClusterID(), id.DisplayName)
-				comparisons = append(comparisons, clientv3.Compare(clientv3.ModRevision(key), "=", revision))
+				key := string(reads[i].KeyBytes())
+				comparisons = append(comparisons, clientv3.Compare(clientv3.ModRevision(key), "=", kvs[0].ModRevision))
 				ops = append(ops, clientv3.OpPut(key, value))
 			}
-			response, err := b.etcdClient.GetEtcdClient().Txn(ctx, comparisons, ops, nil)
+			response, err := client.Txn(ctx, comparisons, ops, nil)
 			if err != nil {
-				return errors.Trace(err)
+				return cerror.WrapError(cerror.ErrPDEtcdAPIError, err)
 			}
 			if response.Succeeded {
 				saved = true

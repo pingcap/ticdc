@@ -25,14 +25,18 @@ func TestCheckpointPreservesSnapshotAcrossConflict(t *testing.T) {
 	id := common.NewChangeFeedIDWithName("demo", common.DefaultKeyspaceName)
 	first := &config.ChangeFeedStatus{CheckpointTs: 42, Snapshot: &protocol.State{Generation: "g", Phase: "APPLYING"}}
 	second := &config.ChangeFeedStatus{CheckpointTs: 42, Progress: config.ProgressStopping, Snapshot: &protocol.State{Generation: "g", Phase: "SNAPSHOT_COMMITTED"}}
-	gomock.InOrder(cdc.EXPECT().GetChangeFeedStatus(gomock.Any(), id).Return(first, int64(1), nil), raw.EXPECT().Txn(gomock.Any(), gomock.Len(1), gomock.Any(), gomock.Any()).Return(&clientv3.TxnResponse{}, nil), cdc.EXPECT().GetChangeFeedStatus(gomock.Any(), id).Return(second, int64(2), nil), raw.EXPECT().Txn(gomock.Any(), gomock.Len(1), gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, _ []clientv3.Cmp, ops []clientv3.Op, _ []clientv3.Op) (*clientv3.TxnResponse, error) {
-		var s config.ChangeFeedStatus
-		require.NoError(t, s.Unmarshal(ops[0].ValueBytes()))
-		require.Equal(t, uint64(100), s.CheckpointTs)
-		require.Equal(t, config.ProgressStopping, s.Progress)
-		require.Equal(t, "SNAPSHOT_COMMITTED", s.Snapshot.Phase)
-		return &clientv3.TxnResponse{Succeeded: true}, nil
-	}))
+	gomock.InOrder(
+		raw.EXPECT().Txn(gomock.Any(), nil, gomock.Len(1), nil).Return(checkpointReadResponse(t, 1, first, 1), nil),
+		raw.EXPECT().Txn(gomock.Any(), gomock.Len(1), gomock.Any(), nil).Return(&clientv3.TxnResponse{}, nil),
+		raw.EXPECT().Txn(gomock.Any(), nil, gomock.Len(1), nil).Return(checkpointReadResponse(t, 1, second, 2), nil),
+		raw.EXPECT().Txn(gomock.Any(), gomock.Len(1), gomock.Any(), nil).DoAndReturn(func(_ context.Context, _ []clientv3.Cmp, ops []clientv3.Op, _ []clientv3.Op) (*clientv3.TxnResponse, error) {
+			var s config.ChangeFeedStatus
+			require.NoError(t, s.Unmarshal(ops[0].ValueBytes()))
+			require.Equal(t, uint64(100), s.CheckpointTs)
+			require.Equal(t, config.ProgressStopping, s.Progress)
+			require.Equal(t, "SNAPSHOT_COMMITTED", s.Snapshot.Phase)
+			return &clientv3.TxnResponse{Succeeded: true}, nil
+		}))
 	require.NoError(t, backend.UpdateChangefeedCheckpointTs(context.Background(), map[common.ChangeFeedID]uint64{id: 100}))
 }
 

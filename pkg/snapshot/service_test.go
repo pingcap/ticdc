@@ -4,6 +4,8 @@ package snapshot
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -111,11 +113,25 @@ func TestSnapshotStopWaitsForCurrentExecutor(t *testing.T) {
 	defer cancel()
 	j := &execution{epoch: 2, cancel: cancel, done: make(chan struct{})}
 	s := &Service{jobs: map[common.ChangeFeedID]*execution{id: j}}
-	require.True(t, s.TryStop(id, 1, false))
+	previous := config.GetGlobalServerConfig()
+	server := *previous
+	server.DataDir = t.TempDir()
+	config.StoreGlobalServerConfig(&server)
+	t.Cleanup(func() { config.StoreGlobalServerConfig(previous) })
+	dir := snapshotDir(server.DataDir, id)
+	pack := filepath.Join(dir, "br", "job", "prepare")
+	require.NoError(t, os.MkdirAll(pack, 0o700))
+	require.True(t, s.TryStop(id, 1, true))
+	require.DirExists(t, pack)
 	require.NoError(t, ctx.Err())
-	require.False(t, s.TryStop(id, 2, false))
+	require.False(t, s.TryStop(id, 2, true))
+	require.DirExists(t, pack)
 	require.ErrorIs(t, ctx.Err(), context.Canceled)
 	close(j.done)
+	require.True(t, s.TryStop(id, 2, false))
+	require.DirExists(t, pack)
+	require.True(t, s.TryStop(id, 2, true))
+	require.NoDirExists(t, dir)
 	require.True(t, s.TryStop(id, 2, true))
 	require.Empty(t, s.jobs)
 	require.Error(t, s.handle(t.Context(), &messaging.TargetMessage{}))

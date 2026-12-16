@@ -24,6 +24,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/config"
 	"github.com/pingcap/ticdc/pkg/etcd"
 	"github.com/stretchr/testify/require"
+	"go.etcd.io/etcd/api/v3/etcdserverpb"
 	"go.etcd.io/etcd/api/v3/mvccpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
 )
@@ -537,6 +538,21 @@ func TestSetChangefeedProgressPreservesRemoving(t *testing.T) {
 	}
 }
 
+func checkpointReadResponse(t *testing.T, n int, status *config.ChangeFeedStatus, revision int64) *clientv3.TxnResponse {
+	t.Helper()
+	value, err := status.Marshal()
+	require.NoError(t, err)
+	resp := &clientv3.TxnResponse{Succeeded: true}
+	for range n {
+		resp.Responses = append(resp.Responses, &etcdserverpb.ResponseOp{
+			Response: &etcdserverpb.ResponseOp_ResponseRange{ResponseRange: &etcdserverpb.RangeResponse{
+				Kvs: []*mvccpb.KeyValue{{Value: []byte(value), ModRevision: revision}},
+			}},
+		})
+	}
+	return resp
+}
+
 func TestUpdateChangefeedCheckpointTs(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
@@ -546,14 +562,13 @@ func TestUpdateChangefeedCheckpointTs(t *testing.T) {
 	cdcClient.EXPECT().GetEtcdClient().Return(etcdClient).AnyTimes()
 	cdcClient.EXPECT().GetClusterID().Return("test-cluster-id").AnyTimes()
 	backend := NewEtcdBackend(cdcClient)
-	cdcClient.EXPECT().GetChangeFeedStatus(gomock.Any(), gomock.Any()).DoAndReturn(func(context.Context, common.ChangeFeedID) (*config.ChangeFeedStatus, int64, error) {
-		return &config.ChangeFeedStatus{}, 1, nil
-	}).AnyTimes()
-
 	cps := map[common.ChangeFeedID]uint64{
 		common.NewChangeFeedIDWithName("test1", common.DefaultKeyspaceName): 100,
 	}
-	etcdClient.EXPECT().Txn(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(&clientv3.TxnResponse{Succeeded: false}, nil).Times(20)
+	etcdClient.EXPECT().Txn(gomock.Any(), nil, gomock.Len(1), nil).
+		Return(checkpointReadResponse(t, 1, &config.ChangeFeedStatus{}, 1), nil).Times(20)
+	etcdClient.EXPECT().Txn(gomock.Any(), gomock.Len(1), gomock.Len(1), nil).
+		Return(&clientv3.TxnResponse{Succeeded: false}, nil).Times(20)
 	err := backend.UpdateChangefeedCheckpointTs(context.Background(), cps)
 	require.NotNil(t, err)
 
@@ -561,7 +576,12 @@ func TestUpdateChangefeedCheckpointTs(t *testing.T) {
 	for i := 0; i < 129; i++ {
 		cps[common.NewChangeFeedIDWithName(fmt.Sprintf("%d", i), common.DefaultKeyspaceName)] = 100
 	}
-	etcdClient.EXPECT().Txn(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(&clientv3.TxnResponse{Succeeded: true}, nil).Times(2)
+	for _, size := range []int{128, 1} {
+		etcdClient.EXPECT().Txn(gomock.Any(), nil, gomock.Len(size), nil).
+			Return(checkpointReadResponse(t, size, &config.ChangeFeedStatus{}, 1), nil)
+		etcdClient.EXPECT().Txn(gomock.Any(), gomock.Len(size), gomock.Len(size), nil).
+			Return(&clientv3.TxnResponse{Succeeded: true}, nil)
+	}
 	err = backend.UpdateChangefeedCheckpointTs(context.Background(), cps)
 	require.Nil(t, err)
 }

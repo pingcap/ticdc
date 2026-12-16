@@ -36,24 +36,51 @@ func TestMySQLTargetConflictAndRecovery(t *testing.T) {
 	require.NoError(t, mock.ExpectationsWereMet())
 	dbDDL := regexp.QuoteMeta(bundle.SQL.Databases[0].Query)
 	identity := regexp.QuoteMeta("SELECT TIDB_TABLE_ID FROM information_schema.tables WHERE table_schema = ? AND table_name = ?")
-	state := &protocol.State{TargetPreparationStarted: true}
+	state := &protocol.State{SnapshotID: "snapshot", TargetPreparationStarted: true}
 	save := func() error { return nil }
-	mock.ExpectExec(dbDDL).WillReturnResult(sqlmock.NewResult(0, 0))
-	mock.ExpectExec(regexp.QuoteMeta(bundle.SQL.Tables[0].Query)).WillReturnError(fmt.Errorf("concurrent creator"))
-	require.ErrorContains(t, target.prepare(t.Context(), bundle, state, save), "DDL failed")
-	require.Zero(t, state.PreparedTables)
-	for _, resume := range []bool{false, true} {
-		mock.ExpectExec(dbDDL).WillReturnResult(sqlmock.NewResult(0, 0))
-		for i, table := range bundle.SQL.Tables {
-			if !resume {
-				mock.ExpectExec(regexp.QuoteMeta(table.Query)).WillReturnResult(sqlmock.NewResult(0, 0))
-			}
-			mock.ExpectQuery(identity).WithArgs("test", table.Name).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(i + 1))
-			mock.ExpectQuery(regexp.QuoteMeta("SHOW CREATE TABLE `test`.`" + table.Name + "`")).WillReturnRows(sqlmock.NewRows([]string{"Table", "Create Table"}).AddRow(table.Name, table.Query))
-		}
-		require.NoError(t, target.prepare(t.Context(), bundle, state, save))
-		require.Equal(t, 2, state.PreparedTables)
+	stageA := "_ticdc_" + protocol.Digest([]byte("snapshot/0"))[:32]
+	stageB := "_ticdc_" + protocol.Digest([]byte("snapshot/1"))[:32]
+	expectCreate := func(stage string, id int) {
+		mock.ExpectExec(regexp.QuoteMeta("CREATE TABLE IF NOT EXISTS `test`.`" + stage + "`")).WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectQuery(identity).WithArgs("test", stage).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(id))
 	}
+	expectRename := func(stage, name string) *sqlmock.ExpectedExec {
+		return mock.ExpectExec(regexp.QuoteMeta("RENAME TABLE `test`.`" + stage + "` TO `test`.`" + name + "`"))
+	}
+	expectTable := func(i int) {
+		table := bundle.SQL.Tables[i]
+		mock.ExpectQuery(identity).WithArgs("test", table.Name).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(i + 1))
+		mock.ExpectQuery(regexp.QuoteMeta("SHOW CREATE TABLE `test`.`" + table.Name + "`")).WillReturnRows(sqlmock.NewRows([]string{"Table", "Create Table"}).AddRow(table.Name, table.Query))
+	}
+	// Losing the receipt after CREATE must reuse the same private name.
+	mock.ExpectExec(dbDDL).WillReturnResult(sqlmock.NewResult(0, 0))
+	expectCreate(stageA, 1)
+	attempt := *state
+	require.ErrorIs(t, target.prepare(t.Context(), bundle, &attempt, func() error { return context.DeadlineExceeded }), context.DeadlineExceeded)
+	mock.ExpectExec(dbDDL).WillReturnResult(sqlmock.NewResult(0, 0))
+	expectCreate(stageA, 1)
+	expectRename(stageA, "a").WillReturnError(fmt.Errorf("concurrent creator"))
+	require.ErrorContains(t, target.prepare(t.Context(), bundle, state, save), "DDL failed")
+	require.Equal(t, 1, state.PreparedTables)
+	// A conflicting final table must never be adopted, even with the same schema.
+	mock.ExpectExec(dbDDL).WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectQuery(identity).WithArgs("test", "a").WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(99))
+	require.ErrorContains(t, target.prepare(t.Context(), bundle, state, save), "identity changed")
+	// Resume between the receipt and RENAME, then resume again after RENAME.
+	mock.ExpectExec(dbDDL).WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectQuery(identity).WithArgs("test", "a").WillReturnRows(sqlmock.NewRows([]string{"id"}))
+	mock.ExpectQuery(identity).WithArgs("test", stageA).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(1))
+	expectRename(stageA, "a").WillReturnResult(sqlmock.NewResult(0, 0))
+	expectTable(0)
+	expectCreate(stageB, 2)
+	expectRename(stageB, "b").WillReturnResult(sqlmock.NewResult(0, 0))
+	expectTable(1)
+	require.NoError(t, target.prepare(t.Context(), bundle, state, save))
+	require.Equal(t, 2, state.PreparedTables)
+	mock.ExpectExec(dbDDL).WillReturnResult(sqlmock.NewResult(0, 0))
+	expectTable(0)
+	expectTable(1)
+	require.NoError(t, target.prepare(t.Context(), bundle, state, save))
 	mock.ExpectExec(dbDDL).WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectQuery(identity).WithArgs("test", "a").WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(1))
 	mock.ExpectQuery(regexp.QuoteMeta("SHOW CREATE TABLE `test`.`a`")).WillReturnRows(sqlmock.NewRows([]string{"Table", "Create Table"}).AddRow("a", bundle.SQL.Tables[0].Query))

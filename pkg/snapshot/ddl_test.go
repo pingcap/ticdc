@@ -22,14 +22,17 @@ func TestFreezeSQLSchemaAtBackupTimestamp(t *testing.T) {
 	h.Tk().MustExec("SET time_zone = '+08:00'")
 	h.DDL2Job("CREATE TABLE test.initial_part (id bigint PRIMARY KEY NONCLUSTERED, v varchar(40) DEFAULT 'a', g bigint GENERATED ALWAYS AS (id+1) STORED) PARTITION BY RANGE(id) (PARTITION p0 VALUES LESS THAN(10), PARTITION p1 VALUES LESS THAN(MAXVALUE))")
 	h.DDL2Job("CREATE TABLE test.initial_empty (id bigint PRIMARY KEY AUTO_RANDOM, ts timestamp DEFAULT '2020-01-02 03:04:05')")
+	h.Tk().MustExec("CREATE DATABASE snapshot_empty")
 	ver, err := h.Storage().CurrentVersion(oracle.GlobalTxnScope)
 	require.NoError(t, err)
+	h.Tk().MustExec("CREATE TABLE snapshot_empty.later (id INT PRIMARY KEY)")
 	h.DDL2Job("ALTER TABLE test.initial_part ADD COLUMN later int")
-	cfg := &config.ChangefeedConfig{SinkURI: "tidb://example.invalid:4000", Filter: &config.FilterConfig{Rules: []string{"test.initial_*"}}}
+	cfg := &config.ChangefeedConfig{SinkURI: "tidb://example.invalid:4000", Filter: &config.FilterConfig{Rules: []string{"test.initial_*", "snapshot_empty.*"}}}
 	bundle, spans, err := FreezeSchema(context.Background(), h.Storage(), ver.Ver, cfg)
 	require.NoError(t, err)
 	require.Len(t, spans, 3)
-	require.Len(t, bundle.SQL.Databases, 1)
+	require.Len(t, bundle.SQL.Databases, 2)
+	require.Equal(t, "snapshot_empty", bundle.SQL.Databases[0].Name)
 	require.Len(t, bundle.SQL.Tables, 2) // One CREATE per logical table, including empty tables.
 	for _, table := range bundle.SQL.Tables {
 		var original model.TableInfo
@@ -73,8 +76,22 @@ func TestRenderDDLNormalizesTTLPlacementAndEscaping(t *testing.T) {
 	path := parsed.(*ast.CreateTableStmt).Cols[3]
 	require.Equal(t, `a\b`, path.Options[0].Expr.(ast.ValueExpr).GetValue())
 	require.Contains(t, table.Query, "ENUM('a','b')")
-	_, err = canonicalTableDDL(table.Query, "test")
+	expected, err := canonicalTableDDL(table.Query, "test")
 	require.NoError(t, err)
+	// Replay CREATE after a lost receipt, then publish the same physical table.
+	staged, err := stagedCreate(table, "_ticdc_stage")
+	require.NoError(t, err)
+	tk := h.Tk()
+	tk.MustExec("DROP TABLE test.initial_ttl")
+	tk.MustExec(staged)
+	const lookup = "SELECT TIDB_TABLE_ID FROM information_schema.tables WHERE table_schema='test' AND table_name="
+	id := tk.MustQuery(lookup + "'_ticdc_stage'").Rows()[0][0]
+	tk.MustExec(staged)
+	tk.MustExec("RENAME TABLE test._ticdc_stage TO test.initial_ttl")
+	require.Equal(t, id, tk.MustQuery(lookup + "'initial_ttl'").Rows()[0][0])
+	actual, err := canonicalTableDDL(tk.MustQuery("SHOW CREATE TABLE test.initial_ttl").Rows()[0][1].(string), "test")
+	require.NoError(t, err)
+	require.Equal(t, expected, actual)
 	// Unsupported metadata fails before target DDL, without returning panic text.
 	_, err = freezeSQLTable(&model.DBInfo{Name: ast.NewCIStr("test")}, &model.TableInfo{ForeignKeys: []*model.FKInfo{{}}})
 	require.ErrorContains(t, err, "without foreign keys")
