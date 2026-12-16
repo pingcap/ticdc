@@ -74,7 +74,7 @@ func TestProgressTableWriterFlushSingleBatch(t *testing.T) {
 	expectProgressTableInit(mock)
 	expectProgressInsert(mock, "ks/cf", "cluster-single", 42, tables)
 
-	err = writer.Flush(42)
+	err = writer.Flush(context.Background(), 42)
 	require.NoError(t, err)
 	require.NoError(t, mock.ExpectationsWereMet())
 }
@@ -98,7 +98,7 @@ func TestProgressTableWriterFlushMultiBatch(t *testing.T) {
 	expectProgressInsert(mock, "ks/cf", "cluster-multi", 99, allTables[:2])
 	expectProgressInsert(mock, "ks/cf", "cluster-multi", 99, allTables[2:])
 
-	err = writer.Flush(99)
+	err = writer.Flush(context.Background(), 99)
 	require.NoError(t, err)
 	require.NoError(t, mock.ExpectationsWereMet())
 }

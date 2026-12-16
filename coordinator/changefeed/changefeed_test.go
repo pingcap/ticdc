@@ -310,6 +310,7 @@ func TestChangefeed_NewCheckpointTsMessage(t *testing.T) {
 		SinkURI: "kafka://127.0.0.1:9092",
 		State:   config.StateNormal,
 		Config:  config.GetDefaultReplicaConfig(),
+		Epoch:   7,
 	}
 	cf := NewChangefeed(cfID, info, 100, true)
 
@@ -317,6 +318,9 @@ func TestChangefeed_NewCheckpointTsMessage(t *testing.T) {
 	msg := cf.NewCheckpointTsMessage(ts)
 	require.Equal(t, cf.nodeID, msg.To)
 	require.Equal(t, messaging.MaintainerManagerTopic, msg.Topic)
+	req := msg.Message[0].(*heartbeatpb.CheckpointTsMessage)
+	require.Equal(t, ts, req.CheckpointTs)
+	require.Equal(t, info.Epoch, req.MaintainerEpoch)
 }
 
 func TestRemoveMaintainerMessage(t *testing.T) {
