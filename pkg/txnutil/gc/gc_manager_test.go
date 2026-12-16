@@ -121,8 +121,7 @@ func TestTryDeleteServiceGCSafepointClearsCachedState(t *testing.T) {
 	}
 
 	m := NewManager("test-service", pdClient).(*gcManager)
-	m.lastSafePointTs.Store(123)
-	m.isTiCDCBlockGC.Store(true)
+	m.globalGCInfo.Store(&keyspaceGCBarrierInfo{lastSafePointTs: 123, isTiCDCBlockGC: true})
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
@@ -131,6 +130,13 @@ func TestTryDeleteServiceGCSafepointClearsCachedState(t *testing.T) {
 	require.Equal(t, 1, updateCalls)
 	require.Equal(t, int64(0), deletedTTL)
 	require.Equal(t, uint64(math.MaxUint64), deletedSafePoint)
-	require.Zero(t, m.lastSafePointTs.Load())
-	require.False(t, m.isTiCDCBlockGC.Load())
+	require.Nil(t, m.globalGCInfo.Load())
+
+	m.globalGCInfo.Store(&keyspaceGCBarrierInfo{lastSafePointTs: 123, isTiCDCBlockGC: true})
+	pdClient.UpdateServiceGCSafePointFunc = func(context.Context, string, int64, uint64) (uint64, error) {
+		require.Nil(t, m.globalGCInfo.Load())
+		return 0, context.Canceled
+	}
+	require.ErrorIs(t, m.TryDeleteServiceGCSafepoint(ctx), context.Canceled)
+	require.Nil(t, m.globalGCInfo.Load())
 }

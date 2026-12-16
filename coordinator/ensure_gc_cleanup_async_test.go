@@ -29,7 +29,6 @@ import (
 	pd "github.com/tikv/pd/client"
 	pdgc "github.com/tikv/pd/client/clients/gc"
 	"go.uber.org/atomic"
-	"golang.org/x/sync/semaphore"
 )
 
 type noopGCManager struct{}
@@ -168,7 +167,6 @@ func TestTryClearEnsureGCSafepointDoesNotBlockChangefeedChanges(t *testing.T) {
 		gcCleaner:          gccleaner.New(pdClient),
 		lastTickTime:       time.Now(),
 		gcTickInterval:     100 * time.Millisecond,
-		classicGCLock:      semaphore.NewWeighted(1),
 	}
 
 	cfID := common.NewChangeFeedIDWithName("test", common.DefaultKeyspaceName)
@@ -221,6 +219,12 @@ func TestTemporaryGCProtectionWaitsForCoveredCheckpoint(t *testing.T) {
 		cancel()
 		require.NoError(t, <-done)
 	})
+
+	co.gcCleaner.BeginGCTick()
+	co.controller.apiLock.Lock()
+	co.finishGCTick(func(uint32) (uint64, bool) { return 99, true })
+	co.controller.apiLock.Unlock()
+	require.Equal(t, 2, co.gcCleaner.PendingLen())
 
 	co.gcCleaner.BeginGCTick()
 	co.finishGCTick(func(uint32) (uint64, bool) { return 199, true })

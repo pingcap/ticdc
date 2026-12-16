@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pingcap/kvproto/pkg/keyspacepb"
 	"github.com/pingcap/ticdc/pkg/common"
 	appcontext "github.com/pingcap/ticdc/pkg/common/context"
 	"github.com/pingcap/ticdc/pkg/config"
@@ -237,7 +238,7 @@ func TestLegacyTemporaryProtectionSurvivesCoordinatorRemoval(t *testing.T) {
 	}
 	// The previous feed disappears after validation but before the new feed
 	// becomes visible to the coordinator.
-	require.NoError(t, EnsureChangefeedStartTsSafety(t.Context(), client, "creating", keyspaceID, ChangefeedTemporaryGCTTL(), startTs))
+	require.NoError(t, EnsureChangefeedStartTsSafety(t.Context(), client, "creating", keyspaceID, ChangefeedTemporaryGCTTL, startTs))
 	require.NoError(t, UnifyDeleteGcSafepoint(t.Context(), client, keyspaceID, "coordinator"))
 	require.Equal(t, map[string]uint64{"creating": startTs - 1}, points)
 }
@@ -276,6 +277,38 @@ func TestTryUpdateKeyspaceGCBarrierDoesNotUseServiceSafePointV2WhenDisabled(t *t
 	require.Equal(t, cerrors.ErrUpdateGCBarrierFailed.RFCCode(), errCode)
 }
 
+type keyspaceGCClient struct {
+	*MockPDClient
+	meta *keyspacepb.KeyspaceMeta
+	err  error
+}
+
+func (c *keyspaceGCClient) LoadKeyspace(context.Context, string) (*keyspacepb.KeyspaceMeta, error) {
+	return c.meta, c.err
+}
+
+func TestSkipDeletingSharedGCBarrier(t *testing.T) {
+	client := &keyspaceGCClient{MockPDClient: &MockPDClient{}, err: context.DeadlineExceeded}
+	manager := &gcManager{pdClient: client, gcServiceID: "shared"}
+	keyspace := common.KeyspaceMeta{ID: 1, Name: "test"}
+	manager.keyspaceGCBarrierInfoMap.Store(keyspace.ID, &keyspaceGCBarrierInfo{})
+	require.ErrorIs(t, manager.DeleteKeyspaceGCBarrier(t.Context(), keyspace), context.DeadlineExceeded)
+	_, cached := manager.keyspaceGCBarrierInfoMap.Load(keyspace.ID)
+	require.False(t, cached)
+	client.err = nil
+	client.meta = &keyspacepb.KeyspaceMeta{Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: keyspace.ID}}
+	require.NoError(t, manager.DeleteKeyspaceGCBarrier(t.Context(), keyspace))
+	_, cached = manager.keyspaceGCBarrierInfoMap.Load(keyspace.ID)
+	require.False(t, cached)
+}
+
+func scopedGCClient(pdClient *MockPDClient, id uint32) *keyspaceGCClient {
+	return &keyspaceGCClient{MockPDClient: pdClient, meta: &keyspacepb.KeyspaceMeta{
+		Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: id},
+		Config:   map[string]string{"gc_management_type": "keyspace_level"},
+	}}
+}
+
 func TestNativeKeyspaceGCBarrierUsesCoordinatorServiceID(t *testing.T) {
 	setEnableLegacySafePointForTest(t, false)
 	const serviceID = "test-service"
@@ -290,7 +323,7 @@ func TestNativeKeyspaceGCBarrierUsesCoordinatorServiceID(t *testing.T) {
 			return pdState.GetGCStatesClient(id)
 		},
 	}
-	manager := &gcManager{pdClient: pdClient, gcServiceID: serviceID, gcTTL: 60}
+	manager := &gcManager{pdClient: scopedGCClient(pdClient, keyspace.ID), gcServiceID: serviceID, gcTTL: 60}
 	ctx := context.Background()
 	installed, err := manager.TryUpdateKeyspaceGCBarrier(ctx, keyspace, 99)
 	require.NoError(t, err)
@@ -342,7 +375,7 @@ func TestGetAndDeleteKeyspaceGCSafepointUseServiceSafePointV2WhenEnabled(t *test
 	require.Equal(t, minSafePoint, gotMinSafePoint)
 	require.Equal(t, 1, getServiceSafePointV2Calls)
 
-	manager := &gcManager{pdClient: pdClient, gcServiceID: serviceID}
+	manager := &gcManager{pdClient: scopedGCClient(pdClient, keyspaceID), gcServiceID: serviceID}
 	require.NoError(t, manager.DeleteKeyspaceGCBarrier(ctx, common.KeyspaceMeta{ID: keyspaceID, Name: "test"}))
 	require.Equal(t, 1, deleteServiceSafePointV2Calls)
 }

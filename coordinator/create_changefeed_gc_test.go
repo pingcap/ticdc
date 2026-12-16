@@ -43,7 +43,6 @@ import (
 	"github.com/stretchr/testify/require"
 	pdgc "github.com/tikv/pd/client/clients/gc"
 	"go.uber.org/atomic"
-	"golang.org/x/sync/semaphore"
 )
 
 func newTestCoordinatorWithGCManager(
@@ -82,9 +81,8 @@ func newTestCoordinatorWithGCManager(
 		gcManager:  gcManager,
 		pdClock:    pdutil.NewClock4Test(),
 
-		gcCleaner:     gccleaner.New(nil),
-		gcCleanupCh:   make(chan struct{}, 1),
-		classicGCLock: semaphore.NewWeighted(1),
+		gcCleaner:   gccleaner.New(nil),
+		gcCleanupCh: make(chan struct{}, 1),
 	}
 	return co, changefeedDB
 }
@@ -377,6 +375,128 @@ func TestQueuedGCFailureRequiresCurrentCheckpointAndEpoch(t *testing.T) {
 	}
 }
 
+func TestGCFailureWithRecoveryHeartbeat(t *testing.T) {
+	for _, first := range []string{"failure", "heartbeat"} {
+		t.Run(first, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			backend := mock_changefeed.NewMockBackend(ctrl)
+			manager := gc.NewMockManager(ctrl)
+			co, db := newTestCoordinatorWithGCManager(t, backend, manager)
+			id := common.NewChangeFeedIDWithName("recover", "ks")
+			cf := changefeed.NewChangefeed(id, &config.ChangeFeedInfo{
+				ChangefeedID: id, KeyspaceID: 1, State: config.StateWarning,
+				Config: config.GetDefaultReplicaConfig(), SinkURI: "mysql://127.0.0.1:3306",
+			}, 100, false)
+			db.AddReplicatingMaintainer(cf, "node1")
+			manager.EXPECT().CheckStaleCheckpointTs(uint32(1), id, uint64(100)).
+				Return(errors.ErrGCTTLExceeded.GenWithStackByArgs(100, id))
+			co.checkStaleCheckpointTs(cf)
+			failure := co.pendingGCFailures[id]
+			heartbeat := co.controller.updateChangefeedStatus(cf, id, &heartbeatpb.MaintainerStatus{CheckpointTs: 200})
+			require.Equal(t, ChangeStateAndTs, heartbeat.changeType)
+			require.Equal(t, config.StateNormal, heartbeat.state)
+			backend.EXPECT().UpdateChangefeedCheckpointTs(gomock.Any(), map[common.ChangeFeedID]uint64{id: 200}).Return(nil)
+			manager.EXPECT().CheckStaleCheckpointTs(uint32(1), id, uint64(200)).Return(nil)
+			backend.EXPECT().UpdateChangefeed(gomock.Any(), gomock.Any(), uint64(200), config.ProgressNone).Return(nil)
+			if first == "failure" {
+				require.NoError(t, co.handleStateChange(t.Context(), failure))
+			}
+			require.NoError(t, co.saveCheckpointTs(t.Context(), []*changefeedChange{heartbeat}))
+			require.NoError(t, co.handleStateChange(t.Context(), heartbeat))
+			if first == "heartbeat" {
+				require.NoError(t, co.handleStateChange(t.Context(), failure))
+			}
+			require.Equal(t, config.StateNormal, cf.GetInfo().State)
+			require.EqualValues(t, 200, cf.GetLastSavedCheckPointTs())
+			require.Equal(t, 1, db.GetReplicatingSize())
+			require.Zero(t, db.GetStoppedSize())
+			require.Nil(t, co.controller.operatorController.GetOperator(id))
+		})
+	}
+}
+
+func TestGCFailureFencesQueuedHeartbeat(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	backend := mock_changefeed.NewMockBackend(ctrl)
+	manager := gc.NewMockManager(ctrl)
+	co, db := newTestCoordinatorWithGCManager(t, backend, manager)
+	id := common.NewChangeFeedIDWithName("lost", "ks")
+	cf := changefeed.NewChangefeed(id, &config.ChangeFeedInfo{
+		ChangefeedID: id, KeyspaceID: 1, State: config.StateNormal, Config: config.GetDefaultReplicaConfig(),
+	}, 100, false)
+	db.AddReplicatingMaintainer(cf, "node1")
+	heartbeat := co.controller.updateChangefeedStatus(cf, id, &heartbeatpb.MaintainerStatus{CheckpointTs: 100, BootstrapDone: true})
+	require.Equal(t, ChangeStateAndTs, heartbeat.changeType)
+	manager.EXPECT().CheckStaleCheckpointTs(uint32(1), id, uint64(100)).
+		Return(errors.ErrSnapshotLostByGC.GenWithStackByArgs(100, 200))
+	co.checkStaleCheckpointTs(cf)
+	backend.EXPECT().UpdateChangefeed(gomock.Any(), gomock.Any(), uint64(100), config.ProgressStopping).Return(nil)
+	require.NoError(t, co.handleStateChange(t.Context(), co.pendingGCFailures[id]))
+	require.NoError(t, co.handleStateChange(t.Context(), heartbeat))
+	require.Equal(t, config.StateFailed, cf.GetInfo().State)
+	require.Equal(t, 1, db.GetStoppedSize())
+	require.Zero(t, db.GetReplicatingSize())
+}
+
+func TestGCDeletionDoesNotBlockCreateOrCheckpoint(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		backend := mock_changefeed.NewMockBackend(ctrl)
+		manager := gc.NewMockManager(ctrl)
+		co, db := newTestCoordinatorWithGCManager(t, backend, manager)
+		co.gcTickInterval = time.Minute
+		co.lastTickTime = time.Now()
+		co.changefeedChangeCh = make(chan []*changefeedChange, 1)
+		meta := common.KeyspaceMeta{ID: 1, Name: "ks"}
+		started := make(chan struct{})
+		block := func(ctx context.Context) error {
+			close(started)
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		if kerneltype.IsClassic() {
+			manager.EXPECT().TryDeleteServiceGCSafepoint(gomock.Any()).DoAndReturn(block)
+		} else {
+			co.removedGCKeyspaces = map[common.KeyspaceMeta]struct{}{meta: {}}
+			manager.EXPECT().DeleteKeyspaceGCBarrier(gomock.Any(), meta).
+				DoAndReturn(func(ctx context.Context, _ common.KeyspaceMeta) error { return block(ctx) })
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		go func() { done <- co.run(ctx) }()
+		defer func() {
+			cancel()
+			require.ErrorIs(t, <-done, context.Canceled)
+		}()
+		synctest.Wait()
+		time.Sleep(co.gcTickInterval)
+		synctest.Wait()
+		select {
+		case <-started:
+		default:
+			t.Fatal("deletion did not start")
+		}
+		require.True(t, co.controller.apiLock.TryLock(), "PD deletion held the global API lock")
+		co.controller.apiLock.Unlock()
+		start := time.Now()
+		id := common.NewChangeFeedIDWithName("new", meta.Name)
+		info := &config.ChangeFeedInfo{
+			ChangefeedID: id, KeyspaceID: meta.ID, State: config.StateNormal, StartTs: 100,
+			Config: config.GetDefaultReplicaConfig(), SinkURI: "mysql://127.0.0.1:3306",
+		}
+		backend.EXPECT().CreateChangefeed(gomock.Any(), info).Return(nil)
+		require.NoError(t, co.CreateChangefeed(ctx, info, "new-protection"))
+		cf := db.GetByID(id)
+		backend.EXPECT().UpdateChangefeedCheckpointTs(gomock.Any(), map[common.ChangeFeedID]uint64{id: 200}).Return(nil)
+		manager.EXPECT().CheckStaleCheckpointTs(meta.ID, id, uint64(200)).Return(nil)
+		co.changefeedChangeCh <- []*changefeedChange{co.controller.updateChangefeedStatus(cf, id, &heartbeatpb.MaintainerStatus{CheckpointTs: 200})}
+		synctest.Wait()
+		require.EqualValues(t, 200, cf.GetLastSavedCheckPointTs())
+		require.Zero(t, time.Since(start))
+		require.Equal(t, 1, co.gcCleaner.PendingLen())
+	})
+}
+
 func TestUpdateGCSafepointDeletesServiceSafepointWhenNoChangefeed(t *testing.T) {
 	if !kerneltype.IsClassic() {
 		t.Skip("classic mode only")
@@ -484,8 +604,8 @@ func TestClassicRemoveNonLastChangefeedDoesNotWaitForGCRefresh(t *testing.T) {
 		backend.EXPECT().SetChangefeedProgress(gomock.Any(), id, config.ProgressRemoving).Return(nil)
 
 		// Simulate a refresh blocked in PD for the entire removal.
-		require.NoError(t, co.classicGCLock.Acquire(t.Context(), 1))
-		defer co.classicGCLock.Release(1)
+		co.gcMu.Lock()
+		defer co.gcMu.Unlock()
 		removed := make(chan error, 1)
 		go func() {
 			_, err := co.RemoveChangefeed(t.Context(), id)
@@ -506,19 +626,15 @@ func TestClassicRemoveNonLastChangefeedDoesNotWaitForGCRefresh(t *testing.T) {
 	})
 }
 
-func TestClassicGCCleanupCanTimeOutWaitingForRefresh(t *testing.T) {
+func TestClassicGCCleanupSkipsInFlightRefresh(t *testing.T) {
 	if !kerneltype.IsClassic() {
 		t.Skip("classic mode only")
 	}
-	synctest.Test(t, func(t *testing.T) {
-		ctrl := gomock.NewController(t)
-		co, _ := newTestCoordinatorWithGCManager(t, mock_changefeed.NewMockBackend(ctrl), gc.NewMockManager(ctrl))
-		require.NoError(t, co.classicGCLock.Acquire(context.Background(), 1))
-		defer co.classicGCLock.Release(1)
-		ctx, cancel := context.WithTimeout(context.Background(), gcBarrierCleanupTimeout)
-		defer cancel()
-		require.ErrorIs(t, co.deleteGlobalGCSafepointIfUnused(ctx), context.DeadlineExceeded)
-	})
+	ctrl := gomock.NewController(t)
+	co, _ := newTestCoordinatorWithGCManager(t, mock_changefeed.NewMockBackend(ctrl), gc.NewMockManager(ctrl))
+	co.gcMu.Lock()
+	defer co.gcMu.Unlock()
+	require.NoError(t, co.deleteGlobalGCSafepointIfUnused(t.Context()))
 }
 
 func TestClassicPeriodicGCDeletionTimesOutAndRetries(t *testing.T) {
@@ -828,9 +944,11 @@ func TestNextGenGCCleanupMakesProgressWhenDeletionTimesOut(t *testing.T) {
 			manager.EXPECT().DeleteKeyspaceGCBarrier(gomock.Any(), last).Return(nil),
 			manager.EXPECT().DeleteKeyspaceGCBarrier(gomock.Any(), slow).Return(nil),
 		)
-		co.cleanupGCBarriers(context.Background())
+		_, err := co.updateAllKeyspaceGcBarriers(t.Context())
+		require.NoError(t, err)
 		require.Equal(t, map[common.KeyspaceMeta]struct{}{slow: {}, last: {}}, co.knownKeyspaceGCBarriers)
-		co.cleanupGCBarriers(context.Background())
+		_, err = co.updateAllKeyspaceGcBarriers(t.Context())
+		require.NoError(t, err)
 		require.Empty(t, co.knownKeyspaceGCBarriers)
 	})
 }
@@ -863,8 +981,10 @@ func TestOrdinaryResumeRevalidatesChangedCheckpoint(t *testing.T) {
 	protected := false
 	co.controller.pdClient = &gc.MockPDClient{
 		UpdateServiceGCSafePointFunc: func(_ context.Context, id string, ttl int64, ts uint64) (uint64, error) {
+			require.True(t, co.controller.apiLock.TryLock())
+			co.controller.apiLock.Unlock()
 			require.Equal(t, gcID, id)
-			require.EqualValues(t, cfg.GcTTL, ttl)
+			require.EqualValues(t, 3600, ttl)
 			require.EqualValues(t, 199, ts)
 			protected = true
 			return ts - 1, nil
@@ -872,8 +992,10 @@ func TestOrdinaryResumeRevalidatesChangedCheckpoint(t *testing.T) {
 		GetGCStatesClientFunc: func(keyspaceID uint32) pdgc.GCStatesClient {
 			require.EqualValues(t, 1, keyspaceID)
 			return resumeGCStatesClient{setBarrier: func(id string, ts uint64, ttl time.Duration) (*pdgc.GCBarrierInfo, error) {
+				require.True(t, co.controller.apiLock.TryLock())
+				co.controller.apiLock.Unlock()
 				require.Equal(t, gcID, id)
-				require.Equal(t, 120*time.Second, ttl)
+				require.Equal(t, time.Hour, ttl)
 				require.EqualValues(t, 199, ts)
 				protected = true
 				return pdgc.NewGCBarrierInfo(id, ts, ttl, time.Now()), nil

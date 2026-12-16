@@ -1225,34 +1225,39 @@ func (c *Controller) ResumeChangefeed(
 	overwriteCheckpointTs bool,
 	gcServiceID string,
 ) error {
-	c.apiLock.Lock()
-	defer c.apiLock.Unlock()
-
-	cf := c.changefeedDB.GetByID(id)
-	if cf == nil {
-		return errors.New("changefeed not found")
-	}
-
-	state := cf.GetInfo().State
-	if !state.IsResumable() {
-		err := errors.ErrChangefeedUpdateRefused.GenWithStackByArgs(
-			fmt.Sprintf("can only resume changefeed when it is stopped, failed, or finished, but current state is %s", state),
-		)
-		log.Warn("refuse to resume the changefeed",
-			zap.Stringer("changefeedID", id), zap.Any("state", state))
-		return err
-	}
-
-	checkpointTs := cf.GetStatus().CheckpointTs
-	if overwriteCheckpointTs && newCheckpointTs > 0 {
-		checkpointTs = newCheckpointTs
-	} else if checkpointTs != newCheckpointTs && checkpointTs > 0 {
-		// The resume request validated an older view of the changefeed. Protect
-		// the checkpoint we will actually persist before scheduling it.
-		if err := gc.EnsureChangefeedStartTsSafety(ctx, c.pdClient, gcServiceID, cf.GetKeyspaceID(), gc.ChangefeedTemporaryGCTTL(), checkpointTs); err != nil {
+	// Revalidate an ordinary resume if the durable restart point changed
+	// during API validation. Never wait for PD protection under apiLock.
+	var cf *changefeed.Changefeed
+	checkpointTs := newCheckpointTs
+	for {
+		c.apiLock.Lock()
+		cf = c.changefeedDB.GetByID(id)
+		if cf == nil {
+			c.apiLock.Unlock()
+			return errors.New("changefeed not found")
+		}
+		state := cf.GetInfo().State
+		if !state.IsResumable() {
+			c.apiLock.Unlock()
+			err := errors.ErrChangefeedUpdateRefused.GenWithStackByArgs(
+				fmt.Sprintf("can only resume changefeed when it is stopped, failed, or finished, but current state is %s", state),
+			)
+			log.Warn("refuse to resume the changefeed",
+				zap.Stringer("changefeedID", id), zap.Any("state", state))
+			return err
+		}
+		current := cf.GetStatus().CheckpointTs
+		if (overwriteCheckpointTs && newCheckpointTs > 0) || current == checkpointTs {
+			break
+		}
+		checkpointTs = current
+		keyspaceID := cf.GetKeyspaceID()
+		c.apiLock.Unlock()
+		if err := gc.EnsureChangefeedStartTsSafety(ctx, c.pdClient, gcServiceID, keyspaceID, gc.ChangefeedTemporaryGCTTL, checkpointTs); err != nil {
 			return err
 		}
 	}
+	defer c.apiLock.Unlock()
 	epoch := pdutil.GenerateChangefeedEpoch(ctx, c.pdClient)
 	info, err := c.backend.ResumeChangefeed(ctx, id, epoch, checkpointTs)
 	if err != nil {

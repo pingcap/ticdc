@@ -188,7 +188,7 @@ func (s *keyspaceSchemaStore) close() error {
 }
 
 const (
-	schemaStoreGCDeleteTimeout       = 10 * time.Second
+	schemaStoreGCDeleteTimeout       = time.Second
 	schemaStoreIdleCheckInterval     = 10 * time.Second
 	schemaStoreIdleCheckBatchSize    = 64
 	schemaStoreChangefeedReadTimeout = 2 * time.Second
@@ -484,6 +484,10 @@ func (s *schemaStore) Close(ctx context.Context) error {
 	stores := maps.Clone(s.keyspaceSchemaStoreMap)
 	s.keyspaceLocker.RUnlock()
 
+	// Share one cleanup deadline across all keepers, including failed idle
+	// deletions. Local shutdown must still complete after the deadline.
+	cleanupCtx, cancel := context.WithTimeout(context.Background(), schemaStoreGCDeleteTimeout)
+	defer cancel()
 	keyspaceIDs := make([]uint32, 0, len(stores))
 	for keyspaceID, store := range stores {
 		s.keyspaceLocker.RLock()
@@ -502,27 +506,23 @@ func (s *schemaStore) Close(ctx context.Context) error {
 		if err := store.close(); err != nil {
 			log.Warn("schema store close failed", zap.Uint32("keyspaceID", keyspaceID), zap.Error(err))
 		}
-		if store.gcKeeper != nil {
-			_ = closeSchemaStoreGCKeeper(keyspaceID, store.gcKeeper)
+		if store.gcKeeper != nil && cleanupCtx.Err() == nil {
+			closeSchemaStoreGCKeeper(cleanupCtx, store.gcKeeper)
 		}
 	}
 	log.Info("schema store closed", zap.Uint32s("keyspaceIDs", keyspaceIDs))
 	return nil
 }
 
-// closeSchemaStoreGCKeeper uses a fresh bounded context so GC cleanup still
-// runs during shutdown even if the caller's context has already been canceled.
-func closeSchemaStoreGCKeeper(keyspaceID uint32, gcKeeper *schemaStoreGCKeeper) error {
-	cleanupCtx, cancel := context.WithTimeout(context.Background(), schemaStoreGCDeleteTimeout)
+func closeSchemaStoreGCKeeper(ctx context.Context, gcKeeper *schemaStoreGCKeeper) {
+	cleanupCtx, cancel := context.WithTimeout(ctx, schemaStoreGCDeleteTimeout)
 	defer cancel()
-	err := gcKeeper.close(cleanupCtx)
-	if err != nil {
+	if err := gcKeeper.close(cleanupCtx); err != nil {
 		log.Warn("close schema store gc keeper failed",
-			zap.Uint32("keyspaceID", keyspaceID),
+			zap.Uint32("keyspaceID", gcKeeper.keyspaceMeta.ID),
 			zap.String("serviceID", gcKeeper.serviceID()),
 			zap.Error(err))
 	}
-	return err
 }
 
 func (s *schemaStore) GetAllPhysicalTables(ctx context.Context, keyspaceMeta common.KeyspaceMeta, snapTs uint64, filter filter.Filter, txnOrderMatcher *ordering.TxnOrderMatcher) ([]commonEvent.Table, error) {
@@ -742,7 +742,7 @@ func (s *schemaStore) registerKeyspaceLocked(ctx context.Context, keyspaceMeta c
 	storage := newPersistentStorage(keyspaceCtx, s.root, keyspaceMeta.ID, s.pdCli, kvStorage)
 	if err := storage.initialize(initializationCtx, gcSafePoint); err != nil {
 		cancelKeyspace()
-		_ = closeSchemaStoreGCKeeper(keyspaceMeta.ID, gcKeeper)
+		closeSchemaStoreGCKeeper(context.Background(), gcKeeper)
 		return err
 	}
 	store := &keyspaceSchemaStore{
@@ -786,7 +786,7 @@ func (s *schemaStore) registerKeyspaceLocked(ctx context.Context, keyspaceMeta c
 			log.Warn("cleanup schema store failed after fetcher init error",
 				zap.Any("keyspace", keyspaceMeta), zap.Error(closeErr))
 		}
-		_ = closeSchemaStoreGCKeeper(keyspaceMeta.ID, gcKeeper)
+		closeSchemaStoreGCKeeper(context.Background(), gcKeeper)
 		return err
 	}
 	store.dataStorage.run()
@@ -961,8 +961,8 @@ func (s *schemaStore) deleteIdleKeepers(ctx context.Context) {
 		id := pending.gcKeeper.keyspaceMeta.ID
 
 		s.keyspaceLocker.Lock()
-		// A new registration clears the stale keeper before installing its
-		// own barrier under the same service ID. Never delete that new barrier.
+		// A new registration replaces the keeper under the same service ID.
+		// Never delete that new barrier.
 		if s.ctx.Err() != nil || s.keyspaceSchemaStoreMap[id] != pending {
 			s.keyspaceLocker.Unlock()
 			continue
@@ -1031,22 +1031,14 @@ func (s *schemaStore) acquireInitialGCSafePoint(
 	keyspaceMeta common.KeyspaceMeta,
 	gcKeeper *schemaStoreGCKeeper,
 ) (uint64, error) {
+	// In Classic, try to exclude our own stale service from the minimum.
+	// If deletion fails the resulting lower bound may be older, but installing
+	// protection at that exact timestamp is still safe. Next-Gen can directly
+	// replace its barrier. Neither mode needs to wait for successful deletion.
+	if kerneltype.IsClassic() {
+		closeSchemaStoreGCKeeper(ctx, gcKeeper)
+	}
 	for {
-		// A previous CDC process with the same advertise address can leave its
-		// schema-store GC service behind after a crash or kill. Remove it before
-		// reading the lower bound, otherwise initialization can keep advancing its
-		// own stale service by one ts and fail the start-ts safety check forever.
-		if err := gcKeeper.close(ctx); err != nil {
-			log.Warn("cleanup stale schema store gc keeper failed, will retry in 1s",
-				zap.Any("keyspace", keyspaceMeta), zap.Error(err))
-			select {
-			case <-ctx.Done():
-				return 0, errors.Trace(err)
-			case <-time.After(time.Second):
-			}
-			continue
-		}
-
 		// Read the current lower bound first, then install a dedicated GC barrier
 		// for this schema store instance before any snapshot or incremental pull starts.
 		gcSafePoint, err := gc.UnifyGetServiceGCSafepoint(ctx, s.pdCli, keyspaceMeta.ID, defaultSchemaStoreGcServiceID)

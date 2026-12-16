@@ -223,7 +223,7 @@ func (h *OpenAPIV2) CreateChangefeed(c *gin.Context) {
 		if gcProtectionHandedOff {
 			return
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		undoErr := gc.UnifyDeleteGcSafepoint(
 			ctx,
 			pdClient,
@@ -238,7 +238,7 @@ func (h *OpenAPIV2) CreateChangefeed(c *gin.Context) {
 		}
 		cancel()
 	}()
-	if err = gc.EnsureChangefeedStartTsSafety(ctx, pdClient, createGcServiceID, keyspaceMeta.GetId(), gc.ChangefeedTemporaryGCTTL(), cfg.StartTs); err != nil {
+	if err = gc.EnsureChangefeedStartTsSafety(ctx, pdClient, createGcServiceID, keyspaceMeta.GetId(), gc.ChangefeedTemporaryGCTTL, cfg.StartTs); err != nil {
 		if !errors.ErrStartTsBeforeGC.Equal(err) {
 			_ = c.Error(errors.ErrPDEtcdAPIError.Wrap(err))
 			return
@@ -895,7 +895,7 @@ func (h *OpenAPIV2) ResumeChangefeed(c *gin.Context) {
 		if err == nil {
 			return
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		undoErr := gc.UnifyDeleteGcSafepoint(
 			ctx,
 			h.server.GetPdClient(),
@@ -1221,7 +1221,7 @@ func verifyResumeChangefeedConfig(
 			"invalid checkpoint-ts %v, larger than current tso %v", overrideCheckpointTs, currentTSO)
 	}
 
-	err = gc.EnsureChangefeedStartTsSafety(ctx, pdClient, gcServiceID, keyspaceID, gc.ChangefeedTemporaryGCTTL(), overrideCheckpointTs)
+	err = gc.EnsureChangefeedStartTsSafety(ctx, pdClient, gcServiceID, keyspaceID, gc.ChangefeedTemporaryGCTTL, overrideCheckpointTs)
 	if err != nil {
 		if !errors.ErrStartTsBeforeGC.Equal(err) {
 			return errors.ErrPDEtcdAPIError.Wrap(err)

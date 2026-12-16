@@ -22,8 +22,6 @@ import (
 	"time"
 
 	"github.com/pingcap/ticdc/pkg/common"
-	"github.com/pingcap/ticdc/pkg/config"
-	"github.com/pingcap/ticdc/pkg/txnutil/gc"
 	"github.com/stretchr/testify/require"
 	pd "github.com/tikv/pd/client"
 	pdgc "github.com/tikv/pd/client/clients/gc"
@@ -276,15 +274,6 @@ func TestCleanerDrainsReadyBatchesAfterOneGCTick(t *testing.T) {
 }
 
 func TestCleanerDropsExpiredAttemptsWithoutDeletingUncoveredProtection(t *testing.T) {
-	original := config.GetGlobalServerConfig()
-	t.Cleanup(func() { config.StoreGlobalServerConfig(original) })
-	cfg := original.Clone()
-	cfg.GcTTL = 7200
-	config.StoreGlobalServerConfig(cfg)
-	require.EqualValues(t, 3600, gc.ChangefeedTemporaryGCTTL())
-	cfg = cfg.Clone()
-	cfg.GcTTL = 120
-	config.StoreGlobalServerConfig(cfg)
 	synctest.Test(t, func(t *testing.T) {
 		client := &countingPdClient{}
 		cleaner := New(client)
@@ -293,7 +282,7 @@ func TestCleanerDropsExpiredAttemptsWithoutDeletingUncoveredProtection(t *testin
 		cleaner.Add(removed, 1, "expired-ready")
 		cleaner.OnChangefeedRemoved(removed)
 		cleaner.Add(id, 1, "expired-waiting")
-		time.Sleep(119 * time.Second)
+		time.Sleep(time.Hour - time.Second)
 		cleaner.Add(id, 1, "recent")
 		cleaner.BeginGCTick()
 		require.Equal(t, 3, cleaner.PendingLen())

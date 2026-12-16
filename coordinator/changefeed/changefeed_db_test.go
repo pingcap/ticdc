@@ -413,6 +413,11 @@ func TestKeyspaceNeedsGCProtection(t *testing.T) {
 		}, 100, false)
 	}
 
+	missingError := newFeed("missing-error", 3, config.StateFailed)
+	db.AddStoppedChangefeed(missingError)
+	require.True(t, db.KeyspaceNeedsGCProtection(3))
+	require.EqualValues(t, 100, db.CalculateKeyspaceGCBarrier()[common.KeyspaceMeta{ID: 3, Name: "ks"}])
+
 	restored := newFeed("restored", 1, config.StateFinished)
 	db.Init(map[common.ChangeFeedID]*Changefeed{restored.ID: restored})
 	require.False(t, db.KeyspaceNeedsGCProtection(1))

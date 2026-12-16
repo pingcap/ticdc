@@ -39,11 +39,10 @@ const (
 	EnsureGCServiceInitializing = "-initializing-"
 )
 
-// ChangefeedTemporaryGCTTL limits create and resume protection to one hour
-// and to the TTL of the coordinator barrier that takes over, in seconds.
-func ChangefeedTemporaryGCTTL() int64 {
-	return min(60*60, config.GetGlobalServerConfig().GcTTL)
-}
+// ChangefeedTemporaryGCTTL is the one-hour create/resume safety window in
+// seconds. Validation and the first coordinator refresh can outlast a short
+// configured GC TTL. The cleaner releases protection as soon as it is covered.
+const ChangefeedTemporaryGCTTL int64 = 60 * 60
 
 // ChangefeedGCServiceID returns the service ID for a changefeed using the given prefix.
 func ChangefeedGCServiceID(prefix string, id common.ChangeFeedID) string {

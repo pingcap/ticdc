@@ -17,6 +17,7 @@ import (
 	"context"
 	"math"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/pingcap/errors"
@@ -166,7 +167,10 @@ func TestCloseSchemaStoreGCKeeperUsesFreshContext(t *testing.T) {
 	cancel()
 	require.ErrorIs(t, keeper.close(canceledCtx), context.Canceled)
 
-	require.NoError(t, closeSchemaStoreGCKeeper(common.DefaultKeyspace.ID, keeper))
+	store := &schemaStore{ctx: canceledCtx, cancel: cancel, keyspaceSchemaStoreMap: map[uint32]*keyspaceSchemaStore{
+		common.DefaultKeyspace.ID: {gcKeeper: keeper},
+	}}
+	require.NoError(t, store.Close(canceledCtx))
 	if kerneltype.IsClassic() {
 		require.Equal(t, uint64(math.MaxUint64), state.serviceSafePoint[serviceID])
 		return
@@ -178,6 +182,90 @@ func TestCloseSchemaStoreGCKeeperUsesFreshContext(t *testing.T) {
 	}
 	_, ok := state.gcBarriers[serviceID]
 	require.False(t, ok)
+}
+
+func TestSchemaStoreCloseSharesKeeperDeletionBudget(t *testing.T) {
+	if kerneltype.IsClassic() {
+		t.Skip("only Next-Gen has multiple keyspaces")
+	}
+	original := config.GetGlobalServerConfig()
+	cfg := original.Clone()
+	cfg.EnableLegacySafePoint = true
+	config.StoreGlobalServerConfig(cfg)
+	t.Cleanup(func() { config.StoreGlobalServerConfig(original) })
+	synctest.Test(t, func(t *testing.T) {
+		client, _ := newMockGCServiceClientForSchemaStoreGC(t)
+		client.DeleteServiceSafePointV2Func = func(ctx context.Context, id uint32, service string) (uint64, error) {
+			<-ctx.Done()
+			return 0, ctx.Err()
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		store := &schemaStore{ctx: ctx, cancel: cancel, keyspaceSchemaStoreMap: make(map[uint32]*keyspaceSchemaStore)}
+		for id := range uint32(3) {
+			child, stop := context.WithCancel(t.Context())
+			store.keyspaceSchemaStoreMap[id] = &keyspaceSchemaStore{
+				ctx: child, cancel: stop, gcKeeper: newSchemaStoreGCKeeper(client, common.KeyspaceMeta{ID: id}),
+			}
+		}
+		start := time.Now()
+		require.NoError(t, store.Close(ctx))
+		require.Equal(t, schemaStoreGCDeleteTimeout, time.Since(start))
+		for _, child := range store.keyspaceSchemaStoreMap {
+			require.ErrorIs(t, child.ctx.Err(), context.Canceled)
+		}
+	})
+}
+
+func TestClassicKeeperStartsAfterStaleDeleteTimeout(t *testing.T) {
+	if !kerneltype.IsClassic() {
+		t.Skip("classic only")
+	}
+	synctest.Test(t, func(t *testing.T) {
+		client, state := newMockGCServiceClientForSchemaStoreGC(t)
+		keeper := newSchemaStoreGCKeeper(client, common.DefaultKeyspace)
+		state.serviceSafePoint[keeper.serviceID()] = 100
+		update := client.UpdateServiceGCSafePointFunc
+		client.UpdateServiceGCSafePointFunc = func(ctx context.Context, id string, ttl int64, ts uint64) (uint64, error) {
+			if ttl == 0 && ts == math.MaxUint64 {
+				<-ctx.Done()
+				return 0, ctx.Err()
+			}
+			return update(ctx, id, ttl, ts)
+		}
+		store := &schemaStore{pdCli: client}
+		ctx, cancel := context.WithTimeout(t.Context(), 3*schemaStoreGCDeleteTimeout)
+		defer cancel()
+		start := time.Now()
+		ts, err := store.acquireInitialGCSafePoint(ctx, common.DefaultKeyspace, keeper)
+		require.NoError(t, err)
+		require.Equal(t, schemaStoreGCDeleteTimeout, time.Since(start))
+		require.Equal(t, uint64(100), ts)
+		require.Equal(t, ts, state.serviceSafePoint[keeper.serviceID()])
+	})
+}
+
+func TestNextGenKeeperReplacesStaleBarrierWithoutDelete(t *testing.T) {
+	if !kerneltype.IsNextGen() {
+		t.Skip("next-gen only")
+	}
+	original := config.GetGlobalServerConfig()
+	cfg := original.Clone()
+	cfg.EnableLegacySafePoint = true
+	config.StoreGlobalServerConfig(cfg)
+	t.Cleanup(func() { config.StoreGlobalServerConfig(original) })
+	client, state := newMockGCServiceClientForSchemaStoreGC(t)
+	meta := common.KeyspaceMeta{ID: 42, Name: "test"}
+	keeper := newSchemaStoreGCKeeper(client, meta)
+	state.legacyServiceSafePoint[keeper.serviceID()] = 200
+	client.DeleteServiceSafePointV2Func = func(context.Context, uint32, string) (uint64, error) {
+		t.Fatal("re-registration must not depend on deleting a stale keeper")
+		return 0, context.DeadlineExceeded
+	}
+	store := &schemaStore{pdCli: client}
+	ts, err := store.acquireInitialGCSafePoint(t.Context(), meta, keeper)
+	require.NoError(t, err)
+	require.Equal(t, state.txnSafePoint, ts)
+	require.Equal(t, ts, state.legacyServiceSafePoint[keeper.serviceID()])
 }
 
 func TestAcquireInitialGCSafePointCleansStaleKeeperService(t *testing.T) {

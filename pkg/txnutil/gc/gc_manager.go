@@ -16,6 +16,7 @@ package gc
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pingcap/failpoint"
@@ -28,7 +29,6 @@ import (
 	"github.com/pingcap/ticdc/pkg/pdutil"
 	"github.com/tikv/client-go/v2/oracle"
 	pd "github.com/tikv/pd/client"
-	"go.uber.org/atomic"
 	"go.uber.org/zap"
 )
 
@@ -57,8 +57,8 @@ type gcManager struct {
 	pdClock     pdutil.Clock
 	gcTTL       int64
 
-	lastSafePointTs atomic.Uint64
-	isTiCDCBlockGC  atomic.Bool
+	// Checkpoint persistence can read this pair while the GC worker updates it.
+	globalGCInfo atomic.Pointer[keyspaceGCBarrierInfo]
 
 	// keyspaceGCBarrierInfoMap store gc info of each keyspace
 	// key => keyspaceID
@@ -107,14 +107,19 @@ func (m *gcManager) TryUpdateServiceGCSafepoint(
 	// if the min checkpoint ts is equal to the current gc safe point, it
 	// means that the service gc safe point set by TiCDC is the min service
 	// gc safe point
-	m.isTiCDCBlockGC.Store(minServiceGCSafepoint == checkpointTs)
-	m.lastSafePointTs.Store(minServiceGCSafepoint)
+	m.globalGCInfo.Store(&keyspaceGCBarrierInfo{
+		lastSafePointTs: minServiceGCSafepoint,
+		isTiCDCBlockGC:  minServiceGCSafepoint == checkpointTs,
+	})
 	minServiceGCSafePointGauge.Set(float64(oracle.ExtractPhysical(minServiceGCSafepoint)))
 	cdcGCSafePointGauge.Set(float64(oracle.ExtractPhysical(checkpointTs)))
 	return checkpointTs >= minServiceGCSafepoint, nil
 }
 
 func (m *gcManager) TryDeleteServiceGCSafepoint(ctx context.Context) error {
+	// There are no protected feeds left. A concurrent create must not inherit
+	// the old TTL verdict, even if deletion times out or fails.
+	m.globalGCInfo.Store(nil)
 	if err := UnifyDeleteGcSafepoint(ctx, m.pdClient, 0, m.gcServiceID); err != nil {
 		log.Warn("delete service gc safepoint failed",
 			zap.String("serviceID", m.gcServiceID),
@@ -122,10 +127,6 @@ func (m *gcManager) TryDeleteServiceGCSafepoint(ctx context.Context) error {
 		return errors.WrapError(errors.ErrUpdateServiceSafepointFailed, err)
 	}
 
-	// Clear the cached GC state right away so a later changefeed does not inherit
-	// stale "TiCDC is still blocking GC" state after the service safepoint is gone.
-	m.isTiCDCBlockGC.Store(false)
-	m.lastSafePointTs.Store(0)
 	minServiceGCSafePointGauge.Set(0)
 	cdcGCSafePointGauge.Set(0)
 	return nil
@@ -185,7 +186,11 @@ func (m *gcManager) checkStaleCheckpointTsKeyspace(keyspaceID uint32, changefeed
 }
 
 func (m *gcManager) checkStaleCheckPointTsGlobal(changefeedID common.ChangeFeedID, checkpointTs common.Ts) error {
-	return checkStaleCheckpointTs(changefeedID, checkpointTs, m.pdClock, m.isTiCDCBlockGC.Load(), m.lastSafePointTs.Load(), m.gcTTL)
+	info := m.globalGCInfo.Load()
+	if info == nil {
+		return nil
+	}
+	return checkStaleCheckpointTs(changefeedID, checkpointTs, m.pdClock, info.isTiCDCBlockGC, info.lastSafePointTs, m.gcTTL)
 }
 
 func (m *gcManager) TryUpdateKeyspaceGCBarrier(ctx context.Context, keyspace common.KeyspaceMeta, checkpointTs common.Ts) (bool, error) {
@@ -227,10 +232,20 @@ func (m *gcManager) TryUpdateKeyspaceGCBarrier(ctx context.Context, keyspace com
 }
 
 func (m *gcManager) DeleteKeyspaceGCBarrier(ctx context.Context, keyspace common.KeyspaceMeta) error {
-	if err := UnifyDeleteGcSafepoint(ctx, m.pdClient, keyspace.ID, m.gcServiceID); err != nil {
+	// As in Classic, invalidate stale checkpoint checks before any PD calls.
+	m.keyspaceGCBarrierInfoMap.Delete(keyspace.ID)
+	// PD redirects unified GC requests to a shared scope. Only delete when
+	// the service ID belongs exclusively to this keyspace. Keep the metadata
+	// lookup off the periodic refresh path for active feeds.
+	meta, err := m.pdClient.LoadKeyspace(ctx, keyspace.Name)
+	if err != nil {
 		return errors.WrapError(errors.ErrDeleteServiceSafepointFailed, err)
 	}
-	m.keyspaceGCBarrierInfoMap.Delete(keyspace.ID)
+	if meta.GetId() == keyspace.ID && meta.GetConfig()["gc_management_type"] == "keyspace_level" {
+		if err := UnifyDeleteGcSafepoint(ctx, m.pdClient, keyspace.ID, m.gcServiceID); err != nil {
+			return errors.WrapError(errors.ErrDeleteServiceSafepointFailed, err)
+		}
+	}
 	minGCBarrierGauge.DeleteLabelValues(keyspace.Name)
 	cdcGCBarrierGauge.DeleteLabelValues(keyspace.Name)
 	return nil
