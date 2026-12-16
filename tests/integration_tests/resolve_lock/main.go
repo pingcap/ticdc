@@ -28,18 +28,23 @@ import (
 	"strings"
 	"time"
 
+	"github.com/coreos/go-semver/semver"
 	"github.com/pingcap/errors"
 	"github.com/pingcap/kvproto/pkg/kvrpcpb"
 	"github.com/pingcap/log"
+	"github.com/pingcap/ticdc/pkg/version"
 	"github.com/pingcap/ticdc/tests/integration_tests/util"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/store/driver"
 	"github.com/pingcap/tidb/pkg/tablecodec"
+	"github.com/pingcap/tidb/pkg/util/engine"
 	"github.com/tikv/client-go/v2/oracle"
 	"github.com/tikv/client-go/v2/tikv"
 	"github.com/tikv/client-go/v2/tikvrpc"
 	pd "github.com/tikv/pd/client"
+	pdopt "github.com/tikv/pd/client/opt"
+	"golang.org/x/sync/errgroup"
 )
 
 func main() {
@@ -85,6 +90,7 @@ func prepare(sourceDB *sql.DB) error {
 		"use test;",
 		"create table t1 (a int primary key);",
 		"split table t1 between (0) and (10000) regions 10;",
+		"create table t_shared (a int primary key);",
 	}
 	for _, sql := range sqls {
 		_, err := sourceDB.Exec(sql)
@@ -103,6 +109,7 @@ func splitLockedTable(sourceDB *sql.DB) error {
 func finishMark(sourceDB *sql.DB) error {
 	sqls := []string{
 		"use test;",
+		"insert into t_shared values (20000);",
 		"create table finish_mark (a int primary key);",
 		"insert into finish_mark value (1);",
 		"create table t2 (a int primary key);",
@@ -149,7 +156,96 @@ func addLock(ctx context.Context, cfg *util.Config) error {
 		return errors.Trace(err)
 	}
 	log.Info("generateLocks done")
-	return nil
+
+	// The same suite also runs against Next Gen and older Classic releases.
+	if os.Getenv("NEXT_GEN") == "1" {
+		return nil
+	}
+	stores, err := pdcli.GetAllStores(ctx, pdopt.WithExcludeTombstone())
+	if err != nil {
+		return errors.Trace(err)
+	}
+	for _, s := range stores {
+		if engine.IsTiFlash(s) {
+			continue
+		}
+		v, err := semver.NewVersion(version.SanitizeVersion(s.Version))
+		if err != nil {
+			return errors.Trace(err)
+		}
+		if v.Major < 9 {
+			log.S().Infof("Skipping shared locks on TiKV %s", s.Version)
+			return nil
+		}
+	}
+	locker.tableID, err = getTableID(cfg.SourceDBCfg[0].Host, "test", "t_shared")
+	if err != nil {
+		return errors.Trace(err)
+	}
+	return locker.generateSharedLocks(ctx)
+}
+
+// The first 1024 holders end partway through row 12. Checkpoint repair must
+// scan past the live readers to reach the short-lived Put on row 10000.
+func (c *Locker) generateSharedLocks(ctx context.Context) error {
+	prefix := tablecodec.GenTableRecordPrefix(c.tableID)
+	first := tablecodec.EncodeRecordKey(prefix, kv.IntHandle(0))
+	marker := tablecodec.EncodeRecordKey(prefix, kv.IntHandle(20000))
+
+	group, groupCtx := errgroup.WithContext(ctx)
+	for rowID := range 16 {
+		key := tablecodec.EncodeRecordKey(prefix, kv.IntHandle(rowID))
+		group.Go(func() error {
+			for range 80 {
+				physical, logical, err := c.pdcli.GetTS(groupCtx)
+				if err != nil {
+					return errors.Trace(err)
+				}
+				ts := oracle.ComposeTS(physical, logical)
+				req := tikvrpc.NewRequest(tikvrpc.CmdPessimisticLock, &kvrpcpb.PessimisticLockRequest{
+					Mutations:    []*kvrpcpb.Mutation{{Op: kvrpcpb.Op_SharedPessimisticLock, Key: key}},
+					PrimaryLock:  key,
+					StartVersion: ts,
+					ForUpdateTs:  ts,
+					LockTtl:      uint64((5 * time.Minute).Milliseconds()),
+					IsFirstLock:  true,
+				})
+				bo := tikv.NewBackoffer(groupCtx, 20000)
+				for {
+					loc, err := c.kv.GetRegionCache().LocateKey(bo, key)
+					if err != nil {
+						return errors.Trace(err)
+					}
+					if !loc.Contains(first) || !loc.Contains(marker) {
+						return errors.New("t_shared readers, Put and marker must be in one region")
+					}
+					resp, err := c.kv.SendReq(bo, req, loc.Region, 20*time.Second)
+					if err != nil {
+						return errors.Trace(err)
+					}
+					if resp == nil || resp.Resp == nil {
+						return errors.New("shared lock response body missing")
+					}
+					lock := resp.Resp.(*kvrpcpb.PessimisticLockResponse)
+					if lock.RegionError != nil {
+						if err := bo.Backoff(tikv.BoRegionMiss(), errors.New(lock.RegionError.String())); err != nil {
+							return errors.Trace(err)
+						}
+						continue
+					}
+					if len(lock.Errors) > 0 {
+						return errors.Errorf("shared lock on row %d failed: %v", rowID, lock.Errors)
+					}
+					break
+				}
+			}
+			return nil
+		})
+	}
+	if err := group.Wait(); err != nil {
+		return err
+	}
+	return c.lockKeys(ctx, []int64{10000})
 }
 
 // getTableID of the table with specified table name.
