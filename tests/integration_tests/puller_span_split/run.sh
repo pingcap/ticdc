@@ -86,7 +86,9 @@ run() {
 		WITH RECURSIVE seq(n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM seq WHERE n < 127)
 		SELECT id, id FROM (SELECT a.n * 128 + b.n AS id FROM seq a CROSS JOIN seq b) AS ids
 		WHERE id % 4 != 2;' "$UP_TIDB_HOST" "$UP_TIDB_PORT"
-	run_cdc_server --workdir "$WORK_DIR" --binary "$CDC_BINARY" --config "$CUR/conf/server.toml"
+	# Scale the minimum threshold and target down to 8 and 2 Regions respectively.
+	run_cdc_server --workdir "$WORK_DIR" --binary "$CDC_BINARY" --config "$CUR/conf/server.toml" \
+		--failpoint 'github.com/pingcap/ticdc/logservice/logpuller/scaleDownSpanSplitRegionCounts=return(true)'
 	cdc_cli_changefeed create -c "$CHANGEFEED_ID" --start-ts "$start_ts" \
 		--sink-uri "mysql://root@$DOWN_TIDB_HOST:$DOWN_TIDB_PORT/" --config "$CUR/conf/changefeed.toml"
 	wait_for split_subscription_ready

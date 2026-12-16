@@ -68,13 +68,17 @@ func (c *DebugConfig) ValidateAndAdjust() error {
 	if err := c.Scheduler.ValidateAndAdjust(); err != nil {
 		return errors.Trace(err)
 	}
+	if c.Puller == nil {
+		c.Puller = NewDefaultPullerConfig()
+	}
 	c.Puller.ValidateAndAdjust()
-
-	return nil
+	return c.Puller.SpanSplit.Validate()
 }
 
 // PullerConfig represents config for puller
 type PullerConfig struct {
+	SpanSplit PullerSplitConfig `toml:"span-split" json:"span_split"`
+
 	// EnableResolvedTsStuckDetection is used to enable resolved ts stuck detection.
 	EnableResolvedTsStuckDetection bool `toml:"enable-resolved-ts-stuck-detection" json:"enable_resolved_ts_stuck_detection"`
 	// ResolvedTsStuckInterval is the interval of checking resolved ts stuck.
@@ -108,6 +112,7 @@ type PullerConfig struct {
 // NewDefaultPullerConfig return the default puller configuration
 func NewDefaultPullerConfig() *PullerConfig {
 	return &PullerConfig{
+		SpanSplit:                        *NewDefaultPullerSplitConfig(),
 		EnableResolvedTsStuckDetection:   false,
 		ResolvedTsStuckInterval:          TomlDuration(5 * time.Minute),
 		LogRegionDetails:                 false,
@@ -211,7 +216,7 @@ type EventServiceConfig struct {
 func NewDefaultEventServiceConfig() *EventServiceConfig {
 	return &EventServiceConfig{
 		ScanTaskQueueSize:        1024 * 8,
-		ScanLimitInBytes:         1024 * 1024 * 256, // 256MB
+		ScanLimitInBytes:         1024 * 1024 * 512, // 512MB
 		DMLEventMaxRows:          256,
 		DMLEventMaxBytes:         1024 * 1024 * 1, // 1MB
 		LargeTxnThresholdInBytes: 1024 * 1024 * 1, // 1MB

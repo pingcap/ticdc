@@ -3,11 +3,12 @@
 # and resolved timestamps are combined for the original subscription.
 # These settings apply when subscriptions are created for any changefeed on this
 # server. Configure all servers consistently so placement does not change behavior.
-[puller.span-split]
-# Count Regions at subscription creation and split only above region-threshold.
-enabled = false
-# Split a subscription only when its Region count exceeds this value.
+[debug.puller.span-split]
+# Set to false to skip Region counting and keep the original subscription span.
+enabled = true
+# Split a subscription only when its Region count exceeds this value (minimum 200000).
 region-threshold = 500000
-# Target Region count per internal span; the last span may contain fewer Regions.
+# Target Region count per internal span, from 50000 to region-threshold inclusive.
+# The last span may contain fewer Regions.
 # Span boundaries stay fixed even if TiKV later splits or merges Regions.
 region-count-per-span = 100000

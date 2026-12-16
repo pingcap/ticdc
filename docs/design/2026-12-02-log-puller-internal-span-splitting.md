@@ -34,23 +34,23 @@ table. The subscription client reads the [server settings](../../server.toml)
 at construction. All changefeeds using that client share the following defaults.
 
 ```toml
-[puller.span-split]
-enabled = false
+[debug.puller.span-split]
+enabled = true
 region-threshold = 500000
 region-count-per-span = 100000
 ```
 
-When disabled, the puller uses the original span and skips the planning pass.
-When enabled, it splits only if the observed Region count **exceeds**
-`region-threshold`. The separate `region-count-per-span` target lets the server
-keep smaller subscriptions intact while dividing large ones into much smaller
-ranges. Both counts must be positive, and the target must be at most the
-threshold, even when splitting is disabled.
-
-With splitting enabled and the default counts, a subscription covering exactly
+The puller splits a subscription only when its Region count **exceeds**
+`region-threshold`. With the defaults, a subscription covering exactly
 500,000 Regions keeps one span. A subscription covering 1.5 million Regions
-gets 15 children. A subscription recreated on another server uses that server's
-policy.
+gets 15 children, each with `region-count-per-span` Regions. A subscription
+recreated on another server uses that server's policy.
+
+To skip the planning pass and keep the original span, set
+`debug.puller.span-split.enabled = false`. Even when splitting is disabled,
+`region-threshold` must be at least 200,000 and `region-count-per-span` must
+be between 50,000 and `region-threshold`, inclusive. The last span may
+contain fewer than 50,000 Regions.
 
 ## 3. Planning and activation
 

@@ -26,36 +26,35 @@ import (
 func TestServerPullerSplitConfig(t *testing.T) {
 	t.Parallel()
 	cfg := GetDefaultServerConfig()
-	require.Equal(t, PullerSplitConfig{RegionThreshold: 500000, RegionCountPerSpan: 100000}, cfg.Puller.SpanSplit)
-	meta, err := toml.Decode(`[puller.span-split]
-enabled = true
+	require.Equal(t, PullerSplitConfig{EnableSpanSplit: true, RegionThreshold: 500000, RegionCountPerSpan: 100000}, cfg.Debug.Puller.SpanSplit)
+	meta, err := toml.Decode(`[debug.puller.span-split]
 region-threshold = 600000
 region-count-per-span = 200000
 `, cfg)
 	require.NoError(t, err)
 	require.Empty(t, meta.Undecoded())
 	require.NoError(t, cfg.ValidateAndAdjust())
-	require.Equal(t, PullerSplitConfig{EnableSpanSplit: true, RegionThreshold: 600000, RegionCountPerSpan: 200000}, cfg.Puller.SpanSplit)
-	data, err := json.Marshal(cfg.Puller)
+	require.Equal(t, PullerSplitConfig{EnableSpanSplit: true, RegionThreshold: 600000, RegionCountPerSpan: 200000}, cfg.Debug.Puller.SpanSplit)
+	data, err := json.Marshal(cfg.Debug.Puller.SpanSplit)
 	require.NoError(t, err)
-	require.JSONEq(t, `{"span-split":{"enabled":true,"region-threshold":600000,"region-count-per-span":200000}}`, string(data))
+	require.JSONEq(t, `{"enabled":true,"region_threshold":600000,"region_count_per_span":200000}`, string(data))
 	clone := cfg.Clone()
-	require.Equal(t, cfg.Puller, clone.Puller)
-	clone.Puller.SpanSplit.EnableSpanSplit = false
-	require.True(t, cfg.Puller.SpanSplit.EnableSpanSplit)
+	require.Equal(t, cfg.Debug.Puller, clone.Debug.Puller)
+	clone.Debug.Puller.SpanSplit.EnableSpanSplit = false
+	require.True(t, cfg.Debug.Puller.SpanSplit.EnableSpanSplit)
 
 	cfg = GetDefaultServerConfig()
-	cfg.Puller = nil
+	cfg.Debug.Puller = nil
 	require.NoError(t, cfg.ValidateAndAdjust())
-	require.Equal(t, *NewDefaultPullerSplitConfig(), cfg.Puller.SpanSplit)
+	require.Equal(t, *NewDefaultPullerSplitConfig(), cfg.Debug.Puller.SpanSplit)
 
-	meta, err = toml.Decode(`[puller.span-split]
-enabled = true
+	meta, err = toml.Decode(`[debug.puller.span-split]
+enabled = false
 `, cfg)
 	require.NoError(t, err)
 	require.Empty(t, meta.Undecoded())
 	require.NoError(t, cfg.ValidateAndAdjust())
-	require.Equal(t, PullerSplitConfig{EnableSpanSplit: true, RegionThreshold: 500000, RegionCountPerSpan: 100000}, cfg.Puller.SpanSplit)
+	require.Equal(t, PullerSplitConfig{EnableSpanSplit: false, RegionThreshold: 500000, RegionCountPerSpan: 100000}, cfg.Debug.Puller.SpanSplit)
 
 	for _, test := range []struct {
 		threshold int
@@ -63,7 +62,10 @@ enabled = true
 		valid     bool
 	}{
 		{500000, 100000, true},
-		{100000, 100000, true},
+		{200000, 50000, true},
+		{200000, 200000, true},
+		{199999, 50000, false},
+		{200000, 49999, false},
 		{0, 100000, false},
 		{-1, 100000, false},
 		{500000, 0, false},
@@ -71,13 +73,14 @@ enabled = true
 		{500000, 500001, false},
 	} {
 		cfg := GetDefaultServerConfig()
-		cfg.Puller.SpanSplit.RegionThreshold = test.threshold
-		cfg.Puller.SpanSplit.RegionCountPerSpan = test.perSpan
+		cfg.Debug.Puller.SpanSplit.RegionThreshold = test.threshold
+		cfg.Debug.Puller.SpanSplit.RegionCountPerSpan = test.perSpan
 		err := cfg.ValidateAndAdjust()
 		if test.valid {
 			require.NoError(t, err)
 		} else {
 			require.True(t, errors.ErrInvalidServerOption.Equal(err))
+			require.ErrorContains(t, err, "debug.puller.span-split.")
 		}
 	}
 }

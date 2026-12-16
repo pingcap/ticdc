@@ -19,6 +19,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/log"
 	"github.com/pingcap/ticdc/heartbeatpb"
@@ -180,9 +181,12 @@ func NewSubscriptionClient(
 	}
 	subClient.ctx, subClient.cancel = context.WithCancel(context.Background())
 	pullerConfig := config.GetGlobalServerConfig().Debug.Puller
-	if puller := config.GetGlobalServerConfig().Puller; puller != nil {
-		subClient.splitConfig = puller.SpanSplit
-	}
+	subClient.splitConfig = pullerConfig.SpanSplit
+	failpoint.Inject("scaleDownSpanSplitRegionCounts", func() {
+		// Let the integration test exercise the minimum settings with 16 Regions.
+		subClient.splitConfig.RegionThreshold /= 25000
+		subClient.splitConfig.RegionCountPerSpan /= 25000
+	})
 	subClient.memoryQuota = newMemoryQuotaController(
 		pullerConfig.MemoryQuota, pullerConfig.ScanBaseSize)
 	subClient.failureHandler = newRegionFailureHandler(
