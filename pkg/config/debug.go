@@ -16,9 +16,8 @@ package config
 import (
 	"time"
 
-	"github.com/pingcap/errors"
 	"github.com/pingcap/log"
-	cerror "github.com/pingcap/ticdc/pkg/errors"
+	"github.com/pingcap/ticdc/pkg/errors"
 	"go.uber.org/zap"
 )
 
@@ -187,11 +186,11 @@ func NewDefaultPullerSplitConfig() *PullerSplitConfig {
 // Validate checks the minimum Region counts for span splitting.
 func (c *PullerSplitConfig) Validate() error {
 	if c.RegionThreshold < 200000 {
-		return cerror.ErrInvalidServerOption.GenWithStack(
+		return errors.ErrInvalidServerOption.GenWithStack(
 			"debug.puller.span-split.region-threshold must be at least 200000")
 	}
 	if c.RegionCountPerSpan < 50000 {
-		return cerror.ErrInvalidServerOption.GenWithStack(
+		return errors.ErrInvalidServerOption.GenWithStack(
 			"debug.puller.span-split.region-count-per-span must be at least 50000")
 	}
 	return nil
