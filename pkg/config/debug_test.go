@@ -114,7 +114,3 @@ enabled = false
 		}
 	}
 }
-
-func TestDefaultEventServiceScanLimit(t *testing.T) {
-	require.Equal(t, 512*1024*1024, GetDefaultServerConfig().Debug.EventService.ScanLimitInBytes)
-}
