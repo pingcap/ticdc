@@ -17,8 +17,8 @@ func Validate(cfg *config.ChangefeedConfig) error {
 	if err := cfg.Snapshot.ValidateRuntime(); err != nil {
 		return err
 	}
-	if cfg.Snapshot.BackupURI == "" || len(cfg.Snapshot.BackupDigest) != 64 {
-		return protocol.Invalid("snapshot requires an existing backup and SHA256 digest")
+	if cfg.Snapshot.BackupURI == "" || (cfg.Snapshot.BackupDigest != "" && len(cfg.Snapshot.BackupDigest) != 64) {
+		return protocol.Invalid("snapshot requires a backup URI and, for pre-packed input, a SHA256 digest")
 	}
 	uri, err := url.Parse(cfg.SinkURI)
 	if err != nil {

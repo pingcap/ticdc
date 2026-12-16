@@ -177,6 +177,10 @@ func (s *Runner) Close() {
 
 func (s *Runner) batch(ctx context.Context, id, command string, task map[string]any) (protocol.ObjectRef, error) {
 	parent := filepath.Join(s.Objects.Root, "br", id, "attempts")
+	if command == "prepare" {
+		// Pack files must outlive routine cleanup of plan and export attempts.
+		parent = filepath.Join(s.Objects.Root, "br", id, "prepare")
+	}
 	if e := os.MkdirAll(parent, 0o700); e != nil {
 		return protocol.ObjectRef{}, protocol.Wrap(e)
 	}
@@ -205,7 +209,7 @@ func (s *Runner) batch(ctx context.Context, id, command string, task map[string]
 	monitorDone := make(chan struct{})
 	go func() { defer close(monitorDone); s.monitorDisk(ctx, cancel) }()
 	args := []string{"snapshot", command, "--task-spec", taskFile}
-	if s.ReadMemoryQuota > 0 {
+	if command != "prepare" && s.ReadMemoryQuota > 0 {
 		args = append(args, "--file-memory-limit-mib", strconv.FormatInt(s.ReadMemoryQuota>>20, 10))
 	}
 	// #nosec G204 -- The executable is trusted CDC server configuration; arguments never use a shell.
@@ -262,7 +266,9 @@ func (s *Runner) batch(ctx context.Context, id, command string, task map[string]
 		return protocol.ObjectRef{}, protocol.Wrap(e)
 	}
 	name := "candidate.json"
-	if command == "plan" {
+	if command == "prepare" {
+		name = "prepared.json"
+	} else if command == "plan" {
 		name = "plan.json"
 	}
 	return protocol.Ref(filepath.Join(dir, name))

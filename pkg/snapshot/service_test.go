@@ -86,3 +86,14 @@ func TestSchemaFreezeDoesNotCloseServerStorage(t *testing.T) {
 	require.Equal(t, 1, calls)
 	require.False(t, storage.closed)
 }
+
+func TestSnapshotBackupSelection(t *testing.T) {
+	cfg := &config.ChangefeedConfig{SinkURI: "file:///unused", Snapshot: &protocol.Config{}}
+	require.Error(t, Validate(cfg))
+	cfg.Snapshot.BackupURI = "s3://bucket/prefix/backup/20261201/120000.meta"
+	require.NoError(t, Validate(cfg))
+	cfg.Snapshot.BackupDigest = "truncated"
+	require.Error(t, Validate(cfg))
+	cfg.Snapshot.BackupDigest = protocol.Digest(nil)
+	require.NoError(t, Validate(cfg))
+}

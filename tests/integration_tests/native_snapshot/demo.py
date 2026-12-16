@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Native snapshot demo operations. Run on the Linux host sharing the artifact FS."""
 import argparse
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -81,20 +80,6 @@ def main():
             sql("INSERT INTO "+args.database+".accounts VALUES " + values)
         backup = http(args.worker+"/api/v1/x/cluster/lightweight_backup", {})
         write("backup.json", backup)
-        with (root / "logs/pack.log").open("w") as log:
-            subprocess.run([args.cse_binary,
-                 "pack-backup",
-                 "--config",
-                 args.cse_config,
-                 "--backup-name",
-                 backup["backup_name"],
-                 "--keyspace-name",
-                 args.keyspace,
-                 "--data-dir",
-                 str(root/"pack-work")],
-                 stdout=log,
-                 stderr=subprocess.STDOUT,
-                 check=True)
         info = subprocess.check_output([args.cse_binary,
              "show",
              "backup",
@@ -106,20 +91,14 @@ def main():
              text=True)
         (root / "logs/backup-info.log").write_text(info)
         ts = int(re.search(r"backup_ts:\s*(\d+)", info).group(1))
-        path = re.search(r"Copyable path: (\S+)", (root/"logs/pack.log").read_text()).group(1)
-        bucket, key = path.split("/", 1)
-        import boto3  # Only the backup preparation helper needs this dependency.
+        # Let the changefeed prepare the selected keyspace from the native backup.
         config = cse_config()
-        client = boto3.client("s3",
-             endpoint_url=config("s3-endpoint"),
-             aws_access_key_id=config("s3-key-id"),
-             aws_secret_access_key=config("s3-secret-key"))
-        data = client.get_object(Bucket=bucket, Key=key)["Body"].read()
+        path = "/".join((config("s3-bucket"), config("prefix").strip("/") or "default",
+                         "backup", backup["backup_name"].strip("/")))
         keyspace = http(args.pd+"/pd/api/v2/keyspaces/"+args.keyspace)
         manifest = {"snapshot_ts": ts,
              "keyspace_id": keyspace["id"],
-             "backup_uri": "s3://"+path+"?endpoint="+config("s3-endpoint")+"&region=local",
-             "backup_digest": hashlib.sha256(data).hexdigest()}
+             "backup_uri": "s3://"+path+"?endpoint="+config("s3-endpoint")+"&region=local"}
         write("manifest.json", manifest)
         sql("USE "+args.database+"; UPDATE accounts SET balance=99999,note='updated-after-B' W"
             'HERE id=1; DELETE FROM accounts WHERE id=2; INSERT INTO acco'
@@ -130,7 +109,7 @@ def main():
         target = int(sql("BEGIN; SELECT @@tidb_current_ts; COMMIT;").strip())
         write("target.json", {"checkpoint_ts": target})
         config_text = '[filter]\nrules=['+json.dumps(args.database+".*")+']\n[snapshot]\n'
-        snapshot_config = {"backup-uri": manifest["backup_uri"], "backup-digest": manifest["backup_digest"]}
+        snapshot_config = {"backup-uri": manifest["backup_uri"]}
         snapshot_config["export-workers"] = args.export_workers
         for k, v in snapshot_config.items():
             config_text += k+"="+json.dumps(v)+"\n"

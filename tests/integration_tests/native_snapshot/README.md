@@ -5,7 +5,8 @@ completion before bootstrapping incremental dispatcher managers. The executor
 owns a separate instance of the existing sink; no standalone provider runs.
 Schema is frozen directly from upstream metadata at the backup timestamp.
 
-The first version supports Kafka and cloud storage, without initial schema events.
+TiDB targets receive database and table definitions before data. Kafka and
+cloud storage receive rows without initial schema events.
 Snapshot rows use the ordinary insert envelope. Delivery is at least once:
 recovery can repeat rows. Completion requires every range's sink flush callbacks,
 followed by closing the snapshot sink and persisting `SNAPSHOT_COMMITTED`.
@@ -13,22 +14,32 @@ followed by closing the snapshot sink and persisting `SNAPSHOT_COMMITTED`.
 ## Existing backup and configuration
 
 Cloud must create the backup beforehand. Its timestamp must match the
-changefeed's `start-ts`. Supply the packed backup manifest URI and SHA256 digest.
+changefeed's `start-ts`. Supply the native NG cluster backup metadata URI, including the
+DFS prefix and backup name. With `backup-digest` omitted, CDC runs
+`cse-ctl snapshot prepare` for the changefeed keyspace before planning or
+target DDL. The backup timestamp must match and the keyspace must be enabled
+with its original ID. Keep the backup metadata, SSTs and archived WAL available.
+This input is a native NG cluster backup, not a classic BR backup directory.
+
+Preparation writes the packed manifest and newly generated files locally.
+The backup bucket only needs read access. Restart on the same executor reuses
+the saved preparation. Relocation repeats the pack and checks the original
+manifest digest. For an existing packed manifest, set `backup-uri` to that
+manifest and supply its SHA-256 in `backup-digest` to skip preparation.
 The exporter needs the corresponding object storage credentials in its environment.
 Do not embed credentials in URLs used in examples or operational output.
 
 ```toml
 [snapshot]
-backup-uri = "s3://bucket/path/backup.meta?endpoint=http://object-storage:9000&region=local"
-backup-digest = "<sha256-of-backup-manifest>"
+backup-uri = "s3://bucket/prefix/backup/20261130/025415.meta?endpoint=http://object-storage:9000&region=local"
 export-workers = 1
 # Per CSE subprocess: SST file contents cached in memory, not total process RSS.
 read-memory-quota-per-process = 536870912
 apply-workers = 4
-# Mounted rows awaiting sink ACKs; shared by all apply workers (default 256 MiB).
+# Mounted rows awaiting sink ACKs, per apply worker.
 # Input chunks and the sink's internal buffers are additional memory.
 write-memory-quota-per-worker = 134217728 # 128 MiB per apply worker
-# Entire per-changefeed snapshot directory, including partial export attempts.
+# Entire per-changefeed snapshot directory, including local pack and export attempts.
 # Default is decimal 200 GB. Export admission pauses near the quota; a range
 # exceeding it is interrupted and must be retried with a sufficient quota.
 disk-quota = 200000000000

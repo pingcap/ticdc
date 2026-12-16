@@ -37,15 +37,19 @@ type Span struct {
 	End     []byte `json:"end_key"`
 }
 type Spec struct {
-	ProtocolVersion int       `json:"protocol_version"`
-	JobID           string    `json:"job_id"`
-	SnapshotID      string    `json:"snapshot_id"`
-	SnapshotTS      uint64    `json:"snapshot_ts"`
-	KeyspaceID      uint32    `json:"keyspace_id"`
-	BackupURI       string    `json:"backup_uri"`
-	BackupDigest    string    `json:"backup_digest"`
-	SelectedSpans   []Span    `json:"selected_spans"`
-	SchemaRef       ObjectRef `json:"schema_ref"`
+	ProtocolVersion int    `json:"protocol_version"`
+	JobID           string `json:"job_id"`
+	SnapshotID      string `json:"snapshot_id"`
+	SnapshotTS      uint64 `json:"snapshot_ts"`
+	KeyspaceID      uint32 `json:"keyspace_id"`
+	BackupURI       string `json:"backup_uri"`
+	BackupDigest    string `json:"backup_digest"`
+	// Native backups are packed once on the executor. The source identity
+	// survives relocation even when the newly packed manifest differs.
+	SourceDigest  string    `json:"source_digest,omitempty"`
+	PreparedDir   string    `json:"prepared_dir,omitempty"`
+	SelectedSpans []Span    `json:"selected_spans"`
+	SchemaRef     ObjectRef `json:"schema_ref"`
 }
 type Plan struct {
 	ProtocolVersion int    `json:"protocol_version"`
@@ -120,8 +124,9 @@ type Config struct {
 	ReadMemoryQuotaPerProcess int64 `toml:"read-memory-quota-per-process" json:"read-memory-quota-per-process,omitempty"`
 	ExportWorkers             int   `toml:"export-workers" json:"export-workers,omitempty"`
 	// DiskQuota covers this changefeed's complete snapshot directory. Default: 200 GB.
-	DiskQuota    int64  `toml:"disk-quota" json:"disk-quota,omitempty"`
-	BackupURI    string `toml:"backup-uri" json:"backup-uri"`
+	DiskQuota int64  `toml:"disk-quota" json:"disk-quota,omitempty"`
+	BackupURI string `toml:"backup-uri" json:"backup-uri"`
+	// A pre-packed backup supplies its manifest digest and skips native preparation.
 	BackupDigest string `toml:"backup-digest" json:"backup-digest"`
 }
 

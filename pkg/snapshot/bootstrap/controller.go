@@ -81,13 +81,50 @@ func (c Controller) Run(ctx context.Context) (result error) {
 	if err != nil {
 		return err
 	}
+	if c.CSEBinary == "" {
+		return protocol.Invalid("snapshot export requires a configured CSE binary")
+	}
+	local := exporter.New(artifactDir, c.CSEBinary)
+	local.Statistics = c.Statistics
+	local.Workers = c.Config.ExportConcurrency()
+	local.MinFreeBytes = c.MinFreeBytes
+	local.ReadMemoryQuota = c.Config.ReadLimit()
+	local.DiskQuota = c.Config.DiskLimit()
+	defer local.Close()
+	var spec protocol.Spec
+	if state.SpecRef.URI != "" {
+		if err = protocol.Read(state.SpecRef, &spec); err != nil {
+			return err
+		}
+	} else {
+		spec = protocol.Spec{
+			ProtocolVersion: 1,
+			JobID:           state.Generation,
+			SnapshotID:      state.SnapshotID,
+			SnapshotTS:      c.TS,
+			KeyspaceID:      c.Keyspace,
+			BackupURI:       c.Config.BackupURI,
+			BackupDigest:    c.Config.BackupDigest,
+		}
+		if spec.BackupDigest == "" {
+			if err = local.Prepare(ctx, &spec, c.ID.Keyspace()); err != nil {
+				return err
+			}
+		}
+	}
+	// Repacking on another executor may assign new file IDs. Pin the
+	// original manifest instead of these executor-local artifacts.
+	backupDigest := c.Config.BackupDigest
+	if backupDigest == "" {
+		backupDigest = "native:" + spec.SourceDigest
+	}
 	input, err := json.Marshal(struct {
 		BackupURI, BackupDigest string
 		DestinationDigest       string
 		Keyspace                uint32
 		Bundle                  SchemaBundle
 		Spans                   []protocol.Span
-	}{c.Config.BackupURI, c.Config.BackupDigest, c.DestinationDigest, c.Keyspace, bundle, spans})
+	}{c.Config.BackupURI, backupDigest, c.DestinationDigest, c.Keyspace, bundle, spans})
 	if err != nil {
 		return protocol.Wrap(err)
 	}
@@ -101,18 +138,15 @@ func (c Controller) Run(ctx context.Context) (result error) {
 		if err != nil {
 			return err
 		}
-		spec := protocol.Spec{
-			ProtocolVersion: 1,
-			JobID:           state.Generation,
-			SnapshotID:      state.SnapshotID,
-			SnapshotTS:      c.TS,
-			KeyspaceID:      c.Keyspace,
-			BackupURI:       c.Config.BackupURI,
-			BackupDigest:    c.Config.BackupDigest,
-			SelectedSpans:   spans,
-			SchemaRef:       schema,
+		spec.SchemaRef = schema
+		spec.SelectedSpans = spans
+		key := "cdc/" + state.Generation + "/spec.json"
+		if spec.PreparedDir != "" {
+			// If the status CAS fails, the next attempt must not collide
+			// with a spec referring to the abandoned local pack.
+			key = "cdc/" + state.Generation + "/spec-" + filepath.Base(spec.PreparedDir) + ".json"
 		}
-		state.SpecRef, err = objects.Put("cdc/"+state.Generation+"/spec.json", spec)
+		state.SpecRef, err = objects.Put(key, spec)
 		if err != nil {
 			return err
 		}
@@ -120,10 +154,6 @@ func (c Controller) Run(ctx context.Context) (result error) {
 		if err = save(); err != nil {
 			return err
 		}
-	}
-	var spec protocol.Spec
-	if err = protocol.Read(state.SpecRef, &spec); err != nil {
-		return err
 	}
 	if c.PrepareTarget != nil {
 		c.Statistics.Start("schema")
@@ -147,16 +177,6 @@ func (c Controller) Run(ctx context.Context) (result error) {
 		}
 		c.Statistics.Finish("schema")
 	}
-	if c.CSEBinary == "" {
-		return protocol.Invalid("snapshot export requires a configured CSE binary")
-	}
-	local := exporter.New(artifactDir, c.CSEBinary)
-	local.Statistics = c.Statistics
-	local.Workers = c.Config.ExportConcurrency()
-	local.MinFreeBytes = c.MinFreeBytes
-	local.ReadMemoryQuota = c.Config.ReadLimit()
-	local.DiskQuota = c.Config.DiskLimit()
-	defer local.Close()
 	job, err := local.Ensure(state.SpecRef)
 	if err != nil {
 		return err
@@ -269,7 +289,14 @@ func (c Controller) Run(ctx context.Context) (result error) {
 		}
 	}
 	state.Phase = "SNAPSHOT_COMMITTED"
-	return save()
+	if err = save(); err != nil {
+		return err
+	}
+	if spec.PreparedDir != "" {
+		// Cleanup cannot turn a committed snapshot into a failure.
+		_ = local.CleanupPrepared(spec.JobID)
+	}
+	return nil
 }
 
 // applyRanges continuously feeds a fixed pool as exports arrive. Only this

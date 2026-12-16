@@ -107,11 +107,31 @@ func TestApplyReadyBoundedReceiptsAndCancellation(t *testing.T) {
 }
 
 func TestControllerRecoversCommitFailureWithoutReexport(t *testing.T) {
+	for _, native := range []bool{true, false} {
+		t.Run(fmt.Sprintf("native=%t", native), func(t *testing.T) {
+			testControllerRecovery(t, native)
+		})
+	}
+}
+
+func testControllerRecovery(t *testing.T, native bool) {
 	root := t.TempDir()
 	binary := filepath.Join(root, "cse")
 	script := `#!/usr/bin/env python3
 import sys,json,pathlib
 p=pathlib.Path(sys.argv[sys.argv.index('--task-spec')+1]);t=json.loads(p.read_text());s=t['spec']
+if sys.argv[2]=='prepare':
+    import hashlib
+    assert s['backup_uri']=='s3://bucket/prefix/backup/20261201/120000.meta'
+    assert s['keyspace_id']==7 and t['keyspace_name']=='tenant'
+    assert '--file-memory-limit-mib' not in sys.argv
+    pathlib.Path(sys.argv[0]+'.prepared').touch(exist_ok=False)
+    (p.parent/'manifest.pb').write_bytes(b'packed')
+    result=dict(snapshot_ts=42,keyspace_id=7,source_digest='a'*64,backup_digest=hashlib.sha256(b'packed').hexdigest())
+    (p.parent/'prepared.json').write_text(json.dumps(result))
+    sys.exit(0)
+if 'prepared_dir' in s:
+    assert (pathlib.Path(s['prepared_dir'])/'manifest.pb').read_bytes()==b'packed'
 if sys.argv[2]!='plan': raise RuntimeError('must not materialize empty plan')
 plan={k:s[k] for k in ('protocol_version','job_id','snapshot_id','snapshot_ts')};plan['ranges']=[]
 (pathlib.Path(t['output_dir'])/'plan.json').write_text(json.dumps(plan))
@@ -120,7 +140,7 @@ plan={k:s[k] for k in ('protocol_version','job_id','snapshot_id','snapshot_ts')}
 	ctrl := gomock.NewController(t)
 	repo := NewMockRepository(ctrl)
 	capture := NewMockCapture(ctrl)
-	id := common.NewChangeFeedIDWithName("empty", common.DefaultKeyspaceName)
+	id := common.NewChangeFeedIDWithName("empty", "tenant")
 	var saved *protocol.State
 	repo.EXPECT().LoadSnapshot(gomock.Any(), id, uint64(1)).DoAndReturn(func(context.Context, common.ChangeFeedID, uint64) (*protocol.State, error) {
 		if saved == nil {
@@ -146,13 +166,30 @@ plan={k:s[k] for k in ('protocol_version','job_id','snapshot_id','snapshot_ts')}
 	}).AnyTimes()
 	capture.EXPECT().DrainSnapshot(gomock.Any(), id, uint64(1)).DoAndReturn(func(context.Context, common.ChangeFeedID, uint64) error { drained = true; return nil }).Times(2)
 	capture.EXPECT().AbortSnapshot(id).Times(1)
-	c := Controller{ID: id, Epoch: 1, TS: 42, Config: &protocol.Config{BackupURI: "existing-backup"}, ArtifactDir: root, CSEBinary: binary, Repository: repo, Capture: capture, Freeze: func() (SchemaBundle, []protocol.Span, error) { return SchemaBundle{SnapshotTS: 42}, nil, nil }}
+	c := Controller{ID: id, Epoch: 1, TS: 42, Config: &protocol.Config{BackupURI: "existing-backup", BackupDigest: protocol.Digest(nil)}, ArtifactDir: root, CSEBinary: binary, Repository: repo, Capture: capture, Freeze: func() (SchemaBundle, []protocol.Span, error) { return SchemaBundle{SnapshotTS: 42}, nil, nil }}
+	if native {
+		c.Keyspace = 7
+		c.Config = &protocol.Config{BackupURI: "s3://bucket/prefix/backup/20261201/120000.meta"}
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	require.ErrorContains(t, c.Run(ctx), "commit interrupted")
 	require.Equal(t, "DRAINING", saved.Phase)
+	var spec protocol.Spec
+	require.NoError(t, protocol.Read(saved.SpecRef, &spec))
+	if native {
+		require.FileExists(t, filepath.Join(spec.PreparedDir, "manifest.pb"))
+		require.Equal(t, protocol.Digest([]byte("packed")), spec.BackupDigest)
+		require.Empty(t, c.Config.BackupDigest)
+	} else {
+		require.Empty(t, spec.PreparedDir)
+		require.NoFileExists(t, binary+".prepared")
+	}
 	require.NoError(t, c.Run(ctx))
 	require.Equal(t, "SNAPSHOT_COMMITTED", saved.Phase)
+	if native {
+		require.NoDirExists(t, spec.PreparedDir)
+	}
 	// A committed snapshot skips CSE, freeze and sink entirely.
 	c.Freeze = func() (SchemaBundle, []protocol.Span, error) {
 		t.Fatal("committed snapshot refrozen")
@@ -248,7 +285,7 @@ func TestControllerPersistsTargetIntentBeforeDDLAndResumes(t *testing.T) {
 	capture.EXPECT().AbortSnapshot(id).Times(3)
 	checks, prepares := 0, 0
 	c := Controller{
-		ID: id, Epoch: 1, TS: 42, ArtifactDir: t.TempDir(), Config: &protocol.Config{}, Repository: repo, Capture: capture,
+		ID: id, Epoch: 1, TS: 42, CSEBinary: "unused", ArtifactDir: t.TempDir(), Config: &protocol.Config{BackupDigest: protocol.Digest(nil)}, Repository: repo, Capture: capture,
 		Freeze: func() (SchemaBundle, []protocol.Span, error) { return SchemaBundle{SnapshotTS: 42}, nil, nil },
 		CheckTarget: func(context.Context, SchemaBundle) error {
 			checks++
@@ -270,4 +307,49 @@ func TestControllerPersistsTargetIntentBeforeDDLAndResumes(t *testing.T) {
 	require.ErrorContains(t, c.Run(t.Context()), "DDL interrupted")
 	require.Equal(t, 2, checks)
 	require.Equal(t, 2, prepares)
+}
+
+func TestRepackChecksOriginalBackupBeforeDDL(t *testing.T) {
+	root := t.TempDir()
+	binary := filepath.Join(root, "cse")
+	script := `#!/usr/bin/env python3
+import hashlib,json,pathlib,sys
+p = pathlib.Path(sys.argv[sys.argv.index('--task-spec')+1])
+assert sys.argv[2]=='prepare'
+b = p.parent.name.encode()
+(p.parent/'manifest.pb').write_bytes(b)
+result = dict(snapshot_ts=42,keyspace_id=7,source_digest=hashlib.sha256(pathlib.Path(sys.argv[0]+'.source').read_bytes()).hexdigest(),backup_digest=hashlib.sha256(b).hexdigest())
+(p.parent/'prepared.json').write_text(json.dumps(result))
+`
+	require.NoError(t, os.WriteFile(binary, []byte(script), 0o700))
+	ctrl := gomock.NewController(t)
+	repo := NewMockRepository(ctrl)
+	capture := NewMockCapture(ctrl)
+	id := common.NewChangeFeedIDWithName("repack", "tenant")
+	saved := protocol.State{Generation: "job", SnapshotID: "job", SnapshotTS: 42, Phase: "PREPARING"}
+	repo.EXPECT().LoadSnapshot(gomock.Any(), id, uint64(1)).DoAndReturn(func(context.Context, common.ChangeFeedID, uint64) (*protocol.State, error) {
+		copy := saved
+		copy.SpecRef = protocol.ObjectRef{} // A new executor has no local spec.
+		return &copy, nil
+	}).Times(3)
+	repo.EXPECT().SaveSnapshot(gomock.Any(), id, uint64(1), gomock.Any()).DoAndReturn(func(_ context.Context, _ common.ChangeFeedID, _ uint64, s *protocol.State) error {
+		saved = *s
+		return nil
+	}).Times(2)
+	capture.EXPECT().AbortSnapshot(id).Times(3)
+	c := Controller{
+		ID: id, Epoch: 1, TS: 42, Keyspace: 7, Config: &protocol.Config{BackupURI: "s3://bucket/prefix/backup/20261201/120000.meta"}, CSEBinary: binary, Repository: repo, Capture: capture,
+		Freeze:        func() (SchemaBundle, []protocol.Span, error) { return SchemaBundle{SnapshotTS: 42}, nil, nil },
+		CheckTarget:   func(context.Context, SchemaBundle) error { return protocol.Invalid("preflight reached") },
+		PrepareTarget: func(context.Context, SchemaBundle) error { t.Fatal("unexpected DDL"); return nil },
+	}
+	for _, source := range []string{"original", "original", "changed"} {
+		require.NoError(t, os.WriteFile(binary+".source", []byte(source), 0o600))
+		c.ArtifactDir = t.TempDir()
+		if source == "changed" {
+			require.ErrorContains(t, c.Run(t.Context()), "frozen snapshot input changed")
+		} else {
+			require.ErrorContains(t, c.Run(t.Context()), "preflight reached")
+		}
+	}
 }

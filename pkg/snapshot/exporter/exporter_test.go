@@ -235,3 +235,69 @@ func TestMaterializeRangesFailureCancelsAndJoins(t *testing.T) {
 	require.ErrorIs(t, <-done, failure)
 	require.Zero(t, active.Load())
 }
+
+func TestPrepareRejectsInvalidOutput(t *testing.T) {
+	root := t.TempDir()
+	binary := filepath.Join(root, "cse")
+	script := `#!/usr/bin/env python3
+import hashlib,json,pathlib,sys
+p = pathlib.Path(sys.argv[sys.argv.index('--task-spec')+1])
+case = json.loads(p.read_text())['keyspace_name']
+result = dict(snapshot_ts=42,keyspace_id=7,source_digest='a'*64,backup_digest=hashlib.sha256(b'packed').hexdigest())
+if case == 'keyspace': result['keyspace_id'] = 8
+if case == 'source': result['source_digest'] = 'not-a-digest'
+if case == 'timestamp': result['snapshot_ts'] = 43
+(p.parent/'manifest.pb').write_bytes(b'corrupt' if case == 'manifest' else b'packed')
+(p.parent/'prepared.json').write_text(json.dumps(result))
+`
+	require.NoError(t, os.WriteFile(binary, []byte(script), 0o700))
+	r := New(root, binary)
+	r.DiskQuota = 64 << 20
+	for _, tc := range []struct{ name, failure string }{
+		{"keyspace", "identity mismatch"},
+		{"timestamp", "identity mismatch"},
+		{"source", "identity mismatch"},
+		{"manifest", "checksum mismatch"},
+		{"capacity", "disk-quota"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := protocol.Spec{JobID: "job", SnapshotTS: 42, KeyspaceID: 7}
+			require.ErrorContains(t, r.Prepare(t.Context(), &spec, tc.name), tc.failure)
+			require.Empty(t, spec.PreparedDir)
+		})
+	}
+}
+
+func TestCancelNativePreparation(t *testing.T) {
+	root := t.TempDir()
+	binary := filepath.Join(root, "cse")
+	script := `#!/usr/bin/env python3
+import pathlib,sys,time
+task = pathlib.Path(sys.argv[sys.argv.index('--task-spec')+1])
+(task.parent/'manifest.pb').write_bytes(b'partial')
+time.sleep(60)
+`
+	require.NoError(t, os.WriteFile(binary, []byte(script), 0o700))
+	r := New(root, binary)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	spec := protocol.Spec{JobID: "job"}
+	done := make(chan error, 1)
+	go func() { done <- r.Prepare(ctx, &spec, "tenant") }()
+	partial := filepath.Join(root, "br", "job", "prepare", "*", "manifest.pb")
+	require.Eventually(t, func() bool {
+		files, err := filepath.Glob(partial)
+		return err == nil && len(files) == 1
+	}, 5*time.Second, 10*time.Millisecond)
+	cancel()
+	select {
+	case err := <-done:
+		require.Error(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("cancel did not stop pack")
+	}
+	require.Empty(t, spec.PreparedDir)
+	files, err := filepath.Glob(partial)
+	require.NoError(t, err)
+	require.Empty(t, files)
+}
