@@ -23,8 +23,10 @@ import (
 	"time"
 
 	"github.com/golang/mock/gomock"
+	"github.com/pingcap/kvproto/pkg/errorpb"
 	"github.com/pingcap/kvproto/pkg/keyspacepb"
 	"github.com/pingcap/kvproto/pkg/kvrpcpb"
+	"github.com/pingcap/kvproto/pkg/metapb"
 	appcontext "github.com/pingcap/ticdc/pkg/common/context"
 	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/keyspace"
@@ -76,6 +78,75 @@ func (c lockScanClient) SendRequest(ctx context.Context, addr string, req *tikvr
 		return &tikvrpc.Response{Resp: &kvrpcpb.ScanLockResponse{Locks: c.scan(req.ScanLock())}}, nil
 	}
 	return c.Client.SendRequest(ctx, addr, req, timeout)
+}
+
+type leftMergeClient struct {
+	tikv.Client
+	bounds [][2]string
+}
+
+func (c *leftMergeClient) SendRequest(ctx context.Context, addr string, req *tikvrpc.Request, timeout time.Duration) (*tikvrpc.Response, error) {
+	if req.Type != tikvrpc.CmdScanLock {
+		return c.Client.SendRequest(ctx, addr, req, timeout)
+	}
+	scan := req.ScanLock()
+	c.bounds = append(c.bounds, [2]string{string(scan.StartKey), string(scan.EndKey)})
+	resp := &kvrpcpb.ScanLockResponse{}
+	if len(c.bounds) == 1 {
+		// Let client-go update its region cache from [m, z) to [a, z).
+		epoch := *req.RegionEpoch
+		epoch.Version++
+		merged := &metapb.Region{
+			Id: req.RegionId, RegionEpoch: &epoch, Peers: []*metapb.Peer{req.Peer},
+			StartKey: []byte("a"), EndKey: []byte("z"),
+		}
+		resp.RegionError = &errorpb.Error{EpochNotMatch: &errorpb.EpochNotMatch{CurrentRegions: []*metapb.Region{merged}}}
+	} else if string(scan.StartKey) <= "b" && "b" < string(scan.EndKey) {
+		resp.Locks = []*kvrpcpb.LockInfo{{
+			Key: []byte("b"), PrimaryLock: []byte("b"), LockType: kvrpcpb.Op_Put, LockVersion: 100, LockTtl: 1,
+		}}
+	}
+	return &tikvrpc.Response{Resp: resp}, nil
+}
+
+func TestScanRegionLocksReclipsStartOnLeftMerge(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		start     []byte
+		wantStart string
+		wantCount int
+	}{
+		{"initial", nil, "a", 1},
+		{"continuation", []byte("k"), "k", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var regions []uint64
+			rpc := &leftMergeClient{}
+			store, err := mockstore.NewMockStore(
+				mockstore.WithStoreType(mockstore.MockTiKV),
+				mockstore.WithClusterInspector(func(c testutils.Cluster) {
+					_, regions, _ = mockstore.BootstrapWithMultiRegions(c, []byte("a"), []byte("m"), []byte("z"))
+				}),
+				mockstore.WithClientHijacker(func(c tikv.Client) tikv.Client {
+					rpc.Client = c
+					return rpc
+				}),
+			)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, store.Close()) })
+
+			bo := tikv.NewGcResolveLockMaxBackoffer(context.Background())
+			page := &kvrpcpb.ScanLockRequest{StartKey: tc.start, MaxVersion: 2000, Limit: scanLockLimit}
+			infos, count, err := scanRegionLocks(bo, store.(tikv.Storage), regions[2], page)
+			require.NoError(t, err)
+			require.Equal(t, [][2]string{{"m", "z"}, {tc.wantStart, "z"}}, rpc.bounds)
+			require.Equal(t, tc.wantCount, count)
+			require.Len(t, infos, tc.wantCount)
+			if tc.wantCount > 0 {
+				require.Equal(t, []byte("b"), infos[0].Key)
+			}
+		})
+	}
 }
 
 func TestProgressRepairScansPastSharedMetadata(t *testing.T) {

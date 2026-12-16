@@ -299,17 +299,17 @@ func (r *resolver) resolve(ctx context.Context, keyspaceID uint32, regionID, max
 // scanRegionLocks clips the request to the current region bounds, including
 // after region errors. The caller uses the actual bounds to advance its cursor.
 func scanRegionLocks(bo *tikv.Backoffer, kvStorage tikv.Storage, regionID uint64, page *kvrpcpb.ScanLockRequest) ([]*kvrpcpb.LockInfo, int, error) {
-	endKey := page.EndKey
+	origStartKey, origEndKey := page.StartKey, page.EndKey
 	for {
 		loc, err := kvStorage.GetRegionCache().LocateRegionByID(bo, regionID)
 		if err != nil {
 			return nil, 0, errors.WrapError(errors.ErrUnexpected, err, "locate region for lock scan")
 		}
+		page.StartKey, page.EndKey = origStartKey, origEndKey
 		if bytes.Compare(page.StartKey, loc.StartKey) < 0 {
 			page.StartKey = loc.StartKey
 		}
-		page.EndKey = endKey
-		if len(loc.EndKey) > 0 && (len(endKey) == 0 || bytes.Compare(loc.EndKey, endKey) < 0) {
+		if len(loc.EndKey) > 0 && (len(page.EndKey) == 0 || bytes.Compare(loc.EndKey, page.EndKey) < 0) {
 			page.EndKey = loc.EndKey
 		}
 		if len(page.EndKey) > 0 && bytes.Compare(page.StartKey, page.EndKey) >= 0 {
