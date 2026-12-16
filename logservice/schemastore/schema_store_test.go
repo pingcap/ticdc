@@ -339,10 +339,15 @@ func TestPruneIdleKeyspaces(t *testing.T) {
 	store.pruneIdleKeyspaces(ctx)
 	lookup(0, context.DeadlineExceeded)
 	store.pruneIdleKeyspaces(ctx)
-	// Local callers and registered tables rule out retirement without any etcd reads.
-	require.True(t, keyspaceStore.acquire())
+	// A create holds the store before its metadata is visible, even without tables.
+	releaseCreate, err := store.AcquireKeyspace(ctx, meta)
+	require.NoError(t, err)
 	store.pruneIdleKeyspaces(ctx)
-	keyspaceStore.release()
+	require.NoError(t, keyspaceCtx.Err())
+	require.Contains(t, gcState.legacyServiceSafePoint, keeper.serviceID())
+	releaseCreate()
+	lookup(1, nil)
+	store.pruneIdleKeyspaces(ctx)
 	keyspaceStore.dataStorage = &persistentStorage{
 		tableInfoStoreMap: map[int64]*versionedTableInfoStore{1: newEmptyVersionedTableInfoStore(1)},
 	}
@@ -351,10 +356,11 @@ func TestPruneIdleKeyspaces(t *testing.T) {
 
 	// A caller can acquire the store while the first metadata read is in flight.
 	lookup(0, nil).Do(func(context.Context, []clientv3.Cmp, []clientv3.Op, []clientv3.Op) {
-		require.True(t, keyspaceStore.acquire())
+		releaseCreate, err = store.AcquireKeyspace(ctx, meta)
+		require.NoError(t, err)
 	})
 	store.pruneIdleKeyspaces(ctx)
-	keyspaceStore.release()
+	releaseCreate() // A failed create leaves no metadata and must allow later retirement.
 	// Another changefeed is created between selecting and rechecking the candidate.
 	gomock.InOrder(lookup(0, nil), recheck(0, context.DeadlineExceeded))
 	store.pruneIdleKeyspaces(ctx)

@@ -73,6 +73,10 @@ type SchemaStore interface {
 		txnOrderMatcher *ordering.TxnOrderMatcher, start, end uint64, limit int,
 	) ([]commonEvent.DDLEvent, uint64, error)
 
+	// AcquireKeyspace registers the keyspace and prevents idle retirement
+	// until the caller invokes the returned release function.
+	AcquireKeyspace(ctx context.Context, keyspaceMeta common.KeyspaceMeta) (release func(), err error)
+
 	// RegisterKeyspace register a keyspace to fetch table ddl
 	RegisterKeyspace(ctx context.Context, keyspaceMeta common.KeyspaceMeta) error
 }
@@ -425,6 +429,14 @@ func (s *schemaStore) acquireKeyspaceSchemaStore(ctx context.Context, keyspaceMe
 			return nil, err
 		}
 	}
+}
+
+func (s *schemaStore) AcquireKeyspace(ctx context.Context, keyspaceMeta common.KeyspaceMeta) (func(), error) {
+	store, err := s.acquireKeyspaceSchemaStore(ctx, keyspaceMeta)
+	if err != nil {
+		return nil, err
+	}
+	return store.release, nil
 }
 
 func (s *schemaStore) Run(ctx context.Context) error {

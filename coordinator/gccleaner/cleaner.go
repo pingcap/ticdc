@@ -68,7 +68,7 @@ func (c *Cleaner) Add(changefeedID common.ChangeFeedID, keyspaceID uint32, servi
 	c.waiting[changefeedID] = append(c.waiting[changefeedID], protection{
 		keyspaceID: keyspaceID, serviceID: serviceID, addedEpoch: c.updateEpoch,
 		// PD installed this protection before handoff and it is never renewed.
-		expiresAt: time.Now().Add(gc.ChangefeedTemporaryGCTTL * time.Second),
+		expiresAt: time.Now().Add(time.Duration(gc.ChangefeedTemporaryGCTTL()) * time.Second),
 	})
 }
 

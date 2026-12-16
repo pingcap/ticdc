@@ -23,6 +23,7 @@ CDC_BINARY=cdc.test
 SINK_TYPE=$1
 MAX_RETRIES=30
 SKIP_GC_UPDATE_FAILPOINT=github.com/pingcap/ticdc/coordinator/SkipGCSafepointUpdate
+FREEZE_CHECKPOINT_FAILPOINT=github.com/pingcap/ticdc/coordinator/changefeed/CoordinatorDontUpdateChangefeedCheckpoint
 
 function get_safepoint() {
 	pd_addr=$1
@@ -84,8 +85,8 @@ function check_resume_protection_handoff() {
 	local pd_addr=$1 safepoint_key=$2 resume_key=$3 expected=$4 actual
 	check_safepoint_cleared "$pd_addr" "$resume_key" || return 1
 	actual=$(get_service_safepoint_ts "$pd_addr" "$safepoint_key") || return 1
-	if [[ -z "$actual" || $actual -lt $expected ]]; then
-		echo "coordinator safepoint ${actual:-missing} has not reached $expected"
+	if [ "$actual" != "$expected" ]; then
+		echo "coordinator safepoint ${actual:-missing} does not match the expected $expected"
 		return 1
 	fi
 }
@@ -121,6 +122,9 @@ function resume_and_check_gc_protection() {
 	if [ "$native" = 1 ]; then
 		check_native_resume_gc_boundary "$pd_addr" "$server" "$changefeed" "$resume_prefix"
 	fi
+	# With a single feed and a fixed checkpoint, the coordinator must protect
+	# exactly resume_ts - 1. A higher barrier would leave the resume point exposed.
+	enable_failpoint --name "$FREEZE_CHECKPOINT_FAILPOINT" --expr 'return(true)'
 	resume_ts=$(run_cdc_cli_tso_query "$UP_PD_HOST_1" "$UP_PD_PORT_1")
 	cdc_cli_changefeed resume --server="$server" --changefeed-id="$changefeed" \
 		--overwrite-checkpoint-ts="$resume_ts" --no-confirm
@@ -132,7 +136,8 @@ function resume_and_check_gc_protection() {
 		return 1
 	fi
 	disable_failpoint --name "$SKIP_GC_UPDATE_FAILPOINT"
-	ensure 8 check_resume_protection_handoff "$pd_addr" "$safepoint_key" "$resume_key" "$((resume_ts - 1))"
+	ensure 8 check_resume_protection_handoff "$pd_addr" "$safepoint_key" "$resume_key" "$expected"
+	disable_failpoint --name "$FREEZE_CHECKPOINT_FAILPOINT"
 	ensure 5 check_changefeed_state "$pd_addr" "$changefeed" normal null
 }
 
@@ -238,6 +243,15 @@ function run_next_gen() {
 		cdc_cli_changefeed create --server="$server" --changefeed-id="$first" --sink-uri=blackhole://
 		old_create_key=$(get_creation_protection_key "$pd_addr" "${keyspace_prefix}ticdc-default-" "$KEYSPACE_NAME" "$first")
 		disable_failpoint --name "$SKIP_GC_UPDATE_FAILPOINT"
+		# PD stores both native GC barriers and legacy service safepoints under this prefix.
+		# Match the coordinator's exact key and exclude temporary creation barriers.
+		ensure 5 get_safepoint_key "$pd_addr" "${keyspace_prefix}ticdc-default-"
+		safepoint_key=$(get_safepoint_key "$pd_addr" "${keyspace_prefix}ticdc-default-")
+		keeper_key=$(get_schema_store_keeper_key "$pd_addr" "${keyspace_prefix}cdc_schema_store-keeper-")
+		cdc_cli_changefeed pause --server="$server" --changefeed-id="$first"
+		ensure 5 check_changefeed_state "$pd_addr" "$first" stopped null
+		resume_and_check_gc_protection "$pd_addr" "$server" "$first" "$safepoint_key" "$KEYSPACE_NAME" "$((1 - legacy))"
+
 		if [ "$SINK_TYPE" = kafka ]; then
 			cdc_cli_changefeed create --server="$server" --changefeed-id="$second" \
 				--sink-uri="kafka://127.0.0.1:9092/ticdc-gc-bootstrap-$legacy-$RANDOM?protocol=simple&partition-num=1" \
@@ -250,14 +264,6 @@ function run_next_gen() {
 			ensure 8 check_bootstrap_finished "$WORK_DIR/cdc-legacy-$legacy.log" "$second"
 		fi
 
-		# PD stores both native GC barriers and legacy service safepoints under this prefix.
-		# Match the coordinator's exact key and exclude temporary creation barriers.
-		ensure 5 get_safepoint_key "$pd_addr" "${keyspace_prefix}ticdc-default-"
-		safepoint_key=$(get_safepoint_key "$pd_addr" "${keyspace_prefix}ticdc-default-")
-		keeper_key=$(get_schema_store_keeper_key "$pd_addr" "${keyspace_prefix}cdc_schema_store-keeper-")
-		cdc_cli_changefeed pause --server="$server" --changefeed-id="$first"
-		ensure 5 check_changefeed_state "$pd_addr" "$first" stopped null
-		resume_and_check_gc_protection "$pd_addr" "$server" "$first" "$safepoint_key" "$KEYSPACE_NAME" "$((1 - legacy))"
 		remove_and_check_temporary_gc_protection "$pd_addr" "$server" "gc-remove-$legacy" "$safepoint_key" "$KEYSPACE_NAME"
 		peer_feed="gc-peer-$legacy"
 		KEYSPACE_NAME="$peer_keyspace" cdc_cli_changefeed create --server="$server" --changefeed-id="$peer_feed" --sink-uri=blackhole://

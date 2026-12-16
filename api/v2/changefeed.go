@@ -238,7 +238,7 @@ func (h *OpenAPIV2) CreateChangefeed(c *gin.Context) {
 		}
 		cancel()
 	}()
-	if err = gc.EnsureChangefeedStartTsSafety(ctx, pdClient, createGcServiceID, keyspaceMeta.GetId(), gc.ChangefeedTemporaryGCTTL, cfg.StartTs); err != nil {
+	if err = gc.EnsureChangefeedStartTsSafety(ctx, pdClient, createGcServiceID, keyspaceMeta.GetId(), gc.ChangefeedTemporaryGCTTL(), cfg.StartTs); err != nil {
 		if !errors.ErrStartTsBeforeGC.Equal(err) {
 			_ = c.Error(errors.ErrPDEtcdAPIError.Wrap(err))
 			return
@@ -256,18 +256,17 @@ func (h *OpenAPIV2) CreateChangefeed(c *gin.Context) {
 	}
 
 	schemaStore := appcontext.GetService[schemastore.SchemaStore](appcontext.SchemaStore)
-	// The ctx's lifecycle is the same as the HTTP request.
-	// The schema store may use the context to fetch database information asynchronously.
-	// Therefore, we cannot use the context of the HTTP request.
-	// We create a new context here.
-	schemaCxt := context.Background()
-	if err = schemaStore.RegisterKeyspace(schemaCxt, common.KeyspaceMeta{
+	// Until CreateChangefeed commits the metadata, the idle checker cannot
+	// distinguish this in-flight create from an unused keyspace.
+	releaseKeyspace, err := schemaStore.AcquireKeyspace(ctx, common.KeyspaceMeta{
 		ID:   keyspaceMeta.GetId(),
 		Name: keyspaceMeta.Name,
-	}); err != nil {
+	})
+	if err != nil {
 		_ = c.Error(err)
 		return
 	}
+	defer releaseKeyspace()
 
 	var (
 		ineligibleTables []common.TableName
@@ -1222,7 +1221,7 @@ func verifyResumeChangefeedConfig(
 			"invalid checkpoint-ts %v, larger than current tso %v", overrideCheckpointTs, currentTSO)
 	}
 
-	err = gc.EnsureChangefeedStartTsSafety(ctx, pdClient, gcServiceID, keyspaceID, gc.ChangefeedTemporaryGCTTL, overrideCheckpointTs)
+	err = gc.EnsureChangefeedStartTsSafety(ctx, pdClient, gcServiceID, keyspaceID, gc.ChangefeedTemporaryGCTTL(), overrideCheckpointTs)
 	if err != nil {
 		if !errors.ErrStartTsBeforeGC.Equal(err) {
 			return errors.ErrPDEtcdAPIError.Wrap(err)

@@ -238,7 +238,6 @@ func TestUpdateGCSafepointChecksFailedChangefeedGCTTL(t *testing.T) {
 	gcManager := gc.NewMockManager(ctrl)
 
 	co, changefeedDB := newTestCoordinatorWithGCManager(t, backend, gcManager)
-	co.changefeedChangeCh = make(chan []*changefeedChange, 1)
 
 	cfID := common.NewChangeFeedIDWithName("test", common.DefaultKeyspaceName)
 	checkpointTs := common.Ts(100)
@@ -270,15 +269,65 @@ func TestUpdateGCSafepointChecksFailedChangefeedGCTTL(t *testing.T) {
 
 	require.NoError(t, co.updateGCSafepoint(context.Background()))
 
-	select {
-	case changes := <-co.changefeedChangeCh:
-		require.Len(t, changes, 1)
-		require.Equal(t, config.StateFailed, changes[0].state)
-		require.Equal(t, ChangeState, changes[0].changeType)
-		require.Equal(t, string(errors.ErrGCTTLExceeded.ID()), changes[0].err.Code)
-	default:
-		require.FailNow(t, "expected gc ttl state change")
-	}
+	change := co.pendingGCFailures[cfID]
+	require.NotNil(t, change)
+	require.Equal(t, config.StateFailed, change.state)
+	require.Equal(t, ChangeState, change.changeType)
+	require.Equal(t, string(errors.ErrGCTTLExceeded.ID()), change.err.Code)
+}
+
+func TestGCFailuresWithFullChangefeedChannel(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		backend := mock_changefeed.NewMockBackend(ctrl)
+		manager := gc.NewMockManager(ctrl)
+		co, db := newTestCoordinatorWithGCManager(t, backend, manager)
+		co.gcTickInterval = time.Minute
+		co.changefeedChangeCh = make(chan []*changefeedChange, 1)
+		newFeed := func(name string, state config.FeedState) *changefeed.Changefeed {
+			id := common.NewChangeFeedIDWithName(name, common.DefaultKeyspaceName)
+			return changefeed.NewChangefeed(id, &config.ChangeFeedInfo{
+				ChangefeedID: id, KeyspaceID: 1, State: state,
+				Config: config.GetDefaultReplicaConfig(), SinkURI: "mysql://127.0.0.1:3306",
+			}, 100, false)
+		}
+		healthy := newFeed("healthy", config.StateNormal)
+		db.AddAbsentChangefeed(healthy)
+		healthy.UpdateStatus(&heartbeatpb.MaintainerStatus{CheckpointTs: 200})
+		co.changefeedChangeCh <- []*changefeedChange{newChangefeedChange(healthy, config.StateNormal, ChangeTs, nil)}
+		backend.EXPECT().UpdateChangefeedCheckpointTs(gomock.Any(), map[common.ChangeFeedID]uint64{healthy.ID: 200}).Return(nil)
+		manager.EXPECT().CheckStaleCheckpointTs(uint32(1), healthy.ID, uint64(100)).Return(nil).Times(2)
+		manager.EXPECT().CheckStaleCheckpointTs(uint32(1), healthy.ID, uint64(200)).Return(nil)
+
+		const count = 32
+		expired := make([]*changefeed.Changefeed, count)
+		for i := range expired {
+			cf := newFeed(fmt.Sprintf("expired-%d", i), config.StateStopped)
+			db.AddStoppedChangefeed(cf)
+			expired[i] = cf
+			manager.EXPECT().CheckStaleCheckpointTs(uint32(1), cf.ID, uint64(100)).
+				Return(errors.ErrGCTTLExceeded.GenWithStackByArgs(100, cf.ID)).Times(2)
+		}
+		backend.EXPECT().UpdateChangefeed(gomock.Any(), gomock.Any(), uint64(100), config.ProgressStopping).Return(nil).Times(count)
+
+		// A repeated refresh must neither wait for channel space nor duplicate failures.
+		start := time.Now()
+		for range 2 {
+			co.checkStaleCheckpoints(map[uint32]keyspaceGCRefresh{1: {}})
+		}
+		require.Len(t, co.pendingGCFailures, count)
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		go func() { done <- co.run(ctx) }()
+		synctest.Wait()
+		cancel()
+		require.ErrorIs(t, <-done, context.Canceled)
+		require.Zero(t, time.Since(start))
+		require.EqualValues(t, 200, healthy.GetLastSavedCheckPointTs())
+		for _, cf := range expired {
+			require.Equal(t, config.StateFailed, cf.GetInfo().State)
+		}
+	})
 }
 
 func TestQueuedGCFailureRequiresCurrentCheckpointAndEpoch(t *testing.T) {
@@ -295,7 +344,6 @@ func TestQueuedGCFailureRequiresCurrentCheckpointAndEpoch(t *testing.T) {
 			backend := mock_changefeed.NewMockBackend(ctrl)
 			manager := gc.NewMockManager(ctrl)
 			co, db := newTestCoordinatorWithGCManager(t, backend, manager)
-			co.changefeedChangeCh = make(chan []*changefeedChange, 1)
 			id := common.NewChangeFeedIDWithName("stale", common.DefaultKeyspaceName)
 			info := &config.ChangeFeedInfo{
 				ChangefeedID: id, KeyspaceID: 1, Epoch: 1, State: config.StateStopped,
@@ -312,8 +360,8 @@ func TestQueuedGCFailureRequiresCurrentCheckpointAndEpoch(t *testing.T) {
 			}
 			manager.EXPECT().CheckStaleCheckpointTs(info.KeyspaceID, id, uint64(100)).
 				Return(errors.ErrGCTTLExceeded.GenWithStackByArgs(100, id))
-			co.checkStaleCheckpointTs(t.Context(), cf)
-			require.Len(t, co.changefeedChangeCh, 1)
+			co.checkStaleCheckpointTs(cf)
+			require.NotNil(t, co.pendingGCFailures[id])
 			if tc.resumeTs == 0 {
 				cf.SetLastSavedCheckPointTs(200)
 			} else {
@@ -321,7 +369,7 @@ func TestQueuedGCFailureRequiresCurrentCheckpointAndEpoch(t *testing.T) {
 				require.NoError(t, co.ResumeChangefeed(t.Context(), id, tc.resumeTs, tc.resumeTs != 100, "resume"))
 			}
 			// No backend state update or stop operator should follow the old failure.
-			require.NoError(t, co.handleStateChange(t.Context(), (<-co.changefeedChangeCh)[0]))
+			require.NoError(t, co.handleStateChange(t.Context(), co.pendingGCFailures[id]))
 			require.Equal(t, config.StateNormal, cf.GetInfo().State)
 			require.True(t, db.KeyspaceNeedsGCProtection(info.KeyspaceID))
 			require.Nil(t, co.controller.operatorController.GetOperator(id))
@@ -562,7 +610,9 @@ func TestNextGenPartialGCFailureStillChecksPausedFeeds(t *testing.T) {
 		co, db := newTestCoordinatorWithGCManager(t, backend, manager)
 		co.gcTickInterval = time.Second
 		co.lastTickTime = time.Now()
-		co.changefeedChangeCh = make(chan []*changefeedChange, 2)
+		// Both failures must be processed even though the heartbeat channel
+		// cannot buffer either of them.
+		co.changefeedChangeCh = make(chan []*changefeedChange)
 		add := func(meta common.KeyspaceMeta) *changefeed.Changefeed {
 			id := common.NewChangeFeedIDWithName("paused", meta.Name)
 			cf := changefeed.NewChangefeed(id, &config.ChangeFeedInfo{
@@ -795,6 +845,12 @@ func (c resumeGCStatesClient) SetGCBarrier(_ context.Context, id string, ts uint
 }
 
 func TestOrdinaryResumeRevalidatesChangedCheckpoint(t *testing.T) {
+	original := config.GetGlobalServerConfig()
+	cfg := original.Clone()
+	cfg.GcTTL = 120
+	config.StoreGlobalServerConfig(cfg)
+	t.Cleanup(func() { config.StoreGlobalServerConfig(original) })
+
 	ctrl := gomock.NewController(t)
 	backend := mock_changefeed.NewMockBackend(ctrl)
 	co, db := newTestCoordinatorWithGCManager(t, backend, gc.NewMockManager(ctrl))
@@ -808,7 +864,7 @@ func TestOrdinaryResumeRevalidatesChangedCheckpoint(t *testing.T) {
 	co.controller.pdClient = &gc.MockPDClient{
 		UpdateServiceGCSafePointFunc: func(_ context.Context, id string, ttl int64, ts uint64) (uint64, error) {
 			require.Equal(t, gcID, id)
-			require.EqualValues(t, gc.ChangefeedTemporaryGCTTL, ttl)
+			require.EqualValues(t, cfg.GcTTL, ttl)
 			require.EqualValues(t, 199, ts)
 			protected = true
 			return ts - 1, nil
@@ -817,7 +873,7 @@ func TestOrdinaryResumeRevalidatesChangedCheckpoint(t *testing.T) {
 			require.EqualValues(t, 1, keyspaceID)
 			return resumeGCStatesClient{setBarrier: func(id string, ts uint64, ttl time.Duration) (*pdgc.GCBarrierInfo, error) {
 				require.Equal(t, gcID, id)
-				require.Equal(t, time.Hour, ttl)
+				require.Equal(t, 120*time.Second, ttl)
 				require.EqualValues(t, 199, ts)
 				protected = true
 				return pdgc.NewGCBarrierInfo(id, ts, ttl, time.Now()), nil

@@ -203,6 +203,10 @@ func (m *mockSchemaStore) FetchTableTriggerDDLEvents(
 	return events, resolvedTs, nil
 }
 
+func (m *mockSchemaStore) AcquireKeyspace(context.Context, common.KeyspaceMeta) (func(), error) {
+	return func() {}, nil
+}
+
 func (m *mockSchemaStore) RegisterKeyspace(ctx context.Context, keyspaceMeta common.KeyspaceMeta) error {
 	return nil
 }

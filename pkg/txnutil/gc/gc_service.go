@@ -37,9 +37,13 @@ const (
 	EnsureGCServiceResuming = "-resuming-"
 	// EnsureGCServiceInitializing is a tag of GC service id for changefeed initialization
 	EnsureGCServiceInitializing = "-initializing-"
-	// ChangefeedTemporaryGCTTL is the TTL of temporary create and resume protection, in seconds.
-	ChangefeedTemporaryGCTTL = 60 * 60
 )
+
+// ChangefeedTemporaryGCTTL limits create and resume protection to one hour
+// and to the TTL of the coordinator barrier that takes over, in seconds.
+func ChangefeedTemporaryGCTTL() int64 {
+	return min(60*60, config.GetGlobalServerConfig().GcTTL)
+}
 
 // ChangefeedGCServiceID returns the service ID for a changefeed using the given prefix.
 func ChangefeedGCServiceID(prefix string, id common.ChangeFeedID) string {

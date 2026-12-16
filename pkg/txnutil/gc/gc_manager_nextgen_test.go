@@ -237,7 +237,7 @@ func TestLegacyTemporaryProtectionSurvivesCoordinatorRemoval(t *testing.T) {
 	}
 	// The previous feed disappears after validation but before the new feed
 	// becomes visible to the coordinator.
-	require.NoError(t, EnsureChangefeedStartTsSafety(t.Context(), client, "creating", keyspaceID, ChangefeedTemporaryGCTTL, startTs))
+	require.NoError(t, EnsureChangefeedStartTsSafety(t.Context(), client, "creating", keyspaceID, ChangefeedTemporaryGCTTL(), startTs))
 	require.NoError(t, UnifyDeleteGcSafepoint(t.Context(), client, keyspaceID, "coordinator"))
 	require.Equal(t, map[string]uint64{"creating": startTs - 1}, points)
 }

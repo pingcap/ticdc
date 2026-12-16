@@ -279,6 +279,10 @@ func (s *bootstrapSchemaStoreForTest) FetchTableTriggerDDLEvents(
 	return nil, 0, nil
 }
 
+func (s *bootstrapSchemaStoreForTest) AcquireKeyspace(context.Context, common.KeyspaceMeta) (func(), error) {
+	return func() {}, nil
+}
+
 func (s *bootstrapSchemaStoreForTest) RegisterKeyspace(
 	ctx context.Context,
 	keyspaceMeta common.KeyspaceMeta,
