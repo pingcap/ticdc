@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/pingcap/kvproto/pkg/cdcpb"
+	"github.com/pingcap/kvproto/pkg/errorpb"
 	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/ticdc/heartbeatpb"
 	"github.com/pingcap/ticdc/logservice/logpuller/regionlock"
@@ -111,6 +112,135 @@ func newSplitSubscriptionForTest(
 	group := newSplitSubscription(client, parent)
 	client.logicalSubscriptions.Store(parent.subID, &logicalSubscription{span: parent, active: true, split: group})
 	return client, group
+}
+
+func TestSplitSubscriptionRegionMerge(t *testing.T) {
+	cache, cluster := newTwoRegionCache(t)
+	synctest.Test(t, func(t *testing.T) {
+		var keys []string
+		var progress []uint64
+		client, group := newSplitSubscriptionForTest(t, func(events []common.RawKVEntry, _ func()) bool {
+			for _, event := range events {
+				keys = append(keys, string(event.Key))
+			}
+			return false
+		}, func(ts uint64) { progress = append(progress, ts) })
+		defer client.cancel()
+		client.upstream.regionCache = cache
+		client.regionScheduler.upstream = client.upstream
+		stream := &recordingRegionEventDynamicStream{events: make(chan pushedRegionEvent, 2)}
+		client.eventSink.ds = stream
+		client.splitConfig.RegionThreshold = 1
+		owner := &logicalSubscription{span: group.parent}
+		spans, _, err := owner.planSpans(client.ctx, cache, client.splitConfig)
+		require.NoError(t, err)
+		require.Len(t, spans, 2)
+		require.Equal(t, common.ToComparableKey([]byte("m")), spans[0].EndKey)
+		require.Equal(t, spans[0].EndKey, spans[1].StartKey)
+		children := group.prepare(spans)
+		left, right := children[0], children[1]
+		require.NotEqual(t, left.subID, right.subID)
+
+		// Both subscriptions use the same worker and tracker, even after the
+		// Region IDs become identical.
+		worker := newRegionRequestWorker(client.upstream, client.eventSink, client.failureHandler,
+			"store-1", 2, 1, client.memoryQuota)
+		defer func() {
+			for _, state := range worker.tracker.Drain() {
+				state.markStopped(&requestCancelledErr{})
+				state.markRemoved()
+			}
+		}()
+		handler := &regionEventHandler{eventSink: client.eventSink, failureHandler: client.failureHandler}
+		dispatch := func(child *subscribedSpan, event *cdcpb.Event) {
+			t.Helper()
+			worker.dispatchRegionChangeEvents([]*cdcpb.Event{event})
+			require.Len(t, stream.events, 1)
+			pushed := <-stream.events
+			require.Equal(t, child.subID, pushed.subscriptionID)
+			require.Same(t, child, pushed.event.mustFirstState().region.subscribedSpan)
+			handler.Handle(child, pushed.event)
+		}
+		requests := make(chan *cdcpb.ChangeDataRequest, 1)
+		conn := &ConnAndClient{Client: &mockEventFeedV2Client{sendCh: requests}}
+		subscribe := func(task rangeTask, regionID, checkpoint uint64) {
+			t.Helper()
+			child := task.subscribedSpan
+			require.NoError(t, client.divideSpanAndScheduleRegionRequests(client.ctx, task))
+			require.Equal(t, 1, client.regionScheduler.taskQueue.Len())
+			next := popRegionPriorityTask(t, client.regionScheduler.taskQueue)
+			region, err := client.regionScheduler.attachRPCContext(client.ctx, next.regionInfo)
+			require.NoError(t, err)
+			require.NoError(t, worker.sendRegionRequest(conn, admitRegionRequest(t, worker.admission, region)))
+			require.Len(t, requests, 1)
+			req := <-requests
+			require.Equal(t, regionID, req.RegionId)
+			require.Equal(t, uint64(child.subID), req.RequestId)
+			require.Equal(t, child.span.StartKey, req.StartKey)
+			require.Equal(t, child.span.EndKey, req.EndKey)
+			require.Equal(t, checkpoint, req.CheckpointTs)
+			dispatch(child, mockInitializedEvent(regionID, req.RequestId).Events[0])
+		}
+		retry := func(child *subscribedSpan, oldID uint64) rangeTask {
+			t.Helper()
+			dispatch(child, &cdcpb.Event{
+				RegionId: oldID, RequestId: uint64(child.subID),
+				Event: &cdcpb.Event_Error{Error: &cdcpb.Error{EpochNotMatch: &errorpb.EpochNotMatch{}}},
+			})
+			failures := client.failureHandler.cache.popBatch(0)
+			require.Len(t, failures, 1)
+			require.NoError(t, client.failureHandler.handleError(client.ctx, failures[0]))
+			select {
+			case task := <-client.rangeTaskCh:
+				require.Same(t, child, task.subscribedSpan)
+				require.Equal(t, child.span.StartKey, task.span.StartKey)
+				require.Equal(t, child.span.EndKey, task.span.EndKey)
+				return task
+			case <-time.After(time.Second):
+				t.Fatal("expected a retry for the failed child")
+				return rangeTask{}
+			}
+		}
+
+		subscribe(rangeTask{span: left.span, subscribedSpan: left}, 11, 10)
+		subscribe(rangeTask{span: right.span, subscribedSpan: right}, 12, 10)
+		cluster.Merge(11, 12)
+		subscribe(retry(left, 11), 11, 10)
+		subscribe(retry(right, 12), 11, 10)
+
+		// The boundary key m belongs to the right child only.
+		put := func(child *subscribedSpan, key string, ts uint64) {
+			t.Helper()
+			dispatch(child, &cdcpb.Event{
+				RegionId: 11, RequestId: uint64(child.subID),
+				Event: &cdcpb.Event_Entries_{Entries: &cdcpb.Event_Entries{Entries: []*cdcpb.Event_Row{{
+					Type: cdcpb.Event_COMMITTED, OpType: cdcpb.Event_Row_PUT, Key: []byte(key), CommitTs: ts,
+				}}}},
+			})
+			dispatch(child, mockTsEvent(11, ts, uint64(child.subID)).Events[0])
+		}
+		put(left, "l", 20)
+		put(right, "m", 30)
+		synctest.Wait()
+		require.Equal(t, []uint64{20}, progress)
+
+		// Only the left request retries. The right path stays live while the
+		// parent's resolved timestamp waits for the left child to catch up.
+		rightState := worker.tracker.Get(right.subID, 11)
+		require.NotNil(t, rightState)
+		task := retry(left, 11)
+		require.Nil(t, worker.tracker.Get(left.subID, 11))
+		require.Same(t, rightState, worker.tracker.Get(right.subID, 11))
+		put(right, "n", 40)
+		synctest.Wait()
+		require.Equal(t, uint64(40), rightState.getLastResolvedTs())
+		require.Equal(t, []uint64{20}, progress)
+		subscribe(task, 11, 20)
+		put(left, "k", 50)
+		synctest.Wait()
+		require.Equal(t, []uint64{20, 40}, progress)
+		require.Equal(t, []string{"l", "m", "n", "k"}, keys)
+	})
 }
 
 func TestSplitSubscriptionAcknowledgedProgress(t *testing.T) {
