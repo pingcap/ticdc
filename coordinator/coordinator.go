@@ -331,10 +331,9 @@ func (c *coordinator) handleStateChange(
 		if cf != event.changefeed || !shouldRunChangefeed(currentInfo.State) {
 			return nil
 		}
-		// Only a manual resume invalidates queued terminal reports. A warning
-		// also bumps the owner epoch, but its queued recovery is still valid.
-		if (event.state == config.StateFinished || event.state == config.StateFailed) &&
-			event.heartbeatEpoch < cf.LastResumeEpoch() {
+		// A manual resume invalidates all queued state changes from earlier runs.
+		// A warning also bumps the owner epoch, but its queued recovery is still valid.
+		if event.heartbeatEpoch < cf.LastResumeEpoch() {
 			return nil
 		}
 	}

@@ -499,11 +499,14 @@ func TestQueuedFailureSurvivesWarningEpochBump(t *testing.T) {
 func TestQueuedHeartbeatIgnoredAfterResume(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
+		queuedState   config.FeedState
 		reportedEpoch uint64
 		resumeTs      uint64
 	}{
-		{name: "ordinary", reportedEpoch: 1, resumeTs: 200},
-		{name: "overwrite with legacy heartbeat", resumeTs: 100},
+		{name: "ordinary", queuedState: config.StateFinished, reportedEpoch: 1, resumeTs: 200},
+		{name: "overwrite with legacy heartbeat", queuedState: config.StateFinished, resumeTs: 100},
+		{name: "warning before overwrite resume", queuedState: config.StateWarning, reportedEpoch: 1, resumeTs: 100},
+		{name: "recovery before ordinary resume", queuedState: config.StateNormal, reportedEpoch: 1, resumeTs: 200},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctrl := gomock.NewController(t)
@@ -512,16 +515,25 @@ func TestQueuedHeartbeatIgnoredAfterResume(t *testing.T) {
 			id := common.NewChangeFeedIDWithName("feed", "ks")
 			info := &config.ChangeFeedInfo{
 				ChangefeedID: id, KeyspaceID: 1, Epoch: 1, State: config.StateNormal,
-				TargetTs: 200, Config: config.GetDefaultReplicaConfig(), SinkURI: "blackhole://",
+				Config: config.GetDefaultReplicaConfig(), SinkURI: "blackhole://",
 			}
-			cf := changefeed.NewChangefeed(id, info, 100, false)
+			checkpointTs := uint64(100)
+			status := &heartbeatpb.MaintainerStatus{CheckpointTs: 200, MaintainerEpoch: tc.reportedEpoch}
+			switch tc.queuedState {
+			case config.StateFinished:
+				info.TargetTs = 200
+			case config.StateWarning:
+				checkpointTs = status.CheckpointTs
+				status.Err = []*heartbeatpb.RunningError{{Code: "CDC:ErrChangefeedRetryable"}}
+			case config.StateNormal:
+				info.State = config.StateWarning
+			}
+			cf := changefeed.NewChangefeed(id, info, checkpointTs, false)
 			db.AddReplicatingMaintainer(cf, "node1")
-			heartbeat := co.controller.handleSingleMaintainerStatus("node1", &heartbeatpb.MaintainerStatus{
-				CheckpointTs: 200, MaintainerEpoch: tc.reportedEpoch,
-			}, id)
+			heartbeat := co.controller.handleSingleMaintainerStatus("node1", status, id)
 			require.NotNil(t, heartbeat)
 			require.Equal(t, ChangeStateAndTs, heartbeat.changeType)
-			require.Equal(t, config.StateFinished, heartbeat.state)
+			require.Equal(t, tc.queuedState, heartbeat.state)
 			require.Equal(t, info.Epoch, heartbeat.heartbeatEpoch)
 
 			// Pause and resume the same object before the queued heartbeat is consumed.
@@ -531,13 +543,25 @@ func TestQueuedHeartbeatIgnoredAfterResume(t *testing.T) {
 			cf.SetInfo(paused)
 			db.StopByChangefeedID(id, false)
 			expectResumeChangefeed(t, backend, id, cf, tc.resumeTs)
-			require.NoError(t, co.ResumeChangefeed(t.Context(), id, tc.resumeTs, tc.resumeTs != 200, "resume"))
+			overwrite := tc.resumeTs != status.CheckpointTs
+			require.NoError(t, co.ResumeChangefeed(t.Context(), id, tc.resumeTs, overwrite, "resume"))
 			resumed := cf.GetInfo()
-			require.NotEqual(t, info.Epoch, resumed.Epoch)
+			require.Greater(t, resumed.Epoch, info.Epoch)
+			require.Equal(t, config.StateNormal, resumed.State)
+			if tc.queuedState == config.StateNormal {
+				// An old recovery must not clear a warning from the resumed run.
+				resumed, err = resumed.Clone()
+				require.NoError(t, err)
+				resumed.State = config.StateWarning
+				resumed.Error = &config.RunningError{Message: "new warning"}
+				cf.SetInfo(resumed)
+			}
 			require.NoError(t, co.saveCheckpointTs(t.Context(), []*changefeedChange{heartbeat}))
 			require.NoError(t, co.handleStateChange(t.Context(), heartbeat))
 			require.Same(t, resumed, cf.GetInfo())
-			require.Equal(t, config.StateNormal, cf.GetInfo().State)
+			req := cf.NewAddMaintainerMessage("node1").Message[0].(*heartbeatpb.AddMaintainerRequest)
+			require.Equal(t, overwrite, req.IsNewChangefeed)
+			require.Equal(t, tc.resumeTs, req.CheckpointTs)
 			require.Equal(t, tc.resumeTs, cf.GetLastSavedCheckPointTs())
 			require.Contains(t, db.CalculateKeyspaceGCBarrier(), common.KeyspaceMeta{ID: info.KeyspaceID, Name: id.Keyspace()})
 			require.Nil(t, co.controller.operatorController.GetOperator(id))
