@@ -205,9 +205,20 @@ func TestPruneIdleKeyspaces(t *testing.T) {
 	store.pruneIdleKeyspaces(ctx)
 	lookup(0, context.DeadlineExceeded)
 	store.pruneIdleKeyspaces(ctx)
-	// An in-flight caller keeps its store even after metadata has been removed.
+	// Local callers and registered tables rule out retirement without any etcd reads.
 	require.True(t, keyspaceStore.acquire())
-	lookup(0, nil)
+	store.pruneIdleKeyspaces(ctx)
+	keyspaceStore.release()
+	keyspaceStore.dataStorage = &persistentStorage{
+		tableInfoStoreMap: map[int64]*versionedTableInfoStore{1: newEmptyVersionedTableInfoStore(1)},
+	}
+	store.pruneIdleKeyspaces(ctx)
+	keyspaceStore.dataStorage = nil
+
+	// A caller can acquire the store while the first metadata read is in flight.
+	lookup(0, nil).Do(func(context.Context, string, ...clientv3.OpOption) {
+		require.True(t, keyspaceStore.acquire())
+	})
 	store.pruneIdleKeyspaces(ctx)
 	keyspaceStore.release()
 	// Another changefeed is created between selecting and rechecking the candidate.

@@ -36,8 +36,8 @@ const (
 	EnsureGCServiceResuming = "-resuming-"
 	// EnsureGCServiceInitializing is a tag of GC service id for changefeed initialization
 	EnsureGCServiceInitializing = "-initializing-"
-	// ChangefeedResumeGCTTL is the TTL of temporary resume protection, in seconds.
-	ChangefeedResumeGCTTL = 60 * 60
+	// ChangefeedTemporaryGCTTL is the TTL of temporary create and resume protection, in seconds.
+	ChangefeedTemporaryGCTTL = 60 * 60
 )
 
 // ChangefeedGCServiceID returns the service ID for a changefeed using the given prefix.

@@ -736,10 +736,8 @@ func (c *coordinator) deleteUnusedKeyspaceGCBarrier(ctx context.Context, keyspac
 	// With stable keyspace-level GC in Next-Gen, only changefeeds in this
 	// keyspace depend on its barrier. Hold apiLock through the deletion to
 	// serialize the recheck with a concurrent create or resume.
-	for meta := range c.controller.calculateKeyspaceGCBarrier() {
-		if meta.ID == keyspace.ID {
-			return false, nil
-		}
+	if c.controller.changefeedDB.KeyspaceNeedsGCProtection(keyspace.ID) {
+		return false, nil
 	}
 	err := c.gcManager.DeleteKeyspaceGCBarrier(ctx, keyspace)
 	return err == nil, err

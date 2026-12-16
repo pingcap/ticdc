@@ -1236,7 +1236,7 @@ func (c *Controller) ResumeChangefeed(
 	} else if checkpointTs != newCheckpointTs && checkpointTs > 0 {
 		// The resume request validated an older view of the changefeed. Protect
 		// the checkpoint we will actually persist before scheduling it.
-		if err := gc.EnsureChangefeedStartTsSafety(ctx, c.pdClient, gcServiceID, cf.GetKeyspaceID(), gc.ChangefeedResumeGCTTL, checkpointTs); err != nil {
+		if err := gc.EnsureChangefeedStartTsSafety(ctx, c.pdClient, gcServiceID, cf.GetKeyspaceID(), gc.ChangefeedTemporaryGCTTL, checkpointTs); err != nil {
 			return err
 		}
 	}

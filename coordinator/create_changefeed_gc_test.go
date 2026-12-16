@@ -610,7 +610,7 @@ func TestOrdinaryResumeRevalidatesChangedCheckpoint(t *testing.T) {
 	co.controller.pdClient = &gc.MockPDClient{
 		UpdateServiceGCSafePointFunc: func(_ context.Context, id string, ttl int64, ts uint64) (uint64, error) {
 			require.Equal(t, gcID, id)
-			require.EqualValues(t, gc.ChangefeedResumeGCTTL, ttl)
+			require.EqualValues(t, gc.ChangefeedTemporaryGCTTL, ttl)
 			require.EqualValues(t, 200, ts)
 			protected = true
 			return ts - 1, nil

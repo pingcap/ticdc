@@ -403,3 +403,38 @@ func TestCalculateGCSafepoint(t *testing.T) {
 	db.AddStoppedChangefeed(cf6)
 	require.Equal(t, uint64(6), db.CalculateGlobalGCSafepoint())
 }
+
+func TestKeyspaceNeedsGCProtection(t *testing.T) {
+	db := NewChangefeedDB(1)
+	newFeed := func(name string, keyspaceID uint32, state config.FeedState) *Changefeed {
+		id := common.NewChangeFeedIDWithName(name, "ks")
+		return NewChangefeed(id, &config.ChangeFeedInfo{
+			ChangefeedID: id, KeyspaceID: keyspaceID, Config: config.GetDefaultReplicaConfig(), State: state,
+		}, 100, false)
+	}
+
+	restored := newFeed("restored", 1, config.StateFinished)
+	db.Init(map[common.ChangeFeedID]*Changefeed{restored.ID: restored})
+	require.False(t, db.KeyspaceNeedsGCProtection(1))
+	resumed := *restored.GetInfo()
+	resumed.State = config.StateNormal
+	restored.SetInfo(&resumed)
+	require.True(t, db.KeyspaceNeedsGCProtection(1))
+
+	paused := newFeed("paused", 2, config.StateStopped)
+	db.AddStoppedChangefeed(paused)
+	require.True(t, db.KeyspaceNeedsGCProtection(2))
+	replacement := *paused.GetInfo()
+	replacement.State = config.StateFinished
+	db.ReplaceStoppedChangefeed(&replacement)
+	require.False(t, db.KeyspaceNeedsGCProtection(2))
+
+	active := newFeed("active", 2, config.StateNormal)
+	db.AddAbsentChangefeed(active)
+	require.True(t, db.KeyspaceNeedsGCProtection(2))
+	db.StopByChangefeedID(active.ID, true)
+	require.False(t, db.KeyspaceNeedsGCProtection(2))
+	db.StopByChangefeedID(paused.ID, true)
+	require.NotContains(t, db.changefeedsByKeyspace, uint32(2))
+	require.True(t, db.KeyspaceNeedsGCProtection(1))
+}

@@ -216,8 +216,6 @@ func (h *OpenAPIV2) CreateChangefeed(c *gin.Context) {
 		return
 	}
 
-	// Ensure the start ts is valid in the next 3600 seconds, aka 1 hour
-	const ensureTTL = 60 * 60
 	createGcServiceID := h.newTemporaryGCServiceID(gc.EnsureGCServiceCreating, changefeedID)
 
 	gcProtectionHandedOff := false
@@ -240,7 +238,7 @@ func (h *OpenAPIV2) CreateChangefeed(c *gin.Context) {
 		}
 		cancel()
 	}()
-	if err = gc.EnsureChangefeedStartTsSafety(ctx, pdClient, createGcServiceID, keyspaceMeta.GetId(), ensureTTL, cfg.StartTs); err != nil {
+	if err = gc.EnsureChangefeedStartTsSafety(ctx, pdClient, createGcServiceID, keyspaceMeta.GetId(), gc.ChangefeedTemporaryGCTTL, cfg.StartTs); err != nil {
 		if !errors.ErrStartTsBeforeGC.Equal(err) {
 			_ = c.Error(errors.ErrPDEtcdAPIError.Wrap(err))
 			return
@@ -1214,7 +1212,7 @@ func verifyResumeChangefeedConfig(
 			"invalid checkpoint-ts %v, larger than current tso %v", overrideCheckpointTs, currentTSO)
 	}
 
-	err = gc.EnsureChangefeedStartTsSafety(ctx, pdClient, gcServiceID, keyspaceID, gc.ChangefeedResumeGCTTL, overrideCheckpointTs)
+	err = gc.EnsureChangefeedStartTsSafety(ctx, pdClient, gcServiceID, keyspaceID, gc.ChangefeedTemporaryGCTTL, overrideCheckpointTs)
 	if err != nil {
 		if !errors.ErrStartTsBeforeGC.Equal(err) {
 			return errors.ErrPDEtcdAPIError.Wrap(err)

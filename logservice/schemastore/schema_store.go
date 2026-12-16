@@ -139,8 +139,8 @@ func (s *keyspaceSchemaStore) release() {
 	s.lifecycleMu.RUnlock()
 }
 
-// inUse checks for active callers and table dispatchers. The caller holds the
-// schema store's keyspace lock to prevent new callers from acquiring this store.
+// inUse checks for active callers and table dispatchers. Retirement must
+// recheck under keyspaceLocker to prevent new callers from acquiring the store.
 func (s *keyspaceSchemaStore) inUse() bool {
 	if !s.lifecycleMu.TryLock() {
 		return true
@@ -149,7 +149,9 @@ func (s *keyspaceSchemaStore) inUse() bool {
 	if s.dataStorage == nil {
 		return false
 	}
-	s.dataStorage.mu.RLock()
+	if !s.dataStorage.mu.TryRLock() {
+		return true
+	}
 	defer s.dataStorage.mu.RUnlock()
 	return len(s.dataStorage.tableInfoStoreMap) != 0
 }
@@ -795,7 +797,9 @@ func (s *schemaStore) pruneIdleKeyspaces(ctx context.Context) {
 			return
 		}
 		meta := store.gcKeeper.keyspaceMeta
-		if store.ctx.Err() == nil && !s.keyspaceHasNoChangefeeds(ctx, meta) {
+		// Avoid an etcd read for stores with local users. A canceled store
+		// only needs its keeper deletion retried.
+		if store.ctx.Err() == nil && (store.inUse() || !s.keyspaceHasNoChangefeeds(ctx, meta)) {
 			continue
 		}
 		s.retireIdleKeyspace(ctx, store)

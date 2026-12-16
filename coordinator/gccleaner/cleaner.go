@@ -15,6 +15,7 @@ package gccleaner
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"time"
 
@@ -26,7 +27,8 @@ import (
 )
 
 const (
-	maxTasksPerTick        = 4
+	maxTasksPerBatch       = 4
+	cleanupBatchInterval   = 100 * time.Millisecond
 	clearSafepointTimeout  = 10 * time.Second
 	maxCleanerBackoffDelay = 30 * time.Second
 )
@@ -34,33 +36,28 @@ const (
 type protection struct {
 	keyspaceID uint32
 	serviceID  string
+	addedEpoch uint64
+	expiresAt  time.Time
 }
 
-type pendingEntry struct {
-	changefeedID       common.ChangeFeedID
-	addedEpoch         uint64
-	lastSucceededEpoch uint64
-	changefeedRemoved  bool
-	inFlight           bool
-}
-
-// Cleaner cleans up changefeed-level service GC safepoints/barriers set when creating or resuming changefeeds.
-// It is triggered when the coordinator takes over GC protection or a changefeed is removed.
+// Cleaner releases temporary create and resume protection after the coordinator
+// takes over or the changefeed is removed. Each attempt has a unique service ID.
 type Cleaner struct {
 	pdClient pd.Client
 
-	mu sync.Mutex
-	// updateEpoch increases at the beginning of each coordinator GC tick.
+	mu          sync.Mutex
 	updateEpoch uint64
-	pending     map[protection]pendingEntry
-
+	waiting     map[common.ChangeFeedID][]protection
+	// Once an attempt is safe to delete, later resumes use independent IDs.
+	// Keep it ready across batches and retries without rescanning waiting.
+	ready     []protection
 	triggerCh chan struct{}
 }
 
 func New(pdClient pd.Client) *Cleaner {
 	return &Cleaner{
 		pdClient:  pdClient,
-		pending:   make(map[protection]pendingEntry),
+		waiting:   make(map[common.ChangeFeedID][]protection),
 		triggerCh: make(chan struct{}, 1),
 	}
 }
@@ -68,45 +65,67 @@ func New(pdClient pd.Client) *Cleaner {
 func (c *Cleaner) Add(changefeedID common.ChangeFeedID, keyspaceID uint32, serviceID string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.pending[protection{keyspaceID: keyspaceID, serviceID: serviceID}] = pendingEntry{changefeedID: changefeedID, addedEpoch: c.updateEpoch}
+	c.waiting[changefeedID] = append(c.waiting[changefeedID], protection{
+		keyspaceID: keyspaceID, serviceID: serviceID, addedEpoch: c.updateEpoch,
+		// PD installed this protection before handoff and it is never renewed.
+		expiresAt: time.Now().Add(gc.ChangefeedTemporaryGCTTL * time.Second),
+	})
 }
 
 // OnChangefeedRemoved releases every tracked protection for the removed incarnation.
 func (c *Cleaner) OnChangefeedRemoved(id common.ChangeFeedID) {
 	c.mu.Lock()
-	wake := false
-	for task, entry := range c.pending {
-		if entry.changefeedID == id && !entry.changefeedRemoved {
-			entry.changefeedRemoved = true
-			c.pending[task] = entry
-			wake = true
-		}
-	}
-	c.mu.Unlock()
-	if wake {
+	defer c.mu.Unlock()
+	if tasks := c.waiting[id]; len(tasks) > 0 {
+		c.ready = append(c.ready, tasks...)
+		delete(c.waiting, id)
 		c.trigger()
 	}
 }
 
 func (c *Cleaner) BeginGCTick() {
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.updateEpoch++
-	c.mu.Unlock()
-}
 
-// OnGCTickFinished releases cleanup once a tick has installed protection for
-// the feed's durable checkpoint or the feed no longer needs protection.
-func (c *Cleaner) OnGCTickFinished(canRelease func(common.ChangeFeedID, uint32) bool) {
-	c.mu.Lock()
-	for task, entry := range c.pending {
-		if entry.addedEpoch < c.updateEpoch && canRelease(entry.changefeedID, task.keyspaceID) {
-			entry.lastSucceededEpoch = c.updateEpoch
-			c.pending[task] = entry
+	// Bound the backlog even if PD cannot refresh or delete protections.
+	now := time.Now()
+	expired := func(task protection) bool { return !now.Before(task.expiresAt) }
+	c.ready = slices.DeleteFunc(c.ready, expired)
+	for id, tasks := range c.waiting {
+		tasks = slices.DeleteFunc(tasks, expired)
+		if len(tasks) == 0 {
+			delete(c.waiting, id)
+		} else {
+			c.waiting[id] = tasks
 		}
 	}
-	c.mu.Unlock()
+}
 
-	c.trigger()
+// OnGCTickFinished releases only attempts that predate this tick and whose
+// durable checkpoint is covered or no longer needs protection.
+func (c *Cleaner) OnGCTickFinished(canRelease func(common.ChangeFeedID, uint32) bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for id, tasks := range c.waiting {
+		keep := tasks[:0]
+		for _, task := range tasks {
+			if task.addedEpoch < c.updateEpoch && canRelease(id, task.keyspaceID) {
+				c.ready = append(c.ready, task)
+			} else {
+				keep = append(keep, task)
+			}
+		}
+		clear(tasks[len(keep):])
+		if len(keep) == 0 {
+			delete(c.waiting, id)
+		} else {
+			c.waiting[id] = keep
+		}
+	}
+	if len(c.ready) > 0 {
+		c.trigger()
+	}
 }
 
 func (c *Cleaner) trigger() {
@@ -116,16 +135,13 @@ func (c *Cleaner) trigger() {
 	}
 }
 
-// PendingLen returns the number of pending temporary GC protections.
+// PendingLen returns the number of temporary protections excluding in-flight deletions.
 func (c *Cleaner) PendingLen() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-
-	count := 0
-	for _, entry := range c.pending {
-		if !entry.inFlight {
-			count++
-		}
+	count := len(c.ready)
+	for _, tasks := range c.waiting {
+		count += len(tasks)
 	}
 	return count
 }
@@ -137,94 +153,56 @@ func (c *Cleaner) Run(ctx context.Context) error {
 		case <-ctx.Done():
 			return nil
 		case <-c.triggerCh:
-			ok := c.tryClearEnsureGCSafepoint(ctx)
-			if ok {
-				backoff = time.Second
-				continue
-			}
-
-			select {
-			case <-ctx.Done():
-				return nil
-			case <-time.After(backoff):
-			}
-			backoff *= 2
-			if backoff > maxCleanerBackoffDelay {
-				backoff = maxCleanerBackoffDelay
-			}
+		}
+		delay := cleanupBatchInterval
+		if c.tryClearEnsureGCSafepoint(ctx) {
+			backoff = time.Second
+		} else {
+			delay = backoff
+			backoff = min(backoff*2, maxCleanerBackoffDelay)
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(delay):
 		}
 	}
 }
 
-func (c *Cleaner) takeReady(maxTasks int) (tasks []protection, moreRemoved bool) {
+func (c *Cleaner) takeReady() []protection {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-
-	tasks = make([]protection, 0, maxTasks)
-	// Prioritize removed changefeeds so their cleanup can finish between ticks.
-	for _, removed := range []bool{true, false} {
-		for task, entry := range c.pending {
-			if entry.inFlight || entry.changefeedRemoved != removed {
-				continue
-			}
-			if !removed && entry.addedEpoch >= entry.lastSucceededEpoch {
-				continue
-			}
-			if len(tasks) == maxTasks {
-				return tasks, removed
-			}
-			tasks = append(tasks, task)
-			entry.inFlight = true
-			c.pending[task] = entry
-		}
+	n := min(len(c.ready), maxTasksPerBatch)
+	tasks := c.ready[:n:n]
+	c.ready = c.ready[n:]
+	if len(c.ready) == 0 {
+		c.ready = nil
 	}
-	return tasks, false
+	return tasks
 }
 
-func (c *Cleaner) requeue(tasks []protection) {
-	c.mu.Lock()
-	retryRemoved := false
-	for _, task := range tasks {
-		entry := c.pending[task]
-		entry.inFlight = false
-		entry.addedEpoch = c.updateEpoch
-		c.pending[task] = entry
-		retryRemoved = retryRemoved || entry.changefeedRemoved
-	}
-	c.mu.Unlock()
-	if retryRemoved {
-		c.trigger()
-	}
-}
-
-// tryClearEnsureGCSafepoint clears up to maxTasksPerTick ensure-GC safepoints.
-//
-// It returns true when the current run finishes successfully (or there is nothing to do),
-// and returns false after the first failure (the remaining tasks are re-queued).
-//
-// We intentionally return bool instead of error because the caller only needs to decide
-// whether to apply backoff and retry, while the error details are logged here.
+// tryClearEnsureGCSafepoint processes one batch. Failed attempts go to the
+// back of the queue so other keyspaces can make progress before the retry.
 func (c *Cleaner) tryClearEnsureGCSafepoint(ctx context.Context) bool {
-	tasks, moreRemoved := c.takeReady(maxTasksPerTick)
-	for i, task := range tasks {
+	tasks := c.takeReady()
+	failed := tasks[:0]
+	for _, task := range tasks {
 		childCtx, cancel := context.WithTimeout(ctx, clearSafepointTimeout)
 		err := gc.UnifyDeleteGcSafepoint(childCtx, c.pdClient, task.keyspaceID, task.serviceID)
 		cancel()
-		if err == nil {
-			c.mu.Lock()
-			delete(c.pending, task)
-			c.mu.Unlock()
-			continue
+		if err != nil {
+			log.Warn("failed to delete temporary gc protection", zap.Uint32("keyspaceID", task.keyspaceID),
+				zap.String("serviceID", task.serviceID), zap.Error(err))
+			failed = append(failed, task)
 		}
-
-		log.Warn("failed to delete temporary gc protection", zap.Uint32("keyspaceID", task.keyspaceID),
-			zap.String("serviceID", task.serviceID), zap.Error(err))
-
-		c.requeue(tasks[i:])
-		return false
 	}
-	if moreRemoved {
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.ready = append(c.ready, failed...)
+	clear(tasks)
+	if len(c.ready) > 0 {
 		c.trigger()
 	}
-	return true
+	return len(failed) == 0
 }
