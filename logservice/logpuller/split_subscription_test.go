@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/pingcap/kvproto/pkg/cdcpb"
@@ -113,6 +114,10 @@ func newSplitSubscriptionForTest(
 }
 
 func TestSplitSubscriptionAcknowledgedProgress(t *testing.T) {
+	synctest.Test(t, testSplitSubscriptionAcknowledgedProgress)
+}
+
+func testSplitSubscriptionAcknowledgedProgress(t *testing.T) {
 	var callbacks []func()
 	published := make(chan uint64, 4)
 	client, group := newSplitSubscriptionForTest(t, func(events []common.RawKVEntry, done func()) bool {
@@ -120,6 +125,11 @@ func TestSplitSubscriptionAcknowledgedProgress(t *testing.T) {
 		callbacks = append(callbacks, done)
 		return true
 	}, func(ts uint64) { published <- ts })
+	checkNoProgress := func() {
+		t.Helper()
+		synctest.Wait()
+		require.Empty(t, published)
+	}
 	checkProgress := func(expected uint64) {
 		t.Helper()
 		select {
@@ -159,13 +169,13 @@ func TestSplitSubscriptionAcknowledgedProgress(t *testing.T) {
 	send(0, 20)
 	send(1, 30)
 	callbacks[1]()
-	require.Empty(t, published)
+	checkNoProgress()
 	// Child 1 has completed its batch at ts=30 and can process another batch.
 	// Child 0 still awaits its first completion callback, so the original
 	// subscription must not report a resolved timestamp yet.
 	send(1, 40)
 	callbacks[2]()
-	require.Empty(t, published)
+	checkNoProgress()
 	callbacks[0]()
 	checkProgress(20)
 
@@ -181,19 +191,19 @@ func TestSplitSubscriptionAcknowledgedProgress(t *testing.T) {
 		if i == 0 {
 			state.setInitialized()
 		}
-		handler.Handle(first, regionEvent{states: []*regionFeedState{state}, resolvedTs: 35})
-		require.Empty(t, published)
+		handler.Handle(first, regionEvent{states: []*regionFeedState{state}, resolvedTs: 60})
+		checkNoProgress()
 		state.setInitialized()
-		handler.Handle(first, regionEvent{states: []*regionFeedState{state}, resolvedTs: 35})
+		handler.Handle(first, regionEvent{states: []*regionFeedState{state}, resolvedTs: 60})
 	}
-	checkProgress(35)
+	checkProgress(40)
 
-	// Complete an outstanding consumer batch after Unsubscribe. Its progress
-	// must be ignored because the original subscription has been canceled.
+	// Child 0 is at 60, so completing child 1's batch would advance the parent
+	// from 40 to 50 if Unsubscribe failed to suppress the late completion.
 	send(1, 50)
 	client.Unsubscribe(group.parent.subID)
 	callbacks[3]()
-	require.Empty(t, published)
+	checkNoProgress()
 }
 
 func TestSplitSubscriptionConcurrentProgress(t *testing.T) {
