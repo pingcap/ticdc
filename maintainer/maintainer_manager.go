@@ -178,58 +178,21 @@ func (m *Manager) recvMessages(ctx context.Context, msg *messaging.TargetMessage
 		case m.msgCh <- msg:
 		}
 		return nil
-	// Receive bootstrap response message from the dispatcher manager.
-	case messaging.TypeMaintainerBootstrapResponse:
-		req := msg.Message[0].(*heartbeatpb.MaintainerBootstrapResponse)
-		if req.ChangefeedID == nil {
+	// Receive messages forwarded to a local maintainer.
+	case messaging.TypeMaintainerBootstrapResponse,
+		messaging.TypeMaintainerPostBootstrapResponse,
+		messaging.TypeHeartBeatRequest,
+		messaging.TypeBlockStatusRequest,
+		messaging.TypeRedoResolvedTsProgressMessage:
+		cfID := msg.Message[0].(messaging.ChangefeedMessage).GetChangefeedID()
+		if cfID == nil {
 			log.Warn("ignore invalid maintainer message",
 				zap.Stringer("from", msg.From),
 				zap.String("type", msg.Type.String()),
 				zap.String("reason", "missing changefeed ID"))
 			return nil
 		}
-		return m.dispatcherMaintainerMessage(ctx, common.NewChangefeedIDFromPB(req.ChangefeedID), msg)
-	case messaging.TypeMaintainerPostBootstrapResponse:
-		req := msg.Message[0].(*heartbeatpb.MaintainerPostBootstrapResponse)
-		if req.ChangefeedID == nil {
-			log.Warn("ignore invalid maintainer message",
-				zap.Stringer("from", msg.From),
-				zap.String("type", msg.Type.String()),
-				zap.String("reason", "missing changefeed ID"))
-			return nil
-		}
-		return m.dispatcherMaintainerMessage(ctx, common.NewChangefeedIDFromPB(req.ChangefeedID), msg)
-	// Receive heartbeat message from dispatchers.
-	case messaging.TypeHeartBeatRequest:
-		req := msg.Message[0].(*heartbeatpb.HeartBeatRequest)
-		if req.ChangefeedID == nil {
-			log.Warn("ignore invalid maintainer message",
-				zap.Stringer("from", msg.From),
-				zap.String("type", msg.Type.String()),
-				zap.String("reason", "missing changefeed ID"))
-			return nil
-		}
-		return m.dispatcherMaintainerMessage(ctx, common.NewChangefeedIDFromPB(req.ChangefeedID), msg)
-	case messaging.TypeBlockStatusRequest:
-		req, ok := msg.Message[0].(*heartbeatpb.BlockStatusRequest)
-		if !ok || req == nil || req.ChangefeedID == nil {
-			log.Warn("ignore invalid maintainer message",
-				zap.Stringer("from", msg.From),
-				zap.String("type", msg.Type.String()),
-				zap.String("reason", "missing changefeed ID"))
-			return nil
-		}
-		return m.dispatcherMaintainerMessage(ctx, common.NewChangefeedIDFromPB(req.ChangefeedID), msg)
-	case messaging.TypeRedoResolvedTsProgressMessage:
-		req := msg.Message[0].(*heartbeatpb.RedoResolvedTsProgressMessage)
-		if req.ChangefeedID == nil {
-			log.Warn("ignore invalid maintainer message",
-				zap.Stringer("from", msg.From),
-				zap.String("type", msg.Type.String()),
-				zap.String("reason", "missing changefeed ID"))
-			return nil
-		}
-		return m.dispatcherMaintainerMessage(ctx, common.NewChangefeedIDFromPB(req.ChangefeedID), msg)
+		return m.dispatcherMaintainerMessage(ctx, common.NewChangefeedIDFromPB(cfID), msg)
 	default:
 		log.Warn("unknown message type, ignore it",
 			zap.String("type", msg.Type.String()))

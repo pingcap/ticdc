@@ -322,6 +322,11 @@ type IOTypeT interface {
 	Marshal() (data []byte, err error)
 }
 
+// ChangefeedMessage is a message payload that carries the changefeed ID it belongs to.
+type ChangefeedMessage interface {
+	GetChangefeedID() *heartbeatpb.ChangefeedID
+}
+
 func decodeIOType(ioType IOType, value []byte) (IOTypeT, error) {
 	var m IOTypeT
 	switch ioType {
