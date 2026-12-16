@@ -1,0 +1,6 @@
+[filter]
+rules = ["puller_span_split.t"]
+
+# Keep one dispatcher so only the puller can subdivide the subscription.
+[scheduler]
+enable-table-across-nodes = false
