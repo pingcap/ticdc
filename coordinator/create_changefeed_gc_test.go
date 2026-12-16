@@ -370,6 +370,46 @@ func TestClassicGCRefreshWaitsForDeletion(t *testing.T) {
 	require.NoError(t, <-refreshed)
 }
 
+func TestClassicRemoveNonLastChangefeedDoesNotWaitForGCRefresh(t *testing.T) {
+	if !kerneltype.IsClassic() {
+		t.Skip("classic mode only")
+	}
+	synctest.Test(t, func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		backend := mock_changefeed.NewMockBackend(ctrl)
+		co, db := newTestCoordinatorWithGCManager(t, backend, gc.NewMockManager(ctrl))
+		id := common.NewChangeFeedIDWithName("remove", common.DefaultKeyspaceName)
+		remaining := common.NewChangeFeedIDWithName("remaining", common.DefaultKeyspaceName)
+		for _, cfID := range []common.ChangeFeedID{id, remaining} {
+			db.AddReplicatingMaintainer(changefeed.NewChangefeed(cfID, &config.ChangeFeedInfo{
+				ChangefeedID: cfID, State: config.StateNormal, Config: config.GetDefaultReplicaConfig(),
+			}, 100, false), "node1")
+		}
+		backend.EXPECT().SetChangefeedProgress(gomock.Any(), id, config.ProgressRemoving).Return(nil)
+
+		// Simulate a refresh blocked in PD for the entire removal.
+		require.NoError(t, co.classicGCLock.Acquire(t.Context(), 1))
+		defer co.classicGCLock.Release(1)
+		removed := make(chan error, 1)
+		go func() {
+			_, err := co.RemoveChangefeed(t.Context(), id)
+			removed <- err
+		}()
+		synctest.Wait()
+		op := co.controller.operatorController.GetOperator(id)
+		require.NotNil(t, op)
+		op.OnTaskRemoved()
+		time.Sleep(stopChangefeedWaitInterval)
+		synctest.Wait()
+		select {
+		case err := <-removed:
+			require.NoError(t, err)
+		default:
+			t.Fatal("removal waited for GC refresh while another changefeed still needs protection")
+		}
+	})
+}
+
 func TestClassicGCCleanupCanTimeOutWaitingForRefresh(t *testing.T) {
 	if !kerneltype.IsClassic() {
 		t.Skip("classic mode only")

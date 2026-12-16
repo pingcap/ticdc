@@ -498,6 +498,11 @@ func (c *coordinator) RemoveChangefeed(ctx context.Context, id common.ChangeFeed
 		if err != nil {
 			return 0, err
 		}
+		// Skip waiting for an in-flight refresh if another feed still needs
+		// protection. The deletion path rechecks under the GC and API locks.
+		if c.controller.calculateGlobalGCSafepoint() != math.MaxUint64 {
+			return checkpointTs, nil
+		}
 		// Attempt deletion before returning in case the last TiCDC node stops
 		// immediately after removing the final changefeed.
 		deleteCtx, cancel := context.WithTimeout(ctx, gcBarrierCleanupTimeout)
