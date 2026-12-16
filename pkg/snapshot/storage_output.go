@@ -7,6 +7,8 @@ import (
 	"github.com/pingcap/ticdc/downstreamadapter/sink"
 	"github.com/pingcap/ticdc/pkg/config"
 	"github.com/pingcap/ticdc/pkg/metrics"
+	"github.com/pingcap/ticdc/pkg/snapshot/protocol"
+	"github.com/pingcap/ticdc/pkg/util"
 	"github.com/pingcap/ticdc/pkg/writelease"
 )
 
@@ -19,10 +21,14 @@ func newStorageWriter(
 	// IDs in storage filenames so their successful writes cannot overwrite each
 	// other, without changing the configuration used by incremental replication.
 	snapshotSinkCfg.EnableTableAcrossNodes = true
-	sk, err := sink.New(ctx, &snapshotSinkCfg, cfg.ChangefeedID, keyspaceID)
+	zone, err := util.GetTimezone(cfg.TimeZone)
 	if err != nil {
 		return nil, err
 	}
+	sk, err := sink.New(ctx, &snapshotSinkCfg, cfg.ChangefeedID, keyspaceID)
+	if err != nil {
+		return nil, protocol.Invalid("cannot initialize snapshot storage (%T)", err)
+	}
 	sk.SetWriteGate(gate)
-	return NewWriter(ctx, sk, cfg.Snapshot, cfg.Epoch, statistics), nil
+	return newWriter(ctx, []snapshotOutput{storageOutput{sk}}, cfg.Snapshot, cfg.Epoch, statistics, zone), nil
 }

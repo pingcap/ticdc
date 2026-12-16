@@ -35,7 +35,13 @@ func NewFactory(ctx context.Context, o *options, changefeedID common.ChangeFeedI
 func NewSnapshotFactory(ctx context.Context, o *options, id common.ChangeFeedID, worker string) (Factory, error) {
 	copyOptions := *o
 	copyOptions.snapshotWorker = worker
-	return NewFactory(ctx, &copyOptions, id, nil)
+	factory, err := NewFactory(ctx, &copyOptions, id, nil)
+	if err == nil {
+		// Export the broker-adjusted limits before this worker builds its encoder.
+		o.MaxMessageBytes = copyOptions.MaxMessageBytes
+		o.MaxBatchedBytes = copyOptions.MaxBatchedBytes
+	}
+	return factory, err
 }
 
 // CloseSnapshotProducer joins asynchronous client shutdown before the snapshot

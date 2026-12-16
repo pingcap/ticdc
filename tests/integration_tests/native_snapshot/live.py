@@ -2,6 +2,7 @@
 """Exercise live incremental delivery after demo.py wait, then compare all rows."""
 import argparse
 import json
+import re
 from pathlib import Path
 import subprocess
 import threading
@@ -20,7 +21,10 @@ def main():
     parser.add_argument("--sql-port", default="4400")
     parser.add_argument("--duration", type=float, default=60)
     parser.add_argument("--interval", type=float, default=0.1)
+    parser.add_argument("--database", default="snapshot_demo")
     args = parser.parse_args()
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", args.database):
+        parser.error("database must be a simple SQL identifier")
     if args.duration < 15 or args.interval <= 0:
         parser.error("duration must be at least 15 seconds and interval positive")
     root = args.root.resolve()
@@ -43,9 +47,11 @@ def main():
         with urllib.request.urlopen(url, timeout=10) as response:
             return json.load(response)
 
-    if not state().get("bootstrap_complete"):
+    status = state()
+    if not status.get("bootstrap_complete") or (status.get("snapshot") or {}).get("phase") != "SNAPSHOT_COMMITTED":
         raise SystemExit("run demo.py wait before the live workload")
-    if int(sql("SELECT COUNT(*) FROM snapshot_demo.accounts WHERE id>=10000")):
+    spec = status["snapshot"]["spec_ref"]["uri"]
+    if int(sql(f"SELECT COUNT(*) FROM `{args.database}`.accounts WHERE id>=10000")):
         raise SystemExit("live workload ID range is already occupied")
 
     def writer():
@@ -60,7 +66,7 @@ def main():
                     # One transaction changes an existing row, inserts a row,
                     # and removes the previous live row. Write the journal entry
                     # before starting the next transaction.
-                    sql("USE snapshot_demo; BEGIN OPTIMISTIC; "
+                    sql(f"USE `{args.database}`; BEGIN OPTIMISTIC; "
                         f"UPDATE accounts SET balance=balance+1,note='live-{seq}',revision={seq} WHERE id=1; "
                         f"INSERT INTO accounts VALUES({10000+seq},{seq},'live-insert-{seq}',{seq}); "
                         f"DELETE FROM accounts WHERE id={10000+seq-1}; COMMIT;")
@@ -68,7 +74,7 @@ def main():
                     commits[seq] = committed
                     log.write(json.dumps({"seq": seq, "committed_at": committed}) + "\n")
                     log.flush()
-                    stop.wait(args.interval)
+                    stop.wait(min(args.interval, max(0, deadline - time.monotonic())))
         except Exception as error:
             failures.append(str(error))
             stop.set()
@@ -86,7 +92,7 @@ def main():
             output = root / (args.name + f"-live-sample-{len(samples):02}.json")
             subprocess.run([
                 str(root / "bin/snapshot-verify"), "-broker", args.broker,
-                "-topic", args.topic, "-output", str(output),
+                "-topic", args.topic, "-output", str(output), "-spec", spec,
             ], check=True, timeout=90, stdout=subprocess.DEVNULL)
             result = json.loads(output.read_text())
             note = result["final_rows"]["1"]["note"]
@@ -120,15 +126,18 @@ def main():
     helper = Path(__file__).with_name("demo.py")
     common = ["--root", str(root), "--name", args.name, "--topic", args.topic,
               "--keyspace", args.keyspace, "--server", args.server,
-              "--broker", args.broker, "--sql-port", args.sql_port]
+              "--broker", args.broker, "--sql-port", args.sql_port, "--database", args.database]
     subprocess.run(["python3", str(helper), "wait", *common], check=True, timeout=330)
     subprocess.run(["python3", str(helper), "verify", *common], check=True, timeout=120)
     final = json.loads((root / (args.name + "-verification.json")).read_text())
-    assert final["final_rows"]["1"]["note"] == f"live-{final_seq}"
+    if final["final_rows"]["1"]["note"] != f"live-{final_seq}":
+        raise RuntimeError("last live update missing")
     # All transactions have update+insert; all except the first delete a row.
-    assert final["incremental_rows"] == 4 + 3 * final_seq - 1
+    if final["incremental_rows"] != 4 + 3 * final_seq - 1:
+        raise RuntimeError("unexpected live incremental row count")
     live_sequences = {s["kafka_seq"] for s in samples if s["writer_active"] and s["kafka_seq"] > 0}
-    assert len(live_sequences) >= 2, "Kafka did not demonstrate progress while SQL was writing"
+    if len(live_sequences) < 2:
+        raise RuntimeError("Kafka did not demonstrate progress while SQL was writing")
     summary = {
         "started_at": started, "finished_at": time.time(),
         "requested_write_duration_seconds": args.duration,

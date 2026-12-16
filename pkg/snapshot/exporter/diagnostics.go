@@ -5,46 +5,56 @@ import (
 	"bytes"
 	"net/url"
 	"os"
+	"sort"
 	"strings"
-
-	"github.com/pingcap/ticdc/pkg/util"
 )
 
 // Child output is untrusted third-party diagnostics. Keep it bounded in memory,
 // redact before writing any log, and omit incomplete lines at the buffer limit.
 type diagnostics struct {
-	bytes.Buffer
+	buf       bytes.Buffer
+	truncated bool
 	backupURI string
 }
 
 func (d *diagnostics) Write(p []byte) (int, error) {
 	n := len(p)
-	if remain := (64 << 10) - d.Len(); remain > 0 {
-		d.Buffer.Write(p[:min(len(p), remain)])
-	}
+	remain := (64 << 10) - d.buf.Len()
+	d.truncated = d.truncated || n > remain
+	d.buf.Write(p[:min(n, remain)])
 	return n, nil
 }
 
 func (d *diagnostics) safe() []byte {
-	b := d.Bytes()
-	end := bytes.LastIndexByte(b, '\n')
-	if end < 0 {
-		return nil
+	b := d.buf.Bytes()
+	if d.truncated {
+		b = b[:bytes.LastIndexByte(b, '\n')+1]
 	}
-	text := string(b[:end+1])
-	text = strings.ReplaceAll(text, d.backupURI, util.MaskSensitiveDataInURI(d.backupURI))
-	var secrets []string
-	if uri, err := url.Parse(d.backupURI); err == nil {
-		if uri.User != nil {
-			if p, ok := uri.User.Password(); ok {
-				secrets = append(secrets, p)
-			}
+	secrets := []string{d.backupURI}
+	collect := func(raw string) {
+		u, err := url.Parse(raw)
+		if err != nil {
+			return
 		}
-		for key, values := range uri.Query() {
-			for _, s := range []string{"password", "secret", "key", "token", "access", "signature", "credential"} {
-				if strings.Contains(strings.ToLower(key), s) {
+		if u.User != nil {
+			pass, _ := u.User.Password()
+			secrets = append(secrets, pass, u.User.Username())
+		}
+		for key, values := range u.Query() {
+			for _, part := range []string{"password", "secret", "key", "token", "access", "sig", "credential", "endpoint"} {
+				if strings.Contains(strings.ToLower(key), part) {
 					secrets = append(secrets, values...)
 					break
+				}
+			}
+		}
+	}
+	collect(d.backupURI)
+	if u, err := url.Parse(d.backupURI); err == nil {
+		for key, values := range u.Query() {
+			if strings.Contains(strings.ToLower(key), "endpoint") {
+				for _, v := range values {
+					collect(v)
 				}
 			}
 		}
@@ -52,11 +62,16 @@ func (d *diagnostics) safe() []byte {
 	for _, key := range []string{"DFS_S3_KEY_ID", "DFS_S3_SECRET_KEY", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"} {
 		secrets = append(secrets, os.Getenv(key))
 	}
+	var patterns []string
 	for _, secret := range secrets {
 		if secret != "" {
-			text = strings.ReplaceAll(text, secret, "[REDACTED]")
-			text = strings.ReplaceAll(text, url.QueryEscape(secret), "[REDACTED]")
+			patterns = append(patterns, secret, url.QueryEscape(secret), url.PathEscape(secret))
 		}
 	}
-	return []byte(text)
+	sort.Slice(patterns, func(i, j int) bool { return len(patterns[i]) > len(patterns[j]) })
+	var pairs []string
+	for _, p := range patterns {
+		pairs = append(pairs, p, "[REDACTED]")
+	}
+	return []byte(strings.NewReplacer(pairs...).Replace(string(b)))
 }

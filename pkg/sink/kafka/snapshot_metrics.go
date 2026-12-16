@@ -96,11 +96,10 @@ type snapshotSaramaCollector struct {
 
 func (m *snapshotSaramaCollector) Run(ctx context.Context) {
 	defer cleanSnapshotProducerMetrics(m.factory.changefeedID, m.factory.option.snapshotWorker)
-	brokers := m.admin.GetAllBrokers(ctx)
 	ticker := time.NewTicker(refreshMetricsInterval)
 	defer ticker.Stop()
 	for {
-		for _, broker := range brokers {
+		for _, broker := range m.admin.GetAllBrokers(ctx) {
 			m.collect(strconv.Itoa(int(broker.ID)))
 		}
 		select {

@@ -381,16 +381,50 @@ func (b *EtcdBackend) ResumeChangefeed(
 }
 
 func (b *EtcdBackend) PauseChangefeed(ctx context.Context, id common.ChangeFeedID) error {
-	info, err := b.etcdClient.GetChangeFeedInfo(ctx, id.DisplayName)
-	if err != nil {
-		return errors.Trace(err)
+	infoKey := etcd.GetEtcdKeyChangeFeedInfo(b.etcdClient.GetClusterID(), id.DisplayName)
+	jobKey := etcd.GetEtcdKeyJob(b.etcdClient.GetClusterID(), id.DisplayName)
+	client := b.etcdClient.GetEtcdClient()
+	for range 20 {
+		ir, err := client.Get(ctx, infoKey)
+		if err != nil {
+			return errors.Trace(err)
+		}
+		if len(ir.Kvs) != 1 {
+			return cerror.ErrChangeFeedNotExists.GenWithStackByArgs(id.Name())
+		}
+		var info config.ChangeFeedInfo
+		if err = info.Unmarshal(ir.Kvs[0].Value); err != nil {
+			return err
+		}
+		if info.ChangefeedID != id {
+			return cerror.ErrChangeFeedNotExists.GenWithStackByArgs(id.Name())
+		}
+		status, revision, err := b.etcdClient.GetChangeFeedStatus(ctx, id)
+		if err != nil {
+			return errors.Trace(err)
+		}
+		info.State = config.StateStopped
+		status.Progress = config.ProgressStopping
+		iv, err := info.Marshal()
+		if err != nil {
+			return err
+		}
+		sv, err := status.Marshal()
+		if err != nil {
+			return err
+		}
+		resp, err := client.Txn(ctx, []clientv3.Cmp{
+			clientv3.Compare(clientv3.ModRevision(infoKey), "=", ir.Kvs[0].ModRevision),
+			clientv3.Compare(clientv3.ModRevision(jobKey), "=", revision),
+		}, []clientv3.Op{clientv3.OpPut(infoKey, iv), clientv3.OpPut(jobKey, sv)}, nil)
+		if err != nil {
+			return errors.Trace(err)
+		}
+		if resp.Succeeded {
+			return nil
+		}
 	}
-	info.State = config.StateStopped
-	status, _, err := b.etcdClient.GetChangeFeedStatus(ctx, id)
-	if err != nil {
-		return errors.Trace(err)
-	}
-	return b.UpdateChangefeed(ctx, info, status.CheckpointTs, config.ProgressStopping)
+	return cerror.ErrMetaOpFailed.GenWithStackByArgs("pause changefeed contention")
 }
 
 func (b *EtcdBackend) DeleteChangefeed(ctx context.Context,

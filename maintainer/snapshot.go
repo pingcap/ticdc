@@ -20,8 +20,10 @@ func (m *Maintainer) snapshotBeforeBootstrap() bool {
 		return false
 	}
 	m.snapshotRunning = true
+	cfg := m.info.ToChangefeedConfig()
+	keyspace := m.controller.keyspaceMeta.ID
 	go func() {
-		err := service.Bootstrap(m.ctx, m.info.ToChangefeedConfig(), m.controller.keyspaceMeta.ID)
+		err := service.Bootstrap(m.ctx, cfg, keyspace)
 		select {
 		case <-m.ctx.Done():
 		case m.eventCh.In() <- &Event{changefeedID: m.changefeedID, eventType: EventSnapshotDone, snapshotError: err}:

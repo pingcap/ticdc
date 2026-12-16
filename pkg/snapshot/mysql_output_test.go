@@ -14,6 +14,7 @@ import (
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/sink/mysql"
 	"github.com/pingcap/ticdc/pkg/snapshot/bootstrap"
+	"github.com/pingcap/ticdc/pkg/snapshot/protocol"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/stretchr/testify/require"
 )
@@ -33,21 +34,31 @@ func TestMySQLTargetConflictAndRecovery(t *testing.T) {
 	require.ErrorContains(t, target.checkEmpty(context.Background(), bundle), "table already exists")
 	// No CREATE happened before the conflict in the last selected table.
 	require.NoError(t, mock.ExpectationsWereMet())
-	mock.ExpectExec(regexp.QuoteMeta(bundle.SQL.Databases[0].Query)).WillReturnResult(sqlmock.NewResult(0, 0))
-	for i, table := range bundle.SQL.Tables {
-		// Simulate recovery after the first table was already created/written.
-		mock.ExpectQuery(regexp.QuoteMeta(exists)).WithArgs("test", table.Name).WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(i == 0))
-		if i != 0 {
-			mock.ExpectExec(regexp.QuoteMeta(table.Query)).WillReturnResult(sqlmock.NewResult(0, 0))
+	dbDDL := regexp.QuoteMeta(bundle.SQL.Databases[0].Query)
+	identity := regexp.QuoteMeta("SELECT TIDB_TABLE_ID FROM information_schema.tables WHERE table_schema = ? AND table_name = ?")
+	state := &protocol.State{TargetPreparationStarted: true}
+	save := func() error { return nil }
+	mock.ExpectExec(dbDDL).WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectExec(regexp.QuoteMeta(bundle.SQL.Tables[0].Query)).WillReturnError(fmt.Errorf("concurrent creator"))
+	require.ErrorContains(t, target.prepare(t.Context(), bundle, state, save), "DDL failed")
+	require.Zero(t, state.PreparedTables)
+	for _, resume := range []bool{false, true} {
+		mock.ExpectExec(dbDDL).WillReturnResult(sqlmock.NewResult(0, 0))
+		for i, table := range bundle.SQL.Tables {
+			if !resume {
+				mock.ExpectExec(regexp.QuoteMeta(table.Query)).WillReturnResult(sqlmock.NewResult(0, 0))
+			}
+			mock.ExpectQuery(identity).WithArgs("test", table.Name).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(i + 1))
+			mock.ExpectQuery(regexp.QuoteMeta("SHOW CREATE TABLE `test`.`" + table.Name + "`")).WillReturnRows(sqlmock.NewRows([]string{"Table", "Create Table"}).AddRow(table.Name, table.Query))
 		}
-		mock.ExpectQuery(regexp.QuoteMeta("SHOW CREATE TABLE `test`.`" + table.Name + "`")).WillReturnRows(sqlmock.NewRows([]string{"Table", "Create Table"}).AddRow(table.Name, table.Query))
+		require.NoError(t, target.prepare(t.Context(), bundle, state, save))
+		require.Equal(t, 2, state.PreparedTables)
 	}
-	require.NoError(t, target.prepare(context.Background(), bundle))
-	require.NoError(t, mock.ExpectationsWereMet())
-	mock.ExpectExec(regexp.QuoteMeta(bundle.SQL.Databases[0].Query)).WillReturnResult(sqlmock.NewResult(0, 0))
-	mock.ExpectQuery(regexp.QuoteMeta(exists)).WithArgs("test", "a").WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(true))
-	mock.ExpectQuery(regexp.QuoteMeta("SHOW CREATE TABLE `test`.`a`")).WillReturnRows(sqlmock.NewRows([]string{"Table", "Create Table"}).AddRow("a", "CREATE TABLE test.a (id int primary key)"))
-	require.ErrorContains(t, target.prepare(context.Background(), bundle), "definition differs")
+	mock.ExpectExec(dbDDL).WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectQuery(identity).WithArgs("test", "a").WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(1))
+	mock.ExpectQuery(regexp.QuoteMeta("SHOW CREATE TABLE `test`.`a`")).WillReturnRows(sqlmock.NewRows([]string{"Table", "Create Table"}).AddRow("a", bundle.SQL.Tables[0].Query))
+	mock.ExpectQuery(identity).WithArgs("test", "b").WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(3))
+	require.ErrorContains(t, target.prepare(t.Context(), bundle, state, save), "identity changed")
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
@@ -56,12 +67,13 @@ func TestMySQLOutputPipeline(t *testing.T) {
 	defer h.Close()
 	job := h.DDL2Job("CREATE TABLE test.sql_ack(id int primary key, v varchar(20))")
 	table := h.GetTableInfo(job)
-	for _, scenario := range []string{"merge", "multi statement success", "statement failure", "commit failure", "range boundary", "cancel executing"} {
+	for _, scenario := range []string{"merge", "no prepare", "multi statement success", "statement failure", "commit failure", "range boundary", "cancel executing"} {
 		t.Run(scenario, func(t *testing.T) {
 			db, mock, err := sqlmock.New()
 			require.NoError(t, err)
 			defer db.Close()
 			cfg := mysql.New()
+			cfg.CachePrepStmts = scenario != "no prepare"
 			cfg.IsTiDB, cfg.SafeMode, cfg.BatchDMLEnable = true, true, true
 			cfg.DMLMaxRetry, cfg.MaxAllowedPacket, cfg.MaxTxnRow = 1, 64<<20, 1024
 			if scenario == "commit failure" || scenario == "statement failure" || scenario == "multi statement success" {
@@ -97,6 +109,8 @@ func TestMySQLOutputPipeline(t *testing.T) {
 			require.Empty(t, acked, "enqueue is not a successful commit")
 			mock.ExpectExec("SET SESSION autocommit = 1").WillReturnResult(sqlmock.NewResult(0, 0))
 			switch scenario {
+			case "no prepare":
+				mock.ExpectExec("REPLACE INTO").WithArgs(sqlmock.AnyArg(), "hello", sqlmock.AnyArg(), "hello").WillReturnResult(sqlmock.NewResult(0, 2))
 			case "merge":
 				mock.ExpectPrepare("REPLACE INTO").ExpectExec().WithArgs(sqlmock.AnyArg(), "hello", sqlmock.AnyArg(), "hello").WillReturnResult(sqlmock.NewResult(0, 2))
 			case "commit failure", "statement failure", "multi statement success":

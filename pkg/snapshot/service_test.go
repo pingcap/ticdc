@@ -97,3 +97,41 @@ func TestSnapshotBackupSelection(t *testing.T) {
 	cfg.Snapshot.BackupDigest = protocol.Digest(nil)
 	require.NoError(t, Validate(cfg))
 }
+
+func TestSnapshotDestinationIdentity(t *testing.T) {
+	a := destinationIdentity("tidb://user:old@db:4000/?time-zone=UTC")
+	require.Equal(t, a, destinationIdentity("tidb://user:new@db:4000/?time-zone=UTC"))
+	require.NotEqual(t, a, destinationIdentity("tidb://user:old@other:4000/?time-zone=UTC"))
+	require.NotEqual(t, a, destinationIdentity("tidb://user:old@db:4000/?time-zone=SYSTEM"))
+}
+
+func TestSnapshotStopWaitsForCurrentExecutor(t *testing.T) {
+	id := common.NewChangeFeedIDWithName("stop", common.DefaultKeyspaceName)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	j := &execution{epoch: 2, cancel: cancel, done: make(chan struct{})}
+	s := &Service{jobs: map[common.ChangeFeedID]*execution{id: j}}
+	require.True(t, s.TryStop(id, 1, false))
+	require.NoError(t, ctx.Err())
+	require.False(t, s.TryStop(id, 2, false))
+	require.ErrorIs(t, ctx.Err(), context.Canceled)
+	close(j.done)
+	require.True(t, s.TryStop(id, 2, true))
+	require.Empty(t, s.jobs)
+	require.Error(t, s.handle(t.Context(), &messaging.TargetMessage{}))
+}
+
+func TestSnapshotRejectsUnsupportedSettings(t *testing.T) {
+	cfg := &config.ChangefeedConfig{Snapshot: &protocol.Config{BackupURI: "backup"}, SinkURI: "tidb://db?dry-run=true"}
+	require.ErrorContains(t, Validate(cfg), "dry-run")
+	cfg.SinkURI = "file:///tmp/snapshot"
+	cfg.Filter = &config.FilterConfig{IgnoreTxnStartTs: []uint64{42}}
+	require.ErrorContains(t, Validate(cfg), "ignore-txn-start-ts")
+	cfg.Filter = nil
+	cfg.SinkConfig = &config.SinkConfig{DispatchRules: []*config.DispatchRule{{TargetTable: "other"}}}
+	require.ErrorContains(t, Validate(cfg), "routing")
+	cfg.SinkURI = "kafka://broker/topic"
+	wire := "simple"
+	cfg.SinkConfig = &config.SinkConfig{Protocol: &wire}
+	require.ErrorContains(t, Validate(cfg), "protocol")
+}

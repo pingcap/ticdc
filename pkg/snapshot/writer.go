@@ -4,6 +4,7 @@ package snapshot
 import (
 	"bytes"
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -67,7 +68,7 @@ func (e *Writer) getSnapshotRuntime(spec protocol.Spec) (*snapshotRuntime, error
 		if err != nil {
 			return nil, protocol.Wrap(err)
 		}
-		if tables[s.TableID] != nil {
+		if tables[s.TableID] != nil || (!table.IsPartitionTable() && table.TableName.TableID != s.TableID) {
 			return nil, protocol.Invalid("invalid frozen table identity")
 		}
 		tables[s.TableID] = table
@@ -126,6 +127,10 @@ func (e *Writer) ApplySnapshot(ctx context.Context, _ common.ChangeFeedID, epoch
 		return 0, protocol.Wrap(e.ctx.Err())
 	case worker := <-e.idle:
 		defer func() { e.idle <- worker }()
+		// A failed peer cancels the apply context before joining other workers.
+		// Interrupt queued and executing sink writes as part of that cancellation.
+		stop := context.AfterFunc(ctx, e.cancel)
+		defer stop()
 		rows, err := worker.apply(ctx, e, epoch, spec, ref, ex)
 		if err != nil {
 			e.cancel()
@@ -249,6 +254,22 @@ func (w *applyWorker) apply(ctx context.Context, e *Writer, epoch uint64,
 			w.releaseCharge(e, buildingCharge)
 		}
 	}()
+	reserve := func(charge int64) error {
+		if charge > w.limit-buildingCharge {
+			return protocol.Invalid("mounted snapshot batch exceeds in-flight byte budget")
+		}
+		if !w.budget.TryAcquire(charge) {
+			started := time.Now()
+			if err := w.budget.Acquire(ctx, charge); err != nil {
+				return protocol.Wrap(err)
+			}
+			e.statistics.Observe("write_budget_wait", time.Since(started))
+		}
+		buildingCharge += charge
+		e.statistics.Add("inflight_bytes", float64(charge))
+		e.statistics.WorkerInflight(w.id, float64(charge))
+		return nil
+	}
 	submit := func() error {
 		if batch == nil || batch.Length == 0 {
 			return nil
@@ -302,22 +323,18 @@ func (w *applyWorker) apply(ctx context.Context, e *Writer, epoch uint64,
 					return err
 				}
 			}
-			if !w.budget.TryAcquire(charge) {
-				started := time.Now()
-				if err := w.budget.Acquire(ctx, charge); err != nil {
-					return protocol.Wrap(err)
-				}
-				e.statistics.Observe("write_budget_wait", time.Since(started))
+			if err := reserve(charge); err != nil {
+				return err
 			}
-			buildingCharge += charge
-			e.statistics.Add("inflight_bytes", float64(charge))
-			e.statistics.WorkerInflight(w.id, float64(charge))
+			var previousMemory int64
 			if batch == nil {
 				batch = commonEvent.NewDMLEvent(dispatcherID, ex.Range.TableID, 0, spec.SnapshotTS, table)
 				batch.TableInfoVersion = spec.SnapshotTS
 				batch.Rows = chunk.NewChunkWithCapacity(table.GetFieldSlice(), snapshotBatchRows)
 				batch.RowTypes = make([]common.RowType, 0, snapshotBatchRows)
 				batch.RowKeys = make([][]byte, 0, snapshotBatchRows)
+			} else {
+				previousMemory = batch.Rows.MemoryUsage()
 			}
 			raw := &common.RawKVEntry{Key: key, Value: value, CRTs: spec.SnapshotTS}
 			n, checksum, err := mounter.DecodeToChunk(raw, table, batch.Rows)
@@ -326,6 +343,12 @@ func (w *applyWorker) apply(ctx context.Context, e *Writer, epoch uint64,
 			}
 			if n != 1 {
 				return protocol.Invalid("snapshot KV did not mount to one row")
+			}
+			// Charge the column buffers, including unused capacity, until ACK.
+			if extra := batch.Rows.MemoryUsage() - previousMemory; extra > 0 {
+				if err := reserve(extra); err != nil {
+					return err
+				}
 			}
 			batch.Length++
 			batch.RowTypes = append(batch.RowTypes, common.RowTypeInsert)
@@ -412,8 +435,13 @@ type Writer struct {
 }
 
 func newWriter(
-	ctx context.Context, outputs []snapshotOutput, cfg *protocol.Config, epoch uint64, stats *metrics.SnapshotStatistics,
+	ctx context.Context, outputs []snapshotOutput, cfg *protocol.Config, epoch uint64,
+	stats *metrics.SnapshotStatistics, zones ...*time.Location,
 ) *Writer {
+	zone := time.UTC
+	if len(zones) > 0 {
+		zone = zones[0]
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	w := &Writer{
 		ctx: ctx, cancel: cancel, outputs: outputs, config: cfg, epoch: epoch,
@@ -425,7 +453,7 @@ func newWriter(
 		w.idle <- &applyWorker{
 			id: i, output: outputs[i%len(outputs)], limit: cfg.InflightLimit(),
 			budget:  semaphore.NewWeighted(cfg.InflightLimit()),
-			mounter: commonEvent.NewMounter(time.UTC, &integrity.Config{}),
+			mounter: commonEvent.NewMounter(zone, &integrity.Config{}),
 		}
 	}
 	group, runCtx := errgroup.WithContext(ctx)
@@ -435,6 +463,9 @@ func newWriter(
 			// An intentional shutdown cancels the callback loop after range ACKs.
 			select {
 			case <-runCtx.Done():
+				if err != nil && !errors.Is(err, runCtx.Err()) {
+					return err
+				}
 				return nil
 			default:
 			}

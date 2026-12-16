@@ -149,6 +149,7 @@ func TestSnapshotBatchAcksBudgetAndFence(t *testing.T) {
 	for _, kv := range raw {
 		worker.limit = max(worker.limit, int64(len(kv.Key)+len(kv.Value))+snapshotRowOverhead)
 	}
+	worker.limit += ev.Rows.MemoryUsage()
 	worker.budget = semaphore.NewWeighted(worker.limit)
 	done = run(context.Background())
 	for range 3 {

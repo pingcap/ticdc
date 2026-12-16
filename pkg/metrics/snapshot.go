@@ -129,8 +129,8 @@ func (s *SnapshotStatistics) Start(stage string) {
 	if s == nil {
 		return
 	}
-	snapshotStarted.WithLabelValues(s.keyspace, s.changefeed, stage).SetToCurrentTime()
 	snapshotFinished.WithLabelValues(s.keyspace, s.changefeed, stage).Set(0)
+	snapshotStarted.WithLabelValues(s.keyspace, s.changefeed, stage).SetToCurrentTime()
 	snapshotBytes.WithLabelValues(s.keyspace, s.changefeed, stage).Add(0)
 	snapshotRows.WithLabelValues(s.keyspace, s.changefeed, stage).Add(0)
 }
@@ -192,5 +192,26 @@ func (s *SnapshotStatistics) Process(cpu float64, accountingPeakRSS int64) {
 func (s *SnapshotStatistics) Retry(operation string) {
 	if s != nil {
 		snapshotRetries.WithLabelValues(s.keyspace, s.changefeed, operation).Inc()
+	}
+}
+
+// RemoveSnapshotMetrics runs after the last writer has stopped on this capture.
+func RemoveSnapshotMetrics(keyspace, changefeed string) {
+	labels := prometheus.Labels{GetKeyspaceLabel(): keyspace, "changefeed": changefeed}
+	for _, v := range []*prometheus.MetricVec{
+		snapshotBytes.MetricVec,
+		snapshotRows.MetricVec,
+		snapshotStarted.MetricVec,
+		snapshotFinished.MetricVec,
+		snapshotWorkers.MetricVec,
+		snapshotDuration.MetricVec,
+		snapshotErrors.MetricVec,
+		snapshotRetries.MetricVec,
+		snapshotCPU.MetricVec,
+		snapshotValues.MetricVec,
+		snapshotWorkerInflight.MetricVec,
+		snapshotWorkerBytes.MetricVec,
+	} {
+		v.DeletePartialMatch(labels)
 	}
 }

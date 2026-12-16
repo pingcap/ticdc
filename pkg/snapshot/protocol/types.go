@@ -8,8 +8,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"sort"
+	"strings"
 
 	"github.com/pingcap/ticdc/pkg/errors"
 )
@@ -112,6 +114,10 @@ type State struct {
 	// Persisted before the first target DDL. Relocation must preserve this intent:
 	// an existing table is a conflict only for a fresh snapshot, not its retry.
 	TargetPreparationStarted bool `json:"target_preparation_started,omitempty"`
+	// A rolling digest of downstream TiDB table IDs proves ownership of the
+	// prepared prefix without storing one record per table in etcd.
+	PreparedTables    int    `json:"prepared_tables,omitempty"`
+	TargetTableDigest string `json:"target_table_digest,omitempty"`
 }
 
 // Config controls the independent snapshot pipeline. Quotas are in bytes.
@@ -172,8 +178,8 @@ func (c *Config) ValidateRuntime() error {
 	if c.ReadLimit() < 1<<20 || c.ReadLimit()%(1<<20) != 0 {
 		return Invalid("read-memory-quota-per-process must be a positive whole MiB")
 	}
-	if c.DiskLimit() < 128<<20 || c.DiskLimit() <= int64(c.ExportConcurrency())*(64<<20)+(4<<20) {
-		return Invalid("disk-quota must be at least 128 MiB and allow one 64 MiB chunk per export worker plus metadata")
+	if c.DiskLimit() < 128<<20 {
+		return Invalid("disk-quota must be at least 128 MiB")
 	}
 	if c.ExportConcurrency() < 1 || c.ExportConcurrency() > 32 {
 		return Invalid("export-workers must be between 1 and 32")
@@ -203,9 +209,28 @@ func Ref(path string) (ObjectRef, error) {
 // share one immutable object. Keep its allocation bounded independently of chunks.
 const maxMetadataBytes = 128 << 20
 
-func Read(ref ObjectRef, dst any) error {
-	if ref.Size < 0 || ref.Size > maxMetadataBytes {
+func ValidateMetadataSize(size int64) error {
+	if size < 0 || size > maxMetadataBytes {
 		return Invalid("metadata size exceeds 128 MiB")
+	}
+	return nil
+}
+
+func ValidDigest(s string) bool {
+	if len(s) != sha256.Size*2 {
+		return false
+	}
+	for _, b := range []byte(s) {
+		if (b < '0' || b > '9') && (b < 'a' || b > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+func Read(ref ObjectRef, dst any) error {
+	if err := ValidateMetadataSize(ref.Size); err != nil {
+		return err
 	}
 	f, e := os.Open(ref.URI)
 	if e != nil {
@@ -252,7 +277,9 @@ func ValidatePlan(spec Spec, p Plan) error {
 		next := s.Start
 		for idx < len(ranges) && ranges[idx].TableID == s.TableID && bytes.Compare(ranges[idx].Start, s.End) < 0 {
 			r := ranges[idx]
-			if r.RangeID == "" ||
+			// IDs become immutable winner filenames. Reject path aliases.
+			if r.RangeID == "" || len(r.RangeID) > 128 || strings.ContainsAny(r.RangeID, "/\\\x00") ||
+				strings.Contains(r.RangeID, "..") || r.RangeID == "." ||
 				ids[r.RangeID] ||
 				!bytes.Equal(r.Start, next) ||
 				bytes.Compare(r.Start, r.End) >= 0 ||
@@ -289,7 +316,7 @@ func ValidateExport(spec Spec, plan ObjectRef, r Span, e Export) error {
 		if c.Size <= 0 ||
 			c.Size > 64<<20 ||
 			c.KVCount == 0 ||
-			len(c.Digest) != 64 ||
+			!ValidDigest(c.Digest) || c.KVCount > math.MaxUint64-count ||
 			bytes.Compare(c.First, r.Start) < 0 ||
 			bytes.Compare(c.First, c.Last) > 0 ||
 			bytes.Compare(c.Last, r.End) >= 0 ||

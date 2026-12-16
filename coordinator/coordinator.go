@@ -266,7 +266,14 @@ func (c *coordinator) handleStateChange(
 			zap.String("state", string(event.state)))
 		return nil
 	}
-	if isUnchangedRuntimeState(currentInfo, event.state, event.err) {
+	// An identical startup failure from the next snapshot maintainer still
+	// needs a stop/requeue. Ignore duplicate notifications from the old epoch.
+	retrySnapshot := currentInfo.Config != nil && currentInfo.Config.Snapshot != nil &&
+		event.state == config.StateWarning && event.err != nil
+	if retrySnapshot && event.epoch != currentInfo.Epoch {
+		return nil
+	}
+	if !retrySnapshot && isUnchangedRuntimeState(currentInfo, event.state, event.err) {
 		log.Debug("skip persisting unchanged changefeed runtime state",
 			zap.String("changefeed", event.changefeedID.String()),
 			zap.String("state", string(event.state)))
@@ -559,4 +566,11 @@ func (c *coordinator) updateGCSafepoint(ctx context.Context) error {
 	}
 	c.checkStaleCheckpoints(ctx)
 	return nil
+}
+
+// GetRuntimeChangefeed serves progress-only requests from coordinator memory.
+func (c *coordinator) GetRuntimeChangefeed(
+	ctx context.Context, id common.ChangeFeedDisplayName,
+) (*config.ChangeFeedInfo, *config.ChangeFeedStatus, error) {
+	return c.controller.GetChangefeed(ctx, id)
 }

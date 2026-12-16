@@ -13,6 +13,7 @@ import (
 func TestRemoveAppliedChunksOnlyInsideJobAttempts(t *testing.T) {
 	root := t.TempDir()
 	attempt := filepath.Join(root, "br", "job", "attempts", "a1")
+	require.NoError(t, removeExportChunks(root, "job", protocol.Export{JobID: "job", Chunks: []protocol.Chunk{{URI: filepath.Join(attempt, "chunk-000000.skv")}}}))
 	require.NoError(t, os.MkdirAll(attempt, 0o700))
 	chunk := filepath.Join(attempt, "chunk-000000.skv")
 	require.NoError(t, os.WriteFile(chunk, []byte("data"), 0o600))

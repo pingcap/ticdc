@@ -11,6 +11,16 @@ Snapshot rows use the ordinary insert envelope. Delivery is at least once:
 recovery can repeat rows. Completion requires every range's sink flush callbacks,
 followed by closing the snapshot sink and persisting `SNAPSHOT_COMMITTED`.
 
+The SQL target must be TiDB with writable, initially absent target tables.
+Keep these names exclusive to this changefeed. On resume, CDC checks the
+downstream table IDs against its saved creation receipts. If DDL succeeded
+but the executor lost its receipt before saving it, the next CREATE stops
+on the existing table. Inspect that table before restarting with a clean target.
+
+Kafka Simple Protocol requires schema announcements and is unsupported for
+snapshot bootstrap. Target-name routing, transaction start timestamp filters
+and SQL dry runs are also unsupported.
+
 ## Existing backup and configuration
 
 Cloud must create the backup beforehand. Its timestamp must match the
@@ -75,11 +85,25 @@ report an error through normal changefeed backoff and list/query output.
 ```sh
 go test -race -tags=intest ./pkg/snapshot/...
 NEXT_GEN=1 make cdc
+# Set RUN to the fresh fixture directory used with --root.
+mkdir -p "${RUN:?set RUN to a fresh fixture directory}/bin"
+cp bin/cdc "$RUN/bin/cdc"
+go build -o "$RUN/bin/snapshot-verify" ./tests/integration_tests/native_snapshot/verify
 ```
 
 `demo.py` is the small SQL/Kafka fixture driver. Its `prepare` action creates a
 backup as test setup, then performs incremental DML and DDL. `start` launches
 only CDC; `create`, `wait`, and `verify` check snapshot plus incremental output.
+Pass the same `--database` to `demo.py` and `live.py`. Only `snapshot_demo`
+can be dropped with `--reset-fixture`. Ensure the backup timestamp remains
+above the GC safe point until changefeed creation. The fixture leaves cluster
+GC settings unchanged.
+
+Upgrade all captures before enabling snapshots. Older captures cannot answer
+snapshot control messages. A registered executor retains ownership even if
+its message channel is unreachable. Relocation starts only after it leaves
+the node manager's live set.
+
 Use `--export-workers` for CSE concurrency. `verify/main.go` identifies snapshot
 rows by their commit timestamp matching the supplied immutable spec, and checks
 row values, ordering and duplicate row keys without requiring extra Kafka fields.

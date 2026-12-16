@@ -11,6 +11,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/etcd"
 	"github.com/pingcap/ticdc/pkg/snapshot/protocol"
 	"github.com/stretchr/testify/require"
+	pb "go.etcd.io/etcd/api/v3/etcdserverpb"
 	"go.etcd.io/etcd/api/v3/mvccpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
 )
@@ -53,16 +54,23 @@ func TestPausedSnapshotRemainsReadableButCannotWrite(t *testing.T) {
 	id := common.NewChangeFeedIDWithName("paused", common.DefaultKeyspaceName)
 	info := &config.ChangeFeedInfo{ChangefeedID: id, Epoch: 2, State: config.StateStopped}
 	next := &protocol.State{SnapshotID: "snapshot", SnapshotTS: 42, Phase: "APPLYING"}
-	client.EXPECT().GetChangeFeedInfo(gomock.Any(), id.DisplayName).Return(info, nil)
-	client.EXPECT().GetChangeFeedStatus(gomock.Any(), id).Return(&config.ChangeFeedStatus{Snapshot: next}, int64(1), nil)
-	repo := &Repository{Client: client}
-	got, err := repo.LoadSnapshot(context.Background(), id, 2)
-	require.NoError(t, err)
-	require.Equal(t, next, got)
 	client.EXPECT().GetClusterID().Return("test").AnyTimes()
 	client.EXPECT().GetEtcdClient().Return(raw).AnyTimes()
 	data, err := info.Marshal()
 	require.NoError(t, err)
+	status, err := (&config.ChangeFeedStatus{Snapshot: next}).Marshal()
+	require.NoError(t, err)
+	response := func(v string) *pb.ResponseOp {
+		return &pb.ResponseOp{Response: &pb.ResponseOp_ResponseRange{ResponseRange: &pb.RangeResponse{Kvs: []*mvccpb.KeyValue{{Value: []byte(v)}}}}}
+	}
+	raw.EXPECT().Txn(gomock.Any(), gomock.Nil(), gomock.Len(2), gomock.Nil()).Return(&clientv3.TxnResponse{Responses: []*pb.ResponseOp{response(data), response(status)}}, nil).Times(2)
+	repo := &Repository{Client: client}
+	got, err := repo.LoadSnapshot(context.Background(), id, 2)
+	require.NoError(t, err)
+	require.Equal(t, next, got)
+	repo.RequireRunning = true
+	_, err = repo.LoadSnapshot(context.Background(), id, 2)
+	require.ErrorContains(t, err, "stale snapshot owner")
 	raw.EXPECT().Get(gomock.Any(), gomock.Any()).Return(&clientv3.GetResponse{Kvs: []*mvccpb.KeyValue{{Value: []byte(data), ModRevision: 7}}}, nil)
 	require.ErrorContains(t, repo.SaveSnapshot(context.Background(), id, 2, next), "no longer active")
 }

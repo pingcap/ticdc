@@ -3,6 +3,7 @@ package exporter
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"sync"
@@ -238,19 +239,7 @@ func TestMaterializeRangesFailureCancelsAndJoins(t *testing.T) {
 
 func TestPrepareRejectsInvalidOutput(t *testing.T) {
 	root := t.TempDir()
-	binary := filepath.Join(root, "cse")
-	script := `#!/usr/bin/env python3
-import hashlib,json,pathlib,sys
-p = pathlib.Path(sys.argv[sys.argv.index('--task-spec')+1])
-case = json.loads(p.read_text())['keyspace_name']
-result = dict(snapshot_ts=42,keyspace_id=7,source_digest='a'*64,backup_digest=hashlib.sha256(b'packed').hexdigest())
-if case == 'keyspace': result['keyspace_id'] = 8
-if case == 'source': result['source_digest'] = 'not-a-digest'
-if case == 'timestamp': result['snapshot_ts'] = 43
-(p.parent/'manifest.pb').write_bytes(b'corrupt' if case == 'manifest' else b'packed')
-(p.parent/'prepared.json').write_text(json.dumps(result))
-`
-	require.NoError(t, os.WriteFile(binary, []byte(script), 0o700))
+	binary := fakeCSE(t, root)
 	r := New(root, binary)
 	r.DiskQuota = 64 << 20
 	for _, tc := range []struct{ name, failure string }{
@@ -270,14 +259,7 @@ if case == 'timestamp': result['snapshot_ts'] = 43
 
 func TestCancelNativePreparation(t *testing.T) {
 	root := t.TempDir()
-	binary := filepath.Join(root, "cse")
-	script := `#!/usr/bin/env python3
-import pathlib,sys,time
-task = pathlib.Path(sys.argv[sys.argv.index('--task-spec')+1])
-(task.parent/'manifest.pb').write_bytes(b'partial')
-time.sleep(60)
-`
-	require.NoError(t, os.WriteFile(binary, []byte(script), 0o700))
+	binary := fakeCSE(t, root)
 	r := New(root, binary)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -300,4 +282,53 @@ time.sleep(60)
 	files, err := filepath.Glob(partial)
 	require.NoError(t, err)
 	require.Empty(t, files)
+}
+
+func fakeCSE(t *testing.T, root string) string {
+	binary := filepath.Join(root, "cse")
+	exe, err := os.Executable()
+	require.NoError(t, err)
+	require.NoError(t, os.Symlink(exe, binary))
+	return binary
+}
+
+func TestMain(m *testing.M) {
+	if len(os.Args) < 5 || os.Args[1] != "snapshot" {
+		os.Exit(m.Run())
+	}
+	path := os.Args[4]
+	dir := filepath.Dir(path)
+	data, err := os.ReadFile(path)
+	var task struct {
+		Spec     protocol.Spec `json:"spec"`
+		Keyspace string        `json:"keyspace_name"`
+	}
+	if err != nil || json.Unmarshal(data, &task) != nil {
+		os.Exit(1)
+	}
+	write := func(name string, data []byte) {
+		if os.WriteFile(filepath.Join(dir, name), data, 0o600) != nil {
+			os.Exit(1)
+		}
+	}
+
+	manifest := []byte("packed")
+	result := map[string]any{"snapshot_ts": 42, "keyspace_id": 7, "source_digest": protocol.Digest(nil), "backup_digest": protocol.Digest(manifest)}
+	switch task.Keyspace {
+	case "keyspace":
+		result["keyspace_id"] = 8
+	case "source":
+		result["source_digest"] = "bad"
+	case "timestamp":
+		result["snapshot_ts"] = 43
+	case "manifest":
+		manifest = []byte("corrupt")
+	case "tenant":
+		write("manifest.pb", []byte("partial"))
+		time.Sleep(time.Minute)
+		os.Exit(1)
+	}
+	write("manifest.pb", manifest)
+	b, _ := json.Marshal(result)
+	write("prepared.json", b)
 }

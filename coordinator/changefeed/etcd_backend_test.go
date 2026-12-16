@@ -411,13 +411,22 @@ func TestPauseChangefeed(t *testing.T) {
 	info := &config.ChangeFeedInfo{ChangefeedID: changefeedID, State: config.StateNormal}
 	status := &config.ChangeFeedStatus{Progress: config.ProgressStopping}
 
-	cdcClient.EXPECT().GetChangeFeedInfo(gomock.Any(), changefeedID.DisplayName).Return(info, nil).Times(2)
-	cdcClient.EXPECT().GetChangeFeedStatus(gomock.Any(), changefeedID).Return(nil, int64(0), context.DeadlineExceeded).Times(1)
+	data, err := info.Marshal()
+	require.NoError(t, err)
+	etcdClient.EXPECT().Get(gomock.Any(), gomock.Any()).Return(&clientv3.GetResponse{Kvs: []*mvccpb.KeyValue{{Value: []byte(data), ModRevision: 7}}}, nil).Times(3)
+	cdcClient.EXPECT().GetChangeFeedStatus(gomock.Any(), changefeedID).Return(nil, int64(0), context.DeadlineExceeded)
 	require.ErrorIs(t, backend.PauseChangefeed(context.Background(), changefeedID), context.DeadlineExceeded)
-	cdcClient.EXPECT().GetChangeFeedStatus(gomock.Any(), changefeedID).Return(status, int64(0), nil).Times(2)
-	etcdClient.EXPECT().Txn(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(&clientv3.TxnResponse{Succeeded: true}, nil).Times(1)
-
-	err := backend.PauseChangefeed(context.Background(), changefeedID)
+	cdcClient.EXPECT().GetChangeFeedStatus(gomock.Any(), changefeedID).Return(status, int64(8), nil)
+	etcdClient.EXPECT().Txn(gomock.Any(), gomock.Len(2), gomock.Any(), gomock.Any()).Return(&clientv3.TxnResponse{}, nil)
+	cdcClient.EXPECT().GetChangeFeedStatus(gomock.Any(), changefeedID).Return(&config.ChangeFeedStatus{CheckpointTs: 42}, int64(9), nil)
+	etcdClient.EXPECT().Txn(gomock.Any(), gomock.Len(2), gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, _ []clientv3.Cmp, ops []clientv3.Op, _ []clientv3.Op) (*clientv3.TxnResponse, error) {
+		var got config.ChangeFeedStatus
+		require.NoError(t, got.Unmarshal(ops[1].ValueBytes()))
+		require.EqualValues(t, 42, got.CheckpointTs)
+		require.Equal(t, config.ProgressStopping, got.Progress)
+		return &clientv3.TxnResponse{Succeeded: true}, nil
+	})
+	err = backend.PauseChangefeed(context.Background(), changefeedID)
 	require.Nil(t, err)
 }
 

@@ -1528,6 +1528,9 @@ func (c *ReplicaConfig) omitSensitiveData() {
 	if c == nil {
 		return
 	}
+	if c.Snapshot != nil && util.ContainsSensitiveDataInURI(c.Snapshot.BackupURI) {
+		c.Snapshot.BackupURI = ""
+	}
 	omitURI := func(field **string) {
 		if *field != nil && util.ContainsSensitiveDataInURI(**field) {
 			*field = nil

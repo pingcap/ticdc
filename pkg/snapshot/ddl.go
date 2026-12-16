@@ -68,6 +68,7 @@ func renderDDL(db *model.DBInfo, table *model.TableInfo) (query string, err erro
 	}
 	if create, ok := stmt.(*ast.CreateTableStmt); ok {
 		create.Table.Schema = db.Name
+		create.IfNotExists = false
 	}
 	query, err = commonEvent.Restore(stmt)
 	if err != nil {

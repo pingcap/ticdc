@@ -12,6 +12,14 @@ import (
 )
 
 func directoryUsage(root string) (int64, error) {
+	return usage(root, false)
+}
+
+func chunkUsage(root string) (int64, error) {
+	return usage(root, true)
+}
+
+func usage(root string, chunksOnly bool) (int64, error) {
 	var bytes int64
 	err := filepath.WalkDir(root, func(_ string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -20,7 +28,7 @@ func directoryUsage(root string) (int64, error) {
 			}
 			return err
 		}
-		if d.IsDir() {
+		if d.IsDir() || chunksOnly && filepath.Ext(d.Name()) != ".skv" {
 			return nil
 		}
 		info, err := d.Info()

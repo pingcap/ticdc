@@ -232,8 +232,6 @@ func (o *options) complete(command *cobra.Command) error {
 			cfg.DataDir = o.serverConfig.DataDir
 		case "snapshot-cse-binary":
 			cfg.SnapshotCSEBinary = o.serverConfig.SnapshotCSEBinary
-		case "snapshot-artifact-dir":
-		case "snapshot-export-workers":
 		case "snapshot-min-free-bytes":
 			cfg.SnapshotMinFreeBytes = o.serverConfig.SnapshotMinFreeBytes
 		case "ca":

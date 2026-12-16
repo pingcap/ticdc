@@ -33,9 +33,10 @@ type column struct {
 	Value any `json:"v"`
 }
 type value struct {
-	Upsert map[string]column `json:"u"`
-	Delete map[string]column `json:"d"`
-	Query  string            `json:"q"`
+	Previous map[string]column `json:"p"`
+	Upsert   map[string]column `json:"u"`
+	Delete   map[string]column `json:"d"`
+	Query    string            `json:"q"`
 }
 
 func frame(b []byte) ([]byte, []byte) {
@@ -169,6 +170,9 @@ func main() {
 					}
 					continue
 				}
+				if k.Type != 1 {
+					log.Fatal("unexpected open protocol message type")
+				}
 				if k.Table != "accounts" {
 					log.Fatalf("unexpected row table %s", k.Table)
 				}
@@ -178,6 +182,9 @@ func main() {
 				}
 				id := number(cols["id"].Value)
 				if k.TS == spec.SnapshotTS {
+					if v.Upsert == nil || v.Delete != nil || v.Previous != nil {
+						log.Fatal("snapshot row must be an insert")
+					}
 					if incremental > 0 || ddls > 0 {
 						log.Fatal("snapshot output after incremental activation")
 					}

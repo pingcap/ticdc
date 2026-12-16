@@ -45,16 +45,19 @@ func TestKafkaWorkersEncodeAndAcknowledgeIndependently(t *testing.T) {
 				helper.DML2Event("test", "snapshot_output", "insert into test.snapshot_output values(1,'first')"),
 				helper.DML2Event("test", "snapshot_output", "insert into test.snapshot_output values(2,'second')"),
 			}
-			ack := make(chan struct{}, 2)
+			ack := make(chan int, 2)
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
 			for i, worker := range []*applyWorker{first, second} {
-				events[i].AddPostFlushFunc(func() { ack <- struct{}{} })
+				events[i].AddPostFlushFunc(func() { ack <- i })
 				require.NoError(t, worker.output.Write(ctx, events[i]))
 			}
+			seen := map[int]bool{}
 			for range events {
 				select {
-				case <-ack:
+				case i := <-ack:
+					require.False(t, seen[i])
+					seen[i] = true
 				case <-ctx.Done():
 					t.Fatal("worker's encoded batch was not acknowledged")
 				}

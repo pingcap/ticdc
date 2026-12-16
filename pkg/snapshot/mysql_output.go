@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"net/url"
+	"strconv"
 	"sync"
 	"time"
 
@@ -234,7 +235,11 @@ func (t *mysqlTarget) exec(ctx context.Context, query string) error {
 	return nil
 }
 
-func (t *mysqlTarget) prepare(ctx context.Context, bundle bootstrap.SchemaBundle) error {
+func tableDigest(previous string, id int64) string {
+	return protocol.Digest([]byte(previous + "/" + strconv.FormatInt(id, 10)))
+}
+
+func (t *mysqlTarget) prepare(ctx context.Context, bundle bootstrap.SchemaBundle, state *protocol.State, save func() error) error {
 	if bundle.SQL == nil {
 		return protocol.Invalid("missing frozen SQL schema")
 	}
@@ -243,15 +248,35 @@ func (t *mysqlTarget) prepare(ctx context.Context, bundle bootstrap.SchemaBundle
 			return err
 		}
 	}
-	for _, table := range bundle.SQL.Tables {
-		exists, err := t.exists(ctx, table)
-		if err != nil {
-			return err
-		}
-		if !exists {
-			if err = t.exec(ctx, table.Query); err != nil {
+	if state.PreparedTables > len(bundle.SQL.Tables) {
+		return protocol.Invalid("invalid snapshot target receipt")
+	}
+	var digest string
+	for i, table := range bundle.SQL.Tables {
+		// CREATE without IF NOT EXISTS is the arbiter when two snapshots race
+		// after preflight. Never adopt an existing table based on DDL alone.
+		fresh := i >= state.PreparedTables
+		if fresh {
+			if err := t.exec(ctx, table.Query); err != nil {
 				return err
 			}
+		}
+		var id int64
+		err := t.db.QueryRowContext(ctx,
+			"SELECT TIDB_TABLE_ID FROM information_schema.tables WHERE table_schema = ? AND table_name = ?",
+			table.Schema, table.Name).Scan(&id)
+		if err != nil || id <= 0 {
+			return protocol.Invalid("cannot verify snapshot target table identity (%T)", err)
+		}
+		digest = tableDigest(digest, id)
+		if fresh {
+			state.PreparedTables = i + 1
+			state.TargetTableDigest = digest
+			if err = save(); err != nil {
+				return err
+			}
+		} else if i+1 == state.PreparedTables && digest != state.TargetTableDigest {
+			return protocol.Invalid("snapshot target table identity changed")
 		}
 		var name, query string
 		err = t.db.QueryRowContext(ctx, "SHOW CREATE TABLE "+common.QuoteSchema(table.Schema, table.Name)).Scan(&name, &query)

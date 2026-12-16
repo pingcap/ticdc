@@ -369,6 +369,9 @@ func (m *Maintainer) HandleEvent(event *Event) bool {
 		m.onPeriodTask()
 	case EventSnapshotDone:
 		m.snapshotRunning = false
+		if m.removing.Load() {
+			return false
+		}
 		if event.snapshotError != nil {
 			m.handleError(event.snapshotError)
 		} else {
@@ -606,11 +609,14 @@ func (m *Maintainer) onMessage(msg *messaging.TargetMessage) {
 
 func (m *Maintainer) onRemoveMaintainer(cascade, changefeedRemoved bool) {
 	if m.info != nil && m.info.Config != nil && m.info.Config.Snapshot != nil && !m.snapshotDone && !m.initialized.Load() {
-		// Snapshot has not created dispatcher managers. A handoff can stop this
-		// maintainer immediately; the CDC-owned executor is adopted by its successor.
+		// A handoff leaves the executor available to its successor. Cascade
+		// removal must also join remote writers and any predecessor's managers.
 		m.removing.Store(true)
 		m.cascadeRemoving.Store(cascade)
 		m.changefeedRemoved.Store(changefeedRemoved)
+		if cascade && !m.trySendMaintainerCloseRequestToAllNode() {
+			return
+		}
 		m.markRemoved()
 		m.scheduleState.Store(int32(heartbeatpb.ComponentState_Stopped))
 		m.markStatusChanged()
@@ -1292,6 +1298,10 @@ func (m *Maintainer) handleResendMessage() {
 		// After RemoveMaintainer starts, the old maintainer must stop resending bootstrap/barrier
 		// traffic. Otherwise stale control-plane messages can race with the new maintainer.
 		if m.cascadeRemoving.Load() {
+			if m.info != nil && m.info.Config != nil && m.info.Config.Snapshot != nil && !m.snapshotDone && !m.initialized.Load() {
+				m.onRemoveMaintainer(true, m.changefeedRemoved.Load())
+				return
+			}
 			m.trySendMaintainerCloseRequestToAllNode()
 		}
 		return

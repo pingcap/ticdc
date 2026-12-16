@@ -72,8 +72,8 @@ func (s *Runner) Prepare(ctx context.Context, spec *protocol.Spec, keyspace stri
 		if err != nil {
 			return err
 		}
-		if used+int64(max(1, s.Workers))*(64<<20) >= s.DiskQuota {
-			return protocol.Invalid("snapshot disk-quota cannot fit packed backup and export workers")
+		if used+(64<<20) >= s.DiskQuota {
+			return protocol.Invalid("snapshot disk-quota cannot fit packed backup and one chunk")
 		}
 	}
 	spec.PreparedDir = dir

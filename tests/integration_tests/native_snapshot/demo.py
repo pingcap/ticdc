@@ -34,6 +34,7 @@ def main():
     args = parser.parse_args()
     if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", args.database):
         raise SystemExit("database must be a simple SQL identifier")
+    database = f"`{args.database}`"
     root = args.root.resolve()
     root.mkdir(parents=True, exist_ok=True)
     (root / "logs").mkdir(exist_ok=True)
@@ -72,12 +73,14 @@ def main():
         if len(args.keyspace) > 20:
             raise SystemExit("TiCDC keyspace names must be at most 20 characters")
         if args.reset_fixture:
-            sql("DROP DATABASE IF EXISTS " + args.database)
-        sql('CREATE DATABASE '+args.database+'; CREATE TABLE '+args.database+'.accounts(id BIGINT PRIMARY KEY,balance BIGINT NOT NULL,note'
-            ' VARCHAR(100)); CREATE TABLE '+args.database+'.empty_table(id INT PRIMARY KEY); SET GLOBAL tidb_gc_life_time="24h";')
+            if args.database != "snapshot_demo":
+                raise SystemExit("--reset-fixture is limited to snapshot_demo")
+            sql("DROP DATABASE IF EXISTS " + database)
+        sql('CREATE DATABASE '+database+'; CREATE TABLE '+database+'.accounts(id BIGINT PRIMARY KEY,balance BIGINT NOT NULL,note'
+            ' VARCHAR(100)); CREATE TABLE '+database+'.empty_table(id INT PRIMARY KEY);')
         for start in range(1, 3001, 500):
             values = ",".join("(%d,%d,'snapshot-%d')" % (i, i*10, i) for i in range(start, start+500))
-            sql("INSERT INTO "+args.database+".accounts VALUES " + values)
+            sql("INSERT INTO "+database+".accounts VALUES " + values)
         backup = http(args.worker+"/api/v1/x/cluster/lightweight_backup", {})
         write("backup.json", backup)
         info = subprocess.check_output([args.cse_binary,
@@ -99,8 +102,7 @@ def main():
         manifest = {"snapshot_ts": ts,
              "keyspace_id": keyspace["id"],
              "backup_uri": "s3://"+path+"?endpoint="+config("s3-endpoint")+"&region=local"}
-        write("manifest.json", manifest)
-        sql("USE "+args.database+"; UPDATE accounts SET balance=99999,note='updated-after-B' W"
+        sql("USE "+database+"; UPDATE accounts SET balance=99999,note='updated-after-B' W"
             'HERE id=1; DELETE FROM accounts WHERE id=2; INSERT INTO acco'
             "unts VALUES(3001,30010,'inserted-after-B'); ALTER TABLE acco"
             'unts ADD COLUMN revision INT DEFAULT 0; INSERT INTO accounts'
@@ -114,6 +116,7 @@ def main():
         for k, v in snapshot_config.items():
             config_text += k+"="+json.dumps(v)+"\n"
         (root / "changefeed.toml").write_text(config_text)
+        write("manifest.json", manifest)
         print(json.dumps({"snapshot_ts": ts, "keyspace_id": keyspace["id"], "target_ts": target}))
     elif args.action == "start":
         (root / "cdc.toml").write_text("newarch = true\nenable-legacy-safepoint = true\n")
@@ -142,8 +145,10 @@ def main():
             pidfile.write_text(str(proc.pid))
             print(name, proc.pid)
         for _ in range(300):
+            if proc.poll() is not None:
+                raise SystemExit("capture exited before becoming ready; inspect logs/cdc.log")
             try:
-                if http(args.server+"/api/v2/status").get("is_owner"):
+                if http(args.server+"/api/v2/status").get("is_owner") and proc.poll() is None:
                     print("capture API and coordinator ready")
                     break
             except (OSError, ValueError):
@@ -188,6 +193,8 @@ def main():
         target = json.loads((root/"target.json").read_text())["checkpoint_ts"]
         state = {}
         for _ in range(300):
+            if proc.poll() is not None:
+                raise SystemExit("capture exited before becoming ready; inspect logs/cdc.log")
             try:
                 state = http(args.server+"/api/v2/changefeeds/"+args.name+"?keyspace="+args.keyspace)
             except urllib.error.HTTPError as error:
@@ -202,7 +209,9 @@ def main():
                 state = {"error": str(error)}
                 time.sleep(1)
                 continue
-            if state.get("bootstrap_complete") and state.get("checkpoint_ts", 0) >= target:
+            if (state.get("bootstrap_complete")
+                    and (state.get("snapshot") or {}).get("phase") == "SNAPSHOT_COMMITTED"
+                    and state.get("checkpoint_ts", 0) >= target):
                 write(args.name+"-status.json", state)
                 print("snapshot committed and incremental checkpoint reached", target)
                 break

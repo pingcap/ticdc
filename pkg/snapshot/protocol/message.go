@@ -13,4 +13,4 @@ type Message struct {
 
 func (m *Message) Marshal() ([]byte, error) { b, e := json.Marshal(m); return b, Wrap(e) }
 func (m *Message) Unmarshal(b []byte) error { return Wrap(json.Unmarshal(b, m)) }
-func (m *Message) String() string           { return "snapshot control message" }
+func (m Message) String() string            { return "snapshot control message" }

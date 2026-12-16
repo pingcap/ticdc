@@ -20,6 +20,7 @@ import (
 
 type Controller struct {
 	Statistics        *metrics.SnapshotStatistics
+	Executor          string
 	DestinationDigest string
 	ID                common.ChangeFeedID
 	Epoch             uint64
@@ -27,20 +28,25 @@ type Controller struct {
 	Keyspace          uint32
 	Config            *protocol.Config
 	ArtifactDir       string
+	recovery          *exporter.Runner
 	CSEBinary         string
 	MinFreeBytes      int64
 	Repository        Repository
 	Capture           Capture
 	Freeze            func() (SchemaBundle, []protocol.Span, error)
 	CheckTarget       func(context.Context, SchemaBundle) error
-	PrepareTarget     func(context.Context, SchemaBundle) error
+	PrepareTarget     func(context.Context, SchemaBundle, *protocol.State, func() error) error
 }
 
 func (c Controller) Run(ctx context.Context) (result error) {
 	if err := c.Config.ValidateRuntime(); err != nil {
 		return err
 	}
-	artifactDir := c.ArtifactDir
+	artifactDir, err := filepath.Abs(c.ArtifactDir)
+	if err != nil {
+		return protocol.Wrap(err)
+	}
+	c.ArtifactDir = artifactDir
 	objects := store.Local{Root: artifactDir}
 	dir := filepath.Join(objects.Root, "cdc", c.ID.ID().String())
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -65,6 +71,9 @@ func (c Controller) Run(ctx context.Context) (result error) {
 	state, err := c.Repository.LoadSnapshot(ctx, c.ID, c.Epoch)
 	if err != nil {
 		return err
+	}
+	if c.Executor != "" && (state == nil || state.Executor != c.Executor) {
+		return protocol.Invalid("snapshot executor fenced")
 	}
 	if state != nil && state.Phase == "SNAPSHOT_COMMITTED" {
 		return nil
@@ -91,15 +100,29 @@ func (c Controller) Run(ctx context.Context) (result error) {
 	local.ReadMemoryQuota = c.Config.ReadLimit()
 	local.DiskQuota = c.Config.DiskLimit()
 	defer local.Close()
+	// A replacement capture may advertise the same address with an empty disk.
+	// Preserve frozen inputs and DDL intent, but never reuse its predecessor's cursor.
+	if state.SpecRef.URI != "" {
+		if _, statErr := os.Stat(state.SpecRef.URI); os.IsNotExist(statErr) {
+			state.SpecRef = protocol.ObjectRef{}
+			state.PlanRef = protocol.ObjectRef{}
+			state.Cursor = ""
+			state.Applied = 0
+			state.Total = 0
+		} else if statErr != nil {
+			return protocol.Wrap(statErr)
+		}
+	}
 	var spec protocol.Spec
 	if state.SpecRef.URI != "" {
+		c.recovery = local
 		if err = protocol.Read(state.SpecRef, &spec); err != nil {
 			return err
 		}
 	} else {
 		spec = protocol.Spec{
 			ProtocolVersion: 1,
-			JobID:           state.Generation,
+			JobID:           uuid.NewString(),
 			SnapshotID:      state.SnapshotID,
 			SnapshotTS:      c.TS,
 			KeyspaceID:      c.Keyspace,
@@ -134,18 +157,13 @@ func (c Controller) Run(ctx context.Context) (result error) {
 	}
 	state.InputDigest = digest
 	if state.SpecRef.URI == "" {
-		schema, err := objects.Put("cdc/"+state.Generation+"/schema.json", bundle)
+		schema, err := objects.Put("cdc/"+spec.JobID+"/schema.json", bundle)
 		if err != nil {
 			return err
 		}
 		spec.SchemaRef = schema
 		spec.SelectedSpans = spans
-		key := "cdc/" + state.Generation + "/spec.json"
-		if spec.PreparedDir != "" {
-			// If the status CAS fails, the next attempt must not collide
-			// with a spec referring to the abandoned local pack.
-			key = "cdc/" + state.Generation + "/spec-" + filepath.Base(spec.PreparedDir) + ".json"
-		}
+		key := "cdc/" + spec.JobID + "/spec.json"
 		state.SpecRef, err = objects.Put(key, spec)
 		if err != nil {
 			return err
@@ -154,28 +172,6 @@ func (c Controller) Run(ctx context.Context) (result error) {
 		if err = save(); err != nil {
 			return err
 		}
-	}
-	if c.PrepareTarget != nil {
-		c.Statistics.Start("schema")
-		// Validate all selected names before any target mutation. The intent is
-		// stored in changefeed status, so it survives losing the executor's disk.
-		if !state.TargetPreparationStarted {
-			if c.CheckTarget == nil {
-				return protocol.Invalid("missing snapshot target preflight")
-			}
-			if err = c.CheckTarget(ctx, bundle); err != nil {
-				return err
-			}
-			state.TargetPreparationStarted = true
-			if err = save(); err != nil {
-				return err
-			}
-		}
-		if err = c.PrepareTarget(ctx, bundle); err != nil {
-			c.Statistics.Error("schema")
-			return err
-		}
-		c.Statistics.Finish("schema")
 	}
 	job, err := local.Ensure(state.SpecRef)
 	if err != nil {
@@ -210,6 +206,28 @@ func (c Controller) Run(ctx context.Context) (result error) {
 	if state.PlanRef.URI != "" && state.PlanRef != job.PlanRef {
 		return protocol.Invalid("accepted plan changed")
 	}
+	if c.PrepareTarget != nil {
+		c.Statistics.Start("schema")
+		// Validate all selected names before any target mutation. The intent is
+		// stored in changefeed status, so it survives losing the executor's disk.
+		if !state.TargetPreparationStarted {
+			if c.CheckTarget == nil {
+				return protocol.Invalid("missing snapshot target preflight")
+			}
+			if err = c.CheckTarget(ctx, bundle); err != nil {
+				return err
+			}
+			state.TargetPreparationStarted = true
+			if err = save(); err != nil {
+				return err
+			}
+		}
+		if err = c.PrepareTarget(ctx, bundle, state, save); err != nil {
+			c.Statistics.Error("schema")
+			return err
+		}
+		c.Statistics.Finish("schema")
+	}
 	state.PlanRef = job.PlanRef
 	state.Total = len(plan.Ranges)
 	c.Statistics.Set("total_ranges", float64(state.Total))
@@ -237,27 +255,23 @@ func (c Controller) Run(ctx context.Context) (result error) {
 			if err = protocol.Read(ref, &ex); err != nil {
 				return false, err
 			}
-			found := false
-			for _, r := range plan.Ranges {
-				if r.RangeID == ex.Range.RangeID {
-					found = true
-					if err = protocol.ValidateExport(spec, state.PlanRef, r, ex); err != nil {
-						return false, err
-					}
-					break
-				}
-			}
+			r, found := tasks.Span(ex.Range.RangeID)
 			if !found {
 				return false, protocol.Invalid("exporter returned unknown range")
+			}
+			if err = protocol.ValidateExport(spec, state.PlanRef, r, ex); err != nil {
+				return false, err
 			}
 			if err = tasks.Ready(ex.Range.RangeID, ref); err != nil {
 				return false, err
 			}
 		}
 		// Task pages are durable before advancing the runtime cursor.
-		state.Cursor = page.Cursor
-		if err = save(); err != nil {
-			return false, err
+		if state.Cursor != page.Cursor {
+			state.Cursor = page.Cursor
+			if err = save(); err != nil {
+				return false, err
+			}
 		}
 		if job, err = local.Status(spec.JobID); err != nil {
 			return false, err
@@ -266,7 +280,13 @@ func (c Controller) Run(ctx context.Context) (result error) {
 			return false, protocol.Invalid("source job failed: %s", job.Error)
 		}
 		return page.Complete, nil
-	}, func(applied int) error { state.Applied = applied; return save() })
+	}, func(applied int) error {
+		if state.Applied == applied {
+			return nil
+		}
+		state.Applied = applied
+		return save()
+	})
 	if err != nil {
 		return err
 	}
@@ -326,6 +346,17 @@ func (c Controller) applyRanges(ctx context.Context, tasks store.Tasks, spec pro
 					result := receipt{task: task}
 					if result.err = protocol.Read(task.Export, &result.export); result.err == nil {
 						result.err = protocol.ValidateExport(spec, ref, task.Range, result.export)
+					}
+					// Only assigned, unacknowledged work enters this path. An APPLIED
+					// task may legitimately have no chunks. Keep its journal entry immutable.
+					if result.err == nil && c.recovery != nil && exporter.VerifyChunks(result.export) != nil {
+						if result.err = removeExportChunks(c.ArtifactDir, spec.JobID, result.export); result.err == nil {
+							expected := result.export.KVCount
+							result.export, result.err = c.recovery.ExportRange(ctx, spec, ref, task.Range)
+							if result.err == nil && result.export.KVCount != expected {
+								result.err = protocol.Invalid("repaired snapshot range count changed")
+							}
+						}
 					}
 					if result.err == nil {
 						result.rows, result.err = c.Capture.ApplySnapshot(ctx, c.ID, c.Epoch, spec, ref, result.export)

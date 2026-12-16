@@ -3,6 +3,7 @@ package bootstrap
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/golang/mock/gomock"
 	"github.com/pingcap/ticdc/pkg/common"
+	"github.com/pingcap/ticdc/pkg/snapshot/exporter"
 	"github.com/pingcap/ticdc/pkg/snapshot/protocol"
 	"github.com/pingcap/ticdc/pkg/snapshot/store"
 	"github.com/stretchr/testify/require"
@@ -116,27 +118,7 @@ func TestControllerRecoversCommitFailureWithoutReexport(t *testing.T) {
 
 func testControllerRecovery(t *testing.T, native bool) {
 	root := t.TempDir()
-	binary := filepath.Join(root, "cse")
-	script := `#!/usr/bin/env python3
-import sys,json,pathlib
-p=pathlib.Path(sys.argv[sys.argv.index('--task-spec')+1]);t=json.loads(p.read_text());s=t['spec']
-if sys.argv[2]=='prepare':
-    import hashlib
-    assert s['backup_uri']=='s3://bucket/prefix/backup/20261201/120000.meta'
-    assert s['keyspace_id']==7 and t['keyspace_name']=='tenant'
-    assert '--file-memory-limit-mib' not in sys.argv
-    pathlib.Path(sys.argv[0]+'.prepared').touch(exist_ok=False)
-    (p.parent/'manifest.pb').write_bytes(b'packed')
-    result=dict(snapshot_ts=42,keyspace_id=7,source_digest='a'*64,backup_digest=hashlib.sha256(b'packed').hexdigest())
-    (p.parent/'prepared.json').write_text(json.dumps(result))
-    sys.exit(0)
-if 'prepared_dir' in s:
-    assert (pathlib.Path(s['prepared_dir'])/'manifest.pb').read_bytes()==b'packed'
-if sys.argv[2]!='plan': raise RuntimeError('must not materialize empty plan')
-plan={k:s[k] for k in ('protocol_version','job_id','snapshot_id','snapshot_ts')};plan['ranges']=[]
-(pathlib.Path(t['output_dir'])/'plan.json').write_text(json.dumps(plan))
-`
-	require.NoError(t, os.WriteFile(binary, []byte(script), 0o700))
+	binary := fakeCSE(t, root)
 	ctrl := gomock.NewController(t)
 	repo := NewMockRepository(ctrl)
 	capture := NewMockCapture(ctrl)
@@ -154,6 +136,7 @@ plan={k:s[k] for k in ('protocol_version','job_id','snapshot_id','snapshot_ts')}
 	repo.EXPECT().SaveSnapshot(gomock.Any(), id, uint64(1), gomock.Any()).DoAndReturn(func(_ context.Context, _ common.ChangeFeedID, _ uint64, s *protocol.State) error {
 		if s.Phase == "SNAPSHOT_COMMITTED" {
 			require.True(t, drained)
+			drained = false
 			require.Equal(t, s.Total, s.Applied)
 			if failCommit {
 				failCommit = false
@@ -185,6 +168,7 @@ plan={k:s[k] for k in ('protocol_version','job_id','snapshot_id','snapshot_ts')}
 		require.Empty(t, spec.PreparedDir)
 		require.NoFileExists(t, binary+".prepared")
 	}
+	require.NoError(t, os.Remove(binary))
 	require.NoError(t, c.Run(ctx))
 	require.Equal(t, "SNAPSHOT_COMMITTED", saved.Phase)
 	if native {
@@ -285,13 +269,13 @@ func TestControllerPersistsTargetIntentBeforeDDLAndResumes(t *testing.T) {
 	capture.EXPECT().AbortSnapshot(id).Times(3)
 	checks, prepares := 0, 0
 	c := Controller{
-		ID: id, Epoch: 1, TS: 42, CSEBinary: "unused", ArtifactDir: t.TempDir(), Config: &protocol.Config{BackupDigest: protocol.Digest(nil)}, Repository: repo, Capture: capture,
+		ID: id, Epoch: 1, TS: 42, CSEBinary: fakeCSE(t, t.TempDir()), ArtifactDir: t.TempDir(), Config: &protocol.Config{BackupDigest: protocol.Digest(nil)}, Repository: repo, Capture: capture,
 		Freeze: func() (SchemaBundle, []protocol.Span, error) { return SchemaBundle{SnapshotTS: 42}, nil, nil },
 		CheckTarget: func(context.Context, SchemaBundle) error {
 			checks++
 			return protocol.Invalid("target table already exists")
 		},
-		PrepareTarget: func(context.Context, SchemaBundle) error {
+		PrepareTarget: func(context.Context, SchemaBundle, *protocol.State, func() error) error {
 			prepares++
 			require.True(t, saved.TargetPreparationStarted)
 			return protocol.Invalid("DDL interrupted")
@@ -311,17 +295,7 @@ func TestControllerPersistsTargetIntentBeforeDDLAndResumes(t *testing.T) {
 
 func TestRepackChecksOriginalBackupBeforeDDL(t *testing.T) {
 	root := t.TempDir()
-	binary := filepath.Join(root, "cse")
-	script := `#!/usr/bin/env python3
-import hashlib,json,pathlib,sys
-p = pathlib.Path(sys.argv[sys.argv.index('--task-spec')+1])
-assert sys.argv[2]=='prepare'
-b = p.parent.name.encode()
-(p.parent/'manifest.pb').write_bytes(b)
-result = dict(snapshot_ts=42,keyspace_id=7,source_digest=hashlib.sha256(pathlib.Path(sys.argv[0]+'.source').read_bytes()).hexdigest(),backup_digest=hashlib.sha256(b).hexdigest())
-(p.parent/'prepared.json').write_text(json.dumps(result))
-`
-	require.NoError(t, os.WriteFile(binary, []byte(script), 0o700))
+	binary := fakeCSE(t, root)
 	ctrl := gomock.NewController(t)
 	repo := NewMockRepository(ctrl)
 	capture := NewMockCapture(ctrl)
@@ -339,9 +313,12 @@ result = dict(snapshot_ts=42,keyspace_id=7,source_digest=hashlib.sha256(pathlib.
 	capture.EXPECT().AbortSnapshot(id).Times(3)
 	c := Controller{
 		ID: id, Epoch: 1, TS: 42, Keyspace: 7, Config: &protocol.Config{BackupURI: "s3://bucket/prefix/backup/20261201/120000.meta"}, CSEBinary: binary, Repository: repo, Capture: capture,
-		Freeze:        func() (SchemaBundle, []protocol.Span, error) { return SchemaBundle{SnapshotTS: 42}, nil, nil },
-		CheckTarget:   func(context.Context, SchemaBundle) error { return protocol.Invalid("preflight reached") },
-		PrepareTarget: func(context.Context, SchemaBundle) error { t.Fatal("unexpected DDL"); return nil },
+		Freeze:      func() (SchemaBundle, []protocol.Span, error) { return SchemaBundle{SnapshotTS: 42}, nil, nil },
+		CheckTarget: func(context.Context, SchemaBundle) error { return protocol.Invalid("preflight reached") },
+		PrepareTarget: func(context.Context, SchemaBundle, *protocol.State, func() error) error {
+			t.Fatal("unexpected DDL")
+			return nil
+		},
 	}
 	for _, source := range []string{"original", "original", "changed"} {
 		require.NoError(t, os.WriteFile(binary+".source", []byte(source), 0o600))
@@ -352,4 +329,106 @@ result = dict(snapshot_ts=42,keyspace_id=7,source_digest=hashlib.sha256(pathlib.
 			require.ErrorContains(t, c.Run(t.Context()), "preflight reached")
 		}
 	}
+}
+
+func fakeCSE(t *testing.T, root string) string {
+	binary := filepath.Join(root, "cse")
+	exe, err := os.Executable()
+	require.NoError(t, err)
+	require.NoError(t, os.Symlink(exe, binary))
+	return binary
+}
+
+func TestMain(m *testing.M) {
+	if len(os.Args) < 5 || os.Args[1] != "snapshot" {
+		os.Exit(m.Run())
+	}
+	path := os.Args[4]
+	dir := filepath.Dir(path)
+	data, err := os.ReadFile(path)
+	var task struct {
+		Range      protocol.Span `json:"range"`
+		PlanDigest string        `json:"plan_digest"`
+		Spec       protocol.Spec `json:"spec"`
+		Keyspace   string        `json:"keyspace_name"`
+	}
+	if err != nil || json.Unmarshal(data, &task) != nil {
+		os.Exit(1)
+	}
+	write := func(name string, data []byte) {
+		if os.WriteFile(filepath.Join(dir, name), data, 0o600) != nil {
+			os.Exit(1)
+		}
+	}
+
+	spec := task.Spec
+	switch os.Args[2] {
+	case "materialize-range":
+		write("chunk-0.skv", []byte("restored"))
+		ref, err := protocol.Ref(filepath.Join(dir, "chunk-0.skv"))
+		if err != nil {
+			os.Exit(1)
+		}
+		b, _ := json.Marshal(protocol.Export{ProtocolVersion: 1, JobID: spec.JobID, SnapshotID: spec.SnapshotID, SnapshotTS: spec.SnapshotTS, Range: task.Range, PlanDigest: task.PlanDigest, AttemptID: "repair", KVCount: 1, Chunks: []protocol.Chunk{{ObjectRef: ref, KVCount: 1, First: []byte("b"), Last: []byte("b")}}})
+		write("candidate.json", b)
+	case "plan":
+		if spec.PreparedDir != "" {
+			b, err := os.ReadFile(filepath.Join(spec.PreparedDir, "manifest.pb"))
+			if err != nil || protocol.Digest(b) != spec.BackupDigest {
+				os.Exit(1)
+			}
+		}
+		b, _ := json.Marshal(protocol.Plan{ProtocolVersion: 1, JobID: spec.JobID, SnapshotID: spec.SnapshotID, SnapshotTS: spec.SnapshotTS})
+		write("plan.json", b)
+	case "prepare":
+		if len(os.Args) != 5 || spec.BackupURI != "s3://bucket/prefix/backup/20261201/120000.meta" || spec.KeyspaceID != 7 || task.Keyspace != "tenant" {
+			os.Exit(1)
+		}
+		source, err := os.ReadFile(os.Args[0] + ".source")
+		manifest := []byte(filepath.Base(dir))
+		if os.IsNotExist(err) {
+			marker, err := os.OpenFile(os.Args[0]+".prepared", os.O_CREATE|os.O_EXCL, 0o600)
+			if err != nil {
+				os.Exit(1)
+			}
+			_ = marker.Close()
+			manifest = []byte("packed")
+		}
+		write("manifest.pb", manifest)
+		result, _ := json.Marshal(map[string]any{"snapshot_ts": 42, "keyspace_id": 7, "source_digest": protocol.Digest(source), "backup_digest": protocol.Digest(manifest)})
+		write("prepared.json", result)
+	default:
+		os.Exit(1)
+	}
+}
+
+func TestSnapshotRepairOnlyUnappliedChunks(t *testing.T) {
+	root := t.TempDir()
+	runner := exporter.New(root, fakeCSE(t, root))
+	defer runner.Close()
+	spec := protocol.Spec{ProtocolVersion: 1, JobID: "job", SnapshotID: "s", SnapshotTS: 42}
+	ref := protocol.ObjectRef{Digest: "plan"}
+	span := protocol.Span{RangeID: "range", TableID: 1, Start: []byte("a"), End: []byte("z")}
+	tasks := store.Tasks{Objects: runner.Objects, Job: spec.JobID, Epoch: 1, Digest: ref.Digest, Plan: protocol.Plan{Ranges: []protocol.Span{span}}}
+	require.NoError(t, tasks.Init())
+	path := filepath.Join(root, "br", "job", "attempts", "old", "chunk-0.skv")
+	winner := protocol.Export{ProtocolVersion: 1, JobID: "job", SnapshotID: "s", SnapshotTS: 42, PlanDigest: "plan", Range: span, AttemptID: "old", KVCount: 1, Chunks: []protocol.Chunk{{ObjectRef: protocol.ObjectRef{URI: path, Digest: protocol.Digest([]byte("lost")), Size: 4}, KVCount: 1, First: []byte("b"), Last: []byte("b")}}}
+	exportRef, err := runner.Objects.Put("winner", winner)
+	require.NoError(t, err)
+	require.NoError(t, tasks.Ready(span.RangeID, exportRef))
+	capture := NewMockCapture(gomock.NewController(t))
+	capture.EXPECT().ApplySnapshot(gomock.Any(), gomock.Any(), uint64(1), spec, ref, gomock.Any()).DoAndReturn(func(_ context.Context, _ common.ChangeFeedID, _ uint64, _ protocol.Spec, _ protocol.ObjectRef, ex protocol.Export) (uint64, error) {
+		if ex.AttemptID != "repair" {
+			return 0, protocol.Invalid("missing repair")
+		}
+		return 1, exporter.VerifyChunks(ex)
+	}).Times(1)
+	c := Controller{Epoch: 1, ArtifactDir: root, recovery: runner, Config: &protocol.Config{ApplyWorkers: 1}, Capture: capture}
+	for range 2 {
+		require.NoError(t, c.applyRanges(t.Context(), tasks, spec, ref, func() (bool, error) { return true, nil }, func(int) error { return nil }))
+	}
+	all, err := tasks.List()
+	require.NoError(t, err)
+	require.Equal(t, "APPLIED", all[0].State)
+	require.Equal(t, exportRef, all[0].Export)
 }

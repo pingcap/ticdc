@@ -10,6 +10,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/common"
 	"github.com/pingcap/ticdc/pkg/config"
 	"github.com/pingcap/ticdc/pkg/snapshot/protocol"
+	"github.com/pingcap/ticdc/server/watcher"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/atomic"
 )
@@ -21,7 +22,7 @@ func TestSnapshotMaintainerCanStopBeforeDispatcherBootstrap(t *testing.T) {
 			defer cancel()
 			cfg := config.GetDefaultReplicaConfig()
 			cfg.Snapshot = &protocol.Config{}
-			m := &Maintainer{removed: atomic.NewBool(false), ctx: ctx, cancel: cancel, changefeedID: common.NewChangeFeedIDWithName("snapshot-stop", common.DefaultKeyspaceName), info: &config.ChangeFeedInfo{Config: cfg}, snapshotRunning: true}
+			m := &Maintainer{nodeManager: watcher.NewNodeManager(nil, nil), removed: atomic.NewBool(false), ctx: ctx, cancel: cancel, changefeedID: common.NewChangeFeedIDWithName("snapshot-stop", common.DefaultKeyspaceName), info: &config.ChangeFeedInfo{Config: cfg}, snapshotRunning: true}
 			maintainerGauge.WithLabelValues(m.changefeedID.Keyspace(), m.changefeedID.Name()).Inc()
 			defer maintainerGauge.DeleteLabelValues(m.changefeedID.Keyspace(), m.changefeedID.Name())
 			m.onRemoveMaintainer(cascade, false)

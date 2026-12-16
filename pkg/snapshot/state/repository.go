@@ -11,19 +11,34 @@ import (
 	clientv3 "go.etcd.io/etcd/client/v3"
 )
 
-type Repository struct{ Client etcd.CDCEtcdClient }
+type Repository struct {
+	Client         etcd.CDCEtcdClient
+	RequireRunning bool
+}
 
 func (b *Repository) LoadSnapshot(ctx context.Context, id common.ChangeFeedID, epoch uint64) (*protocol.State, error) {
-	info, e := b.Client.GetChangeFeedInfo(ctx, id.DisplayName)
-	if e != nil {
-		return nil, protocol.Wrap(e)
+	cluster := b.Client.GetClusterID()
+	resp, err := b.Client.GetEtcdClient().Txn(ctx, nil, []clientv3.Op{
+		clientv3.OpGet(etcd.GetEtcdKeyChangeFeedInfo(cluster, id.DisplayName)),
+		clientv3.OpGet(etcd.GetEtcdKeyJob(cluster, id.DisplayName)),
+	}, nil)
+	if err != nil {
+		return nil, protocol.Wrap(err)
 	}
-	if info.Epoch != epoch || info.ChangefeedID != id {
+	if len(resp.Responses) != 2 ||
+		len(resp.Responses[0].GetResponseRange().Kvs) != 1 || len(resp.Responses[1].GetResponseRange().Kvs) != 1 {
+		return nil, protocol.Invalid("changefeed disappeared")
+	}
+	var info config.ChangeFeedInfo
+	if err := info.Unmarshal(resp.Responses[0].GetResponseRange().Kvs[0].Value); err != nil {
+		return nil, err
+	}
+	if info.Epoch != epoch || info.ChangefeedID != id || b.RequireRunning && !info.State.IsRunning() {
 		return nil, protocol.Invalid("stale snapshot owner")
 	}
-	status, _, e := b.Client.GetChangeFeedStatus(ctx, id)
-	if e != nil {
-		return nil, protocol.Wrap(e)
+	var status config.ChangeFeedStatus
+	if err := status.Unmarshal(resp.Responses[1].GetResponseRange().Kvs[0].Value); err != nil {
+		return nil, err
 	}
 	return status.Snapshot, nil
 }
@@ -71,6 +86,10 @@ func (b *Repository) save(ctx context.Context, id common.ChangeFeedID, epoch uin
 			}
 			if old.InputDigest != "" && old.InputDigest != next.InputDigest {
 				return protocol.Invalid("frozen snapshot input changed")
+			}
+			if next.PreparedTables < old.PreparedTables ||
+				(next.PreparedTables == old.PreparedTables && next.TargetTableDigest != old.TargetTableDigest) {
+				return protocol.Invalid("cannot replace prepared snapshot tables")
 			}
 			if old.TargetPreparationStarted && !next.TargetPreparationStarted {
 				return protocol.Invalid("cannot reset snapshot target preparation")

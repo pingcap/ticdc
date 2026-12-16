@@ -70,6 +70,9 @@ func (s Local) CAS(key, expected string, value any) (bool, error) {
 	if e != nil {
 		return false, protocol.Wrap(e)
 	}
+	if err := protocol.ValidateMetadataSize(int64(len(b))); err != nil {
+		return false, err
+	}
 	f, e := os.CreateTemp(filepath.Dir(p), ".cas-")
 	if e != nil {
 		return false, protocol.Wrap(e)
@@ -88,12 +91,27 @@ func (s Local) CAS(key, expected string, value any) (bool, error) {
 	if e = os.Rename(f.Name(), p); e != nil {
 		return false, protocol.Wrap(e)
 	}
-	dir, e := os.Open(filepath.Dir(p))
-	if e != nil {
-		return false, protocol.Wrap(e)
+	return true, s.syncParents(p)
+}
+
+// Persist the directory entries up to and including the snapshot root.
+// A prior failed fsync may have left an apparently complete object visible.
+func (s Local) syncParents(p string) error {
+	root := filepath.Clean(s.Root)
+	for path := filepath.Dir(p); ; path = filepath.Dir(path) {
+		dir, e := os.Open(path)
+		if e != nil {
+			return protocol.Wrap(e)
+		}
+		e = dir.Sync()
+		_ = dir.Close()
+		if e != nil {
+			return protocol.Wrap(e)
+		}
+		if path == root || path == filepath.Dir(path) {
+			return nil
+		}
 	}
-	defer func() { _ = dir.Close() }()
-	return true, protocol.Wrap(dir.Sync())
 }
 
 func (s Local) Put(key string, value any) (protocol.ObjectRef, error) {
@@ -116,6 +134,9 @@ func (s Local) Put(key string, value any) (protocol.ObjectRef, error) {
 		}
 		if protocol.Digest(b) != protocol.Digest(wanted) {
 			return protocol.ObjectRef{}, protocol.Invalid("immutable object conflict")
+		}
+		if err := s.syncParents(p); err != nil {
+			return protocol.ObjectRef{}, err
 		}
 	}
 	return protocol.Ref(p)

@@ -38,7 +38,7 @@ func TestCoverageAndStableIdentity(t *testing.T) {
 	spec := Spec{JobID: "j", SnapshotID: "s", SnapshotTS: 1, SelectedSpans: []Span{{TableID: 1, Start: []byte("a"), End: []byte("z")}}}
 	good := Plan{ProtocolVersion: 1, JobID: "j", SnapshotID: "s", SnapshotTS: 1, Ranges: []Span{{"r0", 1, []byte("a"), []byte("m")}, {"r1", 1, []byte("m"), []byte("z")}}}
 	require.NoError(t, ValidatePlan(spec, good))
-	for _, r := range []Span{{"r1", 1, []byte("n"), []byte("z")}, {"r1", 1, []byte("l"), []byte("z")}, {"r0", 1, []byte("m"), []byte("z")}, {"r1", 2, []byte("m"), []byte("z")}} {
+	for _, r := range []Span{{"x/r1", 1, []byte("m"), []byte("z")}, {"r1", 1, []byte("n"), []byte("z")}, {"r1", 1, []byte("l"), []byte("z")}, {"r0", 1, []byte("m"), []byte("z")}, {"r1", 2, []byte("m"), []byte("z")}} {
 		p := good
 		p.Ranges = append([]Span(nil), good.Ranges...)
 		p.Ranges[1] = r
@@ -86,6 +86,12 @@ func TestRustGoldenAndCorruption(t *testing.T) {
 		require.Error(t, err)
 		require.False(t, called)
 	}
+	// A valid digest must not let a corrupt footer leak rows to the sink.
+	require.NoError(t, os.WriteFile(f, b[:len(b)-1], 0o600))
+	ref.ObjectRef, err = Ref(f)
+	require.NoError(t, err)
+	_, err = DecodeChunk(ref, expected, span, func([]byte, []byte) error { t.Fatal("unexpected row"); return nil })
+	require.Error(t, err)
 	ref.Size = (64 << 20) + 1
 	_, err = DecodeChunk(ref, expected, span, func([]byte, []byte) error {
 		t.Fatal("oversized chunk must not emit rows")
@@ -139,4 +145,24 @@ func TestRuntimeLimits(t *testing.T) {
 		require.Error(t, c.ValidateRuntime())
 	}
 	require.NoError(t, (&Config{ApplyWorkers: 16, WriteMemoryQuotaPerWorker: 32 << 20}).ValidateRuntime())
+}
+
+func TestRejectInvalidExportMetadata(t *testing.T) {
+	span := Span{RangeID: "r", Start: []byte("a"), End: []byte("z")}
+	c := Chunk{ObjectRef: ObjectRef{Size: 1, Digest: Digest(nil)}, KVCount: 1, First: []byte("a"), Last: []byte("a")}
+	ex := Export{ProtocolVersion: 1, AttemptID: "a", Range: span, Chunks: []Chunk{c}, KVCount: 1}
+	validate := func() error { return ValidateExport(Spec{}, ObjectRef{}, span, ex) }
+	require.NoError(t, validate())
+	for _, s := range []string{strings.Repeat("g", 64), strings.Repeat("A", 64)} {
+		ex.Chunks[0].Digest = s
+		require.Error(t, validate())
+	}
+	ex.Chunks[0] = c
+	ex.Chunks[0].KVCount = ^uint64(0)
+	c.First, c.Last = []byte("b"), []byte("b")
+	ex.Chunks = append(ex.Chunks, c)
+	ex.KVCount = 0
+	require.Error(t, validate())
+	require.Error(t, ValidateMetadataSize(maxMetadataBytes+1))
+	require.NoError(t, ValidateMetadataSize(maxMetadataBytes))
 }

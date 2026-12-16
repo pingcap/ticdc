@@ -40,6 +40,12 @@ func DecodeChunk(ref Chunk, expected Header, span Span, emit func([]byte, []byte
 	if Digest(b) != ref.Digest {
 		return zero, Invalid("chunk checksum/size mismatch")
 	}
+	// The checksum authenticates bytes, not the producer's framing or footer.
+	// Validate those on the same buffer before any sink can observe a row.
+	footer, err := decode(&bufferReader{data: b}, expected, span, ref, nil)
+	if err != nil || emit == nil {
+		return footer, err
+	}
 	return decode(&bufferReader{data: b}, expected, span, ref, emit)
 }
 
@@ -194,8 +200,10 @@ func decode(r io.Reader, expected Header, span Span, ref Chunk, emit func([]byte
 			seen.Last = k
 			seen.KVCount++
 			seen.LogicalBytes += uint64(kl) + uint64(vl)
-			if e = emit(k, v); e != nil {
-				return seen, e
+			if emit != nil {
+				if e = emit(k, v); e != nil {
+					return seen, e
+				}
 			}
 		}
 		if block.Len() != 0 {

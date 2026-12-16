@@ -2,7 +2,9 @@
 package exporter
 
 import (
+	"bytes"
 	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -63,5 +65,55 @@ func TestChildDiagnosticsMaskSecretsAndBoundOutput(t *testing.T) {
 	require.NotContains(t, string(d.safe()), "test-only-uri-secret")
 	_, err = d.Write(make([]byte, 128<<10))
 	require.NoError(t, err)
-	require.LessOrEqual(t, d.Len(), 64<<10)
+	require.LessOrEqual(t, d.buf.Len(), 64<<10)
+}
+
+func TestDiagnosticsBoundedCopy(t *testing.T) {
+	d := &diagnostics{backupURI: "s3://b?sig=abcdef&secret=abc&endpoint=https%3A%2F%2Fadmin%3Apwd%40example.com"}
+	_, err := d.Write([]byte("failure abcdef pwd"))
+	require.NoError(t, err)
+	require.Equal(t, "failure [REDACTED] [REDACTED]", string(d.safe()))
+	_, err = io.Copy(d, io.LimitReader(bytes.NewReader(make([]byte, 128<<10)), 128<<10))
+	require.NoError(t, err)
+	require.Equal(t, 64<<10, d.buf.Len())
+	require.Empty(t, d.safe())
+}
+
+func TestSnapshotFixedQuotaAndChunkIntegrity(t *testing.T) {
+	root := t.TempDir()
+	r := New(root, "unused")
+	r.Workers = 16
+	r.DiskQuota = 128 << 20
+	require.NoError(t, r.waitForSpace(t.Context(), "job"))
+	file := filepath.Join(root, "metadata")
+	require.NoError(t, os.WriteFile(file, []byte("first"), 0o600))
+	ref, err := protocol.Ref(file)
+	require.NoError(t, err)
+	ex := protocol.Export{Chunks: []protocol.Chunk{{ObjectRef: ref}}}
+	require.NoError(t, VerifyChunks(ex))
+	require.NoError(t, os.WriteFile(file, []byte("other"), 0o600))
+	require.ErrorContains(t, VerifyChunks(ex), "checksum")
+	require.NoError(t, os.Truncate(file, 64<<20))
+	require.ErrorContains(t, r.waitForSpace(t.Context(), "job"), "retained metadata")
+	require.NoError(t, os.Remove(file))
+	require.Error(t, VerifyChunks(ex))
+}
+
+func TestSnapshotFailedAttemptsReleaseSpace(t *testing.T) {
+	root := t.TempDir()
+	runner := New(root, "/usr/bin/true")
+	_, err := runner.batch(t.Context(), "job", "materialize-range", map[string]any{})
+	require.Error(t, err)
+	entries, err := os.ReadDir(filepath.Join(root, "br", "job", "attempts"))
+	require.NoError(t, err)
+	require.Empty(t, entries)
+}
+
+func TestSnapshotStatusSurfacesUnpersistedFailure(t *testing.T) {
+	r := New(t.TempDir(), "unused")
+	_, err := r.Objects.Put(key("job"), Job{Phase: "PLANNING"})
+	require.NoError(t, err)
+	r.failures["job"] = protocol.Invalid("failed to persist terminal phase")
+	_, err = r.List("job", "", 1)
+	require.ErrorContains(t, err, "terminal phase")
 }

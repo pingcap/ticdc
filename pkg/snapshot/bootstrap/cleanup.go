@@ -40,6 +40,9 @@ func removeExportChunks(root, job string, export protocol.Export) error {
 		return nil
 	}
 	allowed, err := filepath.EvalSymlinks(filepath.Join(root, "br", job, "attempts"))
+	if os.IsNotExist(err) {
+		return nil
+	}
 	if err != nil {
 		return protocol.Wrap(err)
 	}
@@ -62,7 +65,7 @@ func removeExportChunks(root, job string, export protocol.Export) error {
 		if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
 			return protocol.Invalid("chunk cleanup path outside job attempts")
 		}
-		if err := os.Remove(chunk.URI); err != nil && !os.IsNotExist(err) {
+		if err := os.Remove(filepath.Join(parent, name)); err != nil && !os.IsNotExist(err) {
 			return protocol.Wrap(err)
 		}
 	}

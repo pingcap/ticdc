@@ -108,6 +108,12 @@ func newKafkaWriter(ctx context.Context, cfg *config.ChangefeedConfig, uri *url.
 	if err != nil {
 		return nil, err
 	}
+	if cfg.TimeZone != "" {
+		encoderConfig.TimeZone, err = util.GetTimezone(cfg.TimeZone)
+		if err != nil {
+			return nil, err
+		}
+	}
 	if options.Client == kafka.KafkaClientFranz {
 		encoderConfig.WithKafkaRecordBatchSize()
 	}
@@ -129,11 +135,17 @@ func newKafkaWriter(ctx context.Context, cfg *config.ChangefeedConfig, uri *url.
 		output := &kafkaOutput{shared: shared}
 		// Include partial construction in cleanup before making network resources.
 		outputs = append(outputs, output)
-		output.encoder, err = codec.NewEventEncoder(encoderConfig, shared.claimCheck, schemaManager)
+		workerOptions := *options
+		output.factory, err = kafka.NewSnapshotFactory(ctx, &workerOptions, cfg.ChangefeedID, strconv.Itoa(i))
 		if err != nil {
 			return nil, err
 		}
-		output.factory, err = kafka.NewSnapshotFactory(ctx, options, cfg.ChangefeedID, strconv.Itoa(i))
+		workerConfig := *encoderConfig
+		workerConfig.WithMaxMessageBytes(workerOptions.MaxMessageBytes).WithMaxBatchedBytes(workerOptions.MaxBatchedBytes)
+		if err = workerConfig.Validate(); err != nil {
+			return nil, err
+		}
+		output.encoder, err = codec.NewEventEncoder(&workerConfig, shared.claimCheck, schemaManager)
 		if err != nil {
 			return nil, err
 		}
@@ -143,7 +155,7 @@ func newKafkaWriter(ctx context.Context, cfg *config.ChangefeedConfig, uri *url.
 		}
 		output.collector = output.factory.MetricsCollector(shared.admin)
 	}
-	writer := newWriter(ctx, outputs, cfg.Snapshot, cfg.Epoch, statistics)
+	writer := newWriter(ctx, outputs, cfg.Snapshot, cfg.Epoch, statistics, encoderConfig.TimeZone)
 	writer.cleanup = shared.close
 	return writer, nil
 }

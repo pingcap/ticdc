@@ -39,6 +39,9 @@ func FreezeSchema(
 	if err != nil {
 		return bundle, nil, err
 	}
+	if err := ctx.Err(); err != nil {
+		return bundle, nil, protocol.Wrap(err)
+	}
 	reader := meta.NewReader(storage.GetSnapshot(kv.NewVersion(ts)))
 	dbs, err := reader.ListDatabases()
 	if err != nil {
@@ -46,6 +49,9 @@ func FreezeSchema(
 	}
 	var spans []protocol.Span
 	for _, db := range dbs {
+		if err := ctx.Err(); err != nil {
+			return bundle, nil, protocol.Wrap(err)
+		}
 		if filter.IsSysSchema(db.Name.O) || f.ShouldIgnoreSchema(db.Name.O) {
 			continue
 		}

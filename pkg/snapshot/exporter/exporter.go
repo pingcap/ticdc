@@ -52,11 +52,13 @@ type Runner struct {
 	mu              sync.Mutex
 	running         map[string]context.CancelFunc
 	closed          bool
+	failures        map[string]error
+	admission       sync.RWMutex
 	workers         sync.WaitGroup
 }
 
 func New(root, binary string) *Runner {
-	return &Runner{Objects: store.Local{Root: root}, Binary: binary, running: map[string]context.CancelFunc{}}
+	return &Runner{Objects: store.Local{Root: root}, Binary: binary, running: map[string]context.CancelFunc{}, failures: map[string]error{}}
 }
 func key(id string) string { return "br/" + id + "/control.json" }
 func validID(id string) bool {
@@ -103,6 +105,11 @@ func (s *Runner) Ensure(ref protocol.ObjectRef) (Job, error) {
 	if !validID(spec.JobID) || spec.ProtocolVersion != 1 || spec.SnapshotTS == 0 {
 		return Job{}, protocol.Invalid("invalid snapshot export spec")
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return Job{}, protocol.Invalid("snapshot exporter closed")
+	}
 	j := Job{Spec: spec, SpecRef: ref, Phase: "ACCEPTED"}
 	_, e := s.Objects.CAS(key(spec.JobID), "", j)
 	if e != nil {
@@ -115,51 +122,54 @@ func (s *Runner) Ensure(ref protocol.ObjectRef) (Job, error) {
 	if j.SpecRef != ref {
 		return j, protocol.Invalid("Ensure identity conflict")
 	}
+	if _, running := s.running[spec.JobID]; running {
+		return j, nil
+	}
+	delete(s.failures, spec.JobID)
 	if j.Phase == "FAILED" || j.Phase == "CANCELED" {
-		if err := s.update(spec.JobID, func(j *Job) error { j.Phase = "ACCEPTED"; j.Error = ""; return nil }); err != nil {
+		if err := s.update(spec.JobID, func(current *Job) error {
+			if current.Phase == "FAILED" || current.Phase == "CANCELED" {
+				current.Phase = "ACCEPTED"
+				current.Error = ""
+			}
+			j = *current
+			return nil
+		}); err != nil {
 			return j, err
 		}
-		j.Phase = "ACCEPTED"
-		j.Error = ""
 	}
 	if j.Phase == "SOURCE_COMPLETE" {
 		if err := s.cleanupAttempts(spec.JobID, j); err != nil {
 			return j, err
 		}
 	} else {
-		s.start(spec.JobID)
+		s.startLocked(spec.JobID)
 	}
 	return j, nil
 }
 
-func (s *Runner) start(id string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return
-	}
-	if _, ok := s.running[id]; ok {
-		return
-	}
+// Caller holds mu across durable phase checks and worker registration.
+func (s *Runner) startLocked(id string) {
 	ctx, cancel := context.WithCancel(context.Background())
 	s.running[id] = cancel
 	s.workers.Add(1)
 	go func() {
-		defer func() {
-			cancel()
-			s.mu.Lock()
-			delete(s.running, id)
-			s.mu.Unlock()
-			s.workers.Done()
-		}()
-		if e := s.run(ctx, id); e != nil && ctx.Err() == nil {
-			_ = s.update(id, func(j *Job) error {
-				if j.Phase != "CANCELED" {
+		defer s.workers.Done()
+		defer cancel()
+		err := s.run(ctx, id)
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		delete(s.running, id)
+		if err != nil && ctx.Err() == nil {
+			if saveErr := s.update(id, func(j *Job) error {
+				if j.Phase != "CANCELED" && j.Phase != "SOURCE_COMPLETE" {
 					j.Phase = "FAILED"
-					j.Error = e.Error()
+					j.Error = err.Error()
 				}
 				return nil
-			})
+			}); saveErr != nil {
+				s.failures[id] = saveErr
+			}
 		}
 	}()
 }
@@ -188,6 +198,12 @@ func (s *Runner) batch(ctx context.Context, id, command string, task map[string]
 	if e != nil {
 		return protocol.ObjectRef{}, protocol.Wrap(e)
 	}
+	keep := false
+	defer func() {
+		if !keep {
+			_ = os.RemoveAll(dir)
+		}
+	}()
 	attempt := filepath.Base(dir)
 	task["protocol_version"] = 1
 	task["output_dir"] = dir
@@ -195,6 +211,9 @@ func (s *Runner) batch(ctx context.Context, id, command string, task map[string]
 	b, e := json.Marshal(task)
 	if e != nil {
 		return protocol.ObjectRef{}, protocol.Wrap(e)
+	}
+	if len(b) > 4<<20 {
+		return protocol.ObjectRef{}, protocol.Invalid("CSE task spec exceeds 4 MiB")
 	}
 	taskFile := filepath.Join(dir, "task.json")
 	if e = os.WriteFile(taskFile, b, 0o600); e != nil {
@@ -256,13 +275,6 @@ func (s *Runner) batch(ctx context.Context, id, command string, task map[string]
 		}
 	}
 	if e != nil {
-		// Failed attempts never own published receipts, so their partial output is disposable.
-		entries, _ := os.ReadDir(dir)
-		for _, entry := range entries {
-			if entry.Name() != "worker.log" && entry.Name() != "worker-stats.json" {
-				_ = os.RemoveAll(filepath.Join(dir, entry.Name()))
-			}
-		}
 		return protocol.ObjectRef{}, protocol.Wrap(e)
 	}
 	name := "candidate.json"
@@ -271,7 +283,21 @@ func (s *Runner) batch(ctx context.Context, id, command string, task map[string]
 	} else if command == "plan" {
 		name = "plan.json"
 	}
-	return protocol.Ref(filepath.Join(dir, name))
+	ref, err := protocol.Ref(filepath.Join(dir, name))
+	if err != nil {
+		return protocol.ObjectRef{}, err
+	}
+	if s.DiskQuota > 0 {
+		used, err := directoryUsage(s.Objects.Root)
+		if err != nil {
+			return protocol.ObjectRef{}, err
+		}
+		if used > s.DiskQuota {
+			return protocol.ObjectRef{}, protocol.Invalid("snapshot disk-quota exceeded after export")
+		}
+	}
+	keep = true
+	return ref, nil
 }
 
 func (s *Runner) run(ctx context.Context, id string) error {
@@ -305,9 +331,6 @@ func (s *Runner) run(ctx context.Context, id string) error {
 		}
 		if e = protocol.ValidatePlan(j.Spec, plan); e != nil {
 			return e
-		}
-		if len(plan.Ranges) > 4096 {
-			return protocol.Invalid("demo supports at most 4096 ranges")
 		}
 		if e = s.update(id, func(j *Job) error {
 			if e := activeJob(j); e != nil {
@@ -387,6 +410,69 @@ func materializeRanges(ctx context.Context, workers int, ranges []protocol.Span,
 	return group.Wait()
 }
 
+// VerifyChunks streams each file and checks its immutable content reference.
+func VerifyChunks(ex protocol.Export) error {
+	for _, chunk := range ex.Chunks {
+		ref, err := protocol.Ref(chunk.URI)
+		if err != nil {
+			return err
+		}
+		if ref != chunk.ObjectRef {
+			return protocol.Invalid("snapshot chunk checksum mismatch")
+		}
+	}
+	return nil
+}
+
+// ExportRange creates a verified attempt without changing the publication journal.
+// An interrupted apply may need a replacement for lost local files.
+func (s *Runner) ExportRange(ctx context.Context, spec protocol.Spec, plan protocol.ObjectRef, r protocol.Span) (protocol.Export, error) {
+	var ex protocol.Export
+	attempt := 0
+	_, err := retryBatch(ctx, func() (protocol.ObjectRef, error) {
+		attempt++
+		if err := s.waitForSpace(ctx, spec.JobID); err != nil {
+			return protocol.ObjectRef{}, err
+		}
+		if attempt > 1 {
+			// Let a single range retry with no other processes consuming its quota.
+			s.admission.Lock()
+			defer s.admission.Unlock()
+		} else {
+			s.admission.RLock()
+			defer s.admission.RUnlock()
+		}
+		if err := ctx.Err(); err != nil {
+			return protocol.ObjectRef{}, protocol.Wrap(err)
+		}
+		ref, err := s.batch(ctx, spec.JobID, "materialize-range", map[string]any{
+			"spec": spec, "range": r, "plan_digest": plan.Digest, "chunk_bytes": 64 << 20,
+		})
+		if err != nil {
+			return ref, err
+		}
+		ex = protocol.Export{}
+		if err = protocol.Read(ref, &ex); err == nil {
+			err = protocol.ValidateExport(spec, plan, r, ex)
+		}
+		if err == nil {
+			err = VerifyChunks(ex)
+		}
+		if err != nil || len(ex.Chunks) == 0 {
+			_ = os.RemoveAll(filepath.Dir(ref.URI))
+		} else {
+			// Once validated, only chunks are needed. The journal persists the export.
+			for _, name := range []string{"task.json", "candidate.json", "worker.log", "worker-stats.json"} {
+				if e := os.Remove(filepath.Join(filepath.Dir(ref.URI), name)); e != nil && !os.IsNotExist(e) {
+					return protocol.ObjectRef{}, protocol.Wrap(e)
+				}
+			}
+		}
+		return ref, err
+	}, func() { s.Statistics.Retry("materialize-range") })
+	return ex, err
+}
+
 func (s *Runner) materialize(ctx context.Context, id string, j Job, r protocol.Span) error {
 	// A deterministic URI is the completion authority. Recover a published
 	// winner before launching work, then reconcile the append-only journal.
@@ -397,34 +483,9 @@ func (s *Runner) materialize(ctx context.Context, id string, j Job, r protocol.S
 		return e
 	}
 	if v == "" {
-		if e = s.waitForSpace(ctx, id); e != nil {
-			return e
-		}
-		ref, e := retryBatch(ctx, func() (protocol.ObjectRef, error) {
-			return s.batch(ctx, id, "materialize-range", map[string]any{
-				"spec":        j.Spec,
-				"range":       r,
-				"plan_digest": j.PlanRef.Digest,
-				"chunk_bytes": 64 << 20,
-			})
-		}, func() { s.Statistics.Retry("materialize-range") })
+		ex, e = s.ExportRange(ctx, j.Spec, j.PlanRef, r)
 		if e != nil {
 			return e
-		}
-		if e = protocol.Read(ref, &ex); e != nil {
-			return e
-		}
-		if e = protocol.ValidateExport(j.Spec, j.PlanRef, r, ex); e != nil {
-			return e
-		}
-		for _, chunk := range ex.Chunks {
-			info, e := os.Stat(chunk.URI)
-			if e != nil {
-				return protocol.Wrap(e)
-			}
-			if info.Size() != chunk.Size {
-				return protocol.Invalid("incomplete upload")
-			}
 		}
 		_, e = s.Objects.CAS(exportKey, "", ex)
 		if e != nil {
@@ -521,14 +582,25 @@ func (s *Runner) waitForSpace(ctx context.Context, id string) error {
 		if err != nil {
 			return err
 		}
-		reserve := int64(max(1, s.Workers)) * (64 << 20)
+		reserve := int64(64 << 20)
+		if s.DiskQuota > 0 && used+reserve >= s.DiskQuota {
+			attempts, err := chunkUsage(filepath.Join(s.Objects.Root, "br", id, "attempts"))
+			if err != nil {
+				return err
+			}
+			if attempts == 0 || used-attempts+reserve >= s.DiskQuota {
+				return protocol.Invalid("snapshot disk-quota cannot fit retained metadata and one chunk")
+			}
+		}
 		if int64(stat.Bavail*uint64(stat.Bsize)) >= s.MinFreeBytes && (s.DiskQuota == 0 || used+reserve < s.DiskQuota) {
 			if blocked {
 				return s.update(id, func(j *Job) error {
 					if err := activeJob(j); err != nil {
 						return err
 					}
-					j.Phase = "MATERIALIZING"
+					if j.Phase == "BLOCKED_SPACE" {
+						j.Phase = "MATERIALIZING"
+					}
 					return nil
 				})
 			}
@@ -538,6 +610,9 @@ func (s *Runner) waitForSpace(ctx context.Context, id string) error {
 			if err := s.update(id, func(j *Job) error {
 				if err := activeJob(j); err != nil {
 					return err
+				}
+				if j.Phase == "SOURCE_COMPLETE" {
+					return protocol.Invalid("insufficient space to repair snapshot range")
 				}
 				j.Phase = "BLOCKED_SPACE"
 				return nil
@@ -559,6 +634,12 @@ func (s *Runner) Status(id string) (Job, error) {
 	var j Job
 	if !validID(id) {
 		return j, protocol.Invalid("invalid export job ID")
+	}
+	s.mu.Lock()
+	failure := s.failures[id]
+	s.mu.Unlock()
+	if failure != nil {
+		return j, failure
 	}
 	digest, err := s.Objects.Read(key(id), &j)
 	if err != nil {

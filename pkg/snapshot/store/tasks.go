@@ -28,10 +28,15 @@ type Tasks struct {
 	Digest  string
 	Epoch   uint64
 	Plan    protocol.Plan
+	index   map[string]int
 }
 
 func (t Tasks) key(page int) string { return fmt.Sprintf("cdc/%s/tasks/%06d.json", t.Job, page) }
-func (t Tasks) Init() error {
+func (t *Tasks) Init() error {
+	t.index = make(map[string]int, len(t.Plan.Ranges))
+	for i, r := range t.Plan.Ranges {
+		t.index[r.RangeID] = i
+	}
 	for start := 0; start < len(t.Plan.Ranges); start += PageSize {
 		page := Page{Job: t.Job, PlanDigest: t.Digest, Epoch: t.Epoch}
 		end := min(start+PageSize, len(t.Plan.Ranges))
@@ -85,11 +90,17 @@ func (t Tasks) edit(index int, fn func(*Page) error, adopt bool) error {
 	return protocol.Invalid("task CAS contention")
 }
 
+func (t Tasks) Span(id string) (protocol.Span, bool) {
+	i, ok := t.index[id]
+	if !ok {
+		return protocol.Span{}, false
+	}
+	return t.Plan.Ranges[i], true
+}
+
 func (t Tasks) locate(id string) (int, int, error) {
-	for i, r := range t.Plan.Ranges {
-		if r.RangeID == id {
-			return i / PageSize, i % PageSize, nil
-		}
+	if i, ok := t.index[id]; ok {
+		return i / PageSize, i % PageSize, nil
 	}
 	return 0, 0, protocol.Invalid("unknown range %s", id)
 }

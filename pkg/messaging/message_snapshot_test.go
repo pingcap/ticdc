@@ -18,5 +18,7 @@ func TestSnapshotControlMessageRoundTripAndSafeDisplay(t *testing.T) {
 	decoded, err := decodeIOType(msg.Type, encoded)
 	require.NoError(t, err)
 	require.Equal(t, original, decoded)
+	require.Contains(t, fmt.Sprint(msg), "snapshot control message")
+	require.NotContains(t, fmt.Sprint(msg), fmt.Sprint(original.Payload))
 	require.NotContains(t, fmt.Sprint(msg), "test-only-credential")
 }

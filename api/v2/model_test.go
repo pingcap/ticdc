@@ -479,3 +479,13 @@ func TestReplicaConfigCodecConfigConversion(t *testing.T) {
 	require.NotNil(t, apiCfgBack.Sink.KafkaConfig.CodecConfig)
 	require.True(t, util.GetOrZero(apiCfgBack.Sink.KafkaConfig.CodecConfig.AvroIncludeBeforeValue))
 }
+
+func TestSnapshotOmitSensitiveData(t *testing.T) {
+	var cfg ReplicaConfig
+	require.NoError(t, json.Unmarshal([]byte(`{"snapshot":{"backup-uri":"s3://example/backup?sig=test-only"}}`), &cfg))
+	cfg.omitSensitiveData()
+	require.Empty(t, cfg.Snapshot.BackupURI)
+	cfg.Snapshot.BackupURI = "s3://example/backup"
+	cfg.omitSensitiveData()
+	require.Equal(t, "s3://example/backup", cfg.Snapshot.BackupURI)
+}

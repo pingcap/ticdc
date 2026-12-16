@@ -81,7 +81,7 @@ func (w *Writer) snapshotExecute(conn *sql.Conn, dmls *preparedDMLs, timeout tim
 	}
 	for i, query := range dmls.sqls {
 		stmt := s.statements[query]
-		if stmt == nil {
+		if stmt == nil && w.cfg.CachePrepStmts {
 			started := time.Now()
 			// Evict before PREPARE so the server-side count stays bounded, too.
 			if len(s.statements) >= snapshotStatementCacheSize {
@@ -103,7 +103,16 @@ func (w *Writer) snapshotExecute(conn *sql.Conn, dmls *preparedDMLs, timeout tim
 		// serialized by dmlSession. Execute directly in its active transaction;
 		// Tx.StmtContext would re-prepare a connection-bound statement.
 		started := time.Now()
-		res, err := stmt.ExecContext(ctx, dmls.values[i]...)
+		var res sql.Result
+		var err error
+		switch {
+		case stmt != nil:
+			res, err = stmt.ExecContext(ctx, dmls.values[i]...)
+		case tx != nil:
+			res, err = tx.ExecContext(ctx, query, dmls.values[i]...)
+		default:
+			res, err = conn.ExecContext(ctx, query, dmls.values[i]...)
+		}
 		if tx == nil {
 			s.observe("sql_exec_autocommit", started)
 		} else {

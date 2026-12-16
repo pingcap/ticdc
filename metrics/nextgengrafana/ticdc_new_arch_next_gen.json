@@ -29385,7 +29385,7 @@
           "targets": [
             {
               "exemplar": true,
-              "expr": "sum(rate(ticdc_snapshot_bytes_total{k8s_cluster=\"$k8s_cluster\", sharedpool_id=\"$tidb_cluster\", keyspace_name=~\"$keyspace_name\", changefeed=~\"$changefeed\"}[$__rate_interval])) by (keyspace_name, changefeed, stage)",
+              "expr": "sum(rate(ticdc_snapshot_bytes_total{k8s_cluster=\"$k8s_cluster\", sharedpool_id=\"$sharedpool_id\", keyspace_name=~\"$keyspace_name\", changefeed=~\"$changefeed\"}[$__rate_interval])) by (keyspace_name, changefeed, stage)",
               "format": "time_series",
               "interval": "",
               "intervalFactor": 1,
@@ -29482,7 +29482,7 @@
           "targets": [
             {
               "exemplar": true,
-              "expr": "sum(rate(ticdc_snapshot_rows_total{k8s_cluster=\"$k8s_cluster\", sharedpool_id=\"$tidb_cluster\", keyspace_name=~\"$keyspace_name\", changefeed=~\"$changefeed\"}[$__rate_interval])) by (keyspace_name, changefeed, stage)",
+              "expr": "sum(rate(ticdc_snapshot_rows_total{k8s_cluster=\"$k8s_cluster\", sharedpool_id=\"$sharedpool_id\", keyspace_name=~\"$keyspace_name\", changefeed=~\"$changefeed\"}[$__rate_interval])) by (keyspace_name, changefeed, stage)",
               "format": "time_series",
               "interval": "",
               "intervalFactor": 1,
@@ -29579,7 +29579,7 @@
           "targets": [
             {
               "exemplar": true,
-              "expr": "sum(ticdc_snapshot_active_workers{k8s_cluster=\"$k8s_cluster\", sharedpool_id=\"$tidb_cluster\", keyspace_name=~\"$keyspace_name\", changefeed=~\"$changefeed\"}) by (keyspace_name, changefeed, stage)",
+              "expr": "sum(ticdc_snapshot_active_workers{k8s_cluster=\"$k8s_cluster\", sharedpool_id=\"$sharedpool_id\", keyspace_name=~\"$keyspace_name\", changefeed=~\"$changefeed\"}) by (keyspace_name, changefeed, stage)",
               "format": "time_series",
               "interval": "",
               "intervalFactor": 1,
@@ -29676,7 +29676,7 @@
           "targets": [
             {
               "exemplar": true,
-              "expr": "max(ticdc_snapshot_resource{k8s_cluster=\"$k8s_cluster\", sharedpool_id=\"$tidb_cluster\", keyspace_name=~\"$keyspace_name\", changefeed=~\"$changefeed\",kind=~\"total_ranges|committed_ranges|ready_ranges\"}) by (keyspace_name, changefeed, kind)",
+              "expr": "max(ticdc_snapshot_resource{k8s_cluster=\"$k8s_cluster\", sharedpool_id=\"$sharedpool_id\", keyspace_name=~\"$keyspace_name\", changefeed=~\"$changefeed\",kind=~\"total_ranges|committed_ranges|ready_ranges\"}) by (keyspace_name, changefeed, kind)",
               "format": "time_series",
               "interval": "",
               "intervalFactor": 1,
@@ -29773,7 +29773,7 @@
           "targets": [
             {
               "exemplar": true,
-              "expr": "max(ticdc_snapshot_resource{k8s_cluster=\"$k8s_cluster\", sharedpool_id=\"$tidb_cluster\", keyspace_name=~\"$keyspace_name\", changefeed=~\"$changefeed\",kind=~\"inflight_bytes|write_memory_quota_bytes\"}) by (keyspace_name, changefeed, kind)",
+              "expr": "max(ticdc_snapshot_resource{k8s_cluster=\"$k8s_cluster\", sharedpool_id=\"$sharedpool_id\", keyspace_name=~\"$keyspace_name\", changefeed=~\"$changefeed\",kind=~\"inflight_bytes|write_memory_quota_bytes\"}) by (keyspace_name, changefeed, kind)",
               "format": "time_series",
               "interval": "",
               "intervalFactor": 1,
@@ -29870,7 +29870,7 @@
           "targets": [
             {
               "exemplar": true,
-              "expr": "max(ticdc_snapshot_resource{k8s_cluster=\"$k8s_cluster\", sharedpool_id=\"$tidb_cluster\", keyspace_name=~\"$keyspace_name\", changefeed=~\"$changefeed\",kind=~\"artifact_disk_bytes|disk_quota_bytes\"}) by (keyspace_name, changefeed, kind)",
+              "expr": "max(ticdc_snapshot_resource{k8s_cluster=\"$k8s_cluster\", sharedpool_id=\"$sharedpool_id\", keyspace_name=~\"$keyspace_name\", changefeed=~\"$changefeed\",kind=~\"artifact_disk_bytes|disk_quota_bytes\"}) by (keyspace_name, changefeed, kind)",
               "format": "time_series",
               "interval": "",
               "intervalFactor": 1,
@@ -29967,7 +29967,7 @@
           "targets": [
             {
               "exemplar": true,
-              "expr": "histogram_quantile(0.99,sum(rate(ticdc_snapshot_operation_duration_seconds_bucket{k8s_cluster=\"$k8s_cluster\", sharedpool_id=\"$tidb_cluster\", keyspace_name=~\"$keyspace_name\", changefeed=~\"$changefeed\",stage=\"sink_ack\"}[$__rate_interval])) by (le,keyspace_name,changefeed))",
+              "expr": "histogram_quantile(0.99,sum(rate(ticdc_snapshot_operation_duration_seconds_bucket{k8s_cluster=\"$k8s_cluster\", sharedpool_id=\"$sharedpool_id\", keyspace_name=~\"$keyspace_name\", changefeed=~\"$changefeed\",stage=\"sink_ack\"}[$__rate_interval])) by (le,keyspace_name,changefeed))",
               "format": "time_series",
               "interval": "",
               "intervalFactor": 1,
@@ -30064,7 +30064,7 @@
           "targets": [
             {
               "exemplar": true,
-              "expr": "histogram_quantile(0.99,sum(rate(ticdc_snapshot_operation_duration_seconds_bucket{k8s_cluster=\"$k8s_cluster\", sharedpool_id=\"$tidb_cluster\", keyspace_name=~\"$keyspace_name\", changefeed=~\"$changefeed\",stage=~\"plan|materialize-range|write_budget_wait\"}[$__rate_interval])) by (le,keyspace_name,changefeed,stage))",
+              "expr": "histogram_quantile(0.99,sum(rate(ticdc_snapshot_operation_duration_seconds_bucket{k8s_cluster=\"$k8s_cluster\", sharedpool_id=\"$sharedpool_id\", keyspace_name=~\"$keyspace_name\", changefeed=~\"$changefeed\",stage=~\"plan|materialize-range|write_budget_wait\"}[$__rate_interval])) by (le,keyspace_name,changefeed,stage))",
               "format": "time_series",
               "interval": "",
               "intervalFactor": 1,
@@ -30161,7 +30161,7 @@
           "targets": [
             {
               "exemplar": true,
-              "expr": "sum(ticdc_snapshot_errors_total{k8s_cluster=\"$k8s_cluster\", sharedpool_id=\"$tidb_cluster\", keyspace_name=~\"$keyspace_name\", changefeed=~\"$changefeed\"}) by (keyspace_name,changefeed,stage)",
+              "expr": "sum(ticdc_snapshot_errors_total{k8s_cluster=\"$k8s_cluster\", sharedpool_id=\"$sharedpool_id\", keyspace_name=~\"$keyspace_name\", changefeed=~\"$changefeed\"}) by (keyspace_name,changefeed,stage)",
               "format": "time_series",
               "interval": "",
               "intervalFactor": 1,
@@ -30170,7 +30170,7 @@
             },
             {
               "exemplar": true,
-              "expr": "sum(ticdc_snapshot_retries_total{k8s_cluster=\"$k8s_cluster\", sharedpool_id=\"$tidb_cluster\", keyspace_name=~\"$keyspace_name\", changefeed=~\"$changefeed\"}) by (keyspace_name,changefeed,stage)",
+              "expr": "sum(ticdc_snapshot_retries_total{k8s_cluster=\"$k8s_cluster\", sharedpool_id=\"$sharedpool_id\", keyspace_name=~\"$keyspace_name\", changefeed=~\"$changefeed\"}) by (keyspace_name,changefeed,stage)",
               "format": "time_series",
               "interval": "",
               "intervalFactor": 1,
@@ -30267,7 +30267,7 @@
           "targets": [
             {
               "exemplar": true,
-              "expr": "((max(ticdc_snapshot_stage_finished_timestamp_seconds{k8s_cluster=\"$k8s_cluster\", sharedpool_id=\"$tidb_cluster\", keyspace_name=~\"$keyspace_name\", changefeed=~\"$changefeed\",stage=\"export\"}) by (instance,keyspace_name,changefeed) > 0) or (0 * max(ticdc_snapshot_stage_started_timestamp_seconds{k8s_cluster=\"$k8s_cluster\", sharedpool_id=\"$tidb_cluster\", keyspace_name=~\"$keyspace_name\", changefeed=~\"$changefeed\",stage=\"export\"}) by (instance,keyspace_name,changefeed) + time())) - max(ticdc_snapshot_stage_started_timestamp_seconds{k8s_cluster=\"$k8s_cluster\", sharedpool_id=\"$tidb_cluster\", keyspace_name=~\"$keyspace_name\", changefeed=~\"$changefeed\",stage=\"export\"}) by (instance,keyspace_name,changefeed)",
+              "expr": "((max(ticdc_snapshot_stage_finished_timestamp_seconds{k8s_cluster=\"$k8s_cluster\", sharedpool_id=\"$sharedpool_id\", keyspace_name=~\"$keyspace_name\", changefeed=~\"$changefeed\",stage=\"export\"}) by (instance,keyspace_name,changefeed) > 0) or (0 * max(ticdc_snapshot_stage_started_timestamp_seconds{k8s_cluster=\"$k8s_cluster\", sharedpool_id=\"$sharedpool_id\", keyspace_name=~\"$keyspace_name\", changefeed=~\"$changefeed\",stage=\"export\"}) by (instance,keyspace_name,changefeed) + time())) - max(ticdc_snapshot_stage_started_timestamp_seconds{k8s_cluster=\"$k8s_cluster\", sharedpool_id=\"$sharedpool_id\", keyspace_name=~\"$keyspace_name\", changefeed=~\"$changefeed\",stage=\"export\"}) by (instance,keyspace_name,changefeed)",
               "format": "time_series",
               "interval": "",
               "intervalFactor": 1,
@@ -30276,7 +30276,7 @@
             },
             {
               "exemplar": true,
-              "expr": "((max(ticdc_snapshot_stage_finished_timestamp_seconds{k8s_cluster=\"$k8s_cluster\", sharedpool_id=\"$tidb_cluster\", keyspace_name=~\"$keyspace_name\", changefeed=~\"$changefeed\",stage=\"apply\"}) by (instance,keyspace_name,changefeed) > 0) or (0 * max(ticdc_snapshot_stage_started_timestamp_seconds{k8s_cluster=\"$k8s_cluster\", sharedpool_id=\"$tidb_cluster\", keyspace_name=~\"$keyspace_name\", changefeed=~\"$changefeed\",stage=\"apply\"}) by (instance,keyspace_name,changefeed) + time())) - max(ticdc_snapshot_stage_started_timestamp_seconds{k8s_cluster=\"$k8s_cluster\", sharedpool_id=\"$tidb_cluster\", keyspace_name=~\"$keyspace_name\", changefeed=~\"$changefeed\",stage=\"apply\"}) by (instance,keyspace_name,changefeed)",
+              "expr": "((max(ticdc_snapshot_stage_finished_timestamp_seconds{k8s_cluster=\"$k8s_cluster\", sharedpool_id=\"$sharedpool_id\", keyspace_name=~\"$keyspace_name\", changefeed=~\"$changefeed\",stage=\"apply\"}) by (instance,keyspace_name,changefeed) > 0) or (0 * max(ticdc_snapshot_stage_started_timestamp_seconds{k8s_cluster=\"$k8s_cluster\", sharedpool_id=\"$sharedpool_id\", keyspace_name=~\"$keyspace_name\", changefeed=~\"$changefeed\",stage=\"apply\"}) by (instance,keyspace_name,changefeed) + time())) - max(ticdc_snapshot_stage_started_timestamp_seconds{k8s_cluster=\"$k8s_cluster\", sharedpool_id=\"$sharedpool_id\", keyspace_name=~\"$keyspace_name\", changefeed=~\"$changefeed\",stage=\"apply\"}) by (instance,keyspace_name,changefeed)",
               "format": "time_series",
               "interval": "",
               "intervalFactor": 1,
@@ -30285,7 +30285,7 @@
             },
             {
               "exemplar": true,
-              "expr": "((max(ticdc_snapshot_stage_finished_timestamp_seconds{k8s_cluster=\"$k8s_cluster\", sharedpool_id=\"$tidb_cluster\", keyspace_name=~\"$keyspace_name\", changefeed=~\"$changefeed\",stage=\"overall\"}) by (instance,keyspace_name,changefeed) > 0) or (0 * max(ticdc_snapshot_stage_started_timestamp_seconds{k8s_cluster=\"$k8s_cluster\", sharedpool_id=\"$tidb_cluster\", keyspace_name=~\"$keyspace_name\", changefeed=~\"$changefeed\",stage=\"overall\"}) by (instance,keyspace_name,changefeed) + time())) - max(ticdc_snapshot_stage_started_timestamp_seconds{k8s_cluster=\"$k8s_cluster\", sharedpool_id=\"$tidb_cluster\", keyspace_name=~\"$keyspace_name\", changefeed=~\"$changefeed\",stage=\"overall\"}) by (instance,keyspace_name,changefeed)",
+              "expr": "((max(ticdc_snapshot_stage_finished_timestamp_seconds{k8s_cluster=\"$k8s_cluster\", sharedpool_id=\"$sharedpool_id\", keyspace_name=~\"$keyspace_name\", changefeed=~\"$changefeed\",stage=\"overall\"}) by (instance,keyspace_name,changefeed) > 0) or (0 * max(ticdc_snapshot_stage_started_timestamp_seconds{k8s_cluster=\"$k8s_cluster\", sharedpool_id=\"$sharedpool_id\", keyspace_name=~\"$keyspace_name\", changefeed=~\"$changefeed\",stage=\"overall\"}) by (instance,keyspace_name,changefeed) + time())) - max(ticdc_snapshot_stage_started_timestamp_seconds{k8s_cluster=\"$k8s_cluster\", sharedpool_id=\"$sharedpool_id\", keyspace_name=~\"$keyspace_name\", changefeed=~\"$changefeed\",stage=\"overall\"}) by (instance,keyspace_name,changefeed)",
               "format": "time_series",
               "interval": "",
               "intervalFactor": 1,
@@ -30382,7 +30382,7 @@
           "targets": [
             {
               "exemplar": true,
-              "expr": "sum by (keyspace_name,changefeed,worker)(rate(ticdc_snapshot_worker_acknowledged_bytes_total{k8s_cluster=\"$k8s_cluster\", sharedpool_id=\"$tidb_cluster\", keyspace_name=~\"$keyspace_name\", changefeed=~\"$changefeed\"}[$__rate_interval]))",
+              "expr": "sum by (keyspace_name,changefeed,worker)(rate(ticdc_snapshot_worker_acknowledged_bytes_total{k8s_cluster=\"$k8s_cluster\", sharedpool_id=\"$sharedpool_id\", keyspace_name=~\"$keyspace_name\", changefeed=~\"$changefeed\"}[$__rate_interval]))",
               "format": "time_series",
               "interval": "",
               "intervalFactor": 1,
@@ -30479,7 +30479,7 @@
           "targets": [
             {
               "exemplar": true,
-              "expr": "max by (keyspace_name,changefeed,worker)(ticdc_snapshot_worker_inflight_bytes{k8s_cluster=\"$k8s_cluster\", sharedpool_id=\"$tidb_cluster\", keyspace_name=~\"$keyspace_name\", changefeed=~\"$changefeed\"})",
+              "expr": "max by (keyspace_name,changefeed,worker)(ticdc_snapshot_worker_inflight_bytes{k8s_cluster=\"$k8s_cluster\", sharedpool_id=\"$sharedpool_id\", keyspace_name=~\"$keyspace_name\", changefeed=~\"$changefeed\"})",
               "format": "time_series",
               "interval": "",
               "intervalFactor": 1,
@@ -30576,7 +30576,7 @@
           "targets": [
             {
               "exemplar": true,
-              "expr": "sum by (keyspace_name,changefeed,worker)(ticdc_snapshot_kafka_producer_in_flight_requests{k8s_cluster=\"$k8s_cluster\", sharedpool_id=\"$tidb_cluster\", keyspace_name=~\"$keyspace_name\", changefeed=~\"$changefeed\"})",
+              "expr": "sum by (keyspace_name,changefeed,worker)(ticdc_snapshot_kafka_producer_in_flight_requests{k8s_cluster=\"$k8s_cluster\", sharedpool_id=\"$sharedpool_id\", keyspace_name=~\"$keyspace_name\", changefeed=~\"$changefeed\"})",
               "format": "time_series",
               "interval": "",
               "intervalFactor": 1,
@@ -30673,7 +30673,7 @@
           "targets": [
             {
               "exemplar": true,
-              "expr": "avg by (keyspace_name,changefeed,worker)(ticdc_snapshot_kafka_producer_request_latency_seconds{k8s_cluster=\"$k8s_cluster\", sharedpool_id=\"$tidb_cluster\", keyspace_name=~\"$keyspace_name\", changefeed=~\"$changefeed\"}) or (sum by (keyspace_name,changefeed,worker)(rate(ticdc_snapshot_kafka_producer_request_duration_seconds_sum{k8s_cluster=\"$k8s_cluster\", sharedpool_id=\"$tidb_cluster\", keyspace_name=~\"$keyspace_name\", changefeed=~\"$changefeed\"}[$__rate_interval])) / sum by (keyspace_name,changefeed,worker)(rate(ticdc_snapshot_kafka_producer_request_duration_seconds_count{k8s_cluster=\"$k8s_cluster\", sharedpool_id=\"$tidb_cluster\", keyspace_name=~\"$keyspace_name\", changefeed=~\"$changefeed\"}[$__rate_interval])))",
+              "expr": "avg by (keyspace_name,changefeed,worker)(ticdc_snapshot_kafka_producer_request_latency_seconds{k8s_cluster=\"$k8s_cluster\", sharedpool_id=\"$sharedpool_id\", keyspace_name=~\"$keyspace_name\", changefeed=~\"$changefeed\"}) or (sum by (keyspace_name,changefeed,worker)(rate(ticdc_snapshot_kafka_producer_request_duration_seconds_sum{k8s_cluster=\"$k8s_cluster\", sharedpool_id=\"$sharedpool_id\", keyspace_name=~\"$keyspace_name\", changefeed=~\"$changefeed\"}[$__rate_interval])) / sum by (keyspace_name,changefeed,worker)(rate(ticdc_snapshot_kafka_producer_request_duration_seconds_count{k8s_cluster=\"$k8s_cluster\", sharedpool_id=\"$sharedpool_id\", keyspace_name=~\"$keyspace_name\", changefeed=~\"$changefeed\"}[$__rate_interval])))",
               "format": "time_series",
               "interval": "",
               "intervalFactor": 1,
@@ -30799,7 +30799,7 @@
           "value": "$__all"
         },
         "datasource": "${DS_TEST-CLUSTER}",
-        "definition": "label_values({__name__=~\"ticdc_owner_checkpoint_ts_lag|ticdc_snapshot_rows_total\", k8s_cluster=\"$k8s_cluster\", sharedpool_id=\"$tidb_cluster\"}, keyspace_name)",
+        "definition": "label_values({__name__=~\"ticdc_owner_checkpoint_ts_lag|ticdc_snapshot_rows_total\", k8s_cluster=\"$k8s_cluster\", sharedpool_id=\"$sharedpool_id\"}, keyspace_name)",
         "description": null,
         "error": null,
         "hide": 0,
@@ -30809,7 +30809,7 @@
         "name": "keyspace_name",
         "options": [],
         "query": {
-          "query": "label_values({__name__=~\"ticdc_owner_checkpoint_ts_lag|ticdc_snapshot_rows_total\", k8s_cluster=\"$k8s_cluster\", sharedpool_id=\"$tidb_cluster\"}, keyspace_name)",
+          "query": "label_values({__name__=~\"ticdc_owner_checkpoint_ts_lag|ticdc_snapshot_rows_total\", k8s_cluster=\"$k8s_cluster\", sharedpool_id=\"$sharedpool_id\"}, keyspace_name)",
           "refId": "StandardVariableQuery"
         },
         "refresh": 2,
@@ -30830,7 +30830,7 @@
           "value": "$__all"
         },
         "datasource": "${DS_TEST-CLUSTER}",
-        "definition": "label_values({__name__=~\"ticdc_owner_checkpoint_ts_lag|ticdc_snapshot_rows_total\", k8s_cluster=\"$k8s_cluster\", sharedpool_id=\"$tidb_cluster\"}, changefeed)",
+        "definition": "label_values({__name__=~\"ticdc_owner_checkpoint_ts_lag|ticdc_snapshot_rows_total\", k8s_cluster=\"$k8s_cluster\", sharedpool_id=\"$sharedpool_id\"}, changefeed)",
         "description": null,
         "error": null,
         "hide": 0,
@@ -30840,7 +30840,7 @@
         "name": "changefeed",
         "options": [],
         "query": {
-          "query": "label_values({__name__=~\"ticdc_owner_checkpoint_ts_lag|ticdc_snapshot_rows_total\", k8s_cluster=\"$k8s_cluster\", sharedpool_id=\"$tidb_cluster\"}, changefeed)",
+          "query": "label_values({__name__=~\"ticdc_owner_checkpoint_ts_lag|ticdc_snapshot_rows_total\", k8s_cluster=\"$k8s_cluster\", sharedpool_id=\"$sharedpool_id\"}, changefeed)",
           "refId": "StandardVariableQuery"
         },
         "refresh": 2,

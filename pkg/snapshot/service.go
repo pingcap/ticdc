@@ -14,6 +14,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/common"
 	appcontext "github.com/pingcap/ticdc/pkg/common/context"
 	"github.com/pingcap/ticdc/pkg/config"
+	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/messaging"
 	"github.com/pingcap/ticdc/pkg/metrics"
 	"github.com/pingcap/ticdc/pkg/node"
@@ -67,6 +68,7 @@ type Service struct {
 	mc      messaging.MessageCenter
 	storage StorageGetter
 	mu      sync.Mutex
+	closed  bool
 	jobs    map[common.ChangeFeedID]*execution
 	waiters map[string]chan response
 }
@@ -94,9 +96,10 @@ func NewService(
 }
 func (s *Service) Name() string                  { return ServiceName }
 func (s *Service) Run(ctx context.Context) error { <-ctx.Done(); return nil }
-func (s *Service) Close(context.Context) error {
+func (s *Service) Close(ctx context.Context) error {
 	s.mc.DeRegisterHandler(controlTopic)
 	s.mu.Lock()
+	s.closed = true
 	jobs := make([]*execution, 0, len(s.jobs))
 	for _, j := range s.jobs {
 		j.cancel()
@@ -104,12 +107,40 @@ func (s *Service) Close(context.Context) error {
 	}
 	s.mu.Unlock()
 	for _, j := range jobs {
-		<-j.done
+		select {
+		case <-j.done:
+		case <-ctx.Done():
+			return protocol.Wrap(ctx.Err())
+		}
 	}
 	return nil
 }
 
-// Run is the only maintainer entry point. It waits for the original executor
+// Short retries absorb transient etcd outages. Ownership errors fence immediately.
+func retryMetadata(ctx context.Context, op func() error) error {
+	for attempt := 0; ; attempt++ {
+		err := op()
+		if attempt == 2 || !(errors.IsRetryableEtcdError(err) || errors.Is(err, context.DeadlineExceeded)) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return protocol.Wrap(ctx.Err())
+		case <-time.After(time.Duration(attempt+1) * 200 * time.Millisecond):
+		}
+	}
+}
+
+func (s *Service) load(ctx context.Context, cfg *config.ChangefeedConfig) (state *protocol.State, err error) {
+	err = retryMetadata(ctx, func() error {
+		var e error
+		state, e = s.repo.LoadSnapshot(ctx, cfg.ChangefeedID, cfg.Epoch)
+		return e
+	})
+	return
+}
+
+// Bootstrap is the only maintainer entry point. It waits for the original executor
 // through node-manager's grace period and only then rebinds to this CDC.
 func (s *Service) Bootstrap(ctx context.Context, cfg *config.ChangefeedConfig, keyspace uint32) error {
 	if err := Validate(cfg); err != nil {
@@ -119,7 +150,7 @@ func (s *Service) Bootstrap(ctx context.Context, cfg *config.ChangefeedConfig, k
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {
-		state, err := s.repo.LoadSnapshot(ctx, cfg.ChangefeedID, cfg.Epoch)
+		state, err := s.load(ctx, cfg)
 		if err != nil {
 			return err
 		}
@@ -145,7 +176,7 @@ func (s *Service) Bootstrap(ctx context.Context, cfg *config.ChangefeedConfig, k
 					state.Total = 0
 					state.Phase = "PREPARING"
 				}
-				if err = s.repo.Bind(ctx, cfg.ChangefeedID, cfg.Epoch, state, old); err != nil {
+				if err = retryMetadata(ctx, func() error { return s.repo.Bind(ctx, cfg.ChangefeedID, cfg.Epoch, state, old) }); err != nil {
 					return err
 				}
 			}
@@ -202,7 +233,13 @@ func (s *Service) poll(ctx context.Context, target node.ID, req request) (respon
 }
 
 func (s *Service) handle(_ context.Context, msg *messaging.TargetMessage) error {
-	m := msg.Message[0].(*protocol.Message)
+	if msg == nil || msg.Type != messaging.TypeSnapshot || len(msg.Message) != 1 {
+		return protocol.Invalid("invalid snapshot control envelope")
+	}
+	m, ok := msg.Message[0].(*protocol.Message)
+	if !ok || m == nil {
+		return protocol.Invalid("invalid snapshot control payload")
+	}
 	if m.Response {
 		var r response
 		if err := json.Unmarshal(m.Payload, &r); err != nil {
@@ -240,6 +277,9 @@ func (s *Service) handle(_ context.Context, msg *messaging.TargetMessage) error 
 func (s *Service) status(req request) response {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return response{Error: "snapshot service stopped"}
+	}
 	cfg := req.Config
 	j := s.jobs[cfg.ChangefeedID]
 	if j != nil && j.epoch != cfg.Epoch {
@@ -259,12 +299,28 @@ func (s *Service) status(req request) response {
 		ctx, cancel := context.WithCancel(s.ctx)
 		j = &execution{epoch: cfg.Epoch, cancel: cancel, done: make(chan struct{}), seen: time.Now()}
 		s.jobs[cfg.ChangefeedID] = j
-		go func() { defer close(j.done); j.err = s.execute(ctx, req) }()
+		go func() {
+			j.err = s.execute(ctx, req)
+			close(j.done)
+			cancel()
+			// Expire unobserved completions when the maintainer leaves or reads the commit directly.
+			time.AfterFunc(time.Minute, func() {
+				s.mu.Lock()
+				defer s.mu.Unlock()
+				if s.jobs[cfg.ChangefeedID] == j {
+					delete(s.jobs, cfg.ChangefeedID)
+				}
+			})
+		}()
 		go s.watch(ctx, cfg, j)
 	}
 	j.seen = time.Now()
 	select {
 	case <-j.done:
+		delete(s.jobs, cfg.ChangefeedID)
+		if errors.Is(j.err, context.Canceled) {
+			return response{}
+		}
 		if j.err != nil {
 			return response{Error: j.err.Error()}
 		}
@@ -284,14 +340,17 @@ func (s *Service) watch(ctx context.Context, cfg *config.ChangefeedConfig, j *ex
 		case <-j.done:
 			return
 		case <-ticker.C:
+			check, cancel := context.WithTimeout(ctx, 5*time.Second)
+			state, err := s.load(check, cfg)
+			cancel()
 			s.mu.Lock()
 			expired := time.Since(j.seen) > 15*time.Second
-			s.mu.Unlock()
-			state, err := s.repo.LoadSnapshot(ctx, cfg.ChangefeedID, cfg.Epoch)
 			if expired || err != nil || state == nil || state.Executor != s.self.AdvertiseAddr {
 				j.cancel()
+				s.mu.Unlock()
 				return
 			}
+			s.mu.Unlock()
 		}
 	}
 }
@@ -303,7 +362,7 @@ func (s *Service) execute(ctx context.Context, req request) error {
 	if err := Validate(cfg); err != nil {
 		return err
 	}
-	state, err := s.repo.LoadSnapshot(ctx, cfg.ChangefeedID, cfg.Epoch)
+	state, err := s.load(ctx, cfg)
 	if err != nil {
 		return err
 	}
@@ -318,6 +377,9 @@ func (s *Service) execute(ctx context.Context, req request) error {
 	if err = os.MkdirAll(dir, 0o700); err != nil {
 		return protocol.Wrap(err)
 	}
+	statistics := metrics.NewSnapshotStatistics(cfg.ChangefeedID.Keyspace(), cfg.ChangefeedID.Name())
+	statistics.Start("overall")
+	defer statistics.Finish("overall")
 	bundle, spans, err := s.freezeSchema(ctx, cfg)
 	if err != nil {
 		return err
@@ -327,12 +389,10 @@ func (s *Service) execute(ctx context.Context, req request) error {
 		Sink          *config.SinkConfig
 		TimeZone      string
 		CaseSensitive bool
-	}{cfg.SinkURI, cfg.SinkConfig, cfg.TimeZone, cfg.CaseSensitive})
+	}{destinationIdentity(cfg.SinkURI), cfg.SinkConfig, cfg.TimeZone, cfg.CaseSensitive})
 	if err != nil {
 		return protocol.Wrap(err)
 	}
-	statistics := metrics.NewSnapshotStatistics(cfg.ChangefeedID.Keyspace(), cfg.ChangefeedID.Name())
-	statistics.Start("overall")
 	statistics.Set("inflight_bytes", 0)
 	statistics.Set("write_memory_quota_per_worker_bytes", float64(cfg.Snapshot.InflightLimit()))
 	statistics.Set("write_memory_quota_bytes", float64(cfg.Snapshot.InflightLimit())*float64(cfg.Snapshot.ApplyConcurrency()))
@@ -378,6 +438,7 @@ func (s *Service) execute(ctx context.Context, req request) error {
 		CSEBinary:         server.SnapshotCSEBinary,
 		MinFreeBytes:      server.SnapshotMinFreeBytes,
 		Repository:        s.repo,
+		Executor:          s.self.AdvertiseAddr,
 		Capture:           writer,
 		Freeze: func() (bootstrap.SchemaBundle, []protocol.Span, error) {
 			return bundle, spans, nil
@@ -389,7 +450,6 @@ func (s *Service) execute(ctx context.Context, req request) error {
 	err = ctl.Run(ctx)
 	if err == nil {
 		statistics.Finish("apply")
-		statistics.Finish("overall")
 	} else {
 		statistics.Error("overall")
 	}
@@ -411,4 +471,51 @@ func (s *Service) freezeSchema(ctx context.Context, cfg *config.ChangefeedConfig
 	// TiDB's driver caches clients across OpenWithOptions calls. Their lifetime
 	// belongs to KeyspaceManager, including after this snapshot has completed.
 	return FreezeSchema(ctx, storage, cfg.StartTS, cfg)
+}
+
+// TryStop participates in the existing cascade-close handshake. An old
+// maintainer must not interrupt a job adopted by a newer owner.
+func (s *Service) TryStop(id common.ChangeFeedID, epoch uint64, removed bool) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if j := s.jobs[id]; j != nil {
+		if j.epoch > epoch {
+			return true
+		}
+		j.cancel()
+		select {
+		case <-j.done:
+			delete(s.jobs, id)
+		default:
+			return false
+		}
+	}
+	if removed {
+		metrics.RemoveSnapshotMetrics(id.Keyspace(), id.Name())
+	}
+	return true
+}
+
+// Keep the destination and output options frozen across password rotations.
+// In particular, do not erase the endpoint or topic when masking credentials.
+func destinationIdentity(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return raw
+	}
+	if u.User != nil {
+		u.User = url.User(u.User.Username())
+	}
+	q, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
+		return raw
+	}
+	for _, key := range []string{
+		"password", "sasl-password", "access-key", "secret-access-key", "access-key-id",
+		"secret-key", "session-token", "sig", "sas-token", "account-key",
+	} {
+		q.Del(key)
+	}
+	u.RawQuery = q.Encode()
+	return u.String()
 }
