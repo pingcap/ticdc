@@ -20,6 +20,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/pingcap/kvproto/pkg/keyspacepb"
 	"github.com/pingcap/log"
 	"github.com/pingcap/ticdc/pkg/common"
@@ -39,21 +40,22 @@ type schemaStoreGCKeeper struct {
 	pdCli        pd.Client
 	keyspaceMeta common.KeyspaceMeta
 	// gcServiceIDTag separates schema store GC services from user changefeeds.
-	gcServiceIDTag string
-	// gcServiceIDParts carries the keyspace/name pair used by the existing GC
-	// helper API to build a stable internal service ID.
+	gcServiceIDTag   string
 	gcServiceIDParts common.ChangeFeedID
 }
 
 func newSchemaStoreGCKeeper(pdCli pd.Client, keyspaceMeta common.KeyspaceMeta) *schemaStoreGCKeeper {
+	name := fmt.Sprintf("node_%s_keyspace_%d", sanitizeSchemaStoreNodeID(config.GetGlobalServerConfig().AdvertiseAddr), keyspaceMeta.ID)
+	if kerneltype.IsNextGen() {
+		// A timed-out delete can still reach PD after this keyspace reopens.
+		// Classic keeps its stable ID for stale service cleanup at startup.
+		name += "-" + uuid.NewString()
+	}
 	return &schemaStoreGCKeeper{
-		pdCli:          pdCli,
-		keyspaceMeta:   keyspaceMeta,
-		gcServiceIDTag: defaultSchemaStoreGcServiceID + schemaStoreGCServiceKeeperTag,
-		gcServiceIDParts: common.NewChangeFeedIDWithName(
-			fmt.Sprintf("node_%s_keyspace_%d", sanitizeSchemaStoreNodeID(config.GetGlobalServerConfig().AdvertiseAddr), keyspaceMeta.ID),
-			keyspaceMeta.Name,
-		),
+		pdCli:            pdCli,
+		keyspaceMeta:     keyspaceMeta,
+		gcServiceIDTag:   defaultSchemaStoreGcServiceID + schemaStoreGCServiceKeeperTag,
+		gcServiceIDParts: common.NewChangeFeedIDWithName(name, keyspaceMeta.Name),
 	}
 }
 
@@ -80,7 +82,7 @@ func (k *schemaStoreGCKeeper) refreshWithTs(ctx context.Context, ts uint64) erro
 	return gc.EnsureChangefeedStartTsSafety(
 		ctx,
 		k.pdCli,
-		gc.ChangefeedGCServiceID(k.gcServiceIDTag, k.gcServiceIDParts),
+		k.serviceID(),
 		k.keyspaceMeta.ID,
 		defaultGcServiceTTL,
 		startTs,
@@ -148,7 +150,7 @@ func (k *schemaStoreGCKeeper) refreshSafepoint(ctx context.Context, resolvedTs u
 
 // serviceID returns the exact PD GC service ID used by this schema store keeper.
 func (k *schemaStoreGCKeeper) serviceID() string {
-	return k.gcServiceIDTag + k.gcServiceIDParts.Keyspace() + "_" + k.gcServiceIDParts.Name()
+	return gc.ChangefeedGCServiceID(k.gcServiceIDTag, k.gcServiceIDParts)
 }
 
 // sanitizeSchemaStoreNodeID normalizes the node identity before embedding it in

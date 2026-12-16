@@ -127,12 +127,13 @@ type Controller struct {
 }
 
 type changefeedChange struct {
-	changefeedID common.ChangeFeedID
-	changefeed   *changefeed.Changefeed
-	state        config.FeedState
-	changeType   ChangeType
-	err          *config.RunningError
-	gcCheck      *gcCheckSnapshot
+	changefeedID   common.ChangeFeedID
+	changefeed     *changefeed.Changefeed
+	state          config.FeedState
+	changeType     ChangeType
+	err            *config.RunningError
+	heartbeatEpoch uint64
+	gcCheck        *gcCheckSnapshot
 }
 
 func newChangefeedChange(changefeed *changefeed.Changefeed, state config.FeedState, changeType ChangeType, err *config.RunningError) *changefeedChange {
@@ -754,7 +755,12 @@ func (c *Controller) handleSingleMaintainerStatus(
 		return nil
 	}
 
-	if !common.MaintainerEpochMatches(status.MaintainerEpoch, cf.GetInfo().Epoch) {
+	// Resume updates the status and backoff in place. Keep validation and the
+	// heartbeat update on the same side of that transition.
+	c.apiLock.RLock()
+	defer c.apiLock.RUnlock()
+	epoch := cf.GetInfo().Epoch
+	if !common.MaintainerEpochMatches(status.MaintainerEpoch, epoch) {
 		// A move bumps the owner epoch before the old maintainer is stopped. Its
 		// fenced terminal report is therefore expected to carry the previous
 		// epoch. Preserve the final committed checkpoint before adding the new
@@ -781,6 +787,9 @@ func (c *Controller) handleSingleMaintainerStatus(
 	}
 
 	change := c.updateChangefeedStatus(cf, cfID, status)
+	// Legacy maintainers can report epoch zero. Remember the owner that
+	// accepted this heartbeat even in that case.
+	change.heartbeatEpoch = epoch
 	return change
 }
 

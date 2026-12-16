@@ -125,6 +125,12 @@ func TestSchemaStoreGCKeeperLifecycle(t *testing.T) {
 	serviceID := keeper.serviceID()
 
 	require.Contains(t, serviceID, "node_127_0_0_1_8300")
+	other := newSchemaStoreGCKeeper(pdCli, common.DefaultKeyspace)
+	if kerneltype.IsClassic() {
+		require.Equal(t, serviceID, other.serviceID())
+	} else {
+		require.NotEqual(t, serviceID, other.serviceID())
+	}
 
 	ctx := context.Background()
 	require.NoError(t, keeper.initialize(ctx, 100))
@@ -244,7 +250,7 @@ func TestClassicKeeperStartsAfterStaleDeleteTimeout(t *testing.T) {
 	})
 }
 
-func TestNextGenKeeperReplacesStaleBarrierWithoutDelete(t *testing.T) {
+func TestNextGenKeeperSurvivesDelayedDeleteAndRetry(t *testing.T) {
 	if !kerneltype.IsNextGen() {
 		t.Skip("next-gen only")
 	}
@@ -255,17 +261,36 @@ func TestNextGenKeeperReplacesStaleBarrierWithoutDelete(t *testing.T) {
 	t.Cleanup(func() { config.StoreGlobalServerConfig(original) })
 	client, state := newMockGCServiceClientForSchemaStoreGC(t)
 	meta := common.KeyspaceMeta{ID: 42, Name: "test"}
-	keeper := newSchemaStoreGCKeeper(client, meta)
-	state.legacyServiceSafePoint[keeper.serviceID()] = 200
-	client.DeleteServiceSafePointV2Func = func(context.Context, uint32, string) (uint64, error) {
-		t.Fatal("re-registration must not depend on deleting a stale keeper")
+	old := newSchemaStoreGCKeeper(client, meta)
+	require.NoError(t, old.initialize(t.Context(), 200))
+	store := &schemaStore{
+		pdCli:                client,
+		pendingKeeperDeletes: []pendingKeeperDelete{{keeper: old, expiresAt: time.Now().Add(time.Hour)}},
+	}
+	deleteKeeper := client.DeleteServiceSafePointV2Func
+	var delayedID string
+	client.DeleteServiceSafePointV2Func = func(_ context.Context, _ uint32, id string) (uint64, error) {
+		delayedID = id
 		return 0, context.DeadlineExceeded
 	}
-	store := &schemaStore{pdCli: client}
+	store.deleteIdleKeepers(t.Context())
+	require.Equal(t, old.serviceID(), delayedID)
+	require.Len(t, store.pendingKeeperDeletes, 1)
+
+	keeper := newSchemaStoreGCKeeper(client, meta)
 	ts, err := store.acquireInitialGCSafePoint(t.Context(), meta, keeper)
 	require.NoError(t, err)
 	require.Equal(t, state.txnSafePoint, ts)
-	require.Equal(t, ts, state.legacyServiceSafePoint[keeper.serviceID()])
+	require.NotEqual(t, old.serviceID(), keeper.serviceID())
+	require.Len(t, state.legacyServiceSafePoint, 2)
+
+	// PD applies the timed-out request after the new barrier is installed.
+	_, err = deleteKeeper(t.Context(), meta.ID, delayedID)
+	require.NoError(t, err)
+	client.DeleteServiceSafePointV2Func = deleteKeeper
+	store.deleteIdleKeepers(t.Context())
+	require.Empty(t, store.pendingKeeperDeletes)
+	require.Equal(t, map[string]uint64{keeper.serviceID(): ts}, state.legacyServiceSafePoint)
 }
 
 func TestAcquireInitialGCSafePointCleansStaleKeeperService(t *testing.T) {

@@ -223,7 +223,7 @@ function run_next_gen() {
 
 	local pd_addr="http://$UP_PD_HOST_1:$UP_PD_PORT_1" server="http://$CDC_HOST:$CDC_PORT"
 	local pd_cluster_id keyspace_id keyspace_prefix safepoint_key keeper_key legacy first second start_ts target_ts
-	local old_create_key new_create_key
+	local old_create_key new_create_key new_keeper_key
 	local peer_keyspace=gc-safepoint-peer peer_keyspace_id peer_keyspace_prefix peer_safepoint_key peer_feed
 	pd_cluster_id=$(curl -fsS "$pd_addr/pd/api/v1/cluster" | grep -oE '"id"[[:space:]]*:[[:space:]]*[0-9]+' | grep -oE '[0-9]+$')
 	keyspace_id=$(curl -fsS "$pd_addr/pd/api/v2/keyspaces/$KEYSPACE_NAME" | jq -er '.id')
@@ -290,6 +290,9 @@ function run_next_gen() {
 		disable_failpoint --name "$SKIP_GC_UPDATE_FAILPOINT"
 		ensure 8 check_safepoint_cleared "$pd_addr" "$new_create_key"
 		ensure 5 get_schema_store_keeper_key "$pd_addr" "${keyspace_prefix}cdc_schema_store-keeper-"
+		new_keeper_key=$(get_schema_store_keeper_key "$pd_addr" "${keyspace_prefix}cdc_schema_store-keeper-")
+		[ "$new_keeper_key" != "$keeper_key" ]
+		keeper_key=$new_keeper_key
 		ensure 5 get_safepoint_key "$pd_addr" "${keyspace_prefix}ticdc-default-"
 		cdc_cli_changefeed resume --server="$server" --changefeed-id="$first" --no-confirm
 		ensure 8 check_changefeed_state "$pd_addr" "$first" finished null

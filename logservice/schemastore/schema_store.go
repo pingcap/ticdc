@@ -369,6 +369,11 @@ func (s *keyspaceSchemaStore) waitResolvedTs(ctx context.Context, tableID int64,
 	}
 }
 
+type pendingKeeperDelete struct {
+	keeper    *schemaStoreGCKeeper
+	expiresAt time.Time
+}
+
 type schemaStore struct {
 	pdClock pdutil.Clock
 	pdCli   pd.Client
@@ -384,9 +389,8 @@ type schemaStore struct {
 	// Only the idle check loop consumes this snapshot. Keep IDs so a sweep
 	// cannot retain closed stores or starve older entries as new ones arrive.
 	idleCheckQueue []uint32
-	// The idle loop drains this FIFO after retiring local stores. A canceled
-	// placeholder in keyspaceSchemaStoreMap serializes deletion with registration.
-	pendingKeeperDeletes []*keyspaceSchemaStore
+	// The idle loop owns this FIFO. Close snapshots it under keyspaceLocker.
+	pendingKeeperDeletes []pendingKeeperDelete
 	// A tombstone keyspace cannot become enabled again and its ID cannot be
 	// reused. Remember it after teardown so a later API call cannot recreate the
 	// schema store and its background tasks.
@@ -482,6 +486,7 @@ func (s *schemaStore) Close(ctx context.Context) error {
 
 	s.keyspaceLocker.RLock()
 	stores := maps.Clone(s.keyspaceSchemaStoreMap)
+	pending := slices.Clone(s.pendingKeeperDeletes)
 	s.keyspaceLocker.RUnlock()
 
 	// Share one cleanup deadline across all keepers, including failed idle
@@ -509,6 +514,12 @@ func (s *schemaStore) Close(ctx context.Context) error {
 		if store.gcKeeper != nil && cleanupCtx.Err() == nil {
 			closeSchemaStoreGCKeeper(cleanupCtx, store.gcKeeper)
 		}
+	}
+	for _, task := range pending {
+		if cleanupCtx.Err() != nil {
+			break
+		}
+		closeSchemaStoreGCKeeper(cleanupCtx, task.keeper)
 	}
 	log.Info("schema store closed", zap.Uint32s("keyspaceIDs", keyspaceIDs))
 	return nil
@@ -915,11 +926,12 @@ func (s *schemaStore) retireIdleKeyspace(ctx context.Context, store *keyspaceSch
 		s.keyspaceLocker.Lock()
 		defer s.keyspaceLocker.Unlock()
 		if closed && s.ctx.Err() == nil && s.keyspaceSchemaStoreMap[meta.ID] == store {
-			// Keep only the canceled context and keeper. The closed store can
-			// retain large schema maps and DDL history while PD is unavailable.
-			pending := &keyspaceSchemaStore{ctx: store.ctx, gcKeeper: store.gcKeeper}
-			s.keyspaceSchemaStoreMap[meta.ID] = pending
-			s.pendingKeeperDeletes = append(s.pendingKeeperDeletes, pending)
+			// A new registration has its own service ID. Only the retired
+			// keeper needs to survive until deletion or its last TTL expires.
+			delete(s.keyspaceSchemaStoreMap, meta.ID)
+			s.pendingKeeperDeletes = append(s.pendingKeeperDeletes, pendingKeeperDelete{
+				keeper: store.gcKeeper, expiresAt: time.Now().Add(defaultGcServiceTTL * time.Second),
+			})
 		}
 		store.retirementDone = nil
 		close(done)
@@ -956,29 +968,16 @@ func (s *schemaStore) deleteIdleKeepers(ctx context.Context) {
 			return
 		}
 		pending := s.pendingKeeperDeletes[0]
-		s.pendingKeeperDeletes[0] = nil
-		s.pendingKeeperDeletes = s.pendingKeeperDeletes[1:]
-		id := pending.gcKeeper.keyspaceMeta.ID
-
-		s.keyspaceLocker.Lock()
-		// A new registration replaces the keeper under the same service ID.
-		// Never delete that new barrier.
-		if s.ctx.Err() != nil || s.keyspaceSchemaStoreMap[id] != pending {
-			s.keyspaceLocker.Unlock()
-			continue
+		var err error
+		if time.Now().Before(pending.expiresAt) {
+			err = pending.keeper.close(deleteCtx)
 		}
-		pending.retirementDone = make(chan struct{})
-		s.keyspaceLocker.Unlock()
-
-		err := pending.gcKeeper.close(deleteCtx)
 		s.keyspaceLocker.Lock()
-		if err == nil {
-			delete(s.keyspaceSchemaStoreMap, id)
-		} else {
+		s.pendingKeeperDeletes[0] = pendingKeeperDelete{}
+		s.pendingKeeperDeletes = s.pendingKeeperDeletes[1:]
+		if err != nil {
 			s.pendingKeeperDeletes = append(s.pendingKeeperDeletes, pending)
 		}
-		close(pending.retirementDone)
-		pending.retirementDone = nil
 		s.keyspaceLocker.Unlock()
 	}
 }
@@ -1033,8 +1032,8 @@ func (s *schemaStore) acquireInitialGCSafePoint(
 ) (uint64, error) {
 	// In Classic, try to exclude our own stale service from the minimum.
 	// If deletion fails the resulting lower bound may be older, but installing
-	// protection at that exact timestamp is still safe. Next-Gen can directly
-	// replace its barrier. Neither mode needs to wait for successful deletion.
+	// protection at that exact timestamp is still safe. Next-Gen registers a
+	// distinct barrier and any keeper left by a crashed process expires by TTL.
 	if kerneltype.IsClassic() {
 		closeSchemaStoreGCKeeper(ctx, gcKeeper)
 	}

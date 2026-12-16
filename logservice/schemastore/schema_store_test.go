@@ -381,15 +381,9 @@ func TestPruneIdleKeyspaces(t *testing.T) {
 	require.ErrorIs(t, keyspaceCtx.Err(), context.Canceled)
 	require.False(t, subClient.contains(subID))
 	require.Contains(t, gcState.legacyServiceSafePoint, keeper.serviceID())
-	pending := store.keyspaceSchemaStoreMap[meta.ID]
-	require.NotSame(t, keyspaceStore, pending)
-	require.Same(t, keeper, pending.gcKeeper)
-	require.False(t, pending.acquire())
-	require.Nil(t, pending.dataStorage)
-	require.Nil(t, pending.unsortedCache)
-	require.Nil(t, pending.ddlJobFetcher)
+	require.NotContains(t, store.keyspaceSchemaStoreMap, meta.ID)
 	require.Len(t, store.pendingKeeperDeletes, 1)
-	require.Same(t, pending, store.pendingKeeperDeletes[0])
+	require.Same(t, keeper, store.pendingKeeperDeletes[0].keeper)
 
 	pdCli.DeleteServiceSafePointV2Func = deleteKeeper
 	store.pruneIdleKeyspaces(ctx)
@@ -412,15 +406,12 @@ func TestIdleKeeperDeletionBudget(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		pdCli, _ := newMockGCServiceClientForSchemaStoreGC(t)
 		store := &schemaStore{ctx: t.Context(), keyspaceSchemaStoreMap: make(map[uint32]*keyspaceSchemaStore)}
-		closed, cancel := context.WithCancel(t.Context())
-		cancel()
 		const total = schemaStoreIdleCheckBatchSize + 1
 		for id := range uint32(total) {
-			pending := &keyspaceSchemaStore{
-				ctx: closed, gcKeeper: newSchemaStoreGCKeeper(pdCli, common.KeyspaceMeta{ID: id}),
-			}
-			store.keyspaceSchemaStoreMap[id] = pending
-			store.pendingKeeperDeletes = append(store.pendingKeeperDeletes, pending)
+			store.pendingKeeperDeletes = append(store.pendingKeeperDeletes, pendingKeeperDelete{
+				keeper:    newSchemaStoreGCKeeper(pdCli, common.KeyspaceMeta{ID: id}),
+				expiresAt: time.Now().Add(defaultGcServiceTTL * time.Second),
+			})
 		}
 
 		var attempted []uint32
@@ -440,29 +431,12 @@ func TestIdleKeeperDeletionBudget(t *testing.T) {
 			return 0, ctx.Err()
 		}
 		start := time.Now()
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			store.pruneIdleKeyspaces(t.Context())
-		}()
-		synctest.Wait()
-		// Registration must wait for the in-flight delete of the same ID.
-		requestCtx, stop := context.WithCancel(t.Context())
-		registered := make(chan error, 1)
-		go func() {
-			registered <- store.RegisterKeyspace(requestCtx, common.KeyspaceMeta{ID: total - 1})
-		}()
-		synctest.Wait()
-		require.Empty(t, registered)
-		stop()
-		require.ErrorIs(t, <-registered, context.Canceled)
-		<-done
+		store.pruneIdleKeyspaces(t.Context())
 		require.Equal(t, schemaStoreGCDeleteTimeout, time.Since(start))
 		require.Equal(t, []uint32{total - 1}, attempted)
 
-		// A new store has taken over the same service ID before the retry.
-		replacement := &keyspaceSchemaStore{ctx: t.Context()}
-		store.keyspaceSchemaStoreMap[0] = replacement
+		// Expired keepers no longer need retries.
+		store.pendingKeeperDeletes[0].expiresAt = time.Now()
 		attempted = nil
 		pdCli.DeleteServiceSafePointV2Func = func(_ context.Context, id uint32, _ string) (uint64, error) {
 			attempted = append(attempted, id)
@@ -473,7 +447,6 @@ func TestIdleKeeperDeletionBudget(t *testing.T) {
 		require.Len(t, attempted, total-1)
 		require.NotContains(t, attempted, uint32(0))
 		require.Empty(t, store.pendingKeeperDeletes)
-		require.Same(t, replacement, store.keyspaceSchemaStoreMap[0])
 	})
 }
 
