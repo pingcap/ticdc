@@ -275,6 +275,7 @@ func (db *ChangefeedDB) Resume(cf *Changefeed, info *config.ChangeFeedInfo, chec
 	status := cf.GetStatusForResume()
 	status.CheckpointTs = checkpointTs
 	cf.info.Store(info)
+	cf.lastResumeEpoch = info.Epoch
 	cf.status.Store(status)
 	cf.SetLastSavedCheckPointTs(checkpointTs)
 	db.moveToSchedulingQueueLocked(cf.ID, true, overwrite)

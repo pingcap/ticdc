@@ -305,6 +305,8 @@ func TestSkipDeletingSharedGCBarrier(t *testing.T) {
 	client.err = nil
 	client.meta = &keyspacepb.KeyspaceMeta{Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: keyspace.ID}}
 	checkDelete(t.Context(), nil)
+	client.meta.Config = map[string]string{"gc_management_type": "unified", "safe_point_version": "v2"}
+	checkDelete(t.Context(), nil)
 }
 
 func scopedGCClient(pdClient *MockPDClient, id uint32) *keyspaceGCClient {
@@ -380,7 +382,9 @@ func TestGetAndDeleteKeyspaceGCSafepointUseServiceSafePointV2WhenEnabled(t *test
 	require.Equal(t, minSafePoint, gotMinSafePoint)
 	require.Equal(t, 1, getServiceSafePointV2Calls)
 
-	manager := &gcManager{pdClient: scopedGCClient(pdClient, keyspaceID), gcServiceID: serviceID}
+	client := scopedGCClient(pdClient, keyspaceID)
+	client.meta.Config = map[string]string{"safe_point_version": "v2"}
+	manager := &gcManager{pdClient: client, gcServiceID: serviceID}
 	require.NoError(t, manager.DeleteKeyspaceGCBarrier(ctx, common.KeyspaceMeta{ID: keyspaceID, Name: "test"}))
 	require.Equal(t, 1, deleteServiceSafePointV2Calls)
 }

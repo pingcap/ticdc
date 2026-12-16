@@ -47,9 +47,9 @@ type Changefeed struct {
 	status *atomic.Pointer[heartbeatpb.MaintainerStatus]
 
 	// Serialize accepted heartbeats with the in-memory part of a manual resume.
-	statusMu    sync.Mutex
-	backoff     *Backoff
-	failedEpoch uint64
+	statusMu        sync.Mutex
+	backoff         *Backoff
+	lastResumeEpoch uint64
 }
 
 // NewChangefeed creates a new changefeed instance
@@ -158,12 +158,10 @@ func (c *Changefeed) ShouldRun() bool {
 	return c.backoff.ShouldRun()
 }
 
-// FailedAt reports whether this heartbeat still owns the terminal backoff state.
-// Automatic retries can advance the owner epoch, but only resume clears failure.
-func (c *Changefeed) FailedAt(epoch uint64) bool {
-	c.statusMu.Lock()
-	defer c.statusMu.Unlock()
-	return c.backoff.failed.Load() && c.failedEpoch == epoch
+// LastResumeEpoch is the owner epoch installed by the last manual resume.
+// The coordinator serializes reads and resumes with apiLock.
+func (c *Changefeed) LastResumeEpoch() uint64 {
+	return c.lastResumeEpoch
 }
 
 // UpdateStatusForEpoch rechecks the owner after validation, including when
@@ -174,11 +172,7 @@ func (c *Changefeed) UpdateStatusForEpoch(epoch uint64, status *heartbeatpb.Main
 	if c.GetInfo().Epoch != epoch {
 		return false, config.StateNormal, nil
 	}
-	changed, state, err := c.UpdateStatus(status)
-	if changed && state == config.StateFailed {
-		c.failedEpoch = epoch
-	}
-	return changed, state, err
+	return c.UpdateStatus(status)
 }
 
 // UpdateStatus updates the changefeed status

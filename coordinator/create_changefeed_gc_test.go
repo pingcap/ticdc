@@ -422,6 +422,37 @@ func TestCreateWaitingForRemovalDoesNotBlockHeartbeats(t *testing.T) {
 	})
 }
 
+func TestQueuedRecoverySurvivesWarningEpochBump(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	backend := mock_changefeed.NewMockBackend(ctrl)
+	co, db := newTestCoordinatorWithGCManager(t, backend, gc.NewMockManager(ctrl))
+	id := common.NewChangeFeedIDWithName("recover", "ks")
+	info := &config.ChangeFeedInfo{
+		ChangefeedID: id, Epoch: 1, State: config.StateNormal,
+		Config: config.GetDefaultReplicaConfig(), SinkURI: "blackhole://",
+	}
+	cf := changefeed.NewChangefeed(id, info, 100, false)
+	db.AddReplicatingMaintainer(cf, "node1")
+	// Both heartbeats are accepted before the warning bumps the owner epoch.
+	warning := co.controller.handleSingleMaintainerStatus("node1", &heartbeatpb.MaintainerStatus{
+		CheckpointTs: 100, MaintainerEpoch: 1, Err: []*heartbeatpb.RunningError{{Code: "CDC:ErrChangefeedRetryable"}},
+	}, id)
+	recovery := co.controller.handleSingleMaintainerStatus("node1", &heartbeatpb.MaintainerStatus{
+		CheckpointTs: 200, MaintainerEpoch: 1,
+	}, id)
+	require.Equal(t, config.StateWarning, warning.state)
+	require.Equal(t, ChangeStateAndTs, recovery.changeType)
+	require.Equal(t, config.StateNormal, recovery.state)
+	mockBumpChangefeedEpoch(backend, map[common.ChangeFeedID]*changefeed.ChangefeedMetaWrapper{id: {Info: info}})
+	require.NoError(t, co.handleStateChange(t.Context(), warning))
+	require.Greater(t, cf.GetInfo().Epoch, info.Epoch)
+	require.Equal(t, config.StateWarning, cf.GetInfo().State)
+	backend.EXPECT().UpdateChangefeed(gomock.Any(), gomock.Any(), uint64(200), config.ProgressNone).Return(nil)
+	require.NoError(t, co.handleStateChange(t.Context(), recovery))
+	require.Equal(t, config.StateNormal, cf.GetInfo().State)
+	require.Nil(t, cf.GetInfo().Error)
+}
+
 func TestQueuedFailureSurvivesWarningEpochBump(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	backend := mock_changefeed.NewMockBackend(ctrl)

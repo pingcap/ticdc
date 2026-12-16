@@ -331,10 +331,10 @@ func (c *coordinator) handleStateChange(
 		if cf != event.changefeed || !shouldRunChangefeed(currentInfo.State) {
 			return nil
 		}
-		// A queued warning can bump the epoch after a terminal heartbeat has
-		// already disabled scheduling. Persist that failure unless resume reset it.
-		if currentInfo.Epoch != event.heartbeatEpoch &&
-			(event.state != config.StateFailed || !cf.FailedAt(event.heartbeatEpoch)) {
+		// Only a manual resume invalidates queued terminal reports. A warning
+		// also bumps the owner epoch, but its queued recovery is still valid.
+		if (event.state == config.StateFinished || event.state == config.StateFailed) &&
+			event.heartbeatEpoch < cf.LastResumeEpoch() {
 			return nil
 		}
 	}
