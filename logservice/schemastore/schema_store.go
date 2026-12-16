@@ -380,6 +380,9 @@ type schemaStore struct {
 	// Only the idle check loop consumes this snapshot. Keep IDs so a sweep
 	// cannot retain closed stores or starve older entries as new ones arrive.
 	idleCheckQueue []uint32
+	// The idle loop drains this FIFO after retiring local stores. A canceled
+	// placeholder in keyspaceSchemaStoreMap serializes deletion with registration.
+	pendingKeeperDeletes []*keyspaceSchemaStore
 	// A tombstone keyspace cannot become enabled again and its ID cannot be
 	// reused. Remember it after teardown so a later API call cannot recreate the
 	// schema store and its background tasks.
@@ -809,6 +812,8 @@ func (s *schemaStore) registerKeyspaceLocked(ctx context.Context, keyspaceMeta c
 }
 
 func (s *schemaStore) pruneIdleKeyspaces(ctx context.Context) {
+	// Retry even if metadata reads fail or there are no new candidates.
+	defer s.deleteIdleKeepers(ctx)
 	if len(s.idleCheckQueue) == 0 {
 		s.keyspaceLocker.RLock()
 		s.idleCheckQueue = slices.Collect(maps.Keys(s.keyspaceSchemaStoreMap))
@@ -829,15 +834,7 @@ func (s *schemaStore) pruneIdleKeyspaces(ctx context.Context) {
 		s.keyspaceLocker.RLock()
 		store := s.keyspaceSchemaStoreMap[id]
 		s.keyspaceLocker.RUnlock()
-		if store == nil {
-			continue
-		}
-		if store.ctx.Err() != nil {
-			// A canceled store only needs its keeper deletion retried.
-			s.retireIdleKeyspace(ctx, store)
-			continue
-		}
-		if store.inUse() {
+		if store == nil || store.ctx.Err() != nil || store.inUse() {
 			continue
 		}
 		meta := store.gcKeeper.keyspaceMeta
@@ -892,7 +889,7 @@ func (s *schemaStore) retireIdleKeyspace(ctx context.Context, store *keyspaceSch
 		s.keyspaceLocker.Unlock()
 		return
 	}
-	if store.ctx.Err() == nil && store.inUse() {
+	if store.ctx.Err() != nil || store.inUse() {
 		s.keyspaceLocker.Unlock()
 		return
 	}
@@ -901,19 +898,22 @@ func (s *schemaStore) retireIdleKeyspace(ctx context.Context, store *keyspaceSch
 	done := make(chan struct{})
 	store.retirementDone = done
 	s.keyspaceLocker.Unlock()
-	keeperRemoved := false
+	closed := false
 	defer func() {
 		s.keyspaceLocker.Lock()
 		defer s.keyspaceLocker.Unlock()
-		if keeperRemoved && s.keyspaceSchemaStoreMap[meta.ID] == store {
-			delete(s.keyspaceSchemaStoreMap, meta.ID)
+		if closed && s.ctx.Err() == nil && s.keyspaceSchemaStoreMap[meta.ID] == store {
+			// Keep only the canceled context and keeper. The closed store can
+			// retain large schema maps and DDL history while PD is unavailable.
+			pending := &keyspaceSchemaStore{ctx: store.ctx, gcKeeper: store.gcKeeper}
+			s.keyspaceSchemaStoreMap[meta.ID] = pending
+			s.pendingKeeperDeletes = append(s.pendingKeeperDeletes, pending)
 		}
 		store.retirementDone = nil
 		close(done)
 	}()
 
-	// A canceled store only needs its keeper deletion retried.
-	if store.ctx.Err() == nil && !s.keyspaceHasNoChangefeeds(ctx, meta) {
+	if !s.keyspaceHasNoChangefeeds(ctx, meta) {
 		return
 	}
 
@@ -928,7 +928,47 @@ func (s *schemaStore) retireIdleKeyspace(ctx context.Context, store *keyspaceSch
 	if err := store.close(); err != nil {
 		log.Warn("close idle schema store failed", zap.Any("keyspace", meta), zap.Error(err))
 	}
-	keeperRemoved = closeSchemaStoreGCKeeper(meta.ID, store.gcKeeper) == nil
+	closed = true
+}
+
+func (s *schemaStore) deleteIdleKeepers(ctx context.Context) {
+	if len(s.pendingKeeperDeletes) == 0 {
+		return
+	}
+	// Share a single timeout across the batch. Failed attempts go to the
+	// back and cannot be retried again in the same pass.
+	deleteCtx, cancel := context.WithTimeout(ctx, schemaStoreGCDeleteTimeout)
+	defer cancel()
+	for range min(len(s.pendingKeeperDeletes), schemaStoreIdleCheckBatchSize) {
+		if deleteCtx.Err() != nil {
+			return
+		}
+		pending := s.pendingKeeperDeletes[0]
+		s.pendingKeeperDeletes[0] = nil
+		s.pendingKeeperDeletes = s.pendingKeeperDeletes[1:]
+		id := pending.gcKeeper.keyspaceMeta.ID
+
+		s.keyspaceLocker.Lock()
+		// A new registration clears the stale keeper before installing its
+		// own barrier under the same service ID. Never delete that new barrier.
+		if s.ctx.Err() != nil || s.keyspaceSchemaStoreMap[id] != pending {
+			s.keyspaceLocker.Unlock()
+			continue
+		}
+		pending.retirementDone = make(chan struct{})
+		s.keyspaceLocker.Unlock()
+
+		err := pending.gcKeeper.close(deleteCtx)
+		s.keyspaceLocker.Lock()
+		if err == nil {
+			delete(s.keyspaceSchemaStoreMap, id)
+		} else {
+			s.pendingKeeperDeletes = append(s.pendingKeeperDeletes, pending)
+		}
+		close(pending.retirementDone)
+		pending.retirementDone = nil
+		s.keyspaceLocker.Unlock()
+	}
 }
 
 func (s *schemaStore) newInitializationContext(ctx context.Context) (context.Context, context.CancelFunc) {

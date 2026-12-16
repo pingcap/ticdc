@@ -27,6 +27,7 @@ import (
 	pd "github.com/tikv/pd/client"
 	pdgc "github.com/tikv/pd/client/clients/gc"
 	"go.uber.org/zap"
+	"google.golang.org/grpc/status"
 )
 
 const (
@@ -195,7 +196,7 @@ func deleteServiceGCSafepointV2(
 				log.Warn("Delete service GC safepoint v2 failed, retry later",
 					zap.Uint32("keyspaceID", keyspaceID),
 					zap.String("serviceID", serviceID),
-					zap.Error(err))
+					zap.String("grpcCode", status.Code(err).String()))
 			}
 			return err
 		},
@@ -243,13 +244,15 @@ func getKeyspaceGCSafepoint(
 	return 0, err
 }
 
-func deleteKeyspaceGCSafepoint(
+// DeleteKeyspaceGCSafepoint lets callers without server configuration select the PD API.
+func DeleteKeyspaceGCSafepoint(
 	ctx context.Context,
 	pdCli GCServiceClient,
 	keyspaceID uint32,
 	serviceID string,
+	legacy bool,
 ) error {
-	if useLegacySafePointInNextGen() {
+	if legacy {
 		if legacyCli, ok := pdCli.(pdgc.LegacyClientV2); ok {
 			return deleteServiceGCSafepointV2(ctx, legacyCli, keyspaceID, serviceID)
 		}
@@ -337,7 +340,7 @@ func UnifyDeleteGcSafepoint(ctx context.Context, pdCli GCServiceClient, keyspace
 	if kerneltype.IsClassic() {
 		return removeServiceGCSafepoint(ctx, pdCli, serviceID)
 	}
-	return deleteKeyspaceGCSafepoint(ctx, pdCli, keyspaceID, serviceID)
+	return DeleteKeyspaceGCSafepoint(ctx, pdCli, keyspaceID, serviceID, useLegacySafePointInNextGen())
 }
 
 func useLegacySafePointInNextGen() bool {

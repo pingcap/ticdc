@@ -15,24 +15,26 @@ package cli
 
 import (
 	"context"
+	"slices"
+	"strings"
 
 	"github.com/pingcap/errors"
-	"github.com/pingcap/log"
 	"github.com/pingcap/ticdc/cmd/cdc/factory"
 	"github.com/pingcap/ticdc/cmd/util"
 	"github.com/pingcap/ticdc/pkg/config/kerneltype"
+	cerror "github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/etcd"
 	"github.com/pingcap/ticdc/pkg/txnutil/gc"
 	"github.com/spf13/cobra"
 	pd "github.com/tikv/pd/client"
-	"go.uber.org/zap"
 )
 
 // unsafeResetOptions defines flags for the `cli unsafe reset` command.
 type unsafeResetOptions struct {
-	clusterID  string
-	etcdClient *etcd.CDCEtcdClientImpl
-	pdClient   pd.Client
+	clusterID       string
+	legacySafepoint bool
+	etcdClient      *etcd.CDCEtcdClientImpl
+	pdClient        pd.Client
 }
 
 // newUnsafeResetOptions creates new unsafeResetOptions for the `cli unsafe reset` command.
@@ -66,6 +68,9 @@ func (o *unsafeResetOptions) complete(f factory.Factory) (err error) {
 
 func (o *unsafeResetOptions) addFlags(cmd *cobra.Command) {
 	cmd.Flags().StringVar(&o.clusterID, "cluster-id", "default", "cdc cluster id")
+	if kerneltype.IsNextGen() {
+		cmd.Flags().BoolVar(&o.legacySafepoint, "legacy-safepoint", false, "Delete keyspace service safepoints using the legacy PD V2 API")
+	}
 }
 
 // run runs the `cli unsafe reset` command.
@@ -106,8 +111,8 @@ func (o *unsafeResetOptions) run(cmd *cobra.Command) error {
 		if err != nil {
 			return errors.Trace(err)
 		}
-	} else {
-		removeKeyspaceGCBarrier(ctx, o.pdClient, o.etcdClient.GetGCServiceID(), keyspaceNameMap)
+	} else if err := o.removeKeyspaceGCBarrier(ctx, o.etcdClient.GetGCServiceID(), keyspaceNameMap); err != nil {
+		return err
 	}
 
 	cmd.Println("reset and all metadata truncated in PD!")
@@ -134,17 +139,24 @@ func newCmdReset(f factory.Factory, commonOptions *unsafeCommonOptions) *cobra.C
 	return command
 }
 
-func removeKeyspaceGCBarrier(ctx context.Context, pdCli pd.Client, serviceID string, keyspaceNameMap map[string]struct{}) {
+func (o *unsafeResetOptions) removeKeyspaceGCBarrier(ctx context.Context, serviceID string, keyspaceNameMap map[string]struct{}) error {
+	var failed []string
 	for keyspace := range keyspaceNameMap {
-		keyspaceMeta, err := pdCli.LoadKeyspace(ctx, keyspace)
+		keyspaceMeta, err := o.pdClient.LoadKeyspace(ctx, keyspace)
 		if err != nil {
-			log.Warn("load keyspace error", zap.String("keyspace", keyspace), zap.Error(err))
+			failed = append(failed, keyspace+" (lookup)")
 			continue
 		}
-		err = gc.UnifyDeleteGcSafepoint(ctx, pdCli, keyspaceMeta.GetId(), serviceID)
+		err = gc.DeleteKeyspaceGCSafepoint(ctx, o.pdClient, keyspaceMeta.GetId(), serviceID, o.legacySafepoint)
 		if err != nil {
-			log.Warn("DeleteGcSafepoint error", zap.Uint32("keyspaceID", keyspaceMeta.GetId()), zap.String("keyspace", keyspace), zap.String("serviceID", serviceID), zap.Error(err))
-			continue
+			failed = append(failed, keyspace+" (delete)")
 		}
 	}
+	if len(failed) > 0 {
+		slices.Sort(failed)
+		return cerror.ErrDeleteServiceSafepointFailed.GenWithStack(
+			"CDC metadata was cleared, but GC cleanup failed for service %s in keyspaces %s",
+			serviceID, strings.Join(failed, ", "))
+	}
+	return nil
 }
