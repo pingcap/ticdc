@@ -15,9 +15,11 @@ package schemastore
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/cockroachdb/pebble"
@@ -37,6 +39,7 @@ import (
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/stretchr/testify/require"
+	"go.etcd.io/etcd/api/v3/etcdserverpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.uber.org/zap"
 )
@@ -216,6 +219,76 @@ func TestSchemaStoreRejectsRegistrationAfterClose(t *testing.T) {
 	require.ErrorIs(t, store.RegisterKeyspace(context.Background(), keyspaceMeta), context.Canceled)
 }
 
+func idleCheckResponse(counts ...int64) *clientv3.TxnResponse {
+	resp := &clientv3.TxnResponse{Succeeded: true}
+	for _, count := range counts {
+		resp.Responses = append(resp.Responses, &etcdserverpb.ResponseOp{
+			Response: &etcdserverpb.ResponseOp_ResponseRange{ResponseRange: &etcdserverpb.RangeResponse{Count: count}},
+		})
+	}
+	return resp
+}
+
+func TestPruneIdleKeyspacesBatchesAndLimitsReads(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		cli := etcd.NewMockClient(ctrl)
+		cdcEtcd := etcd.NewMockCDCEtcdClient(ctrl)
+		cdcEtcd.EXPECT().GetClusterID().Return("cluster").AnyTimes()
+		cdcEtcd.EXPECT().GetEtcdClient().Return(cli).AnyTimes()
+		store := &schemaStore{
+			ctx:                    t.Context(),
+			etcdCli:                cdcEtcd,
+			keyspaceSchemaStoreMap: make(map[uint32]*keyspaceSchemaStore),
+		}
+		const total = schemaStoreIdleCheckBatchSize*2 + 3
+		remaining := make(map[string]bool)
+		for i := range total {
+			meta := common.KeyspaceMeta{ID: uint32(i), Name: fmt.Sprintf("ks%d", i)}
+			store.keyspaceSchemaStoreMap[meta.ID] = &keyspaceSchemaStore{
+				ctx: t.Context(), gcKeeper: &schemaStoreGCKeeper{keyspaceMeta: meta},
+			}
+			remaining[etcd.GetEtcdKeyChangeFeedList("cluster", meta.Name)+"/"] = true
+		}
+		var rechecked []string
+		cli.EXPECT().Txn(gomock.Any(), nil, gomock.Any(), nil).Times(3).DoAndReturn(
+			func(_ context.Context, _ []clientv3.Cmp, ops, _ []clientv3.Op) (*clientv3.TxnResponse, error) {
+				require.Len(t, ops, min(len(remaining), schemaStoreIdleCheckBatchSize))
+				counts := make([]int64, len(ops))
+				for i, op := range ops {
+					prefix := string(op.KeyBytes())
+					require.True(t, remaining[prefix])
+					delete(remaining, prefix)
+					require.True(t, op.IsGet() && op.IsCountOnly())
+					require.True(t, op.IsSerializable())
+					require.Equal(t, clientv3.GetPrefixRangeEnd(prefix), string(op.RangeBytes()))
+					counts[i] = 1
+				}
+				if len(remaining) == 0 {
+					counts[0], counts[2] = 0, 0
+					rechecked = []string{string(ops[0].KeyBytes()), string(ops[2].KeyBytes())}
+				}
+				return idleCheckResponse(counts...), nil
+			})
+		// The second read observes newly created feeds and prevents retirement.
+		cli.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(2).DoAndReturn(
+			func(_ context.Context, prefix string, opts ...clientv3.OpOption) (*clientv3.GetResponse, error) {
+				require.False(t, clientv3.OpGet(prefix, opts...).IsSerializable())
+				require.Equal(t, rechecked[0], prefix)
+				rechecked = rechecked[1:]
+				return &clientv3.GetResponse{Count: 1}, nil
+			})
+		start := time.Now()
+		for i := range 3 {
+			store.pruneIdleKeyspaces(t.Context())
+			require.Len(t, remaining, max(0, total-(i+1)*schemaStoreIdleCheckBatchSize))
+		}
+		require.Empty(t, rechecked)
+		require.GreaterOrEqual(t, time.Since(start), schemaStoreIdleCheckInterval/schemaStoreIdleCheckBatchSize)
+		require.Len(t, store.keyspaceSchemaStoreMap, total)
+	})
+}
+
 func TestPruneIdleKeyspaces(t *testing.T) {
 	if kerneltype.IsClassic() {
 		t.Skip("classic uses a shared schema store for the default keyspace")
@@ -250,6 +323,10 @@ func TestPruneIdleKeyspaces(t *testing.T) {
 	cdcEtcd.EXPECT().GetEtcdClient().Return(etcdCli).AnyTimes()
 	prefix := etcd.GetEtcdKeyChangeFeedList("test-cluster", meta.Name) + "/"
 	lookup := func(count int64, err error) *gomock.Call {
+		return etcdCli.EXPECT().Txn(gomock.Any(), nil, gomock.Any(), nil).
+			Return(idleCheckResponse(count), err)
+	}
+	recheck := func(count int64, err error) *gomock.Call {
 		return etcdCli.EXPECT().Get(gomock.Any(), prefix, gomock.Any(), gomock.Any()).
 			Return(&clientv3.GetResponse{Count: count}, err)
 	}
@@ -273,13 +350,15 @@ func TestPruneIdleKeyspaces(t *testing.T) {
 	keyspaceStore.dataStorage = nil
 
 	// A caller can acquire the store while the first metadata read is in flight.
-	lookup(0, nil).Do(func(context.Context, string, ...clientv3.OpOption) {
+	lookup(0, nil).Do(func(context.Context, []clientv3.Cmp, []clientv3.Op, []clientv3.Op) {
 		require.True(t, keyspaceStore.acquire())
 	})
 	store.pruneIdleKeyspaces(ctx)
 	keyspaceStore.release()
 	// Another changefeed is created between selecting and rechecking the candidate.
-	gomock.InOrder(lookup(0, nil), lookup(1, nil))
+	gomock.InOrder(lookup(0, nil), recheck(0, context.DeadlineExceeded))
+	store.pruneIdleKeyspaces(ctx)
+	gomock.InOrder(lookup(0, nil), recheck(1, nil))
 	store.pruneIdleKeyspaces(ctx)
 	require.NoError(t, keyspaceCtx.Err())
 	require.True(t, subClient.contains(subID))
@@ -289,7 +368,7 @@ func TestPruneIdleKeyspaces(t *testing.T) {
 	pdCli.DeleteServiceSafePointV2Func = func(context.Context, uint32, string) (uint64, error) {
 		return 0, context.Canceled
 	}
-	gomock.InOrder(lookup(0, nil), lookup(0, nil))
+	gomock.InOrder(lookup(0, nil), recheck(0, nil))
 	store.pruneIdleKeyspaces(ctx)
 	require.ErrorIs(t, keyspaceCtx.Err(), context.Canceled)
 	require.False(t, subClient.contains(subID))

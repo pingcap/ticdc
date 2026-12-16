@@ -98,6 +98,8 @@ func TestCheckSafetyOfStartTs(t *testing.T) {
 
 	err := EnsureChangefeedStartTsSafety(ctx, pdCli, "ticdc-creating-default_changefeed1", 0, TTL, 50)
 	require.True(t, cerror.ErrStartTsBeforeGC.Equal(errors.Cause(err)))
+	require.ErrorContains(t, err, "GC safepoint at 60")
+	require.Equal(t, 1, pdCli.retryCount)
 	err = EnsureChangefeedStartTsSafety(ctx, pdCli, "ticdc-creating-default_changefeed1", 0, TTL, pdCli.txnSafePoint)
 	require.True(t, cerror.ErrStartTsBeforeGC.Equal(errors.Cause(err)))
 	require.NotContains(t, pdCli.gcBarriers, "ticdc-creating-default_changefeed1")
@@ -124,7 +126,8 @@ func TestCheckSafetyOfStartTs(t *testing.T) {
 	pdCli.retryThreshold = gcServiceMaxRetries + 1
 	pdCli.retryCount = 0
 	err = EnsureChangefeedStartTsSafety(ctx, pdCli, "ticdc-creating-default_changefeed2", 0, TTL, 65)
-	require.True(t, cerror.ErrStartTsBeforeGC.Equal(errors.Cause(err)))
+	require.ErrorIs(t, err, cerror.ErrUpdateGCBarrierFailed)
+	require.ErrorContains(t, err, "not pd leader")
 
 	pdCli.retryThreshold = 3
 	pdCli.retryCount = 0
@@ -137,6 +140,7 @@ type mockPdClientForServiceGCSafePoint struct {
 	serviceSafePoint   map[string]uint64
 	gcBarriers         map[string]uint64
 	txnSafePoint       uint64
+	getGCStateErr      error
 	enableLeaderSwitch bool
 	retryCount         int
 	retryThreshold     int
@@ -201,6 +205,9 @@ func (m *mockGCStatesClient) DeleteGCBarrier(ctx context.Context, barrierID stri
 }
 
 func (m *mockGCStatesClient) GetGCState(ctx context.Context, opts ...pdgc.GCStatesAPIOption) (pdgc.GCState, error) {
+	if m.parent.getGCStateErr != nil {
+		return pdgc.GCState{}, m.parent.getGCStateErr
+	}
 	gcBarriers := make([]*pdgc.GCBarrierInfo, 0, len(m.parent.gcBarriers))
 	for id, ts := range m.parent.gcBarriers {
 		gcBarriers = append(gcBarriers, pdgc.NewGCBarrierInfo(id, ts, 0, time.Now()))

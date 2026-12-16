@@ -17,6 +17,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -39,6 +40,7 @@ import (
 	pd "github.com/tikv/pd/client"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.uber.org/zap"
+	"golang.org/x/time/rate"
 )
 
 type SchemaStore interface {
@@ -184,6 +186,7 @@ func (s *keyspaceSchemaStore) close() error {
 const (
 	schemaStoreGCDeleteTimeout       = 10 * time.Second
 	schemaStoreIdleCheckInterval     = 10 * time.Second
+	schemaStoreIdleCheckBatchSize    = 64
 	schemaStoreChangefeedReadTimeout = 2 * time.Second
 )
 
@@ -374,6 +377,9 @@ type schemaStore struct {
 	// The key is keyspaceID
 	keyspaceSchemaStoreMap map[uint32]*keyspaceSchemaStore
 	keyspaceLocker         sync.RWMutex
+	// Only the idle check loop consumes this snapshot. Keep IDs so a sweep
+	// cannot retain closed stores or starve older entries as new ones arrive.
+	idleCheckQueue []uint32
 	// A tombstone keyspace cannot become enabled again and its ID cannot be
 	// reused. Remember it after teardown so a later API call cannot recreate the
 	// schema store and its background tasks.
@@ -803,20 +809,67 @@ func (s *schemaStore) registerKeyspaceLocked(ctx context.Context, keyspaceMeta c
 }
 
 func (s *schemaStore) pruneIdleKeyspaces(ctx context.Context) {
-	s.keyspaceLocker.RLock()
-	stores := maps.Clone(s.keyspaceSchemaStoreMap)
-	s.keyspaceLocker.RUnlock()
-	for _, store := range stores {
+	if len(s.idleCheckQueue) == 0 {
+		s.keyspaceLocker.RLock()
+		s.idleCheckQueue = slices.Collect(maps.Keys(s.keyspaceSchemaStoreMap))
+		s.keyspaceLocker.RUnlock()
+	}
+
+	// One count-only transaction per tick is enough for paused and finished
+	// feeds. A stale read can only delay cleanup or trigger a linearizable
+	// recheck in retireIdleKeyspace.
+	var candidates []*keyspaceSchemaStore
+	var ops []clientv3.Op
+	for len(s.idleCheckQueue) > 0 && len(ops) < schemaStoreIdleCheckBatchSize {
 		if ctx.Err() != nil {
 			return
 		}
-		meta := store.gcKeeper.keyspaceMeta
-		// Avoid an etcd read for stores with local users. A canceled store
-		// only needs its keeper deletion retried.
-		if store.ctx.Err() == nil && (store.inUse() || !s.keyspaceHasNoChangefeeds(ctx, meta)) {
+		id := s.idleCheckQueue[0]
+		s.idleCheckQueue = s.idleCheckQueue[1:]
+		s.keyspaceLocker.RLock()
+		store := s.keyspaceSchemaStoreMap[id]
+		s.keyspaceLocker.RUnlock()
+		if store == nil {
 			continue
 		}
-		s.retireIdleKeyspace(ctx, store)
+		if store.ctx.Err() != nil {
+			// A canceled store only needs its keeper deletion retried.
+			s.retireIdleKeyspace(ctx, store)
+			continue
+		}
+		if store.inUse() {
+			continue
+		}
+		meta := store.gcKeeper.keyspaceMeta
+		prefix := etcd.GetEtcdKeyChangeFeedList(s.etcdCli.GetClusterID(), meta.Name) + "/"
+		candidates = append(candidates, store)
+		ops = append(ops, clientv3.OpGet(prefix, clientv3.WithPrefix(), clientv3.WithCountOnly(), clientv3.WithSerializable()))
+	}
+	if len(ops) == 0 {
+		return
+	}
+	readCtx, cancel := context.WithTimeout(ctx, schemaStoreChangefeedReadTimeout)
+	resp, err := s.etcdCli.GetEtcdClient().Txn(readCtx, nil, ops, nil)
+	cancel()
+	if err != nil {
+		log.Warn("check changefeeds for schema store cleanup failed", zap.Int("keyspaceCount", len(ops)), zap.Error(err))
+		return
+	}
+	if resp == nil || !resp.Succeeded || len(resp.Responses) != len(ops) {
+		return
+	}
+
+	// Spread the final, serialized metadata rechecks over the tick when
+	// many keyspaces become empty together. Wait before reserving a store.
+	rechecks := rate.NewLimiter(rate.Every(schemaStoreIdleCheckInterval/schemaStoreIdleCheckBatchSize), 1)
+	for i, result := range resp.Responses {
+		if r := result.GetResponseRange(); r == nil || r.Count != 0 {
+			continue
+		}
+		if rechecks.Wait(ctx) != nil {
+			return
+		}
+		s.retireIdleKeyspace(ctx, candidates[i])
 	}
 }
 

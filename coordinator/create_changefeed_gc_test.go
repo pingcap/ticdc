@@ -281,6 +281,54 @@ func TestUpdateGCSafepointChecksFailedChangefeedGCTTL(t *testing.T) {
 	}
 }
 
+func TestQueuedGCFailureRequiresCurrentCheckpointAndEpoch(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		resumeTs uint64
+	}{
+		{name: "overwrite resume", resumeTs: 300},
+		{name: "ordinary resume", resumeTs: 100},
+		{name: "checkpoint advanced"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			backend := mock_changefeed.NewMockBackend(ctrl)
+			manager := gc.NewMockManager(ctrl)
+			co, db := newTestCoordinatorWithGCManager(t, backend, manager)
+			co.changefeedChangeCh = make(chan []*changefeedChange, 1)
+			id := common.NewChangeFeedIDWithName("stale", common.DefaultKeyspaceName)
+			info := &config.ChangeFeedInfo{
+				ChangefeedID: id, KeyspaceID: 1, Epoch: 1, State: config.StateStopped,
+				Config: config.GetDefaultReplicaConfig(), SinkURI: "blackhole://",
+			}
+			if tc.resumeTs == 0 {
+				info.State = config.StateNormal
+			}
+			cf := changefeed.NewChangefeed(id, info, 100, false)
+			if tc.resumeTs == 0 {
+				db.AddAbsentChangefeed(cf)
+			} else {
+				db.AddStoppedChangefeed(cf)
+			}
+			manager.EXPECT().CheckStaleCheckpointTs(info.KeyspaceID, id, uint64(100)).
+				Return(errors.ErrGCTTLExceeded.GenWithStackByArgs(100, id))
+			co.checkStaleCheckpointTs(t.Context(), cf)
+			require.Len(t, co.changefeedChangeCh, 1)
+			if tc.resumeTs == 0 {
+				cf.SetLastSavedCheckPointTs(200)
+			} else {
+				expectResumeChangefeed(t, backend, id, cf, tc.resumeTs)
+				require.NoError(t, co.ResumeChangefeed(t.Context(), id, tc.resumeTs, tc.resumeTs != 100, "resume"))
+			}
+			// No backend state update or stop operator should follow the old failure.
+			require.NoError(t, co.handleStateChange(t.Context(), (<-co.changefeedChangeCh)[0]))
+			require.Equal(t, config.StateNormal, cf.GetInfo().State)
+			require.True(t, db.KeyspaceNeedsGCProtection(info.KeyspaceID))
+			require.Nil(t, co.controller.operatorController.GetOperator(id))
+		})
+	}
+}
+
 func TestUpdateGCSafepointDeletesServiceSafepointWhenNoChangefeed(t *testing.T) {
 	if !kerneltype.IsClassic() {
 		t.Skip("classic mode only")

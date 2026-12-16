@@ -198,6 +198,28 @@ func TestEnsureChangefeedStartTsSafetyUsesServiceSafePointV2WhenEnabled(t *testi
 	}
 }
 
+func TestEnsureChangefeedStartTsSafetyPDTimeout(t *testing.T) {
+	setEnableLegacySafePointForTest(t, false)
+	// PD rejected the barrier, but the actual safepoint could not be read.
+	native := &mockPdClientForServiceGCSafePoint{
+		txnSafePoint:  100,
+		getGCStateErr: context.DeadlineExceeded,
+	}
+	err := EnsureChangefeedStartTsSafety(t.Context(), native, "temporary", 1, 60, 100)
+	require.ErrorIs(t, err, cerrors.ErrGetGCBarrierFailed)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+
+	setEnableLegacySafePointForTest(t, true)
+	legacy := &MockPDClient{
+		SetServiceSafePointV2Func: func(context.Context, uint32, string, int64, uint64) (uint64, error) {
+			return 0, context.DeadlineExceeded
+		},
+	}
+	err = EnsureChangefeedStartTsSafety(t.Context(), legacy, "temporary", 1, 60, 100)
+	require.ErrorIs(t, err, cerrors.ErrUpdateServiceSafepointFailed)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+}
+
 func TestLegacyTemporaryProtectionSurvivesCoordinatorRemoval(t *testing.T) {
 	setEnableLegacySafePointForTest(t, true)
 	const keyspaceID = 1

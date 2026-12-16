@@ -328,6 +328,12 @@ func (c *coordinator) handleStateChange(
 			zap.String("state", string(event.state)))
 		return nil
 	}
+	// Resume reuses the changefeed object and can start a new epoch at the
+	// same checkpoint. Discard GC failures queued before that transition.
+	if check := event.gcCheck; check != nil && (cf != event.changefeed ||
+		currentInfo.Epoch != check.epoch || cf.GetLastSavedCheckPointTs() != check.checkpointTs) {
+		return nil
+	}
 	if isUnchangedRuntimeState(currentInfo, event.state, event.err) {
 		log.Debug("skip persisting unchanged changefeed runtime state",
 			zap.String("changefeed", event.changefeedID.String()),
@@ -374,10 +380,17 @@ func (c *coordinator) handleStateChange(
 	return nil
 }
 
-// checkStaleCheckpointTs checks if the checkpointTs is stale, if it is, it will send a state change event to the stateChangedCh
-func (c *coordinator) checkStaleCheckpointTs(ctx context.Context, changefeed *changefeed.Changefeed, checkpointTs uint64) {
+type gcCheckSnapshot struct {
+	epoch        uint64
+	checkpointTs uint64
+}
+
+// checkStaleCheckpointTs queues a failure for the durable checkpoint it checked.
+func (c *coordinator) checkStaleCheckpointTs(ctx context.Context, changefeed *changefeed.Changefeed) {
 	id := changefeed.ID
-	err := c.gcManager.CheckStaleCheckpointTs(changefeed.GetKeyspaceID(), id, checkpointTs)
+	info := changefeed.GetInfo()
+	checkpointTs := changefeed.GetLastSavedCheckPointTs()
+	err := c.gcManager.CheckStaleCheckpointTs(info.KeyspaceID, id, checkpointTs)
 	if err == nil {
 		return
 	}
@@ -395,6 +408,7 @@ func (c *coordinator) checkStaleCheckpointTs(ctx context.Context, changefeed *ch
 		Code:    string(errCode),
 		Message: err.Error(),
 	})
+	change.gcCheck = &gcCheckSnapshot{epoch: info.Epoch, checkpointTs: checkpointTs}
 
 	select {
 	case <-ctx.Done():
@@ -417,7 +431,7 @@ func (c *coordinator) checkStaleCheckpoints(ctx context.Context, states map[uint
 		if _, refreshed := states[info.KeyspaceID]; kerneltype.IsNextGen() && !refreshed {
 			continue
 		}
-		c.checkStaleCheckpointTs(ctx, cf, cf.GetLastSavedCheckPointTs())
+		c.checkStaleCheckpointTs(ctx, cf)
 	}
 }
 
@@ -452,9 +466,9 @@ func (c *coordinator) saveCheckpointTs(ctx context.Context, changes []*changefee
 		cfsMap[id].SetLastSavedCheckPointTs(cp)
 	}
 	c.controller.apiLock.RUnlock()
-	for id, cp := range statusMap {
+	for id := range statusMap {
 		cf := cfsMap[id]
-		c.checkStaleCheckpointTs(ctx, cf, cp)
+		c.checkStaleCheckpointTs(ctx, cf)
 		if cf.NeedCheckpointTsMessage() {
 			msg := cf.NewCheckpointTsMessage(cf.GetLastSavedCheckPointTs())
 			c.sendMessages([]*messaging.TargetMessage{msg})

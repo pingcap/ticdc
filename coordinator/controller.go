@@ -132,6 +132,7 @@ type changefeedChange struct {
 	state        config.FeedState
 	changeType   ChangeType
 	err          *config.RunningError
+	gcCheck      *gcCheckSnapshot
 }
 
 func newChangefeedChange(changefeed *changefeed.Changefeed, state config.FeedState, changeType ChangeType, err *config.RunningError) *changefeedChange {

@@ -68,10 +68,15 @@ func EnsureChangefeedStartTsSafety(ctx context.Context, pdCli pd.Client, gcServi
 	} else {
 		minServiceGCTs, err = setKeyspaceGCSafepoint(ctx, pdCli, keyspaceID, gcServiceID, ttl, barrierTS)
 		if err != nil {
-			if !useLegacySafePointInNextGen() && errors.IsGCBarrierTSBehindTxnSafePointError(err) {
-				if txnSafePoint, getErr := getKeyspaceGCSafepoint(ctx, pdCli, keyspaceID); getErr == nil {
-					minServiceGCTs = txnSafePoint
-				}
+			if useLegacySafePointInNextGen() {
+				return errors.WrapError(errors.ErrUpdateServiceSafepointFailed, err)
+			}
+			if !errors.IsGCBarrierTSBehindTxnSafePointError(err) {
+				return errors.WrapError(errors.ErrUpdateGCBarrierFailed, err)
+			}
+			minServiceGCTs, err = getKeyspaceGCSafepoint(ctx, pdCli, keyspaceID)
+			if err != nil {
+				return errors.WrapError(errors.ErrGetGCBarrierFailed, err)
 			}
 			return errors.ErrStartTsBeforeGC.GenWithStackByArgs(startTs, minServiceGCTs)
 		}
@@ -292,14 +297,17 @@ func SetGCBarrier(ctx context.Context, gcCli pdgc.GCStatesClient, serviceID stri
 	err = retry.Do(ctx, func() error {
 		barrierInfo, err1 := gcCli.SetGCBarrier(ctx, serviceID, ts, ttl)
 		if err1 != nil {
-			log.Warn("Set GC barrier failed, retry later", zap.Any("barrierInfo", barrierInfo), zap.Error(err1))
+			log.Warn("set GC barrier failed", zap.Any("barrierInfo", barrierInfo), zap.Error(err1))
 			return err1
 		}
 		barrierTS = barrierInfo.BarrierTS
 		return nil
 	}, retry.WithBackoffBaseDelay(gcServiceBackoffDelay),
 		retry.WithMaxTries(gcServiceMaxRetries),
-		retry.WithIsRetryableErr(errors.IsRetryableError))
+		retry.WithIsRetryableErr(func(err error) bool {
+			// The transaction safepoint cannot move backwards.
+			return !errors.IsGCBarrierTSBehindTxnSafePointError(err) && errors.IsRetryableError(err)
+		}))
 	return barrierTS, err
 }
 
