@@ -45,12 +45,10 @@ type schemaStoreGCKeeper struct {
 }
 
 func newSchemaStoreGCKeeper(pdCli pd.Client, keyspaceMeta common.KeyspaceMeta) *schemaStoreGCKeeper {
-	name := fmt.Sprintf("node_%s_keyspace_%d", sanitizeSchemaStoreNodeID(config.GetGlobalServerConfig().AdvertiseAddr), keyspaceMeta.ID)
-	if kerneltype.IsNextGen() {
-		// A timed-out delete can still reach PD after this keyspace reopens.
-		// Classic keeps its stable ID for stale service cleanup at startup.
-		name += "-" + uuid.NewString()
-	}
+	// A delayed delete from an earlier registration or process must never
+	// remove the current keeper, even when the advertise address is reused.
+	name := fmt.Sprintf("node_%s_keyspace_%d-%s",
+		sanitizeSchemaStoreNodeID(config.GetGlobalServerConfig().AdvertiseAddr), keyspaceMeta.ID, uuid.NewString())
 	return &schemaStoreGCKeeper{
 		pdCli:            pdCli,
 		keyspaceMeta:     keyspaceMeta,

@@ -35,6 +35,7 @@ import (
 	cerror "github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/etcd"
 	"github.com/pingcap/ticdc/pkg/filter"
+	"github.com/pingcap/ticdc/pkg/keyspace"
 	"github.com/pingcap/ticdc/pkg/pdutil"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
@@ -165,37 +166,48 @@ func (s *trackingSubscriptionClient) subscriptionPriorities() []logpuller.ScanPr
 }
 
 func TestSchemaStoreCloseCancelsKeyspaceInitialization(t *testing.T) {
-	lifecycleCtx, lifecycleCancel := context.WithCancel(context.Background())
-	store := &schemaStore{
-		ctx:                    lifecycleCtx,
-		cancel:                 lifecycleCancel,
-		keyspaceSchemaStoreMap: make(map[uint32]*keyspaceSchemaStore),
-		tombstoneKeyspaces:     make(map[uint32]struct{}),
-	}
-	initializationCtx, cancel := store.newInitializationContext(context.Background())
-	defer cancel()
+	synctest.Test(t, func(t *testing.T) {
+		manager := keyspace.NewMockManager(gomock.NewController(t))
+		previous, _ := appcontext.TryGetService[keyspace.Manager](appcontext.KeyspaceManager)
+		appcontext.SetService(appcontext.KeyspaceManager, manager)
+		defer appcontext.SetService(appcontext.KeyspaceManager, previous)
 
-	// Registration holds this lock while loading the initial snapshot. Close
-	// must cancel that work before waiting for the lock.
-	store.keyspaceLocker.Lock()
-	closeDone := make(chan error, 1)
-	go func() {
-		closeDone <- store.Close(context.Background())
-	}()
-	select {
-	case <-initializationCtx.Done():
-		require.ErrorIs(t, initializationCtx.Err(), context.Canceled)
-	case <-time.After(time.Second):
-		store.keyspaceLocker.Unlock()
-		require.FailNow(t, "keyspace initialization context was not canceled")
-	}
-	store.keyspaceLocker.Unlock()
-	select {
-	case err := <-closeDone:
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		active := common.KeyspaceMeta{ID: 1, Name: "active"}
+		opening := common.KeyspaceMeta{ID: 2, Name: "opening"}
+		store := &schemaStore{
+			ctx: ctx, cancel: cancel,
+			keyspaceSchemaStoreMap: map[uint32]*keyspaceSchemaStore{active.ID: {ctx: ctx}},
+		}
+		started := make(chan struct{})
+		manager.EXPECT().GetStorage(gomock.Any(), opening.Name).Do(func(ctx context.Context, _ string) {
+			close(started)
+			<-ctx.Done()
+		}).Return(nil, context.Canceled)
+		registered := make(chan error, 1)
+		go func() { registered <- store.RegisterKeyspace(t.Context(), opening) }()
+		<-started
+
+		// The slow initializer must leave unrelated reads and same-keyspace
+		// waiters free to proceed or cancel.
+		require.True(t, store.keyspaceLocker.TryRLock())
+		store.keyspaceLocker.RUnlock()
+		release, err := store.AcquireKeyspace(t.Context(), active)
 		require.NoError(t, err)
-	case <-time.After(time.Second):
-		require.FailNow(t, "schema store did not close after registration finished")
-	}
+		release()
+		waitCtx, stopWaiting := context.WithCancel(t.Context())
+		waited := make(chan error, 1)
+		go func() { waited <- store.RegisterKeyspace(waitCtx, opening) }()
+		synctest.Wait()
+		stopWaiting()
+		require.ErrorIs(t, <-waited, context.Canceled)
+
+		require.NoError(t, store.Close(t.Context()))
+		require.ErrorIs(t, <-registered, context.Canceled)
+		require.Empty(t, store.initializing)
+		require.NotContains(t, store.keyspaceSchemaStoreMap, opening.ID)
+	})
 }
 
 func TestSchemaStoreRejectsRegistrationAfterClose(t *testing.T) {
@@ -370,10 +382,11 @@ func TestPruneIdleKeyspaces(t *testing.T) {
 	require.True(t, subClient.contains(subID))
 	require.Contains(t, gcState.legacyServiceSafePoint, keeper.serviceID())
 
-	deleteKeeper := pdCli.DeleteServiceSafePointV2Func
+	var deleteAttempts int
 	keyspaceStore.dataStorage = newPersistentStorageForTest(t.TempDir(), nil)
 	keyspaceStore.unsortedCache = newDDLCache()
 	pdCli.DeleteServiceSafePointV2Func = func(context.Context, uint32, string) (uint64, error) {
+		deleteAttempts++
 		return 0, context.Canceled
 	}
 	gomock.InOrder(lookup(0, nil), recheck(0, nil))
@@ -382,72 +395,11 @@ func TestPruneIdleKeyspaces(t *testing.T) {
 	require.False(t, subClient.contains(subID))
 	require.Contains(t, gcState.legacyServiceSafePoint, keeper.serviceID())
 	require.NotContains(t, store.keyspaceSchemaStoreMap, meta.ID)
-	require.Len(t, store.pendingKeeperDeletes, 1)
-	require.Same(t, keeper, store.pendingKeeperDeletes[0].keeper)
-
-	pdCli.DeleteServiceSafePointV2Func = deleteKeeper
+	// Failed deletion must not resurrect the store or queue another attempt.
 	store.pruneIdleKeyspaces(ctx)
-	require.NotContains(t, gcState.legacyServiceSafePoint, keeper.serviceID())
+	require.Equal(t, 1, deleteAttempts)
 	require.NotContains(t, store.keyspaceSchemaStoreMap, meta.ID)
-	require.Empty(t, store.pendingKeeperDeletes)
 	require.NotContains(t, store.tombstoneKeyspaces, meta.ID)
-}
-
-func TestIdleKeeperDeletionBudget(t *testing.T) {
-	if kerneltype.IsClassic() {
-		t.Skip("classic uses a shared schema store for the default keyspace")
-	}
-	original := config.GetGlobalServerConfig()
-	cfg := original.Clone()
-	cfg.EnableLegacySafePoint = true
-	config.StoreGlobalServerConfig(cfg)
-	t.Cleanup(func() { config.StoreGlobalServerConfig(original) })
-
-	synctest.Test(t, func(t *testing.T) {
-		pdCli, _ := newMockGCServiceClientForSchemaStoreGC(t)
-		store := &schemaStore{ctx: t.Context(), keyspaceSchemaStoreMap: make(map[uint32]*keyspaceSchemaStore)}
-		const total = schemaStoreIdleCheckBatchSize + 1
-		for id := range uint32(total) {
-			store.pendingKeeperDeletes = append(store.pendingKeeperDeletes, pendingKeeperDelete{
-				keeper:    newSchemaStoreGCKeeper(pdCli, common.KeyspaceMeta{ID: id}),
-				expiresAt: time.Now().Add(defaultGcServiceTTL * time.Second),
-			})
-		}
-
-		var attempted []uint32
-		pdCli.DeleteServiceSafePointV2Func = func(_ context.Context, id uint32, _ string) (uint64, error) {
-			attempted = append(attempted, id)
-			return 0, context.Canceled
-		}
-		store.pruneIdleKeyspaces(t.Context())
-		require.Len(t, attempted, schemaStoreIdleCheckBatchSize)
-		require.Len(t, store.pendingKeeperDeletes, total)
-
-		// A slow RPC gets the remaining budget for the whole batch.
-		attempted = nil
-		pdCli.DeleteServiceSafePointV2Func = func(ctx context.Context, id uint32, _ string) (uint64, error) {
-			attempted = append(attempted, id)
-			<-ctx.Done()
-			return 0, ctx.Err()
-		}
-		start := time.Now()
-		store.pruneIdleKeyspaces(t.Context())
-		require.Equal(t, schemaStoreGCDeleteTimeout, time.Since(start))
-		require.Equal(t, []uint32{total - 1}, attempted)
-
-		// Expired keepers no longer need retries.
-		store.pendingKeeperDeletes[0].expiresAt = time.Now()
-		attempted = nil
-		pdCli.DeleteServiceSafePointV2Func = func(_ context.Context, id uint32, _ string) (uint64, error) {
-			attempted = append(attempted, id)
-			return 0, nil
-		}
-		store.deleteIdleKeepers(t.Context())
-		store.deleteIdleKeepers(t.Context())
-		require.Len(t, attempted, total-1)
-		require.NotContains(t, attempted, uint32(0))
-		require.Empty(t, store.pendingKeeperDeletes)
-	})
 }
 
 func TestRetireIdleKeyspaceDoesNotBlockAnotherKeyspaceSchemaRead(t *testing.T) {

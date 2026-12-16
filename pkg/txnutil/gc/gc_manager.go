@@ -232,8 +232,13 @@ func (m *gcManager) TryUpdateKeyspaceGCBarrier(ctx context.Context, keyspace com
 }
 
 func (m *gcManager) DeleteKeyspaceGCBarrier(ctx context.Context, keyspace common.KeyspaceMeta) error {
-	// As in Classic, invalidate stale checkpoint checks before any PD calls.
+	// Forget local state even if this batch has no time left for PD.
 	m.keyspaceGCBarrierInfoMap.Delete(keyspace.ID)
+	minGCBarrierGauge.DeleteLabelValues(keyspace.Name)
+	cdcGCBarrierGauge.DeleteLabelValues(keyspace.Name)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	// PD redirects unified GC requests to a shared scope. Only delete when
 	// the service ID belongs exclusively to this keyspace. Keep the metadata
 	// lookup off the periodic refresh path for active feeds.
@@ -246,7 +251,5 @@ func (m *gcManager) DeleteKeyspaceGCBarrier(ctx context.Context, keyspace common
 			return errors.WrapError(errors.ErrDeleteServiceSafepointFailed, err)
 		}
 	}
-	minGCBarrierGauge.DeleteLabelValues(keyspace.Name)
-	cdcGCBarrierGauge.DeleteLabelValues(keyspace.Name)
 	return nil
 }

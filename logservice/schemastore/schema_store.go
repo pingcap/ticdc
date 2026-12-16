@@ -369,11 +369,6 @@ func (s *keyspaceSchemaStore) waitResolvedTs(ctx context.Context, tableID int64,
 	}
 }
 
-type pendingKeeperDelete struct {
-	keeper    *schemaStoreGCKeeper
-	expiresAt time.Time
-}
-
 type schemaStore struct {
 	pdClock pdutil.Clock
 	pdCli   pd.Client
@@ -386,11 +381,11 @@ type schemaStore struct {
 	// The key is keyspaceID
 	keyspaceSchemaStoreMap map[uint32]*keyspaceSchemaStore
 	keyspaceLocker         sync.RWMutex
+	// Reserve each directory until its initialization or failure cleanup finishes.
+	initializing map[uint32]chan struct{}
 	// Only the idle check loop consumes this snapshot. Keep IDs so a sweep
 	// cannot retain closed stores or starve older entries as new ones arrive.
 	idleCheckQueue []uint32
-	// The idle loop owns this FIFO. Close snapshots it under keyspaceLocker.
-	pendingKeeperDeletes []pendingKeeperDelete
 	// A tombstone keyspace cannot become enabled again and its ID cannot be
 	// reused. Remember it after teardown so a later API call cannot recreate the
 	// schema store and its background tasks.
@@ -480,17 +475,21 @@ func (s *schemaStore) Run(ctx context.Context) error {
 }
 
 func (s *schemaStore) Close(ctx context.Context) error {
-	// Cancel in-progress keyspace registration before waiting for the keyspace
-	// lock. Registration can hold the lock while loading the initial snapshot.
+	// Registration checks s.ctx under keyspaceLocker before reserving a slot.
+	// Wait for any initializer that won the race before snapshotting the stores.
 	s.cancel()
+	s.keyspaceLocker.RLock()
+	initializing := slices.Collect(maps.Values(s.initializing))
+	s.keyspaceLocker.RUnlock()
+	for _, done := range initializing {
+		<-done
+	}
 
 	s.keyspaceLocker.RLock()
 	stores := maps.Clone(s.keyspaceSchemaStoreMap)
-	pending := slices.Clone(s.pendingKeeperDeletes)
 	s.keyspaceLocker.RUnlock()
 
-	// Share one cleanup deadline across all keepers, including failed idle
-	// deletions. Local shutdown must still complete after the deadline.
+	// Local shutdown must still complete after the shared deletion deadline.
 	cleanupCtx, cancel := context.WithTimeout(context.Background(), schemaStoreGCDeleteTimeout)
 	defer cancel()
 	keyspaceIDs := make([]uint32, 0, len(stores))
@@ -514,12 +513,6 @@ func (s *schemaStore) Close(ctx context.Context) error {
 		if store.gcKeeper != nil && cleanupCtx.Err() == nil {
 			closeSchemaStoreGCKeeper(cleanupCtx, store.gcKeeper)
 		}
-	}
-	for _, task := range pending {
-		if cleanupCtx.Err() != nil {
-			break
-		}
-		closeSchemaStoreGCKeeper(cleanupCtx, task.keeper)
 	}
 	log.Info("schema store closed", zap.Uint32s("keyspaceIDs", keyspaceIDs))
 	return nil
@@ -689,15 +682,41 @@ func (s *schemaStore) RegisterKeyspace(
 	ctx context.Context,
 	keyspaceMeta common.KeyspaceMeta,
 ) error {
+	id := keyspaceMeta.ID
 	for {
 		s.keyspaceLocker.Lock()
-		store := s.keyspaceSchemaStoreMap[keyspaceMeta.ID]
-		if store == nil || store.retirementDone == nil {
-			err := s.registerKeyspaceLocked(ctx, keyspaceMeta)
+		if err := s.ctx.Err(); err != nil {
 			s.keyspaceLocker.Unlock()
 			return err
 		}
-		done := store.retirementDone
+		if _, tombstone := s.tombstoneKeyspaces[id]; tombstone {
+			s.keyspaceLocker.Unlock()
+			return errors.ErrKeyspaceNotFound.FastGenByArgs(id)
+		}
+		done := s.initializing[id]
+		if store := s.keyspaceSchemaStoreMap[id]; store != nil {
+			done = store.retirementDone
+			if done == nil {
+				s.keyspaceLocker.Unlock()
+				return nil
+			}
+		}
+		if done == nil {
+			if s.initializing == nil {
+				s.initializing = make(map[uint32]chan struct{})
+			}
+			done = make(chan struct{})
+			s.initializing[id] = done
+			s.keyspaceLocker.Unlock()
+
+			// PD retries and the full schema snapshot must not block other stores.
+			err := s.initializeKeyspace(ctx, keyspaceMeta)
+			s.keyspaceLocker.Lock()
+			delete(s.initializing, id)
+			close(done)
+			s.keyspaceLocker.Unlock()
+			return err
+		}
 		s.keyspaceLocker.Unlock()
 		select {
 		case <-ctx.Done():
@@ -709,22 +728,7 @@ func (s *schemaStore) RegisterKeyspace(
 	}
 }
 
-func (s *schemaStore) registerKeyspaceLocked(ctx context.Context, keyspaceMeta common.KeyspaceMeta) error {
-	// Close cancels the schema store context before acquiring keyspaceLocker.
-	// Check it synchronously so registration cannot restart after Close releases
-	// the lock. This must precede the existing-keyspace check because Close does
-	// not remove closed keyspaces from the map.
-	if err := s.ctx.Err(); err != nil {
-		return err
-	}
-	// If the keyspace has already been registered
-	// No need to register again
-	if store := s.keyspaceSchemaStoreMap[keyspaceMeta.ID]; store != nil && store.ctx.Err() == nil {
-		return nil
-	}
-	if _, tombstone := s.tombstoneKeyspaces[keyspaceMeta.ID]; tombstone {
-		return errors.ErrKeyspaceNotFound.FastGenByArgs(keyspaceMeta.ID)
-	}
+func (s *schemaStore) initializeKeyspace(ctx context.Context, keyspaceMeta common.KeyspaceMeta) error {
 	initializationCtx, cancelInitialization := s.newInitializationContext(ctx)
 	defer cancelInitialization()
 	if err := initializationCtx.Err(); err != nil {
@@ -792,6 +796,9 @@ func (s *schemaStore) registerKeyspaceLocked(ctx context.Context, keyspaceMeta c
 	if err == nil {
 		err = initializationCtx.Err()
 	}
+	if err == nil {
+		err = s.ctx.Err()
+	}
 	if err != nil {
 		if closeErr := store.close(); closeErr != nil {
 			log.Warn("cleanup schema store failed after fetcher init error",
@@ -820,6 +827,8 @@ func (s *schemaStore) registerKeyspaceLocked(ctx context.Context, keyspaceMeta c
 
 	// After initialization, keep advancing the GC barrier with the schema store's
 	// durable resolvedTs so the retained DDL history always covers local reads.
+	s.keyspaceLocker.Lock()
+	defer s.keyspaceLocker.Unlock()
 	store.runWg.Add(1)
 	go func() {
 		tombstone := gcKeeper.run(keyspaceCtx, store.resolvedTs.Load)
@@ -835,8 +844,6 @@ func (s *schemaStore) registerKeyspaceLocked(ctx context.Context, keyspaceMeta c
 }
 
 func (s *schemaStore) pruneIdleKeyspaces(ctx context.Context) {
-	// Retry even if metadata reads fail or there are no new candidates.
-	defer s.deleteIdleKeepers(ctx)
 	if len(s.idleCheckQueue) == 0 {
 		s.keyspaceLocker.RLock()
 		s.idleCheckQueue = slices.Collect(maps.Keys(s.keyspaceSchemaStoreMap))
@@ -882,6 +889,7 @@ func (s *schemaStore) pruneIdleKeyspaces(ctx context.Context) {
 	// Spread the final, serialized metadata rechecks over the tick when
 	// many keyspaces become empty together. Wait before reserving a store.
 	rechecks := rate.NewLimiter(rate.Every(schemaStoreIdleCheckInterval/schemaStoreIdleCheckBatchSize), 1)
+	var retired []*schemaStoreGCKeeper
 	for i, result := range resp.Responses {
 		if r := result.GetResponseRange(); r == nil || r.Count != 0 {
 			continue
@@ -889,7 +897,23 @@ func (s *schemaStore) pruneIdleKeyspaces(ctx context.Context) {
 		if rechecks.Wait(ctx) != nil {
 			return
 		}
-		s.retireIdleKeyspace(ctx, candidates[i])
+		if s.retireIdleKeyspace(ctx, candidates[i]) {
+			retired = append(retired, candidates[i].gcKeeper)
+		}
+	}
+
+	// Release the stores before talking to PD. Give the whole batch one
+	// deadline and let any remaining keepers expire.
+	if len(retired) == 0 {
+		return
+	}
+	deleteCtx, cancelDelete := context.WithTimeout(ctx, schemaStoreGCDeleteTimeout)
+	defer cancelDelete()
+	for _, keeper := range retired {
+		if deleteCtx.Err() != nil {
+			break
+		}
+		closeSchemaStoreGCKeeper(deleteCtx, keeper)
 	}
 }
 
@@ -905,46 +929,40 @@ func (s *schemaStore) keyspaceHasNoChangefeeds(ctx context.Context, meta common.
 	return resp.Count == 0
 }
 
-func (s *schemaStore) retireIdleKeyspace(ctx context.Context, store *keyspaceSchemaStore) {
+func (s *schemaStore) retireIdleKeyspace(ctx context.Context, store *keyspaceSchemaStore) (closed bool) {
 	meta := store.gcKeeper.keyspaceMeta
 	s.keyspaceLocker.Lock()
 	if ctx.Err() != nil || s.ctx.Err() != nil || s.keyspaceSchemaStoreMap[meta.ID] != store || store.retirementDone != nil {
 		s.keyspaceLocker.Unlock()
-		return
+		return false
 	}
 	if store.ctx.Err() != nil || store.inUse() {
 		s.keyspaceLocker.Unlock()
-		return
+		return false
 	}
 	// Reserve this keyspace while rechecking metadata. Readers and table
 	// registration for other keyspaces remain free to acquire their stores.
 	done := make(chan struct{})
 	store.retirementDone = done
 	s.keyspaceLocker.Unlock()
-	closed := false
 	defer func() {
 		s.keyspaceLocker.Lock()
 		defer s.keyspaceLocker.Unlock()
 		if closed && s.ctx.Err() == nil && s.keyspaceSchemaStoreMap[meta.ID] == store {
-			// A new registration has its own service ID. Only the retired
-			// keeper needs to survive until deletion or its last TTL expires.
 			delete(s.keyspaceSchemaStoreMap, meta.ID)
-			s.pendingKeeperDeletes = append(s.pendingKeeperDeletes, pendingKeeperDelete{
-				keeper: store.gcKeeper, expiresAt: time.Now().Add(defaultGcServiceTTL * time.Second),
-			})
 		}
 		store.retirementDone = nil
 		close(done)
 	}()
 
 	if !s.keyspaceHasNoChangefeeds(ctx, meta) {
-		return
+		return false
 	}
 
 	s.keyspaceLocker.Lock()
 	if ctx.Err() != nil || s.ctx.Err() != nil || s.keyspaceSchemaStoreMap[meta.ID] != store {
 		s.keyspaceLocker.Unlock()
-		return
+		return false
 	}
 	store.cancel()
 	s.keyspaceLocker.Unlock()
@@ -952,34 +970,7 @@ func (s *schemaStore) retireIdleKeyspace(ctx context.Context, store *keyspaceSch
 	if err := store.close(); err != nil {
 		log.Warn("close idle schema store failed", zap.Any("keyspace", meta), zap.Error(err))
 	}
-	closed = true
-}
-
-func (s *schemaStore) deleteIdleKeepers(ctx context.Context) {
-	if len(s.pendingKeeperDeletes) == 0 {
-		return
-	}
-	// Share a single timeout across the batch. Failed attempts go to the
-	// back and cannot be retried again in the same pass.
-	deleteCtx, cancel := context.WithTimeout(ctx, schemaStoreGCDeleteTimeout)
-	defer cancel()
-	for range min(len(s.pendingKeeperDeletes), schemaStoreIdleCheckBatchSize) {
-		if deleteCtx.Err() != nil {
-			return
-		}
-		pending := s.pendingKeeperDeletes[0]
-		var err error
-		if time.Now().Before(pending.expiresAt) {
-			err = pending.keeper.close(deleteCtx)
-		}
-		s.keyspaceLocker.Lock()
-		s.pendingKeeperDeletes[0] = pendingKeeperDelete{}
-		s.pendingKeeperDeletes = s.pendingKeeperDeletes[1:]
-		if err != nil {
-			s.pendingKeeperDeletes = append(s.pendingKeeperDeletes, pending)
-		}
-		s.keyspaceLocker.Unlock()
-	}
+	return true
 }
 
 func (s *schemaStore) newInitializationContext(ctx context.Context) (context.Context, context.CancelFunc) {
@@ -1030,13 +1021,8 @@ func (s *schemaStore) acquireInitialGCSafePoint(
 	keyspaceMeta common.KeyspaceMeta,
 	gcKeeper *schemaStoreGCKeeper,
 ) (uint64, error) {
-	// In Classic, try to exclude our own stale service from the minimum.
-	// If deletion fails the resulting lower bound may be older, but installing
-	// protection at that exact timestamp is still safe. Next-Gen registers a
-	// distinct barrier and any keeper left by a crashed process expires by TTL.
-	if kerneltype.IsClassic() {
-		closeSchemaStoreGCKeeper(ctx, gcKeeper)
-	}
+	// Each keeper has its own service ID. A stale keeper may hold an older
+	// lower bound until its TTL expires. Protect that exact snapshot directly.
 	for {
 		// Read the current lower bound first, then install a dedicated GC barrier
 		// for this schema store instance before any snapshot or incremental pull starts.

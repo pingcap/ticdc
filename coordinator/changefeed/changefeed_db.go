@@ -32,7 +32,6 @@ import (
 type ChangefeedDB struct {
 	id                     string
 	changefeeds            map[common.ChangeFeedID]*Changefeed
-	changefeedsByKeyspace  map[uint32]map[*Changefeed]struct{}
 	changefeedDisplayNames map[common.ChangeFeedDisplayName]common.ChangeFeedID
 
 	replica.ReplicationDB[common.ChangeFeedID, *Changefeed]
@@ -49,7 +48,6 @@ func NewChangefeedDB(version int64) *ChangefeedDB {
 		// is useful to track the scheduling history.
 		id:                     fmt.Sprintf("coordinator-%d", version),
 		changefeeds:            make(map[common.ChangeFeedID]*Changefeed),
-		changefeedsByKeyspace:  make(map[uint32]map[*Changefeed]struct{}),
 		changefeedDisplayNames: make(map[common.ChangeFeedDisplayName]common.ChangeFeedID),
 		stopped:                make(map[common.ChangeFeedID]*Changefeed),
 	}
@@ -63,33 +61,8 @@ func (db *ChangefeedDB) Init(allChangefeeds map[common.ChangeFeedID]*Changefeed)
 	defer db.lock.Unlock()
 	// Only add the changefeed to the changefeedDB and do nothing
 	for _, cf := range allChangefeeds {
-		db.putChangefeedLocked(cf)
-	}
-}
-
-func (db *ChangefeedDB) putChangefeedLocked(cf *Changefeed) {
-	if old := db.changefeeds[cf.ID]; old != nil {
-		db.removeFromKeyspaceLocked(old)
-	}
-	db.changefeeds[cf.ID] = cf
-	db.changefeedDisplayNames[cf.ID.DisplayName] = cf.ID
-	if info := cf.GetInfo(); info != nil {
-		feeds := db.changefeedsByKeyspace[info.KeyspaceID]
-		if feeds == nil {
-			feeds = make(map[*Changefeed]struct{})
-			db.changefeedsByKeyspace[info.KeyspaceID] = feeds
-		}
-		feeds[cf] = struct{}{}
-	}
-}
-
-func (db *ChangefeedDB) removeFromKeyspaceLocked(cf *Changefeed) {
-	if info := cf.GetInfo(); info != nil {
-		feeds := db.changefeedsByKeyspace[info.KeyspaceID]
-		delete(feeds, cf)
-		if len(feeds) == 0 {
-			delete(db.changefeedsByKeyspace, info.KeyspaceID)
-		}
+		db.changefeeds[cf.ID] = cf
+		db.changefeedDisplayNames[cf.ID.DisplayName] = cf.ID
 	}
 }
 
@@ -106,7 +79,8 @@ func (db *ChangefeedDB) AddAbsentChangefeed(tasks ...*Changefeed) {
 	defer db.lock.Unlock()
 
 	for _, task := range tasks {
-		db.putChangefeedLocked(task)
+		db.changefeeds[task.ID] = task
+		db.changefeedDisplayNames[task.ID.DisplayName] = task.ID
 		db.AddAbsentWithoutLock(task)
 	}
 }
@@ -116,7 +90,8 @@ func (db *ChangefeedDB) AddStoppedChangefeed(task *Changefeed) {
 	db.lock.Lock()
 	defer db.lock.Unlock()
 
-	db.putChangefeedLocked(task)
+	db.changefeeds[task.ID] = task
+	db.changefeedDisplayNames[task.ID.DisplayName] = task.ID
 	db.stopped[task.ID] = task
 }
 
@@ -130,7 +105,8 @@ func (db *ChangefeedDB) AddReplicatingMaintainer(task *Changefeed, nodeID node.I
 		zap.String("nodeID", nodeID.String()),
 		zap.String("changefeed", task.ID.String()))
 
-	db.putChangefeedLocked(task)
+	db.changefeeds[task.ID] = task
+	db.changefeedDisplayNames[task.ID.DisplayName] = task.ID
 	db.AddReplicatingWithoutLock(task)
 }
 
@@ -157,7 +133,6 @@ func (db *ChangefeedDB) StopByChangefeedID(cfID common.ChangeFeedID, remove bool
 
 	if remove {
 		log.Info("remove changefeed", zap.String("changefeed", cf.ID.String()))
-		db.removeFromKeyspaceLocked(cf)
 		delete(db.changefeeds, cfID)
 		delete(db.changefeedDisplayNames, cf.ID.DisplayName)
 		delete(db.stopped, cfID)
@@ -290,6 +265,21 @@ func (db *ChangefeedDB) Foreach(fn func(*Changefeed)) {
 	}
 }
 
+// Resume publishes the persisted owner and restart point together with a fresh
+// backoff baseline. No PD or metadata calls run under the feed's status lock.
+func (db *ChangefeedDB) Resume(cf *Changefeed, info *config.ChangeFeedInfo, checkpointTs uint64, overwrite bool) {
+	db.lock.Lock()
+	defer db.lock.Unlock()
+	cf.statusMu.Lock()
+	defer cf.statusMu.Unlock()
+	status := cf.GetStatusForResume()
+	status.CheckpointTs = checkpointTs
+	cf.info.Store(info)
+	cf.status.Store(status)
+	cf.SetLastSavedCheckPointTs(checkpointTs)
+	db.moveToSchedulingQueueLocked(cf.ID, true, overwrite)
+}
+
 // MoveToSchedulingQueue moves a changefeed to the absent map, and waiting for scheduling
 func (db *ChangefeedDB) MoveToSchedulingQueue(
 	id common.ChangeFeedID,
@@ -298,7 +288,10 @@ func (db *ChangefeedDB) MoveToSchedulingQueue(
 ) {
 	db.lock.Lock()
 	defer db.lock.Unlock()
+	db.moveToSchedulingQueueLocked(id, resetBackoff, overwriteCheckpointTs)
+}
 
+func (db *ChangefeedDB) moveToSchedulingQueueLocked(id common.ChangeFeedID, resetBackoff, overwriteCheckpointTs bool) {
 	cf := db.changefeeds[id]
 	if cf != nil {
 		// Reset the backoff if resetBackoff is true.
@@ -310,6 +303,10 @@ func (db *ChangefeedDB) MoveToSchedulingQueue(
 			cf.backoff.checkpointTs = cf.GetStatus().CheckpointTs
 			// Clear any in-progress restarting marker so the next run starts cleanly.
 			cf.backoff.StartFinished()
+		} else if cf.backoff.failed.Load() {
+			// A later heartbeat already failed this feed while Warning was queued.
+			// Keep it stopped until the failure is persisted.
+			return
 		}
 		delete(db.stopped, id)
 		info := cf.GetInfo()
@@ -369,19 +366,6 @@ func (db *ChangefeedDB) CalculateGlobalGCSafepoint() uint64 {
 	return minCpts
 }
 
-// KeyspaceNeedsGCProtection checks current feed states because a resume can
-// change whether a feed blocks GC without changing its keyspace membership.
-func (db *ChangefeedDB) KeyspaceNeedsGCProtection(keyspaceID uint32) bool {
-	db.lock.RLock()
-	defer db.lock.RUnlock()
-	for cf := range db.changefeedsByKeyspace[keyspaceID] {
-		if cf.GetInfo().NeedBlockGC() {
-			return true
-		}
-	}
-	return false
-}
-
 // CalculateKeyspaceGCBarrier calculates the minimum keyspace-based checkpointTs of all changefeeds that replicating the upstream TiDB cluster.
 func (db *ChangefeedDB) CalculateKeyspaceGCBarrier() map[common.KeyspaceMeta]uint64 {
 	db.lock.RLock()
@@ -426,7 +410,8 @@ func (db *ChangefeedDB) ReplaceStoppedChangefeed(cf *config.ChangeFeedInfo) {
 	// todo: not create a new changefeed here?
 	newCf := NewChangefeed(cf.ChangefeedID, cf, oldCf.GetStatus().CheckpointTs, false)
 	db.stopped[cf.ChangefeedID] = newCf
-	db.putChangefeedLocked(newCf)
+	db.changefeeds[cf.ChangefeedID] = newCf
+	db.changefeedDisplayNames[cf.ChangefeedID.DisplayName] = newCf.ID
 }
 
 func (db *ChangefeedDB) UpdateLogCoordinatorResolvedTsByID(changefeedID common.ChangeFeedID, resolvedTs uint64) {

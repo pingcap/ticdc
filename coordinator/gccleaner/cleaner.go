@@ -27,10 +27,9 @@ import (
 )
 
 const (
-	maxTasksPerBatch       = 4
-	cleanupBatchInterval   = 100 * time.Millisecond
-	clearSafepointTimeout  = 10 * time.Second
-	maxCleanerBackoffDelay = 30 * time.Second
+	maxTasksPerBatch      = 4
+	cleanupBatchInterval  = 100 * time.Millisecond
+	clearSafepointTimeout = time.Second
 )
 
 type protection struct {
@@ -49,7 +48,7 @@ type Cleaner struct {
 	updateEpoch uint64
 	waiting     map[common.ChangeFeedID][]protection
 	// Once an attempt is safe to delete, later resumes use independent IDs.
-	// Keep it ready across batches and retries without rescanning waiting.
+	// Batch deletes outside the lock so PD cannot stall create or resume.
 	ready     []protection
 	triggerCh chan struct{}
 }
@@ -63,6 +62,9 @@ func New(pdClient pd.Client) *Cleaner {
 }
 
 func (c *Cleaner) Add(changefeedID common.ChangeFeedID, keyspaceID uint32, serviceID string) {
+	if serviceID == "" {
+		return
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.waiting[changefeedID] = append(c.waiting[changefeedID], protection{
@@ -147,24 +149,17 @@ func (c *Cleaner) PendingLen() int {
 }
 
 func (c *Cleaner) Run(ctx context.Context) error {
-	backoff := time.Second
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
 		case <-c.triggerCh:
 		}
-		delay := cleanupBatchInterval
-		if c.tryClearEnsureGCSafepoint(ctx) {
-			backoff = time.Second
-		} else {
-			delay = backoff
-			backoff = min(backoff*2, maxCleanerBackoffDelay)
-		}
+		c.tryClearEnsureGCSafepoint(ctx)
 		select {
 		case <-ctx.Done():
 			return nil
-		case <-time.After(delay):
+		case <-time.After(cleanupBatchInterval):
 		}
 	}
 }
@@ -177,32 +172,26 @@ func (c *Cleaner) takeReady() []protection {
 	c.ready = c.ready[n:]
 	if len(c.ready) == 0 {
 		c.ready = nil
+	} else {
+		c.trigger()
 	}
 	return tasks
 }
 
-// tryClearEnsureGCSafepoint processes one batch. Failed attempts go to the
-// back of the queue so other keyspaces can make progress before the retry.
-func (c *Cleaner) tryClearEnsureGCSafepoint(ctx context.Context) bool {
+// Try each temporary protection once. PD expires any remaining entries.
+func (c *Cleaner) tryClearEnsureGCSafepoint(ctx context.Context) {
 	tasks := c.takeReady()
-	failed := tasks[:0]
+	defer clear(tasks)
 	for _, task := range tasks {
+		if ctx.Err() != nil {
+			return
+		}
 		childCtx, cancel := context.WithTimeout(ctx, clearSafepointTimeout)
 		err := gc.UnifyDeleteGcSafepoint(childCtx, c.pdClient, task.keyspaceID, task.serviceID)
 		cancel()
 		if err != nil {
-			log.Warn("failed to delete temporary gc protection", zap.Uint32("keyspaceID", task.keyspaceID),
-				zap.String("serviceID", task.serviceID), zap.Error(err))
-			failed = append(failed, task)
+			log.Warn("failed to delete temporary gc protection, leaving it to expire",
+				zap.Uint32("keyspaceID", task.keyspaceID), zap.String("serviceID", task.serviceID), zap.Error(err))
 		}
 	}
-
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.ready = append(c.ready, failed...)
-	clear(tasks)
-	if len(c.ready) > 0 {
-		c.trigger()
-	}
-	return len(failed) == 0
 }

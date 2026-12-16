@@ -32,7 +32,6 @@ import (
 	"github.com/pingcap/ticdc/pkg/common"
 	appcontext "github.com/pingcap/ticdc/pkg/common/context"
 	"github.com/pingcap/ticdc/pkg/config"
-	"github.com/pingcap/ticdc/pkg/config/kerneltype"
 	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/messaging"
 	"github.com/pingcap/ticdc/pkg/metrics"
@@ -83,9 +82,6 @@ type Controller struct {
 	// it's not affected by new node join the cluster.
 	initialized  *atomic.Bool
 	bootstrapper *bootstrap.Bootstrapper[heartbeatpb.CoordinatorBootstrapResponse]
-
-	// Published by initialized.Store(true) and consumed once by the GC worker.
-	bootstrapRemovedKeyspaces map[common.KeyspaceMeta]struct{}
 
 	nodeChanged struct {
 		sync.Mutex
@@ -755,10 +751,6 @@ func (c *Controller) handleSingleMaintainerStatus(
 		return nil
 	}
 
-	// Resume updates the status and backoff in place. Keep validation and the
-	// heartbeat update on the same side of that transition.
-	c.apiLock.RLock()
-	defer c.apiLock.RUnlock()
 	epoch := cf.GetInfo().Epoch
 	if !common.MaintainerEpochMatches(status.MaintainerEpoch, epoch) {
 		// A move bumps the owner epoch before the old maintainer is stopped. Its
@@ -786,11 +778,7 @@ func (c *Controller) handleSingleMaintainerStatus(
 		return nil
 	}
 
-	change := c.updateChangefeedStatus(cf, cfID, status)
-	// Legacy maintainers can report epoch zero. Remember the owner that
-	// accepted this heartbeat even in that case.
-	change.heartbeatEpoch = epoch
-	return change
+	return c.updateChangefeedStatus(cf, cfID, status, epoch)
 }
 
 // markChangefeedBootstrapped serializes the acknowledgement with API lifecycle
@@ -873,8 +861,9 @@ func (c *Controller) updateChangefeedStatus(
 	cf *changefeed.Changefeed,
 	cfID common.ChangeFeedID,
 	status *heartbeatpb.MaintainerStatus,
+	epoch uint64,
 ) *changefeedChange {
-	changed, state, err := cf.UpdateStatus(status)
+	changed, state, err := cf.UpdateStatusForEpoch(epoch, status)
 	var runningErr *config.RunningError
 	if err != nil {
 		runningErr = &config.RunningError{
@@ -895,6 +884,8 @@ func (c *Controller) updateChangefeedStatus(
 	}
 
 	change := newChangefeedChange(cf, state, changeType, runningErr)
+	// Remember the accepting owner even for legacy heartbeats reporting zero.
+	change.heartbeatEpoch = epoch
 	return change
 }
 
@@ -963,14 +954,6 @@ func (c *Controller) finishBootstrap(ctx context.Context, runningChangefeeds map
 		switch cfMeta.Status.Progress {
 		case config.ProgressStopping, config.ProgressRemoving:
 			remove := cfMeta.Status.Progress == config.ProgressRemoving
-			if remove && kerneltype.IsNextGen() {
-				// Both stop paths erase the feed from the DB before the first GC tick.
-				if c.bootstrapRemovedKeyspaces == nil {
-					c.bootstrapRemovedKeyspaces = make(map[common.KeyspaceMeta]struct{})
-				}
-				keyspace := common.KeyspaceMeta{ID: cfMeta.Info.KeyspaceID, Name: cfID.Keyspace()}
-				c.bootstrapRemovedKeyspaces[keyspace] = struct{}{}
-			}
 			if !ok && len(staleMaintainers) > 0 {
 				c.changefeedDB.StopByChangefeedID(cfID, remove)
 			} else {
@@ -1112,35 +1095,29 @@ func (c *Controller) CreateChangefeed(ctx context.Context, info *config.ChangeFe
 		return errors.New("not initialized, wait a moment")
 	}
 
-	c.apiLock.Lock()
-	defer c.apiLock.Unlock()
-	old := c.changefeedDB.GetByChangefeedDisplayName(info.ChangefeedID.DisplayName)
-	if old != nil {
-		return errors.New("changefeed already exists")
-	}
-
-	// remove changefeed is async action, so when we create the same changefeed just when we remove the changefeed
-	// the remove changefeed may not finished, so we need to wait a moment
-	count := 0
-	ticker := time.NewTicker(createChangefeedRetryInterval)
-	defer ticker.Stop()
-	for count < createChangefeedMaxRetry {
-		ok := c.operatorController.HasOperator(info.ChangefeedID.DisplayName)
-		if !ok {
+	// A pending removal needs the event loop to process its stop acknowledgement.
+	// Release apiLock while waiting and recheck both conditions after every wakeup.
+	for attempt := 0; ; attempt++ {
+		c.apiLock.Lock()
+		if c.changefeedDB.GetByChangefeedDisplayName(info.ChangefeedID.DisplayName) != nil {
+			c.apiLock.Unlock()
+			return errors.New("changefeed already exists")
+		}
+		if !c.operatorController.HasOperator(info.ChangefeedID.DisplayName) {
 			break
+		}
+		c.apiLock.Unlock()
+		if attempt >= createChangefeedMaxRetry {
+			return errors.New("changefeed is still in scheduling, please try again later")
 		}
 		select {
 		case <-ctx.Done():
 			return errors.Trace(ctx.Err())
-		case <-ticker.C:
+		case <-time.After(createChangefeedRetryInterval):
 			log.Warn("changefeed is in scheduling, wait a moment", zap.String("changefeed", info.ChangefeedID.DisplayName.String()))
-			count++
 		}
 	}
-
-	if count >= createChangefeedMaxRetry {
-		return errors.New("changefeed is still in scheduling, please try again later")
-	}
+	defer c.apiLock.Unlock()
 
 	// generate a unique changefeed epoch
 	info.Epoch = pdutil.GenerateChangefeedEpoch(ctx, c.pdClient)
@@ -1275,16 +1252,7 @@ func (c *Controller) ResumeChangefeed(
 	if info == nil {
 		return errors.New("resumed changefeed info is nil")
 	}
-	cf.SetInfo(info)
-
-	status := cf.GetStatusForResume()
-	status.CheckpointTs = checkpointTs
-	_, _, runningErr := cf.ForceUpdateStatus(status)
-	if runningErr != nil {
-		return errors.New(runningErr.Message)
-	}
-	cf.SetLastSavedCheckPointTs(checkpointTs)
-	c.moveChangefeedToSchedulingQueue(id, true, overwriteCheckpointTs)
+	c.changefeedDB.Resume(cf, info, checkpointTs, overwriteCheckpointTs)
 	return nil
 }
 

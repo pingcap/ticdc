@@ -291,15 +291,20 @@ func TestSkipDeletingSharedGCBarrier(t *testing.T) {
 	client := &keyspaceGCClient{MockPDClient: &MockPDClient{}, err: context.DeadlineExceeded}
 	manager := &gcManager{pdClient: client, gcServiceID: "shared"}
 	keyspace := common.KeyspaceMeta{ID: 1, Name: "test"}
-	manager.keyspaceGCBarrierInfoMap.Store(keyspace.ID, &keyspaceGCBarrierInfo{})
-	require.ErrorIs(t, manager.DeleteKeyspaceGCBarrier(t.Context(), keyspace), context.DeadlineExceeded)
-	_, cached := manager.keyspaceGCBarrierInfoMap.Load(keyspace.ID)
-	require.False(t, cached)
+	checkDelete := func(ctx context.Context, expected error) {
+		t.Helper()
+		manager.keyspaceGCBarrierInfoMap.Store(keyspace.ID, &keyspaceGCBarrierInfo{})
+		require.ErrorIs(t, manager.DeleteKeyspaceGCBarrier(ctx, keyspace), expected)
+		_, cached := manager.keyspaceGCBarrierInfoMap.Load(keyspace.ID)
+		require.False(t, cached)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	checkDelete(ctx, context.Canceled)
+	checkDelete(t.Context(), context.DeadlineExceeded)
 	client.err = nil
 	client.meta = &keyspacepb.KeyspaceMeta{Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: keyspace.ID}}
-	require.NoError(t, manager.DeleteKeyspaceGCBarrier(t.Context(), keyspace))
-	_, cached = manager.keyspaceGCBarrierInfoMap.Load(keyspace.ID)
-	require.False(t, cached)
+	checkDelete(t.Context(), nil)
 }
 
 func scopedGCClient(pdClient *MockPDClient, id uint32) *keyspaceGCClient {

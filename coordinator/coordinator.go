@@ -14,12 +14,8 @@
 package coordinator
 
 import (
-	"cmp"
 	"context"
-	"maps"
 	"math"
-	"slices"
-	"sort"
 	"sync"
 	"time"
 
@@ -76,10 +72,6 @@ const (
 	gcBarrierRefreshConcurrency = 8
 )
 
-type gcCleanupRequest struct {
-	result chan error // Only Classic waits for completion.
-}
-
 // coordinator implements the Coordinator interface
 type coordinator struct {
 	nodeInfo     *node.Info
@@ -94,18 +86,10 @@ type coordinator struct {
 	gcTickInterval time.Duration
 	gcCleaner      *gccleaner.Cleaner
 
-	// Serialize PD refreshes and deletions. Only the Classic last-feed
-	// removal path competes with the worker.
+	// Classic may also delete the global safepoint on last-feed removal.
 	gcMu sync.Mutex
-	// Includes keyspaces that may still have a barrier in PD.
-	knownKeyspaceGCBarriers map[common.KeyspaceMeta]struct{}
-	lastGCCleanupKeyspaceID uint32
-
-	// Next-Gen coalesces keyspace removals. Classic can wait for an
-	// acknowledgement when a refresh was already in flight.
-	gcCleanupMu        sync.Mutex
-	removedGCKeyspaces map[common.KeyspaceMeta]struct{}
-	gcCleanupCh        chan gcCleanupRequest
+	// Only the GC worker accesses the previous Next-Gen refresh snapshot.
+	previousKeyspaceCheckpoints map[common.KeyspaceMeta]uint64
 
 	pdClient pd.Client
 	pdClock  pdutil.Clock
@@ -141,7 +125,6 @@ func New(node *node.Info,
 		gcManager:      gc.NewManager(gcServiceID, pdClient),
 		gcCleaner:      gccleaner.New(pdClient),
 		gcTickInterval: time.Minute,
-		gcCleanupCh:    make(chan gcCleanupRequest, 1),
 		lastTickTime:   time.Now(),
 
 		eventCh:            chann.NewAutoDrainChann[*Event](),
@@ -295,15 +278,6 @@ func (c *coordinator) runGC(ctx context.Context, ticks <-chan time.Time, refresh
 				}
 			}
 			c.recordGCTick()
-		case request := <-c.gcCleanupCh:
-			if kerneltype.IsClassic() {
-				c.gcMu.Lock()
-				err := c.deleteGlobalGCSafepointIfUnusedLocked(ctx)
-				c.gcMu.Unlock()
-				request.result <- err
-			} else {
-				c.cleanupGCBarriers(ctx)
-			}
 		}
 	}
 }
@@ -353,10 +327,16 @@ func (c *coordinator) handleStateChange(
 			(shouldRunChangefeed(currentInfo.State) && cf.GetStatus().CheckpointTs > check.checkpointTs) {
 			return nil
 		}
-	} else if event.changeType == ChangeStateAndTs && (cf != event.changefeed ||
-		currentInfo.Epoch != event.heartbeatEpoch || !shouldRunChangefeed(currentInfo.State)) {
-		// Resume reuses the same changefeed object with a new owner epoch.
-		return nil
+	} else if event.changeType == ChangeStateAndTs {
+		if cf != event.changefeed || !shouldRunChangefeed(currentInfo.State) {
+			return nil
+		}
+		// A queued warning can bump the epoch after a terminal heartbeat has
+		// already disabled scheduling. Persist that failure unless resume reset it.
+		if currentInfo.Epoch != event.heartbeatEpoch &&
+			(event.state != config.StateFailed || !cf.FailedAt(event.heartbeatEpoch)) {
+			return nil
+		}
 	}
 	if isUnchangedRuntimeState(currentInfo, event.state, event.err) {
 		log.Debug("skip persisting unchanged changefeed runtime state",
@@ -499,64 +479,22 @@ func (c *coordinator) CreateChangefeed(ctx context.Context, info *config.ChangeF
 		return err
 	}
 
-	c.trackTemporaryGCProtection(info.ChangefeedID, info.KeyspaceID, gcServiceID)
+	c.gcCleaner.Add(info.ChangefeedID, info.KeyspaceID, gcServiceID)
 	return nil
 }
 
-func (c *coordinator) trackTemporaryGCProtection(id common.ChangeFeedID, keyspaceID uint32, serviceID string) {
-	if serviceID == "" {
-		return
-	}
-	c.gcCleaner.Add(id, keyspaceID, serviceID)
-
-	// The changefeed can be removed between committing create or resume and
-	// handing its temporary protection to the cleaner.
-	if c.controller.getChangefeed(id) == nil {
-		// GetOperator takes the same lock that guards removing the feed from the
-		// scheduler and installing its stop operator.
-		op := c.controller.operatorController.GetOperator(id)
-		if op == nil || op.IsFinished() {
-			c.gcCleaner.OnChangefeedRemoved(id)
-		}
-	}
-}
-
 func (c *coordinator) RemoveChangefeed(ctx context.Context, id common.ChangeFeedID) (uint64, error) {
-	cf := c.controller.getChangefeed(id)
 	checkpointTs, err := c.controller.RemoveChangefeed(ctx, id)
-	if err == nil {
-		c.gcCleaner.OnChangefeedRemoved(id)
+	if err != nil {
+		return 0, err
 	}
-
+	c.gcCleaner.OnChangefeedRemoved(id)
 	if kerneltype.IsClassic() {
-		if err != nil {
-			return 0, err
-		}
-		// Attempt deletion before returning in case the last TiCDC node stops
-		// immediately after removing the final changefeed.
-		deleteCtx, cancel := context.WithTimeout(ctx, gcBarrierCleanupTimeout)
-		defer cancel()
-		if err := c.deleteGlobalGCSafepointIfUnused(deleteCtx); err != nil {
-			log.Warn("failed to delete unused global gc safepoint, will retry", zap.Error(err))
-		}
-		return checkpointTs, nil
+		// The last node may stop before the next tick. Skip this attempt
+		// if a refresh is already in progress.
+		c.deleteGlobalGCSafepointIfUnused(ctx)
 	}
-
-	// A request can time out after the stop operator removed the feed from
-	// the scheduler. Queue cleanup in that case as well.
-	if cf != nil && (err == nil || c.controller.getChangefeed(id) == nil) {
-		c.gcCleanupMu.Lock()
-		if c.removedGCKeyspaces == nil {
-			c.removedGCKeyspaces = make(map[common.KeyspaceMeta]struct{})
-		}
-		c.removedGCKeyspaces[common.KeyspaceMeta{ID: cf.GetKeyspaceID(), Name: id.Keyspace()}] = struct{}{}
-		c.gcCleanupMu.Unlock()
-		select {
-		case c.gcCleanupCh <- gcCleanupRequest{}:
-		default:
-		}
-	}
-	return checkpointTs, err
+	return checkpointTs, nil
 }
 
 func (c *coordinator) PauseChangefeed(ctx context.Context, id common.ChangeFeedID) error {
@@ -569,7 +507,7 @@ func (c *coordinator) ResumeChangefeed(ctx context.Context, id common.ChangeFeed
 		return err
 	}
 	if cf != nil {
-		c.trackTemporaryGCProtection(id, cf.GetKeyspaceID(), gcServiceID)
+		c.gcCleaner.Add(id, cf.GetKeyspaceID(), gcServiceID)
 	}
 	return nil
 }
@@ -624,49 +562,21 @@ func (c *coordinator) sendMessages(msgs []*messaging.TargetMessage) {
 	}
 }
 
-func (c *coordinator) cleanupGCBarriers(ctx context.Context) {
-	if !c.Initialized() {
+func (c *coordinator) deleteGlobalGCSafepointIfUnused(ctx context.Context) {
+	if !c.gcMu.TryLock() {
 		return
 	}
-	c.gcMu.Lock()
 	defer c.gcMu.Unlock()
-	// Only inspect the requested keyspaces here. The periodic refresh handles
-	// failed attempts and feeds that entered a terminal state.
-	removed := c.collectRemovedGCKeyspaces()
-	c.clearUnusedKeyspaceGCBarriers(ctx, removed, nil)
-}
-
-func (c *coordinator) deleteGlobalGCSafepointIfUnused(ctx context.Context) error {
-	if c.gcMu.TryLock() {
-		defer c.gcMu.Unlock()
-		return c.deleteGlobalGCSafepointIfUnusedLocked(ctx)
-	}
-	if c.controller.calculateGlobalGCSafepoint() != math.MaxUint64 {
-		return nil
-	}
-	// The refresh can still install the old safepoint. Queue a recheck that
-	// survives the API deadline and wait only within the removal budget.
-	result := make(chan error, 1)
-	select {
-	case c.gcCleanupCh <- gcCleanupRequest{result: result}:
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-	select {
-	case err := <-result:
-		return err
-	case <-ctx.Done():
-		return ctx.Err()
+	if c.controller.calculateGlobalGCSafepoint() == math.MaxUint64 {
+		c.deleteGlobalGCSafepoint(ctx)
 	}
 }
 
-func (c *coordinator) deleteGlobalGCSafepointIfUnusedLocked(ctx context.Context) error {
-	if c.controller.calculateGlobalGCSafepoint() != math.MaxUint64 {
-		return nil
-	}
+func (c *coordinator) deleteGlobalGCSafepoint(ctx context.Context) {
 	deleteCtx, cancel := context.WithTimeout(ctx, gcBarrierCleanupTimeout)
 	defer cancel()
-	return c.gcManager.TryDeleteServiceGCSafepoint(deleteCtx)
+	// The manager logs failures. Unused protection can expire by TTL.
+	_ = c.gcManager.TryDeleteServiceGCSafepoint(deleteCtx)
 }
 
 func (c *coordinator) updateGlobalGcSafepoint(ctx context.Context) (uint64, error) {
@@ -674,9 +584,8 @@ func (c *coordinator) updateGlobalGcSafepoint(ctx context.Context) (uint64, erro
 	defer c.gcMu.Unlock()
 	minCheckpointTs := c.controller.calculateGlobalGCSafepoint()
 	if minCheckpointTs == math.MaxUint64 {
-		deleteCtx, cancel := context.WithTimeout(ctx, gcBarrierCleanupTimeout)
-		defer cancel()
-		return math.MaxUint64, c.gcManager.TryDeleteServiceGCSafepoint(deleteCtx)
+		c.deleteGlobalGCSafepoint(ctx)
+		return math.MaxUint64, nil
 	}
 	// When the changefeed starts up, CDC will do a snapshot read at
 	// (checkpointTs - 1) from TiKV, so (checkpointTs - 1) should be an upper
@@ -697,20 +606,12 @@ type keyspaceGCRefresh struct {
 }
 
 func (c *coordinator) updateAllKeyspaceGcBarriers(ctx context.Context) (map[uint32]keyspaceGCRefresh, error) {
-	c.gcMu.Lock()
-	defer c.gcMu.Unlock()
-	c.collectRemovedGCKeyspaces()
-	// A TiCDC cluster runs in one kernel mode. Classic uses the unified GC
-	// scope. In a supported Next-Gen deployment, each keyspace keeps
-	// gc_management_type=keyspace_level while TiCDC is running, so PD uses that
-	// keyspace ID as the scope of its coordinator barrier.
 	checkpoints := c.controller.calculateKeyspaceGCBarrier()
 	barriers := make(map[uint32]keyspaceGCRefresh, len(checkpoints))
 	var barriersMu sync.Mutex
 	var refreshes errgroup.Group
 	refreshes.SetLimit(gcBarrierRefreshConcurrency)
 	for keyspace, checkpointTs := range checkpoints {
-		c.knownKeyspaceGCBarriers[keyspace] = struct{}{}
 		refreshes.Go(func() error {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -725,79 +626,27 @@ func (c *coordinator) updateAllKeyspaceGcBarriers(ctx context.Context) (map[uint
 		})
 	}
 	err := refreshes.Wait()
-	if len(c.knownKeyspaceGCBarriers) > len(checkpoints) {
-		c.clearUnusedKeyspaceGCBarriers(ctx, c.knownKeyspaceGCBarriers, checkpoints)
+	// Only try once when a keyspace stops needing protection. A concurrent
+	// create or resume has separate temporary protection until a later tick.
+	// Share one deadline across deletions and leave failures to PD's TTL.
+	deleteCtx, cancel := context.WithTimeout(ctx, gcBarrierCleanupTimeout)
+	defer cancel()
+	failed := 0
+	for keyspace := range c.previousKeyspaceCheckpoints {
+		if _, active := checkpoints[keyspace]; active {
+			continue
+		}
+		// The manager also clears local state after the PD deadline.
+		if err := c.gcManager.DeleteKeyspaceGCBarrier(deleteCtx, keyspace); err != nil {
+			failed++
+		}
 	}
+	if failed > 0 && ctx.Err() == nil {
+		log.Warn("could not delete unused keyspace gc barriers, leaving them to expire",
+			zap.Int("keyspaceCount", failed))
+	}
+	c.previousKeyspaceCheckpoints = checkpoints
 	return barriers, err
-}
-
-// collectRemovedGCKeyspaces also includes keyspaces restored with terminal feeds.
-// gcMu must be held.
-func (c *coordinator) collectRemovedGCKeyspaces() map[common.KeyspaceMeta]struct{} {
-	if c.knownKeyspaceGCBarriers == nil {
-		c.knownKeyspaceGCBarriers = c.controller.bootstrapRemovedKeyspaces
-		c.controller.bootstrapRemovedKeyspaces = nil
-		if c.knownKeyspaceGCBarriers == nil {
-			c.knownKeyspaceGCBarriers = make(map[common.KeyspaceMeta]struct{})
-		}
-		for _, cf := range c.controller.changefeedDB.GetAllChangefeeds() {
-			c.knownKeyspaceGCBarriers[common.KeyspaceMeta{ID: cf.GetKeyspaceID(), Name: cf.ID.Keyspace()}] = struct{}{}
-		}
-	}
-
-	c.gcCleanupMu.Lock()
-	removed := c.removedGCKeyspaces
-	c.removedGCKeyspaces = nil
-	c.gcCleanupMu.Unlock()
-	maps.Copy(c.knownKeyspaceGCBarriers, removed)
-	return removed
-}
-
-// clearUnusedKeyspaceGCBarriers runs with gcMu held. The refresh snapshot
-// filters obvious active feeds. Always recheck current membership before PD.
-func (c *coordinator) clearUnusedKeyspaceGCBarriers(
-	ctx context.Context, candidates map[common.KeyspaceMeta]struct{}, active map[common.KeyspaceMeta]uint64,
-) {
-	if len(candidates) == 0 || ctx.Err() != nil {
-		return
-	}
-
-	var inactive []common.KeyspaceMeta
-	for keyspace := range candidates {
-		if _, ok := active[keyspace]; !ok {
-			inactive = append(inactive, keyspace)
-		}
-	}
-	slices.SortFunc(inactive, func(a, b common.KeyspaceMeta) int { return cmp.Compare(a.ID, b.ID) })
-	start := sort.Search(len(inactive), func(i int) bool { return inactive[i].ID > c.lastGCCleanupKeyspaceID })
-
-	// Resume after the last attempted deletion if a slow RPC uses up this pass.
-	deleteCtx, cancelDelete := context.WithTimeout(ctx, gcBarrierCleanupTimeout)
-	defer cancelDelete()
-	for i := range inactive {
-		if deleteCtx.Err() != nil {
-			return
-		}
-		keyspace := inactive[(start+i)%len(inactive)]
-		c.lastGCCleanupKeyspaceID = keyspace.ID
-		deleted, err := c.deleteUnusedKeyspaceGCBarrier(deleteCtx, keyspace)
-		if err != nil {
-			log.Warn("failed to delete unused keyspace gc barrier, will retry", zap.Uint32("keyspaceID", keyspace.ID), zap.Error(err))
-		}
-		if deleted {
-			delete(c.knownKeyspaceGCBarriers, keyspace)
-		}
-	}
-}
-
-func (c *coordinator) deleteUnusedKeyspaceGCBarrier(ctx context.Context, keyspace common.KeyspaceMeta) (bool, error) {
-	// Do not hold apiLock during PD calls. A concurrent create or resume has
-	// its own temporary service ID until a later refresh under gcMu takes over.
-	if c.controller.changefeedDB.KeyspaceNeedsGCProtection(keyspace.ID) {
-		return false, nil
-	}
-	err := c.gcManager.DeleteKeyspaceGCBarrier(ctx, keyspace)
-	return err == nil, err
 }
 
 func (c *coordinator) finishGCTick(barrierForKeyspace func(uint32) (uint64, bool)) {
