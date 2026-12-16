@@ -81,32 +81,36 @@ enabled = false
 	require.NoError(t, cfg.ValidateAndAdjust())
 	require.Equal(t, PullerSplitConfig{EnableSpanSplit: false, RegionThreshold: 500000, RegionCountPerSpan: 100000}, cfg.Debug.Puller.SpanSplit)
 
+	const (
+		thresholdErr = "[CDC:ErrInvalidServerOption]debug.puller.span-split.region-threshold must be at least 200000"
+		perSpanErr   = "[CDC:ErrInvalidServerOption]debug.puller.span-split.region-count-per-span must be at least 50000"
+	)
 	for _, test := range []struct {
 		threshold int
 		perSpan   int
-		valid     bool
+		wantErr   string
 	}{
-		{500000, 100000, true},
-		{200000, 50000, true},
-		{200000, 200000, true},
-		{500000, 500001, true},
-		{199999, 50000, false},
-		{200000, 49999, false},
-		{0, 100000, false},
-		{-1, 100000, false},
-		{500000, 0, false},
-		{500000, -1, false},
+		{500000, 100000, ""},
+		{200000, 50000, ""},
+		{200000, 200000, ""},
+		{500000, 500001, ""},
+		{199999, 50000, thresholdErr},
+		{200000, 49999, perSpanErr},
+		{0, 100000, thresholdErr},
+		{-1, 100000, thresholdErr},
+		{500000, 0, perSpanErr},
+		{500000, -1, perSpanErr},
 	} {
 		cfg := GetDefaultServerConfig()
 		cfg.Debug.Puller.SpanSplit.RegionThreshold = test.threshold
 		cfg.Debug.Puller.SpanSplit.RegionCountPerSpan = test.perSpan
 		err := cfg.ValidateAndAdjust()
-		if test.valid {
+		if test.wantErr == "" {
 			require.NoError(t, err)
 			require.Equal(t, test.perSpan, cfg.Debug.Puller.SpanSplit.RegionCountPerSpan)
 		} else {
 			require.True(t, errors.ErrInvalidServerOption.Equal(err))
-			require.ErrorContains(t, err, "debug.puller.span-split.")
+			require.EqualError(t, err, test.wantErr)
 		}
 	}
 }
