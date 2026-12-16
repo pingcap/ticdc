@@ -24,7 +24,6 @@ import (
 
 	"github.com/pingcap/ticdc/heartbeatpb"
 	"github.com/pingcap/ticdc/pkg/common"
-	"github.com/pingcap/tidb/pkg/store/mockstore/mockcopr"
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/testutils"
 	"github.com/tikv/client-go/v2/tikv"
@@ -32,7 +31,11 @@ import (
 
 func newThreeRegionCache(t *testing.T) *tikv.RegionCache {
 	t.Helper()
-	_, cluster, pd, _ := testutils.NewMockTiKV("", mockcopr.NewCoprRPCHandler())
+	rpcClient, cluster, pd, err := testutils.NewMockTiKV("", nil)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, rpcClient.Close())
+	})
 	t.Cleanup(pd.Close)
 	cluster.AddStore(1, "store-1")
 	cluster.Bootstrap(11, []uint64{1}, []uint64{2}, 2)

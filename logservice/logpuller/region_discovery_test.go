@@ -20,21 +20,11 @@ import (
 
 	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/ticdc/heartbeatpb"
-	"github.com/pingcap/tidb/pkg/store/mockstore/mockcopr"
 	"github.com/stretchr/testify/require"
-	"github.com/tikv/client-go/v2/testutils"
-	"github.com/tikv/client-go/v2/tikv"
 )
 
 func TestRegionDiscovery(t *testing.T) {
-	_, cluster, pd, _ := testutils.NewMockTiKV("", mockcopr.NewCoprRPCHandler())
-	t.Cleanup(pd.Close)
-	cluster.AddStore(1, "store-1")
-	cluster.Bootstrap(11, []uint64{1}, []uint64{2}, 2)
-	cluster.Split(11, 12, []byte("m"), []uint64{3}, 3)
-	cluster.Split(12, 13, []byte("t"), []uint64{4}, 4)
-	cache := tikv.NewRegionCache(pd)
-	t.Cleanup(cache.Close)
+	cache := newThreeRegionCache(t)
 
 	for _, test := range []struct {
 		name           string
