@@ -412,7 +412,7 @@ func TestSnapshotRepairOnlyUnappliedChunks(t *testing.T) {
 	tasks := store.Tasks{Objects: runner.Objects, Job: spec.JobID, Epoch: 1, Digest: ref.Digest, Plan: protocol.Plan{Ranges: []protocol.Span{span}}}
 	require.NoError(t, tasks.Init())
 	path := filepath.Join(root, "br", "job", "attempts", "old", "chunk-0.skv")
-	winner := protocol.Export{ProtocolVersion: 1, JobID: "job", SnapshotID: "s", SnapshotTS: 42, PlanDigest: "plan", Range: span, AttemptID: "old", KVCount: 1, Chunks: []protocol.Chunk{{ObjectRef: protocol.ObjectRef{URI: path, Digest: protocol.Digest([]byte("lost")), Size: 4}, KVCount: 1, First: []byte("b"), Last: []byte("b")}}}
+	winner := protocol.Export{ProtocolVersion: 1, JobID: "job", SnapshotID: "s", SnapshotTS: 42, PlanDigest: "plan", Range: span, AttemptID: "old", KVCount: 1, Chunks: []protocol.Chunk{{URI: path, Digest: protocol.Digest([]byte("lost")), Size: 4, KVCount: 1, First: []byte("b"), Last: []byte("b")}}}
 	exportRef, err := runner.Objects.Put("winner", winner)
 	require.NoError(t, err)
 	require.NoError(t, tasks.Ready(span.RangeID, exportRef))

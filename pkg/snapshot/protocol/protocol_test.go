@@ -149,7 +149,7 @@ func TestRuntimeLimits(t *testing.T) {
 
 func TestRejectInvalidExportMetadata(t *testing.T) {
 	span := Span{RangeID: "r", Start: []byte("a"), End: []byte("z")}
-	c := Chunk{ObjectRef: ObjectRef{Size: 1, Digest: Digest(nil)}, KVCount: 1, First: []byte("a"), Last: []byte("a")}
+	c := Chunk{Size: 1, Digest: Digest(nil), KVCount: 1, First: []byte("a"), Last: []byte("a")}
 	ex := Export{ProtocolVersion: 1, AttemptID: "a", Range: span, Chunks: []Chunk{c}, KVCount: 1}
 	validate := func() error { return ValidateExport(Spec{}, ObjectRef{}, span, ex) }
 	require.NoError(t, validate())

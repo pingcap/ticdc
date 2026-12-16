@@ -120,7 +120,7 @@ func (s *Service) Close(ctx context.Context) error {
 func retryMetadata(ctx context.Context, op func() error) error {
 	for attempt := 0; ; attempt++ {
 		err := op()
-		if attempt == 2 || !(errors.IsRetryableEtcdError(err) || errors.Is(err, context.DeadlineExceeded)) {
+		if attempt == 2 || (!errors.IsRetryableEtcdError(err) && !errors.Is(err, context.DeadlineExceeded)) {
 			return err
 		}
 		select {

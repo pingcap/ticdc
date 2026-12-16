@@ -152,9 +152,7 @@ func (s *Runner) Ensure(ref protocol.ObjectRef) (Job, error) {
 func (s *Runner) startLocked(id string) {
 	ctx, cancel := context.WithCancel(context.Background())
 	s.running[id] = cancel
-	s.workers.Add(1)
-	go func() {
-		defer s.workers.Done()
+	s.workers.Go(func() {
 		defer cancel()
 		err := s.run(ctx, id)
 		s.mu.Lock()
@@ -171,7 +169,7 @@ func (s *Runner) startLocked(id string) {
 				s.failures[id] = saveErr
 			}
 		}
-	}()
+	})
 }
 
 // Close stops all local export processes and waits for their work to finish.
@@ -278,9 +276,10 @@ func (s *Runner) batch(ctx context.Context, id, command string, task map[string]
 		return protocol.ObjectRef{}, protocol.Wrap(e)
 	}
 	name := "candidate.json"
-	if command == "prepare" {
+	switch command {
+	case "prepare":
 		name = "prepared.json"
-	} else if command == "plan" {
+	case "plan":
 		name = "plan.json"
 	}
 	ref, err := protocol.Ref(filepath.Join(dir, name))

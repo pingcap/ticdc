@@ -69,7 +69,7 @@ func (d *diagnostics) safe() []byte {
 		}
 	}
 	sort.Slice(patterns, func(i, j int) bool { return len(patterns[i]) > len(patterns[j]) })
-	var pairs []string
+	pairs := make([]string, 0, 2*len(patterns))
 	for _, p := range patterns {
 		pairs = append(pairs, p, "[REDACTED]")
 	}
