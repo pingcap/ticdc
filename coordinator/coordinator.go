@@ -15,6 +15,7 @@ package coordinator
 
 import (
 	"context"
+	"maps"
 	"math"
 	"sync"
 	"time"
@@ -69,6 +70,7 @@ import (
 
 const (
 	gcBarrierCleanupTimeout     = time.Second
+	keyspaceGCDeleteTimeout     = 5 * time.Second
 	gcBarrierRefreshConcurrency = 8
 )
 
@@ -88,8 +90,9 @@ type coordinator struct {
 
 	// Classic may also delete the global safepoint on last-feed removal.
 	gcMu sync.Mutex
-	// Only the GC worker accesses the previous Next-Gen refresh snapshot.
-	previousKeyspaceCheckpoints map[common.KeyspaceMeta]uint64
+	// The GC worker owns this set of active keyspaces and pending retries.
+	trackedKeyspaces map[common.KeyspaceMeta]struct{}
+	gcCleanupCh      chan struct{}
 
 	pdClient pd.Client
 	pdClock  pdutil.Clock
@@ -125,6 +128,7 @@ func New(node *node.Info,
 		gcManager:      gc.NewManager(gcServiceID, pdClient),
 		gcCleaner:      gccleaner.New(pdClient),
 		gcTickInterval: time.Minute,
+		gcCleanupCh:    make(chan struct{}, 1),
 		lastTickTime:   time.Now(),
 
 		eventCh:            chann.NewAutoDrainChann[*Event](),
@@ -264,18 +268,27 @@ func (c *coordinator) run(ctx context.Context) error {
 	}
 }
 
-func (c *coordinator) runGC(ctx context.Context, ticks <-chan time.Time, refreshed chan<- map[uint32]keyspaceGCRefresh) {
+func (c *coordinator) runGC(ctx context.Context, ticks <-chan time.Time, refreshed chan map[uint32]keyspaceGCRefresh) {
 	for ctx.Err() == nil {
 		select {
 		case <-ctx.Done():
 			return
+		case <-c.gcCleanupCh:
+			if c.Initialized() {
+				c.cleanupKeyspaceBarriers(ctx, nil)
+			}
 		case <-ticks:
 			check, states, _ := c.refreshGCSafepoint(ctx)
 			if check {
+				// Only this worker publishes. Merge undrained partial successes
+				// and keep the latest result for each keyspace.
 				select {
-				case refreshed <- states:
+				case pending := <-refreshed:
+					maps.Copy(pending, states)
+					states = pending
 				default:
 				}
+				refreshed <- states
 			}
 			c.recordGCTick()
 		}
@@ -331,6 +344,8 @@ func (c *coordinator) handleStateChange(
 		if cf != event.changefeed || !shouldRunChangefeed(currentInfo.State) {
 			return nil
 		}
+		// EtcdBackend advances every persisted epoch past its predecessor,
+		// even when the PD candidate is below a prior local-clock fallback.
 		// A manual resume invalidates all queued state changes from earlier runs.
 		// A warning also bumps the owner epoch, but its queued recovery is still valid.
 		if event.heartbeatEpoch < cf.LastResumeEpoch() {
@@ -492,6 +507,12 @@ func (c *coordinator) RemoveChangefeed(ctx context.Context, id common.ChangeFeed
 		// The last node may stop before the next tick. Skip this attempt
 		// if a refresh is already in progress.
 		c.deleteGlobalGCSafepointIfUnused(ctx)
+	} else {
+		// Coalesce removals without blocking the API on PD or racing a refresh.
+		select {
+		case c.gcCleanupCh <- struct{}{}:
+		default:
+		}
 	}
 	return checkpointTs, nil
 }
@@ -606,14 +627,6 @@ type keyspaceGCRefresh struct {
 
 func (c *coordinator) updateAllKeyspaceGcBarriers(ctx context.Context) (map[uint32]keyspaceGCRefresh, error) {
 	checkpoints := c.controller.calculateKeyspaceGCBarrier()
-	// A removal before the first tick has no previous snapshot. If a removal
-	// races this snapshot, any keyspace still in it is checked again next tick.
-	cleanup := c.controller.changefeedDB.TakePendingKeyspaceGCCleanup()
-	for keyspace := range c.previousKeyspaceCheckpoints {
-		if _, active := checkpoints[keyspace]; !active {
-			cleanup[keyspace] = struct{}{}
-		}
-	}
 	barriers := make(map[uint32]keyspaceGCRefresh, len(checkpoints))
 	var barriersMu sync.Mutex
 	var refreshes errgroup.Group
@@ -633,27 +646,70 @@ func (c *coordinator) updateAllKeyspaceGcBarriers(ctx context.Context) (map[uint
 		})
 	}
 	err := refreshes.Wait()
-	// Only try once when a keyspace stops needing protection. A concurrent
-	// create or resume has separate temporary protection until a later tick.
-	// Share one deadline across deletions and leave failures to PD's TTL.
-	deleteCtx, cancel := context.WithTimeout(ctx, gcBarrierCleanupTimeout)
-	defer cancel()
-	failed := 0
-	for keyspace := range cleanup {
-		if _, active := checkpoints[keyspace]; active {
-			continue
-		}
-		// The manager also clears local state after the PD deadline.
-		if err := c.gcManager.DeleteKeyspaceGCBarrier(deleteCtx, keyspace); err != nil {
-			failed++
-		}
-	}
-	if failed > 0 && ctx.Err() == nil {
-		log.Warn("could not delete unused keyspace gc barriers, leaving them to expire",
-			zap.Int("keyspaceCount", failed))
-	}
-	c.previousKeyspaceCheckpoints = checkpoints
+	c.cleanupKeyspaceBarriers(ctx, checkpoints)
 	return barriers, err
+}
+
+func (c *coordinator) cleanupKeyspaceBarriers(ctx context.Context, checkpoints map[common.KeyspaceMeta]uint64) {
+	db := c.controller.changefeedDB
+	cleanup := db.TakePendingKeyspaceGCCleanup()
+	maps.Copy(cleanup, c.trackedKeyspaces)
+	for meta := range checkpoints {
+		cleanup[meta] = struct{}{}
+	}
+
+	// Recheck after PD refreshes, including creates and resumes that raced
+	// the snapshot. On the first pass a previous coordinator may also have
+	// left barriers for feeds that reached a terminal state before restart.
+	first := c.trackedKeyspaces == nil
+	c.trackedKeyspaces = make(map[common.KeyspaceMeta]struct{}, len(checkpoints))
+	db.Foreach(func(cf *changefeed.Changefeed) {
+		info := cf.GetInfo()
+		if info == nil {
+			return
+		}
+		meta := common.KeyspaceMeta{ID: info.KeyspaceID, Name: cf.ID.Keyspace()}
+		if info.NeedBlockGC() {
+			c.trackedKeyspaces[meta] = struct{}{}
+		} else if first {
+			cleanup[meta] = struct{}{}
+		}
+	})
+	for meta := range c.trackedKeyspaces {
+		delete(cleanup, meta)
+	}
+	if len(cleanup) == 0 {
+		return
+	}
+	// Keep failed and unprocessed candidates for the next pass. A later
+	// create or resume has independent temporary protection until refresh.
+	maps.Copy(c.trackedKeyspaces, cleanup)
+	var deletions errgroup.Group
+	deletions.SetLimit(gcBarrierRefreshConcurrency)
+	var mu sync.Mutex
+	// A large backlog during a PD outage must not delay the next refresh
+	// by one timeout per batch. In-flight deletes keep their full timeout.
+	start := time.Now()
+	for meta := range cleanup {
+		if ctx.Err() != nil || time.Since(start) >= keyspaceGCDeleteTimeout {
+			break
+		}
+		deletions.Go(func() error {
+			deleteCtx, cancel := context.WithTimeout(ctx, keyspaceGCDeleteTimeout)
+			defer cancel()
+			if err := c.gcManager.DeleteKeyspaceGCBarrier(deleteCtx, meta); err != nil {
+				return err
+			}
+			mu.Lock()
+			delete(c.trackedKeyspaces, meta)
+			mu.Unlock()
+			return nil
+		})
+	}
+	if err := deletions.Wait(); err != nil && ctx.Err() == nil {
+		log.Warn("failed to delete unused keyspace gc barriers, will retry",
+			zap.Int("candidateCount", len(cleanup)))
+	}
 }
 
 func (c *coordinator) finishGCTick(barrierForKeyspace func(uint32) (uint64, bool)) {
@@ -665,7 +721,10 @@ func (c *coordinator) finishGCTick(barrierForKeyspace func(uint32) (uint64, bool
 	defer c.controller.apiLock.RUnlock()
 	c.gcCleaner.OnGCTickFinished(func(id common.ChangeFeedID, keyspaceID uint32) bool {
 		cf := c.controller.getChangefeed(id)
-		if cf == nil || !cf.GetInfo().NeedBlockGC() {
+		if cf == nil {
+			return true
+		}
+		if info := cf.GetInfo(); info == nil || !info.NeedBlockGC() {
 			return true
 		}
 		// Resume resets this durable checkpoint to the actual restart point.

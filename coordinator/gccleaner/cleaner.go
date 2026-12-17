@@ -15,6 +15,7 @@ package gccleaner
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"sync"
 	"time"
@@ -29,7 +30,7 @@ import (
 const (
 	maxTasksPerBatch      = 4
 	cleanupBatchInterval  = 100 * time.Millisecond
-	clearSafepointTimeout = time.Second
+	clearSafepointTimeout = 10 * time.Second
 )
 
 type protection struct {
@@ -50,6 +51,7 @@ type Cleaner struct {
 	// Once an attempt is safe to delete, later resumes use independent IDs.
 	// Batch deletes outside the lock so PD cannot stall create or resume.
 	ready     []protection
+	retry     []protection
 	triggerCh chan struct{}
 }
 
@@ -93,7 +95,14 @@ func (c *Cleaner) BeginGCTick() {
 	// Bound the backlog even if PD cannot refresh or delete protections.
 	now := time.Now()
 	expired := func(task protection) bool { return !now.Before(task.expiresAt) }
+	// Back off failed attempts until the next GC tick. A failing PD
+	// request must not block newly ready attempts or create a busy loop.
+	c.ready = append(c.ready, c.retry...)
+	c.retry = nil
 	c.ready = slices.DeleteFunc(c.ready, expired)
+	if len(c.ready) > 0 {
+		c.trigger()
+	}
 	for id, tasks := range c.waiting {
 		tasks = slices.DeleteFunc(tasks, expired)
 		if len(tasks) == 0 {
@@ -141,7 +150,7 @@ func (c *Cleaner) trigger() {
 func (c *Cleaner) PendingLen() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	count := len(c.ready)
+	count := len(c.ready) + len(c.retry)
 	for _, tasks := range c.waiting {
 		count += len(tasks)
 	}
@@ -178,7 +187,6 @@ func (c *Cleaner) takeReady() []protection {
 	return tasks
 }
 
-// Try each temporary protection once. PD expires any remaining entries.
 func (c *Cleaner) tryClearEnsureGCSafepoint(ctx context.Context) {
 	tasks := c.takeReady()
 	defer clear(tasks)
@@ -189,9 +197,13 @@ func (c *Cleaner) tryClearEnsureGCSafepoint(ctx context.Context) {
 		childCtx, cancel := context.WithTimeout(ctx, clearSafepointTimeout)
 		err := gc.UnifyDeleteGcSafepoint(childCtx, c.pdClient, task.keyspaceID, task.serviceID)
 		cancel()
-		if err != nil {
-			log.Warn("failed to delete temporary gc protection, leaving it to expire",
-				zap.Uint32("keyspaceID", task.keyspaceID), zap.String("serviceID", task.serviceID), zap.Error(err))
+		if err != nil && ctx.Err() == nil && time.Now().Before(task.expiresAt) {
+			c.mu.Lock()
+			c.retry = append(c.retry, task)
+			c.mu.Unlock()
+			log.Warn("failed to delete temporary gc protection, will retry on next gc tick",
+				zap.Uint32("keyspaceID", task.keyspaceID), zap.String("serviceID", task.serviceID),
+				zap.String("errorType", fmt.Sprintf("%T", err)))
 		}
 	}
 }

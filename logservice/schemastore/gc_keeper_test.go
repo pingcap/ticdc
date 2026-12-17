@@ -124,8 +124,7 @@ func TestSchemaStoreGCKeeperLifecycle(t *testing.T) {
 	serviceID := keeper.serviceID()
 
 	require.Contains(t, serviceID, "node_127_0_0_1_8300")
-	other := newSchemaStoreGCKeeper(pdCli, common.DefaultKeyspace)
-	require.NotEqual(t, serviceID, other.serviceID())
+	require.Equal(t, serviceID, newSchemaStoreGCKeeper(pdCli, common.DefaultKeyspace).serviceID())
 
 	ctx := context.Background()
 	require.NoError(t, keeper.initialize(ctx, 100))
@@ -182,79 +181,49 @@ func TestCloseSchemaStoreGCKeeperUsesFreshContext(t *testing.T) {
 	require.False(t, ok)
 }
 
-func TestNextGenKeeperSurvivesDelayedDelete(t *testing.T) {
-	if !kerneltype.IsNextGen() {
-		t.Skip("next-gen only")
-	}
-	original := config.GetGlobalServerConfig()
-	cfg := original.Clone()
-	cfg.EnableLegacySafePoint = true
-	config.StoreGlobalServerConfig(cfg)
-	t.Cleanup(func() { config.StoreGlobalServerConfig(original) })
-	client, state := newMockGCServiceClientForSchemaStoreGC(t)
-	meta := common.KeyspaceMeta{ID: 42, Name: "test"}
-	old := newSchemaStoreGCKeeper(client, meta)
-	require.NoError(t, old.initialize(t.Context(), 200))
-	store := &schemaStore{pdCli: client}
-	deleteKeeper := client.DeleteServiceSafePointV2Func
-	var delayedID string
-	client.DeleteServiceSafePointV2Func = func(_ context.Context, _ uint32, id string) (uint64, error) {
-		delayedID = id
-		return 0, context.DeadlineExceeded
-	}
-	require.ErrorIs(t, old.close(t.Context()), context.DeadlineExceeded)
-	require.Equal(t, old.serviceID(), delayedID)
-
-	keeper := newSchemaStoreGCKeeper(client, meta)
-	ts, err := store.acquireInitialGCSafePoint(t.Context(), meta, keeper)
-	require.NoError(t, err)
-	require.Equal(t, state.txnSafePoint, ts)
-	require.NotEqual(t, old.serviceID(), keeper.serviceID())
-	require.Len(t, state.legacyServiceSafePoint, 2)
-
-	// PD applies the timed-out request after the new barrier is installed.
-	_, err = deleteKeeper(t.Context(), meta.ID, delayedID)
-	require.NoError(t, err)
-	require.Equal(t, map[string]uint64{keeper.serviceID(): ts}, state.legacyServiceSafePoint)
-}
-
-func TestClassicKeeperSurvivesDelayedDelete(t *testing.T) {
+func TestAcquireInitialGCSafePointCleansStaleKeeperService(t *testing.T) {
 	if !kerneltype.IsClassic() {
-		t.Skip("classic only")
+		t.Skip("stale classic service safepoints only affect classic mode")
 	}
-	client, state := newMockGCServiceClientForSchemaStoreGC(t)
-	old := newSchemaStoreGCKeeper(client, common.DefaultKeyspace)
-	require.NoError(t, old.initialize(t.Context(), 100))
+
+	originalConfig := config.GetGlobalServerConfig()
+	cfg := originalConfig.Clone()
+	cfg.AdvertiseAddr = "127.0.0.1:8301"
+	config.StoreGlobalServerConfig(cfg)
+	defer config.StoreGlobalServerConfig(originalConfig)
+
+	pdCli, state := newMockGCServiceClientForSchemaStoreGC(t)
+	keeper := newSchemaStoreGCKeeper(pdCli, common.DefaultKeyspace)
+	serviceID := keeper.serviceID()
+
+	state.serviceSafePoint[serviceID] = 100
 	state.serviceSafePoint["ticdc-default-changefeed"] = 200
-	update := client.UpdateServiceGCSafePointFunc
-	var delayedID string
-	client.UpdateServiceGCSafePointFunc = func(ctx context.Context, id string, ttl int64, ts uint64) (uint64, error) {
-		if ttl == 0 && ts == math.MaxUint64 {
-			delayedID = id
-			return 0, context.DeadlineExceeded
+	pdCli.UpdateServiceGCSafePointFunc = func(ctx context.Context, serviceID string, ttl int64, safePoint uint64) (uint64, error) {
+		if err := ctx.Err(); err != nil {
+			return 0, err
 		}
-		return update(ctx, id, ttl, ts)
+		if ttl == 0 && safePoint == math.MaxUint64 {
+			delete(state.serviceSafePoint, serviceID)
+			return minSchemaStoreServiceSafePoint(state), nil
+		}
+		if serviceID == defaultSchemaStoreGcServiceID && ttl == 0 && safePoint == 0 {
+			return minSchemaStoreServiceSafePoint(state), nil
+		}
+
+		minBefore := minSchemaStoreServiceSafePoint(state)
+		_, existed := state.serviceSafePoint[serviceID]
+		state.serviceSafePoint[serviceID] = safePoint
+		if existed {
+			return minSchemaStoreServiceSafePoint(state), nil
+		}
+		return minBefore, nil
 	}
-	require.ErrorIs(t, old.close(t.Context()), context.DeadlineExceeded)
-	require.Equal(t, old.serviceID(), delayedID)
 
-	// Restart at the same address while PD still protects the old snapshot.
-	store := &schemaStore{pdCli: client}
-	keeper := newSchemaStoreGCKeeper(client, common.DefaultKeyspace)
-	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-	defer cancel()
-	ts, err := store.acquireInitialGCSafePoint(ctx, common.DefaultKeyspace, keeper)
+	s := &schemaStore{pdCli: pdCli}
+	gcSafePoint, err := s.acquireInitialGCSafePoint(context.Background(), common.DefaultKeyspace, keeper)
 	require.NoError(t, err)
-	require.EqualValues(t, 100, ts)
-	require.Equal(t, old.serviceID(), delayedID)
-	require.Equal(t, ts, state.serviceSafePoint[keeper.serviceID()])
-
-	// PD applies the old deletion after the new keeper is installed.
-	_, err = update(ctx, delayedID, 0, math.MaxUint64)
-	require.NoError(t, err)
-	require.Equal(t, ts, minSchemaStoreServiceSafePoint(state))
-	require.NoError(t, keeper.refresh(ctx, 130))
-	require.EqualValues(t, 130, minSchemaStoreServiceSafePoint(state))
+	require.Equal(t, uint64(200), gcSafePoint)
+	require.Equal(t, uint64(200), state.serviceSafePoint[serviceID])
 }
 
 func TestSanitizeSchemaStoreNodeID(t *testing.T) {

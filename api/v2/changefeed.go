@@ -220,23 +220,9 @@ func (h *OpenAPIV2) CreateChangefeed(c *gin.Context) {
 
 	gcProtectionHandedOff := false
 	defer func() {
-		if gcProtectionHandedOff {
-			return
+		if !gcProtectionHandedOff {
+			undoTemporaryGCProtection(pdClient, keyspaceMeta.GetId(), createGcServiceID)
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		undoErr := gc.UnifyDeleteGcSafepoint(
-			ctx,
-			pdClient,
-			keyspaceMeta.GetId(),
-			createGcServiceID,
-		)
-		if undoErr != nil {
-			log.Warn("undo ensure changefeed start ts safety failed when creating the changefeed",
-				zap.String("changefeedID", changefeedID.Name()), zap.Uint64("startTs", cfg.StartTs),
-				zap.String("gcServiceID", createGcServiceID),
-				zap.Error(undoErr))
-		}
-		cancel()
 	}()
 	if err = gc.EnsureChangefeedStartTsSafety(ctx, pdClient, createGcServiceID, keyspaceMeta.GetId(), gc.ChangefeedTemporaryGCTTL, cfg.StartTs); err != nil {
 		if !errors.ErrStartTsBeforeGC.Equal(err) {
@@ -890,30 +876,27 @@ func (h *OpenAPIV2) ResumeChangefeed(c *gin.Context) {
 		return
 	}
 
-	// do not shadow err after this point
-	resumeGcServiceID := h.newTemporaryGCServiceID(gc.EnsureGCServiceResuming, cfInfo.ChangefeedID)
-	defer func() {
-		if err == nil {
+	pdClient := h.server.GetPdClient()
+	var resumeGcServiceID string
+	gcProtectionHandedOff := false
+	if newCheckpointTs != 0 {
+		if err = verifyResumeChangefeedConfig(ctx, pdClient, newCheckpointTs); err != nil {
+			_ = c.Error(err)
 			return
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		undoErr := gc.UnifyDeleteGcSafepoint(
-			ctx,
-			h.server.GetPdClient(),
-			keyspaceMeta.GetId(),
-			resumeGcServiceID,
-		)
-		if undoErr != nil {
-			log.Warn("undo ensure changefeed start ts safety failed when resuming the changefeed",
-				zap.String("changefeedID", cfInfo.ChangefeedID.Name()), zap.Uint64("startTs", newCheckpointTs),
-				zap.String("gcServiceID", resumeGcServiceID),
-				zap.Error(undoErr))
+		resumeGcServiceID = h.newTemporaryGCServiceID(gc.EnsureGCServiceResuming, cfInfo.ChangefeedID)
+		defer func() {
+			if !gcProtectionHandedOff {
+				undoTemporaryGCProtection(pdClient, keyspaceMeta.GetId(), resumeGcServiceID)
+			}
+		}()
+		if err = gc.EnsureChangefeedStartTsSafety(ctx, pdClient, resumeGcServiceID, keyspaceMeta.GetId(), gc.ChangefeedTemporaryGCTTL, newCheckpointTs); err != nil {
+			if !errors.ErrStartTsBeforeGC.Equal(err) {
+				err = errors.ErrPDEtcdAPIError.Wrap(err)
+			}
+			_ = c.Error(err)
+			return
 		}
-		cancel()
-	}()
-	if err = verifyResumeChangefeedConfig(ctx, h.server.GetPdClient(), resumeGcServiceID, keyspaceMeta.GetId(), newCheckpointTs); err != nil {
-		_ = c.Error(err)
-		return
 	}
 
 	var (
@@ -960,6 +943,7 @@ func (h *OpenAPIV2) ResumeChangefeed(c *gin.Context) {
 		_ = c.Error(err)
 		return
 	}
+	gcProtectionHandedOff = true
 	c.Errors = nil
 	log.Info("resume changefeed successfully",
 		zap.String("changefeedID", cfInfo.ChangefeedID.Name()),
@@ -1197,21 +1181,18 @@ func (h *OpenAPIV2) newTemporaryGCServiceID(tag string, id common.ChangeFeedID) 
 	return gc.ChangefeedGCServiceID(prefix, id) + "-" + uuid.NewString()
 }
 
-// verifyResumeChangefeedConfig verifies the changefeed config before resuming a changefeed
-// overrideCheckpointTs is the checkpointTs of the changefeed that specified by the user.
-// or it is the checkpointTs of the changefeed before it is paused.
-// we need to check weather the resuming changefeed is gc safe or not.
-func verifyResumeChangefeedConfig(
-	ctx context.Context,
-	pdClient pd.Client,
-	gcServiceID string,
-	keyspaceID uint32,
-	overrideCheckpointTs uint64,
-) error {
-	if overrideCheckpointTs == 0 {
-		return nil
+// PD may have installed the protection even if the registration RPC timed out.
+func undoTemporaryGCProtection(pdClient pd.Client, keyspaceID uint32, serviceID string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := gc.UnifyDeleteGcSafepoint(ctx, pdClient, keyspaceID, serviceID); err != nil {
+		log.Warn("failed to undo temporary gc protection",
+			zap.Uint32("keyspaceID", keyspaceID), zap.String("gcServiceID", serviceID),
+			zap.String("errorType", fmt.Sprintf("%T", err)))
 	}
+}
 
+func verifyResumeChangefeedConfig(ctx context.Context, pdClient pd.Client, overrideCheckpointTs uint64) error {
 	ts, logical, err := pdClient.GetTS(ctx)
 	if err != nil {
 		return errors.ErrPDEtcdAPIError.GenWithStackByArgs("fail to get ts from pd client")
@@ -1220,14 +1201,6 @@ func verifyResumeChangefeedConfig(
 	if overrideCheckpointTs > currentTSO {
 		return errors.ErrAPIInvalidParam.GenWithStack(
 			"invalid checkpoint-ts %v, larger than current tso %v", overrideCheckpointTs, currentTSO)
-	}
-
-	err = gc.EnsureChangefeedStartTsSafety(ctx, pdClient, gcServiceID, keyspaceID, gc.ChangefeedTemporaryGCTTL, overrideCheckpointTs)
-	if err != nil {
-		if !errors.ErrStartTsBeforeGC.Equal(err) {
-			return errors.ErrPDEtcdAPIError.Wrap(err)
-		}
-		return err
 	}
 
 	return nil

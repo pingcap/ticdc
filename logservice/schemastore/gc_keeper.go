@@ -20,7 +20,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/pingcap/kvproto/pkg/keyspacepb"
 	"github.com/pingcap/log"
 	"github.com/pingcap/ticdc/pkg/common"
@@ -40,20 +39,21 @@ type schemaStoreGCKeeper struct {
 	pdCli        pd.Client
 	keyspaceMeta common.KeyspaceMeta
 	// gcServiceIDTag separates schema store GC services from user changefeeds.
-	gcServiceIDTag   string
+	gcServiceIDTag string
+	// gcServiceIDParts carries the keyspace/name pair used by the existing GC
+	// helper API to build a stable internal service ID.
 	gcServiceIDParts common.ChangeFeedID
 }
 
 func newSchemaStoreGCKeeper(pdCli pd.Client, keyspaceMeta common.KeyspaceMeta) *schemaStoreGCKeeper {
-	// A delayed delete from an earlier registration or process must never
-	// remove the current keeper, even when the advertise address is reused.
-	name := fmt.Sprintf("node_%s_keyspace_%d-%s",
-		sanitizeSchemaStoreNodeID(config.GetGlobalServerConfig().AdvertiseAddr), keyspaceMeta.ID, uuid.NewString())
 	return &schemaStoreGCKeeper{
-		pdCli:            pdCli,
-		keyspaceMeta:     keyspaceMeta,
-		gcServiceIDTag:   defaultSchemaStoreGcServiceID + schemaStoreGCServiceKeeperTag,
-		gcServiceIDParts: common.NewChangeFeedIDWithName(name, keyspaceMeta.Name),
+		pdCli:          pdCli,
+		keyspaceMeta:   keyspaceMeta,
+		gcServiceIDTag: defaultSchemaStoreGcServiceID + schemaStoreGCServiceKeeperTag,
+		gcServiceIDParts: common.NewChangeFeedIDWithName(
+			fmt.Sprintf("node_%s_keyspace_%d", sanitizeSchemaStoreNodeID(config.GetGlobalServerConfig().AdvertiseAddr), keyspaceMeta.ID),
+			keyspaceMeta.Name,
+		),
 	}
 }
 

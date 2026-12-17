@@ -504,37 +504,44 @@ func TestMaintainerMoveOriginCheckpointSerializedWithResume(t *testing.T) {
 	controller.backend = backend
 	co := &coordinator{controller: controller}
 
-	pauseAndResume := sync.OnceFunc(func() {
-		ctx, cancel := context.WithCancel(t.Context())
-		defer cancel()
-		// Cancel the wait for the stop operator after persisting the pause.
-		backend.EXPECT().PauseChangefeed(gomock.Any(), cf.ID).Do(func(context.Context, common.ChangeFeedID) {
-			cancel()
-		}).Return(nil)
-		require.ErrorIs(t, controller.PauseChangefeed(ctx, cf.ID), context.Canceled)
-		require.Equal(t, config.StateStopped, cf.GetInfo().State)
-		expectResumeChangefeed(t, backend, cf.ID, cf, 100)
-		require.NoError(t, controller.ResumeChangefeed(t.Context(), cf.ID, 100, true, "test-resume"))
-	})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	paused := make(chan error, 1)
+	backend.EXPECT().PauseChangefeed(gomock.Any(), cf.ID).Do(func(context.Context, common.ChangeFeedID) {
+		// Cancel after persisting the pause, before the stop operator finishes.
+		cancel()
+	}).Return(nil)
 
-	// Run the API calls at the earliest possible point, even between node
-	// validation and checkpoint advancement if the heartbeat lets a writer in.
 	const point = "github.com/pingcap/ticdc/coordinator/beforeAdvanceMoveOriginCheckpoint"
-	observed := false
 	require.NoError(t, failpoint.EnableCall(point, func() {
-		observed = true
-		if controller.apiLock.TryLock() {
-			controller.apiLock.Unlock()
-			pauseAndResume()
-		}
+		go func() { paused <- controller.PauseChangefeed(ctx, cf.ID) }()
+		// A queued writer blocks new readers. Wait for actual contention
+		// while the heartbeat still owns its read lock.
+		require.Eventually(t, func() bool {
+			if !controller.apiLock.TryRLock() {
+				return true
+			}
+			controller.apiLock.RUnlock()
+			return false
+		}, time.Second, time.Millisecond)
+		require.NoError(t, ctx.Err(), "pause reached the backend before the checkpoint update")
 	}))
 	t.Cleanup(func() { require.NoError(t, failpoint.Disable(point)) })
 	change := controller.handleSingleMaintainerStatus(moveOp.OriginNode(), finalStatus, cf.ID)
 	require.NotNil(t, change)
-	if !observed {
-		t.Skip("requires failpoint instrumentation")
+	select {
+	case err := <-paused:
+		// The terminal heartbeat can also finish the stop operator.
+		if err != nil {
+			require.ErrorIs(t, err, context.Canceled)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("pause did not complete")
 	}
-	pauseAndResume()
+	require.Equal(t, config.StateStopped, cf.GetInfo().State)
+	require.EqualValues(t, 200, cf.GetStatus().CheckpointTs)
+	expectResumeChangefeed(t, backend, cf.ID, cf, 100)
+	require.NoError(t, controller.ResumeChangefeed(t.Context(), cf.ID, 100, true, "test-resume"))
 
 	require.NoError(t, co.saveCheckpointTs(t.Context(), []*changefeedChange{change}))
 	require.Equal(t, uint64(100), cf.GetStatus().CheckpointTs)

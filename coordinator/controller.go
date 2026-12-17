@@ -788,9 +788,7 @@ func (c *Controller) advanceMoveOriginCheckpoint(
 		!c.validateMaintainerNode(cf, from, cf.ID) {
 		return false
 	}
-	failpoint.Inject("beforeAdvanceMoveOriginCheckpoint", func() {
-		failpoint.Call("github.com/pingcap/ticdc/coordinator/beforeAdvanceMoveOriginCheckpoint")
-	})
+	failpoint.Call("github.com/pingcap/ticdc/coordinator/beforeAdvanceMoveOriginCheckpoint")
 	return cf.AdvanceCheckpointTs(status.CheckpointTs)
 }
 
@@ -1250,6 +1248,10 @@ func (c *Controller) ResumeChangefeed(
 			break
 		}
 		checkpointTs = current
+		if gcServiceID == "" {
+			// The caller didn't register temporary protection.
+			break
+		}
 		keyspaceID := cf.GetKeyspaceID()
 		c.apiLock.Unlock()
 		if err := gc.EnsureChangefeedStartTsSafety(ctx, c.pdClient, gcServiceID, keyspaceID, gc.ChangefeedTemporaryGCTTL, checkpointTs); err != nil {

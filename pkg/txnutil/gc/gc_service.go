@@ -15,6 +15,7 @@ package gc
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"time"
 
@@ -196,10 +197,17 @@ func deleteServiceGCSafepointV2(
 		func() error {
 			_, err := pdCli.DeleteServiceSafePointV2(ctx, keyspaceID, serviceID)
 			if err != nil {
+				// Transport errors may contain credentials. Preserve the cause
+				// type and distinguish context cancellation from gRPC errors.
+				st, ok := status.FromError(err)
+				if !ok {
+					st = status.FromContextError(err)
+				}
 				log.Warn("Delete service GC safepoint v2 failed, retry later",
 					zap.Uint32("keyspaceID", keyspaceID),
 					zap.String("serviceID", serviceID),
-					zap.String("grpcCode", status.Code(err).String()))
+					zap.String("grpcCode", st.Code().String()),
+					zap.String("errorType", fmt.Sprintf("%T", errors.Cause(err))))
 			}
 			return err
 		},

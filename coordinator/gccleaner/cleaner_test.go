@@ -250,9 +250,14 @@ func TestRemovedChangefeedReleasesOnlyItsOwnProtections(t *testing.T) {
 
 func TestFailedRemovedProtectionDoesNotBlockOtherKeyspaces(t *testing.T) {
 	var deleted []string
-	client := &countingPdClient{onDelete: func(_ context.Context, serviceID string) error {
-		if serviceID == "failed" {
-			return context.Canceled
+	fail := true
+	client := &countingPdClient{onDelete: func(ctx context.Context, serviceID string) error {
+		if serviceID == "failed" && fail {
+			deadline, ok := ctx.Deadline()
+			require.True(t, ok)
+			require.Greater(t, time.Until(deadline), time.Second)
+			fail = false
+			return context.DeadlineExceeded
 		}
 		deleted = append(deleted, serviceID)
 		return nil
@@ -271,8 +276,12 @@ func TestFailedRemovedProtectionDoesNotBlockOtherKeyspaces(t *testing.T) {
 	require.Len(t, deleted, maxTasksPerBatch-1)
 	cleaner.tryClearEnsureGCSafepoint(t.Context())
 	require.Len(t, deleted, maxTasksPerBatch)
-	require.Zero(t, cleaner.PendingLen())
+	require.Equal(t, 1, cleaner.PendingLen())
 	require.EqualValues(t, maxTasksPerBatch+1, client.callCount.Load())
+	cleaner.BeginGCTick()
+	cleaner.tryClearEnsureGCSafepoint(t.Context())
+	require.Equal(t, "failed", deleted[maxTasksPerBatch])
+	require.Zero(t, cleaner.PendingLen())
 }
 
 func TestInFlightCleanupKeepsNextAttempt(t *testing.T) {
