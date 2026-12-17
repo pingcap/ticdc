@@ -63,6 +63,28 @@ function normal_arrived() {
 	[ "$(query "$DOWN_TIDB_PORT" 'SELECT v FROM pitr_normal.t WHERE id=1')" = "20" ]
 }
 
+function test_restored_table_lifecycle() {
+	# Prove the rename and column drop arrived before dropping the table.
+	local columns
+	columns=$(query "$DOWN_TIDB_PORT" "SELECT GROUP_CONCAT(COLUMN_NAME ORDER BY ORDINAL_POSITION)
+		FROM information_schema.columns WHERE TABLE_SCHEMA='pitr_gate' AND TABLE_NAME='renamed'")
+	[ "$columns" = "id,v" ]
+	[ "$(query "$DOWN_TIDB_PORT" 'SELECT v FROM pitr_gate.renamed WHERE id=1')" = "11" ]
+
+	query "$UP_TIDB_PORT" 'DROP TABLE pitr_gate.renamed'
+	FINISH_TS=$(query "$UP_TIDB_PORT" 'BEGIN; SELECT @@tidb_current_ts; COMMIT')
+	wait_for 60 feed_caught_up
+	# A final diff alone would miss a skipped DROP/RECOVER pair.
+	[ "$(query "$DOWN_TIDB_PORT" "SELECT COUNT(*) FROM information_schema.tables
+		WHERE TABLE_SCHEMA='pitr_gate' AND TABLE_NAME IN ('original','renamed')")" = "0" ]
+
+	query "$UP_TIDB_PORT" 'RECOVER TABLE pitr_gate.renamed;
+		INSERT INTO pitr_gate.renamed VALUES(2,22);'
+	FINISH_TS=$(query "$UP_TIDB_PORT" 'BEGIN; SELECT @@tidb_current_ts; COMMIT')
+	wait_for 60 feed_caught_up
+	[ "$(query "$DOWN_TIDB_PORT" 'SELECT GROUP_CONCAT(CONCAT(id,":",v) ORDER BY id) FROM pitr_gate.renamed')" = "1:11,2:22" ]
+}
+
 function prepare_br() {
 	if command -v br >/dev/null 2>&1; then
 		return
@@ -109,7 +131,9 @@ function main() {
 		CONSTRAINT fk_parent FOREIGN KEY(parent_id) REFERENCES pitr_gate.parent(id));
 		INSERT INTO pitr_gate.late VALUES(1,1,10),(2,2,20),(3,3,30);
 		ALTER TABLE pitr_gate.late ADD PRIMARY KEY(id) NONCLUSTERED;
-		ALTER TABLE pitr_gate.late ADD INDEX idx_v(v);'
+		ALTER TABLE pitr_gate.late ADD INDEX idx_v(v);
+		CREATE TABLE pitr_gate.original(id INT PRIMARY KEY, obsolete INT, v INT);
+		INSERT INTO pitr_gate.original VALUES(1,100,10);'
 	RESTORE_TS=$(query "$DOWN_TIDB_PORT" 'BEGIN; SELECT @@tidb_current_ts; COMMIT')
 	wait_for 60 backup_ready
 	br log stop --pd "$DOWN_PD_HOST:$DOWN_PD_PORT" --task-name "$TASK" \
@@ -148,7 +172,10 @@ function main() {
 		DELETE FROM pitr_gate.late WHERE id=2;
 		INSERT INTO pitr_gate.late VALUES(4,1,444);
 		ALTER TABLE pitr_gate.late ADD COLUMN extra INT NOT NULL DEFAULT 7;
-		UPDATE pitr_gate.late SET extra=9 WHERE id=3;'
+		UPDATE pitr_gate.late SET extra=9 WHERE id=3;
+		RENAME TABLE pitr_gate.original TO pitr_gate.renamed;
+		ALTER TABLE pitr_gate.renamed DROP COLUMN obsolete;
+		UPDATE pitr_gate.renamed SET v=11 WHERE id=1;'
 	[ "$(query "$DOWN_TIDB_PORT" 'SELECT v FROM pitr_gate.late WHERE id=1')" = "10" ]
 	query "$UP_TIDB_PORT" 'INSERT INTO pitr_normal.t VALUES(1,10)'
 
@@ -161,6 +188,7 @@ function main() {
 	FINISH_TS=$(query "$UP_TIDB_PORT" 'BEGIN; SELECT @@tidb_current_ts; COMMIT')
 	wait_for 60 feed_caught_up
 	wait_for 15 normal_arrived
+	test_restored_table_lifecycle
 
 	sed -e "s/port = 3306/port = ${DOWN_TIDB_PORT}/" \
 		-e "s/port = 4000/port = ${UP_TIDB_PORT}/" \
