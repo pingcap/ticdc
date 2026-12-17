@@ -18,6 +18,12 @@ import (
 	"context"
 	"testing"
 
+	"github.com/pingcap/ticdc/pkg/common"
+	"github.com/pingcap/ticdc/pkg/config"
+	"github.com/pingcap/ticdc/pkg/config/kerneltype"
+	"github.com/pingcap/ticdc/pkg/errors"
+	"github.com/pingcap/ticdc/pkg/filter"
+	"github.com/pingcap/ticdc/pkg/txnutil/gc"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
@@ -117,6 +123,78 @@ func TestPitrHistoricalRepairDoesNotInventAdmission(t *testing.T) {
 	require.ErrorContains(t, err, "no recorded table history")
 	require.Empty(t, unknown.tableMap)
 	require.Empty(t, unknown.tableTriggerDDLHistory)
+}
+
+func TestPitrExistingTableReceivesCatalogRefresh(t *testing.T) {
+	raw := &PersistedDDLEvent{
+		CatalogAdmission: true, Type: byte(model.ActionRefreshMeta), StartTs: 100, FinishedTs: 100,
+		Catalog: []SchemaCatalog{{SchemaID: 10, SchemaName: "db", Tables: []*model.TableInfo{
+			newEligibleTableInfoForTest(20, "existing"), newEligibleTableInfoForTest(30, "new"),
+		}, NewTableIDs: []int64{30}}},
+	}
+	trigger, ok, err := buildDDLEventForCatalog(raw, nil, 0)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Nil(t, trigger.BlockedTables)
+	require.Len(t, trigger.NeedAddedTables, 2)
+	existing, ok, err := buildTableDDLEvent(raw, nil, nil, 20)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.True(t, existing.NotSync)
+	require.Nil(t, existing.BlockedTables)
+	require.Empty(t, existing.NeedAddedTables)
+	require.NotNil(t, existing.TableInfo)
+	require.Equal(t, "existing", existing.TableInfo.GetTableName())
+	_, err = existing.Marshal()
+	require.NoError(t, err)
+	_, ok, err = buildTableDDLEvent(raw, nil, nil, 30)
+	require.NoError(t, err)
+	require.False(t, ok)
+}
+
+func TestPitrRegisterChecksUpstreamGC(t *testing.T) {
+	if !kerneltype.IsClassic() {
+		t.Skip("classic PD GC API; keyspace state uses the v2 GC client")
+	}
+	ctx := context.Background()
+	p := newPersistentStorageForTest(t.TempDir(), nil)
+	defer p.close()
+	raw := &PersistedDDLEvent{
+		Type: byte(model.ActionRefreshMeta), CatalogAdmission: true, StartTs: 100, FinishedTs: 100,
+		Catalog: []SchemaCatalog{{SchemaID: 10, SchemaName: "db", Tables: []*model.TableInfo{newEligibleTableInfoForTest(20, "t")}, NewTableIDs: []int64{20}}},
+	}
+	require.NoError(t, writePersistedDDLEvent(p.db, raw))
+	p.tableTriggerDDLHistory = updateDDLHistoryForCatalog(updateDDLHistoryFuncArgs{ddlEvent: raw, tablesDDLHistory: p.tablesDDLHistory})
+	updateSchemaMetadataForCatalog(updateSchemaMetadataFuncArgs{event: raw, databaseMap: p.databaseMap, tableMap: p.tableMap, partitionMap: p.partitionMap})
+	local := &keyspaceSchemaStore{ctx: ctx, dataStorage: p}
+	local.resolvedTs.Store(1000)
+	pdClient := &gc.MockPDClient{}
+	store := &schemaStore{pdCli: pdClient, keyspaceSchemaStoreMap: map[uint32]*keyspaceSchemaStore{0: local}}
+	pdClient.UpdateGCSafePointFunc = func(_ context.Context, point uint64) (uint64, error) { require.Zero(t, point); return 101, nil }
+	err := store.RegisterTable(ctx, common.DefaultKeyspace, 20, 100)
+	require.True(t, errors.ErrSnapshotLostByGC.Equal(errors.Cause(err)))
+	require.Empty(t, p.tableRegisteredCount)
+	affected, err := filter.NewFilter(&config.FilterConfig{Rules: []string{"db.*"}}, "", false, false)
+	require.NoError(t, err)
+	events, end, err := store.FetchTableTriggerDDLEvents(common.DefaultKeyspace, common.NewDispatcherID(), affected, nil, 100, 0, 100)
+	require.NoError(t, err)
+	require.Equal(t, uint64(1000), end)
+	require.Empty(t, events)
+	require.Empty(t, local.schemaErrors)
+	require.NoError(t, local.waitResolvedTs(ctx, 0, 500, 0, affected))
+	require.NoError(t, store.RegisterTable(ctx, common.DefaultKeyspace, 20, 500))
+	require.NoError(t, p.unregisterTable(20))
+	unrelated, err := filter.NewFilter(&config.FilterConfig{Rules: []string{"unrelated.*"}}, "", false, false)
+	require.NoError(t, err)
+	require.Nil(t, local.schemaErrorForFilter(unrelated))
+	pdClient.UpdateGCSafePointFunc = func(context.Context, uint64) (uint64, error) {
+		return 99, errors.ErrPDEtcdAPIError.GenWithStackByArgs()
+	}
+	require.Error(t, store.RegisterTable(ctx, common.DefaultKeyspace, 20, 100))
+	require.Zero(t, p.tableRegisteredCount[20])
+	pdClient.UpdateGCSafePointFunc = func(context.Context, uint64) (uint64, error) { return 100, nil }
+	require.NoError(t, store.RegisterTable(ctx, common.DefaultKeyspace, 20, 100))
+	require.NoError(t, p.unregisterTable(20))
 }
 
 func TestPitrCatalogRepairRejectsTableOnlyDDLCollision(t *testing.T) {

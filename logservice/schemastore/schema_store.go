@@ -249,8 +249,14 @@ func (s *keyspaceSchemaStore) tryUpdateResolvedTs() {
 			zap.Uint64("storeFinishedDDLTS", s.finishedDDLTs))
 
 		err := event.Err
-		if err == nil {
-			err = s.dataStorage.handleDDLJob(event.Job)
+		if err == nil && event.Job.Type == model.ActionRefreshMeta {
+			_, err = s.dataStorage.reloadCatalog(
+				s.ctx, event.CommitTs, event.Job.BinlogInfo.SchemaVersion, event.Job.SchemaID, event.Job.TableID)
+		} else if err == nil {
+			err = s.recoverMissingDDLMetadata(event.Job)
+			if err == nil {
+				err = s.dataStorage.handleDDLJobWithRestore(event.Job, s.isRestoreSnapshotDDL(event.Job))
+			}
 		}
 		if err != nil {
 			if event.Err != nil || isPermanentSchemaError(err) {
@@ -556,6 +562,24 @@ func (s *schemaStore) RegisterTable(ctx context.Context, keyspaceMeta common.Key
 
 	if err := store.waitResolvedTs(ctx, tableID, startTs, 5*time.Second, nil); err != nil {
 		return err
+	}
+	if store.dataStorage.isCatalogAdmissionAt(tableID, startTs) {
+		var safePoint uint64
+		if kerneltype.IsClassic() {
+			// Zero reads PD's monotonic GC safepoint without advancing it.
+			safePoint, err = s.pdCli.UpdateGCSafePoint(ctx, 0) //nolint:staticcheck // Required for TiDB 8.5 compatibility.
+		} else {
+			state, gcErr := s.pdCli.GetGCStatesClient(keyspaceMeta.ID).GetGCState(ctx)
+			err = gcErr
+			safePoint = state.TxnSafePoint
+		}
+		if err != nil {
+			return errors.WrapError(errors.ErrPDEtcdAPIError, err)
+		}
+		if startTs < safePoint {
+			// GC loss belongs to this registration, not to shared schema ingestion.
+			return errors.ErrSnapshotLostByGC.GenWithStackByArgs(startTs, safePoint)
+		}
 	}
 	if err = store.dataStorage.registerTable(tableID, startTs); err != nil {
 		return err

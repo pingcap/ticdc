@@ -790,6 +790,10 @@ func isAddFullTextIndexDDL(job *model.Job) bool {
 }
 
 func (p *persistentStorage) handleDDLJob(job *model.Job) error {
+	return p.handleDDLJobWithRestore(job, false)
+}
+
+func (p *persistentStorage) handleDDLJobWithRestore(job *model.Job, snapshotDDL bool) error {
 	p.mu.Lock()
 
 	if shouldSkipDDL(job, p.tableMap) {
@@ -845,6 +849,8 @@ func (p *persistentStorage) handleDDLJob(job *model.Job) error {
 		}
 	}
 	p.mu.Unlock()
+
+	ddlEvent.RestoreSnapshotDDL = snapshotDDL
 
 	// Bind view dependencies to the catalog at this DDL's commit, before storing
 	// the SQL. Current in-memory metadata omits newly created views, and replay
@@ -1017,6 +1023,9 @@ func buildDDLEvent(rawEvent *PersistedDDLEvent, tableFilter filter.Filter, txnOr
 		!tableFilter.IsForceReplicateEnabled() &&
 		(rawEvent.TableLostReplicationKey || rawEvent.TableAcquiredReplicationKey || rawEvent.isKeylessRepairDDL()) {
 		ddl.RequireAllDDLChanges = true
+	}
+	if rawEvent.RestoreSnapshotDDL {
+		ddl.NotSync = true
 	}
 	if err == nil && ok {
 		if validationErr := applyTxnOrderDDLPolicy(rawEvent, tableFilter, txnOrderMatcher, ddl.NeedAddedTables); validationErr != nil {

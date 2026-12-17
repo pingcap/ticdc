@@ -86,13 +86,23 @@ func (p *ddlJobFetcher) run(startTs uint64) error {
 	if err != nil {
 		return err
 	}
-	for _, span := range spans {
+	refreshSpans, err := schemaRefreshSpans(p.keyspaceID)
+	if err != nil {
+		return err
+	}
+	spans = append(spans, refreshSpans...)
+	subIDs := make([]logpuller.SubscriptionID, len(spans))
+	for i := range spans {
 		subID := p.subClient.AllocSubscriptionID()
+		subIDs[i] = subID
 		item := &resolvedTsItem{
 			resolvedTs: 0,
 		}
 		p.resolvedTsTracker.resolvedTsItemMap[subID] = item
 		p.resolvedTsTracker.resolvedTsHeap.AddOrUpdate(item)
+	}
+	for i, span := range spans {
+		subID := subIDs[i]
 		advanceSubSpanResolvedTs := func(ts uint64) {
 			p.tryAdvanceResolvedTs(subID, ts)
 		}
@@ -150,6 +160,9 @@ func (p *ddlJobFetcher) tryAdvanceResolvedTs(subID logpuller.SubscriptionID, new
 
 func (p *ddlJobFetcher) input(kvs []common.RawKVEntry, _ func()) bool {
 	for _, entry := range kvs {
+		if p.schemaRefreshEntry(&entry) {
+			continue
+		}
 		job, err := p.unmarshalDDL(&entry)
 		if err != nil {
 			log.Fatal("unmarshal ddl failed", zap.Any("entry", entry), zap.Error(err))

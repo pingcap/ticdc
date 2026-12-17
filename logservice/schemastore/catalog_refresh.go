@@ -349,7 +349,17 @@ func buildDDLEventForCatalog(raw *PersistedDDLEvent, f filter.Filter, tableID in
 		Version: commonEvent.DDLEventVersion1, Type: raw.Type,
 		StartTs: raw.StartTs, FinishedTs: raw.FinishedTs, NotSync: true,
 	}
+	if raw.CatalogAdmission && (tableID == common.DDLSpanTableID || len(raw.CatalogBefore) > 0) {
+		applyCatalogScheduling(raw, f, &ddl)
+	}
 	if tableID != common.DDLSpanTableID {
+		if ddl.BlockedTables != nil && slices.Contains(ddl.BlockedTables.TableIDs, tableID) {
+			return ddl, true, nil
+		}
+		// Other existing tables receive metadata without participating in a
+		// removal barrier or repeating table-trigger scheduling instructions.
+		ddl.BlockedTables, ddl.NeedDroppedTables, ddl.NeedAddedTables = nil, nil, nil
+		ddl.UpdatedSchemas, ddl.TableNameChange = nil, nil
 		// Existing dispatchers need an ordered metadata event too: updating
 		// the version store alone does not refresh a remote collector's cache.
 		for _, db := range raw.Catalog {
@@ -369,6 +379,78 @@ func buildDDLEventForCatalog(raw *PersistedDDLEvent, f filter.Filter, tableID in
 		return commonEvent.DDLEvent{}, false, nil
 	}
 	return ddl, true, nil
+}
+
+// recoverMissingDDLMetadata is a bounded historical fallback. It uses the
+// pre-DDL snapshot so the pending DDL can still be applied exactly once.
+// It cannot replace the earlier restore signal or invent a new start boundary.
+func (s *keyspaceSchemaStore) recoverMissingDDLMetadata(job *model.Job) error {
+	if job.Type == model.ActionCreateSchema || job.Type == model.ActionRecoverSchema || job.Type == model.ActionRefreshMeta ||
+		job.SchemaID <= 0 || allDDLHandlers[job.Type] == nil {
+		// Ignored control DDLs can reuse SchemaID for a resource group or
+		// another object. Only handled catalog DDLs need historical repair.
+		return nil
+	}
+	p := s.dataStorage
+	p.mu.RLock()
+	missingDB := p.databaseMap[job.SchemaID] == nil
+	needTable := job.TableID > 0
+	switch job.Type {
+	case model.ActionCreateTable, model.ActionCreateTables, model.ActionCreateView,
+		model.ActionRecoverTable, model.ActionDropView, model.ActionRenameTable, model.ActionRenameTables:
+		// These handlers carry their own table metadata. Renames can also
+		// introduce tables whose system-schema creation was filtered out.
+		needTable = false
+	}
+	if job.BinlogInfo.TableInfo != nil && job.BinlogInfo.TableInfo.IsView() {
+		needTable = false
+	}
+	missingTable := needTable && p.tableMap[job.TableID] == nil
+	p.mu.RUnlock()
+	if !missingDB && !missingTable {
+		return nil
+	}
+	ts := job.BinlogInfo.FinishedTS - 1
+	if p.kvStorage == nil || ts <= s.resolvedTs.Load() {
+		return errors.ErrChangefeedUnretryable.GenWithStack(
+			"cannot recover missing historical catalog for schema %d table %d at %d after resolvedTs %d",
+			job.SchemaID, job.TableID, ts, s.resolvedTs.Load())
+	}
+	schemaID, tableID := job.SchemaID, int64(0)
+	if missingTable {
+		tableID = job.TableID
+	}
+	if _, err := p.reloadCatalogWithAdmission(s.ctx, ts, s.schemaVersion, schemaID, tableID, false); err != nil {
+		return err
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.databaseMap[job.SchemaID] == nil {
+		return errors.ErrSnapshotSchemaNotFound.GenWithStackByArgs(job.SchemaID)
+	}
+	if missingTable && p.tableMap[job.TableID] == nil {
+		return errors.ErrSchemaStorageTableMiss.GenWithStackByArgs(job.TableID)
+	}
+	return nil
+}
+
+// isCatalogAdmissionAt identifies the restored start boundary without adding a
+// PD round trip to ordinary table registration or relying on latest metadata.
+func (p *persistentStorage) isCatalogAdmissionAt(tableID int64, ts uint64) bool {
+	p.mu.RLock()
+	if !slices.Contains(p.tablesDDLHistory[tableID], ts) {
+		p.mu.RUnlock()
+		return false
+	}
+	if idx, ok := p.catalogIndexes.Load(ts); ok {
+		p.mu.RUnlock()
+		return idx.(*catalogIndex).raw.CatalogAdmission
+	}
+	snap := p.db.NewSnapshot()
+	p.mu.RUnlock()
+	defer func() { _ = snap.Close() }()
+	raw := readPersistedDDLEventWithEncryption(snap, ts, p.encryptionManager, p.keyspaceID)
+	return model.ActionType(raw.Type) == model.ActionRefreshMeta && raw.CatalogAdmission
 }
 
 // catalogIndex shares immutable metadata across table scans at one refresh.

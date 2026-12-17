@@ -47,9 +47,29 @@ func TestPitrSnapshotCreateIsMetadataOnly(t *testing.T) {
 			require.False(t, local.isRestoreSnapshotDDL(job))
 		})
 	}
+	path := t.TempDir()
+	p := newPersistentStorageForTest(path, nil)
 	job := buildCreateSchemaJobForTest(100, "pitr_exp", 100)
 	job.Query = "/*from(br)*/CREATE DATABASE pitr_exp"
 	require.True(t, local.isRestoreSnapshotDDL(job))
+	require.NoError(t, p.handleDDLJobWithRestore(job, true))
+	require.Contains(t, p.databaseMap, int64(100))
+	require.NoError(t, p.close())
+	p = loadPersistentStorageFromPathForTest(path, 101)
+	defer p.close()
+	snap := p.db.NewSnapshot()
+	defer snap.Close()
+	raw := readPersistedDDLEvent(snap, 100)
+	require.True(t, raw.RestoreSnapshotDDL)
+	ddl, ok, err := buildDDLEvent(&raw, nil, nil, 0)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.True(t, ddl.NotSync)
+	raw.RestoreSnapshotDDL = false
+	ddl, ok, err = buildDDLEvent(&raw, nil, nil, 0)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.False(t, ddl.NotSync)
 	// BR snapshot CREATE has the same policy without task registration,
 	// including plain snapshot restores and another database.
 	base.SchemaName = "other"
@@ -59,6 +79,12 @@ func TestPitrSnapshotCreateIsMetadataOnly(t *testing.T) {
 func TestPitrTableModeDoesNotChangeReplication(t *testing.T) {
 	p := newPersistentStorageForTest(t.TempDir(), nil)
 	defer p.close()
+	// A control-only job must not trigger historical KV repair, even when its
+	// table is outside the local catalog. No KV client is needed in this case.
+	local := &keyspaceSchemaStore{dataStorage: p}
+	require.NoError(t, local.recoverMissingDDLMetadata(&model.Job{
+		Type: model.ActionAlterTableMode, SchemaID: 100, TableID: 200,
+	}))
 	require.NoError(t, p.handleDDLJob(buildCreateSchemaJobForTest(100, "shop", 100)))
 	info := newEligibleTableInfoForTest(200, "orders")
 	job := buildCreateTableJobForTest(100, 200, "orders", 200)

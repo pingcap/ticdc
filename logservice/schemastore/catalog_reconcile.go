@@ -20,6 +20,7 @@ import (
 	"strings"
 
 	"github.com/pingcap/ticdc/pkg/common"
+	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/filter"
 	"github.com/pingcap/tidb/pkg/meta/model"
@@ -122,4 +123,84 @@ func (p *persistentStorage) captureCatalogBefore(raw *PersistedDDLEvent, schemaI
 func catalogEligible(f filter.Filter, db SchemaCatalog, info *model.TableInfo) bool {
 	return !info.IsView() && !info.IsSequence() && (f == nil ||
 		(!f.ShouldIgnoreTable(db.SchemaName, info.Name.O) && f.IsEligibleTable(common.WrapTableInfo(db.SchemaName, info))))
+}
+
+// applyCatalogScheduling uses the existing DDL barrier for retiring or moving spans.
+// New spans join at R through the usual add-table ACK/checkpoint protection.
+func applyCatalogScheduling(raw *PersistedDDLEvent, f filter.Filter, ddl *commonEvent.DDLEvent) {
+	after := make(map[int64]int64)
+	afterNames := make(map[commonEvent.SchemaTableName]bool)
+	before := make(map[int64]bool)
+	beforeNames := make(map[commonEvent.SchemaTableName]bool)
+	for _, db := range raw.CatalogBefore {
+		for _, info := range db.Tables {
+			if !catalogEligible(f, db, info) {
+				continue
+			}
+			beforeNames[commonEvent.SchemaTableName{SchemaName: db.SchemaName, TableName: info.Name.O}] = true
+			for _, id := range catalogPhysicalIDs(info) {
+				before[id] = true
+			}
+		}
+	}
+	var names commonEvent.TableNameChange
+	for _, db := range raw.Catalog {
+		for _, info := range db.Tables {
+			if !catalogEligible(f, db, info) {
+				continue
+			}
+			name := commonEvent.SchemaTableName{SchemaName: db.SchemaName, TableName: info.Name.O}
+			afterNames[name] = true
+			if !beforeNames[name] {
+				names.AddName = append(names.AddName, name)
+			}
+			for _, id := range catalogPhysicalIDs(info) {
+				after[id] = db.SchemaID
+				if before[id] {
+					continue
+				}
+				ddl.NeedAddedTables = append(ddl.NeedAddedTables, commonEvent.Table{
+					SchemaID: db.SchemaID, TableID: id, Splitable: isSplitable(info), Restored: true,
+				})
+			}
+		}
+	}
+	var dropped []int64
+	for _, db := range raw.CatalogBefore {
+		for _, info := range db.Tables {
+			name := commonEvent.SchemaTableName{SchemaName: db.SchemaName, TableName: info.Name.O}
+			if !beforeNames[name] {
+				continue
+			}
+			if !afterNames[name] {
+				names.DropName = append(names.DropName, name)
+			}
+			for _, id := range catalogPhysicalIDs(info) {
+				current, exists := after[id]
+				if !exists {
+					dropped = append(dropped, id)
+				} else if current != db.SchemaID {
+					ddl.UpdatedSchemas = append(ddl.UpdatedSchemas, commonEvent.SchemaIDChange{
+						TableID: id, OldSchemaID: db.SchemaID, NewSchemaID: current,
+					})
+				}
+			}
+		}
+	}
+	if len(names.AddName)+len(names.DropName) > 0 {
+		ddl.TableNameChange = &names
+	}
+	if len(dropped) > 0 {
+		slices.Sort(dropped)
+		ddl.NeedDroppedTables = &commonEvent.InfluencedTables{InfluenceType: commonEvent.InfluenceTypeNormal, TableIDs: dropped}
+	}
+	blocked := slices.Clone(dropped)
+	for _, change := range ddl.UpdatedSchemas {
+		blocked = append(blocked, change.TableID)
+	}
+	if len(blocked) > 0 {
+		slices.Sort(blocked)
+		blocked = append(blocked, common.DDLSpanTableID)
+		ddl.BlockedTables = &commonEvent.InfluencedTables{InfluenceType: commonEvent.InfluenceTypeNormal, TableIDs: blocked}
+	}
 }

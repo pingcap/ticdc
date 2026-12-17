@@ -90,8 +90,15 @@ func TestPitrCatalogDiskReplay(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, ok)
 	require.True(t, ddl.NotSync)
+	require.True(t, ddl.NeedAddedTables[0].Restored)
 	_, err = ddl.Marshal()
 	require.NoError(t, err)
+	var restoredIDs []int64
+	for _, table := range ddl.NeedAddedTables {
+		require.True(t, table.Restored)
+		restoredIDs = append(restoredIDs, table.TableID)
+	}
+	require.ElementsMatch(t, []int64{300, 400, 501, 502}, restoredIDs)
 }
 
 func BenchmarkBootstrapRefreshCatalog(b *testing.B) {
