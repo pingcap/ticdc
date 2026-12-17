@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/golang/mock/gomock"
+	"github.com/pingcap/failpoint"
 	"github.com/pingcap/ticdc/coordinator/changefeed"
 	mock_changefeed "github.com/pingcap/ticdc/coordinator/changefeed/mock"
 	"github.com/pingcap/ticdc/coordinator/drain"
@@ -429,7 +430,8 @@ func TestMaintainerHeartbeatAdmissionDropsStaleMaintainerEpoch(t *testing.T) {
 	require.Equal(t, uint64(200), cf.GetStatus().CheckpointTs)
 }
 
-func TestMaintainerMovePreservesOriginFinalCheckpoint(t *testing.T) {
+func newMaintainerMoveWithFinalStatus(t *testing.T) (*Controller, *operator.MoveMaintainerOperator, *heartbeatpb.MaintainerStatus) {
+	t.Helper()
 	appcontext.SetService(appcontext.MessageCenter, messaging.NewMockMessageCenter())
 	nodeManager := watcher.NewNodeManager(nil, nil)
 	appcontext.SetService(watcher.NodeManagerName, nodeManager)
@@ -477,7 +479,13 @@ func TestMaintainerMovePreservesOriginFinalCheckpoint(t *testing.T) {
 		BootstrapDone:   true,
 		MaintainerEpoch: 1,
 	}
-	change := controller.handleSingleMaintainerStatus(origin, finalStatus, cfID)
+	return controller, moveOp, finalStatus
+}
+
+func TestMaintainerMovePreservesOriginFinalCheckpoint(t *testing.T) {
+	controller, moveOp, finalStatus := newMaintainerMoveWithFinalStatus(t)
+	cf := controller.getChangefeed(moveOp.ID())
+	change := controller.handleSingleMaintainerStatus(moveOp.OriginNode(), finalStatus, cf.ID)
 	require.NotNil(t, change)
 	require.Equal(t, ChangeTs, change.changeType)
 	require.Equal(t, uint64(200), cf.GetStatus().CheckpointTs)
@@ -487,6 +495,50 @@ func TestMaintainerMovePreservesOriginFinalCheckpoint(t *testing.T) {
 	addRequest := addMessage.Message[0].(*heartbeatpb.AddMaintainerRequest)
 	require.Equal(t, uint64(200), addRequest.CheckpointTs)
 	require.Equal(t, uint64(2), addRequest.MaintainerEpoch)
+}
+
+func TestMaintainerMoveOriginCheckpointSerializedWithResume(t *testing.T) {
+	controller, moveOp, finalStatus := newMaintainerMoveWithFinalStatus(t)
+	cf := controller.getChangefeed(moveOp.ID())
+	backend := mock_changefeed.NewMockBackend(gomock.NewController(t))
+	controller.backend = backend
+	co := &coordinator{controller: controller}
+
+	pauseAndResume := sync.OnceFunc(func() {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		// Cancel the wait for the stop operator after persisting the pause.
+		backend.EXPECT().PauseChangefeed(gomock.Any(), cf.ID).Do(func(context.Context, common.ChangeFeedID) {
+			cancel()
+		}).Return(nil)
+		require.ErrorIs(t, controller.PauseChangefeed(ctx, cf.ID), context.Canceled)
+		require.Equal(t, config.StateStopped, cf.GetInfo().State)
+		expectResumeChangefeed(t, backend, cf.ID, cf, 100)
+		require.NoError(t, controller.ResumeChangefeed(t.Context(), cf.ID, 100, true, "test-resume"))
+	})
+
+	// Run the API calls at the earliest possible point, even between node
+	// validation and checkpoint advancement if the heartbeat lets a writer in.
+	const point = "github.com/pingcap/ticdc/coordinator/beforeAdvanceMoveOriginCheckpoint"
+	observed := false
+	require.NoError(t, failpoint.EnableCall(point, func() {
+		observed = true
+		if controller.apiLock.TryLock() {
+			controller.apiLock.Unlock()
+			pauseAndResume()
+		}
+	}))
+	t.Cleanup(func() { require.NoError(t, failpoint.Disable(point)) })
+	change := controller.handleSingleMaintainerStatus(moveOp.OriginNode(), finalStatus, cf.ID)
+	require.NotNil(t, change)
+	if !observed {
+		t.Skip("requires failpoint instrumentation")
+	}
+	pauseAndResume()
+
+	require.NoError(t, co.saveCheckpointTs(t.Context(), []*changefeedChange{change}))
+	require.Equal(t, uint64(100), cf.GetStatus().CheckpointTs)
+	require.Equal(t, uint64(100), cf.GetLastSavedCheckPointTs())
 }
 
 func TestHandleNonExistentChangefeedRemovesWithReportedEpoch(t *testing.T) {

@@ -731,16 +731,7 @@ func (c *Controller) handleSingleMaintainerStatus(
 			return nil
 		}
 	}
-	acceptMoveOriginCheckpoint := c.operatorController.AcceptsMoveOriginStopStatus(cfID, from, status)
-	handoffCheckpointAdvanced := false
-	if acceptMoveOriginCheckpoint &&
-		cf != nil &&
-		c.validateMaintainerNode(cf, from, cfID) {
-		// Advance the handoff checkpoint before the operator enters OriginStopped.
-		// This prevents a concurrent Schedule from creating the target maintainer
-		// with the checkpoint that preceded the terminal origin report.
-		handoffCheckpointAdvanced = cf.AdvanceCheckpointTs(status.CheckpointTs)
-	}
+	handoffCheckpointAdvanced := c.advanceMoveOriginCheckpoint(cf, from, status)
 
 	// Do not finish the add operator before the initial marker is persisted;
 	// advance a move only after its handoff checkpoint is visible.
@@ -757,7 +748,7 @@ func (c *Controller) handleSingleMaintainerStatus(
 		// fenced terminal report is therefore expected to carry the previous
 		// epoch. Preserve the final committed checkpoint before adding the new
 		// owner, while continuing to reject all other stale-epoch reports.
-		if acceptMoveOriginCheckpoint && handoffCheckpointAdvanced {
+		if handoffCheckpointAdvanced {
 			log.Info("advance checkpoint from stopping maintainer",
 				zap.Stringer("changefeedID", cfID),
 				zap.Stringer("nodeID", from),
@@ -779,6 +770,28 @@ func (c *Controller) handleSingleMaintainerStatus(
 	}
 
 	return c.updateChangefeedStatus(cf, cfID, status, epoch)
+}
+
+func (c *Controller) advanceMoveOriginCheckpoint(
+	cf *changefeed.Changefeed,
+	from node.ID,
+	status *heartbeatpb.MaintainerStatus,
+) bool {
+	if cf == nil || status.State == heartbeatpb.ComponentState_Working {
+		return false
+	}
+	// Pause can replace the move and resume can rewind the checkpoint on the
+	// same changefeed. Keep both checks and the update atomic with those APIs.
+	c.apiLock.RLock()
+	defer c.apiLock.RUnlock()
+	if !c.operatorController.AcceptsMoveOriginStopStatus(cf.ID, from, status) ||
+		!c.validateMaintainerNode(cf, from, cf.ID) {
+		return false
+	}
+	failpoint.Inject("beforeAdvanceMoveOriginCheckpoint", func() {
+		failpoint.Call("github.com/pingcap/ticdc/coordinator/beforeAdvanceMoveOriginCheckpoint")
+	})
+	return cf.AdvanceCheckpointTs(status.CheckpointTs)
 }
 
 // markChangefeedBootstrapped serializes the acknowledgement with API lifecycle
