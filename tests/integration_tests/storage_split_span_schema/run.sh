@@ -160,7 +160,7 @@ run() {
 	schema_ready
 
 	# Consume only after both indexed files are durable, then check both records.
-	cdc_storage_consumer --log-file "$WORK_DIR/consumer.log" --upstream-uri "$sink_uri" \
+	cdc_storage_consumer ${CDC_CONSUMER_ADDR:+--addr="$CDC_CONSUMER_ADDR"} --log-file "$WORK_DIR/consumer.log" --upstream-uri "$sink_uri" \
 		--downstream-uri "mysql://root@$DOWN_TIDB_HOST:$DOWN_TIDB_PORT/?enable-ddl-ts=false" \
 		--config "$CUR/conf/changefeed.toml" >"$WORK_DIR/consumer_stdout.log" 2>&1 &
 	wait_for downstream_rows_ready

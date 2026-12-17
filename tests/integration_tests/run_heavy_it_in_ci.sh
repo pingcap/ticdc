@@ -201,6 +201,8 @@ if [[ $group_num =~ ^[0-9]+$ ]] && [[ -n ${groups[10#${group_num}]} ]]; then
 	# Run test cases
 	echo "Run cases: ${test_names}"
 	export TICDC_NEWARCH=true
+	# CI uses the unified consumer. Give each instance its own HTTP port.
+	export CDC_CONSUMER_ADDR=127.0.0.1:0
 	"${CUR}"/run.sh "${sink_type}" "${test_names}"
 else
 	echo "Error: invalid group name: ${group}"

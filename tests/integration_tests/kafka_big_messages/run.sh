@@ -74,7 +74,7 @@ function start_kafka_consumer() {
 		args+=(--upstream-tidb-dsn "root@tcp(${UP_TIDB_HOST}:${UP_TIDB_PORT})/?")
 	fi
 
-	cdc_kafka_consumer "${args[@]}" >>"$work_dir/cdc_kafka_consumer_stdout.log" 2>&1 &
+	cdc_kafka_consumer ${CDC_CONSUMER_ADDR:+--addr="$CDC_CONSUMER_ADDR"} "${args[@]}" >>"$work_dir/cdc_kafka_consumer_stdout.log" 2>&1 &
 	consumer_pid=$!
 }
 
