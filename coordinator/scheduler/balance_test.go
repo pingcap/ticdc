@@ -14,11 +14,14 @@
 package scheduler
 
 import (
+	"context"
 	"fmt"
 	"testing"
 	"time"
 
+	"github.com/golang/mock/gomock"
 	"github.com/pingcap/ticdc/coordinator/changefeed"
+	mock_changefeed "github.com/pingcap/ticdc/coordinator/changefeed/mock"
 	"github.com/pingcap/ticdc/coordinator/drain"
 	"github.com/pingcap/ticdc/coordinator/operator"
 	"github.com/pingcap/ticdc/heartbeatpb"
@@ -29,7 +32,38 @@ import (
 	"github.com/pingcap/ticdc/pkg/node"
 	"github.com/pingcap/ticdc/server/watcher"
 	"github.com/stretchr/testify/require"
+	pd "github.com/tikv/pd/client"
 )
+
+func TestBalanceSchedulerStopsAfterEpochBumpFailure(t *testing.T) {
+	setupCoordinatorSchedulerTestServices()
+	nm := appcontext.GetService[*watcher.NodeManager](watcher.NodeManagerName)
+	for _, id := range []node.ID{"source", "target1", "target2"} {
+		nm.GetAliveNodes()[id] = &node.Info{ID: id}
+	}
+	db := changefeed.NewChangefeedDB(1)
+	for i := range 6 {
+		addReplicatingMaintainer(t, db, fmt.Sprintf("cf-%d", i), "source")
+	}
+	backend := mock_changefeed.NewMockBackend(gomock.NewController(t))
+	calls := 0
+	backend.EXPECT().BumpChangefeedEpoch(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+		DoAndReturn(func(context.Context, common.ChangeFeedID, uint64, changefeed.EpochBumpOptions) (*config.ChangeFeedInfo, error) {
+			calls++
+			return nil, context.DeadlineExceeded
+		}).AnyTimes()
+	oc := operator.NewOperatorController(&node.Info{ID: "coordinator"}, db, backend, &balanceEpochPDClient{}, 10)
+	s := NewBalanceScheduler("test", 10, oc, db, 0, nil)
+	s.Execute()
+	require.Equal(t, 1, calls, "an epoch failure cannot be fixed by trying another task or destination")
+	require.Zero(t, oc.OperatorSize())
+}
+
+type balanceEpochPDClient struct{ pd.Client }
+
+func (*balanceEpochPDClient) GetTS(context.Context) (int64, int64, error) {
+	return 100, 1, nil
+}
 
 func TestBalanceSchedulerCreatesMoveOperators(t *testing.T) {
 	setupCoordinatorSchedulerTestServices()

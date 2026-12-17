@@ -55,11 +55,13 @@ func CheckBalanceStatus(nodeTaskSize map[node.ID]int, allNodes map[node.ID]*node
 }
 
 // Balance balances the running task by task size per node
+// retryRejected is for destination-specific admission checks. Callers whose
+// failures may involve a backend must stop rather than retry other pairs.
 func Balance[T replica.ReplicationID, R replica.Replication[T]](
 	// id string,
 	batchSize int, random *rand.Rand,
 	activeNodes map[node.ID]*node.Info,
-	replicating []R, move func(R, node.ID) bool,
+	replicating []R, retryRejected bool, move func(R, node.ID) bool,
 ) (movedSize int) {
 	nodeTasks := make(map[node.ID][]R)
 	for _, task := range replicating {
@@ -115,23 +117,47 @@ func Balance[T replica.ReplicationID, R replica.Replication[T]](
 		return 0
 	}
 
+	// Keep per-source progress across heap updates. A task rejected by every
+	// destination is deferred until the next Balance call, not each next move.
+	nextTask := make(map[node.ID]int, maxPriorityQueue.h.Len())
+	tryMove := func() (victim, target *item[T, R], taskIndex int) {
+		// The first entries retain the usual most/least loaded fast path.
+		// Rejections can be specific to a task, source, or destination, so try
+		// the other pairs before declaring this round unable to make progress.
+		for _, source := range maxPriorityQueue.h.All() {
+			if source.Load <= lowerLimitPerCapture {
+				continue
+			}
+			for i := nextTask[source.Node]; i < len(source.Tasks); i++ {
+				task := source.Tasks[i]
+				for _, dest := range minPriorityQueue.h.All() {
+					if dest.Load < lowerLimitPerCapture {
+						if move(task, dest.Node) {
+							return source, dest, i
+						}
+						if !retryRejected {
+							return nil, nil, -1
+						}
+					}
+				}
+				nextTask[source.Node] = i + 1
+			}
+		}
+		return nil, nil, -1
+	}
+
 	movedSize = 0
 	for {
-		target, _ := minPriorityQueue.PeekTop()
-		if target.Load >= lowerLimitPerCapture {
-			// the minimum workload has reached the lower limit
-			break
-		}
-		victim, _ := maxPriorityQueue.PeekTop()
-		task := victim.Tasks[0]
-		if !move(task, target.Node) {
-			// A rejected move leaves both queues unchanged, so retrying would pick
-			// the same pair forever. End the round; the next one reshuffles tasks.
+		victim, target, taskIndex := tryMove()
+		if taskIndex < 0 {
 			break
 		}
 		// update the task size priority queue
 		target.Load++
 		victim.Load--
+		// Removing slot zero leaves the next unexamined task at taskIndex,
+		// while all previously rejected tasks remain before the cursor.
+		victim.Tasks[taskIndex] = victim.Tasks[0]
 		clear(victim.Tasks[:1])
 		victim.Tasks = victim.Tasks[1:]
 		movedSize++

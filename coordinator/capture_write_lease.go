@@ -33,6 +33,7 @@ const (
 type captureLeaseNodeState struct {
 	nodeEpoch      uint64
 	lastRequestSeq uint64
+	load           nodeLoadState
 }
 
 type pendingWitnessChallenge struct {
@@ -53,10 +54,14 @@ type captureWriteLeaseController struct {
 	nonce              func([]byte) (int, error)
 
 	nodes            map[node.ID]*captureLeaseNodeState
-	p2pCapableNodes  map[node.ID]struct{}
+	activeNodes      []node.ID
+	p2pCapableNodes  map[node.ID]bool // Absent means capability has not been reported.
 	p2pLeaseEnabled  bool
 	pendingWitness   *pendingWitnessChallenge
 	nextWitnessIndex int
+
+	cachedNodeLoads   []*heartbeatpb.NodeLoad
+	nodeLoadsExpireAt time.Time
 }
 
 func newCaptureWriteLeaseController(version int64, selfNodeID node.ID) *captureWriteLeaseController {
@@ -66,24 +71,30 @@ func newCaptureWriteLeaseController(version int64, selfNodeID node.ID) *captureW
 		now:                time.Now,
 		nonce:              rand.Read,
 		nodes:              make(map[node.ID]*captureLeaseNodeState),
-		p2pCapableNodes:    make(map[node.ID]struct{}),
+		p2pCapableNodes:    make(map[node.ID]bool),
 	}
 }
 
 func (c *captureWriteLeaseController) observeNodeCapability(id node.ID, version uint32) {
-	if version == heartbeatpb.CurrentWriteLeaseProtocolVersion {
-		c.p2pCapableNodes[id] = struct{}{}
-	} else {
-		delete(c.p2pCapableNodes, id)
+	capable := version == heartbeatpb.CurrentWriteLeaseProtocolVersion
+	if previous, known := c.p2pCapableNodes[id]; !known || previous != capable {
+		c.cachedNodeLoads = nil
 	}
+	c.p2pCapableNodes[id] = capable
 }
 
 // updateClusterMode enables P2P only when every active capture has reported
-// support for the current protocol. A missing capability is treated as legacy.
+// support for the current protocol. Missing or incompatible capabilities disable P2P.
 func (c *captureWriteLeaseController) updateClusterMode(activeNodes []node.ID) {
+	ids := slices.Clone(activeNodes)
+	slices.Sort(ids)
+	if !slices.Equal(c.activeNodes, ids) {
+		c.cachedNodeLoads = nil
+	}
+	c.activeNodes = ids
 	p2pEnabled := len(activeNodes) > 0
 	for _, id := range activeNodes {
-		if _, ok := c.p2pCapableNodes[id]; !ok {
+		if !c.p2pCapableNodes[id] {
 			p2pEnabled = false
 			break
 		}
@@ -109,6 +120,7 @@ func (c *captureWriteLeaseController) handleHeartbeat(
 	if state == nil {
 		state = &captureLeaseNodeState{nodeEpoch: heartbeat.GetNodeEpoch()}
 		c.nodes[from] = state
+		c.cachedNodeLoads = nil
 	} else if state.nodeEpoch != heartbeat.GetNodeEpoch() {
 		// A process epoch is immutable while the same capture ID remains in the
 		// bootstrapper. Accepting an epoch change here would let a delayed old
@@ -119,6 +131,9 @@ func (c *captureWriteLeaseController) handleHeartbeat(
 		return nil
 	}
 	state.lastRequestSeq = heartbeat.GetWriteLeaseRequestSeq()
+	if state.load.observe(heartbeat.GetNodeLoad(), c.now()) {
+		c.cachedNodeLoads = nil
+	}
 
 	messages := c.handleWitnessAck(from, heartbeat)
 	if from != c.selfNodeID {
@@ -247,6 +262,10 @@ func (c *captureWriteLeaseController) newGrant(
 	if c.p2pLeaseEnabled {
 		leaseDurationMs = uint64(writelease.P2PLeaseDuration.Milliseconds())
 	}
+	loads, loadStatus := c.cachedNodeLoads, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE
+	if loads == nil || c.now().After(c.nodeLoadsExpireAt) {
+		loads, loadStatus = c.nodeLoadSnapshot()
+	}
 	return messaging.NewSingleTargetMessage(
 		target,
 		messaging.MaintainerManagerTopic,
@@ -255,12 +274,16 @@ func (c *captureWriteLeaseController) newGrant(
 			TargetNodeEpoch:    targetNodeEpoch,
 			RequestSeq:         requestSeq,
 			LeaseDurationMs:    leaseDurationMs,
+			NodeLoads:          loads,
+			NodeLoadStatus:     loadStatus,
 		},
 	)
 }
 
 func (c *captureWriteLeaseController) removeNode(id node.ID) {
+	c.cachedNodeLoads = nil
 	delete(c.nodes, id)
+	c.activeNodes = slices.DeleteFunc(c.activeNodes, func(active node.ID) bool { return active == id })
 	delete(c.p2pCapableNodes, id)
 	if c.pendingWitness != nil &&
 		(c.pendingWitness.witnessNodeID == id || id == c.selfNodeID) {
