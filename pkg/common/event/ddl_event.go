@@ -151,6 +151,10 @@ type DDLEvent struct {
 	// are interoperable in mixed-version deployment.
 	NotSync bool `json:"not_sync"`
 
+	// RequireAllDDLChanges prevents a missing/duplicate object error in one
+	// repair clause from acknowledging other unapplied clauses in the same DDL.
+	RequireAllDDLChanges bool `json:"require_all_ddl_changes,omitempty"`
+
 	// IndexIDs store the add index ids in SQL order for add index and multi schema change DDLs.
 	// MySQL sink uses them to recover anonymous index names.
 	IndexIDs []int64 `json:"index_ids"`
@@ -600,20 +604,21 @@ func NewRoutedDDLEvent(
 		// so the routed event keeps the original values from the source event.
 		// TableStateChange carries no name; its TableInfo is DDLEvent.TableInfo,
 		// which is already routed above.
-		TableStateChange:  d.TableStateChange,
-		BlockedTables:     d.BlockedTables,
-		NeedDroppedTables: d.NeedDroppedTables,
-		NeedAddedTables:   d.NeedAddedTables,
-		UpdatedSchemas:    d.UpdatedSchemas,
-		TableNameChange:   d.TableNameChange,
-		TiDBOnly:          d.TiDBOnly,
-		BDRMode:           d.BDRMode,
-		Err:               d.Err,
-		PostTxnFlushed:    clonePostTxnFlushed(d.PostTxnFlushed),
-		IndexIDs:          cloneIndexIDs(d.IndexIDs),
-		eventSize:         d.eventSize,
-		IsBootstrap:       d.IsBootstrap,
-		NotSync:           d.NotSync,
+		TableStateChange:     d.TableStateChange,
+		BlockedTables:        d.BlockedTables,
+		NeedDroppedTables:    d.NeedDroppedTables,
+		NeedAddedTables:      d.NeedAddedTables,
+		UpdatedSchemas:       d.UpdatedSchemas,
+		TableNameChange:      d.TableNameChange,
+		TiDBOnly:             d.TiDBOnly,
+		BDRMode:              d.BDRMode,
+		Err:                  d.Err,
+		PostTxnFlushed:       clonePostTxnFlushed(d.PostTxnFlushed),
+		IndexIDs:             cloneIndexIDs(d.IndexIDs),
+		eventSize:            d.eventSize,
+		IsBootstrap:          d.IsBootstrap,
+		NotSync:              d.NotSync,
+		RequireAllDDLChanges: d.RequireAllDDLChanges,
 	}
 }
 

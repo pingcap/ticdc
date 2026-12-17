@@ -16,6 +16,7 @@ package mysql
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -374,4 +375,77 @@ func TestFormatQuery(t *testing.T) {
 
 	_, err = formatQuery("CREATE TABLE (invalid")
 	require.Error(t, err)
+}
+
+func TestKeylessRepairMultiAlterCompletion(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		code   uint16
+		strict bool
+		failed bool
+		create string
+		retry  bool
+		routed bool
+	}{
+		{name: "missing drop", code: 1091, strict: true, failed: true, create: "create table a (v int)"},
+		{name: "duplicate add wrong definition", code: 1061, strict: true, failed: true, create: "create table a (v int, id int, key idx_v(id))"},
+		{name: "valid batch", strict: true},
+		{name: "ordinary DDL compatibility", code: 1091},
+		{name: "connection lost after apply", code: 1091, strict: true, retry: true, create: "create table a (v int, key idx_v(v))"},
+		{name: "restart after apply", code: 1091, strict: true, create: "create table a (v int, key idx_v(v))"},
+		{name: "routed replay", code: 1091, strict: true, routed: true, create: "create table renamed (v int, key idx_v(v))"},
+		{name: "duplicate add already applied", code: 1061, strict: true, create: "create table a (v int, key idx_v(v))"},
+		{name: "drop still unapplied", code: 1061, strict: true, failed: true, create: "create table a (v int, key idx_b(v), key idx_v(v))"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writer, db, mock := newTestMysqlWriter(t)
+			defer db.Close()
+			writer.cfg.EnableDDLTs = false
+			event := &commonEvent.DDLEvent{
+				Version: 1, Type: byte(model.ActionMultiSchemaChange), SchemaName: "test", TableName: "a",
+				Query: "ALTER TABLE a DROP INDEX idx_b, ADD INDEX idx_v(v)",
+			}
+			if tc.strict {
+				require.NoError(t, json.Unmarshal([]byte(`{"require_all_ddl_changes":true}`), event))
+			}
+			value, err := event.Marshal()
+			require.NoError(t, err)
+			var decoded commonEvent.DDLEvent
+			require.NoError(t, decoded.Unmarshal(value))
+			if tc.routed {
+				decoded = *commonEvent.NewRoutedDDLEvent(&decoded, "ALTER TABLE target.renamed DROP INDEX idx_b, ADD INDEX idx_v(v)",
+					"target", "renamed", "", "", nil, nil, nil)
+			}
+			if tc.retry {
+				mock.ExpectBegin()
+				mock.ExpectExec("USE `test`;").WillReturnResult(sqlmock.NewResult(0, 0))
+				mock.ExpectExec("SET TIMESTAMP = DEFAULT").WillReturnResult(sqlmock.NewResult(0, 0))
+				mock.ExpectExec(decoded.Query).WillReturnError(mysql.ErrInvalidConn)
+				mock.ExpectRollback()
+			}
+			mock.ExpectBegin()
+			mock.ExpectExec("USE " + common.QuoteName(decoded.GetTargetSchemaName()) + ";").WillReturnResult(sqlmock.NewResult(0, 0))
+			mock.ExpectExec("SET TIMESTAMP = DEFAULT").WillReturnResult(sqlmock.NewResult(0, 0))
+			exec := mock.ExpectExec(decoded.Query)
+			if tc.code == 0 {
+				exec.WillReturnResult(sqlmock.NewResult(0, 0))
+				mock.ExpectCommit()
+			} else {
+				exec.WillReturnError(&mysql.MySQLError{Number: tc.code, Message: "dependency failure"})
+				mock.ExpectRollback()
+			}
+			if tc.strict && tc.code != 0 {
+				show := "SHOW CREATE TABLE " + common.QuoteName(decoded.GetTargetSchemaName()) + "." + common.QuoteName(decoded.GetTargetTableName())
+				mock.ExpectQuery(show).WillReturnRows(sqlmock.NewRows([]string{"Table", "Create Table"}).AddRow(decoded.GetTargetTableName(), tc.create))
+			}
+			err = writer.FlushDDLEvent(&decoded)
+			if tc.failed {
+				require.Error(t, err)
+				require.True(t, errors.Is(err, errors.ErrChangefeedUnretryable))
+			} else {
+				require.NoError(t, err)
+			}
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
 }

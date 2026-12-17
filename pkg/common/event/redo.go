@@ -87,14 +87,15 @@ type DMLEventInRedoLog struct {
 
 // DDLEventInRedoLog is used to store DDLEvent in redo log v2 format
 type DDLEventInRedoLog struct {
-	StartTs           uint64            `msg:"start-ts"`
-	CommitTs          uint64            `msg:"commit-ts"`
-	Query             string            `msg:"query"`
-	Columns           []*ColumnInfo     `msg:"columns"`
-	BlockedTables     *InfluencedTables `msg:"blocked-tables"`
-	BlockedTableNames []SchemaTableName `msg:"blocked-table-names"`
-	NeedDroppedTables *InfluencedTables `msg:"need-dropped-tables"`
-	NeedAddedTables   []Table           `msg:"need_added_tables"`
+	StartTs              uint64            `msg:"start-ts"`
+	CommitTs             uint64            `msg:"commit-ts"`
+	Query                string            `msg:"query"`
+	Columns              []*ColumnInfo     `msg:"columns"`
+	BlockedTables        *InfluencedTables `msg:"blocked-tables"`
+	BlockedTableNames    []SchemaTableName `msg:"blocked-table-names"`
+	NeedDroppedTables    *InfluencedTables `msg:"need-dropped-tables"`
+	NeedAddedTables      []Table           `msg:"need_added_tables"`
+	RequireAllDDLChanges bool              `msg:"require-all-ddl-changes"`
 }
 
 // ColumnInfo is for column meta in DDL event
@@ -244,14 +245,15 @@ func (d *DDLEvent) ToRedoLog() *RedoLog {
 	}
 
 	body := &DDLEventInRedoLog{
-		StartTs:           d.GetStartTs(),
-		CommitTs:          d.GetCommitTs(),
-		Query:             d.GetDDLQuery(),
-		Columns:           columns,
-		BlockedTables:     d.GetBlockedTables(),
-		BlockedTableNames: d.GetBlockedTableNames(),
-		NeedDroppedTables: d.GetNeedDroppedTables(),
-		NeedAddedTables:   d.GetNeedAddedTables(),
+		StartTs:              d.GetStartTs(),
+		CommitTs:             d.GetCommitTs(),
+		Query:                d.GetDDLQuery(),
+		Columns:              columns,
+		BlockedTables:        d.GetBlockedTables(),
+		BlockedTableNames:    d.GetBlockedTableNames(),
+		NeedDroppedTables:    d.GetNeedDroppedTables(),
+		NeedAddedTables:      d.GetNeedAddedTables(),
+		RequireAllDDLChanges: d.RequireAllDDLChanges,
 	}
 
 	redoDDL := &RedoDDLEvent{
@@ -465,17 +467,18 @@ func (r *RedoDDLEvent) ToDDLEvent() *DDLEvent {
 	})
 	tableInfo.TableName.IsPartition = r.TableName.IsPartition
 	return &DDLEvent{
-		TableInfo:         tableInfo,
-		Query:             r.DDL.Query,
-		Type:              r.Type,
-		SchemaName:        schemaName,
-		TableName:         tableName,
-		FinishedTs:        r.DDL.CommitTs,
-		StartTs:           r.DDL.StartTs,
-		BlockedTables:     blockedTables,
-		BlockedTableNames: blockedTableNames,
-		NeedDroppedTables: r.DDL.NeedDroppedTables,
-		NeedAddedTables:   r.DDL.NeedAddedTables,
+		TableInfo:            tableInfo,
+		Query:                r.DDL.Query,
+		Type:                 r.Type,
+		SchemaName:           schemaName,
+		TableName:            tableName,
+		FinishedTs:           r.DDL.CommitTs,
+		StartTs:              r.DDL.StartTs,
+		BlockedTables:        blockedTables,
+		BlockedTableNames:    blockedTableNames,
+		NeedDroppedTables:    r.DDL.NeedDroppedTables,
+		NeedAddedTables:      r.DDL.NeedAddedTables,
+		RequireAllDDLChanges: r.DDL.RequireAllDDLChanges,
 	}
 }
 
