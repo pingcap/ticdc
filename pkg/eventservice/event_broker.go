@@ -311,14 +311,6 @@ func (c *eventBroker) sendDDL(ctx context.Context, remoteID node.ID, e *event.DD
 	case c.getMessageCh(d.messageWorkerIndex, common.IsRedoMode(d.info.GetMode())) <- ddlEvent:
 		updateMetricEventServiceSendDDLCount(d.info.GetMode())
 	}
-
-	log.Info("send ddl event to dispatcher",
-		zap.Stringer("changefeedID", d.changefeedStat.changefeedID),
-		zap.Stringer("dispatcherID", d.id),
-		zap.Int64("DDLSpanTableID", d.info.GetTableSpan().TableID),
-		zap.Int64("EventTableID", e.GetTableID()),
-		zap.String("query", e.Query), zap.Uint64("commitTs", e.FinishedTs),
-		zap.Uint64("seq", e.Seq), zap.Int64("mode", d.info.GetMode()))
 }
 
 func (c *eventBroker) refreshMinSentResolvedTs(ctx context.Context) error {

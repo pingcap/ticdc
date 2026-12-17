@@ -289,9 +289,6 @@ func removeDispatcherAfterMark(e *DispatcherManager, dispatcherItem dispatcher.D
 		}
 	}
 	e.submitRemoveDispatcherTask(dispatcherItem)
-	log.Info("submitted async remove task",
-		zap.Stringer("changefeedID", changefeedID),
-		zap.Stringer("dispatcherID", dispatcherItem.GetId()))
 }
 
 func (e *DispatcherManager) submitRemoveDispatcherTask(dispatcherItem dispatcher.Dispatcher) {
@@ -299,6 +296,7 @@ func (e *DispatcherManager) submitRemoveDispatcherTask(dispatcherItem dispatcher
 		manager:        e,
 		dispatcherItem: dispatcherItem,
 		retryCount:     0,
+		startTime:      time.Now(),
 	}
 	scheduler := GetRemoveDispatcherTaskScheduler()
 	taskHandle := scheduler.Submit(task, time.Now())

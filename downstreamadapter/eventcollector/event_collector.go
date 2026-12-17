@@ -306,13 +306,6 @@ func (c *EventCollector) CommitAddDispatcher(target dispatcher.DispatcherService
 }
 
 func (c *EventCollector) RemoveDispatcher(target dispatcher.DispatcherService) {
-	changefeedID := target.GetChangefeedID()
-	log.Info("remove dispatcher", zap.Stringer("changefeedID", changefeedID), zap.Stringer("dispatcherID", target.GetId()))
-	defer func() {
-		log.Info("remove dispatcher done",
-			zap.Stringer("changefeedID", changefeedID), zap.Stringer("dispatcherID", target.GetId()),
-			zap.Int64("tableID", target.GetTableSpan().GetTableID()))
-	}()
 	value, ok := c.dispatcherMap.Load(target.GetId())
 	if !ok {
 		return
@@ -346,9 +339,6 @@ func (c *EventCollector) removeDispatcher(stat *dispatcherStat) {
 	}
 	cfStat := v.(*changefeedStat)
 	remaining := cfStat.dispatcherCount.Add(-1)
-	log.Info("remove dispatcher from changefeed stat",
-		zap.Stringer("changefeedID", changefeedID),
-		zap.Int32("remaining", remaining))
 	if remaining == 0 {
 		if _, ok := c.changefeedMap.LoadAndDelete(changefeedID.ID()); ok {
 			stat := v.(*changefeedStat)

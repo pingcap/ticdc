@@ -690,12 +690,6 @@ func (d *BasicDispatcher) handleEvents(dispatcherEvents []DispatcherEvent, wakeC
 				}
 			}
 
-			log.Info("dispatcher receive ddl event",
-				zap.Stringer("dispatcherID", d.id),
-				zap.String("query", ddl.Query),
-				zap.Int64("table", ddl.GetTableID()),
-				zap.Uint64("commitTs", event.GetCommitTs()),
-				zap.Uint64("seq", event.GetSeq()))
 			now := time.Now()
 			ddl.AddPostFlushFunc(func() {
 				if d.tableSchemaStore != nil {
@@ -1356,13 +1350,6 @@ func (d *BasicDispatcher) TryClose() (w heartbeatpb.Watermark, ok bool) {
 		if d.IsTableTriggerDispatcher() && d.tableSchemaStore != nil {
 			d.tableSchemaStore.Clear()
 		}
-		log.Info("dispatcher component has stopped and is ready for cleanup",
-			zap.Stringer("changefeedID", d.sharedInfo.changefeedID),
-			zap.Stringer("dispatcherID", d.id),
-			zap.Int64("mode", d.mode),
-			zap.Uint64("checkpointTs", d.GetCheckpointTs()),
-			zap.Uint64("resolvedTs", d.GetResolvedTs()),
-		)
 		return w, true
 	}
 	notReadyCount := d.closeNotReadyCount.Add(1)
@@ -1388,10 +1375,6 @@ func (d *BasicDispatcher) TryClose() (w heartbeatpb.Watermark, ok bool) {
 
 // It removes the dispatcher from status dynamic stream to stop receiving status info from maintainer.
 func (d *BasicDispatcher) removeDispatcher() {
-	log.Info("remove dispatcher",
-		zap.Stringer("changefeedID", d.sharedInfo.changefeedID),
-		zap.Stringer("dispatcherID", d.id),
-		zap.Int64("mode", d.mode))
 	dispatcherStatusDS := GetDispatcherStatusDynamicStream()
 	err := dispatcherStatusDS.RemovePath(d.id)
 	if err != nil {
@@ -1407,8 +1390,5 @@ func (d *BasicDispatcher) removeDispatcher() {
 	identifiers := d.resendTaskMap.Keys()
 	for _, identifier := range identifiers {
 		d.cancelResendTask(identifier)
-		log.Info("cancel resend task before remove dispatcher",
-			zap.Any("identifier", identifier),
-			zap.Stringer("dispatcherID", d.id))
 	}
 }

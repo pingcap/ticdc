@@ -548,6 +548,7 @@ type RemoveDispatcherTask struct {
 	manager        *DispatcherManager
 	dispatcherItem dispatcher.Dispatcher
 	retryCount     int
+	startTime      time.Time
 }
 
 func (t *RemoveDispatcherTask) Execute() time.Time {
@@ -568,7 +569,9 @@ func (t *RemoveDispatcherTask) Execute() time.Time {
 		t.dispatcherItem.Remove()
 		log.Info("dispatcher removed successfully",
 			zap.Stringer("dispatcherID", t.dispatcherItem.GetId()),
-			zap.Int("retryCount", t.retryCount))
+			zap.Int64("tableID", t.dispatcherItem.GetTableSpan().GetTableID()),
+			zap.Int("retryCount", t.retryCount),
+			zap.Duration("duration", time.Since(t.startTime)))
 		return time.Time{} // Task completed
 	}
 
