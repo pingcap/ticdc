@@ -18,7 +18,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/pingcap/log"
 	"github.com/pingcap/ticdc/logservice/eventstore"
 	"github.com/pingcap/ticdc/pkg/common"
 	pevent "github.com/pingcap/ticdc/pkg/common/event"
@@ -29,7 +28,6 @@ import (
 	"github.com/pingcap/ticdc/pkg/ordering"
 	"github.com/pingcap/ticdc/pkg/util"
 	"go.uber.org/atomic"
-	"go.uber.org/zap"
 )
 
 const (
@@ -343,10 +341,6 @@ func (a *dispatcherStat) onResolvedTs(resolvedTs uint64) bool {
 		return false
 	}
 	if !a.hasReceivedFirstResolvedTs.Load() {
-		log.Info("received first resolved ts from event store",
-			zap.Stringer("changefeedID", a.changefeedStat.changefeedID),
-			zap.Stringer("dispatcherID", a.id),
-			zap.Uint64("resolvedTs", resolvedTs))
 		a.lastUpdateScanLimitTime.Store(time.Now())
 		a.hasReceivedFirstResolvedTs.Store(true)
 	}

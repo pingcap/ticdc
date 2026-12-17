@@ -30,6 +30,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/messaging"
 	"github.com/pingcap/ticdc/pkg/node"
+	"github.com/pingcap/ticdc/pkg/progress"
 	"github.com/pingcap/ticdc/utils/chann"
 	"github.com/pingcap/ticdc/utils/dynstream"
 	"github.com/prometheus/client_golang/prometheus"
@@ -133,8 +134,9 @@ type EventCollector struct {
 	// redoDs is the dynamicStream for redo dispatcher events.
 	redoDs dynstream.DynamicStream[common.GID, common.DispatcherID, dispatcher.DispatcherEvent, *dispatcherStat, *EventsHandler]
 
-	g      *errgroup.Group
-	cancel context.CancelFunc
+	g               *errgroup.Group
+	cancel          context.CancelFunc
+	progressTracker *progress.Tracker
 
 	metricDispatcherReceivedKVEventCount         prometheus.Counter
 	metricDispatcherReceivedResolvedTsEventCount prometheus.Counter
@@ -174,6 +176,11 @@ func New(serverId node.ID) *EventCollector {
 		metricDSPendingQueue:      dynstream.DynamicStreamPendingQueueLen.WithLabelValues("event-collector"),
 		metricDSEventChanSizeRedo: dynstream.DynamicStreamEventChanSize.WithLabelValues("event-collector-redo"),
 		metricDSPendingQueueRedo:  dynstream.DynamicStreamPendingQueueLen.WithLabelValues("event-collector-redo"),
+		progressTracker: progress.NewTracker(progress.Config{
+			Chain:        "dispatcher_register",
+			Threshold:    30 * time.Second,
+			WarnInterval: 30 * time.Second,
+		}),
 	}
 
 	eventCollector.logCoordinatorClient = newLogCoordinatorClient(eventCollector)
@@ -227,6 +234,19 @@ func (c *EventCollector) Run(ctx context.Context) {
 		return c.updateMetrics(ctx)
 	})
 
+	g.Go(func() error {
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return nil
+			case now := <-ticker.C:
+				c.progressTracker.Check(now)
+			}
+		}
+	})
+
 	log.Info("event collector is running")
 }
 
@@ -234,6 +254,7 @@ func (c *EventCollector) Close() {
 	log.Info("event collector is closing")
 	c.cancel()
 	_ = c.g.Wait()
+	c.progressTracker.Clear("event_collector_closed")
 	c.redoDs.Close()
 	c.ds.Close()
 	log.Info("event collector is closed")
@@ -257,16 +278,10 @@ func (c *EventCollector) PrepareAddDispatcher(
 	readyCallback func(),
 ) {
 	changefeedID := target.GetChangefeedID()
-	log.Info("add dispatcher", zap.Stringer("changefeedID", changefeedID), zap.Stringer("dispatcherID", target.GetId()))
-	defer func() {
-		log.Info("add dispatcher done",
-			zap.Stringer("changefeedID", changefeedID),
-			zap.Stringer("dispatcherID", target.GetId()), zap.Int64("tableID", target.GetTableSpan().GetTableID()),
-			zap.Uint64("startTs", target.GetStartTs()), zap.Int64("mode", target.GetMode()))
-	}()
 	eventCollectorRegisteredDispatcherCount.Inc()
 
 	stat := newDispatcherStat(target, c, readyCallback)
+	stat.session.startRegistrationProgress()
 	c.dispatcherMap.Store(target.GetId(), stat)
 
 	v, _ := c.changefeedMap.LoadOrStore(changefeedID.ID(), newChangefeedStat(changefeedID))
@@ -306,13 +321,6 @@ func (c *EventCollector) CommitAddDispatcher(target dispatcher.DispatcherService
 }
 
 func (c *EventCollector) RemoveDispatcher(target dispatcher.DispatcherService) {
-	changefeedID := target.GetChangefeedID()
-	log.Info("remove dispatcher", zap.Stringer("changefeedID", changefeedID), zap.Stringer("dispatcherID", target.GetId()))
-	defer func() {
-		log.Info("remove dispatcher done",
-			zap.Stringer("changefeedID", changefeedID), zap.Stringer("dispatcherID", target.GetId()),
-			zap.Int64("tableID", target.GetTableSpan().GetTableID()))
-	}()
 	value, ok := c.dispatcherMap.Load(target.GetId())
 	if !ok {
 		return
@@ -332,6 +340,7 @@ func (c *EventCollector) removeDispatcher(stat *dispatcherStat) {
 	changefeedID := target.GetChangefeedID()
 	// Keep the entry visible until all cleanup finishes, including accounting.
 	defer c.dispatcherMap.CompareAndDelete(target.GetId(), stat)
+	stat.session.skipRegistrationProgress("dispatcher_removed")
 	stat.remove()
 
 	ds := c.getDynamicStream(target.GetMode())
@@ -346,9 +355,6 @@ func (c *EventCollector) removeDispatcher(stat *dispatcherStat) {
 	}
 	cfStat := v.(*changefeedStat)
 	remaining := cfStat.dispatcherCount.Add(-1)
-	log.Info("remove dispatcher from changefeed stat",
-		zap.Stringer("changefeedID", changefeedID),
-		zap.Int32("remaining", remaining))
 	if remaining == 0 {
 		if _, ok := c.changefeedMap.LoadAndDelete(changefeedID.ID()); ok {
 			stat := v.(*changefeedStat)

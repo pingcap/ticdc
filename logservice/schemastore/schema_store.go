@@ -486,11 +486,6 @@ func (s *schemaStore) RegisterTable(ctx context.Context, keyspaceMeta common.Key
 		return err
 	}
 	schemaStoreResolvedRegisterTableGauge.Inc()
-	log.Info("register table",
-		zap.Any("keyspace", keyspaceMeta),
-		zap.Int64("tableID", tableID),
-		zap.Uint64("startTs", startTs),
-		zap.Uint64("resolvedTs", store.resolvedTs.Load()))
 	return store.dataStorage.registerTable(tableID, startTs)
 }
 

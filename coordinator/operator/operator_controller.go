@@ -28,6 +28,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/messaging"
 	"github.com/pingcap/ticdc/pkg/node"
 	"github.com/pingcap/ticdc/pkg/pdutil"
+	"github.com/pingcap/ticdc/pkg/progress"
 	"github.com/pingcap/ticdc/pkg/scheduler/operator"
 	"github.com/pingcap/ticdc/server/watcher"
 	pd "github.com/tikv/pd/client"
@@ -46,14 +47,15 @@ type Controller struct {
 	operators    map[common.ChangeFeedID]*operator.OperatorWithTime[common.ChangeFeedID, *heartbeatpb.MaintainerStatus]
 	// epochBumping reserves an owner-changing operator slot while its epoch bump
 	// runs outside mu, so another add or move cannot persist a newer epoch first.
-	epochBumping  map[common.ChangeFeedID]struct{}
-	runningQueue  operator.OperatorQueue[common.ChangeFeedID, *heartbeatpb.MaintainerStatus]
-	batchSize     int
-	messageCenter messaging.MessageCenter
-	selfNode      *node.Info
-	backend       changefeed.Backend
-	pdClient      pd.Client
-	nodeManger    *watcher.NodeManager
+	epochBumping    map[common.ChangeFeedID]struct{}
+	progressTracker *progress.Tracker
+	runningQueue    operator.OperatorQueue[common.ChangeFeedID, *heartbeatpb.MaintainerStatus]
+	batchSize       int
+	messageCenter   messaging.MessageCenter
+	selfNode        *node.Info
+	backend         changefeed.Backend
+	pdClient        pd.Client
+	nodeManger      *watcher.NodeManager
 }
 
 func NewOperatorController(
@@ -64,9 +66,14 @@ func NewOperatorController(
 	batchSize int,
 ) *Controller {
 	oc := &Controller{
-		role:          "coordinator",
-		operators:     make(map[common.ChangeFeedID]*operator.OperatorWithTime[common.ChangeFeedID, *heartbeatpb.MaintainerStatus]),
-		epochBumping:  make(map[common.ChangeFeedID]struct{}),
+		role:         "coordinator",
+		operators:    make(map[common.ChangeFeedID]*operator.OperatorWithTime[common.ChangeFeedID, *heartbeatpb.MaintainerStatus]),
+		epochBumping: make(map[common.ChangeFeedID]struct{}),
+		progressTracker: progress.NewTracker(progress.Config{
+			Chain:        "coordinator_operator",
+			Threshold:    30 * time.Second,
+			WarnInterval: 30 * time.Second,
+		}),
 		runningQueue:  make(operator.OperatorQueue[common.ChangeFeedID, *heartbeatpb.MaintainerStatus], 0),
 		messageCenter: appcontext.GetService[messaging.MessageCenter](appcontext.MessageCenter),
 		batchSize:     batchSize,
@@ -82,6 +89,7 @@ func NewOperatorController(
 // Execute periodically execute the operator
 // todo: use a better way to control the execution frequency
 func (oc *Controller) Execute() time.Time {
+	oc.progressTracker.Check(time.Now())
 	executedItem := 0
 	for {
 		r, next := oc.pollQueueingOperator()
@@ -391,6 +399,7 @@ func (oc *Controller) pushStopChangefeedOperator(
 		old.OP.PostFinish()
 		old.IsRemoved.Store(true)
 		delete(oc.operators, old.OP.ID())
+		oc.progressTracker.Skip(old.OP.ID().String(), "replaced")
 	}
 	op := NewStopChangefeedOperator(keyspaceID, cfID, nodeID, oc.selfNode.ID, oc.backend, remove, maintainerEpoch, kind)
 	oc.pushOperator(op)
@@ -552,8 +561,15 @@ func (oc *Controller) pollQueueingOperator() (operator.Operator[common.ChangeFee
 		coordinatorOperatorDuration.WithLabelValues(op.Type()).Observe(time.Since(item.CreatedAt).Seconds())
 		log.Info("operator finished",
 			zap.String("role", oc.role),
-			zap.String("operator", opID.String()),
-			zap.String("operator", op.String()))
+			zap.Stringer("changefeedID", opID),
+			zap.String("operator", op.String()),
+			zap.Any("targetNodes", op.AffectedNodes()),
+			zap.Duration("duration", time.Since(item.CreatedAt)),
+			zap.String("result", coordinatorOperatorResult(op)))
+		oc.progressTracker.Finish(opID.String(), coordinatorOperatorResult(op),
+			zap.String("operator", op.String()),
+			zap.String("operatorType", op.Type()),
+			zap.Any("targetNodes", op.AffectedNodes()))
 		return nil, true
 	}
 	now := time.Now()
@@ -570,14 +586,41 @@ func (oc *Controller) pollQueueingOperator() (operator.Operator[common.ChangeFee
 // pushOperator add an operator to the controller queue.
 func (oc *Controller) pushOperator(op operator.Operator[common.ChangeFeedID, *heartbeatpb.MaintainerStatus]) {
 	oc.checkAffectedNodes(op)
-	log.Info("add operator to running queue",
-		zap.String("role", oc.role),
-		zap.String("operator", op.String()))
 	opWithTime := operator.NewOperatorWithTime(op, time.Now())
 	oc.operators[op.ID()] = opWithTime
 	op.Start()
+	oc.progressTracker.Start(op.ID().String(), op.ID().Keyspace(), op.ID().Name(), "running",
+		zap.String("role", oc.role),
+		zap.String("changefeed", op.ID().Name()),
+		zap.String("operator", op.String()),
+		zap.String("operatorType", op.Type()),
+		zap.Any("targetNodes", op.AffectedNodes()))
 	heap.Push(&oc.runningQueue, opWithTime)
 	coordinatorCreatedOperatorCount.WithLabelValues(op.Type()).Inc()
+}
+
+func coordinatorOperatorResult(op operator.Operator[common.ChangeFeedID, *heartbeatpb.MaintainerStatus]) string {
+	switch op := op.(type) {
+	case *AddMaintainerOperator:
+		switch op.canceled.Load() {
+		case NodeRemoved:
+			return "node_removed"
+		case TaskRemoved:
+			return "task_removed"
+		}
+	case *MoveMaintainerOperator:
+		op.lck.Lock()
+		state := op.state
+		op.lck.Unlock()
+		if state == moveMaintainerStateDoneNoPostFinish {
+			return "aborted"
+		}
+	case *StopChangefeedOperator:
+		if op.canceled.Load() {
+			return "canceled"
+		}
+	}
+	return "success"
 }
 
 func (oc *Controller) checkAffectedNodes(op operator.Operator[common.ChangeFeedID, *heartbeatpb.MaintainerStatus]) {

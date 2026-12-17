@@ -16,6 +16,7 @@ package eventcollector
 import (
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/log"
@@ -25,6 +26,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/logger"
 	"github.com/pingcap/ticdc/pkg/messaging"
 	"github.com/pingcap/ticdc/pkg/node"
+	"github.com/pingcap/ticdc/pkg/progress"
 	"github.com/pingcap/ticdc/pkg/util"
 	"go.uber.org/zap"
 )
@@ -107,12 +109,21 @@ func newDispatcherStatInternal(
 	}
 	stat.currentEpoch.Store(newDispatcherEpochState(0, 0, target.GetStartTs()))
 	stat.lastEventCommitTs.Store(target.GetStartTs())
+	tracker := progress.NewTracker(progress.Config{
+		Chain:        "dispatcher_register",
+		Threshold:    30 * time.Second,
+		WarnInterval: 30 * time.Second,
+	})
+	if eventCollector != nil && eventCollector.progressTracker != nil {
+		tracker = eventCollector.progressTracker
+	}
 	stat.session = newDispatcherSession(
 		target,
 		localServerID,
 		sendMessage,
 		stat.advanceEpochForReset,
 		readyCallback,
+		tracker,
 	)
 	return stat
 }
@@ -580,28 +591,32 @@ func (d *dispatcherStat) handleDropEvent(event dispatcher.DispatcherEvent) {
 }
 
 func (d *dispatcherStat) handleHandshakeEvent(event dispatcher.DispatcherEvent) {
-	log.Info("handle handshake event",
-		zap.Stringer("changefeedID", d.target.GetChangefeedID()),
-		zap.Stringer("dispatcherID", d.getDispatcherID()),
-		zap.Any("event", event))
-
 	handshakeEvent, ok := event.Event.(*commonEvent.HandshakeEvent)
 	if !ok {
 		log.Panic("handshake event is not a handshake event", zap.Any("event", event))
 	}
 	state := d.loadCurrentEpochState()
 	if !d.isFromCurrentEpoch(event, state) {
-		log.Info("receive a handshake event from a stale epoch, ignore it",
+		log.Warn("receive a handshake event from a stale epoch, ignore it",
 			zap.Stringer("changefeedID", d.target.GetChangefeedID()),
 			zap.Stringer("dispatcherID", d.getDispatcherID()),
-			zap.Any("event", event.Event))
+			zap.Stringer("eventServiceID", event.From),
+			zap.Int64("tableID", d.target.GetTableSpan().GetTableID()),
+			zap.Uint64("eventEpoch", event.GetEpoch()),
+			zap.Uint64("dispatcherEpoch", state.epoch),
+			zap.Uint64("seq", event.GetSeq()),
+			zap.Uint64("startTs", handshakeEvent.GetStartTs()))
 		return
 	}
 	if event.GetSeq() != 1 {
 		log.Warn("should not happen: handshake event sequence number is not 1",
 			zap.Stringer("changefeedID", d.target.GetChangefeedID()),
 			zap.Stringer("dispatcherID", d.getDispatcherID()),
-			zap.Uint64("sequence", event.GetSeq()))
+			zap.Stringer("eventServiceID", event.From),
+			zap.Int64("tableID", d.target.GetTableSpan().GetTableID()),
+			zap.Uint64("eventEpoch", event.GetEpoch()),
+			zap.Uint64("seq", event.GetSeq()),
+			zap.Uint64("startTs", handshakeEvent.GetStartTs()))
 		return
 	}
 	tableInfo := handshakeEvent.TableInfo

@@ -42,6 +42,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/eventservice"
 	"github.com/pingcap/ticdc/pkg/logger"
 	"github.com/pingcap/ticdc/pkg/messaging"
+	"github.com/pingcap/ticdc/pkg/progress"
 	redoCommon "github.com/pingcap/ticdc/pkg/redo/common"
 	"github.com/pingcap/ticdc/pkg/redo/writer"
 	"github.com/pingcap/ticdc/pkg/sink/codec"
@@ -87,6 +88,7 @@ func registerMetrics() {
 	eventservice.RegisterMetrics(registry)
 	logger.RegisterMetrics(registry)
 	messaging.RegisterMetrics(registry)
+	progress.RegisterMetrics(registry)
 	redoCommon.RegisterMetrics(registry)
 	writer.RegisterMetrics(registry)
 	codec.RegisterMetrics(registry)
