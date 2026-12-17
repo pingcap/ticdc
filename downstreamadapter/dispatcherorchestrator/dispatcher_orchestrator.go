@@ -31,6 +31,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/messaging"
 	"github.com/pingcap/ticdc/pkg/node"
+	"github.com/pingcap/ticdc/pkg/snapshot"
 	"github.com/pingcap/ticdc/pkg/util"
 	"go.uber.org/zap"
 )
@@ -732,6 +733,9 @@ func (m *DispatcherOrchestrator) handleCloseRequest(
 		}
 	}
 
+	if service, ok := appcontext.TryGetService[*snapshot.Service](snapshot.ServiceName); ok {
+		response.Success = service.TryStop(cfId, req.MaintainerEpoch, req.Removed) && response.Success
+	}
 	log.Info("try close dispatcher manager",
 		zap.String("changefeed", cfId.String()), zap.Bool("success", response.Success))
 	return m.sendResponse(from, messaging.MaintainerTopic, response)

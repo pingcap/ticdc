@@ -55,6 +55,7 @@ func RecordGoRuntimeSettings() {
 
 // RegisterMetrics registers the metrics defined in this package.
 func RegisterMetrics(registry *prometheus.Registry) {
+	initSnapshotMetrics(registry)
 	registry.MustRegister(collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 	registry.MustRegister(collectors.NewGoCollector(
 		collectors.WithGoCollections(collectors.GoRuntimeMemStatsCollection | collectors.GoRuntimeMetricsCollection)))

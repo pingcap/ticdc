@@ -31,6 +31,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/node"
 	"github.com/pingcap/ticdc/pkg/pdutil"
 	"github.com/pingcap/ticdc/pkg/server"
+	"github.com/pingcap/ticdc/pkg/snapshot/bootstrap"
 	"github.com/pingcap/ticdc/pkg/txnutil/gc"
 	"github.com/pingcap/ticdc/pkg/util"
 	"github.com/pingcap/ticdc/server/watcher"
@@ -265,7 +266,14 @@ func (c *coordinator) handleStateChange(
 			zap.String("state", string(event.state)))
 		return nil
 	}
-	if isUnchangedRuntimeState(currentInfo, event.state, event.err) {
+	// An identical startup failure from the next snapshot maintainer still
+	// needs a stop/requeue. Ignore duplicate notifications from the old epoch.
+	retrySnapshot := currentInfo.Config != nil && currentInfo.Config.Snapshot != nil &&
+		event.state == config.StateWarning && event.err != nil
+	if retrySnapshot && event.epoch != currentInfo.Epoch {
+		return nil
+	}
+	if !retrySnapshot && isUnchangedRuntimeState(currentInfo, event.state, event.err) {
 		log.Debug("skip persisting unchanged changefeed runtime state",
 			zap.String("changefeed", event.changefeedID.String()),
 			zap.String("state", string(event.state)))
@@ -445,7 +453,19 @@ func (c *coordinator) ListChangefeeds(ctx context.Context, keyspace string) ([]*
 }
 
 func (c *coordinator) GetChangefeed(ctx context.Context, changefeedDisplayName common.ChangeFeedDisplayName) (*config.ChangeFeedInfo, *config.ChangeFeedStatus, error) {
-	return c.controller.GetChangefeed(ctx, changefeedDisplayName)
+	info, status, err := c.controller.GetChangefeed(ctx, changefeedDisplayName)
+	if err != nil {
+		return nil, nil, err
+	}
+	if info.Config != nil && info.Config.Snapshot != nil {
+		if backend, ok := c.backend.(bootstrap.Repository); ok {
+			status.Snapshot, err = backend.LoadSnapshot(ctx, info.ChangefeedID, info.Epoch)
+			if err != nil {
+				return nil, nil, err
+			}
+		}
+	}
+	return info, status, nil
 }
 
 func (c *coordinator) GetPersistedChangefeedInfo(ctx context.Context, id common.ChangeFeedID) (*config.ChangeFeedInfo, error) {
@@ -546,4 +566,11 @@ func (c *coordinator) updateGCSafepoint(ctx context.Context) error {
 	}
 	c.checkStaleCheckpoints(ctx)
 	return nil
+}
+
+// GetRuntimeChangefeed serves progress-only requests from coordinator memory.
+func (c *coordinator) GetRuntimeChangefeed(
+	ctx context.Context, id common.ChangeFeedDisplayName,
+) (*config.ChangeFeedInfo, *config.ChangeFeedStatus, error) {
+	return c.controller.GetChangefeed(ctx, id)
 }

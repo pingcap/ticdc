@@ -24,6 +24,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/config"
 	"github.com/pingcap/ticdc/pkg/etcd"
 	"github.com/stretchr/testify/require"
+	"go.etcd.io/etcd/api/v3/etcdserverpb"
 	"go.etcd.io/etcd/api/v3/mvccpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
 )
@@ -127,16 +128,19 @@ func TestUpdateChangefeed(t *testing.T) {
 	cdcClient.EXPECT().GetEtcdClient().Return(etcdClient).AnyTimes()
 	cdcClient.EXPECT().GetClusterID().Return("test-cluster-id").AnyTimes()
 	backend := NewEtcdBackend(cdcClient)
+	cdcClient.EXPECT().GetChangeFeedStatus(gomock.Any(), gomock.Any()).DoAndReturn(func(context.Context, common.ChangeFeedID) (*config.ChangeFeedStatus, int64, error) {
+		return &config.ChangeFeedStatus{}, 1, nil
+	}).AnyTimes()
 
 	etcdClient.EXPECT().Txn(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, errors.New("txn failed")).Times(1)
 	require.NotNil(t, backend.UpdateChangefeed(context.Background(), &config.ChangeFeedInfo{}, 0, config.ProgressStopping))
 
 	// txn fail
 	etcdClient.EXPECT().Txn(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
-		Return(&clientv3.TxnResponse{Succeeded: false}, nil).Times(1)
+		Return(&clientv3.TxnResponse{Succeeded: false}, nil).Times(20)
 	require.NotNil(t, backend.UpdateChangefeed(context.Background(), &config.ChangeFeedInfo{}, 0, config.ProgressStopping))
 
-	etcdClient.EXPECT().Txn(gomock.Any(), gomock.Len(0), NewFuncMatcher(func(i interface{}) bool {
+	etcdClient.EXPECT().Txn(gomock.Any(), gomock.Len(1), NewFuncMatcher(func(i any) bool {
 		ops := i.([]clientv3.Op)
 		require.Len(t, ops, 2)
 		require.True(t, ops[0].IsPut())
@@ -405,17 +409,25 @@ func TestPauseChangefeed(t *testing.T) {
 	backend := NewEtcdBackend(cdcClient)
 
 	changefeedID := common.NewChangeFeedIDWithName("test", common.DefaultKeyspaceName)
-	info := &config.ChangeFeedInfo{State: config.StateNormal}
+	info := &config.ChangeFeedInfo{ChangefeedID: changefeedID, State: config.StateNormal}
 	status := &config.ChangeFeedStatus{Progress: config.ProgressStopping}
 
-	cdcClient.EXPECT().GetChangeFeedInfo(gomock.Any(), changefeedID.DisplayName).Return(info, nil).Times(2)
-	cdcClient.EXPECT().GetChangeFeedStatus(gomock.Any(), changefeedID).Return(nil, int64(0), context.DeadlineExceeded).Times(1)
+	data, err := info.Marshal()
+	require.NoError(t, err)
+	etcdClient.EXPECT().Get(gomock.Any(), gomock.Any()).Return(&clientv3.GetResponse{Kvs: []*mvccpb.KeyValue{{Value: []byte(data), ModRevision: 7}}}, nil).Times(3)
+	cdcClient.EXPECT().GetChangeFeedStatus(gomock.Any(), changefeedID).Return(nil, int64(0), context.DeadlineExceeded)
 	require.ErrorIs(t, backend.PauseChangefeed(context.Background(), changefeedID), context.DeadlineExceeded)
-
-	cdcClient.EXPECT().GetChangeFeedStatus(gomock.Any(), changefeedID).Return(status, int64(0), nil).Times(1)
-	etcdClient.EXPECT().Txn(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(&clientv3.TxnResponse{Succeeded: true}, nil).Times(1)
-
-	err := backend.PauseChangefeed(context.Background(), changefeedID)
+	cdcClient.EXPECT().GetChangeFeedStatus(gomock.Any(), changefeedID).Return(status, int64(8), nil)
+	etcdClient.EXPECT().Txn(gomock.Any(), gomock.Len(2), gomock.Any(), gomock.Any()).Return(&clientv3.TxnResponse{}, nil)
+	cdcClient.EXPECT().GetChangeFeedStatus(gomock.Any(), changefeedID).Return(&config.ChangeFeedStatus{CheckpointTs: 42}, int64(9), nil)
+	etcdClient.EXPECT().Txn(gomock.Any(), gomock.Len(2), gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, _ []clientv3.Cmp, ops []clientv3.Op, _ []clientv3.Op) (*clientv3.TxnResponse, error) {
+		var got config.ChangeFeedStatus
+		require.NoError(t, got.Unmarshal(ops[1].ValueBytes()))
+		require.EqualValues(t, 42, got.CheckpointTs)
+		require.Equal(t, config.ProgressStopping, got.Progress)
+		return &clientv3.TxnResponse{Succeeded: true}, nil
+	})
+	err = backend.PauseChangefeed(context.Background(), changefeedID)
 	require.Nil(t, err)
 }
 
@@ -526,6 +538,21 @@ func TestSetChangefeedProgressPreservesRemoving(t *testing.T) {
 	}
 }
 
+func checkpointReadResponse(t *testing.T, n int, status *config.ChangeFeedStatus, revision int64) *clientv3.TxnResponse {
+	t.Helper()
+	value, err := status.Marshal()
+	require.NoError(t, err)
+	resp := &clientv3.TxnResponse{Succeeded: true}
+	for range n {
+		resp.Responses = append(resp.Responses, &etcdserverpb.ResponseOp{
+			Response: &etcdserverpb.ResponseOp_ResponseRange{ResponseRange: &etcdserverpb.RangeResponse{
+				Kvs: []*mvccpb.KeyValue{{Value: []byte(value), ModRevision: revision}},
+			}},
+		})
+	}
+	return resp
+}
+
 func TestUpdateChangefeedCheckpointTs(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
@@ -535,11 +562,13 @@ func TestUpdateChangefeedCheckpointTs(t *testing.T) {
 	cdcClient.EXPECT().GetEtcdClient().Return(etcdClient).AnyTimes()
 	cdcClient.EXPECT().GetClusterID().Return("test-cluster-id").AnyTimes()
 	backend := NewEtcdBackend(cdcClient)
-
 	cps := map[common.ChangeFeedID]uint64{
 		common.NewChangeFeedIDWithName("test1", common.DefaultKeyspaceName): 100,
 	}
-	etcdClient.EXPECT().Txn(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(&clientv3.TxnResponse{Succeeded: false}, nil).Times(1)
+	etcdClient.EXPECT().Txn(gomock.Any(), nil, gomock.Len(1), nil).
+		Return(checkpointReadResponse(t, 1, &config.ChangeFeedStatus{}, 1), nil).Times(20)
+	etcdClient.EXPECT().Txn(gomock.Any(), gomock.Len(1), gomock.Len(1), nil).
+		Return(&clientv3.TxnResponse{Succeeded: false}, nil).Times(20)
 	err := backend.UpdateChangefeedCheckpointTs(context.Background(), cps)
 	require.NotNil(t, err)
 
@@ -547,7 +576,12 @@ func TestUpdateChangefeedCheckpointTs(t *testing.T) {
 	for i := 0; i < 129; i++ {
 		cps[common.NewChangeFeedIDWithName(fmt.Sprintf("%d", i), common.DefaultKeyspaceName)] = 100
 	}
-	etcdClient.EXPECT().Txn(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(&clientv3.TxnResponse{Succeeded: true}, nil).Times(2)
+	for _, size := range []int{128, 1} {
+		etcdClient.EXPECT().Txn(gomock.Any(), nil, gomock.Len(size), nil).
+			Return(checkpointReadResponse(t, size, &config.ChangeFeedStatus{}, 1), nil)
+		etcdClient.EXPECT().Txn(gomock.Any(), gomock.Len(size), gomock.Len(size), nil).
+			Return(&clientv3.TxnResponse{Succeeded: true}, nil)
+	}
 	err = backend.UpdateChangefeedCheckpointTs(context.Background(), cps)
 	require.Nil(t, err)
 }

@@ -122,6 +122,7 @@ type Controller struct {
 }
 
 type changefeedChange struct {
+	epoch        uint64
 	changefeedID common.ChangeFeedID
 	changefeed   *changefeed.Changefeed
 	state        config.FeedState
@@ -131,6 +132,7 @@ type changefeedChange struct {
 
 func newChangefeedChange(changefeed *changefeed.Changefeed, state config.FeedState, changeType ChangeType, err *config.RunningError) *changefeedChange {
 	return &changefeedChange{
+		epoch:        changefeed.GetInfo().Epoch,
 		changefeedID: changefeed.ID,
 		changefeed:   changefeed,
 		state:        state,

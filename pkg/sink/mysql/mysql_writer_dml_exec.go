@@ -55,12 +55,22 @@ func (w *Writer) execDMLWithMaxRetries(dmls *preparedDMLs) error {
 	tryExec := func() error {
 		start := time.Now()
 		for {
+			var admissionStarted time.Time
+			if w.snapshotSQL != nil {
+				admissionStarted = time.Now()
+			}
 			if !w.grantWrite() {
 				return errors.Trace(w.ctx.Err())
+			}
+			if w.snapshotSQL != nil {
+				w.snapshotSQL.observe("sql_write_gate", admissionStarted)
 			}
 			admitted, err := w.dmlSession.withConn(w, writeTimeout, func() bool {
 				return w.writeGate == nil || w.writeGate.IsWritable()
 			}, func(conn *sql.Conn) error {
+				if w.snapshotSQL != nil {
+					return w.snapshotExecute(conn, dmls, writeTimeout)
+				}
 				if fallbackToSeqWay || !w.cfg.MultiStmtEnable {
 					// use sequence way to execute the dmls
 					tx, err := conn.BeginTx(w.ctx, nil)

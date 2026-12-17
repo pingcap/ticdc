@@ -569,7 +569,7 @@ func (w *Writer) emitInsertRows(
 	values [][]any,
 	rowTypes []common.RowType,
 ) ([]string, [][]any, []common.RowType) {
-	for batch := range slices.Chunk(insertRows, max(w.cfg.MaxTxnRow, 1)) {
+	for batch := range slices.Chunk(insertRows, max(w.maxInsertRows(tableInfo), 1)) {
 		sql, value := w.genInsertSQLFromRows(batch, tableInfo, inSafeMode)
 		sqls = append(sqls, sql)
 		values = append(values, value)

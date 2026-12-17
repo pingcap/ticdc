@@ -44,6 +44,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/node"
 	"github.com/pingcap/ticdc/pkg/ordering"
 	"github.com/pingcap/ticdc/pkg/routing"
+	"github.com/pingcap/ticdc/pkg/server"
 	"github.com/pingcap/ticdc/pkg/txnutil/gc"
 	"github.com/pingcap/ticdc/pkg/util"
 	"github.com/pingcap/ticdc/pkg/version"
@@ -621,6 +622,10 @@ func CfInfoToAPIModel(
 	}
 
 	apiInfoModel := &ChangeFeedInfo{
+		Snapshot: status.Snapshot,
+		BootstrapComplete: info.Config == nil ||
+			info.Config.Snapshot == nil ||
+			status.Snapshot != nil && status.Snapshot.Phase == "SNAPSHOT_COMMITTED",
 		UpstreamID:     info.UpstreamID,
 		ID:             info.ChangefeedID.Name(),
 		Keyspace:       info.ChangefeedID.Keyspace(),
@@ -856,6 +861,11 @@ func (h *OpenAPIV2) ResumeChangefeed(c *gin.Context) {
 	newCheckpointTs := status.CheckpointTs
 	overwriteCheckpointTs := false
 	if cfg.OverwriteCheckpointTs != 0 {
+		if cfInfo.Config != nil && cfInfo.Config.Snapshot != nil &&
+			(status.Snapshot == nil || status.Snapshot.Phase != "SNAPSHOT_COMMITTED") && cfg.OverwriteCheckpointTs != cfInfo.StartTs {
+			_ = c.Error(errors.ErrAPIInvalidParam.GenWithStack("cannot change checkpoint during snapshot bootstrap"))
+			return
+		}
 		newCheckpointTs = cfg.OverwriteCheckpointTs
 		overwriteCheckpointTs = true
 	}
@@ -1084,6 +1094,15 @@ func (h *OpenAPIV2) UpdateChangefeed(c *gin.Context) {
 		replicaConfig := ToAPIReplicaConfig(oldCfInfo.Config)
 		if err := json.Unmarshal(updateCfConfig.ReplicaConfig, replicaConfig); err != nil {
 			_ = c.Error(errors.WrapError(errors.ErrAPIInvalidParam, err))
+			return
+		}
+		if oldCfInfo.Config.Snapshot == nil && replicaConfig.Snapshot != nil && status.CheckpointTs > oldCfInfo.StartTs {
+			_ = c.Error(errors.ErrChangefeedUpdateRefused.GenWithStackByArgs("cannot enable snapshot after incremental progress"))
+			return
+		}
+		if oldCfInfo.Config.Snapshot != nil && replicaConfig.Snapshot == nil &&
+			(status.Snapshot == nil || status.Snapshot.Phase != "SNAPSHOT_COMMITTED") {
+			_ = c.Error(errors.ErrChangefeedUpdateRefused.GenWithStackByArgs("cannot remove an unfinished snapshot"))
 			return
 		}
 		oldCfInfo.Config = replicaConfig.ToInternalReplicaConfig()
@@ -1675,6 +1694,17 @@ func (h *OpenAPIV2) getDispatcherCount(c *gin.Context) {
 // status returns the status of a changefeed.
 // Usage:
 // curl -X GET http://127.0.0.1:8300/api/v2/changefeeds/changefeed-test1/status
+func runtimeChangefeed(
+	ctx context.Context, co server.Coordinator, id common.ChangeFeedDisplayName,
+) (*config.ChangeFeedInfo, *config.ChangeFeedStatus, error) {
+	if reader, ok := co.(interface {
+		GetRuntimeChangefeed(context.Context, common.ChangeFeedDisplayName) (*config.ChangeFeedInfo, *config.ChangeFeedStatus, error)
+	}); ok {
+		return reader.GetRuntimeChangefeed(ctx, id)
+	}
+	return co.GetChangefeed(ctx, id)
+}
+
 func (h *OpenAPIV2) status(c *gin.Context) {
 	changefeedDisplayName := common.NewChangeFeedDisplayName(c.Param(api.APIOpVarChangefeedID), GetKeyspaceValueWithDefault(c))
 	co, err := h.server.GetCoordinator()
@@ -1689,7 +1719,7 @@ func (h *OpenAPIV2) status(c *gin.Context) {
 		return
 	}
 
-	info, status, err := co.GetChangefeed(c, changefeedDisplayName)
+	info, status, err := runtimeChangefeed(c, co, changefeedDisplayName)
 	if err != nil {
 		_ = c.Error(err)
 		return
@@ -1749,7 +1779,7 @@ func (h *OpenAPIV2) synced(c *gin.Context) {
 	}
 
 	co.RequestResolvedTsFromLogCoordinator(c, changefeedDisplayName)
-	info, status, err := co.GetChangefeed(c, changefeedDisplayName)
+	info, status, err := runtimeChangefeed(c, co, changefeedDisplayName)
 	if err != nil {
 		_ = c.Error(err)
 		return
