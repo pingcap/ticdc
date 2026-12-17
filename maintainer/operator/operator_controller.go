@@ -458,7 +458,43 @@ func (oc *Controller) finalizeOperator(
 		zap.String("role", oc.role),
 		zap.Stringer("changefeedID", oc.changefeedID),
 		zap.String("dispatcherID", opID.String()),
-		zap.String("operator", op.String()))
+		zap.String("operator", op.String()),
+		zap.Any("targetNodes", op.AffectedNodes()),
+		zap.Duration("duration", time.Since(item.CreatedAt)),
+		zap.String("result", operatorResult(op)))
+}
+
+func operatorResult(op operator.Operator[common.DispatcherID, *heartbeatpb.TableSpanStatus]) string {
+	switch op := op.(type) {
+	case *AddDispatcherOperator:
+		if op.removed.Load() {
+			return "aborted"
+		}
+	case *removeDispatcherOperator:
+		if op.removed.Load() {
+			return "aborted"
+		}
+	case *MoveDispatcherOperator:
+		op.lck.Lock()
+		state := op.state
+		op.lck.Unlock()
+		if state == moveStateDoneNoPostFinish {
+			return "aborted"
+		}
+	case *SplitDispatcherOperator:
+		if op.removed.Load() {
+			return "aborted"
+		}
+	case *MergeDispatcherOperator:
+		if op.aborted.Load() {
+			return "aborted"
+		}
+	case *OccupyDispatcherOperator:
+		if op.removed.Load() {
+			return "aborted"
+		}
+	}
+	return "success"
 }
 
 func (oc *Controller) cancelOperator(
@@ -526,10 +562,6 @@ func (oc *Controller) pushOperatorWithAdmission(
 	}
 	oc.operators[opID] = withTime
 	oc.mu.Unlock()
-	log.Info("add operator to running queue",
-		zap.String("role", oc.role),
-		zap.Stringer("changefeedID", oc.changefeedID),
-		zap.String("operator", op.String()))
 
 	op.Start()
 	// Check affected nodes after Start to avoid operators being forced into terminal states
