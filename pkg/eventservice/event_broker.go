@@ -57,11 +57,23 @@ const (
 	defaultSendResolvedTsInterval           = time.Second * 2
 	defaultRefreshMinSentResolvedTsInterval = time.Second * 1
 	defaultScanSchemaBlockedInterval        = time.Millisecond * 50
+
+	missingQuotaStateTimeout = 2 * time.Minute
 )
 
 type schemaBlockedDispatcherBucket struct {
 	dispatchers sync.Map // *dispatcherStat -> struct{}
 	dirty       atomic.Bool
+}
+
+type missingQuotaChangefeedState struct {
+	firstSeen    time.Time
+	lastSeen     time.Time
+	skippedScans uint64
+}
+
+type missingQuotaNodeState struct {
+	changefeeds map[common.ChangeFeedID]*missingQuotaChangefeedState
 }
 
 type scanTaskQueue struct {
@@ -153,6 +165,10 @@ type eventBroker struct {
 	// schemaBlockedRetryCh enables the retry ticker lazily. A throughput-only
 	// broker should not pay for the low-latency retry loop.
 	schemaBlockedRetryCh chan struct{}
+
+	missingQuotaMu  sync.Mutex
+	missingQuota    map[node.ID]*missingQuotaNodeState
+	hasMissingQuota atomic.Bool
 }
 
 func newEventBroker(
@@ -452,35 +468,229 @@ func (c *eventBroker) sendTableTriggerEvents(ctx context.Context, stat *dispatch
 	}
 }
 
+func (c *eventBroker) recordMissingQuota(remoteID node.ID, changefeedID common.ChangeFeedID, now time.Time) {
+	c.missingQuotaMu.Lock()
+	if c.missingQuota == nil {
+		c.missingQuota = make(map[node.ID]*missingQuotaNodeState)
+	}
+	nodeState := c.missingQuota[remoteID]
+	if nodeState == nil {
+		nodeState = &missingQuotaNodeState{
+			changefeeds: make(map[common.ChangeFeedID]*missingQuotaChangefeedState),
+		}
+		c.missingQuota[remoteID] = nodeState
+	}
+	state := nodeState.changefeeds[changefeedID]
+	firstSeen := false
+	if state == nil {
+		state = &missingQuotaChangefeedState{firstSeen: now}
+		nodeState.changefeeds[changefeedID] = state
+		firstSeen = true
+	}
+	state.lastSeen = now
+	state.skippedScans++
+	c.hasMissingQuota.Store(true)
+	c.missingQuotaMu.Unlock()
+
+	if firstSeen {
+		log.Info("available memory quota is not set, skip scan",
+			zap.String("changefeed", changefeedID.String()),
+			zap.String("remote", remoteID.String()),
+			zap.Time("firstSeen", now))
+	}
+}
+
+func (c *eventBroker) clearMissingQuota(remoteID node.ID, changefeedID common.ChangeFeedID, now time.Time) {
+	if !c.hasMissingQuota.Load() {
+		return
+	}
+	var (
+		recovered bool
+		duration  time.Duration
+	)
+	c.missingQuotaMu.Lock()
+	if nodeState := c.missingQuota[remoteID]; nodeState != nil {
+		if state := nodeState.changefeeds[changefeedID]; state != nil {
+			recovered = true
+			duration = now.Sub(state.firstSeen)
+			delete(nodeState.changefeeds, changefeedID)
+		}
+		if len(nodeState.changefeeds) == 0 {
+			delete(c.missingQuota, remoteID)
+		}
+	}
+	if len(c.missingQuota) == 0 {
+		c.hasMissingQuota.Store(false)
+	}
+	c.missingQuotaMu.Unlock()
+
+	if recovered {
+		log.Info("available memory quota is set, skip scan recovered",
+			zap.String("changefeed", changefeedID.String()),
+			zap.String("remote", remoteID.String()),
+			zap.Duration("missingDuration", duration))
+	}
+}
+
+type missingQuotaSummary struct {
+	remote       node.ID
+	count        int
+	maxAge       time.Duration
+	avgAge       time.Duration
+	firstSeen    time.Time
+	skippedScans uint64
+}
+
+type missingQuotaRecovery struct {
+	remote     node.ID
+	changefeed common.ChangeFeedID
+	duration   time.Duration
+}
+
+func (c *eventBroker) reportMissingQuota(now time.Time) {
+	if !c.hasMissingQuota.Load() {
+		return
+	}
+	var (
+		summaries  []missingQuotaSummary
+		recoveries []missingQuotaRecovery
+	)
+	c.missingQuotaMu.Lock()
+	for remoteID, nodeState := range c.missingQuota {
+		summary := missingQuotaSummary{remote: remoteID}
+		var totalAge time.Duration
+		for changefeedID, state := range nodeState.changefeeds {
+			if now.Sub(state.lastSeen) > missingQuotaStateTimeout {
+				recoveries = append(recoveries, missingQuotaRecovery{
+					remote:     remoteID,
+					changefeed: changefeedID,
+					duration:   now.Sub(state.firstSeen),
+				})
+				delete(nodeState.changefeeds, changefeedID)
+				continue
+			}
+			age := now.Sub(state.firstSeen)
+			summary.count++
+			summary.skippedScans += state.skippedScans
+			totalAge += age
+			if age > summary.maxAge {
+				summary.maxAge = age
+			}
+			if summary.firstSeen.IsZero() || state.firstSeen.Before(summary.firstSeen) {
+				summary.firstSeen = state.firstSeen
+			}
+		}
+		if summary.count == 0 {
+			delete(c.missingQuota, remoteID)
+			continue
+		}
+		summary.avgAge = totalAge / time.Duration(summary.count)
+		summaries = append(summaries, summary)
+	}
+	if len(c.missingQuota) == 0 {
+		c.hasMissingQuota.Store(false)
+	}
+	c.missingQuotaMu.Unlock()
+
+	for _, summary := range summaries {
+		log.Info("available memory quota is not set, skip scan",
+			zap.String("remote", summary.remote.String()),
+			zap.Int("count", summary.count),
+			zap.Duration("max", summary.maxAge),
+			zap.Duration("avg", summary.avgAge),
+			zap.Time("firstSeen", summary.firstSeen),
+			zap.Uint64("skippedScans", summary.skippedScans))
+	}
+	for _, recovery := range recoveries {
+		log.Info("available memory quota is set, skip scan recovered",
+			zap.String("changefeed", recovery.changefeed.String()),
+			zap.String("remote", recovery.remote.String()),
+			zap.Duration("missingDuration", recovery.duration))
+	}
+}
+
 func (c *eventBroker) logUninitializedDispatchers(ctx context.Context) error {
 	ticker := time.NewTicker(1 * time.Minute)
 	defer ticker.Stop()
 	isUninitialized := func(d *dispatcherStat) bool {
 		return !d.isRemoved.Load() && d.seq.Load() == 0
 	}
+	type dispatcherSummary struct {
+		count     int
+		maxAge    time.Duration
+		totalAge  time.Duration
+		firstSeen time.Time
+		sampleID  string
+	}
+	firstSeen := make(map[common.DispatcherID]time.Time)
+	previous := make(map[common.ChangeFeedID]*dispatcherSummary)
 	for {
 		select {
 		case <-ctx.Done():
 			return context.Cause(ctx)
 		case <-ticker.C:
+			now := time.Now()
+			currentFirstSeen := make(map[common.DispatcherID]time.Time)
+			summaries := make(map[common.ChangeFeedID]*dispatcherSummary)
+			collect := func(dispatcher *dispatcherStat) {
+				if !isUninitialized(dispatcher) {
+					return
+				}
+				id := dispatcher.id
+				seen, ok := firstSeen[id]
+				if !ok {
+					seen = now
+				}
+				currentFirstSeen[id] = seen
+				cfID := dispatcher.changefeedStat.changefeedID
+				summary := summaries[cfID]
+				if summary == nil {
+					summary = &dispatcherSummary{firstSeen: seen}
+					summaries[cfID] = summary
+				}
+				if seen.Before(summary.firstSeen) {
+					summary.firstSeen = seen
+				}
+				age := now.Sub(seen)
+				summary.count++
+				summary.totalAge += age
+				if age > summary.maxAge {
+					summary.maxAge = age
+				}
+				if summary.sampleID == "" {
+					summary.sampleID = id.String()
+				}
+			}
 			c.dispatchers.Range(func(key, value interface{}) bool {
 				dispatcher := value.(*atomic.Pointer[dispatcherStat]).Load()
-				if isUninitialized(dispatcher) {
-					log.Info("dispatcher not reset",
-						zap.Stringer("changefeedID", dispatcher.changefeedStat.changefeedID),
-						zap.Any("dispatcherID", dispatcher.id))
-				}
+				collect(dispatcher)
 				return true
 			})
 			c.tableTriggerDispatchers.Range(func(key, value interface{}) bool {
 				dispatcher := value.(*atomic.Pointer[dispatcherStat]).Load()
-				if isUninitialized(dispatcher) {
-					log.Info("table trigger dispatcher not reset",
-						zap.Stringer("changefeedID", dispatcher.changefeedStat.changefeedID),
-						zap.Any("dispatcherID", dispatcher.id))
-				}
+				collect(dispatcher)
 				return true
 			})
+			for cfID, summary := range summaries {
+				log.Info("dispatcher not reset",
+					zap.Stringer("changefeedID", cfID),
+					zap.Int("count", summary.count),
+					zap.Duration("max", summary.maxAge),
+					zap.Duration("avg", summary.totalAge/time.Duration(summary.count)),
+					zap.Time("firstSeen", summary.firstSeen),
+					zap.String("dispatcherID", summary.sampleID))
+			}
+			for cfID, summary := range previous {
+				if _, ok := summaries[cfID]; !ok {
+					log.Info("dispatcher not reset recovered",
+						zap.Stringer("changefeedID", cfID),
+						zap.Duration("duration", now.Sub(summary.firstSeen)),
+						zap.Int("lastCount", summary.count))
+				}
+			}
+			firstSeen = currentFirstSeen
+			previous = summaries
+			c.reportMissingQuota(now)
 		}
 	}
 }
@@ -843,8 +1053,7 @@ func (c *eventBroker) doScan(ctx context.Context, task scanTask) {
 	status := item.(*changefeedStatus)
 	item, ok = status.availableMemoryQuota.Load(remoteID)
 	if !ok {
-		log.Info("available memory quota is not set, skip scan",
-			zap.String("changefeed", changefeedID.String()), zap.String("remote", remoteID.String()))
+		c.recordMissingQuota(remoteID, changefeedID, time.Now())
 		return
 	}
 
@@ -1870,6 +2079,7 @@ func (c *eventBroker) handleCongestionControl(from node.ID, m *event.CongestionC
 		if ok {
 			changefeed.availableMemoryQuota.Store(from, atomic.NewUint64(availableInMsg))
 			eventServiceAvailableMemoryQuotaGaugeVec.WithLabelValues(changefeedID.String()).Set(float64(availableInMsg))
+			c.clearMissingQuota(from, changefeedID, now)
 		}
 		if m.HasUsageRatio() {
 			if ratio, okUsage := usage[changefeedID.ID()]; okUsage && ok {

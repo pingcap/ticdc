@@ -502,12 +502,6 @@ func (e *eventStore) RegisterDispatcher(
 
 	lag := time.Since(oracle.GetTimeFromTS(startTs))
 	eventStoreRegisterDispatcherStartTsLagHist.Observe(lag.Seconds())
-	if lag >= 10*time.Second {
-		log.Warn("register dispatcher with large startTs lag",
-			zap.Stringer("dispatcherID", dispatcherID),
-			zap.Uint64("startTs", startTs),
-			zap.Duration("lag", lag))
-	}
 
 	start := time.Now()
 
