@@ -18,11 +18,10 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/pingcap/errors"
 	"github.com/pingcap/ticdc/cmd/cdc/factory"
 	"github.com/pingcap/ticdc/cmd/util"
 	"github.com/pingcap/ticdc/pkg/config/kerneltype"
-	cerror "github.com/pingcap/ticdc/pkg/errors"
+	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/etcd"
 	"github.com/pingcap/ticdc/pkg/txnutil/gc"
 	"github.com/spf13/cobra"
@@ -154,7 +153,7 @@ func (o *unsafeResetOptions) removeKeyspaceGCBarrier(ctx context.Context, servic
 	}
 	if len(failed) > 0 {
 		slices.Sort(failed)
-		return cerror.ErrDeleteServiceSafepointFailed.GenWithStack(
+		return errors.ErrDeleteServiceSafepointFailed.GenWithStack(
 			"CDC metadata was cleared, but GC cleanup failed for service %s in keyspaces %s",
 			serviceID, strings.Join(failed, ", "))
 	}
