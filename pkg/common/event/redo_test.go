@@ -210,6 +210,32 @@ func TestRedoDDLEventToRedoLogWithoutRouting(t *testing.T) {
 	require.Equal(t, "t", roundTrip.GetTargetTableName())
 }
 
+func TestStrictDDLCompletionTransport(t *testing.T) {
+	for _, strict := range []bool{false, true} {
+		event := &DDLEvent{Version: 1, Query: "alter table a drop index idx_b, add index idx_v(v)", RequireAllDDLChanges: strict}
+		routed := NewRoutedDDLEvent(event, event.Query, "target", "a", "", "", nil, nil, nil)
+		require.Equal(t, strict, routed.RequireAllDDLChanges)
+		data, err := routed.ToRedoLog().MarshalMsg(nil)
+		require.NoError(t, err)
+		var redo RedoLog
+		_, err = redo.UnmarshalMsg(data)
+		require.NoError(t, err)
+		replayed := redo.RedoDDL.ToDDLEvent()
+		require.Equal(t, strict, replayed.RequireAllDDLChanges)
+		replayed.Version = 1
+		wire, err := replayed.Marshal()
+		require.NoError(t, err)
+		var decoded DDLEvent
+		require.NoError(t, decoded.Unmarshal(wire))
+		require.Equal(t, strict, decoded.RequireAllDDLChanges)
+	}
+	// An older map has no completion-policy field.
+	var legacy DDLEventInRedoLog
+	_, err := legacy.UnmarshalMsg([]byte{0x80})
+	require.NoError(t, err)
+	require.False(t, (&RedoDDLEvent{DDL: &legacy}).ToDDLEvent().RequireAllDDLChanges)
+}
+
 func TestRedoDDLEventRoundTripPreservesColumnMetadata(t *testing.T) {
 	originalTableInfo := commonType.NewTableInfo4Decoder("test", &model.TableInfo{
 		ID:   1001,

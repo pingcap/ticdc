@@ -30,6 +30,11 @@ func IsSysSchema(db string) bool {
 	// string only in this PR: https://github.com/pingcap/tidb/pull/62657 .
 	// So we should convert the db parameter to lowercase here
 	db = strings.ToLower(db)
+	// BR reserves this namespace for temporary system/restore checkpoints.
+	// These are control data, including when the changefeed uses *.*.
+	if strings.HasPrefix(db, "__tidb_br_temporary_") {
+		return true
+	}
 
 	switch db {
 	// TiCDCSystemSchema is used by TiCDC only.
