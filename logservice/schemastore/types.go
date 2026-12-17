@@ -86,6 +86,7 @@ type PersistedDDLEvent struct {
 	// - for ExchangeTablePartition, it is the the info of the normal table before exchange
 	//   and we derive the normal table info after exchange from this field(by clone it with a different table id)
 	// - for TableLostReplicationKey, it is the table info before losing the key
+	// - for keyless index/FK repair, it is the last eligible schema used only for DDL filtering
 	ExtraTableInfo      *common.TableInfo `msg:"-"`
 	ExtraTableInfoValue []byte            `msg:"extra_table_info_value"`
 	// the following fields are just used for CreateTables and RenameTables
@@ -120,6 +121,11 @@ type PersistedDDLEvent struct {
 	// The downstream already contains the final PiTR baseline. Replaying an
 	// intermediate snapshot CREATE can resurrect objects deleted in its logs.
 	RestoreSnapshotDDL bool `msg:"restore_snapshot_ddl"`
+
+	// RepairBase preserves the loss DDL before/after schemas independently of
+	// eligibility filtering. The stored payload is JSON encoded TiDB metadata.
+	RepairBase      *keylessRepairBase `msg:"-"`
+	RepairBaseValue []byte             `msg:"repair_base"`
 }
 
 type SchemaCatalog struct {
