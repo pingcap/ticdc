@@ -714,13 +714,6 @@ func (c *eventBroker) sendHandshakeIfNeed(task scanTask) {
 
 	remoteID := node.ID(task.info.GetServerID())
 	event := event.NewHandshakeEvent(task.id, task.startTs, task.epoch, task.startTableInfo)
-	log.Info("send handshake event to dispatcher",
-		zap.Stringer("changefeedID", task.changefeedStat.changefeedID),
-		zap.Stringer("dispatcherID", task.id),
-		zap.Int64("tableID", task.info.GetTableSpan().GetTableID()),
-		zap.Uint64("commitTs", event.GetCommitTs()),
-		zap.Uint64("epoch", event.GetEpoch()),
-		zap.Uint64("seq", event.GetSeq()))
 	wrapEvent := newWrapHandshakeEvent(remoteID, event)
 	c.getMessageCh(task.messageWorkerIndex, common.IsRedoMode(task.info.GetMode())) <- wrapEvent
 	updateMetricEventServiceSendCommandCount(task.info.GetMode())
@@ -1414,6 +1407,7 @@ func (c *eventBroker) addDispatcher(info DispatcherInfo) error {
 	id := info.GetID()
 	span := info.GetTableSpan()
 	changefeedID := info.GetChangefeedID()
+	start := time.Now()
 	status, err := c.tryGetOrSetChangefeedStatus(info)
 	if err != nil {
 		return err
@@ -1441,15 +1435,15 @@ func (c *eventBroker) addDispatcher(info DispatcherInfo) error {
 			c.dispatcherCount.Inc()
 			c.metricsCollector.metricDispatcherCount.Inc()
 		}
-		log.Info("table trigger dispatcher register dispatcher",
-			zap.Uint64("clusterID", c.tidbClusterID),
+		log.Info("register dispatcher",
 			zap.Stringer("changefeedID", changefeedID),
 			zap.Stringer("dispatcherID", id),
-			zap.Uint64("startTs", info.GetStartTs()))
+			zap.Int64("tableID", span.GetTableID()),
+			zap.Uint64("startTs", info.GetStartTs()),
+			zap.Duration("duration", time.Since(start)))
 		return nil
 	}
 
-	start := time.Now()
 	// EventService.registering keeps in-flight registrations visible to drain
 	// reports until they are published and counted below.
 	success := c.eventStore.RegisterDispatcher(
@@ -1511,13 +1505,10 @@ func (c *eventBroker) addDispatcher(info DispatcherInfo) error {
 		c.metricsCollector.metricDispatcherCount.Inc()
 	}
 	log.Info("register dispatcher",
-		zap.Uint64("clusterID", c.tidbClusterID),
 		zap.Stringer("changefeedID", changefeedID),
 		zap.Stringer("dispatcherID", id),
-		zap.Int64("mode", info.GetMode()),
 		zap.Int64("tableID", span.GetTableID()),
 		zap.Uint64("startTs", info.GetStartTs()),
-		zap.String("txnAtomocity", string(info.GetTxnAtomicity())),
 		zap.Duration("duration", time.Since(start)))
 	return nil
 }

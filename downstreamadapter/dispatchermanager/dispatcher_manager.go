@@ -693,13 +693,6 @@ func (e *DispatcherManager) newEventDispatchers(infos map[common.DispatcherID]di
 		} else {
 			e.metricEventDispatcherCount.Inc()
 		}
-
-		log.Info("new dispatcher created",
-			zap.Stringer("changefeedID", e.changefeedID),
-			zap.Stringer("dispatcherID", id),
-			zap.Int64("tableID", tableSpans[idx].TableID),
-			zap.Int64("startTs", newStartTsList[idx]),
-			zap.Bool("skipDMLAsStartTs", skipDMLAsStartTs))
 	}
 	e.metricCreateDispatcherDuration.Observe(time.Since(start).Seconds() / float64(len(dispatcherIds)))
 	log.Info("batch create new dispatchers",
