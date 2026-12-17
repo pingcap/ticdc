@@ -20,6 +20,7 @@ import (
 	"testing"
 
 	"github.com/gin-gonic/gin"
+	meteringconfig "github.com/pingcap/metering_sdk/config"
 	"github.com/pingcap/ticdc/pkg/config"
 	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/prometheus/client_golang/prometheus"
@@ -36,6 +37,12 @@ func TestRegisterRoutesConfig(t *testing.T) {
 
 	testConfig := originalConfig.Clone()
 	testConfig.DataDir = "/tmp/codex-test-data-dir"
+	testConfig.Metering = meteringconfig.NewMeteringConfig().
+		WithS3("us-west-2", "metering-bucket").
+		WithEndpoint("https://user:metering-endpoint-password@s3.example.com?token=metering-endpoint-token&region=west").
+		WithAWSConfig(&meteringconfig.MeteringAWSConfig{
+			AccessKey: "metering-access", SecretAccessKey: "metering-secret", SessionToken: "metering-token",
+		})
 	testConfig.Encryption.KMS.AWS.AccessKey = "aws-access-secret"
 	testConfig.Encryption.KMS.AWS.SecretAccessKey = "aws-private-secret"
 	testConfig.Encryption.KMS.AWS.SessionToken = "aws-session-secret"
@@ -64,7 +71,19 @@ func TestRegisterRoutesConfig(t *testing.T) {
 			var payload map[string]any
 			require.NoError(t, json.Unmarshal(resp.Body.Bytes(), &payload))
 			require.Equal(t, testConfig.DataDir, payload["data-dir"])
+			meteringPayload := payload["metering"].(map[string]any)
+			require.Equal(t, "s3", meteringPayload["type"])
+			require.Equal(t, "us-west-2", meteringPayload["region"])
+			require.Equal(t, "metering-bucket", meteringPayload["bucket"])
+			require.Contains(t, meteringPayload["endpoint"], "token=xxxxx")
+			require.Contains(t, meteringPayload["endpoint"], "region=west")
+			meteringAWS := meteringPayload["aws"].(map[string]any)
+			require.Equal(t, "xxxxx", meteringAWS["access-key"])
+			require.Equal(t, "xxxxx", meteringAWS["secret-access-key"])
+			require.Equal(t, "xxxxx", meteringAWS["session-token"])
 			for _, secret := range []string{
+				"metering-access", "metering-secret", "metering-token",
+				"metering-endpoint-password", "metering-endpoint-token",
 				"aws-access-secret", "aws-private-secret", "aws-session-secret",
 				"aws-endpoint-password", "aws-endpoint-token", "aws-authorization-secret",
 				"gcp-private-secret", "gcp-endpoint-password", "gcp-endpoint-token",
@@ -80,6 +99,7 @@ func TestRegisterRoutesConfig(t *testing.T) {
 			require.Equal(t, "xxxxx", gcp["credentials_json"])
 		})
 	}
+	require.Equal(t, "metering-secret", config.GetGlobalServerConfig().Metering.AWS.SecretAccessKey)
 	require.Equal(t, "aws-private-secret", testConfig.Encryption.KMS.AWS.SecretAccessKey)
 	require.Equal(t, `{"private_key":"gcp-private-secret"}`, testConfig.Encryption.KMS.GCP.CredentialsJSON)
 }
