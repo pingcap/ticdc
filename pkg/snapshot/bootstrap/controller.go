@@ -34,6 +34,7 @@ type Controller struct {
 	Repository        Repository
 	Capture           Capture
 	Freeze            func() (SchemaBundle, []protocol.Span, error)
+	PublishSchema     func(context.Context, []InitialDDL) error
 	CheckTarget       func(context.Context, SchemaBundle) error
 	PrepareTarget     func(context.Context, SchemaBundle, *protocol.State, func() error) error
 }
@@ -223,6 +224,16 @@ func (c Controller) Run(ctx context.Context) (result error) {
 			}
 		}
 		if err = c.PrepareTarget(ctx, bundle, state, save); err != nil {
+			c.Statistics.Error("schema")
+			return err
+		}
+		c.Statistics.Finish("schema")
+	}
+	// Persist the accepted plan only after all initial DDLs are acknowledged.
+	// A new executor without local receipts republishes the schema before replay.
+	if c.PublishSchema != nil && state.PlanRef.URI == "" {
+		c.Statistics.Start("schema")
+		if err = c.PublishSchema(ctx, bundle.InitialDDL); err != nil {
 			c.Statistics.Error("schema")
 			return err
 		}

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/pingcap/ticdc/downstreamadapter/sink"
+	"github.com/pingcap/ticdc/pkg/cloudstorage"
 	"github.com/pingcap/ticdc/pkg/common"
 	appcontext "github.com/pingcap/ticdc/pkg/common/context"
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
@@ -26,7 +27,9 @@ import (
 	"github.com/pingcap/ticdc/pkg/snapshot/protocol"
 	"github.com/pingcap/ticdc/pkg/snapshot/store"
 	"github.com/pingcap/ticdc/pkg/util"
+	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/stretchr/testify/require"
+	"github.com/tikv/client-go/v2/oracle"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -40,7 +43,9 @@ func TestStorageSnapshotConcurrentRangesAndReplay(t *testing.T) {
 	objects := store.Local{Root: t.TempDir()}
 	schema, err := table.Marshal()
 	require.NoError(t, err)
-	spec := protocol.Spec{JobID: "storage", SnapshotID: "storage", SnapshotTS: table.GetUpdateTS()}
+	ver, err := helper.Storage().CurrentVersion(oracle.GlobalTxnScope)
+	require.NoError(t, err)
+	spec := protocol.Spec{JobID: "storage", SnapshotID: "storage", SnapshotTS: ver.Ver}
 	spec.SchemaRef, err = objects.Put("schema.json", bootstrap.SchemaBundle{
 		SnapshotTS: spec.SnapshotTS, Tables: []bootstrap.Schema{{TableID: table.TableName.TableID, Data: schema}},
 	})
@@ -83,6 +88,12 @@ func TestStorageSnapshotConcurrentRangesAndReplay(t *testing.T) {
 	require.NoError(t, err)
 	defer w.Close()
 	require.False(t, cfg.EnableTableAcrossNodes)
+	cfg.Filter = &config.FilterConfig{Rules: []string{"test.snapshot_storage"}}
+	bundle, _, err := FreezeSchema(ctx, helper.Storage(), spec.SnapshotTS, cfg)
+	require.NoError(t, err)
+	require.NoError(t, w.publishSchema(ctx, bundle.InitialDDL))
+	initial := readInitialSchema(t, dir, "test/snapshot_storage")
+	require.Contains(t, initial.Query, "CREATE TABLE")
 	group, runCtx := errgroup.WithContext(ctx)
 	for _, ex := range exports {
 		group.Go(func() error {
@@ -141,6 +152,7 @@ func TestStorageSnapshotConcurrentRangesAndReplay(t *testing.T) {
 	for _, name := range files {
 		legacyFile = legacyFile || !strings.HasPrefix(name, "CDC_")
 	}
+	require.Equal(t, initial, readInitialSchema(t, dir, "test/snapshot_storage"))
 	require.True(t, legacyFile, "incremental sink must keep its original filename mode")
 	require.False(t, cfg.EnableTableAcrossNodes)
 }
@@ -225,4 +237,86 @@ func readStorageTestRows(t *testing.T, dir string) (map[int]int, []string) {
 	})
 	require.NoError(t, err)
 	return counts, files
+}
+
+func TestStorageSnapshotInitialDDL(t *testing.T) {
+	h := commonEvent.NewEventTestHelperWithPrivateStore(t)
+	defer h.Close()
+	appcontext.SetService(appcontext.DefaultPDClock, pdutil.NewClock4Test())
+	h.Tk().MustExec("create database snapshot_empty")
+	h.Tk().MustExec("create table test.snap_part(id int primary key) partition by hash(id) partitions 2")
+	ver, err := h.Storage().CurrentVersion(oracle.GlobalTxnScope)
+	require.NoError(t, err)
+	cfg := &config.ChangefeedConfig{
+		ChangefeedID: common.NewChangeFeedIDWithName("storage-ddl", common.DefaultKeyspaceName),
+		SinkConfig:   config.GetDefaultReplicaConfig().Sink,
+		Snapshot:     &protocol.Config{ApplyWorkers: 1, BackupURI: "file:///backup"},
+		Filter:       &config.FilterConfig{Rules: []string{"test.snap_*", "snapshot_empty.*"}},
+	}
+	cfg.SinkConfig.Protocol = util.AddressOf("csv")
+	for _, scheme := range []string{"s3", "gcs", "gs", "azblob", "azure", "file", "noop"} {
+		cfg.SinkURI = scheme + "://bucket/path"
+		require.NoError(t, Validate(cfg))
+		bundle, _, err := FreezeSchema(t.Context(), h.Storage(), ver.Ver, cfg)
+		require.NoError(t, err)
+		require.Len(t, bundle.InitialDDL, 3)
+		require.Equal(t, "snapshot_empty", bundle.InitialDDL[0].Event.SchemaName)
+		require.Equal(t, model.ActionCreateSchema, bundle.InitialDDL[1].Event.GetDDLType())
+		require.Len(t, bundle.InitialDDL[2].PhysicalIDs, 2)
+	}
+	for _, byID := range []bool{false, true} {
+		t.Run(fmt.Sprint(byID), func(t *testing.T) {
+			dir := t.TempDir()
+			cfg.SinkURI = "file://" + filepath.ToSlash(dir)
+			cfg.SinkConfig.CloudStorageConfig = &config.CloudStorageConfig{
+				SpoolBaseDir: util.AddressOf(t.TempDir()), UseTableIDAsPath: &byID,
+			}
+			bundle, _, err := FreezeSchema(t.Context(), h.Storage(), ver.Ver, cfg)
+			require.NoError(t, err)
+			w, err := newStorageWriter(t.Context(), cfg, 0, nil, nil)
+			require.NoError(t, err)
+			defer w.Close()
+			for range 2 {
+				require.NoError(t, w.publishSchema(t.Context(), bundle.InitialDDL))
+			}
+			for _, db := range []string{"snapshot_empty", "test"} {
+				file := readInitialSchema(t, dir, db)
+				require.Equal(t, byte(model.ActionCreateSchema), file.Type)
+				require.Contains(t, file.Query, "CREATE DATABASE")
+				require.Equal(t, db, file.Schema)
+				require.Equal(t, ver.Ver-2, file.TableVersion)
+			}
+			paths := []string{"test/snap_part"}
+			if byID {
+				paths = nil
+				for _, id := range bundle.InitialDDL[2].PhysicalIDs {
+					paths = append(paths, fmt.Sprint(id))
+				}
+			}
+			for i, path := range paths {
+				file := readInitialSchema(t, dir, path)
+				require.Equal(t, byte(model.ActionCreateTable), file.Type)
+				require.Equal(t, ver.Ver-1, file.TableVersion)
+				require.Len(t, file.Columns, 1)
+				if i == 0 {
+					require.Contains(t, file.Query, "CREATE TABLE")
+					require.Contains(t, file.Query, "PARTITION BY")
+				} else {
+					require.Empty(t, file.Query)
+				}
+			}
+		})
+	}
+}
+
+func readInitialSchema(t *testing.T, dir, path string) cloudstorage.SchemaFile {
+	t.Helper()
+	files, err := filepath.Glob(filepath.Join(dir, path, "meta", "schema_*.json"))
+	require.NoError(t, err)
+	require.Len(t, files, 1)
+	data, err := os.ReadFile(files[0])
+	require.NoError(t, err)
+	var file cloudstorage.SchemaFile
+	require.NoError(t, json.Unmarshal(data, &file))
+	return file
 }

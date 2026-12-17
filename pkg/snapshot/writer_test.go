@@ -98,7 +98,8 @@ func TestSnapshotBatchAcksBudgetAndFence(t *testing.T) {
 		t.Fatal("no batch")
 	}
 	require.EqualValues(t, 3, ev.Length)
-	require.Equal(t, spec.SnapshotTS, ev.TableInfoVersion)
+	require.Equal(t, spec.SnapshotTS-1, ev.TableInfoVersion)
+	require.Equal(t, spec.SnapshotTS, ev.CommitTs)
 	require.Equal(t, 3, ev.Rows.NumRows())
 	require.Equal(t, "first", ev.Rows.GetRow(0).GetString(1))
 	require.Equal(t, "third", ev.Rows.GetRow(2).GetString(1))

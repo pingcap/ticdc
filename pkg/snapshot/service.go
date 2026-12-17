@@ -440,6 +440,7 @@ func (s *Service) execute(ctx context.Context, req request) error {
 		Repository:        s.repo,
 		Executor:          s.self.AdvertiseAddr,
 		Capture:           writer,
+		PublishSchema:     writer.publishSchema,
 		Freeze: func() (bootstrap.SchemaBundle, []protocol.Span, error) {
 			return bundle, spans, nil
 		},

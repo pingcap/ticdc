@@ -18,6 +18,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/sink/codec/schemamanager"
 	"github.com/pingcap/ticdc/pkg/sink/kafka"
 	"github.com/pingcap/ticdc/pkg/sink/kafka/claimcheck"
+	"github.com/pingcap/ticdc/pkg/snapshot/bootstrap"
 	"github.com/pingcap/ticdc/pkg/snapshot/protocol"
 	"github.com/pingcap/ticdc/pkg/util"
 	"github.com/pingcap/ticdc/pkg/writelease"
@@ -131,8 +132,12 @@ func newKafkaWriter(ctx context.Context, cfg *config.ChangefeedConfig, uri *url.
 			return nil, err
 		}
 	}
+	var first *kafkaOutput
 	for i := 0; i < cfg.Snapshot.ApplyConcurrency(); i++ {
 		output := &kafkaOutput{shared: shared}
+		if i == 0 {
+			first = output
+		}
 		// Include partial construction in cleanup before making network resources.
 		outputs = append(outputs, output)
 		workerOptions := *options
@@ -156,6 +161,9 @@ func newKafkaWriter(ctx context.Context, cfg *config.ChangefeedConfig, uri *url.
 		output.collector = output.factory.MetricsCollector(shared.admin)
 	}
 	writer := newWriter(ctx, outputs, cfg.Snapshot, cfg.Epoch, statistics, encoderConfig.TimeZone)
+	if wireProtocol == config.ProtocolCanalJSON {
+		writer.publishSchema = first.publishSchema
+	}
 	writer.cleanup = shared.close
 	return writer, nil
 }
@@ -166,6 +174,45 @@ type kafkaOutput struct {
 	factory   kafka.Factory
 	producer  kafka.AsyncProducer
 	collector kafka.MetricsCollector
+}
+
+// Canal-JSON DDLs use the same topic routing and partition zero as incremental
+// DDLs. The first worker is idle until all schema messages have been delivered.
+func (o *kafkaOutput) publishSchema(ctx context.Context, ddls []bootstrap.InitialDDL) error {
+	if len(ddls) == 0 {
+		return nil
+	}
+	s := o.shared
+	producer, err := s.metadataFactory.SyncProducer(ctx)
+	if err != nil {
+		return protocol.Invalid("cannot initialize snapshot DDL producer (%T)", err)
+	}
+	defer producer.Close()
+	for _, ddl := range ddls {
+		if err := ctx.Err(); err != nil {
+			return protocol.Wrap(err)
+		}
+		event := ddl.Event
+		message, err := o.encoder.EncodeDDLEvent(event)
+		if err != nil {
+			return protocol.Invalid("cannot encode snapshot DDL (%T)", err)
+		}
+		codecCommon.SetDDLMessageLogInfo(message, event)
+		topic := s.router.GetTopicForDDL(event)
+		if err := writelease.WaitForWrite(ctx, s.gate); err != nil {
+			return err
+		}
+		if _, err := s.topics.GetPartitionNum(ctx, topic); err != nil {
+			return protocol.Invalid("cannot resolve snapshot DDL topic (%T)", err)
+		}
+		if err := writelease.WaitForWrite(ctx, s.gate); err != nil {
+			return err
+		}
+		if err := producer.SendMessage(ctx, topic, 0, message); err != nil {
+			return protocol.Invalid("cannot send snapshot DDL (%T)", err)
+		}
+	}
+	return nil
 }
 
 // Write encodes one bounded batch on its owning worker. Kafka callbacks retain

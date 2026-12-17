@@ -5,6 +5,7 @@ import (
 	"context"
 
 	"github.com/pingcap/ticdc/pkg/common"
+	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/snapshot/protocol"
 )
 
@@ -23,9 +24,17 @@ type Schema struct {
 	TableID int64  `json:"physical_table_id"`
 	Data    []byte `json:"table_info"`
 }
+
+// InitialDDL is rebuilt at the frozen timestamp, outside the CSE wire format.
+type InitialDDL struct {
+	Event       *commonEvent.DDLEvent
+	PhysicalIDs []int64
+}
+
 type SchemaBundle struct {
-	SnapshotTS uint64   `json:"snapshot_ts"`
-	Tables     []Schema `json:"tables"`
+	InitialDDL []InitialDDL `json:"-"`
+	SnapshotTS uint64       `json:"snapshot_ts"`
+	Tables     []Schema     `json:"tables"`
 	// SQL is absent for the existing Kafka/storage bundle format.
 	SQL *SQLSchema `json:"sql,omitempty"`
 }

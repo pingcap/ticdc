@@ -62,9 +62,10 @@ func Validate(cfg *config.ChangefeedConfig) error {
 		if cfg.SinkConfig != nil && len(cfg.SinkConfig.ColumnSelectors) != 0 {
 			return protocol.Invalid("snapshot SQL does not support column selectors")
 		}
-	case config.S3Scheme, config.FileScheme, config.GCSScheme, config.GSScheme, config.AzblobScheme, config.AzureScheme:
 	default:
-		return protocol.Invalid("snapshot supports TiDB, Kafka and cloud storage sinks")
+		if !config.IsStorageScheme(uri.Scheme) {
+			return protocol.Invalid("snapshot supports TiDB, Kafka and cloud storage sinks")
+		}
 	}
 	if cfg.Consistent != nil && util.GetOrZero(cfg.Consistent.Level) != "none" && util.GetOrZero(cfg.Consistent.Level) != "" {
 		return protocol.Invalid("snapshot does not support redo")

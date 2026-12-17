@@ -411,6 +411,8 @@ func (s storageOutput) Write(ctx context.Context, event *commonEvent.DMLEvent) e
 	if err := ctx.Err(); err != nil {
 		return protocol.Wrap(err)
 	}
+	// Use the version of the prewritten CREATE TABLE schema file.
+	event.TableInfoVersion = initialTableVersion(event.CommitTs)
 	s.AddDMLEvent(event)
 	return nil
 }
@@ -420,6 +422,7 @@ type Writer struct {
 	ctx             context.Context
 	cancel          context.CancelFunc
 	outputs         []snapshotOutput
+	publishSchema   func(context.Context, []bootstrap.InitialDDL) error
 	cleanup         func()
 	idle            chan *applyWorker
 	sinkStopped     chan struct{}

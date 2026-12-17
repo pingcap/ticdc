@@ -148,7 +148,7 @@ func testControllerRecovery(t *testing.T, native bool) {
 		return nil
 	}).AnyTimes()
 	capture.EXPECT().DrainSnapshot(gomock.Any(), id, uint64(1)).DoAndReturn(func(context.Context, common.ChangeFeedID, uint64) error { drained = true; return nil }).Times(2)
-	capture.EXPECT().AbortSnapshot(id).Times(1)
+	capture.EXPECT().AbortSnapshot(id).Times(2)
 	c := Controller{ID: id, Epoch: 1, TS: 42, Config: &protocol.Config{BackupURI: "existing-backup", BackupDigest: protocol.Digest(nil)}, ArtifactDir: root, CSEBinary: binary, Repository: repo, Capture: capture, Freeze: func() (SchemaBundle, []protocol.Span, error) { return SchemaBundle{SnapshotTS: 42}, nil, nil }}
 	if native {
 		c.Keyspace = 7
@@ -156,6 +156,17 @@ func testControllerRecovery(t *testing.T, native bool) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
+	publications := 0
+	c.PublishSchema = func(context.Context, []InitialDDL) error {
+		publications++
+		if publications == 1 {
+			return protocol.Invalid("schema publish interrupted")
+		}
+		return nil
+	}
+	require.ErrorContains(t, c.Run(ctx), "schema publish interrupted")
+	require.Empty(t, saved.PlanRef.URI)
+	require.Equal(t, "PLANNING", saved.Phase)
 	require.ErrorContains(t, c.Run(ctx), "commit interrupted")
 	require.Equal(t, "DRAINING", saved.Phase)
 	var spec protocol.Spec
@@ -171,6 +182,7 @@ func testControllerRecovery(t *testing.T, native bool) {
 	require.NoError(t, os.Remove(binary))
 	require.NoError(t, c.Run(ctx))
 	require.Equal(t, "SNAPSHOT_COMMITTED", saved.Phase)
+	require.Equal(t, 2, publications, "accepted plan should not replay acknowledged DDLs")
 	if native {
 		require.NoDirExists(t, spec.PreparedDir)
 	}
