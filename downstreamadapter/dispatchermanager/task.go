@@ -575,13 +575,6 @@ func (t *RemoveDispatcherTask) Execute() time.Time {
 	// Not successfully closed, retry
 	t.retryCount++
 
-	// Log periodically
-	if t.retryCount%50 == 0 {
-		log.Info("still retrying dispatcher close",
-			zap.Stringer("dispatcherID", t.dispatcherItem.GetId()),
-			zap.Int("retryCount", t.retryCount))
-	}
-
 	// Retry after 10ms, never give up
 	return time.Now().Add(10 * time.Millisecond)
 }

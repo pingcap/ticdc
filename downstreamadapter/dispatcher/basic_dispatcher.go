@@ -227,6 +227,8 @@ type BasicDispatcher struct {
 	// This field prevents a race condition where TryClose is called while events are being processed.
 	// In this corner case, `tableProgress` might be empty, which could lead to the dispatcher being removed prematurely.
 	duringHandleEvents atomic.Bool
+	// closeNotReadyCount counts TryClose calls that cannot close the dispatcher yet.
+	closeNotReadyCount atomic.Int64
 
 	mode int64
 
@@ -1363,19 +1365,24 @@ func (d *BasicDispatcher) TryClose() (w heartbeatpb.Watermark, ok bool) {
 		)
 		return w, true
 	}
-	addTableCheckpointBlockerLen := 0
-	if d.addTableCheckpointBlocker != nil {
-		addTableCheckpointBlockerLen = d.addTableCheckpointBlocker.len()
+	notReadyCount := d.closeNotReadyCount.Add(1)
+	if notReadyCount%50 == 0 {
+		addTableCheckpointBlockerLen := 0
+		if d.addTableCheckpointBlocker != nil {
+			addTableCheckpointBlockerLen = d.addTableCheckpointBlocker.len()
+		}
+		log.Info("dispatcher is not ready to close",
+			zap.Stringer("changefeedID", d.sharedInfo.changefeedID),
+			zap.Stringer("dispatcherID", d.id),
+			zap.Int64("mode", d.mode),
+			zap.Int64("notReadyCount", notReadyCount),
+			zap.Bool("sinkIsNormal", d.sink.IsNormal()),
+			zap.Bool("tableProgressEmpty", d.tableProgress.Empty()),
+			zap.Bool("duringHandleEvents", d.duringHandleEvents.Load()),
+			zap.Int("addTableCheckpointBlockerLen", addTableCheckpointBlockerLen),
+			zap.Int("tableProgressLen", d.tableProgress.Len()),
+			zap.Uint64("tableProgressMaxCommitTs", d.tableProgress.MaxCommitTs()))
 	}
-	log.Info("dispatcher is not ready to close",
-		zap.Stringer("changefeedID", d.sharedInfo.changefeedID),
-		zap.Stringer("dispatcherID", d.id),
-		zap.Int64("mode", d.mode),
-		zap.Bool("sinkIsNormal", d.sink.IsNormal()),
-		zap.Bool("tableProgressEmpty", d.tableProgress.Empty()),
-		zap.Int("addTableCheckpointBlockerLen", addTableCheckpointBlockerLen),
-		zap.Int("tableProgressLen", d.tableProgress.Len()),
-		zap.Uint64("tableProgressMaxCommitTs", d.tableProgress.MaxCommitTs())) // check whether continue receive new events.
 	return w, false
 }
 
