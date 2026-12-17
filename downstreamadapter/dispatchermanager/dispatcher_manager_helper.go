@@ -275,6 +275,7 @@ func removeDispatcher[T dispatcher.Dispatcher](e *DispatcherManager,
 // again. The caller owns removal after setting TryRemoving under writePathMu.
 func removeDispatcherAfterMark(e *DispatcherManager, dispatcherItem dispatcher.Dispatcher, sinkType common.SinkType) {
 	changefeedID := e.changefeedID
+	e.startCloseProgress(dispatcherItem, "remove")
 	appcontext.GetService[*eventcollector.EventCollector](appcontext.EventCollector).RemoveDispatcher(dispatcherItem)
 
 	// For non-mysql class sinks, only the table trigger dispatcher receives checkpoint updates.

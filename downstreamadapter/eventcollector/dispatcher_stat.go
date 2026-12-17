@@ -16,6 +16,7 @@ package eventcollector
 import (
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/log"
@@ -25,6 +26,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/logger"
 	"github.com/pingcap/ticdc/pkg/messaging"
 	"github.com/pingcap/ticdc/pkg/node"
+	"github.com/pingcap/ticdc/pkg/progress"
 	"github.com/pingcap/ticdc/pkg/util"
 	"go.uber.org/zap"
 )
@@ -107,12 +109,21 @@ func newDispatcherStatInternal(
 	}
 	stat.currentEpoch.Store(newDispatcherEpochState(0, 0, target.GetStartTs()))
 	stat.lastEventCommitTs.Store(target.GetStartTs())
+	tracker := progress.NewTracker(progress.Config{
+		Chain:        "dispatcher_register",
+		Threshold:    30 * time.Second,
+		WarnInterval: 30 * time.Second,
+	})
+	if eventCollector != nil && eventCollector.progressTracker != nil {
+		tracker = eventCollector.progressTracker
+	}
 	stat.session = newDispatcherSession(
 		target,
 		localServerID,
 		sendMessage,
 		stat.advanceEpochForReset,
 		readyCallback,
+		tracker,
 	)
 	return stat
 }

@@ -27,6 +27,7 @@ import (
 	appcontext "github.com/pingcap/ticdc/pkg/common/context"
 	"github.com/pingcap/ticdc/pkg/messaging"
 	"github.com/pingcap/ticdc/pkg/node"
+	"github.com/pingcap/ticdc/pkg/progress"
 	"github.com/pingcap/ticdc/pkg/scheduler/operator"
 	"github.com/pingcap/ticdc/server/watcher"
 	"go.uber.org/zap"
@@ -70,8 +71,7 @@ type Controller struct {
 	// ordinary table dispatchers during handoff.
 	quiescing          bool
 	allowedOperatorIDs map[common.DispatcherID]struct{}
-	// lastWarnTime tracks the last warning time for each operator to avoid spam logs
-	lastWarnTime map[common.DispatcherID]time.Time
+	progressTracker    *progress.Tracker
 }
 
 // NewOperatorController creates a new operator controller
@@ -92,8 +92,12 @@ func NewOperatorController(
 		messageCenter:      appcontext.GetService[messaging.MessageCenter](appcontext.MessageCenter),
 		mode:               mode,
 		allowedOperatorIDs: make(map[common.DispatcherID]struct{}),
-		lastWarnTime:       make(map[common.DispatcherID]time.Time),
-		sendWarnLimiter:    rate.NewLimiter(rate.Every(30*time.Second), 1),
+		progressTracker: progress.NewTracker(progress.Config{
+			Chain:        "maintainer_operator",
+			Threshold:    30 * time.Second,
+			WarnInterval: 30 * time.Second,
+		}),
+		sendWarnLimiter: rate.NewLimiter(rate.Every(30*time.Second), 1),
 	}
 }
 
@@ -152,6 +156,7 @@ func (oc *Controller) MaintainerEpoch() uint64 {
 // Execute poll the operator from the queue and execute it
 // It will be called in the thread pool.
 func (oc *Controller) Execute() time.Time {
+	oc.progressTracker.Check(time.Now())
 	executedCounter := 0
 	for {
 		op, next := oc.pollQueueingOperator()
@@ -399,25 +404,6 @@ func (oc *Controller) pollQueueingOperator() (
 		oc.finalizeOperator(item, opID)
 		return nil, true
 	}
-	// log warn message for stil running operator
-	if time.Since(item.CreatedAt) > time.Second*30 {
-		now := time.Now()
-		oc.mu.Lock()
-		lastWarn, exists := oc.lastWarnTime[opID]
-		shouldWarn := !exists || now.Sub(lastWarn) >= time.Second*30
-		if shouldWarn {
-			oc.lastWarnTime[opID] = now
-		}
-		oc.mu.Unlock()
-
-		if shouldWarn {
-			log.Warn("operator is still in running queue",
-				zap.Stringer("changefeedID", oc.changefeedID),
-				zap.String("dispatcherID", opID.String()),
-				zap.String("operator", op.String()),
-				zap.Any("timeSinceCreated", time.Since(item.CreatedAt)))
-		}
-	}
 	now := time.Now()
 	oc.mu.Lock()
 	defer oc.mu.Unlock()
@@ -449,7 +435,6 @@ func (oc *Controller) finalizeOperator(
 	if cur, ok := oc.operators[opID]; ok && cur == item {
 		delete(oc.operators, opID)
 	}
-	delete(oc.lastWarnTime, opID)
 	oc.mu.Unlock()
 
 	operatorCount.WithLabelValues(common.DefaultKeyspaceName, oc.changefeedID.Name(), op.Type(), common.StringMode(oc.mode)).Dec()
@@ -462,6 +447,10 @@ func (oc *Controller) finalizeOperator(
 		zap.Any("targetNodes", op.AffectedNodes()),
 		zap.Duration("duration", time.Since(item.CreatedAt)),
 		zap.String("result", operatorResult(op)))
+	oc.progressTracker.Finish(opID.String(), operatorResult(op),
+		zap.String("operator", op.String()),
+		zap.String("operatorType", op.Type()),
+		zap.Any("targetNodes", op.AffectedNodes()))
 }
 
 func operatorResult(op operator.Operator[common.DispatcherID, *heartbeatpb.TableSpanStatus]) string {
@@ -569,6 +558,13 @@ func (oc *Controller) pushOperatorWithAdmission(
 	// a span absent on node removal, and a subsequent Start must not bring it back to an
 	// invalid scheduling state with an empty node ID.
 	oc.checkAffectedNodes(op)
+
+	oc.progressTracker.Start(opID.String(), oc.changefeedID.Keyspace(), oc.changefeedID.Name(), "running",
+		zap.String("role", oc.role),
+		zap.String("dispatcherID", opID.String()),
+		zap.String("operator", op.String()),
+		zap.String("operatorType", op.Type()),
+		zap.Any("targetNodes", op.AffectedNodes()))
 
 	oc.mu.Lock()
 	heap.Push(&oc.runningQueue, withTime)
@@ -743,6 +739,7 @@ func (oc *Controller) GetAllOperators() []operator.Operator[common.DispatcherID,
 }
 
 func (oc *Controller) Close() {
+	oc.progressTracker.Clear("closed")
 	opTypes := []string{"occupy", "merge", "add", "remove", "move", "split", "merge"}
 
 	for _, opType := range opTypes {
@@ -757,5 +754,4 @@ func (oc *Controller) RemoveOp(id common.DispatcherID) {
 	oc.mu.Lock()
 	defer oc.mu.Unlock()
 	delete(oc.operators, id)
-	delete(oc.lastWarnTime, id)
 }
