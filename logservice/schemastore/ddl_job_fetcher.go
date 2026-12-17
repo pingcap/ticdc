@@ -181,7 +181,13 @@ func (p *ddlJobFetcher) unmarshalDDL(rawKV *common.RawKVEntry) (*model.Job, erro
 		})
 	}
 
-	return event.ParseDDLJob(rawKV, p.ddlTableInfo)
+	job, err := event.ParseDDLJob(rawKV, p.ddlTableInfo)
+	// RefreshMeta is consumed at its SchemaDiff commit, which can precede the
+	// Done job and does not depend on BinlogInfo.SchemaVersion being populated.
+	if job != nil && job.Type == model.ActionRefreshMeta {
+		return nil, err
+	}
+	return job, err
 }
 
 // getSnapshotMeta returns tidb meta information
