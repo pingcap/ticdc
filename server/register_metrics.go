@@ -17,6 +17,7 @@ import (
 	"github.com/pingcap/ticdc/api/middleware"
 	"github.com/pingcap/ticdc/coordinator"
 	"github.com/pingcap/ticdc/coordinator/changefeed"
+	"github.com/pingcap/ticdc/coordinator/metering"
 	"github.com/pingcap/ticdc/coordinator/operator"
 	"github.com/pingcap/ticdc/downstreamadapter/dispatcher"
 	"github.com/pingcap/ticdc/downstreamadapter/dispatchermanager"
@@ -62,6 +63,7 @@ func registerMetrics() {
 	watcher.RegisterMetrics(registry)
 	middleware.RegisterMetrics(registry)
 	coordinator.RegisterMetrics(registry)
+	metering.RegisterMetrics(registry)
 	changefeed.RegisterMetrics(registry)
 	operator.RegisterMetrics(registry)
 	dispatcher.RegisterMetrics(registry)

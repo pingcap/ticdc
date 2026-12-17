@@ -22,6 +22,7 @@ import (
 	"github.com/pingcap/log"
 	"github.com/pingcap/ticdc/coordinator/changefeed"
 	"github.com/pingcap/ticdc/coordinator/gccleaner"
+	"github.com/pingcap/ticdc/coordinator/metering"
 	"github.com/pingcap/ticdc/pkg/common"
 	appcontext "github.com/pingcap/ticdc/pkg/common/context"
 	"github.com/pingcap/ticdc/pkg/config"
@@ -171,23 +172,37 @@ func (c *coordinator) recvMessages(ctx context.Context, msg *messaging.TargetMes
 func (c *coordinator) Run(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	c.cancel = cancel
+	defer cancel()
 
-	eg, ctx := errgroup.WithContext(ctx)
-	eg.Go(func() error {
+	reporter, err := metering.New(c.version)
+	if err != nil {
+		return err
+	}
+
+	g, ctx := errgroup.WithContext(ctx)
+	if reporter != nil {
+		c.controller.metering = reporter
+		defer reporter.Close()
+		g.Go(func() error {
+			return reporter.Run(ctx)
+		})
+	}
+
+	g.Go(func() error {
 		return c.run(ctx)
 	})
-	eg.Go(func() error {
+	g.Go(func() error {
 		return c.runHandleEvent(ctx)
 	})
-	eg.Go(func() error {
+	g.Go(func() error {
 		return c.gcCleaner.Run(ctx)
 	})
 
-	eg.Go(func() error {
+	g.Go(func() error {
 		return c.controller.collectMetrics(ctx)
 	})
 
-	return eg.Wait()
+	return g.Wait()
 }
 
 // run handles the following:

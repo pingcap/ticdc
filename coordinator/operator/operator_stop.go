@@ -82,6 +82,18 @@ func (m *StopChangefeedOperator) Check(from node.ID, status *heartbeatpb.Maintai
 	}
 }
 
+func (m *StopChangefeedOperator) acceptsStopStatus(
+	from node.ID,
+	status *heartbeatpb.MaintainerStatus,
+) bool {
+	return status != nil &&
+		!m.finished.Load() &&
+		m.kind == stopChangefeedKindCurrentPlacement &&
+		from == m.nodeID &&
+		common.MaintainerEpochMatches(status.MaintainerEpoch, m.maintainerEpoch) &&
+		status.State != heartbeatpb.ComponentState_Working
+}
+
 func (m *StopChangefeedOperator) Schedule() *messaging.TargetMessage {
 	return changefeed.RemoveMaintainerMessage(
 		m.keyspaceID,

@@ -42,6 +42,15 @@ func (q *HeartbeatRequestQueue) Enqueue(request *HeartBeatRequestWithTargetID) {
 	q.queue <- request
 }
 
+func (q *HeartbeatRequestQueue) TryEnqueue(request *HeartBeatRequestWithTargetID) bool {
+	select {
+	case q.queue <- request:
+		return true
+	default:
+		return false
+	}
+}
+
 func (q *HeartbeatRequestQueue) Dequeue(ctx context.Context) *HeartBeatRequestWithTargetID {
 	select {
 	case <-ctx.Done():

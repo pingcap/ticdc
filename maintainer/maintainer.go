@@ -24,6 +24,7 @@ import (
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/log"
 	"github.com/pingcap/ticdc/heartbeatpb"
+	"github.com/pingcap/ticdc/maintainer/metering"
 	"github.com/pingcap/ticdc/maintainer/replica"
 	"github.com/pingcap/ticdc/pkg/bootstrap"
 	"github.com/pingcap/ticdc/pkg/common"
@@ -171,6 +172,8 @@ type Maintainer struct {
 	spanCountGauge      prometheus.Gauge
 	tableCountGauge     prometheus.Gauge
 	handleEventDuration prometheus.Observer
+
+	metering metering.Collector
 
 	redoScheduledTaskGauge prometheus.Gauge
 	redoSpanCountGauge     prometheus.Gauge
@@ -408,6 +411,7 @@ func (m *Maintainer) GetMaintainerStatus() *heartbeatpb.MaintainerStatus {
 		BootstrapDone:   m.initialized.Load(),
 		LastSyncedTs:    m.getWatermark().LastSyncedTs,
 		MaintainerEpoch: m.currentMaintainerEpoch(),
+		MeteringBytes:   m.metering.TotalBytes(),
 	}
 	drainTarget, drainEpoch := m.controller.getDispatcherDrainTarget()
 	if !drainTarget.IsEmpty() && drainEpoch > 0 {
@@ -659,6 +663,7 @@ func (m *Maintainer) onNodeChanged() {
 		m.controller.RemoveNode(id)
 		m.checkpointTsByCapture.Delete(id)
 		m.redoTsByCapture.Delete(id)
+		m.metering.RemoveNode(id)
 	}
 
 	m.sendMessages(requests)
@@ -1007,12 +1012,14 @@ func (m *Maintainer) onHeartbeatRequest(msg *messaging.TargetMessage) {
 		if watermarkUpdated {
 			m.notifyCheckpointUpdate()
 		}
+		m.metering.Observe(msg.From, req.DmEpoch, req.MeteringBytes)
 		return
 	}
 	m.controller.HandleStatus(msg.From, req.Statuses)
 	if watermarkUpdated {
 		m.notifyCheckpointUpdate()
 	}
+	m.metering.Observe(msg.From, req.DmEpoch, req.MeteringBytes)
 }
 
 func (m *Maintainer) notifyCheckpointUpdate() {
@@ -1105,6 +1112,7 @@ func (m *Maintainer) onMaintainerBootstrapResponse(msg *messaging.TargetMessage)
 		m.onError(msg.From, resp.Err)
 		return
 	}
+	m.metering.Observe(msg.From, resp.DmEpoch, resp.MeteringBytes)
 
 	responses := m.bootstrapper.HandleBootstrapResponse(msg.From, resp)
 	m.onBootstrapResponses(responses)
@@ -1250,6 +1258,7 @@ func (m *Maintainer) onMaintainerCloseResponse(from node.ID, response *heartbeat
 		return
 	}
 	if response.Success {
+		m.metering.Observe(from, response.DmEpoch, response.MeteringBytes)
 		m.closedNodes[from] = struct{}{}
 		m.onRemoveMaintainer(m.cascadeRemoving.Load(), m.changefeedRemoved.Load())
 	}

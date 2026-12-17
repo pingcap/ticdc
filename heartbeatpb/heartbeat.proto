@@ -17,6 +17,8 @@ message HeartBeatRequest {
     repeated TableSpanStatus statuses = 4;
     bool compeleteStatus = 5;  // Whether includes all table spans in the changefeed?
     RunningError err = 6;
+    uint64 dm_epoch = 7;
+    uint64 metering_bytes = 8;
 }
 
 message Watermark {
@@ -182,6 +184,7 @@ message MaintainerStatus {
     // Nil means no active dispatcher drain target.
     DrainProgress drain_progress = 8;
     uint64 maintainer_epoch = 9;
+    uint64 metering_bytes = 10;
 }
 
 // NodeLiveness is node-reported liveness.
@@ -326,6 +329,8 @@ message MaintainerBootstrapResponse {
     uint64 maintainer_epoch = 7;
     // merge_operators contains in-flight merge dispatcher requests for bootstrap recovery.
     repeated MergeDispatcherRequest merge_operators = 8;
+    uint64 dm_epoch = 9;
+    uint64 metering_bytes = 10;
 }
 
 message MaintainerPostBootstrapRequest {
@@ -382,6 +387,8 @@ message MaintainerCloseResponse {
     ChangefeedID changefeedID = 1;
     bool success = 2;
     uint64 maintainer_epoch = 3;
+    uint64 dm_epoch = 4;
+    uint64 metering_bytes = 5;
 }
 
 enum InfluenceType {

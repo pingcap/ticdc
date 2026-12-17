@@ -44,10 +44,11 @@ type DispatcherOrchestrator struct {
 	// initializingDispatcherManagers tracks managers that have been allocated
 	// but are not yet visible in dispatcherManagers.
 	initializingDispatcherManagers map[common.ChangeFeedID]*dispatchermanager.DispatcherManager
-	// closedMaintainerEpochs remembers the highest epoch that closed a manager.
+	// closedMaintainerEpochs remembers the highest epoch that closed a manager
+	// and its final metering snapshot for idempotent close-response retries.
 	// Map presence is meaningful because epoch 0 is a valid compatibility epoch.
 	// The tombstone prevents a delayed old bootstrap from recreating the manager after close.
-	closedMaintainerEpochs map[common.ChangeFeedID]uint64
+	closedMaintainerEpochs map[common.ChangeFeedID]closedMaintainerTombstone
 
 	// shards partition changefeed control messages by changefeed ID. Each shard keeps
 	// the existing FIFO queue semantics, while different shards can process messages
@@ -58,9 +59,16 @@ type DispatcherOrchestrator struct {
 	closed atomic.Bool
 	// fenced indicates this capture has lost local liveness and must stop local
 	// downstream writes without waiting for graceful dispatcher draining.
-	fenced atomic.Bool
+	fenced      atomic.Bool
+	nextDmEpoch atomic.Uint64
 	// msgGuardWaitGroup waits for in-flight RecvMaintainerRequest handlers before shutdown.
 	msgGuardWaitGroup util.GuardedWaitGroup
+}
+
+type closedMaintainerTombstone struct {
+	maintainerEpoch uint64
+	dmEpoch         uint64
+	meteringBytes   uint64
 }
 
 const (
@@ -75,7 +83,7 @@ func New() *DispatcherOrchestrator {
 		mc:                             appcontext.GetService[messaging.MessageCenter](appcontext.MessageCenter),
 		dispatcherManagers:             make(map[common.ChangeFeedID]*dispatchermanager.DispatcherManager),
 		initializingDispatcherManagers: make(map[common.ChangeFeedID]*dispatchermanager.DispatcherManager),
-		closedMaintainerEpochs:         make(map[common.ChangeFeedID]uint64),
+		closedMaintainerEpochs:         make(map[common.ChangeFeedID]closedMaintainerTombstone),
 		shards:                         make([]*orchestratorShard, dispatcherOrchestratorShardCount),
 	}
 	for i := range m.shards {
@@ -197,7 +205,7 @@ func (m *DispatcherOrchestrator) handleBootstrapRequest(
 	// must run outside the mutex to let unrelated shards progress concurrently.
 	m.mutex.Lock()
 	manager, exists := m.dispatcherManagers[cfId]
-	closedEpoch, closed := m.closedMaintainerEpochs[cfId]
+	closedTombstone, closed := m.closedMaintainerEpochs[cfId]
 	m.mutex.Unlock()
 
 	if exists && manager.IsClosingOrClosed() {
@@ -209,8 +217,14 @@ func (m *DispatcherOrchestrator) handleBootstrapRequest(
 		}
 		m.mutex.Lock()
 		delete(m.dispatcherManagers, cfId)
-		m.recordClosedMaintainerEpochLocked(cfId, manager.GetMaintainerEpoch(), false)
-		closedEpoch, closed = m.closedMaintainerEpochs[cfId]
+		m.recordClosedMaintainerTombstoneLocked(
+			cfId,
+			manager.GetMaintainerEpoch(),
+			false,
+			manager.GetDmEpoch(),
+			manager.GetMeteringBytes(),
+		)
+		closedTombstone, closed = m.closedMaintainerEpochs[cfId]
 		m.mutex.Unlock()
 		manager.MaintainerFenceMu.Unlock()
 		dispatcherManagerGauge.WithLabelValues(cfId.Keyspace(), cfId.Name()).Dec()
@@ -219,12 +233,12 @@ func (m *DispatcherOrchestrator) handleBootstrapRequest(
 
 	var err error
 	if !exists {
-		if closed && (maintainerEpoch == 0 || maintainerEpoch <= closedEpoch) {
+		if closed && (maintainerEpoch == 0 || maintainerEpoch <= closedTombstone.maintainerEpoch) {
 			log.Warn("drop stale maintainer bootstrap request after close",
 				zap.String("changefeed", cfId.Name()),
 				zap.String("from", from.String()),
 				zap.Uint64("requestMaintainerEpoch", maintainerEpoch),
-				zap.Uint64("closedMaintainerEpoch", closedEpoch))
+				zap.Uint64("closedMaintainerEpoch", closedTombstone.maintainerEpoch))
 			return nil
 		}
 		cfConfig := &config.ChangefeedConfig{}
@@ -247,6 +261,7 @@ func (m *DispatcherOrchestrator) handleBootstrapRequest(
 			req.StartTs,
 			from,
 			maintainerEpoch,
+			m.nextDmEpoch.Add(1),
 			req.IsNewChangefeed,
 			func(manager *dispatchermanager.DispatcherManager) bool {
 				initializingManager = manager
@@ -692,7 +707,12 @@ func (m *DispatcherOrchestrator) handleCloseRequest(
 	m.mutex.Lock()
 	manager, ok := m.dispatcherManagers[cfId]
 	if !ok {
-		m.recordClosedMaintainerEpochLocked(cfId, req.MaintainerEpoch, req.Removed)
+		if tombstone, hasTombstone := m.closedMaintainerEpochs[cfId]; hasTombstone &&
+			tombstone.maintainerEpoch == req.MaintainerEpoch && tombstone.dmEpoch != 0 {
+			response.DmEpoch = tombstone.dmEpoch
+			response.MeteringBytes = tombstone.meteringBytes
+		}
+		m.recordClosedMaintainerTombstoneLocked(cfId, req.MaintainerEpoch, req.Removed, 0, 0)
 	}
 	m.mutex.Unlock()
 
@@ -704,11 +724,16 @@ func (m *DispatcherOrchestrator) handleCloseRequest(
 		if manager.IsMaintainerRequestAllowed(from, req.MaintainerEpoch) {
 			// Preserve removal tombstones if bootstrap later retires this manager.
 			m.mutex.Lock()
-			m.recordClosedMaintainerEpochLocked(cfId, req.MaintainerEpoch, req.Removed)
+			m.recordClosedMaintainerTombstoneLocked(cfId, req.MaintainerEpoch, req.Removed, 0, 0)
 			m.mutex.Unlock()
 			if closed := manager.TryClose(req.Removed); closed {
+				dmEpoch := manager.GetDmEpoch()
+				meteringBytes := manager.GetMeteringBytes()
+				response.DmEpoch = dmEpoch
+				response.MeteringBytes = meteringBytes
 				m.mutex.Lock()
 				delete(m.dispatcherManagers, cfId)
+				m.recordClosedMaintainerTombstoneLocked(cfId, req.MaintainerEpoch, req.Removed, dmEpoch, meteringBytes)
 				m.mutex.Unlock()
 				decGauge = true
 				response.Success = true
@@ -801,19 +826,39 @@ func (m *DispatcherOrchestrator) removeInitializingDispatcherManager(
 	}
 }
 
-// recordClosedMaintainerEpochLocked remembers closed maintainer generations so
-// later bootstrap requests from older owners cannot recreate a closed manager.
-func (m *DispatcherOrchestrator) recordClosedMaintainerEpochLocked(cfID common.ChangeFeedID, maintainerEpoch uint64, removed bool) {
+// recordClosedMaintainerTombstoneLocked records the highest closed maintainer
+// epoch and, once a manager finishes closing, its final metering snapshot.
+//
+// Callers fall into two cases:
+//   - Pre-close or retried close requests without a closed manager pass
+//     dmEpoch == 0; they advance maintainerEpoch without overwriting an
+//     existing snapshot for the same epoch.
+//   - Completed closes pass the closed manager's monotonic dmEpoch (>= 1) and
+//     final meteringBytes so retried close responses still report the total.
+func (m *DispatcherOrchestrator) recordClosedMaintainerTombstoneLocked(
+	cfID common.ChangeFeedID,
+	maintainerEpoch uint64,
+	removed bool,
+	dmEpoch uint64,
+	meteringBytes uint64,
+) {
 	if maintainerEpoch == 0 && !removed {
 		// Epoch 0 has no ordering information. Keep permanent tombstones only
 		// for removal so mixed-version resume can still bootstrap in compat mode.
 		return
 	}
-	closedEpoch, ok := m.closedMaintainerEpochs[cfID]
-	if ok && closedEpoch >= maintainerEpoch {
+	entry, ok := m.closedMaintainerEpochs[cfID]
+	if ok && entry.maintainerEpoch > maintainerEpoch {
 		return
 	}
-	m.closedMaintainerEpochs[cfID] = maintainerEpoch
+	if !ok || maintainerEpoch > entry.maintainerEpoch {
+		entry = closedMaintainerTombstone{maintainerEpoch: maintainerEpoch}
+	}
+	if dmEpoch > entry.dmEpoch {
+		entry.dmEpoch = dmEpoch
+		entry.meteringBytes = meteringBytes
+	}
+	m.closedMaintainerEpochs[cfID] = entry
 }
 
 func createBootstrapResponse(
@@ -825,6 +870,8 @@ func createBootstrapResponse(
 		ChangefeedID:    changefeedID,
 		Spans:           make([]*heartbeatpb.BootstrapTableSpan, 0, manager.GetDispatcherMap().Len()),
 		MaintainerEpoch: manager.GetMaintainerEpoch(),
+		DmEpoch:         manager.GetDmEpoch(),
+		MeteringBytes:   manager.GetMeteringBytes(),
 	}
 
 	// table trigger event dispatcher startTs
