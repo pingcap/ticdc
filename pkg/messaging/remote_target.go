@@ -17,6 +17,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pingcap/failpoint"
@@ -70,6 +71,9 @@ type remoteMessageTarget struct {
 	recvCmdCh   chan *TargetMessage
 
 	errCh chan error
+
+	// Consecutive connection failure attempts
+	connectAttempts atomic.Int64
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -211,8 +215,7 @@ func newRemoteMessageTarget(
 
 	err := rt.connect()
 	if err != nil {
-		log.Error("Failed to connect to remote target", zap.Error(err))
-		rt.collectErr(err)
+		rt.handleConnectFailure(err)
 	}
 
 	return rt
@@ -246,6 +249,19 @@ func (s *remoteMessageTarget) collectErr(err error) {
 	}
 }
 
+func (s *remoteMessageTarget) handleConnectFailure(err error) {
+	attempt := s.connectAttempts.Add(1)
+	log.Error("connect to remote target failed",
+		zap.Stringer("localID", s.messageCenterID),
+		zap.String("localAddr", s.localAddr),
+		zap.Stringer("remoteID", s.targetId),
+		zap.String("remoteAddr", s.targetAddr),
+		zap.Int64("attempt", attempt),
+		zap.Duration("nextRetryIn", messageCenterCheckInterval),
+		zap.Error(err))
+	s.collectErr(err)
+}
+
 // Connect to the remote target
 func (s *remoteMessageTarget) connect() error {
 	// Only the node with the smaller ID should initiate the connection
@@ -258,20 +274,8 @@ func (s *remoteMessageTarget) connect() error {
 		return nil
 	}
 
-	log.Info("Initiating connection to remote target",
-		zap.Stringer("localID", s.messageCenterID),
-		zap.String("localAddr", s.localAddr),
-		zap.Stringer("remoteID", s.targetId),
-		zap.String("remoteAddr", s.targetAddr))
-
 	conn, err := conn.Connect(string(s.targetAddr), s.security)
 	if err != nil {
-		log.Info("Cannot create grpc client",
-			zap.Any("localID", s.messageCenterID),
-			zap.Any("localAddr", s.localAddr),
-			zap.Any("remoteID", s.targetId),
-			zap.Error(err))
-
 		return errors.AppError{
 			Type:   errors.ErrorTypeConnectionFailed,
 			Reason: fmt.Sprintf("Cannot create grpc client on address %s, error: %s", s.targetAddr, err.Error()),
@@ -297,13 +301,6 @@ func (s *remoteMessageTarget) connect() error {
 		streamCtx, streamCancel := context.WithCancel(s.ctx)
 		gs, err := client.StreamMessages(streamCtx)
 		if err != nil {
-			log.Info("Cannot establish bidirectional grpc stream",
-				zap.Any("localID", s.messageCenterID),
-				zap.String("localAddr", s.localAddr),
-				zap.Any("remoteID", s.targetId),
-				zap.String("remoteAddr", s.targetAddr),
-				zap.Error(err))
-
 			err = errors.AppError{
 				Type:   errors.ErrorTypeConnectionFailed,
 				Reason: fmt.Sprintf("Cannot open bidirectional grpc stream, error: %s", errors.Trace(err).Error()),
@@ -325,8 +322,10 @@ func (s *remoteMessageTarget) connect() error {
 
 		hsBytes, err := handshake.Marshal()
 		if err != nil {
-			log.Error("Failed to marshal handshake message", zap.Error(err))
-			err = errors.AppError{Type: errors.ErrorTypeMessageSendFailed, Reason: errors.Trace(err).Error()}
+			err = errors.AppError{
+				Type:   errors.ErrorTypeMessageSendFailed,
+				Reason: fmt.Sprintf("Failed to marshal handshake, error: %s", errors.Trace(err).Error()),
+			}
 			outerErr = err
 			return false
 		}
@@ -340,12 +339,6 @@ func (s *remoteMessageTarget) connect() error {
 		}
 
 		if err := gs.Send(msg); err != nil {
-			log.Info("Failed to send handshake",
-				zap.Any("localID", s.messageCenterID),
-				zap.String("localAddr", s.localAddr),
-				zap.Any("remoteID", s.targetId),
-				zap.String("remoteAddr", s.targetAddr),
-				zap.Error(err))
 			err = errors.AppError{
 				Type:   errors.ErrorTypeMessageSendFailed,
 				Reason: fmt.Sprintf("Failed to send handshake, error: %s", errors.Trace(err).Error()),
@@ -359,7 +352,6 @@ func (s *remoteMessageTarget) connect() error {
 	})
 
 	if outerErr != nil {
-		log.Error("Failed to connect to remote target", zap.Error(outerErr))
 		return outerErr
 	}
 
@@ -373,6 +365,7 @@ func (s *remoteMessageTarget) connect() error {
 		return true
 	})
 
+	s.connectAttempts.Store(0)
 	log.Info("Connected to remote target",
 		zap.Stringer("localID", s.messageCenterID),
 		zap.String("localAddr", s.localAddr),
@@ -388,11 +381,6 @@ func (s *remoteMessageTarget) resetConnect() {
 	if !s.isInitiator {
 		return
 	}
-	log.Info("start to reset connection to remote target",
-		zap.Stringer("localID", s.messageCenterID),
-		zap.String("localAddr", s.localAddr),
-		zap.Stringer("remoteID", s.targetId),
-		zap.String("remoteAddr", s.targetAddr))
 
 	// Close the old connection
 	s.closeConn()
@@ -409,15 +397,8 @@ LOOP:
 	// Reconnect
 	err := s.connect()
 	if err != nil {
-		log.Error("Failed to connect to remote target", zap.Error(err))
-		s.collectErr(err)
+		s.handleConnectFailure(err)
 	}
-
-	log.Info("reset connection to remote target done",
-		zap.Any("localID", s.messageCenterID),
-		zap.String("localAddr", s.localAddr),
-		zap.Any("remoteID", s.targetId),
-		zap.String("remoteAddr", s.targetAddr))
 }
 
 // Handle an incoming stream connection from a remote node, it will block until remote cancel the stream.
