@@ -29,8 +29,16 @@ type ddlCache struct {
 
 func ddlEventLess(a, b DDLJobWithCommitTs) bool {
 	// TODO: commitTs or finishedTs
-	return a.CommitTs < b.CommitTs ||
-		(a.CommitTs == b.CommitTs && a.Job.BinlogInfo.SchemaVersion < b.Job.BinlogInfo.SchemaVersion)
+	if a.CommitTs != b.CommitTs {
+		return a.CommitTs < b.CommitTs
+	}
+	if a.Job.BinlogInfo.SchemaVersion != b.Job.BinlogInfo.SchemaVersion {
+		return a.Job.BinlogInfo.SchemaVersion < b.Job.BinlogInfo.SchemaVersion
+	}
+	if (a.Err != nil) != (b.Err != nil) {
+		return a.Err != nil
+	}
+	return false
 }
 
 func newDDLCache() *ddlCache {

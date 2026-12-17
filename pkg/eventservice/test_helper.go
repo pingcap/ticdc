@@ -129,7 +129,7 @@ func (m *mockSchemaStore) GetAllPhysicalTables(_ context.Context, _ common.Keysp
 	return m.Tables, nil
 }
 
-func (m *mockSchemaStore) GetTableDDLEventState(_ common.KeyspaceMeta, _ int64) (schemastore.DDLEventState, error) {
+func (m *mockSchemaStore) GetTableDDLEventState(_ common.KeyspaceMeta, _ int64, _ uint64) (schemastore.DDLEventState, error) {
 	if m.onGetTableDDLEventState != nil {
 		m.onGetTableDDLEventState()
 	}

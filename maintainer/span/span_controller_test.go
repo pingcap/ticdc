@@ -681,3 +681,17 @@ func newControllerWithCheckerForTest(t *testing.T) *Controller {
 		common.DefaultMode,
 	)
 }
+
+func TestPitrRejectAdmissionAfterCheckpoint(t *testing.T) {
+	controller := newControllerForCheckpointTsTrackerTest(t)
+	controller.AdvanceMaintainerCommittedCheckpointTs(101)
+	var reported error
+	controller.SetErrorReporter(func(err error) { reported = err })
+	controller.AddNewTable(commonEvent.Table{SchemaID: 1, TableID: 100, Restored: true}, 100)
+	require.ErrorContains(t, reported, "checkpoint boundary exceeded")
+	require.False(t, controller.IsTableExists(100))
+	reported = nil
+	controller.AddNewTable(commonEvent.Table{SchemaID: 1, TableID: 100, Restored: true}, 101)
+	require.NoError(t, reported)
+	require.True(t, controller.IsTableExists(100))
+}

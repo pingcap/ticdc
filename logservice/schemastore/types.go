@@ -164,6 +164,7 @@ func (info BasicPartitionInfo) RemovePartitionIDs(ids ...int64) {
 
 //msgp:ignore DDLJobWithCommitTs
 type DDLJobWithCommitTs struct {
+	Err error
 	Job *model.Job
 	// the commitTs of the rawKVEntry which contains the DDL job, which euqals to Job.BinlogInfo.FinishedTS
 	CommitTs uint64

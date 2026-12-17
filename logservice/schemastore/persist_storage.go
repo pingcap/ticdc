@@ -330,8 +330,9 @@ func (p *persistentStorage) getAllPhysicalTables(snapTs uint64, tableFilter filt
 func (p *persistentStorage) registerTable(tableID int64, startTs uint64) error {
 	p.mu.Lock()
 	if startTs < p.gcTs {
+		gcTs := p.gcTs
 		p.mu.Unlock()
-		return fmt.Errorf("startTs %d is smaller than gcTs %d", startTs, p.gcTs)
+		return errors.ErrSnapshotLostByGC.GenWithStackByArgs(startTs, gcTs)
 	}
 	p.tableRegisteredCount[tableID] += 1
 	store, ok := p.tableInfoStoreMap[tableID]
