@@ -18,82 +18,23 @@ import (
 	"strconv"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/pingcap/ticdc/pkg/common"
-	"github.com/pingcap/ticdc/pkg/txnutil/gc"
 	"github.com/stretchr/testify/require"
 	pd "github.com/tikv/pd/client"
 	pdgc "github.com/tikv/pd/client/clients/gc"
 )
 
-type errorPdClient struct {
-	pd.Client
-	err error
-}
-
-func (c *errorPdClient) UpdateServiceGCSafePoint(ctx context.Context, serviceID string, ttl int64, safePoint uint64) (uint64, error) {
-	return 0, c.err
-}
-
-func (c *errorPdClient) GetGCStatesClient(keyspaceID uint32) pdgc.GCStatesClient {
-	return &errorGCStatesClient{err: c.err}
-}
-
-func (c *errorPdClient) GetMinServiceSafePointV2(ctx context.Context, keyspaceID uint32) (uint64, error) {
-	return 0, c.err
-}
-
-func (c *errorPdClient) SetServiceSafePointV2(
-	ctx context.Context, keyspaceID uint32, serviceID string, ttl int64, safePoint uint64,
-) (uint64, error) {
-	return 0, c.err
-}
-
-func (c *errorPdClient) DeleteServiceSafePointV2(ctx context.Context, keyspaceID uint32, serviceID string) (uint64, error) {
-	return 0, c.err
-}
-
-type errorGCStatesClient struct {
-	err error
-}
-
-func (c *errorGCStatesClient) SetGCBarrier(ctx context.Context, barrierID string, barrierTS uint64, ttl time.Duration) (*pdgc.GCBarrierInfo, error) {
-	return pdgc.NewGCBarrierInfo(barrierID, barrierTS, ttl, time.Now()), c.err
-}
-
-func (c *errorGCStatesClient) DeleteGCBarrier(ctx context.Context, barrierID string) (*pdgc.GCBarrierInfo, error) {
-	return nil, c.err
-}
-
-func (c *errorGCStatesClient) GetGCState(ctx context.Context, opts ...pdgc.GCStatesAPIOption) (pdgc.GCState, error) {
-	return pdgc.GCState{}, c.err
-}
-
-func (c *errorGCStatesClient) SetGlobalGCBarrier(
-	ctx context.Context, barrierID string, barrierTS uint64, ttl time.Duration,
-) (*pdgc.GlobalGCBarrierInfo, error) {
-	return nil, c.err
-}
-
-func (c *errorGCStatesClient) DeleteGlobalGCBarrier(ctx context.Context, barrierID string) (*pdgc.GlobalGCBarrierInfo, error) {
-	return nil, c.err
-}
-
-func (c *errorGCStatesClient) GetAllKeyspacesGCStates(
-	ctx context.Context, opts ...pdgc.GCStatesAPIOption,
-) (pdgc.ClusterGCStates, error) {
-	return pdgc.ClusterGCStates{}, c.err
-}
-
 type countingPdClient struct {
 	pd.Client
 	callCount atomic.Int32
+	onDelete  func(context.Context, string) error
 }
 
 func (c *countingPdClient) UpdateServiceGCSafePoint(ctx context.Context, serviceID string, ttl int64, safePoint uint64) (uint64, error) {
-	c.callCount.Add(1)
-	return safePoint, nil
+	return safePoint, c.recordDelete(ctx, serviceID)
 }
 
 func (c *countingPdClient) GetGCStatesClient(keyspaceID uint32) pdgc.GCStatesClient {
@@ -111,8 +52,15 @@ func (c *countingPdClient) SetServiceSafePointV2(
 }
 
 func (c *countingPdClient) DeleteServiceSafePointV2(ctx context.Context, keyspaceID uint32, serviceID string) (uint64, error) {
+	return 0, c.recordDelete(ctx, serviceID)
+}
+
+func (c *countingPdClient) recordDelete(ctx context.Context, serviceID string) error {
 	c.callCount.Add(1)
-	return 0, nil
+	if c.onDelete != nil {
+		return c.onDelete(ctx, serviceID)
+	}
+	return nil
 }
 
 type countingGCStatesClient struct {
@@ -124,8 +72,7 @@ func (c *countingGCStatesClient) SetGCBarrier(ctx context.Context, barrierID str
 }
 
 func (c *countingGCStatesClient) DeleteGCBarrier(ctx context.Context, barrierID string) (*pdgc.GCBarrierInfo, error) {
-	c.parent.callCount.Add(1)
-	return nil, nil
+	return nil, c.parent.recordDelete(ctx, barrierID)
 }
 
 func (c *countingGCStatesClient) GetGCState(ctx context.Context, opts ...pdgc.GCStatesAPIOption) (pdgc.GCState, error) {
@@ -150,83 +97,250 @@ func (c *countingGCStatesClient) GetAllKeyspacesGCStates(
 
 func TestCleanerGating(t *testing.T) {
 	client := &countingPdClient{}
-	cleaner := New(client, "test-gc-service")
+	cleaner := New(client)
 
-	cfID := common.NewChangeFeedIDWithName("test", common.DefaultKeyspaceName)
-	cleaner.Add(cfID, 1, gc.EnsureGCServiceCreating)
+	key := protection{keyspaceID: 1, serviceID: "test-creating"}
+	cleaner.Add(common.ChangeFeedID{}, key.keyspaceID, key.serviceID)
 
-	require.True(t, cleaner.tryClearEnsureGCSafepoint(context.Background()))
+	cleaner.tryClearEnsureGCSafepoint(context.Background())
 	require.Equal(t, int32(0), client.callCount.Load())
 
 	cleaner.BeginGCTick()
-	require.True(t, cleaner.tryClearEnsureGCSafepoint(context.Background()))
+	cleaner.tryClearEnsureGCSafepoint(context.Background())
 	require.Equal(t, int32(0), client.callCount.Load())
 
-	cleaner.OnUpdateGCSafepointSucceeded()
-	require.True(t, cleaner.tryClearEnsureGCSafepoint(context.Background()))
+	cleaner.OnGCTickFinished(allowCleanup)
+	cleaner.tryClearEnsureGCSafepoint(context.Background())
 	require.Equal(t, int32(1), client.callCount.Load())
+}
+
+func TestKeyspaceGCTickAllowsCleanupAfterPartialSuccess(t *testing.T) {
+	client := &countingPdClient{}
+	cleaner := New(client)
+	first := protection{keyspaceID: 1, serviceID: "first-resuming"}
+	second := protection{keyspaceID: 2, serviceID: "second-resuming"}
+	cleaner.Add(common.ChangeFeedID{}, first.keyspaceID, first.serviceID)
+	cleaner.Add(common.ChangeFeedID{}, second.keyspaceID, second.serviceID)
+
+	cleaner.BeginGCTick()
+	cleaner.OnGCTickFinished(func(_ common.ChangeFeedID, keyspaceID uint32) bool { return keyspaceID != 2 })
+	cleaner.tryClearEnsureGCSafepoint(context.Background())
+	require.Equal(t, int32(1), client.callCount.Load())
+	require.Equal(t, 1, cleaner.PendingLen())
+	require.Equal(t, second.serviceID, cleaner.waiting[common.ChangeFeedID{}][0].serviceID)
+
+	cleaner.BeginGCTick()
+	cleaner.OnGCTickFinished(allowCleanup)
+	cleaner.tryClearEnsureGCSafepoint(context.Background())
+	require.Equal(t, int32(2), client.callCount.Load())
+	require.Zero(t, cleaner.PendingLen())
 }
 
 func TestTryClearDoesNotUndoTaskAddedInSameTick(t *testing.T) {
 	client := &countingPdClient{}
-	cleaner := New(client, "test-gc-service")
+	cleaner := New(client)
 
-	cfID := common.NewChangeFeedIDWithName("test", common.DefaultKeyspaceName)
+	key := protection{keyspaceID: 1, serviceID: "test-creating"}
 
 	cleaner.BeginGCTick()
-	cleaner.Add(cfID, 1, gc.EnsureGCServiceCreating)
-	cleaner.OnUpdateGCSafepointSucceeded()
+	cleaner.Add(common.ChangeFeedID{}, key.keyspaceID, key.serviceID)
+	cleaner.OnGCTickFinished(allowCleanup)
 
-	require.True(t, cleaner.tryClearEnsureGCSafepoint(context.Background()))
+	cleaner.tryClearEnsureGCSafepoint(context.Background())
 	require.Equal(t, int32(0), client.callCount.Load())
-	require.Len(t, cleaner.pending, 1)
-	require.True(t, cleaner.pending[cfID].creating)
+	require.Equal(t, 1, cleaner.PendingLen())
 
 	cleaner.BeginGCTick()
-	cleaner.OnUpdateGCSafepointSucceeded()
-	require.True(t, cleaner.tryClearEnsureGCSafepoint(context.Background()))
+	cleaner.OnGCTickFinished(allowCleanup)
+	cleaner.tryClearEnsureGCSafepoint(context.Background())
 	require.Equal(t, int32(1), client.callCount.Load())
-	require.Len(t, cleaner.pending, 0)
+	require.Zero(t, cleaner.PendingLen())
 }
 
-func TestTryClearRequeuesRemainingTasksOnError(t *testing.T) {
-	client := &errorPdClient{err: context.Canceled}
-	cleaner := New(client, "test-gc-service")
+func TestCleanerDrainsReadyBatchesAfterOneGCTick(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		const attempts = 2*maxTasksPerBatch + 1
+		deleted := make(chan string, attempts+1)
+		client := &countingPdClient{onDelete: func(_ context.Context, serviceID string) error {
+			deleted <- serviceID
+			return nil
+		}}
+		cleaner := New(client)
+		id := common.NewChangeFeedIDWithName("feed", common.DefaultKeyspaceName)
+		for i := range attempts {
+			cleaner.Add(id, 1, "resume-"+strconv.Itoa(i))
+		}
+		cleaner.BeginGCTick()
+		cleaner.Add(id, 1, "during-refresh")
+		cleaner.OnGCTickFinished(allowCleanup)
+		go func() { _ = cleaner.Run(ctx) }()
+		synctest.Wait()
+		require.Len(t, deleted, maxTasksPerBatch)
+		time.Sleep(2 * cleanupBatchInterval)
+		synctest.Wait()
+		require.Len(t, deleted, attempts)
+		for i := range attempts {
+			require.Equal(t, "resume-"+strconv.Itoa(i), <-deleted)
+		}
+		require.Equal(t, 1, cleaner.PendingLen())
 
-	cfID1 := common.NewChangeFeedIDWithName("test1", common.DefaultKeyspaceName)
-	cfID2 := common.NewChangeFeedIDWithName("test2", common.DefaultKeyspaceName)
-	cleaner.Add(cfID1, 1, gc.EnsureGCServiceCreating)
-	cleaner.Add(cfID2, 1, gc.EnsureGCServiceCreating)
-	cleaner.BeginGCTick()
-	cleaner.OnUpdateGCSafepointSucceeded()
-
-	require.False(t, cleaner.tryClearEnsureGCSafepoint(context.Background()))
-
-	entry1 := cleaner.pending[cfID1]
-	require.NotNil(t, entry1)
-	require.True(t, entry1.creating)
-
-	entry2 := cleaner.pending[cfID2]
-	require.NotNil(t, entry2)
-	require.True(t, entry2.creating)
+		cleaner.BeginGCTick()
+		cleaner.OnGCTickFinished(allowCleanup)
+		time.Sleep(cleanupBatchInterval)
+		synctest.Wait()
+		require.Len(t, deleted, 1)
+		require.Equal(t, "during-refresh", <-deleted)
+		require.Zero(t, cleaner.PendingLen())
+	})
 }
 
-func TestTryClearOnlyProcessesLimitedTasksPerTick(t *testing.T) {
+func TestCleanerDropsExpiredAttemptsWithoutDeletingUncoveredProtection(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client := &countingPdClient{}
+		cleaner := New(client)
+		removed := common.NewChangeFeedIDWithName("removed", common.DefaultKeyspaceName)
+		id := common.NewChangeFeedIDWithName("feed", common.DefaultKeyspaceName)
+		cleaner.Add(removed, 1, "expired-ready")
+		cleaner.OnChangefeedRemoved(removed)
+		cleaner.Add(id, 1, "expired-waiting")
+		time.Sleep(time.Hour - time.Second)
+		cleaner.Add(id, 1, "recent")
+		cleaner.BeginGCTick()
+		require.Equal(t, 3, cleaner.PendingLen())
+		time.Sleep(time.Second)
+		cleaner.BeginGCTick()
+		cleaner.tryClearEnsureGCSafepoint(t.Context())
+		require.Zero(t, client.callCount.Load())
+		require.Equal(t, 1, cleaner.PendingLen())
+		require.Equal(t, "recent", cleaner.waiting[id][0].serviceID)
+	})
+}
+
+func TestRemovedChangefeedReleasesOnlyItsOwnProtections(t *testing.T) {
 	client := &countingPdClient{}
-	cleaner := New(client, "test-gc-service")
+	cleaner := New(client)
+	oldFeed := common.NewChangeFeedIDWithName("feed", common.DefaultKeyspaceName)
+	recreated := common.NewChangeFeedIDWithName(oldFeed.Name(), oldFeed.Keyspace())
+	for i := 0; i <= maxTasksPerBatch; i++ {
+		cleaner.Add(oldFeed, 1, "old-attempt-"+strconv.Itoa(i))
+	}
+	other := protection{keyspaceID: 1, serviceID: "recreated"}
+	cleaner.Add(recreated, other.keyspaceID, other.serviceID)
 
-	for i := 0; i < 5; i++ {
-		cfID := common.NewChangeFeedIDWithName("test"+strconv.Itoa(i), common.DefaultKeyspaceName)
-		cleaner.Add(cfID, 1, gc.EnsureGCServiceCreating)
+	cleaner.OnChangefeedRemoved(oldFeed)
+	select {
+	case <-cleaner.triggerCh:
+	default:
+		t.Fatal("changefeed removal did not wake the cleaner")
+	}
+	cleaner.tryClearEnsureGCSafepoint(context.Background())
+	require.EqualValues(t, maxTasksPerBatch, client.callCount.Load())
+	select {
+	case <-cleaner.triggerCh:
+	default:
+		t.Fatal("the cleaner did not wake for the remaining protection")
+	}
+	cleaner.tryClearEnsureGCSafepoint(context.Background())
+	require.EqualValues(t, maxTasksPerBatch+1, client.callCount.Load())
+	require.Equal(t, 1, cleaner.PendingLen())
+	require.Contains(t, cleaner.waiting, recreated)
+}
+
+func TestFailedRemovedProtectionDoesNotBlockOtherKeyspaces(t *testing.T) {
+	var deleted []string
+	fail := true
+	client := &countingPdClient{onDelete: func(ctx context.Context, serviceID string) error {
+		if serviceID == "failed" && fail {
+			deadline, ok := ctx.Deadline()
+			require.True(t, ok)
+			require.Greater(t, time.Until(deadline), time.Second)
+			fail = false
+			return context.DeadlineExceeded
+		}
+		deleted = append(deleted, serviceID)
+		return nil
+	}}
+	cleaner := New(client)
+	id := common.NewChangeFeedIDWithName("removed", "ks1")
+	cleaner.Add(id, 1, "failed")
+	cleaner.OnChangefeedRemoved(id)
+	active := common.NewChangeFeedIDWithName("active", "ks2")
+	for i := range maxTasksPerBatch {
+		cleaner.Add(active, 2, strconv.Itoa(i))
 	}
 	cleaner.BeginGCTick()
-	cleaner.OnUpdateGCSafepointSucceeded()
+	cleaner.OnGCTickFinished(allowCleanup)
+	cleaner.tryClearEnsureGCSafepoint(t.Context())
+	require.Len(t, deleted, maxTasksPerBatch-1)
+	cleaner.tryClearEnsureGCSafepoint(t.Context())
+	require.Len(t, deleted, maxTasksPerBatch)
+	require.Equal(t, 1, cleaner.PendingLen())
+	require.EqualValues(t, maxTasksPerBatch+1, client.callCount.Load())
+	cleaner.BeginGCTick()
+	cleaner.tryClearEnsureGCSafepoint(t.Context())
+	require.Equal(t, "failed", deleted[maxTasksPerBatch])
+	require.Zero(t, cleaner.PendingLen())
+}
 
-	require.True(t, cleaner.tryClearEnsureGCSafepoint(context.Background()))
-	require.Equal(t, int32(4), client.callCount.Load())
-	require.Len(t, cleaner.pending, 1)
-	for _, entry := range cleaner.pending {
-		require.True(t, entry.creating)
-		require.False(t, entry.resuming)
+func TestInFlightCleanupKeepsNextAttempt(t *testing.T) {
+	for _, operation := range []string{"creating", "resuming"} {
+		t.Run(operation, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			oldFeed := common.NewChangeFeedIDWithName("feed", common.DefaultKeyspaceName)
+			newFeed := oldFeed
+			if operation == "creating" {
+				newFeed = common.NewChangeFeedIDWithName(oldFeed.Name(), oldFeed.Keyspace())
+			}
+			oldID := "ticdc-" + operation + "-default_feed-old"
+			newID := "ticdc-" + operation + "-default_feed-new"
+			barriers := map[string]uint64{oldID: 199}
+			started := make(chan struct{})
+			release := make(chan struct{})
+			client := &countingPdClient{onDelete: func(ctx context.Context, serviceID string) error {
+				if serviceID == oldID {
+					close(started)
+					select {
+					case <-release:
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				}
+				delete(barriers, serviceID)
+				return nil
+			}}
+			cleaner := New(client)
+			cleaner.Add(oldFeed, 1, oldID)
+			cleaner.BeginGCTick()
+			cleaner.OnGCTickFinished(allowCleanup)
+
+			done := make(chan struct{})
+			go func() {
+				cleaner.tryClearEnsureGCSafepoint(ctx)
+				close(done)
+			}()
+			select {
+			case <-started:
+			case <-ctx.Done():
+				t.Fatal("old cleanup did not reach PD")
+			}
+
+			barriers[newID] = 99
+			cleaner.Add(newFeed, 1, newID)
+			close(release)
+			<-done
+			require.Equal(t, map[string]uint64{newID: 99}, barriers)
+			ready := cleaner.takeReady()
+			require.Empty(t, ready)
+
+			cleaner.BeginGCTick()
+			cleaner.OnGCTickFinished(allowCleanup)
+			cleaner.tryClearEnsureGCSafepoint(ctx)
+			require.Empty(t, barriers)
+		})
 	}
 }
+
+func allowCleanup(common.ChangeFeedID, uint32) bool { return true }
