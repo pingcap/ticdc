@@ -100,19 +100,23 @@ func (k *schemaStoreGCKeeper) close(ctx context.Context) error {
 func (k *schemaStoreGCKeeper) run(
 	ctx context.Context,
 	resolvedTsGetter func() uint64,
-) bool {
+	onTombstone func(),
+) {
 	ticker := time.NewTicker(schemaStoreGCRefreshInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return false
-		case <-ticker.C:
-			if !k.refreshSafepoint(ctx, resolvedTsGetter()) {
-				return true
+	go func() {
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if !k.refreshSafepoint(ctx, resolvedTsGetter()) {
+					onTombstone()
+					return
+				}
 			}
 		}
-	}
+	}()
 }
 
 // refreshSafepoint returns whether the keeper should continue running.

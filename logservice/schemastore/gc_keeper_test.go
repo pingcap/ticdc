@@ -17,7 +17,6 @@ import (
 	"context"
 	"math"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/pingcap/errors"
@@ -169,10 +168,7 @@ func TestCloseSchemaStoreGCKeeperUsesFreshContext(t *testing.T) {
 	cancel()
 	require.ErrorIs(t, keeper.close(canceledCtx), context.Canceled)
 
-	store := &schemaStore{ctx: canceledCtx, cancel: cancel, keyspaceSchemaStoreMap: map[uint32]*keyspaceSchemaStore{
-		common.DefaultKeyspace.ID: {gcKeeper: keeper},
-	}}
-	require.NoError(t, store.Close(canceledCtx))
+	require.NoError(t, closeSchemaStoreGCKeeper(common.DefaultKeyspace.ID, keeper))
 	if kerneltype.IsClassic() {
 		require.Equal(t, uint64(math.MaxUint64), state.serviceSafePoint[serviceID])
 		return
@@ -184,38 +180,6 @@ func TestCloseSchemaStoreGCKeeperUsesFreshContext(t *testing.T) {
 	}
 	_, ok := state.gcBarriers[serviceID]
 	require.False(t, ok)
-}
-
-func TestSchemaStoreCloseSharesKeeperDeletionBudget(t *testing.T) {
-	if kerneltype.IsClassic() {
-		t.Skip("only Next-Gen has multiple keyspaces")
-	}
-	original := config.GetGlobalServerConfig()
-	cfg := original.Clone()
-	cfg.EnableLegacySafePoint = true
-	config.StoreGlobalServerConfig(cfg)
-	t.Cleanup(func() { config.StoreGlobalServerConfig(original) })
-	synctest.Test(t, func(t *testing.T) {
-		client, _ := newMockGCServiceClientForSchemaStoreGC(t)
-		client.DeleteServiceSafePointV2Func = func(ctx context.Context, id uint32, service string) (uint64, error) {
-			<-ctx.Done()
-			return 0, ctx.Err()
-		}
-		ctx, cancel := context.WithCancel(t.Context())
-		store := &schemaStore{ctx: ctx, cancel: cancel, keyspaceSchemaStoreMap: make(map[uint32]*keyspaceSchemaStore)}
-		for id := range uint32(3) {
-			child, stop := context.WithCancel(t.Context())
-			store.keyspaceSchemaStoreMap[id] = &keyspaceSchemaStore{
-				ctx: child, cancel: stop, gcKeeper: newSchemaStoreGCKeeper(client, common.KeyspaceMeta{ID: id}),
-			}
-		}
-		start := time.Now()
-		require.NoError(t, store.Close(ctx))
-		require.Equal(t, schemaStoreGCDeleteTimeout, time.Since(start))
-		for _, child := range store.keyspaceSchemaStoreMap {
-			require.ErrorIs(t, child.ctx.Err(), context.Canceled)
-		}
-	})
 }
 
 func TestNextGenKeeperSurvivesDelayedDelete(t *testing.T) {
@@ -238,7 +202,7 @@ func TestNextGenKeeperSurvivesDelayedDelete(t *testing.T) {
 		delayedID = id
 		return 0, context.DeadlineExceeded
 	}
-	closeSchemaStoreGCKeeper(t.Context(), old)
+	require.ErrorIs(t, old.close(t.Context()), context.DeadlineExceeded)
 	require.Equal(t, old.serviceID(), delayedID)
 
 	keeper := newSchemaStoreGCKeeper(client, meta)

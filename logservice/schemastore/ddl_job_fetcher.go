@@ -150,9 +150,6 @@ func (p *ddlJobFetcher) tryAdvanceResolvedTs(subID logpuller.SubscriptionID, new
 
 func (p *ddlJobFetcher) input(kvs []common.RawKVEntry, _ func()) bool {
 	for _, entry := range kvs {
-		if p.ctx.Err() != nil {
-			return false
-		}
 		job, err := p.unmarshalDDL(&entry)
 		if err != nil {
 			log.Fatal("unmarshal ddl failed", zap.Any("entry", entry), zap.Error(err))
@@ -178,15 +175,10 @@ func (p *ddlJobFetcher) unmarshalDDL(rawKV *common.RawKVEntry) (*model.Job, erro
 	}
 	if !event.IsLegacyFormatJob(rawKV) {
 		p.onceInitDDLTableInfo.Do(func() {
-			if err := p.initDDLTableInfo(p.ctx, p.kvStorage); err != nil && p.ctx.Err() == nil {
+			if err := p.initDDLTableInfo(p.ctx, p.kvStorage); err != nil {
 				log.Fatal("init ddl table info failed", zap.Error(err))
 			}
 		})
-		// Retirement can cancel the metadata read inside Once. All callbacks
-		// waiting on that initialization must also skip decoding.
-		if p.ctx.Err() != nil {
-			return nil, nil
-		}
 	}
 
 	return event.ParseDDLJob(rawKV, p.ddlTableInfo)

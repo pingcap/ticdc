@@ -256,17 +256,18 @@ func (h *OpenAPIV2) CreateChangefeed(c *gin.Context) {
 	}
 
 	schemaStore := appcontext.GetService[schemastore.SchemaStore](appcontext.SchemaStore)
-	// Until CreateChangefeed commits the metadata, the idle checker cannot
-	// distinguish this in-flight create from an unused keyspace.
-	releaseKeyspace, err := schemaStore.AcquireKeyspace(ctx, common.KeyspaceMeta{
+	// The ctx's lifecycle is the same as the HTTP request.
+	// The schema store may use the context to fetch database information asynchronously.
+	// Therefore, we cannot use the context of the HTTP request.
+	// We create a new context here.
+	schemaCxt := context.Background()
+	if err = schemaStore.RegisterKeyspace(schemaCxt, common.KeyspaceMeta{
 		ID:   keyspaceMeta.GetId(),
 		Name: keyspaceMeta.Name,
-	})
-	if err != nil {
+	}); err != nil {
 		_ = c.Error(err)
 		return
 	}
-	defer releaseKeyspace()
 
 	var (
 		ineligibleTables []common.TableName

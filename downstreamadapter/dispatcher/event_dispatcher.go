@@ -205,9 +205,6 @@ func (d *EventDispatcher) EmitBootstrap(ctx context.Context, shouldStop func() b
 			continue
 		}
 		tableInfo, err := schemaStore.GetTableInfo(ctx, meta, table, ts)
-		if unregisterErr := schemaStore.UnregisterTable(meta, table); unregisterErr != nil {
-			log.Warn("release bootstrap table registration failed", zap.Int64("tableID", table), zap.Error(unregisterErr))
-		}
 		if err != nil {
 			log.Warn("get table info failed, just ignore",
 				zap.Stringer("changefeed", d.sharedInfo.changefeedID),
