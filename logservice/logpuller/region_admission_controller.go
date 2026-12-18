@@ -20,6 +20,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/pingcap/kvproto/pkg/cdcpb"
 	"github.com/pingcap/log"
 	"github.com/pingcap/ticdc/pkg/pdutil"
 	"github.com/pingcap/ticdc/utils/heap"
@@ -38,10 +39,11 @@ type regionReq struct {
 	controller *regionAdmissionController
 	scanBytes  uint64
 	released   atomic.Bool
+	scanObservation
 }
 
 func (r *regionReq) finish() bool {
-	if !r.release() {
+	if !r.release(true) {
 		return false
 	}
 
@@ -62,19 +64,53 @@ func (r *regionReq) finish() bool {
 }
 
 func (r *regionReq) abort() bool {
-	return r.release()
+	return r.release(false)
 }
 
 func (r *regionReq) isActive() bool {
 	return !r.released.Load()
 }
 
-func (r *regionReq) release() bool {
+func (r *regionReq) release(successful bool) bool {
 	if !r.released.CompareAndSwap(false, true) {
 		return false
 	}
+	r.completeObservation(successful)
 	r.controller.release(r.scanBytes)
 	return true
+}
+
+// startObservation fixes the historical lag before publishing this request.
+func (r *regionReq) startObservation(currentTs uint64) {
+	r.lag = regionScanLag(currentTs, r.regionInfo.resolvedTs())
+}
+
+// observeEntries runs only on the worker's receiver, before event-memory admission.
+// The final count is published atomically for successful completion to consume.
+func (r *regionReq) observeEntries(entries *cdcpb.Event_Entries_) {
+	if r.released.Load() || r.initialized.Load() || r.lag <= 0 {
+		return
+	}
+	for _, row := range entries.Entries.GetEntries() {
+		if row.Type == cdcpb.Event_INITIALIZED {
+			// Publish the final byte count before handing the marker to the handler.
+			r.initialized.Store(true)
+			return
+		}
+		size := uint64(regionRowSize(row))
+		r.bytes += min(size, math.MaxUint64-r.bytes)
+	}
+}
+
+// completeObservation submits one sample only after the handler successfully
+// processes INITIALIZED. Failed attempts discard their local byte counts.
+func (r *regionReq) completeObservation(successful bool) {
+	if !successful || !r.initialized.Load() {
+		return
+	}
+	// Loading initialized above acquires the receiver's final bytes and lag.
+	r.controller.memoryQuota.observeScan(r.regionInfo.subscribedSpan,
+		float64(r.bytes)/r.lag.Seconds())
 }
 
 // regionAdmissionController owns one request worker's pending queue and

@@ -329,6 +329,9 @@ func (s *regionRequestWorker) dispatchRegionChangeEvents(events []*cdcpb.Event) 
 					continue
 				}
 				regionEvent.entries = eventData
+				if request := state.regionReq.Load(); request != nil {
+					request.observeEntries(eventData)
+				}
 			case *cdcpb.Event_Admin_:
 				// ignore
 				continue
@@ -492,6 +495,7 @@ func (s *regionRequestWorker) sendRegionRequest(conn *ConnAndClient, req *region
 
 	// Publish the state before Send so a fast response observes its owner and
 	// admission lease.
+	req.startObservation(req.controller.pdClock.CurrentTS())
 	state := newRegionFeedState(region, uint64(subID), s, req, func(state *regionFeedState) {
 		s.failureHandler.resetRegionRecovery(state.region)
 	})
