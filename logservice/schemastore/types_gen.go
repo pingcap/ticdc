@@ -404,15 +404,9 @@ func (z *PersistedDDLEvent) DecodeMsg(dc *msgp.Reader) (err error) {
 				return
 			}
 		case "restore_snapshot_ddl":
-			z.RestoreSnapshotDDL, err = dc.ReadBool()
+			z.BRMetadataOnly, err = dc.ReadBool()
 			if err != nil {
-				err = msgp.WrapError(err, "RestoreSnapshotDDL")
-				return
-			}
-		case "repair_base":
-			z.RepairBaseValue, err = dc.ReadBytes(z.RepairBaseValue)
-			if err != nil {
-				err = msgp.WrapError(err, "RepairBaseValue")
+				err = msgp.WrapError(err, "BRMetadataOnly")
 				return
 			}
 		default:
@@ -428,9 +422,9 @@ func (z *PersistedDDLEvent) DecodeMsg(dc *msgp.Reader) (err error) {
 
 // EncodeMsg implements msgp.Encodable
 func (z *PersistedDDLEvent) EncodeMsg(en *msgp.Writer) (err error) {
-	// map header, size 37
+	// map header, size 36
 	// write "id"
-	err = en.Append(0xde, 0x0, 0x25, 0xa2, 0x69, 0x64)
+	err = en.Append(0xde, 0x0, 0x24, 0xa2, 0x69, 0x64)
 	if err != nil {
 		return
 	}
@@ -875,19 +869,9 @@ func (z *PersistedDDLEvent) EncodeMsg(en *msgp.Writer) (err error) {
 	if err != nil {
 		return
 	}
-	err = en.WriteBool(z.RestoreSnapshotDDL)
+	err = en.WriteBool(z.BRMetadataOnly)
 	if err != nil {
-		err = msgp.WrapError(err, "RestoreSnapshotDDL")
-		return
-	}
-	// write "repair_base"
-	err = en.Append(0xab, 0x72, 0x65, 0x70, 0x61, 0x69, 0x72, 0x5f, 0x62, 0x61, 0x73, 0x65)
-	if err != nil {
-		return
-	}
-	err = en.WriteBytes(z.RepairBaseValue)
-	if err != nil {
-		err = msgp.WrapError(err, "RepairBaseValue")
+		err = msgp.WrapError(err, "BRMetadataOnly")
 		return
 	}
 	return
@@ -896,9 +880,9 @@ func (z *PersistedDDLEvent) EncodeMsg(en *msgp.Writer) (err error) {
 // MarshalMsg implements msgp.Marshaler
 func (z *PersistedDDLEvent) MarshalMsg(b []byte) (o []byte, err error) {
 	o = msgp.Require(b, z.Msgsize())
-	// map header, size 37
+	// map header, size 36
 	// string "id"
-	o = append(o, 0xde, 0x0, 0x25, 0xa2, 0x69, 0x64)
+	o = append(o, 0xde, 0x0, 0x24, 0xa2, 0x69, 0x64)
 	o = msgp.AppendInt64(o, z.ID)
 	// string "type"
 	o = append(o, 0xa4, 0x74, 0x79, 0x70, 0x65)
@@ -1051,10 +1035,7 @@ func (z *PersistedDDLEvent) MarshalMsg(b []byte) (o []byte, err error) {
 	o = msgp.AppendBool(o, z.CatalogAdmission)
 	// string "restore_snapshot_ddl"
 	o = append(o, 0xb4, 0x72, 0x65, 0x73, 0x74, 0x6f, 0x72, 0x65, 0x5f, 0x73, 0x6e, 0x61, 0x70, 0x73, 0x68, 0x6f, 0x74, 0x5f, 0x64, 0x64, 0x6c)
-	o = msgp.AppendBool(o, z.RestoreSnapshotDDL)
-	// string "repair_base"
-	o = append(o, 0xab, 0x72, 0x65, 0x70, 0x61, 0x69, 0x72, 0x5f, 0x62, 0x61, 0x73, 0x65)
-	o = msgp.AppendBytes(o, z.RepairBaseValue)
+	o = msgp.AppendBool(o, z.BRMetadataOnly)
 	return
 }
 
@@ -1456,15 +1437,9 @@ func (z *PersistedDDLEvent) UnmarshalMsg(bts []byte) (o []byte, err error) {
 				return
 			}
 		case "restore_snapshot_ddl":
-			z.RestoreSnapshotDDL, bts, err = msgp.ReadBoolBytes(bts)
+			z.BRMetadataOnly, bts, err = msgp.ReadBoolBytes(bts)
 			if err != nil {
-				err = msgp.WrapError(err, "RestoreSnapshotDDL")
-				return
-			}
-		case "repair_base":
-			z.RepairBaseValue, bts, err = msgp.ReadBytesBytes(bts, z.RepairBaseValue)
-			if err != nil {
-				err = msgp.WrapError(err, "RepairBaseValue")
+				err = msgp.WrapError(err, "BRMetadataOnly")
 				return
 			}
 		default:
@@ -1509,7 +1484,7 @@ func (z *PersistedDDLEvent) Msgsize() (s int) {
 	for za0012 := range z.CatalogBefore {
 		s += z.CatalogBefore[za0012].Msgsize()
 	}
-	s += 24 + msgp.ArrayHeaderSize + (len(z.CatalogDroppedSchemas) * (msgp.Int64Size)) + 18 + msgp.BoolSize + 21 + msgp.BoolSize + 12 + msgp.BytesPrefixSize + len(z.RepairBaseValue)
+	s += 24 + msgp.ArrayHeaderSize + (len(z.CatalogDroppedSchemas) * (msgp.Int64Size)) + 18 + msgp.BoolSize + 21 + msgp.BoolSize
 	return
 }
 

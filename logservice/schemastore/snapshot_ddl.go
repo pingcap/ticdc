@@ -20,11 +20,14 @@ import (
 	"github.com/pingcap/tidb/pkg/meta/model"
 )
 
-// isRestoreSnapshotDDL recognizes BR snapshot CREATE statements. The sink must
-// already contain the restored baseline; only metadata is replayed here. Index
-// and foreign-key repair statements keep their ordinary replication policy.
-func (s *keyspaceSchemaStore) isRestoreSnapshotDDL(job *model.Job) bool {
+// isBRMetadataOnlyDDL recognizes internal DDL against a prepared downstream
+// baseline. Keep the job for schema history, barriers and eligibility changes.
+// Check the original query before SQL rewriting can strip its leading marker.
+func isBRMetadataOnlyDDL(job *model.Job) bool {
 	switch job.Type {
+	case model.ActionAddIndex, model.ActionDropIndex, model.ActionAddPrimaryKey, model.ActionDropPrimaryKey,
+		model.ActionAddForeignKey, model.ActionDropForeignKey:
+		return strings.HasPrefix(strings.TrimSpace(job.Query), "/*br:repair-index*/")
 	case model.ActionCreateSchema, model.ActionCreateTable, model.ActionCreateTables:
 	default:
 		return false

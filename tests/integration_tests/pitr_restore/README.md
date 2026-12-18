@@ -18,12 +18,12 @@ The normal integration harness starts the upstream and downstream. To avoid a
 third cluster, the downstream also supplies the tiny full/log backup fixture;
 it already contains the exact restored baseline. The full backup contains only
 `parent`; `late` and `original` are created in the log backup. CDC starts
-before upstream PiTR. Native BR checkpoint remains enabled, and repair DDL
-is not filtered.
+before upstream PiTR. Native BR checkpoint remains enabled. Use the paired BR build to mark
+repairs during the native restore.
 `late` uses a nonclustered primary key, an ordinary index and a foreign key,
 so native repair also exercises losing and restoring its only replication key.
-The test also explicitly drops the primary key, drops/adds the ordinary index,
-then adds the primary key back. This makes the keyless repair ordering
+The test also uses explicitly marked SQL to drop the primary key, drop and add the ordinary index,
+then add the primary key back. This makes the keyless repair ordering
 deterministic even when native BR schedules index repair in a different order.
 
 Two faults are required, with evidence checked by the script:
@@ -61,11 +61,6 @@ case does not claim that production startup reuses the Pebble directory. It also
 does not replace BR cancellation/resume, checkpoint-overrun or large-scale
 qualification.
 
-The final phase restarts CDC into an empty data directory while auxiliary
-tables have no replication key. A test hook bypasses local proof (which an old
-GC snapshot could otherwise reconstruct), ensuring the real upstream DDL
-history reader is exercised. It checks an observed successful history read,
-delivery of the repair index, and subsequent DML after key reacquisition. A
-table-specific injected history failure must fail only its selecting feed;
-an independent control feed must continue through that failure, and a
-force-replicate feed must deliver the same keyless DDL without reading history.
+A separate control creates an ordinary index, repairs it with marked SQL,
+then removes it with unmarked SQL. The downstream index ID must remain
+unchanged across the marked repair. Both ordinary DDLs must replicate.

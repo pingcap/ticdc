@@ -211,83 +211,35 @@ During bootstrap, the Maintainer replays table additions to recover the
 earliest start timestamp for each missing span. Later refreshes of the same
 physical ID can update the schema while preserving that start timestamp.
 
-## Replicating BR Repair DDL
+## Handling BR Repair DDL
 
-### Handling snapshot creation and index repairs
+The downstream must already have the indexes and constraints of the restore
+target. BR rebuilds physical indexes on the upstream and temporarily removes
+dependent foreign keys. Replaying those operations downstream can rebuild
+large indexes unnecessarily and temporarily remove constraints.
 
-The downstream cluster already has the restored baseline. Snapshot
-`CREATE DATABASE` and `CREATE TABLE` statements marked with `/*from(br)*/` update only
-TiCDC metadata. For a batch of table creations, every statement must carry
-the marker. TiCDC applies the changefeed's usual rules to DDL that repairs
-indexes, primary keys, and foreign keys. The system database filter also
-covers BR's `__tidb_br_temporary_` prefix.
+BR prefixes the SQL executed by `RepairIngestIndex` with
+`/*br:repair-index*/`, including retries from checkpoint. The
+[SchemaStore classifier](../../logservice/schemastore/snapshot_ddl.go)
+checks the leading marker in the original job query and limits it to
+these single-action jobs:
 
-### Handling a temporary loss of the replication key
+- Add or drop an index, including a unique index.
+- Add or drop a nonclustered primary key.
+- Add or drop a foreign key.
 
-Suppose `late` has a nonclustered primary key and one non-unique secondary
-index. BR drops the primary key, rebuilds the secondary index, and restores
-the primary key. By default, a table needs a primary key or a unique key
-whose columns are all non-nullable. Dropping the primary key temporarily
-makes `late` ineligible for replication.
+Snapshot CREATE jobs retain their separate `/*from(br)*/` marker. SchemaStore
+persists the metadata-only decision for replay. It applies the upstream
+schema and normal scheduling rules, including removal and readmission of
+a table when its last replication key disappears and returns. The resulting
+events carry `NotSync` so the sink skips the SQL. The existing system
+database filter covers the `__tidb_br_temporary_` prefix.
 
-| Operation | Default behavior |
-| --- | --- |
-| Drop the last replication key | Apply the original `ALTER`, record the schemas before and after the change, and remove the table Dispatcher |
-| Drop or add a secondary index, or repair a foreign key | The Table Trigger checks schema history and filters, then forwards repairs the downstream can apply |
-| Restore a replication key | The Table Trigger applies the DDL and schedules a Dispatcher from the timestamp when the table regains eligibility |
-
-The default rules filter out regular DML while the table lacks a replication
-key. Applications should resume writes once BR succeeds and the table regains
-eligibility. With `force-replicate` enabled, the existing Dispatcher continues
-replicating the table.
-
-### Checking which columns exist downstream
-
-Under the default rules, the table Dispatcher has already stopped. The Table
-Trigger handles repairs during this interval. The
-[selection logic](../../logservice/schemastore/keyless_ddl.go) considers
-statements containing only index or foreign key operations. It uses each
-changefeed's filters to infer the downstream schema.
-
-Suppose the unique index `uk` is the last replication key on `late`. The
-upstream executes `DROP INDEX uk, ADD COLUMN b INT` followed by
-`ADD INDEX idx_b(b)`. The Table Trigger evaluates the first `ALTER` against
-the changefeed's filters using the schema that preceded it. A changefeed that
-forwarded the first `ALTER` checks the resulting schema, finds `b`, and can
-forward the index creation. A changefeed that filtered out the first `ALTER`
-checks the earlier schema, finds no `b`, and skips the index creation.
-
-TiCDC looks up each referenced column by name and compares its ID, type,
-and generated column expression. If the upstream drops `b` and creates another
-column named `b` while the table lacks a replication key, the new column ID
-distinguishes the two.
-
-### Finding the schema at the time of key loss
-
-SchemaStore records changes to replication keys by table ID and timestamp.
-If a new capture lacks local history, a changefeed queries upstream DDL
-history only when it selects the table and needs to evaluate a repair.
-
-The [history lookup](../../logservice/schemastore/keyless_history.go) scans
-backward from a snapshot just before the repair DDL committed. It reads 16
-jobs per batch, scans at most 16,384 jobs, and retains up to 16 MiB of encoded
-data for relevant jobs. A create, restore, or truncate operation marks the
-start of the current table's lifetime and ends the search.
-
-### Verifying that a multi-clause DDL statement completed
-
-Under the default rules, multi-clause `ALTER` statements that change a
-replication key or repair a table while it lacks a key carry the
-`RequireAllDDLChanges` flag. During replay, the MySQL sink may receive an
-otherwise ignorable error, such as a missing index or a duplicate column.
-The [completion check](../../pkg/sink/mysql/ddl_repair_completion.go) reads
-`SHOW CREATE TABLE` and verifies the final schema required by each clause.
-
-For example, `DROP INDEX uk, ADD COLUMN b INT NOT NULL DEFAULT 7 AFTER id`
-requires that `uk` be absent and that `b` immediately follow `id` with the
-specified type, nullability, and default. The check treats integer defaults
-`7` and `'7'` as equivalent. If only the index drop succeeded, the sink
-reports a non-retryable error.
+Unmarked jobs follow ordinary changefeed rules. BR versions that do not
+emit the repair marker cannot request this behavior. The marker is a
+reserved convention in this prototype. A client that supplies the exact
+same prefix on matching SQL can also trigger it. Production deployments
+must reserve the marker for BR or use trusted job metadata.
 
 ## Failure Handling and Restart
 
@@ -311,11 +263,9 @@ can use the stale schema.
 | A refresh fails permanently for a known table or database | Record the scope and prevent affected tables from reading stale schemas. Other changefeeds continue processing DDL and DML. |
 | The scope is unknown, or a later DDL spans the failed scope and cannot be split | Stop schema processing for the keyspace and report the error without further retries. |
 | GC has removed the history required by a registration request | Return the failure to the requesting Dispatcher. Other changefeeds retain their own progress on the table. |
-| History is insufficient to determine whether to forward a repair | Return an error event to the changefeed that needs the repair. Keep the returned watermark at the last successful event. |
 
 On restart, SchemaStore rebuilds the catalog from an upstream KV snapshot at
-the GC safepoint and replays later events in commit order. Separately stored
-replication key history identifies key changes that predate the snapshot.
+the GC safepoint and replays later events in commit order.
 If the process exits after flushing a refresh record but before updating
 in-memory state, the rebuild determines which tables to schedule again.
 
@@ -326,8 +276,7 @@ the downstream schema, data, and foreign key dependencies to match the upstream
 restore target. Keep enough upstream history to cover scheduling delays.
 
 Scheduling messages carry the restore flag in `heartbeatpb.Table.Restored`.
-Redo logs preserve `RequireAllDDLChanges`. We recommend upgrading all replication
-components before running PiTR. TiDB and BR must both be at version 8.5 or later.
+Use a marker-aware BR and TiCDC together for this workflow.
 
 ## Test Coverage
 
@@ -341,16 +290,14 @@ components before running PiTR. TiDB and BR must both be at version 8.5 or later
   Maintainer serializes both operations.
   [Failure isolation tests](../../logservice/schemastore/catalog_scope_test.go)
   verify that an unrelated database receives DDL after the failure.
-- [Repair history tests](../../logservice/schemastore/keyless_ddl_test.go)
-  cover new captures, filters, and history lookup limits.
-  [MySQL replay tests](../../pkg/sink/mysql/ddl_repair_completion_test.go)
-  check multi-clause `ALTER` completion against the resulting table definition.
+- [Marker tests](../../logservice/schemastore/snapshot_ddl_test.go)
+  check action filtering, disk replay, and scheduling with and without
+  `force-replicate`.
 - The [PiTR integration test](../../tests/integration_tests/pitr_restore/README.md)
   injects two snapshot read failures and pauses TiCDC after the refresh
   record reaches disk. Once BR finishes, the test inserts, updates, and
   deletes rows with independently verifiable results. It then kills and
   restarts TiCDC and checks the restored data, indexes, foreign keys, and
   replication progress on unaffected tables.
-  The [replication key history test](../../tests/integration_tests/pitr_restore/keyless_history.sh)
-  restarts TiCDC with an empty data directory to verify upstream DDL history
-  lookup and failure isolation between changefeeds.
+  It also checks that a marked repair preserves the downstream index ID
+  and ordinary index changes still replicate.

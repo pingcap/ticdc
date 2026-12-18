@@ -20,7 +20,7 @@ fi
 trap 'stop_test "$WORK_DIR"' EXIT
 
 function query() {
-	mysql -h127.0.0.1 -P"$1" -uroot --connect-timeout=5 --batch --skip-column-names -e "$2"
+	mysql -h127.0.0.1 -P"$1" -uroot --connect-timeout=5 --batch --comments --skip-column-names -e "$2"
 }
 
 function wait_for() {
@@ -148,7 +148,7 @@ function main() {
 	cdc_cli_changefeed create --server "$CDC_ADDR" --changefeed-id pitr-gate \
 		--sink-uri="mysql://root@${DOWN_TIDB_HOST}:${DOWN_TIDB_PORT}/" --config "$CUR/conf/changefeed.toml"
 
-	# Native BR checkpoint stays enabled. No repair DDL is filtered.
+	# Native BR checkpoint stays enabled. The paired BR marks its repair DDL.
 	br restore point --pd "$UP_PD_HOST_1:$UP_PD_PORT_1" --filter 'pitr_gate.*' \
 		--full-backup-storage "local://$WORK_DIR/full-backup" -s "local://$WORK_DIR/log-backup" \
 		--restored-ts "$RESTORE_TS" --concurrency 2 \
@@ -159,12 +159,11 @@ function main() {
 	[[ "$R" =~ ^[1-9][0-9]+$ ]]
 	curl --fail --silent --max-time 5 "http://$CDC_ADDR/api/v2/changefeeds/pitr-gate" >"$WORK_DIR/before-crash.json"
 	[ "$(feed_checkpoint "$WORK_DIR/before-crash.json")" -le "$R" ]
-	# Native BR repair order can vary. Make this keyless interval deterministic
-	# so ADD INDEX cannot disappear between dropping and restoring the last key.
-	query "$UP_TIDB_PORT" 'ALTER TABLE pitr_gate.late DROP PRIMARY KEY;
-		ALTER TABLE pitr_gate.late DROP INDEX idx_v;
-		ALTER TABLE pitr_gate.late ADD INDEX idx_v(v);
-		ALTER TABLE pitr_gate.late ADD PRIMARY KEY(id) NONCLUSTERED;'
+	# Exercise a deterministic repair while the table temporarily has no key.
+	query "$UP_TIDB_PORT" '/*br:repair-index*/ ALTER TABLE pitr_gate.late DROP PRIMARY KEY;
+		/*br:repair-index*/ ALTER TABLE pitr_gate.late DROP INDEX idx_v;
+		/*br:repair-index*/ ALTER TABLE pitr_gate.late ADD INDEX idx_v(v);
+		/*br:repair-index*/ ALTER TABLE pitr_gate.late ADD PRIMARY KEY(id) NONCLUSTERED;'
 
 	# Distinct retained witnesses detect missing INSERT, UPDATE and DELETE.
 	# Also change the row schema while admission is delayed, exercising history.
@@ -204,8 +203,24 @@ function main() {
 			WHERE CONSTRAINT_SCHEMA='pitr_gate' ORDER BY CONSTRAINT_NAME" >"$WORK_DIR/constraints-$port.log"
 	done
 	diff "$WORK_DIR/constraints-$UP_TIDB_PORT.log" "$WORK_DIR/constraints-$DOWN_TIDB_PORT.log"
-	source "$CUR/keyless_history.sh"
-	test_keyless_history
+	# Marked repairs preserve the downstream index. Ordinary DDL still runs.
+	local index_sql index_id
+	index_sql="SELECT INDEX_ID FROM information_schema.tidb_indexes
+		WHERE TABLE_SCHEMA='pitr_normal' AND TABLE_NAME='t' AND KEY_NAME='idx_control'"
+	query "$UP_TIDB_PORT" 'ALTER TABLE pitr_normal.t ADD INDEX idx_control(v)'
+	FINISH_TS=$(query "$UP_TIDB_PORT" 'BEGIN; SELECT @@tidb_current_ts; COMMIT')
+	wait_for 60 feed_caught_up
+	index_id=$(query "$DOWN_TIDB_PORT" "$index_sql")
+	[[ "$index_id" =~ ^[1-9][0-9]*$ ]]
+	query "$UP_TIDB_PORT" '/*br:repair-index*/ ALTER TABLE pitr_normal.t DROP INDEX idx_control;
+		/*br:repair-index*/ ALTER TABLE pitr_normal.t ADD INDEX idx_control(v);'
+	FINISH_TS=$(query "$UP_TIDB_PORT" 'BEGIN; SELECT @@tidb_current_ts; COMMIT')
+	wait_for 60 feed_caught_up
+	[ "$(query "$DOWN_TIDB_PORT" "$index_sql")" = "$index_id" ]
+	query "$UP_TIDB_PORT" 'ALTER TABLE pitr_normal.t DROP INDEX idx_control'
+	FINISH_TS=$(query "$UP_TIDB_PORT" 'BEGIN; SELECT @@tidb_current_ts; COMMIT')
+	wait_for 60 feed_caught_up
+	[ -z "$(query "$DOWN_TIDB_PORT" "$index_sql")" ]
 	check_logs "$WORK_DIR"
 	echo "PiTR gate passed: R=$R, two faults verified, elapsed=$(($(date +%s) - STARTED))s"
 }

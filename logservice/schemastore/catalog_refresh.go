@@ -150,9 +150,13 @@ func (p *persistentStorage) reloadCatalogWithAdmission(
 	if err := writePersistedDDLEventWithEncryption(p.db, raw, p.encryptionManager, p.keyspaceID); err != nil {
 		return nil, errors.WrapError(errors.ErrMarshalFailed, err)
 	}
-	failpoint.Inject("pauseAfterPersistingCatalog", func() {
-		log.Info("catalog refresh paused after persistence", zap.Uint64("commitTs", ts))
-		select {} // The crash test kills this process before in-memory application.
+	failpoint.Inject("pauseAfterPersistingCatalog", func(v failpoint.Value) {
+		// TestInfra uses return(0) to observe earlier records before crashing
+		// on the database refresh. The integration test uses return(true).
+		if v != 0 {
+			log.Info("catalog refresh paused after persistence", zap.Uint64("commitTs", ts))
+			select {} // The crash test kills this process before in-memory application.
+		}
 	})
 	p.mu.Lock()
 	defer p.mu.Unlock()

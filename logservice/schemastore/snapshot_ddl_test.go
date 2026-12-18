@@ -17,17 +17,21 @@ package schemastore
 import (
 	"testing"
 
+	"github.com/pingcap/ticdc/pkg/common"
+	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
+	"github.com/pingcap/ticdc/pkg/config"
+	"github.com/pingcap/ticdc/pkg/filter"
 	"github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/stretchr/testify/require"
 )
 
 func TestPitrSnapshotCreateIsMetadataOnly(t *testing.T) {
-	local := &keyspaceSchemaStore{}
 	base := &model.Job{
 		Type: model.ActionCreateTables, SchemaName: "pitr_exp", Query: "/*from(br)*/CREATE TABLE a(id int);/*from(br)*/CREATE TABLE b(id int)",
 		BinlogInfo: &model.HistoryInfo{MultipleTableInfos: []*model.TableInfo{newEligibleTableInfoForTest(20, "a"), newEligibleTableInfoForTest(21, "b")}},
 	}
-	require.True(t, local.isRestoreSnapshotDDL(base))
+	require.True(t, isBRMetadataOnlyDDL(base))
 	for _, tc := range []struct {
 		name          string
 		kind          model.ActionType
@@ -44,14 +48,14 @@ func TestPitrSnapshotCreateIsMetadataOnly(t *testing.T) {
 			job.Type = tc.kind
 			job.Query = tc.query
 			job.SchemaName = tc.schema
-			require.False(t, local.isRestoreSnapshotDDL(job))
+			require.False(t, isBRMetadataOnlyDDL(job))
 		})
 	}
 	path := t.TempDir()
 	p := newPersistentStorageForTest(path, nil)
 	job := buildCreateSchemaJobForTest(100, "pitr_exp", 100)
 	job.Query = "/*from(br)*/CREATE DATABASE pitr_exp"
-	require.True(t, local.isRestoreSnapshotDDL(job))
+	require.True(t, isBRMetadataOnlyDDL(job))
 	require.NoError(t, p.handleDDLJobWithRestore(job, true))
 	require.Contains(t, p.databaseMap, int64(100))
 	require.NoError(t, p.close())
@@ -60,12 +64,12 @@ func TestPitrSnapshotCreateIsMetadataOnly(t *testing.T) {
 	snap := p.db.NewSnapshot()
 	defer snap.Close()
 	raw := readPersistedDDLEvent(snap, 100)
-	require.True(t, raw.RestoreSnapshotDDL)
+	require.True(t, raw.BRMetadataOnly)
 	ddl, ok, err := buildDDLEvent(&raw, nil, nil, 0)
 	require.NoError(t, err)
 	require.True(t, ok)
 	require.True(t, ddl.NotSync)
-	raw.RestoreSnapshotDDL = false
+	raw.BRMetadataOnly = false
 	ddl, ok, err = buildDDLEvent(&raw, nil, nil, 0)
 	require.NoError(t, err)
 	require.True(t, ok)
@@ -73,7 +77,7 @@ func TestPitrSnapshotCreateIsMetadataOnly(t *testing.T) {
 	// BR snapshot CREATE has the same policy without task registration,
 	// including plain snapshot restores and another database.
 	base.SchemaName = "other"
-	require.True(t, local.isRestoreSnapshotDDL(base))
+	require.True(t, isBRMetadataOnlyDDL(base))
 }
 
 func TestPitrTableModeDoesNotChangeReplication(t *testing.T) {
@@ -102,4 +106,74 @@ func TestPitrTableModeDoesNotChangeReplication(t *testing.T) {
 	// Mode transitions neither remove/recreate dispatchers nor add SQL to replay.
 	require.Contains(t, p.tableMap, int64(200))
 	require.Equal(t, []uint64{200}, p.tablesDDLHistory[200])
+}
+
+func TestBRRepairMarker(t *testing.T) {
+	const marker = "/*br:repair-index*/ "
+	for _, kind := range []model.ActionType{
+		model.ActionAddIndex, model.ActionDropIndex, model.ActionAddPrimaryKey,
+		model.ActionDropPrimaryKey, model.ActionAddForeignKey, model.ActionDropForeignKey,
+	} {
+		job := &model.Job{Type: kind, Query: "  " + marker + "ALTER TABLE t ..."}
+		require.True(t, isBRMetadataOnlyDDL(job), kind.String())
+		for _, prefix := range []string{"", "/*from(br)*/", "/*br:repair-index-extra*/", "/* user */"} {
+			job.Query = prefix + "ALTER TABLE t ADD INDEX i(x) COMMENT '/*br:repair-index*/'"
+			require.False(t, isBRMetadataOnlyDDL(job), kind.String())
+		}
+	}
+	for _, kind := range []model.ActionType{model.ActionCreateTable, model.ActionDropTable, model.ActionAddColumn, model.ActionMultiSchemaChange} {
+		require.False(t, isBRMetadataOnlyDDL(&model.Job{Type: kind, Query: marker + "ALTER TABLE t ADD COLUMN c INT"}))
+	}
+}
+
+func TestBRRepairKeepsSchedulingOnReplay(t *testing.T) {
+	helper := commonEvent.NewEventTestHelper(t)
+	t.Cleanup(helper.Close)
+	helper.Tk().MustExec("use test")
+	create := helper.DDL2Job("create table t (id bigint primary key nonclustered, v int)")
+	path := t.TempDir()
+	p := newPersistentStorageForTest(path, []mockDBInfo{{
+		dbInfo: &model.DBInfo{ID: create.SchemaID, Name: ast.NewCIStr("test")},
+	}})
+	t.Cleanup(func() { require.NoError(t, p.close()) })
+	require.NoError(t, p.handleDDLJob(create))
+	for _, sql := range []string{
+		"/*br:repair-index*/ ALTER TABLE t DROP PRIMARY KEY",
+		"/*br:repair-index*/ ALTER TABLE t ADD INDEX idx_v(v)",
+		"/*br:repair-index*/ ALTER TABLE t ADD PRIMARY KEY(id) NONCLUSTERED",
+		"ALTER TABLE t DROP INDEX idx_v",
+	} {
+		job := helper.DDL2Job(sql)
+		require.NoError(t, p.handleDDLJobWithRestore(job, isBRMetadataOnlyDDL(job)))
+	}
+	end := p.tablesDDLHistory[create.TableID][len(p.tablesDDLHistory[create.TableID])-1]
+	require.NoError(t, p.close())
+	p = loadPersistentStorageFromPathForTest(path, end+1)
+	for _, force := range []bool{false, true} {
+		f, err := filter.NewFilter(&config.FilterConfig{Rules: []string{"test.*"}}, "", false, force)
+		require.NoError(t, err)
+		events, err := p.fetchTableTriggerDDLEvents(f, nil, create.BinlogInfo.FinishedTS, 0, 10)
+		require.NoError(t, err)
+		if force {
+			require.Empty(t, events)
+		} else {
+			require.Len(t, events, 2)
+			require.True(t, events[0].NotSync)
+			require.Equal(t, []int64{create.TableID}, events[0].NeedDroppedTables.TableIDs)
+			require.True(t, events[1].NotSync)
+			require.Len(t, events[1].NeedAddedTables, 1)
+			require.Equal(t, create.TableID, events[1].NeedAddedTables[0].TableID)
+		}
+		perTable, err := p.fetchTableDDLEvents(common.NewDispatcherID(), create.TableID, f, nil, create.BinlogInfo.FinishedTS, end)
+		require.NoError(t, err)
+		if force {
+			require.Len(t, perTable, 4)
+		} else {
+			require.Len(t, perTable, 2)
+		}
+		for _, event := range perTable[:len(perTable)-1] {
+			require.True(t, event.NotSync)
+		}
+		require.False(t, perTable[len(perTable)-1].NotSync)
+	}
 }

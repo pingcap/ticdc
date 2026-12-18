@@ -255,7 +255,7 @@ func (s *keyspaceSchemaStore) tryUpdateResolvedTs() {
 		} else if err == nil {
 			err = s.recoverMissingDDLMetadata(event.Job)
 			if err == nil {
-				err = s.dataStorage.handleDDLJobWithRestore(event.Job, s.isRestoreSnapshotDDL(event.Job))
+				err = s.dataStorage.handleDDLJobWithRestore(event.Job, isBRMetadataOnlyDDL(event.Job))
 			}
 		}
 		if err != nil {
