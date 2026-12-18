@@ -17,7 +17,7 @@ LARGE_TOPIC_LIMIT=2097152
 ROW_BYTES=1048576
 SCHEMA_REGISTRY_URI=http://127.0.0.1:8088
 GENERATOR_DIR=$CUR/../../utils/gen_kafka_big_messages
-consumer_pid=""
+current_consumer_work_dir=""
 
 function start_schema_registry() {
 	if curl -o /dev/null -s "$SCHEMA_REGISTRY_URI"; then
@@ -53,37 +53,6 @@ function kafka_sink_uri() {
 		sink_uri="${sink_uri}&${extra_params}"
 	fi
 	echo "$sink_uri"
-}
-
-function start_kafka_consumer() {
-	local work_dir=$1
-	local sink_uri=$2
-	local schema_registry_uri=$3
-	local protocol_case=$4
-	local downstream_uri="mysql://root@${DOWN_TIDB_HOST}:${DOWN_TIDB_PORT}/?safe-mode=true&batch-dml-enable=false&enable-ddl-ts=false"
-	local args=(
-		--log-file "$work_dir/cdc_kafka_consumer.log"
-		--log-level debug
-		--upstream-uri "$sink_uri"
-		--downstream-uri "$downstream_uri"
-	)
-	if [ "$schema_registry_uri" != "" ]; then
-		args+=(--schema-registry-uri "$schema_registry_uri")
-	fi
-	if [[ "$protocol_case" == simple_* ]]; then
-		args+=(--upstream-tidb-dsn "root@tcp(${UP_TIDB_HOST}:${UP_TIDB_PORT})/?")
-	fi
-
-	cdc_kafka_consumer "${args[@]}" >>"$work_dir/cdc_kafka_consumer_stdout.log" 2>&1 &
-	consumer_pid=$!
-}
-
-function stop_kafka_consumer() {
-	if [ "$consumer_pid" != "" ]; then
-		kill -9 "$consumer_pid" 2>/dev/null || true
-		wait "$consumer_pid" 2>/dev/null || true
-		consumer_pid=""
-	fi
 }
 
 function wait_changefeed_state() {
@@ -148,7 +117,15 @@ function run_protocol_case() {
 	else
 		cdc_cli_changefeed create --start-ts="$start_ts" --sink-uri="$sink_uri" -c "$changefeed_id"
 	fi
-	start_kafka_consumer "$work_dir" "$sink_uri" "$schema_registry_uri" "$protocol_case"
+	local consumer_args=()
+	if [ "$schema_registry_uri" != "" ]; then
+		consumer_args+=(--schema-registry-uri "$schema_registry_uri")
+	fi
+	if [[ "$protocol_case" == simple_* ]]; then
+		consumer_args+=(--upstream-tidb-dsn "root@tcp(${UP_TIDB_HOST}:${UP_TIDB_PORT})/?")
+	fi
+	run_consumer "$work_dir" "$sink_uri" "" "" ${consumer_args[@]+"${consumer_args[@]}"}
+	current_consumer_work_dir="$work_dir"
 	wait_changefeed_state "$pd_addr" "$changefeed_id" "normal" "null"
 
 	# Lower the topic limit after the producer has started. The encoder and
@@ -174,7 +151,8 @@ function run_protocol_case() {
 	check_sync_diff "$work_dir" "$diff_config"
 
 	cdc_cli_changefeed remove -c "$changefeed_id"
-	stop_kafka_consumer
+	stop_consumer "$work_dir"
+	current_consumer_work_dir=""
 }
 
 function run() {
@@ -208,7 +186,7 @@ function run() {
 	cleanup_process "$CDC_BINARY"
 }
 
-trap 'stop_kafka_consumer; stop_test "$WORK_DIR"' EXIT
+trap 'if [ -n "${current_consumer_work_dir:-}" ]; then stop_consumer "$current_consumer_work_dir"; fi; stop_test "$WORK_DIR"' EXIT
 run "$@"
 check_logs "$WORK_DIR"
 echo "[$(date)] <<<<<< run test case $TEST_NAME success! >>>>>>"
