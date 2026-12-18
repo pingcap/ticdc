@@ -662,7 +662,6 @@ func TestSubscriptionRequestEventAndUnsubscribeFlow(t *testing.T) {
 		true,
 		ScanPriorityHigh,
 	)
-	require.Equal(t, ScanPriorityHigh, concreteClient.spanRegistry.Get(subID).baseScanPriority)
 
 	var subscribeRequest *cdcpb.ChangeDataRequest
 	select {
@@ -671,6 +670,10 @@ func TestSubscriptionRequestEventAndUnsubscribeFlow(t *testing.T) {
 		t.Fatal("timed out waiting for change data request")
 	}
 	require.Equal(t, uint64(subID), subscribeRequest.RequestId)
+	// Subscribe registers the span asynchronously before sending the first request.
+	registeredSpan := concreteClient.spanRegistry.Get(subID)
+	require.NotNil(t, registeredSpan)
+	require.Equal(t, ScanPriorityHigh, registeredSpan.baseScanPriority)
 	require.Equal(t, uint64(11), subscribeRequest.RegionId)
 	require.Equal(t, uint64(1), subscribeRequest.CheckpointTs)
 	require.Equal(t, span.StartKey, subscribeRequest.StartKey)

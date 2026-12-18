@@ -38,7 +38,7 @@ mysql_groups=(
 	# G03
 	'cdc move_table in_flight_ddl_during_scheduling checkpoint_race_ddl_crash'
 	# G04
-	'complex_transaction http_api_tls_with_user_auth'
+	'complex_transaction http_api_tls_with_user_auth puller_span_split'
 	# G05
 	'ddl_for_split_tables_with_merge_and_split syncpoint in_flight_syncpoint_during_scheduling syncpoint_check_ts random_drop_message'
 	# G06
@@ -198,13 +198,11 @@ echo "Group Number (parsed): ${group_num}"
 if [[ $group_num =~ ^[0-9]+$ ]] && [[ -n ${groups[10#${group_num}]} ]]; then
 	# force use decimal index
 	test_names="${groups[10#${group_num}]}"
-	if [[ "$sink_type" == "mysql" ]]; then
-		# Temporarily run the regression case in every MySQL shard.
-		test_names="ddl_for_split_tables_with_random_merge_and_split"
-	fi
 	# Run test cases
 	echo "Run cases: ${test_names}"
 	export TICDC_NEWARCH=true
+	# CI uses the unified consumer. Give each instance its own HTTP port.
+	export CDC_CONSUMER_ADDR=127.0.0.1:0
 	"${CUR}"/run.sh "${sink_type}" "${test_names}"
 else
 	echo "Error: invalid group name: ${group}"
