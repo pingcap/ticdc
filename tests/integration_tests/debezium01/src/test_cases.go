@@ -284,14 +284,19 @@ func normalizeSQL(sql string) string {
 }
 
 func runSingleQuery(query string, waitCDCRows bool) bool {
+	// Evaluate defaults identically on both servers while allowing ON UPDATE
+	// timestamps to advance between statements.
+	clock := fmt.Sprintf("SET TIMESTAMP = %d", 1704067200+nPassed+nFailed)
 	{
 		wg := &sync.WaitGroup{}
 		wg.Add(2)
 		go func() {
+			dbMySQL.MustExec(clock)
 			dbMySQL.MustExec(query)
 			wg.Done()
 		}()
 		go func() {
+			dbTiDB.MustExec(clock)
 			dbTiDB.MustExec(query)
 			wg.Done()
 		}()

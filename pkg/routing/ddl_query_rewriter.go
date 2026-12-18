@@ -21,6 +21,7 @@ import (
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/sqlname"
+	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/format"
@@ -58,6 +59,10 @@ func (r Router) buildParserBackedDDLRoutePlan(ddl *commonEvent.DDLEvent) (ddlRou
 		return ddlRoutePlan{query: ddl.Query}, nil
 	}
 
+	// Refresh carries schema and scheduling metadata but has no SQL to parse.
+	if model.ActionType(ddl.Type) == model.ActionRefreshMeta && ddl.Query == "" {
+		return ddlRoutePlan{hasOutOfBandTableMetadata: true}, nil
+	}
 	queries, err := splitMultiStmtDDLQuery(ddl.Query)
 	if err != nil {
 		return ddlRoutePlan{}, errors.WrapError(errors.ErrTableRoutingFailed, err)

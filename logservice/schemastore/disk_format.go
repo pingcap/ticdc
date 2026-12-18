@@ -591,6 +591,19 @@ func unmarshalPersistedDDLEvent(value []byte) PersistedDDLEvent {
 		}
 	}
 	ddlEvent.MultipleTableInfosValue = nil
+	for _, catalogs := range [][]SchemaCatalog{ddlEvent.Catalog, ddlEvent.CatalogBefore} {
+		for i := range catalogs {
+			catalog := &catalogs[i]
+			for _, value := range catalog.TableValues {
+				var info model.TableInfo
+				if err := json.Unmarshal(value, &info); err != nil {
+					log.Fatal("unmarshal catalog table info failed", zap.Error(err))
+				}
+				catalog.Tables = append(catalog.Tables, &info)
+			}
+			catalog.TableValues = nil
+		}
+	}
 	return ddlEvent
 }
 
@@ -654,6 +667,18 @@ func writePersistedDDLEventWithEncryption(db *pebble.DB, ddlEvent *PersistedDDLE
 			}
 		}
 	}
+	for _, catalogs := range [][]SchemaCatalog{ddlEvent.Catalog, ddlEvent.CatalogBefore} {
+		for i := range catalogs {
+			catalog := &catalogs[i]
+			catalog.TableValues = make([][]byte, len(catalog.Tables))
+			for j, info := range catalog.Tables {
+				catalog.TableValues[j], err = json.Marshal(info)
+				if err != nil {
+					return errors.WrapError(errors.ErrMarshalFailed, err)
+				}
+			}
+		}
+	}
 	ddlValue, err := ddlEvent.MarshalMsg(nil)
 	if err != nil {
 		return err
@@ -672,7 +697,14 @@ func writePersistedDDLEventWithEncryption(db *pebble.DB, ddlEvent *PersistedDDLE
 
 	ddlKey = keyWithMask(ddlKey, keyMask)
 	batch.Set(ddlKey, ddlValue, pebble.NoSync)
-	return batch.Commit(pebble.NoSync)
+	if err := batch.Commit(pebble.NoSync); err != nil {
+		return errors.WrapError(errors.ErrMetaOpFailed, err)
+	}
+	if model.ActionType(ddlEvent.Type) == model.ActionRefreshMeta {
+		// Production disables WAL. Flush the restore boundary before acknowledging it.
+		return errors.WrapError(errors.ErrMetaOpFailed, db.Flush())
+	}
+	return nil
 }
 
 const mTablePrefix = "Table"
@@ -1008,6 +1040,7 @@ func loadPhysicalTableTraitsAtTs(
 	snapVersion uint64,
 	physicalTableID int64,
 	ddlHistory []uint64,
+	catalogs map[uint64]*catalogIndex,
 	tableFilter filter.Filter,
 	encMgr encryption.EncryptionManager,
 	keyspaceID uint32,
@@ -1017,7 +1050,20 @@ func loadPhysicalTableTraitsAtTs(
 		return physicalTableTraits{}, err
 	}
 	for _, version := range ddlHistory {
-		ddlEvent := readPersistedDDLEventWithEncryption(storageSnap, version, encMgr, keyspaceID)
+		var ddlEvent PersistedDDLEvent
+		if idx := catalogs[version]; idx != nil {
+			// Trait reconstruction needs only this physical table, even for
+			// moves and deletions. Scheduling barriers are built separately.
+			if entry, ok := idx.after[physicalTableID]; ok {
+				ddlEvent = idx.single(entry, false)
+			} else if entry, ok := idx.before[physicalTableID]; ok {
+				ddlEvent = idx.single(entry, true)
+			} else {
+				continue
+			}
+		} else {
+			ddlEvent = readPersistedDDLEventWithEncryption(storageSnap, version, encMgr, keyspaceID)
+		}
 		store.applyDDLFromPersistStorage(&ddlEvent)
 	}
 	store.setTableInfoInitialized()
@@ -1075,6 +1121,7 @@ func loadAllPhysicalTablesAtTs(
 		log.Fatal("new iterator failed", zap.Error(err))
 	}
 	defer snapIter.Close()
+	catalogs := make(map[uint64]*catalogIndex)
 	tablesDDLHistory := make(map[int64][]uint64)
 	tableTriggerDDLHistory := make([]uint64, 0)
 	for snapIter.First(); snapIter.Valid(); snapIter.Next() {
@@ -1087,6 +1134,11 @@ func loadAllPhysicalTablesAtTs(
 				zap.Error(err))
 		}
 		ddlEvent := unmarshalPersistedDDLEvent(ddlValue)
+		// Reuse the catalog decoded by this snapshot's iterator, not a second
+		// full decode per table or a cache from a different Pebble revision.
+		if model.ActionType(ddlEvent.Type) == model.ActionRefreshMeta {
+			catalogs[ddlEvent.FinishedTs] = newCatalogIndex(&ddlEvent)
+		}
 		handler, ok := allDDLHandlers[model.ActionType(ddlEvent.Type)]
 		if !ok {
 			log.Panic("unknown ddl type", zap.Any("ddlType", ddlEvent.Type), zap.String("query", ddlEvent.Query))
@@ -1135,7 +1187,7 @@ func loadAllPhysicalTablesAtTs(
 		ddlHistory := tablesDDLHistory[physicalTableID]
 		if !ok || len(ddlHistory) > 0 {
 			traits, err = loadPhysicalTableTraitsAtTs(
-				storageSnap, gcTs, snapVersion, physicalTableID, ddlHistory,
+				storageSnap, gcTs, snapVersion, physicalTableID, ddlHistory, catalogs,
 				tableFilter, encMgr, keyspaceID)
 			if err != nil {
 				return nil, err

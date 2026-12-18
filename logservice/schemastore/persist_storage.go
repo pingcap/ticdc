@@ -81,6 +81,9 @@ type persistentStorage struct {
 	upperBoundChanged bool
 
 	tableMap map[int64]*BasicTableInfo
+	// Fingerprints cover only successfully applied catalog snapshots. Ordinary
+	// DDL invalidates them; they are a disposable optimization, not history.
+	catalogFingerprints map[int64][32]byte
 
 	partitionMap map[int64]BasicPartitionInfo
 
@@ -98,6 +101,8 @@ type persistentStorage struct {
 	//          for example the create table ddl, truncate table ddl(usually the first event)
 	// 2. build table info store for a table
 	tableTriggerDDLHistory []uint64
+
+	catalogIndexes sync.Map // refresh timestamp -> *catalogIndex, evicted with DDL history
 
 	// tableID -> versioned store
 	// it just contains tables which is used by dispatchers
@@ -330,8 +335,9 @@ func (p *persistentStorage) getAllPhysicalTables(snapTs uint64, tableFilter filt
 func (p *persistentStorage) registerTable(tableID int64, startTs uint64) error {
 	p.mu.Lock()
 	if startTs < p.gcTs {
+		gcTs := p.gcTs
 		p.mu.Unlock()
-		return fmt.Errorf("startTs %d is smaller than gcTs %d", startTs, p.gcTs)
+		return errors.ErrSnapshotLostByGC.GenWithStackByArgs(startTs, gcTs)
 	}
 	p.tableRegisteredCount[tableID] += 1
 	store, ok := p.tableInfoStoreMap[tableID]
@@ -378,6 +384,23 @@ func (p *persistentStorage) getTableInfo(tableID int64, ts uint64) (*common.Tabl
 	return store.getTableInfo(ts)
 }
 
+func (p *persistentStorage) readTableDDL(snap *pebble.Snapshot, ts uint64, id int64, f filter.Filter) PersistedDDLEvent {
+	if cached, ok := p.catalogIndexes.Load(ts); ok {
+		return cached.(*catalogIndex).forTable(id, f)
+	}
+	raw := readPersistedDDLEventWithEncryption(snap, ts, p.encryptionManager, p.keyspaceID)
+	if model.ActionType(raw.Type) != model.ActionRefreshMeta {
+		return raw
+	}
+	idx := newCatalogIndex(&raw)
+	p.mu.RLock()
+	if ts > p.gcTs {
+		p.catalogIndexes.LoadOrStore(ts, idx)
+	}
+	p.mu.RUnlock()
+	return idx.forTable(id, f)
+}
+
 // getTableInfoAtTs reads the table schema at ts without
 // reconstructing every retained version for tables without local dispatchers.
 func (p *persistentStorage) getTableInfoAtTs(tableID int64, ts uint64) (*common.TableInfo, error) {
@@ -405,7 +428,7 @@ func (p *persistentStorage) getTableInfoAtTs(tableID int64, ts uint64) (*common.
 	}()
 
 	for _, version := range slices.Backward(history) {
-		event := readPersistedDDLEventWithEncryption(storageSnap, version, p.encryptionManager, p.keyspaceID)
+		event := p.readTableDDL(storageSnap, version, tableID, nil)
 		handler := allDDLHandlers[model.ActionType(event.Type)]
 		tableInfo, deleted := handler.extractTableInfoFunc(&event, tableID)
 		if tableInfo != nil {
@@ -478,7 +501,7 @@ func (p *persistentStorage) fetchTableDDLEvents(dispatcherID common.DispatcherID
 	// TODO: if the first event is a create table ddl, return error?
 	events := make([]commonEvent.DDLEvent, 0, len(allTargetTs))
 	for _, ts := range allTargetTs {
-		rawEvent := readPersistedDDLEventWithEncryption(storageSnap, ts, p.encryptionManager, p.keyspaceID)
+		rawEvent := p.readTableDDL(storageSnap, ts, tableID, tableFilter)
 		ddlEvent, ok, err := buildTableDDLEvent(&rawEvent, tableFilter, txnOrderMatcher, tableID)
 		if err != nil {
 			return nil, errors.Trace(err)
@@ -597,7 +620,7 @@ func (p *persistentStorage) buildVersionedTableInfoStore(store *versionedTableIn
 	}
 
 	for _, version := range allDDLFinishedTs {
-		ddlEvent := readPersistedDDLEventWithEncryption(storageSnap, version, p.encryptionManager, p.keyspaceID)
+		ddlEvent := p.readTableDDL(storageSnap, version, tableID, nil)
 		store.applyDDLFromPersistStorage(&ddlEvent)
 	}
 	store.setTableInfoInitialized()
@@ -688,6 +711,12 @@ func (p *persistentStorage) cleanObsoleteDataInMemory(gcTs uint64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.gcTs = gcTs
+	p.catalogIndexes.Range(func(key, _ any) bool {
+		if key.(uint64) <= gcTs {
+			p.catalogIndexes.Delete(key)
+		}
+		return true
+	})
 
 	// clean tablesDDLHistory
 	tablesToRemove := make(map[int64]interface{})
@@ -788,12 +817,17 @@ func isAddFullTextIndexDDL(job *model.Job) bool {
 }
 
 func (p *persistentStorage) handleDDLJob(job *model.Job) error {
+	return p.handleDDLJobWithRestore(job, false)
+}
+
+func (p *persistentStorage) handleDDLJobWithRestore(job *model.Job, metadataOnly bool) error {
 	p.mu.Lock()
 
 	if shouldSkipDDL(job, p.tableMap) {
 		p.mu.Unlock()
 		return nil
 	}
+	clear(p.catalogFingerprints)
 
 	// ALTER TABLE t2 ADD FULLTEXT INDEX (b) WITH PARSER standard;
 	// TODO: remove this after ADD FULLTEXT INDEX has a dedicated action type in tidb repo
@@ -834,6 +868,8 @@ func (p *persistentStorage) handleDDLJob(job *model.Job) error {
 	}
 
 	p.mu.Unlock()
+
+	ddlEvent.BRMetadataOnly = metadataOnly
 
 	// Bind view dependencies to the catalog at this DDL's commit, before storing
 	// the SQL. Current in-memory metadata omits newly created views, and replay
@@ -949,6 +985,9 @@ func shouldSkipDDL(job *model.Job, tableMap map[int64]*BasicTableInfo) bool {
 	// DDLs ignored
 	case model.ActionLockTable,
 		model.ActionUnlockTable,
+		// BR changes the upstream table's write mode during restore. It does
+		// not change the row schema or the downstream table's write mode.
+		model.ActionAlterTableMode,
 		model.ActionRepairTable,
 		model.ActionSetTiFlashReplica,
 		model.ActionUpdateTiFlashReplicaStatus,
@@ -996,6 +1035,9 @@ func getDDLHandler(rawEvent *PersistedDDLEvent) *persistStorageDDLHandler {
 // and eligibility-changing DDLs. Table trigger callers use common.DDLSpanTableID.
 func buildDDLEvent(rawEvent *PersistedDDLEvent, tableFilter filter.Filter, txnOrderMatcher *ordering.TxnOrderMatcher, tableID int64) (commonEvent.DDLEvent, bool, error) {
 	ddl, ok, err := getDDLHandler(rawEvent).buildDDLEventFunc(rawEvent, tableFilter, tableID)
+	if rawEvent.BRMetadataOnly {
+		ddl.NotSync = true
+	}
 	if err == nil && ok {
 		if validationErr := applyTxnOrderDDLPolicy(rawEvent, tableFilter, txnOrderMatcher, ddl.NeedAddedTables); validationErr != nil {
 			// Deliver permanent validation failures through the dispatcher error path.
@@ -1049,6 +1091,13 @@ func applyTxnOrderDDLPolicy(rawEvent *PersistedDDLEvent, tableFilter filter.Filt
 		}
 		if err := verify(schema, info); err != nil {
 			return err
+		}
+	}
+	for _, catalog := range rawEvent.Catalog {
+		for _, info := range catalog.Tables {
+			if err := verify(catalog.SchemaName, info); err != nil {
+				return err
+			}
 		}
 	}
 	for i := range addedTables {

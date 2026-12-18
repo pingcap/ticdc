@@ -2502,3 +2502,20 @@ func TestUpdateTableInfoByDDLStateChange(t *testing.T) {
 }
 
 func (m *mockDispatcher) ShouldPauseScan() bool { return false }
+
+func TestRegistrationFailureBeforeHandshake(t *testing.T) {
+	mock := newMockDispatcher(common.NewDispatcherID(), 100)
+	var reported []string
+	mock.handleError = func(err error) { reported = append(reported, err.Error()) }
+	stat := newDispatcherStatInternal(mock, nil, node.ID("B"), func(*messaging.TargetMessage) {}, nil)
+	require.True(t, stat.session.connState.beginRegisterToLocal())
+	failure := &commonEvent.DDLEvent{DispatcherID: mock.GetId(), FinishedTs: mock.GetStartTs(), Err: "snapshot lost"}
+	send := func(from string) { stat.handleDataEvents(dispatcher.NewDispatcherEvent(createNodeID(from), failure)) }
+	send("A")
+	require.Empty(t, reported)
+	send("B")
+	require.Equal(t, []string{"snapshot lost"}, reported)
+	stat.session.remove()
+	send("B")
+	require.Len(t, reported, 1)
+}

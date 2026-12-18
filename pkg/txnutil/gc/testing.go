@@ -31,6 +31,7 @@ type MockPDClient struct {
 	ClusterID        uint64
 	GetAllStoresFunc func(ctx context.Context, opts ...pdopt.GetStoreOption) ([]*metapb.Store, error)
 
+	UpdateGCSafePointFunc        func(context.Context, uint64) (uint64, error)
 	UpdateServiceGCSafePointFunc func(ctx context.Context, serviceID string, ttl int64, safePoint uint64) (uint64, error)
 	GetGCStatesClientFunc        func(keyspaceID uint32) pdgc.GCStatesClient
 	GetMinServiceSafePointV2Func func(ctx context.Context, keyspaceID uint32) (uint64, error)
@@ -121,4 +122,12 @@ func (m *MockPDClient) DeleteServiceSafePointV2(ctx context.Context, keyspaceID 
 		return legacyCli.DeleteServiceSafePointV2(ctx, keyspaceID, serviceID)
 	}
 	return 0, errors.New("DeleteServiceSafePointV2Func is not set")
+}
+
+// UpdateGCSafePoint implements the legacy PD GC state read/update API.
+func (m *MockPDClient) UpdateGCSafePoint(ctx context.Context, safePoint uint64) (uint64, error) {
+	if m.UpdateGCSafePointFunc != nil {
+		return m.UpdateGCSafePointFunc(ctx, safePoint)
+	}
+	return m.Client.UpdateGCSafePoint(ctx, safePoint) //nolint:staticcheck // Required for TiDB 8.5 compatibility.
 }

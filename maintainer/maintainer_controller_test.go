@@ -1748,6 +1748,8 @@ func TestFinishBootstrapReplacesTerminalSpanOfAddedTable(t *testing.T) {
 			schemaStore.SetResolvedTs(200)
 			schemaStore.AppendDDLEvent(common.DDLSpanTableID, commonEvent.DDLEvent{
 				FinishedTs: 20, NeedAddedTables: []commonEvent.Table{{TableID: 1, SchemaID: 1, Splitable: true}},
+			}, commonEvent.DDLEvent{
+				FinishedTs: 24, NeedAddedTables: []commonEvent.Table{{TableID: 1, SchemaID: 1, Splitable: true, Restored: true}},
 			})
 			appcontext.SetService(appcontext.SchemaStore, schemaStore)
 			live := env.bootstrapSpan(env.sourceDispatcherID1, env.sourceSpan1, heartbeatpb.ComponentState_Working)
@@ -1870,6 +1872,11 @@ func TestFinishBootstrapReplaysAddedTableHistoryThroughCheckpoint(t *testing.T) 
 		expectedStartTs uint64
 		expectedSchema  int64
 	}{
+		{
+			name: "same ID refresh preserves admission", events: []commonEvent.DDLEvent{
+				add, {FinishedTs: 25, NeedAddedTables: []commonEvent.Table{table}},
+			}, checkpointTs: 30, expectedStartTs: 20, expectedSchema: 1,
+		},
 		{name: "create then drop table", events: []commonEvent.DDLEvent{add, drop}, checkpointTs: 30},
 		{name: "create then drop database", events: []commonEvent.DDLEvent{add, dropDB}, checkpointTs: 30},
 		{name: "drop on a later page", events: paginatedHistory, checkpointTs: 121},
