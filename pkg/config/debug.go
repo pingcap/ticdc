@@ -16,8 +16,8 @@ package config
 import (
 	"time"
 
-	"github.com/pingcap/errors"
 	"github.com/pingcap/log"
+	"github.com/pingcap/ticdc/pkg/errors"
 	"go.uber.org/zap"
 )
 
@@ -68,13 +68,17 @@ func (c *DebugConfig) ValidateAndAdjust() error {
 	if err := c.Scheduler.ValidateAndAdjust(); err != nil {
 		return errors.Trace(err)
 	}
+	if c.Puller == nil {
+		c.Puller = NewDefaultPullerConfig()
+	}
 	c.Puller.ValidateAndAdjust()
-
-	return nil
+	return c.Puller.SpanSplit.Validate()
 }
 
 // PullerConfig represents config for puller
 type PullerConfig struct {
+	SpanSplit PullerSplitConfig `toml:"span-split" json:"span_split"`
+
 	// EnableResolvedTsStuckDetection is used to enable resolved ts stuck detection.
 	EnableResolvedTsStuckDetection bool `toml:"enable-resolved-ts-stuck-detection" json:"enable_resolved_ts_stuck_detection"`
 	// ResolvedTsStuckInterval is the interval of checking resolved ts stuck.
@@ -107,6 +111,7 @@ type PullerConfig struct {
 // NewDefaultPullerConfig return the default puller configuration
 func NewDefaultPullerConfig() *PullerConfig {
 	return &PullerConfig{
+		SpanSplit:                        *NewDefaultPullerSplitConfig(),
 		EnableResolvedTsStuckDetection:   false,
 		ResolvedTsStuckInterval:          TomlDuration(5 * time.Minute),
 		LogRegionDetails:                 false,
@@ -147,6 +152,47 @@ func (c *PullerConfig) ValidateAndAdjust() {
 			zap.Uint64("default", defaultCfg.ScanBaseSize))
 		c.ScanBaseSize = defaultCfg.ScanBaseSize
 	}
+}
+
+// PullerSplitConfig controls how this server pulls a table key range that covers
+// many TiKV Regions. When enabled, one subscription can use several internal
+// spans, each with its own event processing and Region progress tracking.
+// The caller still receives events and resolved timestamps for the original
+// subscription through its existing callbacks. These settings apply to new
+// subscriptions for all changefeeds served by this server.
+type PullerSplitConfig struct {
+	// EnableSpanSplit counts Regions at subscription creation and enables
+	// splitting when the count exceeds RegionThreshold. Enabled by default.
+	EnableSpanSplit bool `toml:"enabled" json:"enabled"`
+	// RegionThreshold is the Region count above which a subscription can split.
+	// Splitting requires more Regions than both RegionThreshold and RegionCountPerSpan.
+	RegionThreshold int `toml:"region-threshold" json:"region_threshold"`
+	// RegionCountPerSpan is the target number of Regions per internal span at
+	// creation; the last span may have fewer. The chosen key boundaries remain
+	// fixed when TiKV later splits or merges Regions.
+	RegionCountPerSpan int `toml:"region-count-per-span" json:"region_count_per_span"`
+}
+
+// NewDefaultPullerSplitConfig returns the server's default split settings.
+func NewDefaultPullerSplitConfig() *PullerSplitConfig {
+	return &PullerSplitConfig{
+		EnableSpanSplit:    true,
+		RegionThreshold:    500000,
+		RegionCountPerSpan: 100000,
+	}
+}
+
+// Validate checks the minimum Region counts for span splitting.
+func (c *PullerSplitConfig) Validate() error {
+	if c.RegionThreshold < 200000 {
+		return errors.ErrInvalidServerOption.GenWithStack(
+			"debug.puller.span-split.region-threshold must be at least 200000")
+	}
+	if c.RegionCountPerSpan < 100000 {
+		return errors.ErrInvalidServerOption.GenWithStack(
+			"debug.puller.span-split.region-count-per-span must be at least 100000")
+	}
+	return nil
 }
 
 type EventStoreConfig struct {

@@ -16,8 +16,46 @@ package dispatcher
 import (
 	"testing"
 
+	"github.com/pingcap/failpoint"
+	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/stretchr/testify/require"
 )
+
+func TestCheckpointTsDoesNotCombineOldProgressAndNewResolved(t *testing.T) {
+	for _, name := range []string{"noPreviousDML", "previousDMLFlushed"} {
+		t.Run(name, func(t *testing.T) {
+			d := &BasicDispatcher{tableProgress: NewTableProgress()}
+			d.resolvedTs.Store(100)
+			if name == "previousDMLFlushed" {
+				previous := &commonEvent.DMLEvent{StartTs: 80, CommitTs: 100}
+				d.tableProgress.Add(previous)
+				previous.PostFlush()
+			}
+			pending := &commonEvent.DMLEvent{StartTs: 90, CommitTs: 101}
+			injected := false
+			const point = "github.com/pingcap/ticdc/downstreamadapter/dispatcher/afterReadTableProgress"
+			require.NoError(t, failpoint.EnableCall(point, func(observed *BasicDispatcher) {
+				if observed != d {
+					return
+				}
+				injected = true
+				// Model an event handler enqueueing DML and then publishing resolved ts
+				// after the checkpoint reader has observed an empty progress list.
+				d.tableProgress.Add(pending)
+				d.resolvedTs.Store(800)
+			}))
+			t.Cleanup(func() { require.NoError(t, failpoint.Disable(point)) })
+			checkpoint := d.GetCheckpointTs()
+			if !injected {
+				t.Skip("requires failpoint instrumentation")
+			}
+			require.Equal(t, uint64(100), checkpoint)
+			require.NoError(t, failpoint.Disable(point))
+			pending.PostFlush()
+			require.Equal(t, uint64(800), d.GetCheckpointTs())
+		})
+	}
+}
 
 func TestBasicDispatcherStartTsConcurrentAccess(t *testing.T) {
 	d := &BasicDispatcher{}

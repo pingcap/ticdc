@@ -1,0 +1,2 @@
+[sink]
+ddl-dispatch-rule = "partition-zero"

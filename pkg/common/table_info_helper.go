@@ -288,18 +288,12 @@ func (s *SharedColumnSchemaStorage) incColumnSchemaCount(columnSchema *columnSch
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 
-	colSchemas, ok := s.m[columnSchema.Digest]
-	if !ok {
-		log.Error("inc column schema count failed, column schema not found", zap.Any("columnSchema", columnSchema))
-	}
+	colSchemas := s.m[columnSchema.Digest]
 	for idx, colSchemaWithCount := range colSchemas {
 		if colSchemaWithCount.equal(columnSchema) {
 			s.m[columnSchema.Digest][idx].count++
 			return
 		}
-	}
-	if !ok {
-		log.Error("inc column schema count failed, column schema not found", zap.Any("columnSchema", columnSchema))
 	}
 }
 
@@ -378,7 +372,6 @@ func (s *SharedColumnSchemaStorage) tryReleaseColumnSchema(columnSchema *columnS
 	defer s.mutex.Unlock()
 	colSchemas, ok := s.m[columnSchema.Digest]
 	if !ok {
-		log.Warn("try release column schema failed, column schema not found", zap.Any("columnSchema", columnSchema))
 		return
 	}
 	for idx, colSchemaWithCount := range colSchemas {

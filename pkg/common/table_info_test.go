@@ -184,6 +184,32 @@ func TestPreSQLsAreInitializedLazily(t *testing.T) {
 
 	require.Contains(t, decoded.GetPreUpdateSQL(), QuoteSchema("source_db", "source_table"))
 	require.True(t, decoded.preSQLs.isInitialized.Load())
+
+	t.Run("preserve percent signs in column names", func(t *testing.T) {
+		pctModel := newPreSQLTestModelTableInfo("t_pct")
+		rateCol := &model.ColumnInfo{
+			ID:        3,
+			Name:      ast.NewCIStr("rate%s"),
+			Offset:    2,
+			State:     model.StatePublic,
+			Version:   model.CurrLatestColumnInfoVersion,
+			FieldType: *types.NewFieldType(mysql.TypeVarchar),
+		}
+		pctCol := &model.ColumnInfo{
+			ID:        4,
+			Name:      ast.NewCIStr("pct%"),
+			Offset:    3,
+			State:     model.StatePublic,
+			Version:   model.CurrLatestColumnInfoVersion,
+			FieldType: *types.NewFieldType(mysql.TypeLong),
+		}
+		pctModel.Columns = append(pctModel.Columns, rateCol, pctCol)
+		pctTI := WrapTableInfo("test", pctModel)
+		require.NotNil(t, pctTI)
+		require.Equal(t, "INSERT INTO `test`.`t_pct` (`id`,`name`,`rate%s`,`pct%`) VALUES (?,?,?,?)", pctTI.GetPreInsertSQL())
+		require.Equal(t, "REPLACE INTO `test`.`t_pct` (`id`,`name`,`rate%s`,`pct%`) VALUES (?,?,?,?)", pctTI.GetPreReplaceSQL())
+		require.Equal(t, "UPDATE `test`.`t_pct` SET `id` = ?,`name` = ?,`rate%s` = ?,`pct%` = ?", pctTI.GetPreUpdateSQL())
+	})
 }
 
 func TestColumnSchemaRebuildsPreSQLsAfterUnmarshal(t *testing.T) {

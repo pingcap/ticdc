@@ -319,11 +319,6 @@ func (s *ComponentStateWithMutex) Get() heartbeatpb.ComponentState {
 	return s.componentStatus
 }
 
-type TableSpanStatusWithSeq struct {
-	*heartbeatpb.TableSpanStatus
-	Seq uint64
-}
-
 /*
 HeartBeatInfo is used to collect the message for HeartBeatRequest for each dispatcher.
 Mainly about the progress of each dispatcher:

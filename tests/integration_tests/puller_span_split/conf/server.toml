@@ -1,0 +1,3 @@
+[debug.puller.span-split]
+region-threshold = 200000
+region-count-per-span = 100000

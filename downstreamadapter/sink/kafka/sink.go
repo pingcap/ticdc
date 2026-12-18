@@ -57,8 +57,8 @@ type sink struct {
 	comp       components
 	statistics *statistics.Statistics
 
-	protocol      config.Protocol
-	partitionRule helper.DDLDispatchRule
+	protocol     config.Protocol
+	broadcastDDL bool
 
 	checkpointChan   chan uint64
 	tableSchemaStore *commonEvent.TableSchemaStore
@@ -160,7 +160,8 @@ func New(
 		stats.Close()
 		return nil, err
 	}
-	return newWithComponents(ctx, changefeedID, stats, protocol, comp)
+	broadcastDDL := config.ResolveDDLDispatchRule(protocol, sinkConfig.DDLDispatchRule) == config.DDLDispatchRulePartitionAll
+	return newWithComponents(ctx, changefeedID, stats, protocol, broadcastDDL, comp)
 }
 
 func newWithComponents(
@@ -168,6 +169,7 @@ func newWithComponents(
 	changefeedID common.ChangeFeedID,
 	stats *statistics.Statistics,
 	protocol config.Protocol,
+	broadcastDDL bool,
 	comp components,
 ) (*sink, error) {
 	var (
@@ -204,10 +206,10 @@ func newWithComponents(
 		ddlProducer:      syncProducer,
 		metricsCollector: comp.factory.MetricsCollector(comp.adminClient),
 
-		partitionRule: helper.GetDDLDispatchRule(protocol),
-		protocol:      protocol,
-		comp:          comp,
-		statistics:    stats,
+		broadcastDDL: broadcastDDL,
+		protocol:     protocol,
+		comp:         comp,
+		statistics:   stats,
 
 		checkpointChan: make(chan uint64, 16),
 		eventChan:      chann.NewUnlimitedChannelDefault[*commonEvent.DMLEvent](),
@@ -492,7 +494,7 @@ func (s *sink) sendDDLEvent(event *commonEvent.DDLEvent) error {
 			return err
 		}
 		err = s.statistics.RecordDDLExecution(e.GetDDLType().String(), func() error {
-			if s.partitionRule == helper.PartitionAll {
+			if s.broadcastDDL {
 				return s.ddlProducer.SendMessages(s.ctx, topic, partitionNum, message)
 			}
 			return s.ddlProducer.SendMessage(s.ctx, topic, 0, message)
