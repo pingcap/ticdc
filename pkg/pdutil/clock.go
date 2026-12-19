@@ -54,6 +54,7 @@ type clock struct {
 	updateInterval time.Duration
 	cancel         context.CancelFunc
 	stopCh         chan struct{}
+	stopped        bool
 	wg             sync.WaitGroup
 }
 
@@ -64,7 +65,17 @@ func NewClock(ctx context.Context, pdClient pd.Client) (*clock, error) {
 		stopCh:         make(chan struct{}, 1),
 		updateInterval: pdTimeUpdateInterval,
 	}
-	physical, logic, err := pdClient.GetTS(ctx)
+	var physical, logic int64
+	err := retry.Do(ctx, func() error {
+		var getErr error
+		physical, logic, getErr = pdClient.GetTS(ctx)
+		return getErr
+	}, retry.WithBackoffBaseDelay(200),
+		retry.WithBackoffMaxDelay(2000),
+		retry.WithMaxTries(10),
+		retry.WithIsRetryableErr(func(err error) bool {
+			return ctx.Err() == nil
+		}))
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
@@ -77,14 +88,18 @@ func NewClock(ctx context.Context, pdClient pd.Client) (*clock, error) {
 
 // Run gets time from pd periodically.
 func (c *clock) Run(ctx context.Context) {
-	ctx, cancel := context.WithCancel(ctx)
 	c.mu.Lock()
-	c.cancel = cancel
+	if c.stopped || c.cancel != nil {
+		c.mu.Unlock()
+		return
+	}
+	ctx, c.cancel = context.WithCancel(ctx)
+	c.wg.Add(1)
 	c.mu.Unlock()
 	ticker := time.NewTicker(c.updateInterval)
-	c.wg.Add(1)
 	go func() {
 		defer c.wg.Done()
+		defer ticker.Stop()
 		for {
 			select {
 			// c.Stop() was called or parent ctx was canceled
@@ -133,11 +148,15 @@ func (c *clock) CurrentTS() uint64 {
 	return oracle.ComposeTS(physical, c.mu.logicTs)
 }
 
-// Stop clock.
+// Close clock.
 func (c *clock) Close() {
 	c.mu.Lock()
-	c.cancel()
+	c.stopped = true
+	cancel := c.cancel
 	c.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 	c.wg.Wait()
 	log.Info("clock is closed")
 }
