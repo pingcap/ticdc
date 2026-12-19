@@ -65,7 +65,7 @@ require (
 	github.com/pierrec/lz4/v4 v4.1.33
 	github.com/pingcap/errors v0.11.5-0.20260508054701-306e305bcf41
 	github.com/pingcap/failpoint v0.0.0-20240528011301-b51a646c7c86
-	github.com/pingcap/kvproto v0.0.0-20261016101550-f8ad079c8e98
+	github.com/pingcap/kvproto v0.0.0-20261029034354-9192d38c8b67
 	github.com/pingcap/log v1.1.1-0.20261007233122-0034994d1a22
 	github.com/pingcap/sysutil v1.0.1-0.20240311050922-ae81ee01f3a5
 	github.com/pingcap/tidb v1.1.0-beta.0.20261027125829-02dffa3bcf3f
@@ -84,7 +84,7 @@ require (
 	github.com/thanhpk/randstr v1.0.6
 	github.com/tikv/client-go/v2 v2.0.8-0.20261026065932-c8df6cb58d57
 	github.com/tikv/pd v1.1.0-beta.0.20260604125942-9f1c47b1e851
-	github.com/tikv/pd/client v0.0.0-20261026064232-6f57b959b168
+	github.com/tikv/pd/client v0.0.0-20261218111316-a7969aa55c01
 	github.com/tinylib/msgp v1.5.0
 	github.com/twmb/franz-go v1.22.2
 	github.com/twmb/franz-go/pkg/kadm v1.19.0
