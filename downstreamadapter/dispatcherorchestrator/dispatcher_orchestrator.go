@@ -89,9 +89,7 @@ func New() *DispatcherOrchestrator {
 }
 
 // Run starts the control message workers and listens for local storage errors.
-func (m *DispatcherOrchestrator) Run(
-	ctx context.Context, storageErrCh <-chan error, hasLocalSubscription func(common.ChangeFeedID) bool,
-) {
+func (m *DispatcherOrchestrator) Run(ctx context.Context, storageErrCh <-chan error) {
 	log.Info("dispatcher orchestrator is running")
 	for _, shard := range m.shards {
 		shard.Run()
@@ -123,8 +121,8 @@ func (m *DispatcherOrchestrator) Run(
 
 			runningErr := newRunningError(node.ID(appcontext.GetID()), err)
 			for id, manager := range managers {
-				// Bootstrap creates empty managers even on captures with no local work.
-				if manager.IsClosingOrClosed() || (!manager.HasDispatchers() && !hasLocalSubscription(id)) {
+				// Remote readers can switch back to their own local subscription.
+				if manager.IsClosingOrClosed() || !manager.HasDispatchers() {
 					continue
 				}
 				// Each maintainer resolves the reporting node to its own address.

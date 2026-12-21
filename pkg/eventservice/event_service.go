@@ -99,7 +99,7 @@ func New(
 	eventStore eventstore.EventStore,
 	schemaStore schemastore.SchemaStore,
 	nodeLiveness *liveness.Liveness,
-) *eventService {
+) common.SubModule {
 	mc := appcontext.GetService[messaging.MessageCenter](appcontext.MessageCenter)
 	serverConfig := config.GetGlobalServerConfig()
 	tzName := serverConfig.TZ
@@ -195,18 +195,6 @@ func (s *eventService) Close(_ context.Context) error {
 	}
 	log.Info("event service is closed")
 	return nil
-}
-
-// HasDispatchers includes remote dispatchers that read from this capture's stores.
-func (s *eventService) HasDispatchers(id common.ChangeFeedID) bool {
-	s.brokersMu.RLock()
-	defer s.brokersMu.RUnlock()
-	for _, broker := range s.brokers {
-		if status, ok := broker.changefeedMap.Load(id); ok && !status.(*changefeedStatus).isEmpty() {
-			return true
-		}
-	}
-	return false
 }
 
 // GetDispatcherCount returns the number of dispatchers registered in all local

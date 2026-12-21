@@ -520,28 +520,26 @@ func TestRecvMaintainerRequestRejectsMissingChangefeedID(t *testing.T) {
 	}
 }
 
-func TestStorageErrorsReachAffectedChangefeeds(t *testing.T) {
+func TestStorageErrorsOnlyReachChangefeedsWithLocalDispatchers(t *testing.T) {
 	setupBootstrapTestServices(t, messaging.NewMockMessageCenter(), true)
-	local, remote, idle := newTestChangefeedID(1), newTestChangefeedID(2), newTestChangefeedID(3)
-	manager, err := dispatchermanager.NewDispatcherManager(
-		0, local, newBootstrapResponseTestChangefeedConfig(local),
-		common.NewDispatcherID().ToPB(), nil, 100, node.ID("maintainer-1"), 1, false, nil,
-	)
-	require.NoError(t, err)
-	cleanupDispatcherManager(t, manager)
+	first, second, idle := newTestChangefeedID(1), newTestChangefeedID(2), newTestChangefeedID(3)
+	managers := map[common.ChangeFeedID]*dispatchermanager.DispatcherManager{idle: {}}
+	require.True(t, managers[idle].TryUpdateMaintainer("maintainer-3", 1))
+	for i, id := range []common.ChangeFeedID{first, second} {
+		manager, err := dispatchermanager.NewDispatcherManager(
+			0, id, newBootstrapResponseTestChangefeedConfig(id),
+			common.NewDispatcherID().ToPB(), nil, 100, node.ID(fmt.Sprintf("maintainer-%d", i+1)), 1, false, nil,
+		)
+		require.NoError(t, err)
+		cleanupDispatcherManager(t, manager)
+		managers[id] = manager
+	}
 
 	synctest.Test(t, func(t *testing.T) {
 		mc := messaging.NewMockMessageCenter()
-		m := &DispatcherOrchestrator{
-			mc: mc,
-			dispatcherManagers: map[common.ChangeFeedID]*dispatchermanager.DispatcherManager{
-				local: manager, remote: {}, idle: {},
-			},
-		}
-		require.True(t, m.dispatcherManagers[remote].TryUpdateMaintainer("maintainer-2", 1))
-		require.True(t, m.dispatcherManagers[idle].TryUpdateMaintainer("maintainer-3", 1))
+		m := &DispatcherOrchestrator{mc: mc, dispatcherManagers: managers}
 		storageErrCh := make(chan error, 1)
-		m.Run(t.Context(), storageErrCh, func(id common.ChangeFeedID) bool { return id == remote })
+		m.Run(t.Context(), storageErrCh)
 		defer m.cancel()
 
 		// Several DBs fail together. Each affected changefeed gets one report per burst.
@@ -550,7 +548,7 @@ func TestStorageErrorsReachAffectedChangefeeds(t *testing.T) {
 				storageErrCh <- errors.WrapError(errors.ErrDiskFull, fmt.Errorf("write %d.sst: no space left on device", i))
 			}
 			synctest.Wait()
-			targets := map[common.ChangeFeedID]node.ID{local: "maintainer-1", remote: "maintainer-2"}
+			targets := map[common.ChangeFeedID]node.ID{first: "maintainer-1", second: "maintainer-2"}
 			require.Len(t, mc.GetMessageChannel(), len(targets))
 			for len(targets) > 0 {
 				msg := requireMessage(t, mc.GetMessageChannel(), "missing disk full heartbeat")
@@ -570,7 +568,7 @@ func TestStorageErrorsReachAffectedChangefeeds(t *testing.T) {
 
 func TestStorageErrorListenerStopsOnFence(t *testing.T) {
 	m := &DispatcherOrchestrator{mc: messaging.NewMockMessageCenter()}
-	m.Run(t.Context(), make(chan error), func(common.ChangeFeedID) bool { return false })
+	m.Run(t.Context(), make(chan error))
 	m.LocalFence()
 	m.Close()
 }

@@ -221,7 +221,7 @@ func (c *server) initialize(ctx context.Context) error {
 
 	// Set DispatcherOrchestrator to Global Context
 	dispatcherOrchestrator := dispatcherorchestrator.New()
-	dispatcherOrchestrator.Run(ctx, storageErrCh, eventService.HasDispatchers)
+	dispatcherOrchestrator.Run(ctx, storageErrCh)
 	appctx.SetService(appctx.DispatcherOrchestrator, dispatcherOrchestrator)
 	c.preServices = append(c.preServices, dispatcherOrchestrator)
 
