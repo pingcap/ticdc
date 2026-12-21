@@ -475,8 +475,8 @@ func (t *TableInfo) IsSequence() bool {
 }
 
 // IsMaterializedView checks if TableInfo is a materialized view.
-func (t *TableInfo) IsMaterializedView() bool {
-	return t != nil && t.MaterializedView
+func (ti *TableInfo) IsMaterializedView() bool {
+	return ti != nil && ti.MaterializedView
 }
 
 // GetRowColInfos returns all column infos for rowcodec

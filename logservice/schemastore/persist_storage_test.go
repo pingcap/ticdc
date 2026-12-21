@@ -29,7 +29,7 @@ import (
 	"github.com/pingcap/log"
 	"github.com/pingcap/ticdc/pkg/common"
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
-	cerror "github.com/pingcap/ticdc/pkg/errors"
+	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/filter"
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
@@ -2850,7 +2850,7 @@ func TestActionCreateMaterializedViewDDL(t *testing.T) {
 		actual := make(map[int64]string, len(tables))
 		for _, table := range tables {
 			require.NotNil(t, table.SchemaTableName)
-			actual[table.TableID] = table.SchemaTableName.TableName
+			actual[table.TableID] = table.TableName
 		}
 		require.Equal(t, expected, actual)
 	}
@@ -3046,12 +3046,12 @@ func TestCreateMaterializedViewRejectsInvalidArgs(t *testing.T) {
 
 			// The base table in BinlogInfo already exists. The invalid job must
 			// fail instead of being reported as a duplicate of that table.
-			require.ErrorIs(t, storage.handleDDLJob(job), cerror.ErrInvalidDDLJob)
+			require.ErrorIs(t, storage.handleDDLJob(job), errors.ErrInvalidDDLJob)
 			require.Equal(t, []uint64{1000, 1005}, storage.tableTriggerDDLHistory)
 			_, err := buildPersistedDDLEventForCreateMaterializedView(buildPersistedDDLEventFuncArgs{
 				job: job, databaseMap: storage.databaseMap,
 			})
-			require.ErrorIs(t, err, cerror.ErrInvalidDDLJob)
+			require.ErrorIs(t, err, errors.ErrInvalidDDLJob)
 		})
 	}
 }
@@ -3163,7 +3163,7 @@ func TestActionCreateMaterializedViewLogDDL(t *testing.T) {
 		actual := make(map[int64]string, len(tables))
 		for _, table := range tables {
 			require.NotNil(t, table.SchemaTableName)
-			actual[table.TableID] = table.SchemaTableName.TableName
+			actual[table.TableID] = table.TableName
 		}
 		require.Equal(t, expected, actual)
 	}
@@ -3373,7 +3373,7 @@ func TestActionMViewRefreshOutOfPlaceCutoverDDL(t *testing.T) {
 		actual := make(map[int64]string, len(tables))
 		for _, table := range tables {
 			require.NotNil(t, table.SchemaTableName)
-			actual[table.TableID] = table.SchemaTableName.TableName
+			actual[table.TableID] = table.TableName
 		}
 		require.Equal(t, expected, actual)
 	}
@@ -3550,10 +3550,11 @@ func TestActionMViewRefreshOutOfPlaceCutoverDDLReplacesOutputMLog(t *testing.T) 
 		model.RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs
 		mviewCutoverMLogIDs
 	}{
-		RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs: model.RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs{
-			OldMViewID: oldMViewID, ShadowTableID: newMViewID, BuildReadTSO: 1039,
-		},
-		mviewCutoverMLogIDs: mviewCutoverMLogIDs{OldMLogID: oldMLogID, NewMLogID: newMLogID},
+		OldMViewID:    oldMViewID,
+		ShadowTableID: newMViewID,
+		BuildReadTSO:  1039,
+		OldMLogID:     oldMLogID,
+		NewMLogID:     newMLogID,
 	})
 	require.NoError(t, err)
 	cutoverJob.RawArgs = rawArgs

@@ -1253,17 +1253,8 @@ func isMLogIDInMViewCutoverEvent(event *PersistedDDLEvent, tableID int64) bool {
 		return true
 	}
 	if isPartitionTable(event.TableInfo) {
-		for _, partitionID := range event.PrevPartitions {
-			if tableID == partitionID {
-				return false
-			}
-		}
-		for _, partitionID := range getAllPartitionIDs(event.TableInfo) {
-			if tableID == partitionID {
-				return false
-			}
-		}
-		return true
+		return !slices.Contains(event.PrevPartitions, tableID) &&
+			!slices.Contains(getAllPartitionIDs(event.TableInfo), tableID)
 	}
 	return tableID != event.TableID && tableID != event.ExtraTableID
 }
@@ -2831,7 +2822,7 @@ func buildDDLEventCommonWithTableID(rawEvent *PersistedDDLEvent, tableID int64, 
 	}, !filtered, nil
 }
 
-func buildDDLEventIgnore(rawEvent *PersistedDDLEvent, tableFilter filter.Filter, tableID int64) (commonEvent.DDLEvent, bool, error) {
+func buildDDLEventIgnore(*PersistedDDLEvent, filter.Filter, int64) (commonEvent.DDLEvent, bool, error) {
 	return commonEvent.DDLEvent{}, false, nil
 }
 
