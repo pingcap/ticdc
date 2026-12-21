@@ -402,3 +402,46 @@ var LargeTableColumns = map[string]interface{}{
 	"vectorT":     []uint8("[1,2,3,4,5]"),
 	"jsonT":       []uint8("{\"key1\": \"value1\"}"),
 }
+
+// EncodeSBTestMessages4Test encodes 16 4-column sbtest1 INSERT rows using enc.
+// When flushPerRow is true, Build is called after each row (yielding 16 messages).
+func EncodeSBTestMessages4Test(tb testing.TB, enc EventEncoder, flushPerRow bool) []*Message {
+	tb.Helper()
+	intFT := types.NewFieldType(mysql.TypeLong)
+	intFT.AddFlag(mysql.PriKeyFlag | mysql.NotNullFlag)
+	varFT := types.NewFieldType(mysql.TypeVarchar)
+	tInfo := commonType.WrapTableInfo("test", &model.TableInfo{
+		ID:         1,
+		Name:       ast.NewCIStr("sbtest1"),
+		PKIsHandle: true,
+		UpdateTS:   100,
+		Columns: []*model.ColumnInfo{
+			{ID: 1, Name: ast.NewCIStr("id"), Offset: 0, FieldType: *intFT, State: model.StatePublic, Version: model.CurrLatestColumnInfoVersion},
+			{ID: 2, Name: ast.NewCIStr("k"), Offset: 1, FieldType: *intFT, State: model.StatePublic, Version: model.CurrLatestColumnInfoVersion},
+			{ID: 3, Name: ast.NewCIStr("c"), Offset: 2, FieldType: *varFT, State: model.StatePublic, Version: model.CurrLatestColumnInfoVersion},
+			{ID: 4, Name: ast.NewCIStr("pad"), Offset: 3, FieldType: *varFT, State: model.StatePublic, Version: model.CurrLatestColumnInfoVersion},
+		},
+	})
+	var msgs []*Message
+	for i := range 16 {
+		chk := chunk.NewChunkWithCapacity(tInfo.GetFieldSlice(), 1)
+		chk.AppendInt64(0, int64(i+1))
+		chk.AppendInt64(1, int64(i*10))
+		chk.AppendString(2, "68487932199-96439406143-93774651418-31628894025-83583369881")
+		chk.AppendString(3, "29073486737-43615416984-26334895781-01146693622-56160255175")
+		require.NoError(tb, enc.AppendRowChangedEvent(tb.Context(), "topic", &commonEvent.RowEvent{
+			TableInfo:      tInfo,
+			CommitTs:       uint64(1000 + i),
+			Event:          commonEvent.RowChange{Row: chk.GetRow(0), RowType: commonType.RowTypeInsert},
+			ColumnSelector: columnselector.NewDefaultColumnSelector(),
+			Callback:       func() {},
+		}))
+		if flushPerRow {
+			msgs = append(msgs, enc.Build()...)
+		}
+	}
+	if !flushPerRow {
+		msgs = enc.Build()
+	}
+	return msgs
+}

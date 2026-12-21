@@ -2735,7 +2735,7 @@ func TestApplyDDLJobs(t *testing.T) {
 					}
 				}
 				for _, testCase := range tt.fetchTableTriggerDDLEvents {
-					events, err := pStorage.fetchTableTriggerDDLEvents(testCase.tableFilter, nil, testCase.startTs, testCase.limit)
+					events, err := pStorage.fetchTableTriggerDDLEvents(testCase.tableFilter, nil, testCase.startTs, 0, testCase.limit)
 					require.Nil(t, err)
 					if !checkDDLEvents(testCase.result, events) {
 						log.Warn("fetchTableTriggerDDLEvents result wrong",
@@ -2918,7 +2918,7 @@ func TestActionCreateMaterializedViewDDL(t *testing.T) {
 			},
 		}, events[0].TableNameChange)
 
-		triggerEvents, err := pStorage.fetchTableTriggerDDLEvents(nil, nil, 999, 10)
+		triggerEvents, err := pStorage.fetchTableTriggerDDLEvents(nil, nil, 999, 0, 10)
 		require.NoError(t, err)
 		require.Len(t, triggerEvents, 2)
 		require.Equal(t, byte(model.ActionCreateSchema), triggerEvents[0].Type)
@@ -2970,7 +2970,7 @@ func TestActionCreateMaterializedViewDDL(t *testing.T) {
 			},
 		}, events[1].TableNameChange)
 
-		triggerEvents, err := pStorage.fetchTableTriggerDDLEvents(nil, nil, 999, 10)
+		triggerEvents, err := pStorage.fetchTableTriggerDDLEvents(nil, nil, 999, 0, 10)
 		require.NoError(t, err)
 		require.Len(t, triggerEvents, 3)
 		require.Equal(t, byte(model.ActionCreateSchema), triggerEvents[0].Type)
@@ -3206,7 +3206,7 @@ func TestActionCreateMaterializedViewLogDDL(t *testing.T) {
 		require.NoError(t, err)
 		require.Empty(t, tableEvents)
 
-		triggerEvents, err := pStorage.fetchTableTriggerDDLEvents(nil, nil, 999, 10)
+		triggerEvents, err := pStorage.fetchTableTriggerDDLEvents(nil, nil, 999, 0, 10)
 		require.NoError(t, err)
 		require.Len(t, triggerEvents, 2)
 		require.Equal(t, byte(model.ActionCreateSchema), triggerEvents[0].Type)
@@ -3403,7 +3403,7 @@ func TestActionMViewRefreshOutOfPlaceCutoverDDL(t *testing.T) {
 		require.Equal(t, shadowTableID, newTableEvents[0].TableInfo.TableName.TableID)
 		require.Equal(t, mviewName, newTableEvents[0].TableInfo.TableName.Table)
 
-		triggerEvents, err := pStorage.fetchTableTriggerDDLEvents(nil, nil, 1010, 10)
+		triggerEvents, err := pStorage.fetchTableTriggerDDLEvents(nil, nil, 1010, 0, 10)
 		require.NoError(t, err)
 		require.Len(t, triggerEvents, 1)
 		require.Equal(t, byte(model.ActionMViewRefreshOutOfPlaceCutover), triggerEvents[0].Type)
@@ -3673,7 +3673,7 @@ func TestActionMViewRefreshOutOfPlaceCutoverDDLWithTableFilter(t *testing.T) {
 		},
 	}, events[1].NeedAddedTables)
 
-	triggerEvents, err := pStorage.fetchTableTriggerDDLEvents(tableFilter, nil, 1000, 10)
+	triggerEvents, err := pStorage.fetchTableTriggerDDLEvents(tableFilter, nil, 1000, 0, 10)
 	require.NoError(t, err)
 	require.Len(t, triggerEvents, 2)
 	require.Equal(t, byte(model.ActionCreateTable), triggerEvents[0].Type)
@@ -3745,7 +3745,7 @@ func TestActionMViewRefreshOutOfPlaceCutoverDDLFilteredByTableFilter(t *testing.
 		require.NoError(t, pStorage.handleDDLJob(job))
 	}
 
-	triggerEvents, err := pStorage.fetchTableTriggerDDLEvents(buildTableFilterByNameForTest(schemaName, "other_mv"), nil, 1000, 10)
+	triggerEvents, err := pStorage.fetchTableTriggerDDLEvents(buildTableFilterByNameForTest(schemaName, "other_mv"), nil, 1000, 0, 10)
 	require.NoError(t, err)
 	require.Empty(t, triggerEvents)
 }
@@ -3818,7 +3818,7 @@ func TestActionMViewRefreshOutOfPlaceCutoverDDLReturnsConsecutiveCutovers(t *tes
 		require.NoError(t, pStorage.handleDDLJob(job))
 	}
 
-	triggerEvents, err := pStorage.fetchTableTriggerDDLEvents(nil, nil, 1000, 10)
+	triggerEvents, err := pStorage.fetchTableTriggerDDLEvents(nil, nil, 1000, 0, 10)
 	require.NoError(t, err)
 	require.Len(t, triggerEvents, 3)
 	require.Equal(t, byte(model.ActionCreateTable), triggerEvents[0].Type)
@@ -3915,7 +3915,7 @@ func TestActionCreateMaterializedViewShadowDDL(t *testing.T) {
 		require.NoError(t, err)
 		require.Empty(t, tableEvents)
 
-		triggerEvents, err := pStorage.fetchTableTriggerDDLEvents(nil, nil, 1000, 10)
+		triggerEvents, err := pStorage.fetchTableTriggerDDLEvents(nil, nil, 1000, 0, 10)
 		require.NoError(t, err)
 		require.Empty(t, triggerEvents)
 	}
@@ -6037,7 +6037,7 @@ func TestBuildSchemaAndViewDDLEvents(t *testing.T) {
 			newEligibleTableInfoForTest(200, "t"), view,
 		}, 1000)
 		require.NoError(t, storage.handleDDLJob(job))
-		events, err := storage.fetchTableTriggerDDLEvents(nil, nil, 999, 10)
+		events, err := storage.fetchTableTriggerDDLEvents(nil, nil, 999, 0, 10)
 		require.NoError(t, err)
 		require.Len(t, events, 1)
 		require.Len(t, events[0].MultipleTableInfos, 2)

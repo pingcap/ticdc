@@ -1,0 +1,14 @@
+# Pull large table key ranges through several internal spans to spread event
+# processing and Region progress tracking across smaller ranges. Their events
+# and resolved timestamps are combined for the original subscription.
+# These settings apply when subscriptions are created for any changefeed on this
+# server. Configure all servers consistently so placement does not change behavior.
+[debug.puller.span-split]
+# Set to false to skip Region counting and keep the original subscription span.
+enabled = true
+# Split a subscription only when its Region count exceeds this value (minimum 200000).
+region-threshold = 500000
+# Target Region count per internal span (minimum 100000). This may exceed region-threshold.
+# The last span may contain fewer Regions.
+# Span boundaries stay fixed even if TiKV later splits or merges Regions.
+region-count-per-span = 100000

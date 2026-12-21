@@ -239,7 +239,7 @@ func TestDDLReplicationKeyTransitions(t *testing.T) {
 				for _, forceReplicate := range []bool{false, true} {
 					f, err := filter.NewFilter(&config.FilterConfig{Rules: []string{"test.*"}}, "", false, forceReplicate)
 					require.NoError(t, err)
-					events, err := storage.fetchTableTriggerDDLEvents(f, nil, create.BinlogInfo.FinishedTS, 10)
+					events, err := storage.fetchTableTriggerDDLEvents(f, nil, create.BinlogInfo.FinishedTS, 0, 10)
 					require.NoError(t, err)
 					if forceReplicate || tc.retainsKey {
 						require.Empty(t, events)
@@ -362,7 +362,7 @@ func TestDDLTableBecomesEligible(t *testing.T) {
 				for _, forceReplicate := range []bool{false, true} {
 					tableFilter, err := filter.NewFilter(&config.FilterConfig{Rules: []string{"test.*"}}, "", false, forceReplicate)
 					require.NoError(t, err)
-					events, err := storage.fetchTableTriggerDDLEvents(tableFilter, nil, createJob.BinlogInfo.FinishedTS, 10)
+					events, err := storage.fetchTableTriggerDDLEvents(tableFilter, nil, createJob.BinlogInfo.FinishedTS, 0, 10)
 					require.NoError(t, err)
 					if !tableFilter.IsEligibleTable(common.WrapTableInfo("test", alterJob.BinlogInfo.TableInfo)) {
 						require.Empty(t, events)

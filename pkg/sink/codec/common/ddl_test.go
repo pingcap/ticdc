@@ -283,4 +283,74 @@ func TestRenameBlockedTables(t *testing.T) {
 	blocked = GetBlockedTables(allocator, renameTables)
 	require.Equal(t, commonEvent.InfluenceTypeNormal, blocked.InfluenceType)
 	require.ElementsMatch(t, []int64{1, 2, 3, 4}, blocked.TableIDs)
+	require.ElementsMatch(t, []commonEvent.SchemaTableName{
+		{SchemaName: "test", TableName: "t1"},
+		{SchemaName: "test", TableName: "t3"},
+		{SchemaName: "test", TableName: "t2"},
+		{SchemaName: "test", TableName: "t4"},
+	}, renameTables.BlockedTableNames)
+}
+
+func TestGetBlockedTableNamesWithoutAccessor(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		action    timodel.ActionType
+		table     string
+		query     string
+		wantNames []commonEvent.SchemaTableName
+	}{
+		{
+			name:   "create_like",
+			action: timodel.ActionCreateTable,
+			table:  "t2",
+			query:  "CREATE TABLE test.t2 LIKE other.t1",
+			wantNames: []commonEvent.SchemaTableName{
+				{SchemaName: "test", TableName: "t2"},
+				{SchemaName: "other", TableName: "t1"},
+			},
+		},
+		{
+			name:   "create_fk",
+			action: timodel.ActionCreateTable,
+			table:  "child",
+			query:  "CREATE TABLE child (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES parent(id))",
+			wantNames: []commonEvent.SchemaTableName{
+				{SchemaName: "test", TableName: "child"},
+				{SchemaName: "test", TableName: "parent"},
+			},
+		},
+		{
+			name:   "drop_tables",
+			action: timodel.ActionDropTable,
+			table:  "t1",
+			query:  "DROP TABLE t1, other.t2",
+			wantNames: []commonEvent.SchemaTableName{
+				{SchemaName: "test", TableName: "t1"},
+				{SchemaName: "other", TableName: "t2"},
+			},
+		},
+		{
+			name:   "exchange_partition",
+			action: timodel.ActionExchangeTablePartition,
+			table:  "p_tbl",
+			query:  "ALTER TABLE test.p_tbl EXCHANGE PARTITION p0 WITH TABLE other.n_tbl",
+			wantNames: []commonEvent.SchemaTableName{
+				{SchemaName: "test", TableName: "p_tbl"},
+				{SchemaName: "other", TableName: "n_tbl"},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ddl := &commonEvent.DDLEvent{
+				Type:       byte(tc.action),
+				SchemaName: "test",
+				TableName:  tc.table,
+				Query:      tc.query,
+			}
+			blocked := GetBlockedTables(nil, ddl)
+			require.Equal(t, commonEvent.InfluenceTypeNormal, blocked.InfluenceType)
+			require.Empty(t, blocked.TableIDs)
+			require.ElementsMatch(t, tc.wantNames, ddl.BlockedTableNames)
+		})
+	}
 }
