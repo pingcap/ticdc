@@ -37,8 +37,10 @@ type tableTask struct {
 // It keeps worker coordination, error propagation, and result aggregation together to
 // reduce the complexity of VerifyTables while retaining the worker-pool optimization.
 type tableVerifier struct {
-	filter                   filter.Filter
-	includeMaterializedViews bool // Check MV eligibility for Kafka or when no sink is specified.
+	filter filter.Filter
+	// If true, check materialized views for a primary key or a non-null unique key.
+	// If false, skip materialized views during validation.
+	includeMaterializedViews bool
 
 	tasks chan tableTask
 	done  chan struct{}
