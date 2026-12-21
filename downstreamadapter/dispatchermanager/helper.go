@@ -52,6 +52,22 @@ func newDispatcherMap[T dispatcher.Dispatcher]() *DispatcherMap[T] {
 	return dispatcherMap
 }
 
+func (d *DispatcherMap[T]) hasActiveDispatcher() bool {
+	if d == nil {
+		return false
+	}
+	// Removed dispatchers can stay in the map until the next heartbeat.
+	active := false
+	d.m.Range(func(_, value any) bool {
+		item := value.(T)
+		state := item.GetComponentStatus()
+		active = !item.GetRemovingStatus() &&
+			state != heartbeatpb.ComponentState_Stopped && state != heartbeatpb.ComponentState_Removed
+		return !active
+	})
+	return active
+}
+
 func (d *DispatcherMap[T]) Len() int {
 	len := 0
 	d.m.Range(func(_, _ interface{}) bool {

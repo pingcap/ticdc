@@ -82,6 +82,7 @@ func NewChangefeed(cfID common.ChangeFeedID,
 	// Must set retrying to true when the changefeed is in warning state.
 	if info.State == config.StateWarning {
 		res.backoff.retrying.Store(true)
+		res.backoff.diskFull = info.Error != nil && info.Error.Code == string(errors.ErrDiskFull.RFCCode())
 	}
 
 	log.Info("changefeed instance created",
@@ -190,18 +191,8 @@ func (c *Changefeed) UpdateStatus(newStatus *heartbeatpb.MaintainerStatus) (bool
 			return changed, state, err
 		}
 
-		// Buffered events can still advance the checkpoint after a Pebble
-		// write fails. Record that progress without treating it as recovery.
-		diskFull := false
-		for _, runningErr := range newStatus.Err {
-			if runningErr.GetCode() == string(errors.ErrDiskFull.RFCCode()) {
-				diskFull = true
-				c.backoff.checkpointTs = newStatus.CheckpointTs
-				break
-			}
-		}
-
-		if !old.BootstrapDone && newStatus.BootstrapDone && !diskFull {
+		// A new maintainer can finish bootstrap while the store is still stalled.
+		if !old.BootstrapDone && newStatus.BootstrapDone && !c.backoff.diskFull && findDiskFullError(newStatus.Err) == nil {
 			// Record accepted progress before returning without CheckStatus.
 			c.backoff.checkpointTs = newStatus.CheckpointTs
 			log.Info("Received changefeed status with bootstrapDone",

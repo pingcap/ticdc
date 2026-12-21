@@ -62,6 +62,20 @@ func addWatermarkTestDispatcher(manager *DispatcherManager, mode int64, span *he
 	return d
 }
 
+func TestHasDispatchersForDiskFullReport(t *testing.T) {
+	for _, mode := range []int64{common.DefaultMode, common.RedoMode} {
+		t.Run(common.StringMode(mode), func(t *testing.T) {
+			manager := newWatermarkTestManager(t, mode)
+			require.False(t, manager.HasDispatchers())
+			span := common.TableIDToComparableSpan(1, 1)
+			d := addWatermarkTestDispatcher(manager, mode, &span, 100)
+			require.True(t, manager.HasDispatchers())
+			d.SetComponentStatus(heartbeatpb.ComponentState_Stopped)
+			require.False(t, manager.HasDispatchers())
+		})
+	}
+}
+
 func TestFullHeartbeatUsesComponentStatusSnapshot(t *testing.T) {
 	for _, mode := range []int64{common.DefaultMode, common.RedoMode} {
 		t.Run(common.StringMode(mode), func(t *testing.T) {

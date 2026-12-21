@@ -55,8 +55,7 @@ func startEventService(
 	appcontext.SetService(appcontext.MessageCenter, mc)
 	appcontext.SetService(appcontext.EventStore, mockStore)
 	appcontext.SetService(appcontext.SchemaStore, mockSchemaStore)
-	es := New(mockStore, mockSchemaStore, nil)
-	esImpl := es.(*eventService)
+	esImpl := New(mockStore, mockSchemaStore, nil)
 	go func() {
 		err := esImpl.Run(ctx)
 		if err != nil {
@@ -213,7 +212,11 @@ func TestEventServiceDispatcherCount(t *testing.T) {
 	defer func() { close(done); wg.Wait() }()
 
 	ordinary := newMockDispatcherInfoForTest(t)
+	ordinary.changefeedID = common.NewChangeFeedIDWithName("remote", common.DefaultKeyspaceName)
+	ordinary.serverID = "remote-capture"
+	require.False(t, es.HasDispatchers(ordinary.changefeedID))
 	es.registerDispatcher(ctx, ordinary)
+	require.True(t, es.HasDispatchers(ordinary.changefeedID))
 	require.Equal(t, 1, es.GetDispatcherCount())
 	// Repeated registration replaces the entry without increasing the count.
 	es.registerDispatcher(ctx, ordinary)
@@ -228,6 +231,8 @@ func TestEventServiceDispatcherCount(t *testing.T) {
 	require.Equal(t, 2, es.GetDispatcherCount())
 
 	es.deregisterDispatcher(ordinary)
+	require.False(t, es.HasDispatchers(ordinary.changefeedID))
+	require.True(t, es.HasDispatchers(ddl.changefeedID))
 	require.Equal(t, 1, es.GetDispatcherCount())
 	es.deregisterDispatcher(ordinary)
 	require.Equal(t, 1, es.GetDispatcherCount())

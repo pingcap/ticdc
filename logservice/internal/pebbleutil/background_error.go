@@ -14,10 +14,9 @@
 package pebbleutil
 
 import (
-	"time"
-
 	"github.com/cockroachdb/pebble/vfs"
 	"github.com/pingcap/log"
+	"github.com/pingcap/ticdc/pkg/common"
 	"github.com/pingcap/ticdc/pkg/errors"
 	"go.uber.org/zap"
 	"golang.org/x/time/rate"
@@ -28,7 +27,7 @@ import (
 func BackgroundErrorHandler(storageErrCh chan<- error, db zap.Field) func(error) {
 	// Keep reporting during a persistent failure so restarted changefeeds
 	// and new maintainers also receive the error.
-	limiter := rate.NewLimiter(rate.Every(5*time.Second), 1)
+	limiter := rate.NewLimiter(rate.Every(common.DiskFullReportInterval), 1)
 	return func(err error) {
 		if !vfs.IsNoSpaceError(err) {
 			log.Warn("pebble background error", db, zap.Error(err))

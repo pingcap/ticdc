@@ -34,6 +34,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/node"
 	"github.com/pingcap/ticdc/pkg/util"
 	"go.uber.org/zap"
+	"golang.org/x/time/rate"
 )
 
 // DispatcherOrchestrator coordinates the creation, deletion, and management of event dispatcher managers
@@ -60,7 +61,8 @@ type DispatcherOrchestrator struct {
 	// fenced indicates this capture has lost local liveness and must stop local
 	// downstream writes without waiting for graceful dispatcher draining.
 	fenced atomic.Bool
-	// msgGuardWaitGroup waits for in-flight RecvMaintainerRequest handlers before shutdown.
+	cancel context.CancelFunc
+	// msgGuardWaitGroup waits for storage notifications and in-flight messages before shutdown.
 	msgGuardWaitGroup util.GuardedWaitGroup
 }
 
@@ -86,12 +88,52 @@ func New() *DispatcherOrchestrator {
 	return m
 }
 
-// Run starts all shard workers for asynchronous message processing.
-func (m *DispatcherOrchestrator) Run() {
+// Run starts the control message workers and listens for local storage errors.
+func (m *DispatcherOrchestrator) Run(
+	ctx context.Context, storageErrCh <-chan error, hasLocalSubscription func(common.ChangeFeedID) bool,
+) {
 	log.Info("dispatcher orchestrator is running")
 	for _, shard := range m.shards {
 		shard.Run()
 	}
+
+	ctx, m.cancel = context.WithCancel(ctx)
+	m.msgGuardWaitGroup.AddIf(nil)
+	go func() {
+		defer m.msgGuardWaitGroup.Done()
+		// Several Pebble instances can report the same filesystem failure at once.
+		limiter := rate.NewLimiter(rate.Every(time.Second), 1)
+		for {
+			var err error
+			select {
+			case <-ctx.Done():
+				return
+			case err = <-storageErrCh:
+				if err == nil {
+					return
+				}
+			}
+			if m.fenced.Load() || !limiter.Allow() {
+				continue
+			}
+			log.Error("local storage error, reporting to affected changefeeds", zap.Error(err))
+			m.mutex.Lock()
+			managers := maps.Clone(m.dispatcherManagers)
+			m.mutex.Unlock()
+
+			runningErr := newRunningError(node.ID(appcontext.GetID()), err)
+			for id, manager := range managers {
+				// Bootstrap creates empty managers even on captures with no local work.
+				if manager.IsClosingOrClosed() || (!manager.HasDispatchers() && !hasLocalSubscription(id)) {
+					continue
+				}
+				// Each maintainer resolves the reporting node to its own address.
+				report := *runningErr
+				req := &heartbeatpb.HeartBeatRequest{ChangefeedID: id.ToPB(), Err: &report}
+				_ = m.sendResponse(manager.GetMaintainerID(), messaging.MaintainerManagerTopic, req)
+			}
+		}
+	}()
 }
 
 // RecvMaintainerRequest is the handler for the maintainer request message.
@@ -671,10 +713,17 @@ func (m *DispatcherOrchestrator) sendPostBootstrapErrorResponse(
 }
 
 func newRunningError(from node.ID, err error) *heartbeatpb.RunningError {
+	code, _ := errors.RFCCode(err)
+	if code == errors.ErrDiskFull.RFCCode() {
+		// Keep the code and message stable across retries with different SST paths.
+		err = errors.ErrDiskFull
+	} else {
+		code = errors.ErrorCode(err)
+	}
 	return &heartbeatpb.RunningError{
 		Time:    time.Now().String(),
 		Node:    from.String(),
-		Code:    string(errors.ErrorCode(err)),
+		Code:    string(code),
 		Message: err.Error(),
 	}
 }
@@ -738,34 +787,6 @@ func (m *DispatcherOrchestrator) handleCloseRequest(
 	return m.sendResponse(from, messaging.MaintainerTopic, response)
 }
 
-// ReportDiskFull notifies the maintainer of each running changefeed on this
-// capture. The shared stores can stall before any dispatcher sees a write error.
-func (m *DispatcherOrchestrator) ReportDiskFull() {
-	m.mutex.Lock()
-	managers := maps.Clone(m.dispatcherManagers)
-	m.mutex.Unlock()
-
-	now := time.Now().String()
-	// Keep the error stable across retries. Each failed flush can reference
-	// a different SST file, which would trigger another changefeed restart.
-	message := errors.ErrDiskFull.Error()
-	for id, manager := range managers {
-		if manager.IsClosingOrClosed() {
-			continue
-		}
-		req := &heartbeatpb.HeartBeatRequest{
-			ChangefeedID: id.ToPB(),
-			Err: &heartbeatpb.RunningError{
-				Time:    now,
-				Node:    appcontext.GetID(),
-				Code:    string(errors.ErrDiskFull.RFCCode()),
-				Message: message,
-			},
-		}
-		_ = m.sendResponse(manager.GetMaintainerID(), messaging.MaintainerManagerTopic, req)
-	}
-}
-
 // LocalFence stops all local dispatcher managers from writing downstream without
 // waiting for dispatcher drain. Full resource cleanup is still handled by Close.
 func (m *DispatcherOrchestrator) LocalFence() {
@@ -777,6 +798,9 @@ func (m *DispatcherOrchestrator) LocalFence() {
 
 	m.mc.DeRegisterHandler(messaging.DispatcherManagerManagerTopic)
 	m.localFenceManagers()
+	if m.cancel != nil {
+		m.cancel()
+	}
 	m.msgGuardWaitGroup.Wait()
 	for _, shard := range m.shards {
 		shard.CloseAsync()
@@ -890,7 +914,9 @@ func (m *DispatcherOrchestrator) Close() {
 	log.Info("dispatcher orchestrator is closing")
 	m.mc.DeRegisterHandler(messaging.DispatcherManagerManagerTopic)
 
-	// Wait until all in-flight RecvMaintainerRequest calls finish before closing shards.
+	if m.cancel != nil {
+		m.cancel()
+	}
 	m.msgGuardWaitGroup.Wait()
 
 	for _, shard := range m.shards {

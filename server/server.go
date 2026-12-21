@@ -192,7 +192,7 @@ func New(conf *config.ServerConfig, pdEndpoints []string) (tiserver.Server, erro
 }
 
 // initialize the server before run it.
-func (c *server) initialize(ctx context.Context, storageErrCh chan<- error) error {
+func (c *server) initialize(ctx context.Context) error {
 	if err := c.prepare(ctx); err != nil {
 		log.Error("server prepare failed", zap.Any("server", c.info), zap.Error(err))
 		return errors.Trace(err)
@@ -209,6 +209,7 @@ func (c *server) initialize(ctx context.Context, storageErrCh chan<- error) erro
 		appctx.GetService[messaging.MessageCenter](appctx.MessageCenter).OnNodeChanges)
 
 	conf := config.GetGlobalServerConfig()
+	storageErrCh := make(chan error, 1)
 	schemaStore := schemastore.New(conf.DataDir, c.pdClient, storageErrCh)
 	subscriptionClient := logpuller.NewSubscriptionClient(
 		c.pdClient,
@@ -217,6 +218,13 @@ func (c *server) initialize(ctx context.Context, storageErrCh chan<- error) erro
 	)
 	eventStore := eventstore.New(conf.DataDir, subscriptionClient, storageErrCh)
 	eventService := eventservice.New(eventStore, schemaStore, &c.liveness)
+
+	// Set DispatcherOrchestrator to Global Context
+	dispatcherOrchestrator := dispatcherorchestrator.New()
+	dispatcherOrchestrator.Run(ctx, storageErrCh, eventService.HasDispatchers)
+	appctx.SetService(appctx.DispatcherOrchestrator, dispatcherOrchestrator)
+	c.preServices = append(c.preServices, dispatcherOrchestrator)
+
 	c.upstreamManager = upstream.NewManager(ctx, upstream.NodeTopologyCfg{
 		Info:        c.info,
 		GCServiceID: c.EtcdClient.GetGCServiceID(),
@@ -294,12 +302,6 @@ func (c *server) setPreServices(ctx context.Context) error {
 	appctx.SetService(appctx.HeartbeatCollector, hc)
 	c.preServices = append(c.preServices, hc)
 
-	// Set DispatcherOrchestrator to Global Context
-	dispatcherOrchestrator := dispatcherorchestrator.New()
-	dispatcherOrchestrator.Run()
-	appctx.SetService(appctx.DispatcherOrchestrator, dispatcherOrchestrator)
-	c.preServices = append(c.preServices, dispatcherOrchestrator)
-
 	keyspaceManager := keyspace.NewManager(c.pdEndpoints)
 	appctx.SetService(appctx.KeyspaceManager, keyspaceManager)
 	c.preServices = append(c.preServices, keyspaceManager)
@@ -341,8 +343,7 @@ func (c *server) Run(ctx context.Context) error {
 
 	registerMetrics()
 
-	storageErrCh := make(chan error, 1)
-	err := c.initialize(ctx, storageErrCh)
+	err := c.initialize(ctx)
 	if err != nil {
 		return errors.Trace(err)
 	}
@@ -399,19 +400,6 @@ func (c *server) Run(ctx context.Context) error {
 	g.Go(func() error {
 		c.monitorCaptureWriteGate(gctx, writeGateMonitorTick)
 		return nil
-	})
-
-	g.Go(func() error {
-		orchestrator := appctx.GetService[*dispatcherorchestrator.DispatcherOrchestrator](appctx.DispatcherOrchestrator)
-		for {
-			select {
-			case <-gctx.Done():
-				return nil
-			case err := <-storageErrCh:
-				log.Error("local disk is full, reporting to changefeeds", zap.Error(err))
-				orchestrator.ReportDiskFull()
-			}
-		}
 	})
 
 	fatalErrCh := make(chan error, 1)

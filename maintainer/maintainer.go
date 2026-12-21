@@ -150,6 +150,8 @@ type Maintainer struct {
 	runningErrors struct {
 		sync.Mutex
 		m map[node.ID]*heartbeatpb.RunningError
+		// Storage errors must not overwrite a fast-fail error from the same node.
+		diskFull *heartbeatpb.RunningError
 	}
 
 	ctx    context.Context
@@ -400,11 +402,22 @@ func (m *Maintainer) GetMaintainerStatus() *heartbeatpb.MaintainerStatus {
 		m.runningErrors.m = make(map[node.ID]*heartbeatpb.RunningError)
 	}
 
+	if m.runningErrors.diskFull != nil {
+		runningErrors = append(runningErrors, m.runningErrors.diskFull)
+		m.runningErrors.diskFull = nil
+	}
+
+	status := m.statusSnapshot()
+	status.Err = runningErrors
+	return status
+}
+
+// Bootstrap logging must not drain errors waiting for the coordinator heartbeat.
+func (m *Maintainer) statusSnapshot() *heartbeatpb.MaintainerStatus {
 	status := &heartbeatpb.MaintainerStatus{
 		ChangefeedID:    m.changefeedID.ToPB(),
 		State:           heartbeatpb.ComponentState(m.scheduleState.Load()),
 		CheckpointTs:    m.controller.spanController.GetMaintainerCommittedCheckpointTs(),
-		Err:             runningErrors,
 		BootstrapDone:   m.initialized.Load(),
 		LastSyncedTs:    m.getWatermark().LastSyncedTs,
 		MaintainerEpoch: m.currentMaintainerEpoch(),
@@ -479,7 +492,7 @@ func (m *Maintainer) initialize() error {
 
 	log.Info("changefeed maintainer initialized",
 		zap.Stringer("changefeedID", m.changefeedID),
-		zap.String("status", common.FormatMaintainerStatus(m.GetMaintainerStatus())),
+		zap.String("status", common.FormatMaintainerStatus(m.statusSnapshot())),
 		zap.String("info", m.info.String()),
 		zap.Duration("duration", time.Since(start)))
 	m.markStatusChanged()
@@ -1049,7 +1062,13 @@ func (m *Maintainer) onError(from node.ID, err *heartbeatpb.RunningError) {
 	}
 	m.runningErrors.Lock()
 	m.markStatusChanged()
-	m.runningErrors.m[from] = err
+	if common.IsDiskFullError(err) {
+		if prev := m.runningErrors.diskFull; prev == nil || err.Node < prev.Node {
+			m.runningErrors.diskFull = err
+		}
+	} else {
+		m.runningErrors.m[from] = err
+	}
 	m.runningErrors.Unlock()
 }
 
