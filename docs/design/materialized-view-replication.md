@@ -2,7 +2,7 @@
 
 [Tracking issue #6649](https://github.com/pingcap/ticdc/issues/6649)
 
-## Problem and scope
+## Problem
 
 A TiDB materialized view (MV) stores the result of a query in a physical
 table. A changefeed follows physical table IDs. If the schema store skips
@@ -10,22 +10,41 @@ an MV creation job, the changefeed can keep advancing its checkpoint while
 missing every change to the MV. The same failure can occur when a refresh
 keeps the SQL name but replaces the physical table.
 
-The goal is to deliver table DDL and incremental row changes for eligible
-MVs to Kafka. TiDB owns the query, the refresh schedule and the internal
-tables. Consumers can use the ordinary table event format without executing
-the MV definition or maintaining its base tables.
+## What a changefeed delivers
 
-TiCDC does not backfill the initial result of a new MV
-or replay rows written to a shadow table before cutover. An out-of-place
-refresh can therefore change the result without producing any Kafka events
-for the MV. Consumers that need a complete copy must coordinate a separate
-snapshot load with the upstream refresh. See the [replication guide](../materialized-view.md).
+TiDB owns the MV definition and refresh schedule. Kafka receives ordinary
+table events for an MV that matches the changefeed's table filter. The MV
+needs a primary key or a unique key on non-null columns unless
+`force-replicate` is enabled. Other sinks, including redo, advance their
+checkpoints without writing MV events.
+
+| TiDB operation | Kafka output |
+| --- | --- |
+| `CREATE MATERIALIZED VIEW` | `CREATE TABLE` for the result schema, without the initial rows |
+| `REFRESH MATERIALIZED VIEW ... FAST` | Row changes on the active physical table |
+| `REFRESH MATERIALIZED VIEW ... COMPLETE OUT OF PLACE` | No cutover DDL or rows from the shadow build. Subsequent changes come from the replacement table. |
+| `DROP MATERIALIZED VIEW` | `DROP TABLE` |
+| Changes to a materialized view log (MLog) or shadow table | No events |
+
+An out-of-place refresh can change the result without producing any MV
+events. Consumers that need a complete copy must load the initial result
+and reconcile changes made in the shadow table before cutover.
+
+### Event filters
+
+In `ignore-event` rules, use `create table` and `drop table` for MV creation
+and removal. Use `mview refresh out of place cutover` to match a cutover.
+For MV-specific jobs, `ignore-sql` matches the original TiDB SQL when
+available. When TiDB records a drop as an ordinary table drop, the rule
+matches the per-table `DROP TABLE` statement. [Event filters](../../pkg/filter/ddl.go)
+can suppress a downstream write while preserving the routing changes for
+a selected MV.
 
 ## How a refresh changes the stream
 
 Consider an MV named `sales.by_region` with table ID 200. A second MV reads
-its changes through a materialized view log (MLog) with ID 201. The example
-shows a refresh that replaces both IDs at commit timestamp T.
+its changes through an MLog with ID 201. At commit timestamp T, a refresh
+replaces both IDs.
 
 ```text
                      Before T          Cutover at T      After T
@@ -69,11 +88,9 @@ history.
   and shadow tables from eligibility checks. They can still appear in the
   catalog inventory. [loadAllPhysicalTablesAtTs](../../logservice/schemastore/disk_format.go)
   excludes them from scheduling even with `force-replicate` enabled.
-- The active MV follows the table filter. By default it needs a primary key
-  or a unique key on non-null columns. `force-replicate` relaxes this key
-  requirement. Each partition of a partitioned MV has its own physical ID.
+- Each partition of a partitioned MV has its own physical ID.
 
-### Create, filter and drop
+### Create and drop
 
 The [DDL handlers](../../logservice/schemastore/persist_storage_ddl_handlers.go)
 read MV creation metadata from the job arguments. The binlog table can be
@@ -90,12 +107,6 @@ schema, including index prefix lengths.
 A drop removes the active IDs and emits `DROP TABLE`. If the job
 only identifies the table, `enrichPersistedDDLEventForDropMaterializedView`
 looks up the schema at `FinishedTs - 1` so the drop uses the same key checks.
-
-[Event filters](../../pkg/filter/ddl.go) map MV create and drop actions to
-`create table` and `drop table`. Dedicated MV actions match `ignore-sql` on
-the upstream SQL when available. The ordinary `ActionDropTable` path keeps
-its per-table SQL. Ignoring a statement suppresses the downstream write
-while retaining scheduling changes for a selected table.
 
 ### Cutover and ordering
 
