@@ -1,161 +1,143 @@
 # Materialized view replication to Kafka
 
-A TiDB materialized view (MV) stores the result of a query in a physical
-table. TiDB computes the result when it creates the MV and updates the
-stored rows on each refresh.
+A TiDB materialized view (MV) stores a query result in a physical table.
+TiDB computes the result at creation and updates it on refresh. TiCDC
+replicates changes to the stored result. A base table write alone produces
+no MV event.
 
-TiCDC handles MV-specific DDL to map each MV to its active physical table.
-It records the mapping when TiDB creates the MV, updates it when an
-out-of-place refresh switches tables, and removes it when TiDB drops the MV.
+A changefeed selects an MV by name, but TiCDC reads row changes by
+physical table ID. An out-of-place refresh preserves the name and replaces
+the physical table. **TiCDC handles MV-specific DDL to track the active
+physical IDs.** With that mapping in place, TiCDC replicates row changes
+to Kafka through the same path as for a regular table.
 
-With this mapping in place, TiCDC replicates row changes from the active
-table to Kafka just as it does for a regular table.
+## 1. Replication scope
 
-## Subscribing to sales totals by region
+The MV and its base tables can be selected independently. A selected MV
+follows the usual key requirements for tables. It needs a primary key or
+a unique key on non-null columns unless `force-replicate` is enabled.
 
-Suppose `sales.orders` has a primary key on `id` and two non-null integer
-columns, `region_id` and `amount`. In a TiDB session with MVs enabled,
-create a materialized view log (MLog) to track changes to orders and an
-MV that stores one row per region.
+| TiDB operation | Effect on physical IDs | Kafka output for the MV |
+| --- | --- | --- |
+| `CREATE MATERIALIZED VIEW` | Register the result table or its partitions | `CREATE TABLE` for the result schema |
+| `REFRESH ... FAST` | Keep the active IDs | Row changes written by the refresh |
+| `REFRESH ... COMPLETE OUT OF PLACE` | Switch to the replacement IDs at commit | No event for the switch |
+| `DROP MATERIALIZED VIEW` | Retire the active IDs | `DROP TABLE` |
 
-```sql
-USE sales;
-CREATE MATERIALIZED VIEW LOG ON orders(region_id, amount);
-CREATE MATERIALIZED VIEW by_region(region_id, total, order_count)
-REFRESH FAST AS
-    SELECT region_id, SUM(amount), COUNT(*)
-    FROM orders
-    GROUP BY region_id;
-```
+Kafka is the only sink that receives MV events. The stream is incremental.
+It excludes the initial result computed at creation and rows written while
+TiDB builds a replacement table. A consumer that needs a complete copy must
+load the initial result and reconcile the result after each out-of-place
+refresh.
 
-A Kafka changefeed can select just the MV by name.
+## 2. Schema tracking and table selection
 
-```toml
-[filter]
-rules = ["sales.by_region"]
-```
+TiDB uses two kinds of internal tables during refresh. A **materialized
+view log (MLog)** records changes to a source table for a `FAST` refresh.
+A **shadow table** holds the new result during an out-of-place refresh.
+An MV that serves as the source of another MV can have its own output MLog.
 
-Suppose a region has two orders totaling 70. When a third order for 30
-arrives, TiDB records the change in the MLog. The next `FAST` refresh reads
-the log and updates the region's row in `by_region`. The changefeed then
-sends the new total of 100 and order count of 3 to Kafka.
+The schema store records these roles in
+[`BasicTableInfo`](../../logservice/schemastore/types.go) during snapshot
+loading and DDL processing. It keeps the internal IDs so a later cutover
+can promote the correct shadow table and replace the corresponding MLog.
+Both [eligibility checks](../../logservice/schemastore/validator.go) and
+[physical table selection](../../logservice/schemastore/disk_format.go)
+exclude internal tables even with `force-replicate` enabled.
 
-## Supported operations
+### Create and drop
 
-An MV follows the same table filter and key requirements as an ordinary
-table. It needs a primary key or a unique key on non-null columns unless
-`force-replicate` is enabled. Kafka is the only sink that receives MV
-events. Other sinks, including redo, continue to replicate selected base
-tables and advance their checkpoints without writing MV events.
+The [DDL handlers](../../logservice/schemastore/persist_storage_ddl_handlers.go)
+read the MV ID and result schema from the create job arguments because
+the job's binlog metadata can describe a base table. TiCDC generates
+`CREATE TABLE` from the visible result columns, preserving type attributes,
+character sets, collations, primary and unique keys, and index prefix lengths.
 
-| Upstream operation | What Kafka receives |
-| --- | --- |
-| `CREATE MATERIALIZED VIEW` | `CREATE TABLE` describing the result columns and keys |
-| `REFRESH MATERIALIZED VIEW ... FAST` | Row changes on the active MV table |
-| `REFRESH MATERIALIZED VIEW ... COMPLETE OUT OF PLACE` | No event for the switch itself. Subsequent changes come from the replacement table. |
-| `DROP MATERIALIZED VIEW` | `DROP TABLE` for the MV |
-| Creation, changes or removal of an MLog or shadow table | No events |
+Dropping an MV reuses the ordinary table drop path. When the job carries
+only the table ID, the schema store looks up the schema immediately before
+the drop to apply the same eligibility checks. TiCDC removes the physical
+IDs and emits a `DROP TABLE` event.
 
-**The stream is incremental.** TiCDC does not send the initial rows computed
-at MV creation or the rows written to a shadow table during an out-of-place
-refresh. Consumers that need a full copy must load the initial result and
-reconcile the replacement result after each out-of-place refresh.
+### Filtering
 
-### Event filters
-
-Use `create table` and `drop table` in `ignore-event` rules for MV creation
-and removal. The event name for a cutover is `mview refresh out of place cutover`.
-A cutover always updates routing for a selected MV and produces no Kafka DDL.
+Table filters determine which MVs a changefeed tracks.
+[Event filters](../../pkg/filter/ddl.go) can suppress a DDL message while
+TiCDC still updates the physical IDs for a selected MV.
+In `ignore-event` rules, MV creation and removal match
+`create table` and `drop table`. A cutover matches
+`mview refresh out of place cutover`.
 
 For MV-specific jobs, `ignore-sql` matches the original TiDB statement when
-available. If TiDB records a drop as an ordinary table drop, the rule matches
-the per-table `DROP TABLE` statement. [Event filters](../../pkg/filter/ddl.go)
-can suppress a DDL message while TiCDC continues tracking the selected MV.
+available. For an ordinary `ActionDropTable` job, it matches the per-table
+`DROP TABLE` statement.
 
-## How TiCDC follows a refresh
+## 3. Out-of-place refresh and recovery
 
-TiCDC selects the MV by its SQL name and reads row changes by physical table
-ID. A `FAST` refresh updates the active table in place. For a
-`COMPLETE OUT OF PLACE` refresh, TiDB builds a new result in a shadow table
-and makes it active in one commit. This switch is the **cutover**.
-
-In the sales example, suppose another MV uses `by_region` as its source.
-TiDB maintains a separate output MLog on `by_region` for that second MV.
-The following refresh replaces both the result table and its output MLog
-at commit timestamp T.
+TiDB keeps the current MV active while it builds the replacement in a
+shadow table. The **cutover** is the commit that promotes the shadow table
+to the active MV. In the following example, TiDB also replaces the MV's
+output MLog at the cutover timestamp T.
 
 | Object | Before T | At T | After T |
 | --- | --- | --- | --- |
-| `sales.by_region` | Active table 200 | Switch to table 300 | Active table 300 |
-| Shadow table | TiDB builds table 300 | Table 300 becomes the MV | No shadow table |
-| Output MLog | Log 201 for table 200 | Replace log 201 | Log 301 for table 300 |
-| Kafka stream | Changes from table 200 | No cutover event | Changes from table 300 |
-
-Now suppose an order for 50 arrives in the same region. TiDB computes a
-total of 150 in the shadow table. Kafka receives no update for the region
-at T. If a later `FAST` refresh raises the total to 180, Kafka receives the
-row change from table 300 under the same name, `sales.by_region`.
-
-## Implementation
-
-### Schema and table selection
-
-The schema store tracks MVs, MLogs and shadow tables in its shared catalog.
-[BasicTableInfo](../../logservice/schemastore/types.go) records each table's
-role from both snapshots and DDL jobs. Keeping the internal IDs lets TiCDC
-follow replacements even when the changefeed selects only the MV.
-[VerifyTables](../../logservice/schemastore/validator.go) excludes internal
-tables from key checks, and [physical table selection](../../logservice/schemastore/disk_format.go)
-excludes them from scheduling even with `force-replicate` enabled.
-
-On creation, the [DDL handlers](../../logservice/schemastore/persist_storage_ddl_handlers.go)
-read the MV's ID and result schema from the job arguments. TiCDC schedules
-the active table or its partitions and generates `CREATE TABLE` from the
-visible columns, type attributes, character sets, collations, primary key
-and unique indexes, including index prefix lengths. On drop, TiCDC uses
-the pre-drop schema to identify the MV, retires its physical IDs and
-generates `DROP TABLE`.
-
-### Ordering and recovery
+| Table 200 | Active MV | Retire | No dispatcher |
+| Table 300 | Shadow table | Promote | Active MV under the same name |
+| Output MLog | Log 201 for table 200 | Replace | Log 301 for table 300 |
+| Kafka stream | Row changes from 200 | No cutover event | Row changes from 300 |
 
 1. The [schema store](../../logservice/schemastore/persist_storage.go)
-   persists the cutover at T with the old and new table IDs, the new
-   schema and any replacement output MLog IDs. For a partitioned MV,
-   it records the previous partition IDs and reads the new IDs from the
-   replacement schema.
-2. The DDL barrier coordinates the old dispatchers and the table trigger.
-   The [maintainer](../../maintainer/barrier_event.go) retires the old
-   tasks and starts the replacement tasks at T. TiCDC reuses the table
-   replacement logic for `TRUNCATE TABLE` and marks the cutover `NotSync`
-   so Kafka consumers keep their existing rows.
-3. On restart, TiCDC rebuilds the catalog from a snapshot and replays DDL
-   up to the requested timestamp. A lookup before T returns table 200.
-   A lookup at or after T returns 300 until the next replacement or drop.
+   persists the old and new IDs, the replacement schema and any output
+   MLog replacement in one cutover event. For a partitioned MV,
+   `PrevPartitions` identifies the old physical IDs and the new schema
+   supplies the replacement IDs.
+2. TiCDC reuses the table replacement logic for `TRUNCATE TABLE`. The DDL
+   barrier coordinates the old dispatchers and the table trigger. The
+   [maintainer](../../maintainer/barrier_event.go) retires the old tasks
+   and starts the replacement tasks at T.
+3. TiCDC marks the event `NotSync` so the switch produces no downstream DDL.
+   Sending a truncate would erase the consumer's rows without supplying
+   the replacement result.
 
-TiCDC reads output MLog IDs from both V1 and V2 cutover jobs. For older
-persisted events without those IDs, replay finds the old MLog by schema
-and name and reads the new ID from `MaterializedViewBase.MLogID`.
+If TiDB inserts a row into table 300 before T and updates it after T,
+Kafka receives only the update under the MV's original name.
 
-### Sink delivery
+### Replaying schema history
+
+On restart, the schema store replays DDL from a snapshot through the
+requested timestamp before selecting physical IDs. Replay reconstructs
+the same mapping as live processing, including across consecutive cutovers.
+TiCDC reads optional output MLog IDs from V1 and V2 jobs. For older records
+without these IDs, it locates the old log by schema and name and reads the
+new ID from `MaterializedViewBase.MLogID`.
+
+## 4. Row replication and checkpoint progress
+
+A `FAST` refresh writes directly to the active physical table. TiDB reads
+the MLog and computes the result. For each transaction on that table,
+the [event scanner](../../pkg/eventservice/event_scanner.go) looks up
+the schema at `commitTs - 1` and decodes the row changes into ordinary
+`DMLEvent` messages. This path also handles subsequent refreshes on a
+replacement table.
 
 The [dispatcher](../../downstreamadapter/dispatcher/basic_dispatcher.go)
-uses the `MaterializedView` flag in the [table metadata](../../pkg/common/table_info.go)
-and the sink type to forward MV events only to Kafka. This check requires
-no additional catalog lookup.
-[Bootstrap schema messages](../../downstreamadapter/dispatcher/event_dispatcher.go)
-use the same rule.
+checks the `MaterializedView` flag in the
+[table metadata](../../pkg/common/table_info.go) and the sink type
+before forwarding DDL and DML. [Bootstrap schema messages](../../downstreamadapter/dispatcher/event_dispatcher.go)
+use the same Kafka-only rule.
 
-For other sinks, the dispatcher registers the full DML batch with table
-progress before completing MV events locally. For DDL, it waits for earlier
-writes to flush before advancing progress. This keeps MV events ordered
-with base table writes on the same changefeed.
+Changefeeds using other sinks, including redo, still schedule MV tables
+and participate in DDL barriers. The dispatcher registers the entire DML
+batch with table progress before completing MV events locally through
+`PostFlush`. This prevents a local completion from advancing the checkpoint
+past pending writes in the batch. For DDL, the dispatcher waits for earlier
+writes to flush before advancing progress.
 
-## End-to-end coverage
+## 5. Verification
 
 The [integration test](../../tests/integration_tests/materialized_view/run.sh)
-runs Kafka and MySQL changefeeds through two out-of-place refreshes and a
-TiCDC restart. It compares the scheduled IDs with TiDB's active table IDs
-after each switch and after restart. The [Kafka assertions](../../tests/integration_tests/materialized_view/check_events.py)
-check the generated DDL and the rows produced by `FAST` refreshes before
-and after the switches. The MySQL changefeed delivers all six base rows
-and creates no MV tables.
+uses two nested MVs and compares the physical IDs scheduled by Kafka and
+MySQL changefeeds with TiDB's active IDs across two cutovers and a restart.
+The [Kafka assertions](../../tests/integration_tests/materialized_view/check_events.py)
+check the generated DDL and distinguish rows written by `FAST` refreshes
+from those computed at creation or during a shadow build. The MySQL
+changefeed continues to deliver base table writes and creates no MV tables.
