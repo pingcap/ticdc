@@ -114,7 +114,7 @@ func TestServerConfigDecodeEnableTrafficScheduling(t *testing.T) {
 		content string
 		enabled bool
 	}{
-		{name: "default"},
+		{name: "default", enabled: true},
 		{name: "disabled", content: "[debug]\nenable-traffic-scheduling = false\n"},
 		{name: "enabled", content: "[debug]\nenable-traffic-scheduling = true\n", enabled: true},
 	} {
