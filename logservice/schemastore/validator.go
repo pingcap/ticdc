@@ -37,7 +37,8 @@ type tableTask struct {
 // It keeps worker coordination, error propagation, and result aggregation together to
 // reduce the complexity of VerifyTables while retaining the worker-pool optimization.
 type tableVerifier struct {
-	filter filter.Filter
+	filter                   filter.Filter
+	includeMaterializedViews bool
 
 	tasks chan tableTask
 	done  chan struct{}
@@ -101,7 +102,7 @@ func (v *tableVerifier) sendTask(task tableTask) bool {
 func (v *tableVerifier) appendResults(
 	tableInfos []*common.TableInfo, ineligibleTables, eligibleTables, allTables []common.TableName,
 ) {
-	if len(tableInfos) == 0 {
+	if len(allTables) == 0 {
 		return
 	}
 	v.appendMu.Lock()
@@ -155,6 +156,11 @@ func (v *tableVerifier) worker() {
 			if isMaterializedViewInternalTable(tbInfo) {
 				continue
 			}
+			// Excluded MVs must not produce missing-key warnings or participate
+			// in sink-specific routing and column checks.
+			if tableInfo.IsMaterializedView() && !v.includeMaterializedViews {
+				continue
+			}
 
 			localInfos = append(localInfos, tableInfo)
 			if !tableInfo.IsEligible(false /* forceReplicate */) {
@@ -170,7 +176,7 @@ func (v *tableVerifier) worker() {
 
 // VerifyTables catalog tables specified by ReplicaConfig into
 // eligible (has an unique index or primary key) and ineligible tables.
-func VerifyTables(f filter.Filter, storage tidbkv.Storage, startTs uint64) (
+func VerifyTables(f filter.Filter, storage tidbkv.Storage, startTs uint64, includeMaterializedViews bool) (
 	[]*common.TableInfo, []common.TableName, []common.TableName, []common.TableName, error,
 ) {
 	const (
@@ -187,6 +193,7 @@ func VerifyTables(f filter.Filter, storage tidbkv.Storage, startTs uint64) (
 	}
 
 	verifier := newTableVerifier(f, tableWorkers)
+	verifier.includeMaterializedViews = includeMaterializedViews
 	verifier.start(tableWorkers)
 
 dbLoop:

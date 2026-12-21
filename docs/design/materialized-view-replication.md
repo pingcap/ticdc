@@ -13,7 +13,7 @@ table to Kafka just as it does for a regular table.
 
 ## 1. Replication scope
 
-A changefeed can select an MV independently of its base tables. The MV
+A Kafka changefeed can select an MV independently of its base tables. The MV
 follows the usual key requirements for tables. It needs a primary key or
 a unique key on non-null columns unless `force-replicate` is enabled.
 
@@ -24,11 +24,10 @@ a unique key on non-null columns unless `force-replicate` is enabled.
 | `REFRESH ... COMPLETE OUT OF PLACE` | Switch to the new table ID at commit | No event for the switch |
 | `DROP MATERIALIZED VIEW` | Remove the mapping | `DROP TABLE` |
 
-Kafka is the only sink that receives MV events. The stream is incremental.
-It excludes the initial result computed at creation and rows written while
-TiDB builds a replacement table. A consumer that needs a complete copy must
-load the initial result and reconcile the result after each out-of-place
-refresh.
+The Kafka stream is incremental. It excludes the initial result computed
+at creation and rows written while TiDB builds a replacement table.
+A consumer that needs a complete copy must load the initial result and
+reconcile the result after each out-of-place refresh.
 
 ## 2. Schema tracking and table selection
 
@@ -40,11 +39,16 @@ TiDB also uses internal tables during refresh. A **materialized view log
 (MLog)** records source table changes for a `FAST` refresh. A **shadow
 table** holds the replacement result during an out-of-place refresh.
 
-When loading a snapshot or processing DDL, the schema store records each
-table's role in `BasicTableInfo`. It retains internal table IDs so it can
-resolve later DDL jobs. TiCDC excludes MLogs and shadow tables from
-eligibility checks and dispatcher scheduling even with `force-replicate`
-enabled.
+The schema store keeps the same DDL history for all changefeeds, including
+the IDs of internal tables needed to resolve later DDL jobs. Each
+changefeed selects tables from this history according to its sink and
+table filters.
+
+Only Kafka changefeeds can select MV result tables. TiCDC applies this
+rule when validating a changefeed, loading tables at startup and processing
+subsequent DDL. Other sinks and the redo pipeline never schedule an MV
+dispatcher or wait for one at cutover. All changefeeds exclude MLogs and
+shadow tables. `force-replicate` only relaxes the key requirement.
 
 ### Create and drop
 
@@ -53,6 +57,11 @@ arguments because the job's binlog metadata can describe a base table.
 TiCDC generates `CREATE TABLE` from the visible result columns, preserving
 type attributes, character sets, collations, primary and unique keys, and
 index prefix lengths.
+
+An ordinary table created with `CREATE TABLE t LIKE mv` can be selected
+independently of the MV. TiCDC builds a standalone `CREATE TABLE` from
+the schema of `t` so the DDL can proceed without an MV dispatcher or a
+copy of the MV downstream.
 
 Dropping an MV reuses the ordinary table drop path. When the job carries
 only the table ID, the schema store looks up the schema immediately before
@@ -107,7 +116,7 @@ On restart, the schema store replays DDL from a snapshot through the
 requested timestamp. In this example, it maps the MV name to table 200
 for timestamps before T and to table 300 for timestamps at or after T.
 
-## 4. Row replication and checkpoint progress
+## 4. Row replication
 
 During a `FAST` refresh, TiDB reads the MLog and writes the resulting
 changes to the active MV table. TiCDC reads the committed changes from
@@ -115,13 +124,6 @@ that table. For each transaction, the event scanner looks up the schema
 at `commitTs - 1` and decodes the rows into ordinary `DMLEvent` messages.
 After a cutover, TiCDC decodes rows from the new table in the same way.
 
-The dispatcher uses the `MaterializedView` flag in the table metadata and
-the sink type to forward MV events only to Kafka. The same rule applies
-to DDL, DML and bootstrap schema messages.
-
-Changefeeds using other sinks, including redo, still schedule MV tables
-and participate in DDL barriers. The dispatcher registers the entire DML
-batch with table progress before completing MV events locally through
-`PostFlush`. This prevents a local completion from advancing the checkpoint
-past pending writes in the batch. For DDL, the dispatcher waits for earlier
-writes to flush before advancing progress.
+The Kafka dispatcher sends these events and tracks their progress in the
+same way as for ordinary tables. Other sinks have no MV rows to process
+and can advance their checkpoints independently of MV refreshes.

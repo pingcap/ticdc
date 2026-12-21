@@ -30,6 +30,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/common"
 	appcontext "github.com/pingcap/ticdc/pkg/common/context"
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
+	"github.com/pingcap/ticdc/pkg/config"
 	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/filter"
 	"github.com/pingcap/ticdc/pkg/node"
@@ -71,7 +72,7 @@ import (
 //
 // Parameters:
 //   - allNodesResp: Bootstrap responses from all nodes containing their current state
-//   - isMysqlCompatible: Flag indicating if using MySQL-compatible backend
+//   - sinkScheme: URI scheme used to select replicated tables and transaction ordering
 //
 // Returns:
 //   - *MaintainerPostBootstrapRequest: Configuration for post-bootstrap setup
@@ -79,7 +80,7 @@ import (
 func (c *Controller) FinishBootstrap(
 	ctx context.Context,
 	allNodesResp map[node.ID]*heartbeatpb.MaintainerBootstrapResponse,
-	isMysqlCompatibleBackend bool,
+	sinkScheme string,
 ) (*heartbeatpb.MaintainerPostBootstrapRequest, error) {
 	if c.bootstrapped {
 		log.Info("maintainer already bootstrapped, may a new node join the cluster",
@@ -101,25 +102,25 @@ func (c *Controller) FinishBootstrap(
 	}
 
 	// Step 2: Load tables from schema store
-	// Share the filter and schema store across snapshot and DDL history queries in both modes.
-	// Use an empty timezone because table filtering does not need it.
-	var txnOrderTables []string
-	if isMysqlCompatibleBackend {
-		txnOrderTables = c.replicaConfig.Sink.GetTxnOrderTables("mysql")
-	}
+	isMysqlCompatibleBackend := config.IsMySQLCompatibleScheme(sinkScheme)
+	txnOrderTables := c.replicaConfig.Sink.GetTxnOrderTables(sinkScheme)
 	txnOrderMatcher, err := ordering.NewTxnOrderMatcher(txnOrderTables, util.GetOrZero(c.replicaConfig.CaseSensitive))
 	if err != nil {
 		return nil, err
 	}
-	f, err := filter.NewFilter(c.replicaConfig.Filter, "", util.GetOrZero(c.replicaConfig.CaseSensitive), util.GetOrZero(c.replicaConfig.ForceReplicate))
+	// Use an empty timezone because table filtering does not need it.
+	baseFilter, err := filter.NewFilter(c.replicaConfig.Filter, "",
+		util.GetOrZero(c.replicaConfig.CaseSensitive), util.GetOrZero(c.replicaConfig.ForceReplicate))
 	if err != nil {
 		log.Error("load table from scheme store failed",
 			zap.String("changefeed", c.changefeedID.Name()),
 			zap.Error(err))
 		return nil, err
 	}
+	// Each mode must use the same table selection for the snapshot and subsequent DDLs.
+	primaryFilter, redoFilter := bootstrapTableFilters(baseFilter, sinkScheme)
 	schemaStore := appcontext.GetService[schemastore.SchemaStore](appcontext.SchemaStore)
-	tables, err := c.loadTables(ctx, startTs, schemaStore, f, txnOrderMatcher)
+	tables, err := c.loadTables(ctx, startTs, schemaStore, primaryFilter, txnOrderMatcher)
 	if err != nil {
 		log.Error("load table from scheme store failed",
 			zap.String("changefeed", c.changefeedID.Name()),
@@ -133,7 +134,7 @@ func (c *Controller) FinishBootstrap(
 		redoSchemaInfos    map[int64]*heartbeatpb.SchemaInfo
 	)
 	if c.enableRedo {
-		redoTables, err = c.loadTables(ctx, redoStartTs, schemaStore, f, txnOrderMatcher)
+		redoTables, err = c.loadTables(ctx, redoStartTs, schemaStore, redoFilter, txnOrderMatcher)
 		if err != nil {
 			log.Error("load table from scheme store failed",
 				zap.String("changefeed", c.changefeedID.Name()),
@@ -143,13 +144,15 @@ func (c *Controller) FinishBootstrap(
 	}
 
 	// Step 3: Build working task map from bootstrap responses and Process tables and build schema info
-	addedTables, err := c.loadBootstrapAddedTables(allNodesResp, tables, startTs, common.DefaultMode, schemaStore, f, txnOrderMatcher)
+	addedTables, err := c.loadBootstrapAddedTables(allNodesResp, tables, startTs,
+		common.DefaultMode, schemaStore, primaryFilter, txnOrderMatcher)
 	if err != nil {
 		return nil, err
 	}
 	var redoAddedTables map[int64]bootstrapAddedTable
 	if c.enableRedo {
-		redoAddedTables, err = c.loadBootstrapAddedTables(allNodesResp, redoTables, redoStartTs, common.RedoMode, schemaStore, f, txnOrderMatcher)
+		redoAddedTables, err = c.loadBootstrapAddedTables(allNodesResp, redoTables, redoStartTs,
+			common.RedoMode, schemaStore, redoFilter, txnOrderMatcher)
 		if err != nil {
 			return nil, err
 		}
@@ -215,6 +218,14 @@ func (c *Controller) FinishBootstrap(
 		RedoSchemas:                   c.prepareSchemaInfoResponse(redoSchemaInfos),
 		MaintainerEpoch:               c.currentMaintainerEpoch(),
 	}, nil
+}
+
+func bootstrapTableFilters(f filter.Filter, sinkScheme string) (primary, redo filter.Filter) {
+	withoutMV := filter.WithoutMaterializedViews(f)
+	if config.IsKafkaScheme(sinkScheme) {
+		return f, withoutMV
+	}
+	return withoutMV, withoutMV
 }
 
 func (c *Controller) determineStartTs(allNodesResp map[node.ID]*heartbeatpb.MaintainerBootstrapResponse) (uint64, uint64, error) {

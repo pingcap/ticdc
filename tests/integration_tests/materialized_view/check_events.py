@@ -12,9 +12,13 @@ for event in events:
     table = event.get("table") or ""
     if event["type"] == "TIDB_WATERMARK":
         continue
-    assert table in ("src", "mv_parent", "mv_child", "mv_done"), event
+    assert table in ("src", "mv_parent", "mv_child", "mv_copy", "mv_done"), event
     sql = event.get("sql") or ""
     assert "MATERIALIZED VIEW" not in sql.upper(), event
+
+copied = [e for e in events if e.get("table") == "mv_copy"]
+assert [e["type"] for e in copied] == ["CREATE", "INSERT", "ERASE"], copied
+assert " LIKE " not in copied[0]["sql"].upper(), copied[0]
 
 for name in ("mv_parent", "mv_child"):
     changes = [e for e in events if e.get("table") == name]

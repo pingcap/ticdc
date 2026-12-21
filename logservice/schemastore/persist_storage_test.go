@@ -3747,8 +3747,10 @@ func TestActionMViewRefreshOutOfPlaceCutoverDDLFilteredByTableFilter(t *testing.
 		schemaID      int64  = 100
 		schemaName    string = "test"
 		baseTableID   int64  = 150
+		snapshotMVID  int64  = 160
 		oldMViewID    int64  = 200
 		shadowTableID int64  = 300
+		newTableID    int64  = 400
 		mviewName     string = "mv1"
 	)
 
@@ -3790,14 +3792,21 @@ func TestActionMViewRefreshOutOfPlaceCutoverDDLFilteredByTableFilter(t *testing.
 		return job
 	}
 
-	pStorage := newPersistentStorageForTest(dbPath, nil)
+	pStorage := newPersistentStorageForTest(dbPath, []mockDBInfo{{
+		dbInfo: &model.DBInfo{ID: schemaID, Name: ast.NewCIStr(schemaName)},
+		tables: []*model.TableInfo{
+			newEligibleTableInfoForTest(baseTableID, "t_base"),
+			newEligibleMaterializedViewTableInfoForTest(snapshotMVID, "mv_snapshot", []int64{baseTableID}, "select * from t_base"),
+		},
+	}})
 	defer pStorage.close()
 
 	for _, job := range []*model.Job{
-		buildCreateSchemaJobForTest(schemaID, schemaName, 1000),
 		buildCreateMaterializedViewJobForTest(schemaID, oldMViewID, mviewName, []int64{baseTableID}, "select * from t_base", 1010),
 		buildCreateMaterializedViewShadowJob(1020),
 		buildActionMViewRefreshOutOfPlaceCutoverJob(1030),
+		buildDropMaterializedViewJobForTest(schemaID, shadowTableID, 1040),
+		buildCreateTableJobForTest(schemaID, newTableID, mviewName, 1050),
 	} {
 		require.NoError(t, pStorage.handleDDLJob(job))
 	}
@@ -3805,6 +3814,24 @@ func TestActionMViewRefreshOutOfPlaceCutoverDDLFilteredByTableFilter(t *testing.
 	triggerEvents, err := pStorage.fetchTableTriggerDDLEvents(buildTableFilterByNameForTest(schemaName, "other_mv"), nil, 1000, 0, 10)
 	require.NoError(t, err)
 	require.Empty(t, triggerEvents)
+
+	// A non-Kafka feed excludes both the MV in the snapshot and the MV
+	// reconstructed from DDL history, including its replacement table.
+	nonKafka := filter.WithoutMaterializedViews(buildTableFilterByNameForTest(schemaName, "*"))
+	for _, ts := range []uint64{1010, 1030} {
+		tables, err := pStorage.getAllPhysicalTables(ts, nonKafka, nil)
+		require.NoError(t, err)
+		require.Len(t, tables, 1)
+		require.Equal(t, baseTableID, tables[0].TableID)
+	}
+	assertPhysicalTableIDs(t, pStorage, 1030, []int64{baseTableID, snapshotMVID, shadowTableID})
+
+	// Only the ordinary table that reuses the dropped MV's name is scheduled.
+	triggerEvents, err = pStorage.fetchTableTriggerDDLEvents(nonKafka, nil, 1000, 0, 10)
+	require.NoError(t, err)
+	require.Len(t, triggerEvents, 1)
+	require.Len(t, triggerEvents[0].NeedAddedTables, 1)
+	require.Equal(t, newTableID, triggerEvents[0].NeedAddedTables[0].TableID)
 }
 
 func TestActionMViewRefreshOutOfPlaceCutoverDDLReturnsConsecutiveCutovers(t *testing.T) {
@@ -6101,6 +6128,40 @@ func TestBuildSchemaAndViewDDLEvents(t *testing.T) {
 		require.Equal(t, []commonEvent.Table{{SchemaID: 10, TableID: 200, Splitable: true}}, events[0].NeedAddedTables)
 		require.Equal(t, []commonEvent.SchemaTableName{{SchemaName: "test", TableName: "t"}}, events[0].TableNameChange.AddName)
 		assertPhysicalTableIDs(t, storage, 1000, []int64{200})
+	})
+	t.Run("recover schema with materialized view", func(t *testing.T) {
+		storage := newPersistentStorageForTest(t.TempDir(), nil)
+		t.Cleanup(func() { require.NoError(t, storage.close()) })
+		shadow := newEligibleTableInfoForTest(400, "__mv_shadow_300_1")
+		shadow.MaterializedViewShadow = &model.MaterializedViewShadowInfo{SourceMViewID: 300}
+		job := buildRecoverSchemaJobForTest(10, "test", []*model.TableInfo{
+			newEligibleTableInfoForTest(200, "t"),
+			newEligibleMaterializedViewLogTableInfoForTest(201, "$mlog$t", 200),
+			newEligibleMaterializedViewTableInfoForTest(300, "mv", []int64{200}, "select * from t"),
+			shadow,
+		}, 1000)
+		require.NoError(t, storage.handleDDLJob(job))
+		require.True(t, storage.tableMap[201].IsMaterializedViewLog)
+		require.True(t, storage.tableMap[300].IsMaterializedView)
+		require.True(t, storage.tableMap[400].IsMaterializedViewShadow)
+		assertPhysicalTableIDs(t, storage, 1000, []int64{200, 300})
+
+		f := buildTableFilterByNameForTest("test", "*")
+		events, err := storage.fetchTableTriggerDDLEvents(f, nil, 999, 0, 10)
+		require.NoError(t, err)
+		require.Len(t, events, 1)
+		require.Len(t, events[0].MultipleTableInfos, 2)
+		require.Equal(t, []commonEvent.Table{
+			{SchemaID: 10, TableID: 200, Splitable: true},
+			{SchemaID: 10, TableID: 300, Splitable: true},
+		}, events[0].NeedAddedTables)
+
+		events, err = storage.fetchTableTriggerDDLEvents(filter.WithoutMaterializedViews(f), nil, 999, 0, 10)
+		require.NoError(t, err)
+		require.Len(t, events, 1)
+		require.Len(t, events[0].MultipleTableInfos, 1)
+		require.Equal(t, []commonEvent.Table{{SchemaID: 10, TableID: 200, Splitable: true}}, events[0].NeedAddedTables)
+		require.Equal(t, []commonEvent.SchemaTableName{{SchemaName: "test", TableName: "t"}}, events[0].TableNameChange.AddName)
 	})
 	testCases := []struct {
 		name                 string

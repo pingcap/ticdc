@@ -30,7 +30,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestVerifyTablesSkipsInternalMaterializedViewTables(t *testing.T) {
+func TestVerifyTablesSelectsMaterializedViewsBySink(t *testing.T) {
 	store, err := mockstore.NewMockStore()
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, store.Close()) })
@@ -49,12 +49,20 @@ func TestVerifyTablesSkipsInternalMaterializedViewTables(t *testing.T) {
 	shadowTable.ID = 203
 	shadowTable.Name = ast.NewCIStr("__mv_shadow_200_1")
 	shadowTable.MaterializedViewShadow = &model.MaterializedViewShadowInfo{SourceMViewID: eligibleTable.ID}
+	mv := eligibleTable.Clone()
+	mv.ID = 204
+	mv.Name = ast.NewCIStr("mv")
+	mv.MaterializedView = &model.MaterializedViewInfo{}
+	mvWithoutKey := ineligibleTable.Clone()
+	mvWithoutKey.ID = 205
+	mvWithoutKey.Name = ast.NewCIStr("mv_no_key")
+	mvWithoutKey.MaterializedView = &model.MaterializedViewInfo{}
 
 	txn, err := store.Begin()
 	require.NoError(t, err)
 	metaMutator := meta.NewMutator(txn)
 	require.NoError(t, metaMutator.CreateDatabase(dbInfo))
-	for _, tableInfo := range []*model.TableInfo{eligibleTable, ineligibleTable, mlogTable, shadowTable} {
+	for _, tableInfo := range []*model.TableInfo{eligibleTable, ineligibleTable, mlogTable, shadowTable, mv, mvWithoutKey} {
 		require.NoError(t, metaMutator.CreateTableOrView(dbInfo.ID, tableInfo))
 	}
 	require.NoError(t, txn.Commit(context.Background()))
@@ -66,7 +74,7 @@ func TestVerifyTablesSkipsInternalMaterializedViewTables(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	tableInfos, ineligibleTables, eligibleTables, allTables, err := VerifyTables(tableFilter, store, version.Ver)
+	tableInfos, ineligibleTables, eligibleTables, allTables, err := VerifyTables(tableFilter, store, version.Ver, false)
 	require.NoError(t, err)
 	require.Len(t, tableInfos, 2)
 	require.ElementsMatch(t, []common.TableName{
@@ -80,5 +88,14 @@ func TestVerifyTablesSkipsInternalMaterializedViewTables(t *testing.T) {
 		{Schema: "test", Table: "ineligible", TableID: 201},
 		{Schema: "test", Table: "$mlog$eligible", TableID: 202},
 		{Schema: "test", Table: "__mv_shadow_200_1", TableID: 203},
+		{Schema: "test", Table: "mv", TableID: 204},
+		{Schema: "test", Table: "mv_no_key", TableID: 205},
 	}, allTables)
+
+	kafkaInfos, ineligible, eligible, all, err := VerifyTables(tableFilter, store, version.Ver, true)
+	require.NoError(t, err)
+	require.Len(t, kafkaInfos, 4)
+	require.ElementsMatch(t, append(eligibleTables, common.TableName{Schema: "test", Table: "mv", TableID: 204}), eligible)
+	require.ElementsMatch(t, append(ineligibleTables, common.TableName{Schema: "test", Table: "mv_no_key", TableID: 205}), ineligible)
+	require.ElementsMatch(t, allTables, all)
 }

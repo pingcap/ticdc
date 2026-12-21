@@ -103,9 +103,11 @@ func (o *updateChangefeedOptions) run(cmd *cobra.Command) error {
 	if err != nil {
 		return err
 	}
+	sinkURI := newInfo.SinkURI
 	// sink uri is not changed, set old to empty to skip diff
 	// old sink uri may contain sensitive information, the password part is masked
 	if newInfo.SinkURI == "" {
+		sinkURI = old.SinkURI
 		old.SinkURI = ""
 	}
 	changelog, err := diff.Diff(old, newInfo)
@@ -147,6 +149,7 @@ func (o *updateChangefeedOptions) run(cmd *cobra.Command) error {
 
 	tables, err1 := o.apiV2Client.Changefeeds().GetAllTables(ctx, &v2.VerifyTableConfig{
 		ReplicaConfig: changefeedConfig.ReplicaConfig,
+		SinkURI:       tableSelectionURI(sinkURI),
 		StartTs:       newInfo.CheckpointTs,
 	}, o.keyspace)
 	if err1 == nil {

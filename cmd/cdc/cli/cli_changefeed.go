@@ -14,9 +14,20 @@
 package cli
 
 import (
+	"strings"
+
 	"github.com/pingcap/ticdc/cmd/cdc/factory"
 	"github.com/spf13/cobra"
 )
+
+// GetAllTables only needs the scheme to decide which tables the sink supports.
+func tableSelectionURI(sinkURI string) string {
+	scheme, _, ok := strings.Cut(sinkURI, "://")
+	if !ok {
+		return ""
+	}
+	return scheme + "://"
+}
 
 // newCmdChangefeed creates the `cli changefeed` command.
 func newCmdChangefeed(f factory.Factory) *cobra.Command {

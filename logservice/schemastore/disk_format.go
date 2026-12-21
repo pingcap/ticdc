@@ -389,12 +389,13 @@ func physicalTableTraitsFromTiDBTableInfo(
 ) physicalTableTraits {
 	eligible := true
 	if tableFilter != nil {
-		// IsEligible only needs these structural fields. Avoid WrapTableInfo here,
+		// IsEligibleTable only needs these structural fields. Avoid WrapTableInfo here,
 		// which would build and retain a full column schema for every table.
 		compactTableInfo := &common.TableInfo{
 			HasPKOrNotNullUK: common.OriginalHasPKOrNotNullUK(tableInfo),
 			View:             tableInfo.View,
 			Sequence:         tableInfo.Sequence,
+			MaterializedView: isMaterializedViewTable(tableInfo),
 		}
 		eligible = tableFilter.IsEligibleTable(compactTableInfo)
 	}

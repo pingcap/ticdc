@@ -22,8 +22,7 @@ downstream() {
 	mysql -uroot -h"$DOWN_TIDB_HOST" -P"$DOWN_TIDB_PORT" -N -B -e "$1"
 }
 
-# Wait for both sinks to finish all previous writes before checking for missing
-# or unexpected events. This also distinguishes local completion from a stall.
+# Wait for both sinks to pass the same timestamp before checking scheduled tables.
 wait_for_feeds() {
 	local ts state
 	ts=$(upstream "BEGIN; SELECT TIDB_CURRENT_TSO(); COMMIT;")
@@ -42,17 +41,20 @@ wait_for_feeds() {
 	return 1
 }
 
-check_routing() {
-	local feed actual expected
-	wait_for_feeds
-	# Both feeds schedule the same physical IDs and the DDL dispatcher (0).
-	# Only the sink writes differ.
+check_tables() {
+	local feed=$1 actual expected
+	shift
+	# All feeds have a DDL dispatcher (0).
 	expected=$(printf '%s\n' 0 "$@" | jq -sc 'sort')
-	for feed in mv-kafka mv-mysql; do
-		actual=$(curl -fsS "$API/$feed/tables?keyspace=$KEYSPACE_NAME" | jq -c '[.items[].table_ids[]] | sort')
-		echo "$feed scheduled IDs $actual, expected $expected"
-		[[ "$actual" == "$expected" ]]
-	done
+	actual=$(curl -fsS "$API/$feed/tables?keyspace=$KEYSPACE_NAME" | jq -c '[.items[].table_ids[]] | sort')
+	echo "$feed scheduled IDs $actual, expected $expected"
+	[[ "$actual" == "$expected" ]]
+}
+
+check_routing() {
+	wait_for_feeds
+	check_tables mv-kafka "$base" "$@"
+	check_tables mv-mysql "$base"
 }
 
 output_log_id() {
@@ -68,7 +70,7 @@ cutover() {
 	new_log=$(output_log_id)
 	echo "Cutover replaced parent $old_parent with $parent, output log $old_log with $new_log"
 	[[ "$old_parent" != "$parent" && -n "$old_log" && -n "$new_log" && "$old_log" != "$new_log" ]]
-	check_routing "$base" "$parent" "$child"
+	check_routing "$parent" "$child"
 }
 
 trap 'stop_test "$WORK_DIR"' EXIT
@@ -107,19 +109,29 @@ upstream "USE mv_it;
 base=$(get_table_id mv_it src)
 parent=$(get_table_id mv_it mv_parent)
 child=$(get_table_id mv_it mv_child)
-check_routing "$base" "$parent" "$child"
+check_routing "$parent" "$child"
 [[ "$(downstream "SHOW TABLES FROM mv_it")" == src ]]
+
+# The LIKE target is an ordinary table. Its DDL must not wait for an MV
+# dispatcher or require the source MV to exist in MySQL.
+upstream "USE mv_it; CREATE TABLE mv_copy LIKE mv_parent; INSERT INTO mv_copy (g,s,n) VALUES (7,70,1)"
+copy_id=$(get_table_id mv_it mv_copy)
+wait_for_feeds
+check_tables mv-kafka "$base" "$parent" "$child" "$copy_id"
+check_tables mv-mysql "$base" "$copy_id"
+[[ "$(downstream "SELECT s FROM mv_it.mv_copy WHERE g=7")" == 70 ]]
+upstream "DROP TABLE mv_it.mv_copy"
 
 # Group 0 is present at creation and group 2 first appears in the shadow table.
 # Only FAST refresh on the active IDs should emit changes for the parent.
 upstream "INSERT INTO mv_it.src VALUES (2,2,20)"
 cutover
 upstream "USE mv_it; INSERT INTO src VALUES (3,3,30); REFRESH MATERIALIZED VIEW mv_parent FAST"
-check_routing "$base" "$parent" "$child"
+check_routing "$parent" "$child"
 cutover
 kill_cdc_pid "$(get_cdc_pid "$CDC_HOST" "$CDC_PORT")"
 run_cdc_server --workdir "$WORK_DIR" --binary cdc.test
-check_routing "$base" "$parent" "$child"
+check_routing "$parent" "$child"
 
 upstream "USE mv_it;
 	INSERT INTO src VALUES (4,4,40);
@@ -130,7 +142,7 @@ upstream "USE mv_it;
 	DROP MATERIALIZED VIEW LOG ON mv_parent;
 	DROP MATERIALIZED VIEW mv_parent;
 	INSERT INTO src VALUES (5,5,50);"
-check_routing "$base"
+check_routing
 [[ "$(downstream "SELECT GROUP_CONCAT(id ORDER BY id) FROM mv_it.src")" == "0,1,2,3,4,5" ]]
 [[ "$(downstream "SHOW TABLES FROM mv_it")" == src ]]
 

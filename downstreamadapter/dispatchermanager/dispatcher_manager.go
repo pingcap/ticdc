@@ -308,6 +308,7 @@ func NewDispatcherManager(
 	manager.writePathMu.Unlock()
 
 	sinkType := manager.sink.SinkType()
+	filterCfg.ReplicateMaterializedViews = sinkType == common.KafkaSinkType
 	if sinkType == common.MysqlSinkType {
 		filterCfg.TxnOrderTables = cfConfig.SinkConfig.GetTxnOrderTables(config.MySQLScheme)
 	}

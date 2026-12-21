@@ -20,6 +20,7 @@ import (
 
 	"github.com/pingcap/ticdc/pkg/common"
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
+	"github.com/pingcap/ticdc/pkg/filter"
 	"github.com/pingcap/tidb/pkg/ddl"
 	"github.com/pingcap/tidb/pkg/expression/exprstatic"
 	"github.com/pingcap/tidb/pkg/meta/metabuild"
@@ -164,6 +165,63 @@ func TestCreateTablesSQLModeSemantics(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCreateTableLikeMaterializedView(t *testing.T) {
+	const query = "CREATE TABLE IF NOT EXISTS dst.t LIKE src.mv"
+	stmt, err := parser.New().ParseOneStmt("CREATE TABLE t (a INT PRIMARY KEY, b VARCHAR(32), KEY idx(b(8))) COMMENT='copy'", "", "")
+	require.NoError(t, err)
+	target, err := ddl.BuildTableInfoWithStmt(metabuild.NewContext(), stmt.(*ast.CreateTableStmt), "utf8mb4", "utf8mb4_bin", nil)
+	require.NoError(t, err)
+	target.ID = 100
+	job := buildCreateTableJobForTest(1, target.ID, "t", 20)
+	job.BinlogInfo.TableInfo = target
+	job.Query = query
+	args := buildPersistedDDLEventFuncArgs{
+		job:         job,
+		databaseMap: map[int64]*BasicDatabaseInfo{1: {Name: "dst"}, 2: {Name: "src"}},
+		tableMap: map[int64]*BasicTableInfo{
+			200: {SchemaID: 2, Name: "mv", IsMaterializedView: true},
+			201: {SchemaID: 2, Name: "$mlog$mv", IsMaterializedViewLog: true},
+		},
+	}
+	raw, err := buildPersistedDDLEventForCreateTable(args)
+	require.NoError(t, err)
+	require.Equal(t, query, raw.queryForFilter())
+	require.Zero(t, raw.ExtraTableID)
+	f := filter.WithoutMaterializedViews(buildTableFilterByNameForTest("*", "*"))
+	event, ok, err := buildDDLEvent(&raw, f, nil, common.DDLSpanTableID)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, []int64{common.DDLSpanTableID}, event.BlockedTables.TableIDs)
+	require.Empty(t, event.BlockedTableNames)
+	require.Len(t, event.NeedAddedTables, 1)
+	require.Equal(t, target.ID, event.NeedAddedTables[0].TableID)
+
+	stmt, err = parser.New().ParseOneStmt(event.Query, "", "")
+	require.NoError(t, err)
+	create := stmt.(*ast.CreateTableStmt)
+	require.Nil(t, create.ReferTable)
+	require.True(t, create.IfNotExists)
+	require.Equal(t, "dst", create.Table.Schema.O)
+	require.Equal(t, "t", create.Table.Name.O)
+	actual, err := ddl.BuildTableInfoWithStmt(metabuild.NewContext(), create, "utf8mb4", "utf8mb4_bin", nil)
+	require.NoError(t, err)
+	require.Equal(t, target.Comment, actual.Comment)
+	require.True(t, common.OriginalHasPKOrNotNullUK(actual))
+	require.NotNil(t, actual.FindIndexByName("idx"))
+	require.Equal(t, 8, actual.FindIndexByName("idx").Columns[0].Length)
+
+	// Batched jobs also need a standalone definition for an internal source.
+	const first = "CREATE TABLE x (id INT PRIMARY KEY)"
+	const second = "CREATE TABLE dst.t LIKE src.`$mlog$mv`"
+	args.job = buildCreateTablesJobWithQueryForTest(1, []int64{99, 100}, []string{"x", "t"}, []string{first + "; ", second}, 20)
+	args.job.BinlogInfo.MultipleTableInfos[1] = target
+	batch, err := buildPersistedDDLEventForCreateTables(args)
+	require.NoError(t, err)
+	require.Equal(t, []string{first, second}, batch.OriginalQueries)
+	require.NotContains(t, batch.Query, "LIKE")
+	require.Contains(t, batch.Query, "`idx`")
 }
 
 func TestCreateTablesManyQuotedSemicolons(t *testing.T) {

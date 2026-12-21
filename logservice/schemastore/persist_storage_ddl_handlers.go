@@ -14,6 +14,7 @@
 package schemastore
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -27,8 +28,11 @@ import (
 	cerror "github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/filter"
 	"github.com/pingcap/ticdc/pkg/sqlname"
+	"github.com/pingcap/ticdc/pkg/util"
+	"github.com/pingcap/tidb/pkg/executor"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
+	"github.com/pingcap/tidb/pkg/meta/autoid"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
@@ -833,7 +837,29 @@ func buildPersistedDDLEventForCreateTable(args buildPersistedDDLEventFuncArgs) (
 	event := buildPersistedDDLEventCommon(args)
 	event.SchemaName = getSchemaName(args.databaseMap, event.SchemaID)
 	event.TableName = event.TableInfo.Name.O
-	setReferTableForCreateTableLike(&event, args)
+	if event.Query == "" {
+		return event, nil
+	}
+	stmt, err := parser.New().ParseOneStmt(event.Query, "", "")
+	if err != nil {
+		log.Error("parse create table ddl failed",
+			zap.String("query", event.Query),
+			zap.Error(err))
+		return event, nil
+	}
+	createStmt, ok := stmt.(*ast.CreateTableStmt)
+	if !ok || createStmt.ReferTable == nil {
+		return event, nil
+	}
+	event.Query, event.ExtraTableID, err = resolveCreateTableLike(args, createStmt, event.TableInfo, event.Query)
+	if err != nil {
+		return PersistedDDLEvent{}, err
+	}
+	if event.ExtraTableID != 0 {
+		for id := range args.partitionMap[event.ExtraTableID] {
+			event.ReferTablePartitionIDs = append(event.ReferTablePartitionIDs, id)
+		}
+	}
 	return event, nil
 }
 
@@ -844,21 +870,9 @@ type createTableLikeReferSchemaInfo struct {
 	qualifyQuery bool
 }
 
-func setReferTableForCreateTableLike(event *PersistedDDLEvent, args buildPersistedDDLEventFuncArgs) {
-	if event.Query == "" {
-		return
-	}
-	stmt, err := parser.New().ParseOneStmt(event.Query, "", "")
-	if err != nil {
-		log.Error("parse create table ddl failed",
-			zap.String("query", event.Query),
-			zap.Error(err))
-		return
-	}
-	createStmt, ok := stmt.(*ast.CreateTableStmt)
-	if !ok || createStmt.ReferTable == nil {
-		return
-	}
+func resolveCreateTableLike(
+	args buildPersistedDDLEventFuncArgs, createStmt *ast.CreateTableStmt, target *model.TableInfo, query string,
+) (string, int64, error) {
 	refTable := createStmt.ReferTable.Name.O
 	// refSchema is the schema name of the table referenced by
 	// CREATE TABLE ... LIKE. It can be absent in the original query.
@@ -867,37 +881,57 @@ func setReferTableForCreateTableLike(event *PersistedDDLEvent, args buildPersist
 	if !ok {
 		log.Warn("refer schema not found for create table like",
 			zap.String("schema", referSchemaInfo.schemaName),
-			zap.String("table", refTable),
-			zap.String("query", event.Query))
-		return
+			zap.String("table", refTable))
+		return query, 0, nil
 	}
 	if referSchemaInfo.qualifyQuery {
 		createStmt.ReferTable.Schema = ast.NewCIStr(referSchemaInfo.schemaName)
-		query, err := commonEvent.Restore(createStmt)
+		qualified, err := commonEvent.Restore(createStmt)
 		if err != nil {
 			log.Warn("restore create table like ddl failed",
 				zap.String("schema", referSchemaInfo.schemaName),
-				zap.String("query", event.Query),
 				zap.Error(err))
-			return
+			return query, 0, nil
 		}
-		event.Query = query
+		query = qualified
 	}
 	refTableID, ok := findTableIDByName(args.tableMap, referSchemaInfo.schemaID, refTable)
 	if !ok {
 		log.Warn("refer table not found for create table like",
 			zap.String("schema", referSchemaInfo.schemaName),
-			zap.String("table", refTable),
-			zap.String("query", event.Query))
-		return
+			zap.String("table", refTable))
+		return query, 0, nil
 	}
-	event.ExtraTableID = refTableID
-	if partitions, ok := args.partitionMap[refTableID]; ok {
-		event.ReferTablePartitionIDs = event.ReferTablePartitionIDs[:0]
-		for id := range partitions {
-			event.ReferTablePartitionIDs = append(event.ReferTablePartitionIDs, id)
-		}
+	source := args.tableMap[refTableID]
+	if !source.IsMaterializedView && !source.IsMaterializedViewLog && !source.IsMaterializedViewShadow {
+		return query, refTableID, nil
 	}
+
+	// The LIKE target is an ordinary table. A changefeed may have neither
+	// a dispatcher nor a downstream table for the source. Persist a standalone
+	// CREATE from TiDB's target schema and omit the source from the DDL barrier.
+	if target == nil {
+		return "", 0, cerror.ErrTiDBUnexpectedJobMeta.GenWithStack("missing target schema for CREATE TABLE LIKE")
+	}
+	var buf bytes.Buffer
+	if err := executor.ConstructResultOfShowCreateTable(util.NewSessionCtx(nil), target, autoid.Allocators{}, &buf); err != nil {
+		return "", 0, cerror.WrapError(cerror.ErrTiDBUnexpectedJobMeta, err)
+	}
+	stmt, err := parser.New().ParseOneStmt(buf.String(), "", "")
+	if err != nil {
+		return "", 0, cerror.WrapError(cerror.ErrTiDBUnexpectedJobMeta, err)
+	}
+	standalone, ok := stmt.(*ast.CreateTableStmt)
+	if !ok {
+		return "", 0, cerror.ErrTiDBUnexpectedJobMeta.GenWithStack("expected CREATE TABLE for LIKE target %s", target.Name.O)
+	}
+	standalone.Table = createStmt.Table
+	standalone.IfNotExists = createStmt.IfNotExists
+	query, err = commonEvent.Restore(standalone)
+	if err != nil {
+		return "", 0, cerror.WrapError(cerror.ErrTiDBUnexpectedJobMeta, err)
+	}
+	return query, 0, nil
 }
 
 func resolveCreateTableLikeReferSchema(
@@ -1648,13 +1682,19 @@ func buildPersistedDDLEventForCreateTables(args buildPersistedDDLEventFuncArgs) 
 		}
 		event.OriginalQueries = make([]string, 0, len(stmts))
 		queries := make([]string, 0, len(stmts))
-		for _, stmt := range stmts {
+		for i, stmt := range stmts {
 			// TiDB adds separators when it batches independent CREATE jobs.
 			query := strings.TrimSpace(stmt.OriginalText())
 			event.OriginalQueries = append(event.OriginalQueries, strings.TrimSpace(strings.TrimSuffix(query, ";")))
 			query, err = commonEvent.Restore(stmt)
 			if err != nil {
 				return PersistedDDLEvent{}, cerror.WrapError(cerror.ErrTiDBUnexpectedJobMeta, err)
+			}
+			if create, ok := stmt.(*ast.CreateTableStmt); ok && create.ReferTable != nil {
+				query, _, err = resolveCreateTableLike(args, create, event.MultipleTableInfos[i], query)
+				if err != nil {
+					return PersistedDDLEvent{}, err
+				}
 			}
 			queries = append(queries, query)
 		}
@@ -2284,8 +2324,11 @@ func updateSchemaMetadataForCreateTables(args updateSchemaMetadataFuncArgs) {
 	for _, info := range args.event.MultipleTableInfos {
 		args.addTableToDB(info.ID, args.event.SchemaID)
 		args.tableMap[info.ID] = &BasicTableInfo{
-			SchemaID: args.event.SchemaID,
-			Name:     info.Name.O,
+			SchemaID:                 args.event.SchemaID,
+			Name:                     info.Name.O,
+			IsMaterializedView:       isMaterializedViewTable(info),
+			IsMaterializedViewLog:    isMaterializedViewLogTable(info),
+			IsMaterializedViewShadow: info.MaterializedViewShadow != nil,
 		}
 		if isPartitionTable(info) {
 			partitionInfo := make(BasicPartitionInfo)
@@ -2908,6 +2951,9 @@ func buildDDLEventForRecoverSchema(rawEvent *PersistedDDLEvent, tableFilter filt
 	ddlEvent.MultipleTableInfos = make([]*common.TableInfo, 0, len(rawEvent.MultipleTableInfos))
 	ddlEvent.TableNameChange = &commonEvent.TableNameChange{}
 	for _, tableInfo := range rawEvent.MultipleTableInfos {
+		if isMaterializedViewInternalTable(tableInfo) {
+			continue
+		}
 		filtered, notSync, err := filterDDL(
 			tableFilter, rawEvent.SchemaName, tableInfo.Name.O, rawEvent.queryForFilter(),
 			model.ActionType(rawEvent.Type), tableInfo, rawEvent.StartTs)

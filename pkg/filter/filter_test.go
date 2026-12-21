@@ -1230,6 +1230,28 @@ func TestSharedFilterStorage_ForceReplicateFieldDifference(t *testing.T) {
 	assertFilterInstancesDifferent(t, filter1, filter2)
 }
 
+func TestSharedFilterStorageMaterializedViewSelection(t *testing.T) {
+	storage := &SharedFilterStorage{m: make(map[common.ChangeFeedID]FilterWithConfig)}
+	id := createTestChangeFeedID("test-changefeed")
+	cfg := createTestFilterConfig()
+	cfg.ForceReplicate = true
+	kafkaCfg := *cfg
+	kafkaCfg.ReplicateMaterializedViews = true
+	mv := &common.TableInfo{MaterializedView: true}
+	for _, c := range []*eventpb.FilterConfig{cfg, &kafkaCfg, cfg} {
+		f, err := storage.GetOrSetFilter(id, c, "UTC")
+		require.NoError(t, err)
+		require.True(t, f.IsEligibleTable(&common.TableInfo{}))
+		require.Equal(t, c.ReplicateMaterializedViews, f.IsEligibleTable(mv))
+		for _, action := range []model.ActionType{
+			model.ActionCreateMaterializedView, model.ActionMViewRefreshOutOfPlaceCutover,
+			model.ActionDropMaterializedView, model.ActionDropTable,
+		} {
+			require.Equal(t, !c.ReplicateMaterializedViews, f.ShouldDiscardDDL("test", "mv", action, mv))
+		}
+	}
+}
+
 func TestSharedFilterStorage_RulesFieldDifference(t *testing.T) {
 	storage := &SharedFilterStorage{
 		m: make(map[common.ChangeFeedID]FilterWithConfig),

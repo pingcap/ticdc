@@ -82,6 +82,24 @@ type DMLFilterContext struct {
 	EnableIgnoreUpdateOnlyColumns bool
 }
 
+// WithoutMaterializedViews excludes MVs from both snapshots and incremental DDL
+// without changing the filter shared by the primary and redo dispatchers.
+func WithoutMaterializedViews(f Filter) Filter {
+	return &withoutMaterializedViews{Filter: f}
+}
+
+type withoutMaterializedViews struct {
+	Filter
+}
+
+func (f *withoutMaterializedViews) IsEligibleTable(info *common.TableInfo) bool {
+	return !info.IsMaterializedView() && f.Filter.IsEligibleTable(info)
+}
+
+func (f *withoutMaterializedViews) ShouldDiscardDDL(schema, table string, ddlType timodel.ActionType, info *common.TableInfo) bool {
+	return info.IsMaterializedView() || f.Filter.ShouldDiscardDDL(schema, table, ddlType, info)
+}
+
 // filter implements Filter.
 type filter struct {
 	// tableFilter is used to filter in dml/ddl event by table name.
@@ -338,6 +356,9 @@ func (s *SharedFilterStorage) GetOrSetFilter(
 	if err != nil {
 		return nil, err
 	}
+	if !cfg.ReplicateMaterializedViews {
+		f = WithoutMaterializedViews(f)
+	}
 	s.m[changeFeedID] = FilterWithConfig{
 		Filter:   f,
 		config:   cfg,
@@ -369,5 +390,6 @@ func isFilterConfigEqual(cfg1, cfg2 *eventpb.FilterConfig) bool {
 	// Compare only the configuration that affects replication filtering.
 	return cfg1.CaseSensitive == cfg2.CaseSensitive &&
 		cfg1.ForceReplicate == cfg2.ForceReplicate &&
+		cfg1.ReplicateMaterializedViews == cfg2.ReplicateMaterializedViews &&
 		proto.Equal(cfg1.FilterConfig, cfg2.FilterConfig)
 }
