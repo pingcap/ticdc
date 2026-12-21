@@ -1,15 +1,15 @@
 # Materialized view replication to Kafka
 
-A TiDB materialized view (MV) stores a query result in a physical table.
-TiDB computes the result at creation and updates it on refresh. TiCDC
-replicates changes to the stored result. A base table write alone produces
-no MV event.
+A TiDB materialized view (MV) stores the result of a query in a physical
+table. TiDB computes the result when it creates the MV and updates the
+stored rows on each refresh.
 
-A changefeed selects an MV by name, but TiCDC reads row changes by
-physical table ID. An out-of-place refresh preserves the name and replaces
-the physical table. **TiCDC handles MV-specific DDL to track the active
-physical IDs.** With that mapping in place, TiCDC replicates row changes
-to Kafka through the same path as for a regular table.
+TiCDC handles MV-specific DDL to map each MV to its active physical table.
+It records the mapping when TiDB creates the MV, updates it when an
+out-of-place refresh switches tables, and removes it when TiDB drops the MV.
+
+With this mapping in place, TiCDC replicates row changes from the active
+table to Kafka just as it does for a regular table.
 
 ## 1. Replication scope
 
