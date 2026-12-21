@@ -29,6 +29,7 @@ import (
 	"github.com/pingcap/log"
 	"github.com/pingcap/ticdc/pkg/common"
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
+	cerror "github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/filter"
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
@@ -3022,6 +3023,62 @@ func TestActionCreateMaterializedViewDDL(t *testing.T) {
 	checkDroppedState(t, pStorage)
 }
 
+func TestCreateMaterializedViewRejectsInvalidArgs(t *testing.T) {
+	storage := newPersistentStorageForTest(t.TempDir(), nil)
+	defer storage.close()
+	require.NoError(t, storage.handleDDLJob(buildCreateSchemaJobForTest(100, "test", 1000)))
+	require.NoError(t, storage.handleDDLJob(buildCreateTableJobForTest(100, 150, "base_150", 1005)))
+
+	for _, tc := range []struct {
+		name    string
+		version model.JobVersion
+		rawArgs string
+	}{
+		{"malformed", model.JobVersion2, `{`},
+		{"missing table info", model.JobVersion2, `{}`},
+		{"empty positional args", model.JobVersion1, `[]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			job := buildCreateMaterializedViewJobForTest(100, 200, "mv", []int64{150}, "select * from base_150", 1010)
+			job.ClearDecodedArgs()
+			job.Version = tc.version
+			job.RawArgs = json.RawMessage(tc.rawArgs)
+
+			// The base table in BinlogInfo already exists. The invalid job must
+			// fail instead of being reported as a duplicate of that table.
+			require.ErrorIs(t, storage.handleDDLJob(job), cerror.ErrInvalidDDLJob)
+			require.Equal(t, []uint64{1000, 1005}, storage.tableTriggerDDLHistory)
+			_, err := buildPersistedDDLEventForCreateMaterializedView(buildPersistedDDLEventFuncArgs{
+				job: job, databaseMap: storage.databaseMap,
+			})
+			require.ErrorIs(t, err, cerror.ErrInvalidDDLJob)
+		})
+	}
+}
+
+func TestBuildCreateTableQueryForMaterializedViewPrimaryKey(t *testing.T) {
+	col := &model.ColumnInfo{Name: ast.NewCIStr("payload"), FieldType: *types.NewFieldType(mysql.TypeBlob)}
+	col.SetCharset(charset.CharsetBin)
+	col.AddFlag(mysql.PriKeyFlag)
+	key := &model.IndexColumn{Name: col.Name, Offset: 0, Length: 16}
+	info := &model.TableInfo{
+		Columns: []*model.ColumnInfo{col},
+		Indices: []*model.IndexInfo{{Primary: true, Unique: true, Columns: []*model.IndexColumn{key}}},
+	}
+	event := &PersistedDDLEvent{SchemaName: "test", TableName: "mv", TableInfo: info}
+	require.Contains(t, buildCreateTableQueryForMaterializedView(event), "PRIMARY KEY (`payload`(16))")
+
+	col.Hidden = true
+	require.NotContains(t, buildCreateTableQueryForMaterializedView(event), "PRIMARY KEY")
+	col.Hidden = false
+	key.Offset = 1
+	require.NotContains(t, buildCreateTableQueryForMaterializedView(event), "PRIMARY KEY")
+
+	handle := newEligibleTableInfoForTest(200, "mv")
+	handle.Indices = nil
+	require.Equal(t, []string{"`a`"}, getPrimaryKeyColumnNames(handle))
+}
+
 func TestBuildCreateTableQueryForMaterializedViewColumnTypes(t *testing.T) {
 	newColumn := func(name string, tp byte, configure func(*types.FieldType)) *model.ColumnInfo {
 		fieldType := types.NewFieldType(tp)
@@ -3469,7 +3526,9 @@ func TestActionMViewRefreshOutOfPlaceCutoverDDLReplacesOutputMLog(t *testing.T) 
 	createMViewJob := buildCreateMaterializedViewJobForTest(
 		schemaID, oldMViewID, mviewName, []int64{baseTableID}, "select * from t_base", 1010,
 	)
-	getCreateMaterializedViewTableInfo(createMViewJob).MaterializedViewBase = &model.MaterializedViewBaseInfo{
+	createMViewInfo, err := getCreateMaterializedViewTableInfo(createMViewJob)
+	require.NoError(t, err)
+	createMViewInfo.MaterializedViewBase = &model.MaterializedViewBaseInfo{
 		MLogID: oldMLogID,
 	}
 

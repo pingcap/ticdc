@@ -1,0 +1,143 @@
+#!/bin/bash
+
+set -euo pipefail
+
+# Run both feeds against the same DDL history. Only the Kafka job needs a broker.
+if [ "$1" != kafka ]; then
+	exit 0
+fi
+
+CUR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+source "$CUR/../_utils/test_prepare"
+WORK_DIR="$OUT_DIR/$TEST_NAME"
+TOPIC="ticdc-materialized-view-$RANDOM"
+API="http://$CDC_HOST:$CDC_PORT/api/v2/changefeeds"
+enable_mv=""
+
+upstream() {
+	mysql -uroot -h"$UP_TIDB_HOST" -P"$UP_TIDB_PORT" -N -B -e "$enable_mv $1"
+}
+
+downstream() {
+	mysql -uroot -h"$DOWN_TIDB_HOST" -P"$DOWN_TIDB_PORT" -N -B -e "$1"
+}
+
+# Wait for both sinks to finish all previous writes before checking for missing
+# or unexpected events. This also distinguishes local completion from a stall.
+wait_for_feeds() {
+	local ts state
+	ts=$(upstream "BEGIN; SELECT TIDB_CURRENT_TSO(); COMMIT;")
+	[[ "$ts" =~ ^[1-9][0-9]+$ ]]
+	for _ in $(seq 1 90); do
+		state=$(curl -fsS --max-time 5 "$API?keyspace=$KEYSPACE_NAME")
+		if jq -e --argjson ts "$ts" '
+			[.items[] | select(.id == "mv-kafka" or .id == "mv-mysql")] |
+			length == 2 and all(.state == "normal" and .checkpoint_tso > $ts)
+		' <<<"$state" >/dev/null; then
+			return
+		fi
+		sleep 1
+	done
+	echo "Changefeeds did not pass $ts: $state" >&2
+	return 1
+}
+
+check_routing() {
+	local feed actual expected
+	wait_for_feeds
+	# Both feeds schedule the same physical IDs and the DDL dispatcher (0).
+	# Only the sink writes differ.
+	expected=$(printf '%s\n' 0 "$@" | jq -sc 'sort')
+	for feed in mv-kafka mv-mysql; do
+		actual=$(curl -fsS "$API/$feed/tables?keyspace=$KEYSPACE_NAME" | jq -c '[.items[].table_ids[]] | sort')
+		echo "$feed scheduled IDs $actual, expected $expected"
+		[[ "$actual" == "$expected" ]]
+	done
+}
+
+output_log_id() {
+	upstream "SELECT mlog_id FROM information_schema.tidb_mlogs
+		WHERE table_schema='mv_it' AND base_table_name='mv_parent'"
+}
+
+cutover() {
+	local old_parent=$parent old_log new_log
+	old_log=$(output_log_id)
+	upstream "USE mv_it; REFRESH MATERIALIZED VIEW mv_parent COMPLETE OUT OF PLACE"
+	parent=$(get_table_id mv_it mv_parent)
+	new_log=$(output_log_id)
+	echo "Cutover replaced parent $old_parent with $parent, output log $old_log with $new_log"
+	[[ "$old_parent" != "$parent" && -n "$old_log" && -n "$new_log" && "$old_log" != "$new_log" ]]
+	check_routing "$base" "$parent" "$child"
+}
+
+trap 'stop_test "$WORK_DIR"' EXIT
+mkdir -p "$WORK_DIR"
+start_tidb_cluster --workdir "$WORK_DIR"
+run_cdc_server --workdir "$WORK_DIR" --binary cdc.test
+
+# The 8.5 MV branch has no session switch. On master each SQL connection
+# needs to enable materialized views.
+mv_setting=$(upstream "SHOW VARIABLES LIKE 'tidb_mview_enable'")
+if [[ -n "$mv_setting" ]]; then
+	enable_mv="SET SESSION tidb_mview_enable=ON;"
+fi
+printf '[filter]\nrules = ["mv_it.*"]\n' >"$WORK_DIR/feed.toml"
+cdc_cli_changefeed create -c mv-mysql --config="$WORK_DIR/feed.toml" \
+	--sink-uri="mysql://root:@$DOWN_TIDB_HOST:$DOWN_TIDB_PORT/"
+
+upstream "CREATE DATABASE mv_it; USE mv_it;
+	CREATE TABLE src(id INT PRIMARY KEY, g INT NOT NULL, v INT NOT NULL);
+	CREATE MATERIALIZED VIEW LOG ON src(g,v);
+	INSERT INTO src VALUES (0,0,5);"
+# Create a wildcard feed when an MLog already exists. Do not ignore ineligible
+# tables or use force-replicate to bypass validation.
+cdc_cli_changefeed create -c mv-kafka --config="$WORK_DIR/feed.toml" \
+	--sink-uri="kafka://127.0.0.1:9092/$TOPIC?protocol=canal-json&partition-num=1&enable-tidb-extension=true" </dev/null
+
+upstream "USE mv_it;
+	CREATE MATERIALIZED VIEW mv_parent(g,s,n) REFRESH FAST AS
+		SELECT g,SUM(v),COUNT(*) FROM src GROUP BY g;
+	CREATE MATERIALIZED VIEW LOG ON mv_parent(g,s,n);
+	CREATE MATERIALIZED VIEW mv_child(g,s,n,nn) REFRESH FAST AS
+		SELECT g,SUM(s),COUNT(*),COUNT(s) FROM mv_parent GROUP BY g;
+	INSERT INTO src VALUES (1,1,10);
+	REFRESH MATERIALIZED VIEW mv_parent FAST;
+	REFRESH MATERIALIZED VIEW mv_child FAST;"
+base=$(get_table_id mv_it src)
+parent=$(get_table_id mv_it mv_parent)
+child=$(get_table_id mv_it mv_child)
+check_routing "$base" "$parent" "$child"
+[[ "$(downstream "SHOW TABLES FROM mv_it")" == src ]]
+
+# Group 0 is present at creation and group 2 first appears in the shadow table.
+# Only FAST refresh on the active IDs should emit changes for the parent.
+upstream "INSERT INTO mv_it.src VALUES (2,2,20)"
+cutover
+upstream "USE mv_it; INSERT INTO src VALUES (3,3,30); REFRESH MATERIALIZED VIEW mv_parent FAST"
+check_routing "$base" "$parent" "$child"
+cutover
+kill_cdc_pid "$(get_cdc_pid "$CDC_HOST" "$CDC_PORT")"
+run_cdc_server --workdir "$WORK_DIR" --binary cdc.test
+check_routing "$base" "$parent" "$child"
+
+upstream "USE mv_it;
+	INSERT INTO src VALUES (4,4,40);
+	REFRESH MATERIALIZED VIEW mv_parent FAST;"
+[[ "$(upstream "SELECT GROUP_CONCAT(g ORDER BY g) FROM mv_it.mv_parent")" == "0,1,2,3,4" ]]
+upstream "USE mv_it;
+	DROP MATERIALIZED VIEW mv_child;
+	DROP MATERIALIZED VIEW LOG ON mv_parent;
+	DROP MATERIALIZED VIEW mv_parent;
+	INSERT INTO src VALUES (5,5,50);"
+check_routing "$base"
+[[ "$(downstream "SELECT GROUP_CONCAT(id ORDER BY id) FROM mv_it.src")" == "0,1,2,3,4,5" ]]
+[[ "$(downstream "SHOW TABLES FROM mv_it")" == src ]]
+
+# Canal-JSON carries the marker table name on both CREATE and INSERT.
+# Consume through the INSERT on the same partition after both DROP events.
+upstream "CREATE TABLE mv_it.mv_done(id INT PRIMARY KEY); INSERT INTO mv_it.mv_done VALUES (1)"
+kafka_dump --topic "$TOPIC" --until-table mv_done --until-count 2 >"$WORK_DIR/events.jsonl"
+python3 "$CUR/check_events.py" "$WORK_DIR/events.jsonl"
+kill_cdc_pid "$(get_cdc_pid "$CDC_HOST" "$CDC_PORT")"
+check_logs "$WORK_DIR"

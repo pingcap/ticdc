@@ -945,33 +945,29 @@ func resolveCreateTableLikeReferSchema(
 }
 
 func buildPersistedDDLEventForCreateMaterializedView(args buildPersistedDDLEventFuncArgs) (PersistedDDLEvent, error) {
+	tableInfo, err := getCreateMaterializedViewTableInfo(args.job)
+	if err != nil {
+		return PersistedDDLEvent{}, err
+	}
 	event := buildPersistedDDLEventCommon(args)
 	event.SchemaName = getSchemaName(args.databaseMap, event.SchemaID)
-	event.TableInfo = getCreateMaterializedViewTableInfo(args.job)
+	event.TableInfo = tableInfo
 	event.TableID = event.TableInfo.ID
 	event.TableName = event.TableInfo.Name.O
 	return event, nil
 }
 
-func getCreateMaterializedViewTableInfo(job *model.Job) *model.TableInfo {
+func getCreateMaterializedViewTableInfo(job *model.Job) (*model.TableInfo, error) {
+	// BinlogInfo.TableInfo may describe the base table. Using it for duplicate
+	// detection would silently skip the MV when the base table already exists.
 	args, err := model.GetCreateMaterializedViewArgs(job)
-	if err == nil && args != nil && args.TableInfo != nil {
-		return args.TableInfo
+	if err != nil {
+		return nil, cerror.WrapError(cerror.ErrInvalidDDLJob, err, job.ID)
 	}
-	if job.BinlogInfo != nil && job.BinlogInfo.TableInfo != nil {
-		log.Warn("fallback to binlog table info for create materialized view",
-			zap.Error(err),
-			zap.Int64("jobID", job.ID),
-			zap.Int64("tableID", job.TableID),
-			zap.String("tableName", job.TableName))
-		return job.BinlogInfo.TableInfo
+	if args == nil || !isMaterializedViewTable(args.TableInfo) {
+		return nil, cerror.ErrInvalidDDLJob.GenWithStackByArgs(job.ID)
 	}
-	log.Panic("table info not found for create materialized view",
-		zap.Error(err),
-		zap.Int64("jobID", job.ID),
-		zap.Int64("tableID", job.TableID),
-		zap.String("tableName", job.TableName))
-	return nil
+	return args.TableInfo, nil
 }
 
 func buildPersistedDDLEventForCreateMaterializedViewLog(args buildPersistedDDLEventFuncArgs) (PersistedDDLEvent, error) {
@@ -3201,12 +3197,12 @@ func getIndexColumnDefinitions(tableInfo *model.TableInfo, index *model.IndexInf
 
 func getPrimaryKeyColumnNames(tableInfo *model.TableInfo) []string {
 	for _, index := range tableInfo.Indices {
-		if !index.Primary {
+		if index == nil || !index.Primary {
 			continue
 		}
-		columnNames := make([]string, 0, len(index.Columns))
-		for _, indexColumn := range index.Columns {
-			columnNames = append(columnNames, common.QuoteName(indexColumn.Name.O))
+		columnNames, ok := getIndexColumnDefinitions(tableInfo, index)
+		if !ok {
+			return nil
 		}
 		return columnNames
 	}

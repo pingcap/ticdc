@@ -2,7 +2,8 @@
 
 TiCDC routes a TiDB materialized view (MV) as a physical table. Kafka receives
 ordinary table DDL and row changes for the MV. The MV definition and refresh
-schedule stay in TiDB.
+schedule stay in TiDB. See the [replication design](design/materialized-view-replication.md)
+for a cutover example and the recovery procedure.
 
 ## DDL and table routing
 
@@ -32,5 +33,7 @@ is enabled.
 
 Use `create table` and `drop table` in `ignore-event` rules to match MV creation
 and removal. Use `mview refresh out of place cutover` to match a cutover.
-`ignore-sql` matches the original TiDB SQL. Cutovers always update table
-routing for matching tables and produce no downstream DDL.
+For MV-specific jobs, `ignore-sql` matches the original TiDB SQL when available.
+When TiDB records a drop as an ordinary table drop, the rule matches the
+per-table `DROP TABLE` statement. Cutovers always update table routing for
+matching tables and produce no downstream DDL.
