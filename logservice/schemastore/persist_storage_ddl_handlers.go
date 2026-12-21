@@ -1011,8 +1011,7 @@ func buildPersistedDDLEventForCreateMaterializedView(args buildPersistedDDLEvent
 }
 
 func getCreateMaterializedViewTableInfo(job *model.Job) (*model.TableInfo, error) {
-	// BinlogInfo.TableInfo may describe the base table. Using it for duplicate
-	// detection would silently skip the MV when the base table already exists.
+	// The job arguments contain the MV schema even when BinlogInfo.TableInfo describes a base table.
 	args, err := model.GetCreateMaterializedViewArgs(job)
 	if err != nil {
 		return nil, cerror.WrapError(cerror.ErrInvalidDDLJob, err, job.ID)

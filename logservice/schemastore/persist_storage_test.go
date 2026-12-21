@@ -3012,6 +3012,12 @@ func TestActionCreateMaterializedViewDDL(t *testing.T) {
 
 	pStorage.close()
 	pStorage = loadPersistentStorageFromPathForTest(dbPath, math.MaxUint64)
+	// A replayed CREATE can be skipped by MV ID without decoding its arguments.
+	duplicate := buildCreateMaterializedViewJobForTest(
+		schemaID, mviewID, mviewName, []int64{baseTableID}, "select * from t_base", 1015)
+	duplicate.ClearDecodedArgs()
+	duplicate.RawArgs = nil
+	require.NoError(t, pStorage.handleDDLJob(duplicate))
 	checkCreatedState(t, pStorage)
 
 	require.NoError(t, pStorage.handleDDLJob(buildDropMaterializedViewJobForTest(schemaID, mviewID, 1020)))

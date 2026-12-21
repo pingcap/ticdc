@@ -790,10 +790,9 @@ func isAddFullTextIndexDDL(job *model.Job) bool {
 func (p *persistentStorage) handleDDLJob(job *model.Job) error {
 	p.mu.Lock()
 
-	skip, err := shouldSkipDDL(job, p.tableMap)
-	if err != nil || skip {
+	if shouldSkipDDL(job, p.tableMap) {
 		p.mu.Unlock()
-		return err
+		return nil
 	}
 
 	// ALTER TABLE t2 ADD FULLTEXT INDEX (b) WITH PARSER standard;
@@ -911,7 +910,7 @@ func (p *persistentStorage) handleDDLJob(job *model.Job) error {
 	return nil
 }
 
-func shouldSkipDDL(job *model.Job, tableMap map[int64]*BasicTableInfo) (bool, error) {
+func shouldSkipDDL(job *model.Job, tableMap map[int64]*BasicTableInfo) bool {
 	switch job.Type {
 	// Skipping create-table-like actions when the table already exists:
 	// 1. It is possible to receive ActionCreateTable and ActionCreateTables multiple times,
@@ -925,28 +924,27 @@ func shouldSkipDDL(job *model.Job, tableMap map[int64]*BasicTableInfo) (bool, er
 		model.ActionCreateMaterializedView,
 		model.ActionCreateMaterializedViewShadow,
 		model.ActionCreateMaterializedViewLog:
-		tableInfo := job.BinlogInfo.TableInfo
+		var tableID int64
 		switch job.Type {
 		case model.ActionCreateMaterializedView:
-			var err error
-			tableInfo, err = getCreateMaterializedViewTableInfo(job)
-			if err != nil {
-				return false, err
-			}
+			// job.TableID identifies the MV even when BinlogInfo.TableInfo describes a base table.
+			tableID = job.TableID
 		case model.ActionCreateMaterializedViewLog:
-			tableInfo = getCreateMaterializedViewLogTableInfo(job)
+			tableID = getCreateMaterializedViewLogTableInfo(job).ID
+		default:
+			tableID = job.BinlogInfo.TableInfo.ID
 		}
 		// Note: partition table's logical table id is also in tableMap
-		if _, ok := tableMap[tableInfo.ID]; ok {
+		if _, ok := tableMap[tableID]; ok {
 			log.Debug("table already exists. ignore DDL",
 				zap.Int64("schemaID", job.SchemaID),
 				zap.String("schemaName", job.SchemaName),
-				zap.Int64("tableID", job.TableID),
+				zap.Int64("tableID", tableID),
 				zap.String("tableName", job.TableName),
 				zap.String("DDL", job.Query),
 				zap.Int64("schemaVersion", job.BinlogInfo.SchemaVersion),
 				zap.Uint64("finishedTs", job.BinlogInfo.FinishedTS))
-			return true, nil
+			return true
 		}
 	case model.ActionCreateTables:
 		// For duplicate create tables ddl job, the tables in the job should be same, check the first table is enough
@@ -959,7 +957,7 @@ func shouldSkipDDL(job *model.Job, tableMap map[int64]*BasicTableInfo) (bool, er
 				zap.String("DDL", job.Query),
 				zap.Int64("schemaVersion", job.BinlogInfo.SchemaVersion),
 				zap.Uint64("finishedTs", job.BinlogInfo.FinishedTS))
-			return true, nil
+			return true
 		}
 	// DDLs ignored
 	case model.ActionLockTable,
@@ -994,9 +992,9 @@ func shouldSkipDDL(job *model.Job, tableMap map[int64]*BasicTableInfo) (bool, er
 			zap.Int64("jobID", job.ID),
 			zap.Uint64("finishedTs", job.BinlogInfo.FinishedTS),
 			zap.Any("type", job.Type))
-		return true, nil
+		return true
 	}
-	return false, nil
+	return false
 }
 
 func getDDLHandler(rawEvent *PersistedDDLEvent) *persistStorageDDLHandler {
