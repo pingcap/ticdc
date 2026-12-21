@@ -82,14 +82,24 @@ func TestDebeziumConfluentAvroEncodeRowEvent(t *testing.T) {
 			bin varbinary(16),
 			price decimal(10, 4),
 			ubig bigint unsigned,
-			v bigint null
+			v bigint null,
+			doubled int generated always as (id * 2) virtual,
+			excluded int generated always as (id * 3) virtual
 		)`)
 	defer helper.Close()
 
 	dmls := helper.helper.DML2Event("test", "foo",
-		"insert into foo values (1, 'alice', x'010203', 12.3400, 18446744073709551615, null)")
+		"insert into foo (id, name, bin, price, ubig, v) values (1, 'alice', x'010203', 12.3400, 18446744073709551615, null)")
 	row, ok := dmls.GetNextRow()
 	require.True(t, ok)
+
+	selectors, err := columnselector.New(&config.SinkConfig{
+		ColumnSelectors: []*config.ColumnSelector{{
+			Matcher: []string{"test.foo"},
+			Columns: []string{"*", "!excluded"},
+		}},
+	}, true)
+	require.NoError(t, err)
 
 	cfg := common.NewConfig(config.ProtocolDebeziumAvro)
 	cfg.AvroConfluentSchemaRegistry = "http://127.0.0.1:8081"
@@ -105,7 +115,7 @@ func TestDebeziumConfluentAvroEncodeRowEvent(t *testing.T) {
 		TableInfo:      helper.tableInfo,
 		CommitTs:       1,
 		Event:          row,
-		ColumnSelector: columnselector.NewDefaultColumnSelector(),
+		ColumnSelector: selectors.Get("test", "foo"),
 		Callback:       func() {},
 	}))
 
@@ -132,6 +142,9 @@ func TestDebeziumConfluentAvroEncodeRowEvent(t *testing.T) {
 	require.Equal(t, []byte{1, 2, 3}, unwrapAvroUnionForTest(t, after["bin"], "bytes"))
 	require.Equal(t, "18446744073709551615", unwrapAvroUnionForTest(t, after["ubig"], "string"))
 	require.Nil(t, after["v"])
+	require.Contains(t, after, "doubled")
+	require.Nil(t, after["doubled"])
+	require.NotContains(t, after, "excluded")
 
 	source, ok := value["source"].(map[string]any)
 	require.True(t, ok)
