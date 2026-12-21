@@ -221,7 +221,7 @@ func (c *Controller) FinishBootstrap(
 }
 
 func bootstrapTableFilters(f filter.Filter, sinkScheme string) (primary, redo filter.Filter) {
-	withoutMV := filter.WithoutMaterializedViews(f)
+	withoutMV := filter.ExcludeMaterializedViews(f)
 	if config.IsKafkaScheme(sinkScheme) {
 		return f, withoutMV
 	}

@@ -190,7 +190,7 @@ func TestCreateTableLikeMaterializedView(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, query, raw.queryForFilter())
 	require.Zero(t, raw.ExtraTableID)
-	f := filter.WithoutMaterializedViews(buildTableFilterByNameForTest("*", "*"))
+	f := filter.ExcludeMaterializedViews(buildTableFilterByNameForTest("*", "*"))
 	event, ok, err := buildDDLEvent(&raw, f, nil, common.DDLSpanTableID)
 	require.NoError(t, err)
 	require.True(t, ok)

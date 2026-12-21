@@ -3825,7 +3825,7 @@ func TestActionMViewRefreshOutOfPlaceCutoverDDLFilteredByTableFilter(t *testing.
 
 	// A non-Kafka feed excludes both the MV in the snapshot and the MV
 	// reconstructed from DDL history, including its replacement table.
-	nonKafka := filter.WithoutMaterializedViews(buildTableFilterByNameForTest(schemaName, "*"))
+	nonKafka := filter.ExcludeMaterializedViews(buildTableFilterByNameForTest(schemaName, "*"))
 	for _, ts := range []uint64{1010, 1030} {
 		tables, err := pStorage.getAllPhysicalTables(ts, nonKafka, nil)
 		require.NoError(t, err)
@@ -6165,7 +6165,7 @@ func TestBuildSchemaAndViewDDLEvents(t *testing.T) {
 			{SchemaID: 10, TableID: 300, Splitable: true},
 		}, events[0].NeedAddedTables)
 
-		events, err = storage.fetchTableTriggerDDLEvents(filter.WithoutMaterializedViews(f), nil, 999, 0, 10)
+		events, err = storage.fetchTableTriggerDDLEvents(filter.ExcludeMaterializedViews(f), nil, 999, 0, 10)
 		require.NoError(t, err)
 		require.Len(t, events, 1)
 		require.Len(t, events[0].MultipleTableInfos, 1)

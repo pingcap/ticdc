@@ -197,7 +197,7 @@ func newDispatcherStat(
 	}
 	// The changefeed filter reflects the primary sink, even if redo registers first.
 	if common.IsRedoMode(info.GetMode()) && info.GetFilterConfig().GetReplicateMaterializedViews() {
-		dispStat.filter = filter.WithoutMaterializedViews(changefeedStatus.filter)
+		dispStat.filter = filter.ExcludeMaterializedViews(changefeedStatus.filter)
 	}
 
 	// A small value to avoid too many scan tasks at the first place.

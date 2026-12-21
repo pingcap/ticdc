@@ -82,21 +82,21 @@ type DMLFilterContext struct {
 	EnableIgnoreUpdateOnlyColumns bool
 }
 
-// WithoutMaterializedViews excludes MVs from both snapshots and incremental DDL
-// without changing the filter shared by the primary and redo dispatchers.
-func WithoutMaterializedViews(f Filter) Filter {
-	return &withoutMaterializedViews{Filter: f}
+// ExcludeMaterializedViews returns a filter that skips materialized views in
+// snapshots and incremental DDL. The original filter remains unchanged.
+func ExcludeMaterializedViews(f Filter) Filter {
+	return &materializedViewExclusionFilter{Filter: f}
 }
 
-type withoutMaterializedViews struct {
+type materializedViewExclusionFilter struct {
 	Filter
 }
 
-func (f *withoutMaterializedViews) IsEligibleTable(info *common.TableInfo) bool {
+func (f *materializedViewExclusionFilter) IsEligibleTable(info *common.TableInfo) bool {
 	return !info.IsMaterializedView() && f.Filter.IsEligibleTable(info)
 }
 
-func (f *withoutMaterializedViews) ShouldDiscardDDL(schema, table string, ddlType timodel.ActionType, info *common.TableInfo) bool {
+func (f *materializedViewExclusionFilter) ShouldDiscardDDL(schema, table string, ddlType timodel.ActionType, info *common.TableInfo) bool {
 	return info.IsMaterializedView() || f.Filter.ShouldDiscardDDL(schema, table, ddlType, info)
 }
 
@@ -357,7 +357,7 @@ func (s *SharedFilterStorage) GetOrSetFilter(
 		return nil, err
 	}
 	if !cfg.ReplicateMaterializedViews {
-		f = WithoutMaterializedViews(f)
+		f = ExcludeMaterializedViews(f)
 	}
 	s.m[changeFeedID] = FilterWithConfig{
 		Filter:   f,
