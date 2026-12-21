@@ -81,24 +81,14 @@ func TestDebeziumConfluentAvroEncodeRowEvent(t *testing.T) {
 			bin varbinary(16),
 			price decimal(10, 4),
 			ubig bigint unsigned,
-			v bigint null,
-			doubled int generated always as (id * 2) virtual,
-			excluded int generated always as (id * 3) virtual
+			v bigint null
 		)`)
 	defer helper.Close()
 
 	dmls := helper.helper.DML2Event("test", "foo",
-		"insert into foo (id, name, bin, price, ubig, v) values (1, 'alice', x'010203', 12.3400, 18446744073709551615, null)")
+		"insert into foo values (1, 'alice', x'010203', 12.3400, 18446744073709551615, null)")
 	row, ok := dmls.GetNextRow()
 	require.True(t, ok)
-
-	selectors, err := columnselector.New(&config.SinkConfig{
-		ColumnSelectors: []*config.ColumnSelector{{
-			Matcher: []string{"test.foo"},
-			Columns: []string{"*", "!excluded"},
-		}},
-	}, true)
-	require.NoError(t, err)
 
 	cfg := common.NewConfig(config.ProtocolDebeziumAvro)
 	cfg.AvroConfluentSchemaRegistry = "http://127.0.0.1:8081"
@@ -114,7 +104,7 @@ func TestDebeziumConfluentAvroEncodeRowEvent(t *testing.T) {
 		TableInfo:      helper.tableInfo,
 		CommitTs:       1,
 		Event:          row,
-		ColumnSelector: selectors.Get("test", "foo"),
+		ColumnSelector: columnselector.NewDefaultColumnSelector(),
 		Callback:       func() {},
 	}))
 
@@ -141,9 +131,6 @@ func TestDebeziumConfluentAvroEncodeRowEvent(t *testing.T) {
 	require.Equal(t, []byte{1, 2, 3}, unwrapAvroUnionForTest(t, after["bin"], "bytes"))
 	require.Equal(t, "18446744073709551615", unwrapAvroUnionForTest(t, after["ubig"], "string"))
 	require.Nil(t, after["v"])
-	require.Contains(t, after, "doubled")
-	require.Nil(t, after["doubled"])
-	require.NotContains(t, after, "excluded")
 
 	source, ok := value["source"].(map[string]any)
 	require.True(t, ok)
@@ -163,6 +150,77 @@ func TestDebeziumConfluentAvroEncodeRowEvent(t *testing.T) {
 	require.Contains(t, valueSchema, `"logicalType":"decimal"`)
 	require.NotContains(t, valueSchema, `"field":"transaction"`)
 	require.NotContains(t, valueSchema, `"field":"start_ts"`)
+}
+
+func TestDebeziumConfluentAvroEncodeVirtualColumnSchema(t *testing.T) {
+	schemamanager.SetupTestingRegistry()
+	defer schemamanager.TeardownTestingRegistry()
+
+	helper := NewSQLTestHelper(t, "t", `create table test.t (
+		a bigint primary key,
+		b bigint not null,
+		c bigint generated always as (b) virtual,
+		d bigint generated always as (b) stored
+	)`)
+	defer helper.Close()
+
+	dml, _ := helper.helper.DML2UpdateEvent("test", "t",
+		"insert into test.t (a, b) values (1, 2)",
+		"update test.t set b = 3 where a = 1")
+	update, ok := dml.GetNextRow()
+	require.True(t, ok)
+
+	selectors, err := columnselector.New(&config.SinkConfig{
+		ColumnSelectors: []*config.ColumnSelector{{
+			Matcher: []string{"test.t"},
+			Columns: []string{"*", "!c"},
+		}},
+	}, true)
+	require.NoError(t, err)
+
+	cfg := common.NewConfig(config.ProtocolDebeziumAvro)
+	cfg.AvroConfluentSchemaRegistry = "http://127.0.0.1:8081"
+	for _, tc := range []struct {
+		name     string
+		selector commonEvent.Selector
+		fields   []string
+	}{
+		{
+			name:     "default selector",
+			selector: columnselector.NewDefaultColumnSelector(),
+			fields:   []string{"a", "b", "c", "d"},
+		},
+		{
+			name:     "exclude virtual column",
+			selector: selectors.Get("test", "t"),
+			fields:   []string{"a", "b", "d"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			encoder, err := newAvroBatchEncoderForTest(t.Context(), cfg, "dbserver1")
+			require.NoError(t, err)
+			require.NoError(t, encoder.AppendRowChangedEvent(t.Context(), "dbserver1.test.t", &commonEvent.RowEvent{
+				TableInfo:      helper.tableInfo,
+				CommitTs:       1,
+				Event:          update,
+				ColumnSelector: tc.selector,
+			}))
+
+			messages := encoder.Build()
+			require.Len(t, messages, 1)
+			value := decodeConfluentAvroForTest(t, messages[0].Value)
+			for name, expected := range map[string]int64{"before": 2, "after": 3} {
+				row := unwrapAvroUnionForTest(t, value[name], "dbserver1.test.t").(map[string]any)
+				require.Len(t, row, len(tc.fields), name)
+				for _, field := range tc.fields {
+					require.Contains(t, row, field, name)
+				}
+				require.Nil(t, row["c"], name)
+				require.Equal(t, expected, unwrapAvroUnionForTest(t, row["b"], "long"), name)
+				require.Equal(t, expected, unwrapAvroUnionForTest(t, row["d"], "long"), name)
+			}
+		})
+	}
 }
 
 func TestDebeziumConfluentAvroSanitizesFullNameAndUnionBranch(t *testing.T) {
