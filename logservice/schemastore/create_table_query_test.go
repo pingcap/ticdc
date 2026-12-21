@@ -168,7 +168,7 @@ func TestCreateTablesSQLModeSemantics(t *testing.T) {
 }
 
 func TestCreateTableLikeMaterializedView(t *testing.T) {
-	const query = "CREATE TABLE IF NOT EXISTS dst.t LIKE src.mv"
+	const query = `CREATE TABLE IF NOT EXISTS dst.t LIKE src."mv"`
 	stmt, err := parser.New().ParseOneStmt("CREATE TABLE t (a INT PRIMARY KEY, b VARCHAR(32), KEY idx(b(8))) COMMENT='copy'", "", "")
 	require.NoError(t, err)
 	target, err := ddl.BuildTableInfoWithStmt(metabuild.NewContext(), stmt.(*ast.CreateTableStmt), "utf8mb4", "utf8mb4_bin", nil)
@@ -177,6 +177,7 @@ func TestCreateTableLikeMaterializedView(t *testing.T) {
 	job := buildCreateTableJobForTest(1, target.ID, "t", 20)
 	job.BinlogInfo.TableInfo = target
 	job.Query = query
+	job.SQLMode = mysql.ModeANSIQuotes
 	args := buildPersistedDDLEventFuncArgs{
 		job:         job,
 		databaseMap: map[int64]*BasicDatabaseInfo{1: {Name: "dst"}, 2: {Name: "src"}},
@@ -212,16 +213,33 @@ func TestCreateTableLikeMaterializedView(t *testing.T) {
 	require.NotNil(t, actual.FindIndexByName("idx"))
 	require.Equal(t, 8, actual.FindIndexByName("idx").Columns[0].Length)
 
-	// Batched jobs also need a standalone definition for an internal source.
+	// A merged job has no record of the session database. The unqualified
+	// source could be src.mv even though dst.mv is an ordinary table.
+	args.tableMap[202] = &BasicTableInfo{SchemaID: 1, Name: "mv"}
 	const first = "CREATE TABLE x (id INT PRIMARY KEY)"
-	const second = "CREATE TABLE dst.t LIKE src.`$mlog$mv`"
-	args.job = buildCreateTablesJobWithQueryForTest(1, []int64{99, 100}, []string{"x", "t"}, []string{first + "; ", second}, 20)
-	args.job.BinlogInfo.MultipleTableInfos[1] = target
-	batch, err := buildPersistedDDLEventForCreateTables(args)
-	require.NoError(t, err)
-	require.Equal(t, []string{first, second}, batch.OriginalQueries)
-	require.NotContains(t, batch.Query, "LIKE")
-	require.Contains(t, batch.Query, "`idx`")
+	for _, tc := range []struct {
+		query      string
+		standalone bool
+	}{
+		{"CREATE TABLE dst.t LIKE src.`$mlog$mv`", true},
+		{"CREATE TABLE dst.t LIKE mv", true},
+		{"CREATE TABLE dst.t LIKE dst.mv", false},
+		{"CREATE TABLE t LIKE mv", false},
+	} {
+		t.Run(tc.query, func(t *testing.T) {
+			args.job = buildCreateTablesJobWithQueryForTest(1, []int64{99, 100}, []string{"x", "t"}, []string{first + "; ", tc.query}, 20)
+			args.job.BinlogInfo.MultipleTableInfos[1] = target
+			batch, err := buildPersistedDDLEventForCreateTables(args)
+			require.NoError(t, err)
+			require.Equal(t, []string{first, tc.query}, batch.OriginalQueries)
+			if tc.standalone {
+				require.NotContains(t, batch.Query, "LIKE")
+				require.Contains(t, batch.Query, "`idx`")
+			} else {
+				require.Contains(t, batch.Query, "LIKE")
+			}
+		})
+	}
 }
 
 func TestCreateTablesManyQuotedSemicolons(t *testing.T) {

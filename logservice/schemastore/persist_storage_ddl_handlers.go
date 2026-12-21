@@ -877,6 +877,18 @@ func resolveCreateTableLike(
 	// refSchema is the schema name of the table referenced by
 	// CREATE TABLE ... LIKE. It can be absent in the original query.
 	refSchemaInQuery := createStmt.ReferTable.Schema.O
+	if args.job.Type == model.ActionCreateTables && refSchemaInQuery == "" && createStmt.Table.Schema.O != "" {
+		// TiDB drops the shared source metadata when merging CREATE jobs.
+		// In CREATE TABLE dst.t LIKE mv, the session database can differ
+		// from dst. Use the target definition if any matching source is an MV.
+		for _, source := range args.tableMap {
+			if isMaterializedViewObject(source) && strings.EqualFold(source.Name, refTable) {
+				standalone, err := restoreStandaloneCreateTable(createStmt, target)
+				return standalone, 0, err
+			}
+		}
+		return query, 0, nil
+	}
 	referSchemaInfo, ok := resolveCreateTableLikeReferSchema(args, refSchemaInQuery, refTable)
 	if !ok {
 		log.Warn("refer schema not found for create table like",
@@ -902,36 +914,43 @@ func resolveCreateTableLike(
 			zap.String("table", refTable))
 		return query, 0, nil
 	}
-	source := args.tableMap[refTableID]
-	if !source.IsMaterializedView && !source.IsMaterializedViewLog && !source.IsMaterializedViewShadow {
+	if !isMaterializedViewObject(args.tableMap[refTableID]) {
 		return query, refTableID, nil
 	}
+	standalone, err := restoreStandaloneCreateTable(createStmt, target)
+	return standalone, 0, err
+}
 
-	// The LIKE target is an ordinary table. A changefeed may have neither
-	// a dispatcher nor a downstream table for the source. Persist a standalone
-	// CREATE from TiDB's target schema and omit the source from the DDL barrier.
+func isMaterializedViewObject(source *BasicTableInfo) bool {
+	return source.IsMaterializedView || source.IsMaterializedViewLog || source.IsMaterializedViewShadow
+}
+
+// The LIKE target is an ordinary table. A changefeed may have neither
+// a dispatcher nor a downstream table for the source. Persist a standalone
+// CREATE from TiDB's target schema and omit the source from the DDL barrier.
+func restoreStandaloneCreateTable(createStmt *ast.CreateTableStmt, target *model.TableInfo) (string, error) {
 	if target == nil {
-		return "", 0, cerror.ErrTiDBUnexpectedJobMeta.GenWithStack("missing target schema for CREATE TABLE LIKE")
+		return "", cerror.ErrTiDBUnexpectedJobMeta.GenWithStack("missing target schema for CREATE TABLE LIKE")
 	}
 	var buf bytes.Buffer
 	if err := executor.ConstructResultOfShowCreateTable(util.NewSessionCtx(nil), target, autoid.Allocators{}, &buf); err != nil {
-		return "", 0, cerror.WrapError(cerror.ErrTiDBUnexpectedJobMeta, err)
+		return "", cerror.WrapError(cerror.ErrTiDBUnexpectedJobMeta, err)
 	}
 	stmt, err := parser.New().ParseOneStmt(buf.String(), "", "")
 	if err != nil {
-		return "", 0, cerror.WrapError(cerror.ErrTiDBUnexpectedJobMeta, err)
+		return "", cerror.WrapError(cerror.ErrTiDBUnexpectedJobMeta, err)
 	}
 	standalone, ok := stmt.(*ast.CreateTableStmt)
 	if !ok {
-		return "", 0, cerror.ErrTiDBUnexpectedJobMeta.GenWithStack("expected CREATE TABLE for LIKE target %s", target.Name.O)
+		return "", cerror.ErrTiDBUnexpectedJobMeta.GenWithStack("expected CREATE TABLE for LIKE target %s", target.Name.O)
 	}
 	standalone.Table = createStmt.Table
 	standalone.IfNotExists = createStmt.IfNotExists
-	query, err = commonEvent.Restore(standalone)
+	query, err := commonEvent.Restore(standalone)
 	if err != nil {
-		return "", 0, cerror.WrapError(cerror.ErrTiDBUnexpectedJobMeta, err)
+		return "", cerror.WrapError(cerror.ErrTiDBUnexpectedJobMeta, err)
 	}
-	return query, 0, nil
+	return query, nil
 }
 
 func resolveCreateTableLikeReferSchema(
