@@ -225,7 +225,7 @@ func (o *resumeChangefeedOptions) run(cmd *cobra.Command) error {
 		}
 		tables, err1 = o.apiClient.Changefeeds().GetAllTables(ctx, &v2.VerifyTableConfig{
 			ReplicaConfig: cf.Config,
-			SinkURI:       tableSelectionURI(cf.SinkURI),
+			SinkURI:       cf.SinkURI,
 			StartTs:       cf.CheckpointTs,
 		}, o.keyspace)
 		if err1 == nil {

@@ -149,7 +149,7 @@ func (o *updateChangefeedOptions) run(cmd *cobra.Command) error {
 
 	tables, err1 := o.apiV2Client.Changefeeds().GetAllTables(ctx, &v2.VerifyTableConfig{
 		ReplicaConfig: changefeedConfig.ReplicaConfig,
-		SinkURI:       tableSelectionURI(sinkURI),
+		SinkURI:       putil.MaskSensitiveDataInURI(sinkURI),
 		StartTs:       newInfo.CheckpointTs,
 	}, o.keyspace)
 	if err1 == nil {
