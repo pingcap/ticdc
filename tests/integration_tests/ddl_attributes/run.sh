@@ -65,6 +65,9 @@ function run() {
 	ensure 30 "run_sql 'show create table ddl_attributes.ttl_t5;' ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT} &&
 		check_contains $CREATE_TTL_SQL_CONTAINS2"
 
+	ensure 30 "run_sql 'show index from ddl_attributes.auto_presplit_t1;' ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT} &&
+		check_contains 'Key_name: idx_v'"
+
 	check_sync_diff $WORK_DIR $CUR/conf/diff_config.toml
 	cleanup_process $CDC_BINARY
 }
