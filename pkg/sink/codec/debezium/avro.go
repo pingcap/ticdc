@@ -379,18 +379,6 @@ func (c *dbzCodec) buildDebeziumAvroRowSchema(
 		}
 		fields = append(fields, fieldSchema)
 	}
-	if tableInfo.HasVirtualColumns() {
-		for _, colInfo := range tableInfo.GetColumns() {
-			if commonType.IsColCDCVisible(colInfo) {
-				continue
-			}
-			fieldSchema, err := c.buildDebeziumConnectFieldSchema(colInfo)
-			if err != nil {
-				return nil, err
-			}
-			fields = append(fields, fieldSchema)
-		}
-	}
 	return fields, nil
 }
 
