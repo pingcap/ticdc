@@ -31,6 +31,7 @@ import (
 	"github.com/tikv/client-go/v2/tikv"
 	"github.com/tikv/client-go/v2/tikvrpc"
 	"github.com/tikv/client-go/v2/txnkv"
+	"github.com/tikv/client-go/v2/txnkv/txnlock"
 	"go.uber.org/zap"
 )
 
@@ -258,34 +259,40 @@ func (r *resolver) resolve(ctx context.Context, keyspaceID uint32, regionID, max
 		}
 		for _, group := range groups.foldable {
 			recordLocks(group)
-			ttl, err := kvStorage.GetLockResolver().ResolveLocks(bo, 0, group[:1])
-			if err != nil {
-				return nil, errors.WrapError(errors.ErrUnexpected, err, "resolve scanned locks")
-			}
-			if ttl > 0 {
-				hasLiveLock = true
-				continue
-			}
-			metricResolveLockResolvedCounter.Add(1)
+			lr := kvStorage.GetLockResolver()
 			if len(group) > 1 {
-				remTTL, err := kvStorage.GetLockResolver().ResolveLocks(bo, 0, group[1:])
+				// In lite mode CheckTxnStatus handles the primary. Keep all
+				// scanned keys in one batch so client-go can deduplicate region scans.
+				probe := *group[0]
+				probe.Key = probe.Primary
+				res, err := lr.ResolveLocksWithOpts(bo, txnlock.ResolveLocksOptions{
+					Locks: []*txnkv.Lock{&probe},
+					Lite:  true,
+				})
 				if err != nil {
 					return nil, errors.WrapError(errors.ErrUnexpected, err, "resolve scanned locks")
 				}
-				if remTTL == 0 {
-					metricResolveLockResolvedCounter.Add(float64(len(group) - 1))
-				} else {
+				if res.TTL > 0 {
 					hasLiveLock = true
+					continue
 				}
+			}
+			ttl, err := lr.ResolveLocks(bo, 0, group)
+			if err != nil {
+				return nil, errors.WrapError(errors.ErrUnexpected, err, "resolve scanned locks")
+			}
+			if ttl == 0 {
+				metricResolveLockResolvedCounter.Add(float64(len(group)))
+			} else {
+				hasLiveLock = true
 			}
 		}
 		if len(groups.unfolded) > 0 || len(groups.foldable) > 0 {
 			metricResolveLockOperationDuration.Observe(time.Since(resolveStart).Seconds())
 		}
-		// Stop pagination once a live lock is encountered on this page: it
-		// already blocks progress on this region, so scanning further pages
-		// would only amplify RPCs against the same live workload.
-		if hasLiveLock {
+		// Manual Resolve stops at live locks. Checkpoint repair resumes on
+		// the next turn because later keys can hold older expired locks.
+		if hasLiveLock && !dataOnly {
 			return nil, nil
 		}
 		if nextKey == nil || dataOnly {

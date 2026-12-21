@@ -267,17 +267,22 @@ func TestLocksToResolveConservativeIsolation(t *testing.T) {
 }
 
 // countingPagedLockClient paginates MockTiKV ScanLock responses at Limit and
-// records ScanLock and CheckTxnStatus RPCs sent by client-go's LockResolver.
+// records the status checks and cleanup requests sent by client-go.
 type countingPagedLockClient struct {
 	tikv.Client
-	liveTS    map[uint64]bool
-	scanCount int
-	checkReqs []*kvrpcpb.CheckTxnStatusRequest
+	liveTS      map[uint64]bool
+	txnSize     uint64
+	scanCount   int
+	checkReqs   []*kvrpcpb.CheckTxnStatusRequest
+	resolveReqs []*kvrpcpb.ResolveLockRequest
 }
 
 func (c *countingPagedLockClient) SendRequest(ctx context.Context, addr string, req *tikvrpc.Request, timeout time.Duration) (*tikvrpc.Response, error) {
-	if req.Type == tikvrpc.CmdCheckTxnStatus {
+	switch req.Type {
+	case tikvrpc.CmdCheckTxnStatus:
 		c.checkReqs = append(c.checkReqs, req.CheckTxnStatus())
+	case tikvrpc.CmdResolveLock:
+		c.resolveReqs = append(c.resolveReqs, req.ResolveLock())
 	}
 	resp, err := c.Client.SendRequest(ctx, addr, req, timeout)
 	if err == nil && req.Type == tikvrpc.CmdScanLock {
@@ -293,6 +298,7 @@ func (c *countingPagedLockClient) SendRequest(ctx context.Context, addr string, 
 		}
 		page.Locks = page.Locks[i:end]
 		for _, lock := range page.Locks {
+			lock.TxnSize = c.txnSize
 			lock.LockTtl = 1
 			if c.liveTS[lock.LockVersion] {
 				lock.LockTtl = 60000
@@ -349,7 +355,7 @@ func scanAllMockLocks(t *testing.T, s tikv.Storage, regionID, maxVersion uint64)
 	return resp.Resp.(*kvrpcpb.ScanLockResponse).GetLocks()
 }
 
-func TestResolveLiveBulkTxnProbesOnceAndStopsAtFirstPage(t *testing.T) {
+func TestResolveLiveBulkTxnProbesOncePerPage(t *testing.T) {
 	rpc := &countingPagedLockClient{liveTS: make(map[uint64]bool)}
 	s, regionID := setupMockLockResolverStore(t, rpc)
 	ctx := context.Background()
@@ -371,7 +377,7 @@ func TestResolveLiveBulkTxnProbesOnceAndStopsAtFirstPage(t *testing.T) {
 	resolvedBefore := testutil.ToFloat64(metricResolveLockResolvedCounter)
 	next, err := NewDataLockResolver().ResolveDataLocks(ctx, 1, regionID, liveTS, nil)
 	require.NoError(t, err)
-	require.Nil(t, next)
+	require.Equal(t, []byte("a1023\x00"), next)
 	require.Equal(t, 1, rpc.scanCount)
 	require.Len(t, rpc.checkReqs, 1)
 	require.Equal(t, liveTS, rpc.checkReqs[0].LockTs)
@@ -389,33 +395,73 @@ func TestResolveLiveBulkTxnProbesOnceAndStopsAtFirstPage(t *testing.T) {
 	require.Len(t, scanAllMockLocks(t, s, regionID, liveTS), 2048)
 }
 
-func TestResolveExpiredBulkTxnProbesOnceAndResolvesBatch(t *testing.T) {
-	rpc := &countingPagedLockClient{liveTS: make(map[uint64]bool)}
-	s, regionID := setupMockLockResolverStore(t, rpc)
-	ctx := context.Background()
+func TestResolveFoldableTxnRPCs(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		size        int
+		live        bool
+		primaryLast bool
+	}{
+		{name: "live", size: 600, live: true},
+		{name: "expired primary first", size: 600},
+		{name: "expired secondary first", size: 600, primaryLast: true},
+		{name: "expired lite", size: 10},
+		{name: "expired lite secondary first", size: 10, primaryLast: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rpc := &countingPagedLockClient{txnSize: uint64(tc.size)}
+			s, regionID := setupMockLockResolverStore(t, rpc)
+			ts, ttl := uint64(10), uint64(1)
+			if tc.live {
+				var err error
+				ts, err = s.CurrentTimestamp(oracle.GlobalTxnScope)
+				require.NoError(t, err)
+				ttl = 60000
+				rpc.liveTS = map[uint64]bool{ts: true}
+			}
+			keys := make([][]byte, tc.size)
+			mutations := make([]*kvrpcpb.Mutation, tc.size)
+			for i := range keys {
+				keys[i] = []byte(fmt.Sprintf("e%04d", i))
+				mutations[i] = &kvrpcpb.Mutation{Key: keys[i], Op: kvrpcpb.Op_Put, Value: []byte("v")}
+			}
+			if tc.primaryLast {
+				// Prewrite uses the first mutation as primary. ScanLock returns key order.
+				slices.Reverse(mutations)
+			}
+			prewriteMockLocks(t, s, regionID, ts, ttl, mutations)
 
-	const expiredCount = 128
-	mutations := make([]*kvrpcpb.Mutation, 0, expiredCount)
-	for i := range expiredCount {
-		mutations = append(mutations, &kvrpcpb.Mutation{
-			Key:   []byte(fmt.Sprintf("e%04d", i)),
-			Op:    kvrpcpb.Op_Put,
-			Value: []byte("v"),
+			resolvedBefore := testutil.ToFloat64(metricResolveLockResolvedCounter)
+			next, err := NewDataLockResolver().ResolveDataLocks(context.Background(), 1, regionID, ts, nil)
+			require.NoError(t, err)
+			require.Nil(t, next)
+			require.Equal(t, 1, rpc.scanCount)
+			require.Len(t, rpc.checkReqs, 1)
+			require.Equal(t, ts, rpc.checkReqs[0].LockTs)
+			require.Equal(t, mutations[0].Key, rpc.checkReqs[0].PrimaryKey)
+			require.Equal(t, regionID, rpc.checkReqs[0].Context.RegionId)
+			resolved := testutil.ToFloat64(metricResolveLockResolvedCounter) - resolvedBefore
+			if tc.live {
+				require.Empty(t, rpc.resolveReqs)
+				require.Zero(t, resolved)
+				require.Len(t, scanAllMockLocks(t, s, regionID, ts), tc.size)
+				return
+			}
+
+			require.Len(t, rpc.resolveReqs, 1)
+			req := rpc.resolveReqs[0]
+			require.Equal(t, ts, req.StartVersion)
+			require.Equal(t, regionID, req.Context.RegionId)
+			// MockTiKV ignores Keys, so check the actual cleanup request.
+			if tc.size < 512 {
+				require.ElementsMatch(t, keys, req.Keys)
+			} else {
+				require.Empty(t, req.Keys)
+			}
+			require.Equal(t, float64(tc.size), resolved)
+			require.Empty(t, scanAllMockLocks(t, s, regionID, ts))
 		})
 	}
-	prewriteMockLocks(t, s, regionID, 10, 1, mutations)
-
-	resolvedBefore := testutil.ToFloat64(metricResolveLockResolvedCounter)
-	next, err := NewDataLockResolver().ResolveDataLocks(ctx, 1, regionID, 100, nil)
-	require.NoError(t, err)
-	require.Nil(t, next)
-	require.Equal(t, 1, rpc.scanCount)
-	// Representative probe caches the rolled-back status; remaining locks reuse
-	// client-go's resolved cache without issuing extra CheckTxnStatus RPCs.
-	require.Len(t, rpc.checkReqs, 1)
-	require.Equal(t, uint64(10), rpc.checkReqs[0].LockTs)
-	require.Equal(t, resolvedBefore+expiredCount, testutil.ToFloat64(metricResolveLockResolvedCounter))
-	require.Empty(t, scanAllMockLocks(t, s, regionID, 100))
 }
 
 func TestResolveSamePageMixedLiveAndExpiredTxns(t *testing.T) {
@@ -447,20 +493,21 @@ func TestResolveSamePageMixedLiveAndExpiredTxns(t *testing.T) {
 				{Key: []byte("b0"), Op: kvrpcpb.Op_Put, Value: []byte("v")},
 				{Key: []byte("b1"), Op: kvrpcpb.Op_Put, Value: []byte("v")},
 			})
-			// Page 2: another expired lock that must not be scanned once page 1 hits a live lock.
+			// Page 2 holds a lock older than the live transaction on page 1.
 			prewriteMockLocks(t, s, regionID, 20, 1, []*kvrpcpb.Mutation{
 				{Key: []byte("c0"), Op: kvrpcpb.Op_Put, Value: []byte("v")},
 			})
 
 			resolvedBefore := testutil.ToFloat64(metricResolveLockResolvedCounter)
+			r := NewDataLockResolver()
+			var next []byte
 			if fullResolve {
 				err = NewLockerResolver().Resolve(ctx, 1, regionID, liveTS)
 				require.NoError(t, err)
 			} else {
-				var next []byte
-				next, err = NewDataLockResolver().ResolveDataLocks(ctx, 1, regionID, liveTS, nil)
+				next, err = r.ResolveDataLocks(ctx, 1, regionID, liveTS, nil)
 				require.NoError(t, err)
-				require.Nil(t, next)
+				require.Equal(t, []byte("b1\x00"), next)
 			}
 
 			require.Equal(t, 1, rpc.scanCount)
@@ -474,8 +521,20 @@ func TestResolveSamePageMixedLiveAndExpiredTxns(t *testing.T) {
 
 			remaining := scanAllMockLocks(t, s, regionID, liveTS)
 			require.Len(t, remaining, len(live)+1)
-			for _, lock := range remaining {
-				require.NotEqual(t, uint64(10), lock.LockVersion)
+			require.Equal(t, []byte("c0"), remaining[len(live)].Key)
+			if !fullResolve {
+				next, err = r.ResolveDataLocks(ctx, 1, regionID, liveTS, next)
+				require.NoError(t, err)
+				require.Nil(t, next)
+				require.Len(t, rpc.checkReqs, 3)
+				require.Equal(t, uint64(20), rpc.checkReqs[2].LockTs)
+				require.Equal(t, resolvedBefore+3, testutil.ToFloat64(metricResolveLockResolvedCounter))
+				remaining = scanAllMockLocks(t, s, regionID, liveTS)
+				require.Len(t, remaining, len(live))
+			}
+			for i, m := range live {
+				require.Equal(t, m.Key, remaining[i].Key)
+				require.Equal(t, liveTS, remaining[i].LockVersion)
 			}
 		})
 	}
