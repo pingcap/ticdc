@@ -69,9 +69,9 @@ In `ignore-event` rules, MV creation and removal match `create table`
 and `drop table`, respectively. A cutover matches
 `mview refresh out of place cutover`.
 
-For MV-specific jobs, `ignore-sql` matches the original TiDB statement when
-available. For an ordinary `ActionDropTable` job, it matches the per-table
-`DROP TABLE` statement.
+TiCDC applies `ignore-sql` to the original MV statement when available.
+For example, TiCDC checks the `DROP MATERIALIZED VIEW` statement before
+deciding whether to emit a `DROP TABLE` event.
 
 ## 3. Out-of-place refresh and recovery
 
