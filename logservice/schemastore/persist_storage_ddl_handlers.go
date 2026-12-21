@@ -882,7 +882,7 @@ func resolveCreateTableLike(
 		// In CREATE TABLE dst.t LIKE mv, the session database can differ
 		// from dst. Use the target definition if any matching source is an MV.
 		for _, source := range args.tableMap {
-			if isMaterializedViewObject(source) && strings.EqualFold(source.Name, refTable) {
+			if source.Kind != TableKindRegular && strings.EqualFold(source.Name, refTable) {
 				standalone, err := restoreStandaloneCreateTable(createStmt, target)
 				return standalone, 0, err
 			}
@@ -914,15 +914,11 @@ func resolveCreateTableLike(
 			zap.String("table", refTable))
 		return query, 0, nil
 	}
-	if !isMaterializedViewObject(args.tableMap[refTableID]) {
+	if args.tableMap[refTableID].Kind == TableKindRegular {
 		return query, refTableID, nil
 	}
 	standalone, err := restoreStandaloneCreateTable(createStmt, target)
 	return standalone, 0, err
-}
-
-func isMaterializedViewObject(source *BasicTableInfo) bool {
-	return source.IsMaterializedView || source.IsMaterializedViewLog || source.IsMaterializedViewShadow
 }
 
 // The LIKE target is an ordinary table. A changefeed may have neither
@@ -1056,21 +1052,22 @@ func buildPersistedDDLEventForDropTable(args buildPersistedDDLEventFuncArgs) (Pe
 	event := buildPersistedDDLEventCommon(args)
 	event.SchemaName = getSchemaName(args.databaseMap, event.SchemaID)
 	event.TableName = getTableName(args.tableMap, event.TableID)
-	basicTableInfo := args.tableMap[event.TableID]
-	if isMaterializedViewLogBasicTable(basicTableInfo) {
+	kind := args.tableMap[event.TableID].Kind
+	switch {
+	case kind == TableKindMaterializedViewLog:
 		event.TableInfo = &model.TableInfo{
 			ID:                  event.TableID,
 			Name:                ast.NewCIStr(event.TableName),
 			MaterializedViewLog: &model.MaterializedViewLogInfo{},
 		}
-	} else if basicTableInfo != nil && basicTableInfo.IsMaterializedViewShadow && event.TableInfo == nil {
+	case kind == TableKindMaterializedViewShadow && event.TableInfo == nil:
 		event.TableInfo = &model.TableInfo{
 			ID:                     event.TableID,
 			Name:                   ast.NewCIStr(event.TableName),
 			MaterializedViewShadow: &model.MaterializedViewShadowInfo{},
 		}
-	} else if (args.job.Type == model.ActionDropMaterializedView ||
-		isMaterializedViewBasicTable(basicTableInfo)) && !isMaterializedViewTable(event.TableInfo) {
+	case (kind == TableKindMaterializedView || args.job.Type == model.ActionDropMaterializedView) &&
+		!isMaterializedViewTable(event.TableInfo):
 		if event.TableInfo == nil {
 			event.TableInfo = &model.TableInfo{
 				ID:   event.TableID,
@@ -1164,8 +1161,8 @@ func buildPersistedDDLEventForMViewRefreshOutOfPlaceCutover(args buildPersistedD
 			zap.Int64("newMLogID", mlogIDs.NewMLogID))
 	}
 	if mlogIDs.OldMLogID != 0 {
-		oldMLogInfo, ok := args.tableMap[mlogIDs.OldMLogID]
-		if !ok || !isMaterializedViewLogBasicTable(oldMLogInfo) {
+		oldMLogInfo := args.tableMap[mlogIDs.OldMLogID]
+		if oldMLogInfo == nil || oldMLogInfo.Kind != TableKindMaterializedViewLog {
 			log.Panic("old materialized view log not found for materialized view cutover",
 				zap.Int64("jobID", event.ID),
 				zap.Int64("oldMLogID", mlogIDs.OldMLogID))
@@ -1231,7 +1228,7 @@ func fillMLogReplacementFromLegacyMViewCutoverEvent(
 
 	mlogName := model.MaterializedViewLogTableName(event.TableInfo.Name).O
 	for tableID, tableInfo := range tableMap {
-		if tableInfo.SchemaID != event.SchemaID || !isMaterializedViewLogBasicTable(tableInfo) ||
+		if tableInfo.SchemaID != event.SchemaID || tableInfo.Kind != TableKindMaterializedViewLog ||
 			!strings.EqualFold(tableInfo.Name, mlogName) {
 			continue
 		}
@@ -2158,13 +2155,7 @@ func updateSchemaMetadataForNewTableDDL(args updateSchemaMetadataFuncArgs) {
 	tableID := args.event.TableID
 	schemaID := args.event.SchemaID
 	args.addTableToDB(tableID, schemaID)
-	args.tableMap[tableID] = &BasicTableInfo{
-		SchemaID:                 schemaID,
-		Name:                     args.event.TableInfo.Name.O,
-		IsMaterializedView:       isMaterializedViewTable(args.event.TableInfo),
-		IsMaterializedViewLog:    isMaterializedViewLogTable(args.event.TableInfo),
-		IsMaterializedViewShadow: args.event.TableInfo.MaterializedViewShadow != nil,
-	}
+	args.tableMap[tableID] = newBasicTableInfo(schemaID, args.event.TableInfo)
 	if isPartitionTable(args.event.TableInfo) {
 		partitionInfo := make(BasicPartitionInfo)
 		partitionInfo.AddPartitionIDs(getAllPartitionIDs(args.event.TableInfo)...)
@@ -2198,12 +2189,7 @@ func updateSchemaMetadataForTruncateTable(args updateSchemaMetadataFuncArgs) {
 	args.removeTableFromDB(oldTableID, schemaID)
 	delete(args.tableMap, oldTableID)
 	args.addTableToDB(newTableID, schemaID)
-	args.tableMap[newTableID] = &BasicTableInfo{
-		SchemaID:              schemaID,
-		Name:                  args.event.TableInfo.Name.O,
-		IsMaterializedView:    isMaterializedViewTable(args.event.TableInfo),
-		IsMaterializedViewLog: isMaterializedViewLogTable(args.event.TableInfo),
-	}
+	args.tableMap[newTableID] = newBasicTableInfo(schemaID, args.event.TableInfo)
 	if isPartitionTable(args.event.TableInfo) {
 		delete(args.partitionMap, oldTableID)
 		partitionInfo := make(BasicPartitionInfo)
@@ -2219,8 +2205,8 @@ func updateSchemaMetadataForMViewRefreshOutOfPlaceCutover(args updateSchemaMetad
 		return
 	}
 
-	oldMLogInfo, ok := args.tableMap[args.event.OldMLogID]
-	if !ok || !isMaterializedViewLogBasicTable(oldMLogInfo) {
+	oldMLogInfo := args.tableMap[args.event.OldMLogID]
+	if oldMLogInfo == nil || oldMLogInfo.Kind != TableKindMaterializedViewLog {
 		log.Panic("old materialized view log metadata not found for materialized view cutover",
 			zap.Int64("oldMLogID", args.event.OldMLogID),
 			zap.Int64("newMLogID", args.event.NewMLogID))
@@ -2229,9 +2215,9 @@ func updateSchemaMetadataForMViewRefreshOutOfPlaceCutover(args updateSchemaMetad
 	delete(args.tableMap, args.event.OldMLogID)
 	args.addTableToDB(args.event.NewMLogID, args.event.SchemaID)
 	args.tableMap[args.event.NewMLogID] = &BasicTableInfo{
-		SchemaID:              args.event.SchemaID,
-		Name:                  args.event.MLogTableName,
-		IsMaterializedViewLog: true,
+		SchemaID: args.event.SchemaID,
+		Name:     args.event.MLogTableName,
+		Kind:     TableKindMaterializedViewLog,
 	}
 }
 
@@ -2341,13 +2327,7 @@ func updateSchemaMetadataForCreateTables(args updateSchemaMetadataFuncArgs) {
 	}
 	for _, info := range args.event.MultipleTableInfos {
 		args.addTableToDB(info.ID, args.event.SchemaID)
-		args.tableMap[info.ID] = &BasicTableInfo{
-			SchemaID:                 args.event.SchemaID,
-			Name:                     info.Name.O,
-			IsMaterializedView:       isMaterializedViewTable(info),
-			IsMaterializedViewLog:    isMaterializedViewLogTable(info),
-			IsMaterializedViewShadow: info.MaterializedViewShadow != nil,
-		}
+		args.tableMap[info.ID] = newBasicTableInfo(args.event.SchemaID, info)
 		if isPartitionTable(info) {
 			partitionInfo := make(BasicPartitionInfo)
 			partitionInfo.AddPartitionIDs(getAllPartitionIDs(info)...)
@@ -2897,14 +2877,6 @@ func isMaterializedViewInternalTable(tableInfo *model.TableInfo) bool {
 
 func isMaterializedViewTable(tableInfo *model.TableInfo) bool {
 	return tableInfo != nil && tableInfo.MaterializedView != nil
-}
-
-func isMaterializedViewBasicTable(tableInfo *BasicTableInfo) bool {
-	return tableInfo != nil && tableInfo.IsMaterializedView
-}
-
-func isMaterializedViewLogBasicTable(tableInfo *BasicTableInfo) bool {
-	return tableInfo != nil && tableInfo.IsMaterializedViewLog
 }
 
 // filterDDL returns whether to discard a table's DDL or skip its SQL downstream.

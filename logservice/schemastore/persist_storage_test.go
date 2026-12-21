@@ -2860,9 +2860,9 @@ func TestActionCreateMaterializedViewDDL(t *testing.T) {
 
 		require.Equal(t, map[int64]*BasicTableInfo{
 			mviewID: {
-				SchemaID:           schemaID,
-				Name:               mviewName,
-				IsMaterializedView: true,
+				SchemaID: schemaID,
+				Name:     mviewName,
+				Kind:     TableKindMaterializedView,
 			},
 		}, pStorage.tableMap)
 		require.Equal(t, map[int64]*BasicDatabaseInfo{
@@ -3183,9 +3183,9 @@ func TestActionCreateMaterializedViewLogDDL(t *testing.T) {
 				Name:     baseTableName,
 			},
 			mlogTableID: {
-				SchemaID:              schemaID,
-				Name:                  mlogTableName,
-				IsMaterializedViewLog: true,
+				SchemaID: schemaID,
+				Name:     mlogTableName,
+				Kind:     TableKindMaterializedViewLog,
 			},
 		}, pStorage.tableMap)
 		require.Equal(t, map[int64]*BasicDatabaseInfo{
@@ -3400,7 +3400,7 @@ func TestActionMViewRefreshOutOfPlaceCutoverDDL(t *testing.T) {
 		checkPhysicalTables(t, pStorage, 1035, map[int64]string{
 			shadowTableID: mviewName,
 		})
-		require.True(t, pStorage.tableMap[shadowTableID].IsMaterializedView)
+		require.Equal(t, TableKindMaterializedView, pStorage.tableMap[shadowTableID].Kind)
 
 		createShadowDDL := readDDLEventForTest(t, pStorage, 1020)
 		require.NotNil(t, createShadowDDL.TableInfo.MaterializedViewShadow)
@@ -3479,10 +3479,12 @@ func TestActionMViewRefreshOutOfPlaceCutoverDDL(t *testing.T) {
 		buildCreateSchemaJobForTest(schemaID, schemaName, 1000),
 		buildCreateMaterializedViewJob(1010),
 		buildCreateMaterializedViewShadowJob(1020),
-		buildActionMViewRefreshOutOfPlaceCutoverJob(1030),
 	} {
 		require.NoError(t, pStorage.handleDDLJob(job))
 	}
+	require.Equal(t, TableKindMaterializedView, pStorage.tableMap[oldMViewID].Kind)
+	require.Equal(t, TableKindMaterializedViewShadow, pStorage.tableMap[shadowTableID].Kind)
+	require.NoError(t, pStorage.handleDDLJob(buildActionMViewRefreshOutOfPlaceCutoverJob(1030)))
 	checkState(t, pStorage)
 	pStorage.close()
 
@@ -3570,11 +3572,11 @@ func TestActionMViewRefreshOutOfPlaceCutoverDDLReplacesOutputMLog(t *testing.T) 
 
 		require.NotContains(t, pStorage.tableMap, oldMViewID)
 		require.NotContains(t, pStorage.tableMap, oldMLogID)
-		require.True(t, pStorage.tableMap[newMViewID].IsMaterializedView)
+		require.Equal(t, TableKindMaterializedView, pStorage.tableMap[newMViewID].Kind)
 		require.Equal(t, &BasicTableInfo{
-			SchemaID:              schemaID,
-			Name:                  mlogTableName,
-			IsMaterializedViewLog: true,
+			SchemaID: schemaID,
+			Name:     mlogTableName,
+			Kind:     TableKindMaterializedViewLog,
 		}, pStorage.tableMap[newMLogID])
 		require.NotContains(t, pStorage.databaseMap[schemaID].Tables, oldMViewID)
 		require.NotContains(t, pStorage.databaseMap[schemaID].Tables, oldMLogID)
@@ -6147,9 +6149,10 @@ func TestBuildSchemaAndViewDDLEvents(t *testing.T) {
 			shadow,
 		}, 1000)
 		require.NoError(t, storage.handleDDLJob(job))
-		require.True(t, storage.tableMap[201].IsMaterializedViewLog)
-		require.True(t, storage.tableMap[300].IsMaterializedView)
-		require.True(t, storage.tableMap[400].IsMaterializedViewShadow)
+		require.Equal(t, TableKindRegular, storage.tableMap[200].Kind)
+		require.Equal(t, TableKindMaterializedViewLog, storage.tableMap[201].Kind)
+		require.Equal(t, TableKindMaterializedView, storage.tableMap[300].Kind)
+		require.Equal(t, TableKindMaterializedViewShadow, storage.tableMap[400].Kind)
 		assertPhysicalTableIDs(t, storage, 1000, []int64{200, 300})
 
 		f := buildTableFilterByNameForTest("test", "*")

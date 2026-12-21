@@ -353,13 +353,7 @@ func loadTablesInKVSnapWithEncryptionAndCallback(
 		}
 		// TODO: add a unit test for this case
 		databaseInfo.Tables[tableInfo.ID] = true
-		tablesInKVSnap[tableInfo.ID] = &BasicTableInfo{
-			SchemaID:                 table_info_entry.SchemaID,
-			Name:                     tableInfo.Name.O,
-			IsMaterializedView:       isMaterializedViewTable(&tableInfo),
-			IsMaterializedViewLog:    isMaterializedViewLogTable(&tableInfo),
-			IsMaterializedViewShadow: tableInfo.MaterializedViewShadow != nil,
-		}
+		tablesInKVSnap[tableInfo.ID] = newBasicTableInfo(table_info_entry.SchemaID, &tableInfo)
 		if onTable != nil {
 			onTable(table_info_entry.SchemaName, &tableInfo)
 		}
@@ -857,7 +851,7 @@ func persistSchemaSnapshotWithEncryption(
 						callbackErr = err
 						return err
 					}
-					tableID, tableName, partitionIDs, marshalBuf, err := addTableInfoToBatchWithEncryption(
+					tableID, _, partitionIDs, marshalBuf, err := addTableInfoToBatchWithEncryption(
 						ctx, batch, snapTs, dbInfo, tableInfo, encMgr, keyspaceID,
 						tableInfoEntryMarshalBuf)
 					tableInfoEntryMarshalBuf = marshalBuf
@@ -866,13 +860,7 @@ func persistSchemaSnapshotWithEncryption(
 						return callbackErr
 					}
 					if collectMetaInfo {
-						tableMap[tableID] = &BasicTableInfo{
-							SchemaID:                 dbInfo.ID,
-							Name:                     tableName,
-							IsMaterializedView:       isMaterializedViewTable(tableInfo),
-							IsMaterializedViewLog:    isMaterializedViewLogTable(tableInfo),
-							IsMaterializedViewShadow: tableInfo.MaterializedViewShadow != nil,
-						}
+						tableMap[tableID] = newBasicTableInfo(dbInfo.ID, tableInfo)
 						tablesInDB[tableID] = true
 						if len(partitionIDs) > 0 {
 							partitionMap[tableID] = make(BasicPartitionInfo)
@@ -1126,7 +1114,7 @@ func loadAllPhysicalTablesAtTs(
 				zap.String("tableName", tableInfo.Name),
 				zap.Any("databaseMapLen", len(databaseMap)))
 		}
-		if tableInfo.IsMaterializedViewLog || tableInfo.IsMaterializedViewShadow {
+		if tableInfo.Kind == TableKindMaterializedViewLog || tableInfo.Kind == TableKindMaterializedViewShadow {
 			continue
 		}
 		schemaName := databaseMap[tableInfo.SchemaID].Name

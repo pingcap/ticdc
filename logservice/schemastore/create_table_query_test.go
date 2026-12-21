@@ -182,8 +182,8 @@ func TestCreateTableLikeMaterializedView(t *testing.T) {
 		job:         job,
 		databaseMap: map[int64]*BasicDatabaseInfo{1: {Name: "dst"}, 2: {Name: "src"}},
 		tableMap: map[int64]*BasicTableInfo{
-			200: {SchemaID: 2, Name: "mv", IsMaterializedView: true},
-			201: {SchemaID: 2, Name: "$mlog$mv", IsMaterializedViewLog: true},
+			200: {SchemaID: 2, Name: "mv", Kind: TableKindMaterializedView},
+			201: {SchemaID: 2, Name: "$mlog$mv", Kind: TableKindMaterializedViewLog},
 		},
 	}
 	raw, err := buildPersistedDDLEventForCreateTable(args)

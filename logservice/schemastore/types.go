@@ -148,19 +148,37 @@ type BasicDatabaseInfo struct {
 	Tables map[int64]bool
 }
 
+// TableKind distinguishes regular tables, materialized views and their
+// internal tables even when a DDL job omits TableInfo.
+//
+//msgp:ignore TableKind
+type TableKind uint8
+
+const (
+	TableKindRegular TableKind = iota
+	TableKindMaterializedView
+	TableKindMaterializedViewLog
+	TableKindMaterializedViewShadow
+)
+
 //msgp:ignore BasicTableInfo
 type BasicTableInfo struct {
 	SchemaID int64
 	Name     string
-	// IsMaterializedView is used to recognize DROP MATERIALIZED VIEW, which
-	// TiDB emits as ActionDropTable without full TableInfo.
-	IsMaterializedView bool
-	// IsMaterializedViewLog is a narrow marker used to recognize DROP MATERIALIZED VIEW LOG,
-	// which TiDB emits as ActionDropTable without full TableInfo.
-	// TODO: replace this with a generic internal table kind when more internal-table types need
-	// special schema-store handling.
-	IsMaterializedViewLog    bool
-	IsMaterializedViewShadow bool
+	Kind     TableKind
+}
+
+func newBasicTableInfo(schemaID int64, info *model.TableInfo) *BasicTableInfo {
+	kind := TableKindRegular
+	switch {
+	case info.MaterializedViewLog != nil:
+		kind = TableKindMaterializedViewLog
+	case info.MaterializedViewShadow != nil:
+		kind = TableKindMaterializedViewShadow
+	case info.MaterializedView != nil:
+		kind = TableKindMaterializedView
+	}
+	return &BasicTableInfo{SchemaID: schemaID, Name: info.Name.O, Kind: kind}
 }
 
 type BasicPartitionInfo map[int64]interface{}
