@@ -90,7 +90,9 @@ both changes take effect at commit timestamp T.
 
 1. The schema store persists the old and new table IDs and the replacement
    schema in one cutover event. If TiDB also replaces the MLog, the event
-   records both log IDs.
+   records both log IDs. TiCDC does not replicate MLog rows, but it needs
+   the new ID to process later DDL jobs. For example, if TiDB drops the
+   log after T, the drop job refers to ID 301.
 2. TiCDC reuses the table replacement logic for `TRUNCATE TABLE`. The DDL
    barrier coordinates the old dispatchers and the table trigger. The
    maintainer retires the old tasks and starts the replacement tasks at T.
@@ -101,16 +103,9 @@ both changes take effect at commit timestamp T.
 If TiDB inserts a row into table 300 before T and updates it after T,
 Kafka receives only the update under the MV's original name.
 
-### Replaying schema history
-
-On restart, the schema store replays DDL from a snapshot to determine
-which table was active at the requested timestamp. Replay reconstructs
-the same mapping as live processing, including across consecutive cutovers.
-
-TiCDC does not replicate MLog rows, but it still needs to identify the
-log in later DDL jobs. In the example above, replay replaces log ID 201
-with 301 in the schema store. If TiDB later drops the log, the drop job
-refers to ID 301.
+On restart, the schema store replays DDL from a snapshot through the
+requested timestamp. In this example, it maps the MV name to table 200
+for timestamps before T and to table 300 for timestamps at or after T.
 
 ## 4. Row replication and checkpoint progress
 
