@@ -3584,11 +3584,7 @@ func TestActionMViewRefreshOutOfPlaceCutoverDDLReplacesOutputMLog(t *testing.T) 
 		_, err = pStorage.getTableInfoAtTs(oldMLogID, 1040)
 		require.ErrorAs(t, err, &deletedErr)
 
-		physicalTables, err := pStorage.getAllPhysicalTables(1040, nil, nil)
-		require.NoError(t, err)
-		for _, table := range physicalTables {
-			require.NotEqual(t, newMLogID, table.TableID)
-		}
+		assertPhysicalTableIDs(t, pStorage, 1040, []int64{baseTableID, newMViewID})
 
 		mlogEvents, err := pStorage.fetchTableDDLEvents(common.NewDispatcherID(), newMLogID, nil, nil, 0, 1040)
 		require.NoError(t, err)
@@ -3598,6 +3594,7 @@ func TestActionMViewRefreshOutOfPlaceCutoverDDLReplacesOutputMLog(t *testing.T) 
 	pStorage := newPersistentStorageForTest(dbPath, nil)
 	for _, job := range []*model.Job{
 		buildCreateSchemaJobForTest(schemaID, schemaName, 1000),
+		buildCreateTableJobForTest(schemaID, baseTableID, "t_base", 1005),
 		createMViewJob,
 		buildCreateMaterializedViewLogJobForTest(schemaID, oldMLogID, mlogTableName, oldMViewID, 1020),
 		{
