@@ -21,6 +21,28 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestTransformDDLJobQueryAutoPreSplit(t *testing.T) {
+	// Downstreams that don't recognize auto_presplit must still create the index.
+	const option = " /*T![auto_presplit] PRE_SPLIT_REGIONS = AUTO */"
+	for _, tc := range []struct {
+		query    string
+		expected string
+	}{
+		{
+			query:    "ALTER TABLE db_target.t1 ADD INDEX idx_v (v) PRE_SPLIT_REGIONS = AUTO",
+			expected: "ALTER TABLE `db_target`.`t1` ADD INDEX `idx_v`(`v`)" + option,
+		},
+		{
+			query:    "CREATE INDEX idx_v ON t1 (v) PRE_SPLIT_REGIONS AUTO",
+			expected: "CREATE INDEX `idx_v` ON `t1` (`v`)" + option,
+		},
+	} {
+		query, err := transformDDLJobQuery(&model.Job{Type: model.ActionAddIndex, Query: tc.query})
+		require.NoError(t, err, tc.query)
+		require.Equal(t, tc.expected, query, tc.query)
+	}
+}
+
 func TestIsSplitable(t *testing.T) {
 	helper := commonEvent.NewEventTestHelper(t)
 	defer helper.Close()

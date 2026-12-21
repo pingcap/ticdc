@@ -66,9 +66,9 @@ require (
 	github.com/pingcap/kvproto v0.0.0-20261026071505-70b5775c3362
 	github.com/pingcap/log v1.1.1-0.20250917021125-19901e015dc9
 	github.com/pingcap/sysutil v1.0.1-0.20240311050922-ae81ee01f3a5
-	github.com/pingcap/tidb v1.1.0-beta.0.20261113093556-507927a8e87b
+	github.com/pingcap/tidb v1.1.0-beta.0.20261118190421-17662441aa23
 	github.com/pingcap/tidb-dashboard v0.0.0-20260603054940-9e92195886c3
-	github.com/pingcap/tidb/pkg/parser v0.0.0-20261113093556-507927a8e87b
+	github.com/pingcap/tidb/pkg/parser v0.0.0-20261118190421-17662441aa23
 	github.com/pingcap/tiflow v0.0.0-20261125085924-56d6f29c9aa5
 	github.com/prometheus/client_golang v1.23.2
 	github.com/prometheus/client_model v0.6.2
@@ -81,7 +81,7 @@ require (
 	github.com/spf13/pflag v1.0.10
 	github.com/stretchr/testify v1.12.1
 	github.com/thanhpk/randstr v1.0.6
-	github.com/tikv/client-go/v2 v2.0.8-0.20261027104816-348a939fb4b6
+	github.com/tikv/client-go/v2 v2.0.8-0.20261029152027-3f9d5b43e9e5
 	github.com/tikv/pd v1.1.0-beta.0.20260611085009-4ae8cc5777be
 	github.com/tikv/pd/client v0.0.0-20261102082917-b90022db077a
 	github.com/tinylib/msgp v1.5.0
