@@ -16,6 +16,7 @@ package dispatcherorchestrator
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -735,6 +736,34 @@ func (m *DispatcherOrchestrator) handleCloseRequest(
 	log.Info("try close dispatcher manager",
 		zap.String("changefeed", cfId.String()), zap.Bool("success", response.Success))
 	return m.sendResponse(from, messaging.MaintainerTopic, response)
+}
+
+// ReportDiskFull notifies the maintainer of each running changefeed on this
+// capture. The shared stores can stall before any dispatcher sees a write error.
+func (m *DispatcherOrchestrator) ReportDiskFull() {
+	m.mutex.Lock()
+	managers := maps.Clone(m.dispatcherManagers)
+	m.mutex.Unlock()
+
+	now := time.Now().String()
+	// Keep the error stable across retries. Each failed flush can reference
+	// a different SST file, which would trigger another changefeed restart.
+	message := errors.ErrDiskFull.Error()
+	for id, manager := range managers {
+		if manager.IsClosingOrClosed() {
+			continue
+		}
+		req := &heartbeatpb.HeartBeatRequest{
+			ChangefeedID: id.ToPB(),
+			Err: &heartbeatpb.RunningError{
+				Time:    now,
+				Node:    appcontext.GetID(),
+				Code:    string(errors.ErrDiskFull.RFCCode()),
+				Message: message,
+			},
+		}
+		_ = m.sendResponse(manager.GetMaintainerID(), messaging.MaintainerManagerTopic, req)
+	}
 }
 
 // LocalFence stops all local dispatcher managers from writing downstream without

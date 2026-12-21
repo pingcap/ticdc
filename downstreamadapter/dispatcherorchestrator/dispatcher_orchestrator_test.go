@@ -519,6 +519,37 @@ func TestRecvMaintainerRequestRejectsMissingChangefeedID(t *testing.T) {
 	}
 }
 
+func TestReportDiskFullToEachChangefeed(t *testing.T) {
+	mc := messaging.NewMockMessageCenter()
+	m := &DispatcherOrchestrator{
+		mc:                 mc,
+		dispatcherManagers: make(map[common.ChangeFeedID]*dispatchermanager.DispatcherManager),
+	}
+	targets := make(map[common.ChangeFeedID]node.ID)
+	for i := 1; i <= 2; i++ {
+		id := newTestChangefeedID(i)
+		target := node.ID(fmt.Sprintf("maintainer-%d", i))
+		manager := &dispatchermanager.DispatcherManager{}
+		require.True(t, manager.TryUpdateMaintainer(target, 1))
+		m.dispatcherManagers[id] = manager
+		targets[id] = target
+	}
+
+	m.ReportDiskFull()
+	require.Len(t, mc.GetMessageChannel(), len(targets))
+	for len(targets) > 0 {
+		msg := requireMessage(t, mc.GetMessageChannel(), "missing disk full heartbeat")
+		require.Equal(t, messaging.MaintainerManagerTopic, msg.Topic)
+		req := msg.Message[0].(*heartbeatpb.HeartBeatRequest)
+		id := common.NewChangefeedIDFromPB(req.ChangefeedID)
+		require.Contains(t, targets, id)
+		require.Equal(t, targets[id], msg.To)
+		require.Equal(t, string(errors.ErrDiskFull.RFCCode()), req.Err.Code)
+		require.Equal(t, errors.ErrDiskFull.Error(), req.Err.Message)
+		delete(targets, id)
+	}
+}
+
 func TestDispatcherOrchestratorLocalFenceDropsNewMessages(t *testing.T) {
 	mc, _, stop := messaging.NewMessageCenterForTest(t)
 	defer stop()

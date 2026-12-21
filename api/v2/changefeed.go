@@ -608,6 +608,7 @@ func CfInfoToAPIModel(
 	// because changefeed will is retrying. errors will confuse the users
 	if info.Error != nil && shouldShowRunningError(info.State) {
 		runningError = &config.RunningError{
+			Time:    info.Error.Time,
 			Addr:    info.Error.Addr,
 			Code:    info.Error.Code,
 			Message: info.Error.Message,

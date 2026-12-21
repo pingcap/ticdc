@@ -192,7 +192,7 @@ func New(conf *config.ServerConfig, pdEndpoints []string) (tiserver.Server, erro
 }
 
 // initialize the server before run it.
-func (c *server) initialize(ctx context.Context) error {
+func (c *server) initialize(ctx context.Context, storageErrCh chan<- error) error {
 	if err := c.prepare(ctx); err != nil {
 		log.Error("server prepare failed", zap.Any("server", c.info), zap.Error(err))
 		return errors.Trace(err)
@@ -209,13 +209,13 @@ func (c *server) initialize(ctx context.Context) error {
 		appctx.GetService[messaging.MessageCenter](appctx.MessageCenter).OnNodeChanges)
 
 	conf := config.GetGlobalServerConfig()
-	schemaStore := schemastore.New(conf.DataDir, c.pdClient)
+	schemaStore := schemastore.New(conf.DataDir, c.pdClient, storageErrCh)
 	subscriptionClient := logpuller.NewSubscriptionClient(
 		c.pdClient,
 		txnutil.NewLockerResolver(),
 		c.security,
 	)
-	eventStore := eventstore.New(conf.DataDir, subscriptionClient)
+	eventStore := eventstore.New(conf.DataDir, subscriptionClient, storageErrCh)
 	eventService := eventservice.New(eventStore, schemaStore, &c.liveness)
 	c.upstreamManager = upstream.NewManager(ctx, upstream.NodeTopologyCfg{
 		Info:        c.info,
@@ -341,7 +341,8 @@ func (c *server) Run(ctx context.Context) error {
 
 	registerMetrics()
 
-	err := c.initialize(ctx)
+	storageErrCh := make(chan error, 1)
+	err := c.initialize(ctx, storageErrCh)
 	if err != nil {
 		return errors.Trace(err)
 	}
@@ -398,6 +399,19 @@ func (c *server) Run(ctx context.Context) error {
 	g.Go(func() error {
 		c.monitorCaptureWriteGate(gctx, writeGateMonitorTick)
 		return nil
+	})
+
+	g.Go(func() error {
+		orchestrator := appctx.GetService[*dispatcherorchestrator.DispatcherOrchestrator](appctx.DispatcherOrchestrator)
+		for {
+			select {
+			case <-gctx.Done():
+				return nil
+			case err := <-storageErrCh:
+				log.Error("local disk is full, reporting to changefeeds", zap.Error(err))
+				orchestrator.ReportDiskFull()
+			}
+		}
 	})
 
 	fatalErrCh := make(chan error, 1)

@@ -178,6 +178,32 @@ func TestBootstrapDoneFastFail(t *testing.T) {
 	require.False(t, cf.ShouldRun())
 }
 
+func TestDiskFullWithCheckpointProgress(t *testing.T) {
+	cfID := common.NewChangeFeedIDWithName("test", common.DefaultKeyspaceName)
+	cf := NewChangefeed(cfID, &config.ChangeFeedInfo{
+		SinkURI: "blackhole://",
+		State:   config.StateNormal,
+		Config:  config.GetDefaultReplicaConfig(),
+	}, 100, true)
+	diskFull := &heartbeatpb.RunningError{Code: string(errors.ErrDiskFull.RFCCode()), Message: errors.ErrDiskFull.Error()}
+	for _, ts := range []uint64{200, 300} {
+		changed, state, err := cf.UpdateStatus(&heartbeatpb.MaintainerStatus{
+			CheckpointTs: ts, BootstrapDone: true, Err: []*heartbeatpb.RunningError{diskFull},
+		})
+		require.True(t, changed)
+		require.Equal(t, config.StateWarning, state)
+		require.Same(t, diskFull, err)
+		require.Equal(t, ts, cf.GetStatus().CheckpointTs)
+		require.False(t, cf.ShouldRun())
+	}
+
+	changed, state, err := cf.UpdateStatus(&heartbeatpb.MaintainerStatus{CheckpointTs: 400, BootstrapDone: true})
+	require.True(t, changed)
+	require.Equal(t, config.StateNormal, state)
+	require.Nil(t, err)
+	require.True(t, cf.ShouldRun())
+}
+
 func TestBootstrapDoneRetryableError(t *testing.T) {
 	cfID := common.NewChangeFeedIDWithName("test", common.DefaultKeyspaceName)
 	info := &config.ChangeFeedInfo{

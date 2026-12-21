@@ -27,6 +27,7 @@ import (
 	"github.com/cockroachdb/pebble/bloom"
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/log"
+	"github.com/pingcap/ticdc/logservice/internal/pebbleutil"
 	"github.com/pingcap/ticdc/pkg/common"
 	appcontext "github.com/pingcap/ticdc/pkg/common/context"
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
@@ -64,8 +65,9 @@ type persistentStorage struct {
 
 	kvStorage kv.Storage
 
-	db *pebble.DB
-	wg sync.WaitGroup
+	db           *pebble.DB
+	storageErrCh chan<- error
+	wg           sync.WaitGroup
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -122,10 +124,13 @@ func exists(path string) bool {
 	return true
 }
 
-func openDB(dbPath string) *pebble.DB {
+func (p *persistentStorage) openDB(dbPath string) *pebble.DB {
 	opts := &pebble.Options{
 		DisableWAL:   true,
 		MemTableSize: 8 << 20,
+		EventListener: &pebble.EventListener{
+			BackgroundError: pebbleutil.BackgroundErrorHandler(p.storageErrCh, zap.Uint32("keyspaceID", p.keyspaceID)),
+		},
 	}
 	opts.Levels = make([]pebble.LevelOptions, 7)
 	for i := 0; i < len(opts.Levels); i++ {
@@ -151,11 +156,13 @@ func newPersistentStorage(
 	keyspaceID uint32,
 	pdCli pd.Client,
 	storage kv.Storage,
+	storageErrCh chan<- error,
 ) *persistentStorage {
 	// Try to get encryption manager from appcontext (optional)
 	encMgr, _ := appcontext.TryGetService[encryption.EncryptionManager](appcontext.EncryptionManager)
 
 	dataStorage := &persistentStorage{
+		storageErrCh:           storageErrCh,
 		rootDir:                root,
 		keyspaceID:             keyspaceID,
 		pdCli:                  pdCli,
@@ -188,7 +195,7 @@ func (p *persistentStorage) initialize(ctx context.Context, gcSafePoint uint64) 
 	isDataReusable := false
 	if exists(dbPath) {
 		isDataReusable = true
-		db := openDB(dbPath)
+		db := p.openDB(dbPath)
 		// check whether the data on disk is reusable
 		gcTs, err := readGcTs(db)
 		if err != nil {
@@ -226,7 +233,7 @@ func (p *persistentStorage) initializeFromKVStorage(ctx context.Context, dbPath 
 	if err := os.RemoveAll(dbPath); err != nil {
 		log.Fatal("fail to remove path in initializeFromKVStorage")
 	}
-	p.db = openDB(dbPath)
+	p.db = p.openDB(dbPath)
 
 	log.Info("schema store initialize from kv storage begin",
 		zap.Uint64("snapTs", gcTs))

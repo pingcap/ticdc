@@ -606,6 +606,24 @@ func TestMaskSinkURIForError(t *testing.T) {
 	require.Contains(t, err.Error(), "invalid URL escape")
 }
 
+func TestCfInfoToAPIModelDiskFull(t *testing.T) {
+	info := &config.ChangeFeedInfo{
+		ChangefeedID: common.NewChangeFeedIDWithName("test", common.DefaultKeyspaceName),
+		SinkURI:      "blackhole://",
+		State:        config.StateWarning,
+		Error: &config.RunningError{
+			Time:    time.Unix(123, 0),
+			Addr:    "127.0.0.1:8300",
+			Code:    string(errors.ErrDiskFull.RFCCode()),
+			Message: errors.ErrDiskFull.Error(),
+		},
+	}
+	status := &config.ChangeFeedStatus{CheckpointTs: 123}
+	require.Equal(t, info.Error, CfInfoToAPIModel(info, status, nil).Error)
+	info.State = config.StateNormal
+	require.Nil(t, CfInfoToAPIModel(info, status, nil).Error)
+}
+
 func TestCfInfoToAPIModelOmitsReplicaCredentials(t *testing.T) {
 	replicaConfig := config.GetDefaultReplicaConfig()
 	replicaConfig.Consistent.Storage = new("s3://bucket/redo?secret-access-key=redo-secret-sentinel")

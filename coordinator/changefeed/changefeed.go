@@ -21,6 +21,7 @@ import (
 	"github.com/pingcap/ticdc/heartbeatpb"
 	"github.com/pingcap/ticdc/pkg/common"
 	"github.com/pingcap/ticdc/pkg/config"
+	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/messaging"
 	"github.com/pingcap/ticdc/pkg/node"
 	"github.com/pingcap/ticdc/pkg/scheduler/replica"
@@ -189,7 +190,18 @@ func (c *Changefeed) UpdateStatus(newStatus *heartbeatpb.MaintainerStatus) (bool
 			return changed, state, err
 		}
 
-		if !old.BootstrapDone && newStatus.BootstrapDone {
+		// Buffered events can still advance the checkpoint after a Pebble
+		// write fails. Record that progress without treating it as recovery.
+		diskFull := false
+		for _, runningErr := range newStatus.Err {
+			if runningErr.GetCode() == string(errors.ErrDiskFull.RFCCode()) {
+				diskFull = true
+				c.backoff.checkpointTs = newStatus.CheckpointTs
+				break
+			}
+		}
+
+		if !old.BootstrapDone && newStatus.BootstrapDone && !diskFull {
 			// Record accepted progress before returning without CheckStatus.
 			c.backoff.checkpointTs = newStatus.CheckpointTs
 			log.Info("Received changefeed status with bootstrapDone",
