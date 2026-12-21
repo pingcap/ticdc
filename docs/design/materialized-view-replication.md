@@ -77,19 +77,20 @@ deciding whether to emit a `DROP TABLE` event.
 
 TiDB keeps the current MV active while it builds the replacement in a
 shadow table. The **cutover** is the commit that promotes the shadow table
-to the active MV. The MV keeps its name. In this example, TiDB switches
-the result table and replaces an associated MLog at commit timestamp T.
+to the active MV. The MV keeps its name. If the result table has its own
+MLog, TiDB replaces that log in the same commit. In the example below,
+both changes take effect at commit timestamp T.
 
 | Object | Before T | At T | After T |
 | --- | --- | --- | --- |
 | Table 200 | Active MV | Retire | No dispatcher |
 | Table 300 | Shadow table | Promote | Active MV under the same name |
-| Associated MLog | Log 201 for table 200 | Replace | Log 301 for table 300 |
+| Result table's MLog | Log 201 for table 200 | Replace | Log 301 for table 300 |
 | Kafka stream | Row changes from 200 | No cutover event | Row changes from 300 |
 
 1. The schema store persists the old and new table IDs and the replacement
    schema in one cutover event. If TiDB also replaces the MLog, the event
-   records both log IDs so later DDL jobs can refer to the new log.
+   records both log IDs.
 2. TiCDC reuses the table replacement logic for `TRUNCATE TABLE`. The DDL
    barrier coordinates the old dispatchers and the table trigger. The
    maintainer retires the old tasks and starts the replacement tasks at T.
@@ -106,10 +107,10 @@ On restart, the schema store replays DDL from a snapshot to determine
 which table was active at the requested timestamp. Replay reconstructs
 the same mapping as live processing, including across consecutive cutovers.
 
-TiCDC reads optional MLog IDs from V1 and V2 cutover jobs. If an older
-record omits these IDs but the replacement schema references an MLog,
-the schema store finds the old log by schema and name and reads the new
-ID from `MaterializedViewBase.MLogID`.
+TiCDC does not replicate MLog rows, but it still needs to identify the
+log in later DDL jobs. In the example above, replay replaces log ID 201
+with 301 in the schema store. If TiDB later drops the log, the drop job
+refers to ID 301.
 
 ## 4. Row replication and checkpoint progress
 
