@@ -3933,7 +3933,7 @@ func TestActionCreateMaterializedViewShadowDDL(t *testing.T) {
 		actual := make(map[int64]string, len(tables))
 		for _, table := range tables {
 			require.NotNil(t, table.SchemaTableName)
-			actual[table.TableID] = table.SchemaTableName.TableName
+			actual[table.TableID] = table.TableName
 		}
 		require.Equal(t, expected, actual)
 	}

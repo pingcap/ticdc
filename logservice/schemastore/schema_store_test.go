@@ -772,8 +772,8 @@ func TestCreateMaterializedViewWithEmptySchemaVersionIsHandled(t *testing.T) {
 	tableNames := make(map[string]struct{}, len(tables))
 	for _, table := range tables {
 		require.NotNil(t, table.SchemaTableName)
-		require.Equal(t, "test", table.SchemaTableName.SchemaName)
-		tableNames[table.SchemaTableName.TableName] = struct{}{}
+		require.Equal(t, "test", table.SchemaName)
+		tableNames[table.TableName] = struct{}{}
 	}
 	require.Contains(t, tableNames, "t_base")
 	require.Contains(t, tableNames, "mv1")
