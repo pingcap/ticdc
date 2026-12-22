@@ -71,7 +71,7 @@ mysql_groups=(
 # 6 CPU, 16 Gi memory.
 kafka_groups=(
 	# G00
-	'event_filter charset_gbk changefeed_finish changefeed_reconstruct fail_over_ddl_A'
+	'event_filter ignore_update_only_columns charset_gbk changefeed_finish changefeed_reconstruct fail_over_ddl_A'
 	# G01
 	'foreign_key common_1 changefeed_pause_resume fail_over_ddl_B'
 	# G02

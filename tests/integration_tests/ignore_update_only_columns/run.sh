@@ -17,6 +17,12 @@ function check_result() {
 	check_contains "version: 1"
 	check_contains "updated_at: 10"
 
+	run_sql "SELECT score FROM ignore_update_only_columns.user_b WHERE id = 2;" ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT}
+	check_contains "score: 200"
+
+	run_sql "SELECT lower_email FROM ignore_update_only_columns.user_b WHERE id = 3;" ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT}
+	check_contains "lower_email: user-b-updated@example.com"
+
 	run_sql "SELECT name, version FROM ignore_update_only_columns.user_a WHERE id = 2;" ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT}
 	check_contains "name: Bob updated"
 	check_contains "version: 2"
@@ -37,6 +43,7 @@ function check_result() {
 	run_sql "select count(1) from ignore_update_only_columns.user_a where id = 6;" ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT}
 	check_contains "count(1): 1"
 }
+export -f check_result
 
 function run() {
 	if [ "$SINK_TYPE" != "kafka" ]; then
@@ -60,7 +67,8 @@ function run() {
 	run_sql_file $CUR/data/data.sql ${UP_TIDB_HOST} ${UP_TIDB_PORT}
 
 	check_table_exists "ignore_update_only_columns.finish_mark" ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT} 200
-	check_result
+	# The finish marker can arrive before DML on the other tables.
+	ensure 10 "set -e; check_result"
 
 	cleanup_process $CDC_BINARY
 }

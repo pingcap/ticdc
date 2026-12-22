@@ -601,6 +601,60 @@ func TestShouldIgnoreDMLByUpdateOnlyColumns(t *testing.T) {
 	}
 }
 
+func TestShouldIgnoreDMLByUpdateOnlyColumnsWithVirtualColumn(t *testing.T) {
+	t.Parallel()
+
+	virtual := newColumnInfo(3, "lower_email", mysql.TypeVarchar, 0)
+	virtual.GeneratedExprString = "lower(email)"
+	virtual.Dependences = map[string]struct{}{"email": {}}
+	// A unique expression index on a virtual column adds a hidden virtual column.
+	hidden := newColumnInfo(6, "_V$_email_idx_0", mysql.TypeVarchar, 0)
+	hidden.Hidden = true
+	hidden.GeneratedExprString = "trim(lower_email)"
+	hidden.Dependences = map[string]struct{}{"lower_email": {}}
+	cols := []*model.ColumnInfo{
+		newColumnInfo(1, "id", mysql.TypeLong, mysql.PriKeyFlag|mysql.NotNullFlag),
+		newColumnInfo(2, "email", mysql.TypeVarchar, mysql.NotNullFlag),
+		virtual,
+		newColumnInfo(4, "version", mysql.TypeLong, 0),
+		newColumnInfo(5, "name", mysql.TypeVarchar, 0),
+		hidden,
+	}
+	indices := []*model.IndexInfo{
+		newIndexInfo("email_idx", []*model.IndexColumn{{Name: hidden.Name, Offset: 5}}, false, true),
+	}
+	tableInfo := mustNewCommonTableInfo("test", "t", cols, indices)
+	newRow := func(version int64, name, email string) chunk.Row {
+		return datumsToChunkRow(types.MakeDatums(int64(1), email, nil, version, name, nil), tableInfo)
+	}
+	f, err := NewFilter(&config.FilterConfig{
+		Rules: []string{"test.*"},
+		EventFilters: []*config.EventFilterRule{{
+			Matcher:                 []string{"test.t"},
+			IgnoreUpdateOnlyColumns: []string{"lower_email", "version", "email"},
+		}},
+	}, "UTC", false, false)
+	require.NoError(t, err)
+
+	preRow := newRow(1, "Alice", "a@example.com")
+	for _, tc := range []struct {
+		name         string
+		row          chunk.Row
+		shouldIgnore bool
+	}{
+		{"ignored column", newRow(2, "Alice", "a@example.com"), true},
+		{"ordinary column", newRow(1, "Bob", "a@example.com"), false},
+		{"virtual unique key dependency", newRow(1, "Alice", "b@example.com"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ignore, err := f.ShouldIgnoreDML(common.RowTypeUpdate, preRow, tc.row, tableInfo, 0,
+				DMLFilterContext{EnableIgnoreUpdateOnlyColumns: true})
+			require.NoError(t, err)
+			require.Equal(t, tc.shouldIgnore, ignore)
+		})
+	}
+}
+
 func TestColumnValueEqual(t *testing.T) {
 	t.Parallel()
 
