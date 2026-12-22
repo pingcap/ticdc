@@ -33,7 +33,8 @@ function run() {
 	export GO_FAILPOINTS='github.com/pingcap/ticdc/pkg/sink/mysql/MySQLSinkTxnRandomError=25%return(true)'
 	run_cdc_server --workdir $WORK_DIR --binary $CDC_BINARY
 
-	SINK_URI="mysql://normal:123456@127.0.0.1:3306/?max-txn-row=1"
+	# Start outside safe mode so the duplicate key triggers the retry asserted below.
+	SINK_URI="mysql://normal:123456@127.0.0.1:3306/?max-txn-row=1&safe-mode=false"
 	cdc_cli_changefeed create --start-ts=$start_ts --sink-uri="$SINK_URI"
 
 	sleep 5
