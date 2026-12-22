@@ -15,7 +15,6 @@ import (
 	"github.com/pingcap/ticdc/pkg/common"
 	"github.com/pingcap/ticdc/pkg/snapshot/protocol"
 	"github.com/stretchr/testify/require"
-	"golang.org/x/net/http2"
 )
 
 // TestStreamServer is executed as the snapshot child, with the same HTTP/2
@@ -44,14 +43,9 @@ func TestStreamServer(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 		w.Header().Set("X-Dumper-Scan-Status", "complete")
 	})
-	server := new(http2.Server)
-	for {
-		conn, err := listener.Accept()
-		if err != nil {
-			return
-		}
-		go server.ServeConn(conn, &http2.ServeConnOpts{Handler: handler})
-	}
+	server := &http.Server{Handler: handler, Protocols: new(http.Protocols), ReadHeaderTimeout: 5 * time.Second}
+	server.Protocols.SetUnencryptedHTTP2(true)
+	require.NoError(t, server.Serve(listener))
 }
 
 func TestStreamNoCommitBeforeSuccessfulRetry(t *testing.T) {

@@ -5,7 +5,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/tls"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -19,14 +18,14 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/snapshot/protocol"
-	"golang.org/x/net/http2"
 )
 
 // A Dumper owns one child and one multiplexed transport for the lifetime of a
 // snapshot. No endpoint, credential or mutable reader is shared between feeds.
 type Dumper struct {
-	transport   *http2.Transport
+	transport   *http.Transport
 	idleTimeout time.Duration
 	scans       chan struct{}
 	stop        func()
@@ -53,7 +52,7 @@ func Inspect(ctx context.Context, binary string, cfg *protocol.Config, cluster u
 	if err != nil {
 		return 0, protocol.Wrap(err)
 	}
-	defer os.RemoveAll(dir)
+	defer func() { _ = os.RemoveAll(dir) }()
 	spec := protocol.Spec{BackupURI: cfg.BackupURI, BackupDigest: cfg.BackupDigest, KeyspaceID: keyspace}
 	path, err := writeTask(dir, map[string]any{"spec": spec, "keyspace_name": name})
 	if err != nil {
@@ -121,9 +120,24 @@ func (s *Runner) Serve(ctx context.Context, spec protocol.Spec) (*Dumper, error)
 		s.Statistics.Worker("export", -1)
 		close(done)
 	}()
-	d := &Dumper{idleTimeout: 2 * time.Minute, scans: make(chan struct{}, max(1, s.Workers)), transport: &http2.Transport{AllowHTTP: true, DialTLSContext: func(ctx context.Context, _, _ string, _ *tls.Config) (net.Conn, error) {
-		return (&net.Dialer{}).DialContext(ctx, "unix", socket)
-	}}, stop: func() { cancel(); <-done; _ = os.RemoveAll(dir) }}
+	// The dumper only speaks HTTP/2 on this feed's private Unix socket.
+	protocols := new(http.Protocols)
+	protocols.SetUnencryptedHTTP2(true)
+	d := &Dumper{
+		idleTimeout: 2 * time.Minute,
+		scans:       make(chan struct{}, max(1, s.Workers)),
+		transport: &http.Transport{
+			Protocols: protocols,
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, "unix", socket)
+			},
+		},
+		stop: func() {
+			cancel()
+			<-done
+			_ = os.RemoveAll(dir)
+		},
+	}
 	ticker := time.NewTicker(20 * time.Millisecond)
 	defer ticker.Stop()
 	timeout := time.NewTimer(2 * time.Minute)
@@ -184,11 +198,11 @@ func (d *Dumper) Plan(ctx context.Context, spec protocol.Spec) (protocol.Plan, e
 				End   string `json:"end_key_hex"`
 			} `json:"ranges"`
 		}
-		const max = 16 << 20
-		data, err := io.ReadAll(io.LimitReader(resp.Body, max+1))
+		const maxShardResponse = 16 << 20
+		data, err := io.ReadAll(io.LimitReader(resp.Body, maxShardResponse+1))
 		_ = resp.Body.Close()
 		cancel()
-		if err != nil || len(data) > max || json.Unmarshal(data, &shards) != nil {
+		if err != nil || len(data) > maxShardResponse || json.Unmarshal(data, &shards) != nil {
 			return plan, protocol.Invalid("invalid dumper shard response")
 		}
 		for _, r := range shards.Ranges {
@@ -235,7 +249,7 @@ func (d *Dumper) Scan(ctx context.Context, span protocol.Span, emit func([]byte,
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	resp.Body = timedBody{resp.Body, timer, d.idleTimeout}
 	return readStream(resp, span, emit)
 }
@@ -246,7 +260,7 @@ func readStream(resp *http.Response, span protocol.Span, emit func([]byte, []byt
 	var previous, buf []byte
 	for {
 		_, err := io.ReadFull(input, header[:])
-		if err == io.EOF && resp.Trailer.Get("X-Dumper-Scan-Status") == "complete" {
+		if errors.Is(err, io.EOF) && resp.Trailer.Get("X-Dumper-Scan-Status") == "complete" {
 			return nil
 		}
 		if err != nil {

@@ -17,7 +17,6 @@ import (
 
 	"github.com/pingcap/ticdc/pkg/snapshot/protocol"
 	"github.com/stretchr/testify/require"
-	"golang.org/x/net/http2"
 )
 
 func testSpan() protocol.Span {
@@ -100,14 +99,9 @@ func TestStreamHelper(t *testing.T) {
 		_, _ = w.Write(testFrame(append(testSpan().Start, byte(task.Spec.KeyspaceID))))
 		w.Header().Set("X-Dumper-Scan-Status", "complete")
 	})
-	server := new(http2.Server)
-	for {
-		conn, err := listener.Accept()
-		if err != nil {
-			return
-		}
-		go server.ServeConn(conn, &http2.ServeConnOpts{Handler: handler})
-	}
+	server := &http.Server{Handler: handler, Protocols: new(http.Protocols), ReadHeaderTimeout: 5 * time.Second}
+	server.Protocols.SetUnencryptedHTTP2(true)
+	require.NoError(t, server.Serve(listener))
 }
 
 func TestDumperIsolatedFeedsAndInspect(t *testing.T) {

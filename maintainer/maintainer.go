@@ -419,8 +419,8 @@ func (m *Maintainer) GetMaintainerStatus() *heartbeatpb.MaintainerStatus {
 	// Bootstrap failures end this epoch's only snapshot attempt. A status
 	// read is not delivery acknowledgement (e.g. coordinator failover).
 	if failure := m.runningErrors.snapshot; failure != nil && !m.removing.Load() {
-		copy := *failure
-		runningErrors = append(runningErrors, &copy)
+		snapshotErr := *failure
+		runningErrors = append(runningErrors, &snapshotErr)
 	}
 
 	status := &heartbeatpb.MaintainerStatus{
