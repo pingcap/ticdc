@@ -717,6 +717,37 @@ func TestGetOrSetColumnSchema_DifferentIndexColumnLength(t *testing.T) {
 		"Digest should differ when index column length differs")
 }
 
+func TestSharedColumnSchemaSRID(t *testing.T) {
+	buildTable := func(hasSRID bool, srid uint32) *model.TableInfo {
+		col := newColumnInfo(1, "g", mysql.TypeGeometry, 0)
+		col.HasSRID, col.SRID = hasSRID, srid
+		return &model.TableInfo{Columns: []*model.ColumnInfo{col}}
+	}
+	storage := &SharedColumnSchemaStorage{m: make(map[Digest][]ColumnSchemaWithCount)}
+	tables := []*model.TableInfo{
+		buildTable(false, 0),
+		buildTable(true, 0),
+		buildTable(true, 4326),
+	}
+	for i, table := range tables {
+		schema := storage.GetOrSetColumnSchema(table)
+		require.Same(t, schema, storage.GetOrSetColumnSchema(table.Clone()))
+		for _, other := range tables[:i] {
+			// Check equality independently of the digest used for lookup.
+			require.False(t, schema.SameWithTableInfo(other))
+			require.NotEqual(t, schema.Digest, hashTableInfo(other))
+		}
+
+		data, err := newTableInfo("test", "t", 1, false, schema, table).Marshal()
+		require.NoError(t, err)
+		decoded, err := UnmarshalJSONToTableInfo(data)
+		require.NoError(t, err)
+		col := decoded.GetColumns()[0]
+		require.Equal(t, table.Columns[0].HasSRID, col.HasSRID)
+		require.Equal(t, table.Columns[0].SRID, col.SRID)
+	}
+}
+
 func TestGetOrSetColumnSchema_SameColumnsAndIndices_ChecksAdditionalColumnAttrs(t *testing.T) {
 	tests := []struct {
 		name             string

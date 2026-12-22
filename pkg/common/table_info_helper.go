@@ -105,6 +105,12 @@ func hashTableInfo(tableInfo *model.TableInfo) Digest {
 		sha256Hasher.Write(buf)
 		binary.BigEndian.PutUint64(buf, col.Version)
 		sha256Hasher.Write(buf)
+		// An explicit SRID 0 is different from an unspecified SRID.
+		if col.HasSRID {
+			sha256Hasher.Write([]byte("srid"))
+			binary.BigEndian.PutUint32(buf, col.SRID)
+			sha256Hasher.Write(buf[:4])
+		}
 	}
 	// idx info
 	sha256Hasher.Write([]byte("idxInfo"))
@@ -205,6 +211,9 @@ func (s *columnSchema) sameColumnsAndIndices(columns []*model.ColumnInfo, indice
 			return false
 		}
 		if !col.FieldType.Equal(&columns[i].FieldType) {
+			return false
+		}
+		if col.HasSRID != columns[i].HasSRID || col.SRID != columns[i].SRID {
 			return false
 		}
 		if col.State != columns[i].State {

@@ -99,7 +99,7 @@ func TestLatestTiDBTableInfoSharedSchemaGuard(t *testing.T) {
 			expectedFields: []string{
 				"ID", "Name", "Offset", "OriginDefaultValue", "OriginDefaultValueBit", "DefaultValue", "DefaultValueBit",
 				"DefaultIsExpr", "GeneratedExprString", "GeneratedStored", "Dependences", "FieldType", "ChangingFieldType",
-				"State", "Comment", "Hidden", "ChangeStateInfo", "Version",
+				"State", "Comment", "Hidden", "ChangeStateInfo", "Version", "HasSRID", "SRID",
 			},
 		},
 		{
