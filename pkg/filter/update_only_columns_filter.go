@@ -224,6 +224,15 @@ func makeKeyColumnIDSet(tableInfo *common.TableInfo) map[int64]struct{} {
 			addColumn(colID)
 		}
 	}
+	// A predicate change can add or remove a unique key without changing its value.
+	for _, index := range tableInfo.GetIndices() {
+		if !index.Unique {
+			continue
+		}
+		for _, col := range index.AffectColumn {
+			addColumn(tableInfo.GetColumns()[col.Offset].ID)
+		}
+	}
 	return set
 }
 
@@ -263,8 +272,8 @@ func columnValueEqualFastPath(preRow, row chunk.Row, offset int, ft *types.Field
 		return preRow.GetSet(offset).Value == row.GetSet(offset).Value, true
 	case mysql.TypeEnum:
 		return preRow.GetEnum(offset).Value == row.GetEnum(offset).Value, true
-	case mysql.TypeJSON:
-		// Datum.Compare treats 1 and 1.0 as equal, but JSON_TYPE can distinguish them.
+	case mysql.TypeJSON, mysql.TypeTiDBVectorFloat32:
+		// JSON_TYPE distinguishes 1 from 1.0 and VEC_AS_TEXT distinguishes [0] from [-0].
 		return bytes.Equal(preRow.GetRaw(offset), row.GetRaw(offset)), true
 	case mysql.TypeVarchar, mysql.TypeVarString, mysql.TypeString,
 		mysql.TypeBlob, mysql.TypeTinyBlob, mysql.TypeMediumBlob, mysql.TypeLongBlob:

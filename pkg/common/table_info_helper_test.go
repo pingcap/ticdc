@@ -670,6 +670,28 @@ func TestGetOrSetColumnSchema_DifferentIndexState(t *testing.T) {
 	require.NotEqual(t, publicSchema.Digest, writeOnlySchema.Digest, "Digest should differ when index state differs")
 }
 
+func TestSharedColumnSchemaPartialIndex(t *testing.T) {
+	storage := &SharedColumnSchemaStorage{m: make(map[Digest][]ColumnSchemaWithCount)}
+	x := newColumnInfo(1, "x", mysql.TypeLong, 0)
+	active := newColumnInfo(2, "is_active", mysql.TypeLong, 0)
+	active.Offset = 1
+	idx := newIndexInfo("uk", []*model.IndexColumn{{Name: x.Name, Offset: 0}}, false, true)
+	idx.ConditionExprString = "is_active = 1"
+	idx.AffectColumn = []*model.IndexColumn{{Name: active.Name, Offset: 1}}
+	table := &model.TableInfo{Columns: []*model.ColumnInfo{x, active}, Indices: []*model.IndexInfo{idx}}
+	schema := storage.GetOrSetColumnSchema(table)
+	require.Same(t, schema, storage.GetOrSetColumnSchema(table.Clone()))
+
+	differentCondition := table.Clone()
+	differentCondition.Indices[0].ConditionExprString = "is_active = 0"
+	differentDependency := table.Clone()
+	differentDependency.Indices[0].AffectColumn[0] = &model.IndexColumn{Name: x.Name, Offset: 0}
+	for _, other := range []*model.TableInfo{differentCondition, differentDependency} {
+		require.False(t, schema.SameWithTableInfo(other))
+		require.NotEqual(t, schema.Digest, storage.GetOrSetColumnSchema(other).Digest)
+	}
+}
+
 func TestGetOrSetColumnSchema_DifferentIndexColumnLength(t *testing.T) {
 	storage := &SharedColumnSchemaStorage{
 		m: make(map[Digest][]ColumnSchemaWithCount),

@@ -707,6 +707,25 @@ func TestUpdateOnlyColumnsVirtualIndexDDL(t *testing.T) {
 	checkUpdate(after, "A@example.com", 1, false)
 }
 
+func TestUpdateOnlyColumnsPartialIndex(t *testing.T) {
+	t.Parallel()
+
+	x := newColumnInfo(1, "x", mysql.TypeLong, 0)
+	active := newColumnInfo(2, "is_active", mysql.TypeLong, 0)
+	version := newColumnInfo(3, "version", mysql.TypeLong, 0)
+	uk := newIndexInfo("uk", []*model.IndexColumn{{Name: x.Name, Offset: 0}}, false, true)
+	uk.ConditionExprString = "is_active = 1"
+	uk.AffectColumn = []*model.IndexColumn{{Name: active.Name, Offset: 1}}
+	idx := newIndexInfo("idx", []*model.IndexColumn{{Name: x.Name, Offset: 0}}, false, false)
+	idx.ConditionExprString = "version > 0"
+	idx.AffectColumn = []*model.IndexColumn{{Name: version.Name, Offset: 2}}
+	info := mustNewCommonTableInfo("test", "t", []*model.ColumnInfo{x, active, version}, []*model.IndexInfo{uk, idx})
+
+	keys := makeKeyColumnIDSet(info)
+	require.Contains(t, keys, active.ID)
+	require.NotContains(t, keys, version.ID)
+}
+
 func TestShouldIgnoreDMLByUpdateOnlyColumnsWithJSON(t *testing.T) {
 	t.Parallel()
 
@@ -839,6 +858,13 @@ func TestColumnValueEqual(t *testing.T) {
 			tp:    mysql.TypeEnum,
 			pre:   types.Enum{},
 			row:   types.Enum{Name: "", Value: 1},
+			equal: false,
+		},
+		{
+			name:  "VECTOR signed zero changed",
+			tp:    mysql.TypeTiDBVectorFloat32,
+			pre:   util.Must(types.ParseVectorFloat32("[0]")),
+			row:   util.Must(types.ParseVectorFloat32("[-0]")),
 			equal: false,
 		},
 		{
