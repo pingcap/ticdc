@@ -2885,7 +2885,8 @@ func filterDDL(tableFilter filter.Filter, schema, table, query string, ddlType m
 	if tableFilter != nil {
 		filtered = tableFilter.ShouldDiscardDDL(schema, table, ddlType, common.WrapTableInfo(schema, tableInfo))
 	}
-	if !filtered {
+	// Only table selection applies to MV cutover. Its handler always sets NotSync.
+	if !filtered && ddlType != model.ActionMViewRefreshOutOfPlaceCutover {
 		// If the DDL is not filtered, we need to check whether the DDL should be synced to downstream.
 		// For example, if a `TRUNCATE TABLE` DDL is filtered by event filter,
 		// and we don't need to sync it to downstream, but the DML events of the new truncated table

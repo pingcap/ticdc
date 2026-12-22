@@ -53,7 +53,6 @@ func toEventType(es string) (EventType, error) {
 		DropForeignKey,
 		AddFullTextIndex,
 		CreateHybridIndex,
-		MViewRefreshOutOfPlaceCutover,
 
 		IncompatibleDDLChanges,
 		ValueRangeDecrease,

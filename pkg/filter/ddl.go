@@ -34,7 +34,7 @@ const ActionAddFullTextIndex = timodel.ActionType(230)
 // must be added at the same time.
 const ActionCreateHybridIndex = timodel.ActionType(231)
 
-// ddlWhiteListMap is a map of all DDL types that can be applied to cdc's schema storage.
+// ddlWhiteListMap maps supported DDL actions to the event types used in filter rules.
 var ddlWhiteListMap = map[timodel.ActionType]bf.EventType{
 	// schema related DDLs
 	timodel.ActionCreateSchema:                  bf.CreateDatabase,
@@ -58,9 +58,6 @@ var ddlWhiteListMap = map[timodel.ActionType]bf.EventType{
 	// view related DDLs
 	timodel.ActionCreateView: bf.CreateView,
 	timodel.ActionDropView:   bf.DropView,
-
-	// materialized view related DDLs
-	timodel.ActionMViewRefreshOutOfPlaceCutover: bf.MViewRefreshOutOfPlaceCutover,
 
 	// partition related DDLs
 	timodel.ActionAddTablePartition:      bf.AddTablePartition,

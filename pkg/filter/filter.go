@@ -275,6 +275,10 @@ func (f *filter) shouldIgnoreStartTs(ts uint64) bool {
 }
 
 func isAllowedDDL(actionType timodel.ActionType) bool {
+	// MV cutover switches the active table internally and has no downstream event type.
+	if actionType == timodel.ActionMViewRefreshOutOfPlaceCutover {
+		return true
+	}
 	_, ok := ddlWhiteListMap[actionType]
 	return ok
 }

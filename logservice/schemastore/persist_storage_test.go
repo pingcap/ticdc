@@ -25,8 +25,10 @@ import (
 	"testing"
 
 	"github.com/cockroachdb/pebble"
+	"github.com/golang/mock/gomock"
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/log"
+	"github.com/pingcap/ticdc/logservice/schemastore/mock"
 	"github.com/pingcap/ticdc/pkg/common"
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/errors"
@@ -3466,7 +3468,10 @@ func TestActionMViewRefreshOutOfPlaceCutoverDDL(t *testing.T) {
 		require.Equal(t, shadowTableID, newTableEvents[0].TableInfo.TableName.TableID)
 		require.Equal(t, mviewName, newTableEvents[0].TableInfo.TableName.Table)
 
-		triggerEvents, err := pStorage.fetchTableTriggerDDLEvents(nil, nil, 1010, 0, 10)
+		// Cutover must check table selection without consulting event rules.
+		f := mock.NewMockFilter(gomock.NewController(t))
+		f.EXPECT().ShouldDiscardDDL(schemaName, mviewName, model.ActionMViewRefreshOutOfPlaceCutover, gomock.Any()).Return(false)
+		triggerEvents, err := pStorage.fetchTableTriggerDDLEvents(f, nil, 1010, 0, 10)
 		require.NoError(t, err)
 		require.Len(t, triggerEvents, 1)
 		require.Equal(t, byte(model.ActionMViewRefreshOutOfPlaceCutover), triggerEvents[0].Type)
@@ -3726,6 +3731,7 @@ func TestActionMViewRefreshOutOfPlaceCutoverDDLWithTableFilter(t *testing.T) {
 	require.Len(t, events, 2)
 	require.Equal(t, byte(model.ActionCreateTable), events[0].Type)
 	require.Equal(t, byte(model.ActionMViewRefreshOutOfPlaceCutover), events[1].Type)
+	require.True(t, events[1].NotSync)
 	require.Equal(t, &commonEvent.InfluencedTables{
 		InfluenceType: commonEvent.InfluenceTypeNormal,
 		TableIDs:      []int64{oldMViewID},
@@ -3743,6 +3749,7 @@ func TestActionMViewRefreshOutOfPlaceCutoverDDLWithTableFilter(t *testing.T) {
 	require.Len(t, triggerEvents, 2)
 	require.Equal(t, byte(model.ActionCreateTable), triggerEvents[0].Type)
 	require.Equal(t, byte(model.ActionMViewRefreshOutOfPlaceCutover), triggerEvents[1].Type)
+	require.True(t, triggerEvents[1].NotSync)
 }
 
 func TestActionMViewRefreshOutOfPlaceCutoverDDLFilteredByTableFilter(t *testing.T) {

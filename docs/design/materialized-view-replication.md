@@ -70,17 +70,15 @@ the result table and emits a `DROP TABLE` event.
 
 ### Filtering
 
-Table filters determine which MVs a changefeed tracks. Even when an
-event filter suppresses a DDL message, TiCDC updates the mapping from
-the MV name to its table ID.
+Table filters determine which MVs a changefeed replicates.
 
 In `ignore-event` rules, MV creation and removal match `create table`
-and `drop table`, respectively. A cutover matches
-`mview refresh out of place cutover`.
+and `drop table`, respectively. TiCDC applies `ignore-sql` to the original
+MV statement when available.
 
-TiCDC applies `ignore-sql` to the original MV statement when available.
-For example, TiCDC checks the `DROP MATERIALIZED VIEW` statement before
-deciding whether to emit a `DROP TABLE` event.
+When a selected MV undergoes an out-of-place refresh, TiCDC switches
+replication to the new physical table regardless of event filter rules.
+The switch produces no downstream DDL.
 
 ## 3. Out-of-place refresh and recovery
 
