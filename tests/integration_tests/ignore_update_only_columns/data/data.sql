@@ -130,5 +130,3 @@ INSERT INTO partial_uk (id, x, is_active, amount) VALUES (1, 7, 1, 100);
 -- Row 1 must release the unique key before row 2 can reuse it.
 UPDATE partial_uk SET is_active = 0 WHERE id = 1;
 INSERT INTO partial_uk (id, x, is_active, amount) VALUES (2, 7, 1, 100);
-
-CREATE TABLE finish_mark (id INT PRIMARY KEY);

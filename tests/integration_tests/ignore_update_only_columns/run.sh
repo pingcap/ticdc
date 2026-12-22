@@ -8,6 +8,21 @@ WORK_DIR=$OUT_DIR/$TEST_NAME
 CDC_BINARY=cdc.test
 SINK_TYPE=$1
 
+function check_consumer_checkpoint() {
+	local log_file=$1 target_ts=$2 addr checkpoint
+	# run_consumer lets the OS assign the consumer's HTTP port.
+	[ -f "$log_file" ] || return 1
+	addr=$(sed -nE '/consumer HTTP server listening/s/.*(127\.0\.0\.1:[0-9]+).*/\1/p' "$log_file") || return 1
+	[ -n "$addr" ] || return 1
+
+	# Preserve the full TSO precision when reading the JSON number.
+	checkpoint=$(curl -fsS --max-time 5 "http://$addr/status" |
+		grep -oE '"checkpoint_ts"[[:space:]]*:[[:space:]]*[0-9]+' | grep -oE '[0-9]+$') || return 1
+	echo "consumer checkpoint $checkpoint, target $target_ts"
+	[ "$checkpoint" -gt "$target_ts" ]
+}
+export -f check_consumer_checkpoint
+
 function check_result() {
 	run_sql "SELECT version, updated_at FROM ignore_update_only_columns.user_a WHERE id = 1;" ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT}
 	check_contains "version: 1"
@@ -70,7 +85,6 @@ function check_result() {
 		WHERE v = 8 AND (id, is_active) IN ((1, 0), (2, 1));" ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT}
 	check_contains "matching_rows: 2"
 }
-export -f check_result
 
 function run() {
 	if [ "$SINK_TYPE" != "kafka" ]; then
@@ -93,9 +107,11 @@ function run() {
 
 	run_sql_file $CUR/data/data.sql ${UP_TIDB_HOST} ${UP_TIDB_PORT}
 
-	check_table_exists "ignore_update_only_columns.finish_mark" ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT} 200
-	# The finish marker can arrive before DML on the other tables.
-	ensure 10 "set -e; check_result"
+	# Wait for writes from all partitions before checking which updates were filtered.
+	local target_ts
+	target_ts=$(run_cdc_cli_tso_query ${UP_PD_HOST_1} ${UP_PD_PORT_1})
+	ensure 20 check_consumer_checkpoint "$WORK_DIR/cdc_consumer.log" "$target_ts"
+	check_result
 
 	cleanup_process $CDC_BINARY
 }
