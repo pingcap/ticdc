@@ -168,7 +168,7 @@ func (r *updateOnlyColumnsRule) resolveColumns(tableInfo *common.TableInfo) reso
 	resolved := resolvedUpdateOnlyColumns{
 		updateTS:     updateTS,
 		ignoredColID: make(map[int64]struct{}, len(r.configured)),
-		keyColID:     makeColumnIDSet(tableInfo.GetIndexColumns()),
+		keyColID:     makeKeyColumnIDSet(tableInfo),
 	}
 	for _, columnName := range r.configured {
 		col, ok := r.resolveColumnByName(tableInfo, columnName)
@@ -198,11 +198,29 @@ func (r *updateOnlyColumnsRule) resolveColumnByName(tableInfo *common.TableInfo,
 	return nil, false
 }
 
-func makeColumnIDSet(indexColumns [][]int64) map[int64]struct{} {
+func makeKeyColumnIDSet(tableInfo *common.TableInfo) map[int64]struct{} {
 	set := make(map[int64]struct{})
-	for _, index := range indexColumns {
+	var addColumn func(int64)
+	addColumn = func(id int64) {
+		if _, ok := set[id]; ok {
+			return
+		}
+		set[id] = struct{}{}
+		col, ok := tableInfo.GetColumnInfo(id)
+		if !ok || !col.IsVirtualGenerated() {
+			return
+		}
+		// Virtual key values are unavailable in the row. Keep updates to their
+		// inputs, including those reached through other virtual columns.
+		for name := range col.Dependences {
+			if dep := model.FindColumnInfo(tableInfo.GetColumns(), name); dep != nil {
+				addColumn(dep.ID)
+			}
+		}
+	}
+	for _, index := range tableInfo.GetIndexColumns() {
 		for _, colID := range index {
-			set[colID] = struct{}{}
+			addColumn(colID)
 		}
 	}
 	return set
