@@ -192,6 +192,10 @@ func TestPitrRefreshFailureReportsWithoutRegistry(t *testing.T) {
 		Job: &model.Job{BinlogInfo: &model.HistoryInfo{FinishedTS: 100}}, CommitTs: 100,
 		Err: errors.ErrUnmarshalFailed.GenWithStackByArgs(),
 	})
+	// A job with the same commit TS and zero schema version must not replace the error.
+	local.unsortedCache.addDDLEvent(DDLJobWithCommitTs{
+		Job: &model.Job{BinlogInfo: &model.HistoryInfo{FinishedTS: 100}}, CommitTs: 100,
+	})
 	local.tryUpdateResolvedTs()
 	require.Equal(t, uint64(99), local.resolvedTs.Load())
 	require.ErrorIs(t, gcCtx.Err(), context.Canceled)

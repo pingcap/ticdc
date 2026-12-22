@@ -220,7 +220,8 @@ func (v *versionedTableInfoStore) doApplyDDL(event *PersistedDDLEvent) {
 			assertNonDeleted(v)
 		}
 		v.infos = append(v.infos, &tableInfoItem{Version: event.FinishedTs, Info: tableInfo})
-	} else if deleted && event.FinishedTs < v.deleteVersion {
-		v.deleteVersion = event.FinishedTs
+	} else if deleted {
+		// Repeated removals must preserve the start of the deleted interval.
+		v.deleteVersion = min(v.deleteVersion, event.FinishedTs)
 	}
 }

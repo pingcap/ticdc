@@ -136,19 +136,21 @@ func TestAdvanceSchemaStoreResolvedTs(t *testing.T) {
 }
 
 func TestGetAllDDLSpan(t *testing.T) {
-	// Scenario: TiCDC now watches only tidb_ddl_job after TiDB normalized
-	// create-table DDL delivery back onto the job table. Next Gen requires a
-	// non-default keyspace ID, while Classic keeps using the default keyspace.
-	// Steps: build the watched spans for a keyspace valid in the active kernel
-	// and verify there is exactly one subscription span for tidb_ddl_job.
 	keyspaceID := common.DefaultKeyspaceID
 	if kerneltype.IsNextGen() {
 		keyspaceID = 1
 	}
 	spans, err := getAllDDLSpan(keyspaceID)
 	require.NoError(t, err)
-	require.Len(t, spans, 1)
+	require.Len(t, spans, 2)
 	require.Equal(t, common.JobTableID, spans[0].TableID)
+	require.Equal(t, keyspaceID, spans[1].KeyspaceID)
+	var prefix []byte
+	if kerneltype.IsNextGen() {
+		prefix = []byte{'x', 0, 0, 1}
+	}
+	require.Equal(t, common.ToComparableKey(append(prefix, schemaDiffStart...)), spans[1].StartKey)
+	require.Equal(t, common.ToComparableKey(append(prefix, schemaDiffEnd...)), spans[1].EndKey)
 }
 
 func TestDDLJobFetcherInputLegacyFormat(t *testing.T) {

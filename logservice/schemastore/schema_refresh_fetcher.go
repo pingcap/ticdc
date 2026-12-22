@@ -18,41 +18,23 @@ import (
 	"bytes"
 	"encoding/json"
 
-	"github.com/pingcap/ticdc/heartbeatpb"
 	"github.com/pingcap/ticdc/pkg/common"
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/structure"
-	"github.com/pingcap/tidb/pkg/tablecodec"
 )
 
-func schemaDiffPrefix() []byte {
-	// Diff versions are decimal keys in TiDB's string-data namespace. Use an
-	// encoded interval, not a byte prefix of a mem-comparable encoded string.
-	return structure.NewStructure(nil, nil, []byte("m")).EncodeStringDataKey([]byte("Diff:"))
-}
-
-func schemaRefreshSpans(keyspaceID uint32) ([]heartbeatpb.TableSpan, error) {
-	start, _, err := common.GetKeyspaceTableRange(keyspaceID, common.JobTableID)
-	if err != nil {
-		return nil, err
-	}
-	prefix := start[:len(start)-len(tablecodec.GenTableRecordPrefix(common.JobTableID))]
-	withPrefix := func(key []byte) []byte { return append(append([]byte(nil), prefix...), key...) }
-	diffEnd := structure.NewStructure(nil, nil, []byte("m")).EncodeStringDataKey([]byte("Diff;"))
-	return []heartbeatpb.TableSpan{
-		{
-			KeyspaceID: keyspaceID, TableID: common.JobTableID,
-			StartKey: common.ToComparableKey(withPrefix(schemaDiffPrefix())), EndKey: common.ToComparableKey(withPrefix(diffEnd)),
-		},
-	}, nil
-}
+// TiDB stores schema diffs under Diff:<decimal version>. Encode both bounds
+// because encoding the prefix alone adds padding that versioned keys lack.
+var (
+	schemaDiffStart = structure.NewStructure(nil, nil, []byte("m")).EncodeStringDataKey([]byte("Diff:"))
+	schemaDiffEnd   = structure.NewStructure(nil, nil, []byte("m")).EncodeStringDataKey([]byte("Diff;"))
+)
 
 func (p *ddlJobFetcher) schemaRefreshEntry(entry *common.RawKVEntry) bool {
 	key := commonEvent.RemoveKeyspacePrefix(entry.Key)
-	diffEnd := structure.NewStructure(nil, nil, []byte("m")).EncodeStringDataKey([]byte("Diff;"))
-	if bytes.Compare(key, schemaDiffPrefix()) < 0 || bytes.Compare(key, diffEnd) >= 0 {
+	if bytes.Compare(key, schemaDiffStart) < 0 || bytes.Compare(key, schemaDiffEnd) >= 0 {
 		return false
 	}
 	if entry.OpType != common.OpTypePut {
@@ -67,8 +49,8 @@ func (p *ddlJobFetcher) schemaRefreshEntry(entry *common.RawKVEntry) bool {
 		})
 		return true
 	}
-	// TiDB/BR 8.5+ uses these global and scoped refresh protocols. Ordinary
-	// DDLs also write schema diffs; only explicit refresh markers signal a restore.
+	// Ordinary DDLs also write schema diffs. Only explicit global or scoped
+	// refresh markers require a catalog read.
 	globalRefresh := diff.Type == model.ActionNone && diff.RegenerateSchemaMap &&
 		diff.SchemaID == -1 && diff.TableID == -1
 	if !globalRefresh && diff.Type != model.ActionRefreshMeta {

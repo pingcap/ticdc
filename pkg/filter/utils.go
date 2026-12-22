@@ -24,6 +24,8 @@ import (
 	tfilter "github.com/pingcap/tidb/pkg/util/table-filter"
 )
 
+const brTemporarySchemaPrefix = "__tidb_br_temporary_"
+
 // IsSysSchema returns true if the given schema is a system schema
 func IsSysSchema(db string) bool {
 	// tidb has motified the IsSystemSchema function to accept lowercase
@@ -32,7 +34,7 @@ func IsSysSchema(db string) bool {
 	db = strings.ToLower(db)
 	// BR reserves this namespace for temporary system/restore checkpoints.
 	// These are control data, including when the changefeed uses *.*.
-	if strings.HasPrefix(db, "__tidb_br_temporary_") {
+	if strings.HasPrefix(db, brTemporarySchemaPrefix) {
 		return true
 	}
 

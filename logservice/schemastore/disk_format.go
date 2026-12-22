@@ -1052,13 +1052,8 @@ func loadPhysicalTableTraitsAtTs(
 	for _, version := range ddlHistory {
 		var ddlEvent PersistedDDLEvent
 		if idx := catalogs[version]; idx != nil {
-			// Trait reconstruction needs only this physical table, even for
-			// moves and deletions. Scheduling barriers are built separately.
-			if entry, ok := idx.after[physicalTableID]; ok {
-				ddlEvent = idx.single(entry, false)
-			} else if entry, ok := idx.before[physicalTableID]; ok {
-				ddlEvent = idx.single(entry, true)
-			} else {
+			var ok bool
+			if ddlEvent, ok = idx.forReplay(physicalTableID); !ok {
 				continue
 			}
 		} else {

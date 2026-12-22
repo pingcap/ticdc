@@ -573,7 +573,9 @@ func (c *Controller) loadBootstrapAddedTables(
 				if upperTs, ok := candidates[table.TableID]; ok && event.FinishedTs <= upperTs {
 					admittedTs := event.FinishedTs
 					if previous, exists := addedTables[table.TableID]; exists {
-						// A refresh of the same physical ID cannot advance missing ranges.
+						// A duplicate add cannot prove that missing spans have
+						// replicated any writes since the first add. A drop above
+						// clears the start TS before a genuine readmission.
 						admittedTs = previous.startTs
 					}
 					addedTables[table.TableID] = bootstrapAddedTable{table: table, startTs: admittedTs}

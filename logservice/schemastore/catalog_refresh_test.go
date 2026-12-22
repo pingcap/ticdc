@@ -217,7 +217,10 @@ func TestCatalogRevivesPhysicalID(t *testing.T) {
 	live := newEmptyVersionedTableInfoStore(20)
 	live.setTableInfoInitialized()
 	for _, raw := range []*PersistedDDLEvent{
-		{FinishedTs: 90, Catalog: db}, {FinishedTs: 100, CatalogBefore: db}, {FinishedTs: 110, Catalog: db},
+		{FinishedTs: 90, Catalog: db},
+		{FinishedTs: 100, CatalogBefore: db},
+		{FinishedTs: 107, CatalogBefore: db}, // Repeated removal must keep the gap starting at 100.
+		{FinishedTs: 110, Catalog: db},
 	} {
 		raw.Type, raw.CatalogAdmission = byte(model.ActionRefreshMeta), true
 		require.NoError(t, writePersistedDDLEvent(p.db, raw))

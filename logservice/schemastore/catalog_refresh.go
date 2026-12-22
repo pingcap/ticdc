@@ -492,6 +492,18 @@ func newCatalogIndex(raw *PersistedDDLEvent) *catalogIndex {
 	return &catalogIndex{raw: raw, after: index(raw.Catalog), before: index(raw.CatalogBefore)}
 }
 
+// forReplay reconstructs one physical table without building scheduling
+// barriers. A table present on both sides keeps its new schema after a move.
+func (idx *catalogIndex) forReplay(id int64) (PersistedDDLEvent, bool) {
+	if entry, ok := idx.after[id]; ok {
+		return idx.single(entry, false), true
+	}
+	if entry, ok := idx.before[id]; ok {
+		return idx.single(entry, true), true
+	}
+	return PersistedDDLEvent{}, false
+}
+
 func (idx *catalogIndex) forTable(id int64, f filter.Filter) PersistedDDLEvent {
 	after, ok := idx.after[id]
 	if !ok {

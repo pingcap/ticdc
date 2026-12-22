@@ -16,6 +16,7 @@ package schemastore
 import (
 	"context"
 	"math"
+	"slices"
 	"sync"
 
 	"github.com/pingcap/log"
@@ -86,11 +87,6 @@ func (p *ddlJobFetcher) run(startTs uint64) error {
 	if err != nil {
 		return err
 	}
-	refreshSpans, err := schemaRefreshSpans(p.keyspaceID)
-	if err != nil {
-		return err
-	}
-	spans = append(spans, refreshSpans...)
 	subIDs := make([]logpuller.SubscriptionID, len(spans))
 	for i := range spans {
 		subID := p.subClient.AllocSubscriptionID()
@@ -284,19 +280,29 @@ func findColumnByName(cols []*model.ColumnInfo, name string) (*model.ColumnInfo,
 }
 
 func getAllDDLSpan(keyspaceID uint32) ([]heartbeatpb.TableSpan, error) {
-	// TiDB v8.3+ emits create-table jobs through tidb_ddl_job again, so the
-	// schema store only needs to subscribe to the job table.
 	start, end, err := common.GetKeyspaceTableRange(keyspaceID, common.JobTableID)
 	if err != nil {
 		return nil, err
 	}
 
-	return []heartbeatpb.TableSpan{{
-		TableID:    common.JobTableID,
-		StartKey:   common.ToComparableKey(start),
-		EndKey:     common.ToComparableKey(end),
-		KeyspaceID: keyspaceID,
-	}}, nil
+	// BR can publish a schema diff without a DDL job. Watch both ranges in
+	// the same keyspace so the slower subscription bounds the resolved TS.
+	// Classic keys have no prefix. NextGen keys include the API V2 prefix.
+	prefix := start[:len(start)-len(event.RemoveKeyspacePrefix(start))]
+	return []heartbeatpb.TableSpan{
+		{
+			TableID:    common.JobTableID,
+			KeyspaceID: keyspaceID,
+			StartKey:   common.ToComparableKey(start),
+			EndKey:     common.ToComparableKey(end),
+		},
+		{
+			TableID:    common.JobTableID,
+			KeyspaceID: keyspaceID,
+			StartKey:   common.ToComparableKey(slices.Concat(prefix, schemaDiffStart)),
+			EndKey:     common.ToComparableKey(slices.Concat(prefix, schemaDiffEnd)),
+		},
+	}, nil
 }
 
 type resolvedTsItem struct {

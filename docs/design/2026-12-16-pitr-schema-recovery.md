@@ -271,6 +271,11 @@ in-memory state, the rebuild determines which tables to schedule again.
 
 ## Compatibility
 
+**TiDB/BR v7.5 PiTR is unsupported for an active changefeed.** BR v7.5
+publishes the global schema refresh, but its index repair SQL lacks the
+`/*br:repair-index*/` marker. TiCDC handles those statements as ordinary DDL
+and may replay them on the prepared downstream.
+
 The feature uses existing changefeed settings. Before starting PiTR, prepare
 the downstream schema, data, and foreign key dependencies to match the upstream
 restore target. Keep enough upstream history to cover scheduling delays.
