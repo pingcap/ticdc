@@ -26,7 +26,7 @@ message FilterConfig {
 	bool forceReplicate = 2;
     InnerFilterConfig filterConfig = 3;
     repeated string txn_order_tables = 4;
-    // The primary sink can replicate materialized views. Redo always excludes them.
+    // Only Kafka changefeeds can replicate materialized views.
     bool replicate_materialized_views = 5;
 }
 

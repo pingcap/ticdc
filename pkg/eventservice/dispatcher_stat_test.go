@@ -61,21 +61,6 @@ func TestNewDispatcherStat(t *testing.T) {
 	require.Equal(t, startTs, stat.sentResolvedTs.Load())
 }
 
-func TestRedoExcludesMaterializedViewsWithoutChangingKafkaFilter(t *testing.T) {
-	info := newMockDispatcherInfo(t, 100, common.NewDispatcherID(), common.DDLSpanTableID, eventpb.ActionType_ACTION_TYPE_REGISTER)
-	info.filterConfig.ReplicateMaterializedViews = true
-	info.mode = common.RedoMode
-	status := newChangefeedStatusForTest(t, info)
-	redo := newDispatcherStat(info, 1, 1, nil, status)
-	primaryInfo := *info
-	primaryInfo.mode = common.DefaultMode
-	primary := newDispatcherStat(&primaryInfo, 1, 1, nil, status)
-	mv := &common.TableInfo{MaterializedView: true, HasPKOrNotNullUK: true}
-	require.False(t, redo.filter.IsEligibleTable(mv))
-	require.True(t, primary.filter.IsEligibleTable(mv))
-	require.True(t, redo.filter.IsEligibleTable(&common.TableInfo{HasPKOrNotNullUK: true}))
-}
-
 func TestDispatcherStatResolvedTs(t *testing.T) {
 	t.Parallel()
 

@@ -246,7 +246,7 @@ type FilterConfig struct {
 	ForceReplicate bool               `protobuf:"varint,2,opt,name=forceReplicate,proto3" json:"forceReplicate,omitempty"`
 	FilterConfig   *InnerFilterConfig `protobuf:"bytes,3,opt,name=filterConfig,proto3" json:"filterConfig,omitempty"`
 	TxnOrderTables []string           `protobuf:"bytes,4,rep,name=txn_order_tables,json=txnOrderTables,proto3" json:"txn_order_tables,omitempty"`
-	// The primary sink can replicate materialized views. Redo always excludes them.
+	// Only Kafka changefeeds can replicate materialized views.
 	ReplicateMaterializedViews bool `protobuf:"varint,5,opt,name=replicate_materialized_views,json=replicateMaterializedViews,proto3" json:"replicate_materialized_views,omitempty"`
 }
 

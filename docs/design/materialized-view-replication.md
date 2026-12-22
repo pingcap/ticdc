@@ -46,9 +46,8 @@ table filters.
 
 Only Kafka changefeeds can select MV result tables. TiCDC applies this
 rule when validating a changefeed, loading tables at startup and processing
-subsequent DDL. Other sinks and the redo pipeline never schedule an MV
-dispatcher or wait for one at cutover. All changefeeds exclude MLogs and
-shadow tables. `force-replicate` only relaxes the key requirement.
+subsequent DDL. All changefeeds exclude MLogs and shadow tables.
+`force-replicate` only relaxes the key requirement.
 
 ### Create and drop
 

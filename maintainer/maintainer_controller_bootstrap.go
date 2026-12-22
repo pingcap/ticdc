@@ -102,25 +102,26 @@ func (c *Controller) FinishBootstrap(
 	}
 
 	// Step 2: Load tables from schema store
+	// Share the filter and schema store across snapshot and DDL history queries in both modes.
+	// Use an empty timezone because table filtering does not need it.
 	isMysqlCompatibleBackend := config.IsMySQLCompatibleScheme(sinkScheme)
 	txnOrderTables := c.replicaConfig.Sink.GetTxnOrderTables(sinkScheme)
 	txnOrderMatcher, err := ordering.NewTxnOrderMatcher(txnOrderTables, util.GetOrZero(c.replicaConfig.CaseSensitive))
 	if err != nil {
 		return nil, err
 	}
-	// Use an empty timezone because table filtering does not need it.
-	baseFilter, err := filter.NewFilter(c.replicaConfig.Filter, "",
-		util.GetOrZero(c.replicaConfig.CaseSensitive), util.GetOrZero(c.replicaConfig.ForceReplicate))
+	f, err := filter.NewFilter(c.replicaConfig.Filter, "", util.GetOrZero(c.replicaConfig.CaseSensitive), util.GetOrZero(c.replicaConfig.ForceReplicate))
 	if err != nil {
 		log.Error("load table from scheme store failed",
 			zap.String("changefeed", c.changefeedID.Name()),
 			zap.Error(err))
 		return nil, err
 	}
-	// Each mode must use the same table selection for the snapshot and subsequent DDLs.
-	primaryFilter, redoFilter := bootstrapTableFilters(baseFilter, sinkScheme)
+	if !config.IsKafkaScheme(sinkScheme) {
+		f = filter.ExcludeMaterializedViews(f)
+	}
 	schemaStore := appcontext.GetService[schemastore.SchemaStore](appcontext.SchemaStore)
-	tables, err := c.loadTables(ctx, startTs, schemaStore, primaryFilter, txnOrderMatcher)
+	tables, err := c.loadTables(ctx, startTs, schemaStore, f, txnOrderMatcher)
 	if err != nil {
 		log.Error("load table from scheme store failed",
 			zap.String("changefeed", c.changefeedID.Name()),
@@ -134,7 +135,7 @@ func (c *Controller) FinishBootstrap(
 		redoSchemaInfos    map[int64]*heartbeatpb.SchemaInfo
 	)
 	if c.enableRedo {
-		redoTables, err = c.loadTables(ctx, redoStartTs, schemaStore, redoFilter, txnOrderMatcher)
+		redoTables, err = c.loadTables(ctx, redoStartTs, schemaStore, f, txnOrderMatcher)
 		if err != nil {
 			log.Error("load table from scheme store failed",
 				zap.String("changefeed", c.changefeedID.Name()),
@@ -144,15 +145,13 @@ func (c *Controller) FinishBootstrap(
 	}
 
 	// Step 3: Build working task map from bootstrap responses and Process tables and build schema info
-	addedTables, err := c.loadBootstrapAddedTables(allNodesResp, tables, startTs,
-		common.DefaultMode, schemaStore, primaryFilter, txnOrderMatcher)
+	addedTables, err := c.loadBootstrapAddedTables(allNodesResp, tables, startTs, common.DefaultMode, schemaStore, f, txnOrderMatcher)
 	if err != nil {
 		return nil, err
 	}
 	var redoAddedTables map[int64]bootstrapAddedTable
 	if c.enableRedo {
-		redoAddedTables, err = c.loadBootstrapAddedTables(allNodesResp, redoTables, redoStartTs,
-			common.RedoMode, schemaStore, redoFilter, txnOrderMatcher)
+		redoAddedTables, err = c.loadBootstrapAddedTables(allNodesResp, redoTables, redoStartTs, common.RedoMode, schemaStore, f, txnOrderMatcher)
 		if err != nil {
 			return nil, err
 		}
@@ -218,14 +217,6 @@ func (c *Controller) FinishBootstrap(
 		RedoSchemas:                   c.prepareSchemaInfoResponse(redoSchemaInfos),
 		MaintainerEpoch:               c.currentMaintainerEpoch(),
 	}, nil
-}
-
-func bootstrapTableFilters(baseFilter filter.Filter, sinkScheme string) (primaryFilter, redoFilter filter.Filter) {
-	filterExcludingMVs := filter.ExcludeMaterializedViews(baseFilter)
-	if config.IsKafkaScheme(sinkScheme) {
-		return baseFilter, filterExcludingMVs
-	}
-	return filterExcludingMVs, filterExcludingMVs
 }
 
 func (c *Controller) determineStartTs(allNodesResp map[node.ID]*heartbeatpb.MaintainerBootstrapResponse) (uint64, uint64, error) {

@@ -32,7 +32,6 @@ import (
 	"github.com/pingcap/ticdc/pkg/config"
 	cerrors "github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/eventservice"
-	"github.com/pingcap/ticdc/pkg/filter"
 	"github.com/pingcap/ticdc/pkg/node"
 	"github.com/pingcap/ticdc/pkg/pdutil"
 	"github.com/pingcap/ticdc/pkg/scheduler"
@@ -41,7 +40,6 @@ import (
 	"github.com/pingcap/ticdc/server/watcher"
 	"github.com/pingcap/ticdc/utils"
 	"github.com/pingcap/ticdc/utils/threadpool"
-	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/oracle"
 	"github.com/tikv/client-go/v2/tikv"
@@ -1408,31 +1406,6 @@ func TestStoppedWhenMoving(t *testing.T) {
 	require.Equal(t, 2, s.spanController.GetAbsentSize())
 	require.Equal(t, 0, s.spanController.GetTaskSizeByNodeID("node1"))
 	require.Equal(t, 0, s.spanController.GetTaskSizeByNodeID("node2"))
-}
-
-func TestBootstrapTableFilters(t *testing.T) {
-	baseFilter, err := filter.NewFilter(config.NewDefaultFilterConfig(), "", false, true)
-	require.NoError(t, err)
-	mv := &common.TableInfo{MaterializedView: true}
-	for _, tc := range []struct {
-		scheme    string
-		includeMV bool
-	}{
-		{config.KafkaScheme, true},
-		{config.KafkaSSLScheme, true},
-		{config.MySQLScheme, false},
-		{config.PulsarScheme, false},
-	} {
-		t.Run(tc.scheme, func(t *testing.T) {
-			primary, redo := bootstrapTableFilters(baseFilter, tc.scheme)
-			require.True(t, primary.IsEligibleTable(&common.TableInfo{}))
-			require.True(t, redo.IsEligibleTable(&common.TableInfo{}))
-			require.Equal(t, tc.includeMV, primary.IsEligibleTable(mv))
-			require.Equal(t, !tc.includeMV, primary.ShouldDiscardDDL("test", "mv", model.ActionCreateMaterializedView, mv))
-			require.False(t, redo.IsEligibleTable(mv))
-			require.True(t, redo.ShouldDiscardDDL("test", "mv", model.ActionCreateMaterializedView, mv))
-		})
-	}
 }
 
 func TestFinishBootstrap(t *testing.T) {
