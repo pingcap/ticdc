@@ -1095,11 +1095,20 @@ func buildPersistedDDLEventForExchangePartition(args buildPersistedDDLEventFuncA
 	event.SchemaID = getSchemaID(args.tableMap, event.TableID)
 	event.SchemaName = getSchemaName(args.databaseMap, event.SchemaID)
 
-	// these are the info of the partition table after exchange
+	// The job identifies the standalone table. The partitioned table can
+	// belong to another database and also needs its local metadata.
 	event.ExtraTableID = event.TableInfo.ID
-	event.ExtraTableName = getTableName(args.tableMap, event.ExtraTableID)
-	event.ExtraSchemaID = getSchemaID(args.tableMap, event.ExtraTableID)
-	event.ExtraSchemaName = getSchemaName(args.databaseMap, event.ExtraSchemaID)
+	partitioned := args.tableMap[event.ExtraTableID]
+	if partitioned == nil {
+		return PersistedDDLEvent{}, cerror.ErrSchemaStorageTableMiss.GenWithStackByArgs(event.ExtraTableID)
+	}
+	db := args.databaseMap[partitioned.SchemaID]
+	if db == nil {
+		return PersistedDDLEvent{}, cerror.ErrSnapshotSchemaNotFound.GenWithStackByArgs(partitioned.SchemaID)
+	}
+	event.ExtraTableName = partitioned.Name
+	event.ExtraSchemaID = partitioned.SchemaID
+	event.ExtraSchemaName = db.Name
 	for id := range args.partitionMap[event.ExtraTableID] {
 		event.PrevPartitions = append(event.PrevPartitions, id)
 	}

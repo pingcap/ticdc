@@ -95,7 +95,7 @@ func TestPitrCatalogPointReadsAndCoveredRefresh(t *testing.T) {
 	p.kvStorage = store
 	dbEvent, err := p.reloadCatalog(ctx, v.Ver, 1, 100, 0)
 	require.NoError(t, err)
-	require.Len(t, dbEvent.Catalog[0].NewTableIDs, 100)
+	require.Len(t, dbEvent.Catalog[0].Tables, 100)
 	for id := int64(101); id < 201; id++ {
 		duplicate, err := p.reloadCatalog(ctx, v.Ver+uint64(id), 2, 100, id)
 		require.NoError(t, err)

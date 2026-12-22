@@ -98,7 +98,8 @@ func (s *keyspaceSchemaStore) schemaErrorForTable(tableID int64, ts uint64) *sch
 		if failure.Ts > ts {
 			continue
 		}
-		if failure.TableID == tableID || failure.TableID == logicalID || (failure.TableID == 0 && (failure.SchemaID <= 0 || failure.SchemaID == schemaID)) {
+		if failure.TableID == tableID || failure.TableID == logicalID ||
+			(failure.TableID == 0 && (failure.SchemaID <= 0 || failure.SchemaID == schemaID)) {
 			return &failure
 		}
 	}

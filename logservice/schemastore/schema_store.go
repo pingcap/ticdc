@@ -255,7 +255,8 @@ func (s *keyspaceSchemaStore) tryUpdateResolvedTs() {
 				}
 				failure := s.recordSchemaError(event.CommitTs, schemaID, 0, err)
 				log.Error("schema ingestion failed permanently", zap.Uint64("commitTs", event.CommitTs),
-					zap.Int64("schemaID", failure.SchemaID), zap.Int64("tableID", failure.TableID), zap.String("errorCode", string(errors.ErrorCode(err))))
+					zap.Int64("schemaID", failure.SchemaID), zap.Int64("tableID", failure.TableID),
+					zap.String("errorCode", string(errors.ErrorCode(err))))
 				if failure.SchemaID > 0 {
 					continue
 				}

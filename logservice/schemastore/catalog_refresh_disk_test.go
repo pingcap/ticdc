@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/pingcap/ticdc/pkg/common"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/stretchr/testify/require"
@@ -37,8 +38,8 @@ func TestPitrCatalogDiskReplay(t *testing.T) {
 	raw := PersistedDDLEvent{
 		Type: byte(model.ActionRefreshMeta),
 		Catalog: []SchemaCatalog{
-			{SchemaID: 100, SchemaName: "pitr_exp", Tables: []*model.TableInfo{newEligibleTableInfoForTest(300, "late")}, NewTableIDs: []int64{300}},
-			{SchemaID: 101, SchemaName: "another_db", Tables: []*model.TableInfo{newEligibleTableInfoForTest(400, "other"), partitioned}, NewTableIDs: []int64{400, 500}},
+			{SchemaID: 100, SchemaName: "pitr_exp", Tables: []*model.TableInfo{newEligibleTableInfoForTest(300, "late")}},
+			{SchemaID: 101, SchemaName: "another_db", Tables: []*model.TableInfo{newEligibleTableInfoForTest(400, "other"), partitioned}},
 		},
 		FinishedTs: 1000, StartTs: 1000, SchemaVersion: 10132,
 	}
@@ -97,6 +98,9 @@ func TestPitrCatalogDiskReplay(t *testing.T) {
 	for _, table := range ddl.NeedAddedTables {
 		require.True(t, table.Restored)
 		restoredIDs = append(restoredIDs, table.TableID)
+		events, err := p.fetchTableDDLEvents(common.NewDispatcherID(), table.TableID, nil, nil, ddl.FinishedTs, ddl.FinishedTs+1)
+		require.NoError(t, err)
+		require.Empty(t, events)
 	}
 	require.ElementsMatch(t, []int64{300, 400, 501, 502}, restoredIDs)
 }

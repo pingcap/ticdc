@@ -125,9 +125,6 @@ type SchemaCatalog struct {
 	SchemaName  string             `msg:"schema_name"`
 	Tables      []*model.TableInfo `msg:"-"`
 	TableValues [][]byte           `msg:"tables"`
-	// NewTableIDs is fixed before publishing the event, so replay and duplicate
-	// delivery make the same admission decision as the original application.
-	NewTableIDs []int64 `msg:"new_table_ids"`
 }
 
 // queryForFilter keeps classic filtering semantics for rewritten special DDLs

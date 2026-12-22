@@ -153,7 +153,10 @@ barrier information.
 A Dispatcher that continues replication, such as the one for partition 22,
 fetches only its own table metadata. The refresh arrives in order through the
 DDL channel. EventCollector updates its local cache and uses the new schema
-to decode subsequent row events. SchemaStore releases the index when it
+to decode subsequent row events. An exchange can move a partition ID to a
+standalone table. Its Dispatcher stays live and receives the new owner's
+schema. A new Dispatcher starts at R and reads events strictly after R, so
+it skips its own refresh. SchemaStore releases the index when it
 garbage-collects the corresponding DDL history.
 
 ### Protecting the checkpoint during scheduling
@@ -199,9 +202,14 @@ registration handshake. The Dispatcher reports the failure to the Maintainer.
 This path works even when the Table Trigger and the new Dispatcher run on
 different captures.
 
-During bootstrap, the Maintainer replays table additions to recover the
-earliest start timestamp for each missing span. Later refreshes of the same
-physical ID can update the schema while preserving that start timestamp.
+A `NotSync` refresh skips the per-table MySQL `ddl_ts_v1` write. An unrelated
+DDL can advance the Table Trigger past R while the changefeed checkpoint
+still precedes R. During bootstrap, the Maintainer reads the filtered DDL
+history between those two timestamps. For a restored table already in the
+snapshot, it uses the snapshot's current schema and starts missing spans at R.
+For example, with a checkpoint of 90, a restore at 100 and a Table Trigger at
+120, a new span starts at 100 so it can read the write at 105. A surviving
+span keeps its own progress.
 
 ## Handling BR Repair DDL
 

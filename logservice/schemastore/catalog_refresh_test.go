@@ -62,15 +62,18 @@ func TestPitrCatalogHistoricalScopeAndRetry(t *testing.T) {
 	raw, err := p.reloadCatalog(context.Background(), boundary.Ver, 10, 100, 0)
 	require.NoError(t, err)
 	require.Len(t, raw.Catalog, 1)
-	require.Equal(t, []int64{101}, raw.Catalog[0].NewTableIDs)
+	require.Equal(t, int64(101), raw.Catalog[0].Tables[0].ID)
 	require.Contains(t, p.tableMap, int64(101))
 	require.NotContains(t, p.tableMap, int64(102))
 	require.NotContains(t, p.tableMap, int64(201))
-	// Retrying the same boundary must keep its original admission payload and
-	// must not append history twice or replace it with NewTableIDs=[].
+	// Retrying the same boundary preserves the original scheduling decision.
 	again, err := p.reloadCatalog(context.Background(), boundary.Ver, 10, 100, 0)
 	require.NoError(t, err)
-	require.Equal(t, raw.Catalog[0].NewTableIDs, again.Catalog[0].NewTableIDs)
+	trigger, ok, err := buildDDLEventForCatalog(again, nil, common.DDLSpanTableID)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Len(t, trigger.NeedAddedTables, 1)
+	require.Equal(t, int64(101), trigger.NeedAddedTables[0].TableID)
 	require.Len(t, p.tableTriggerDDLHistory, 1)
 	historical, err := p.getTableInfoAtTs(101, boundary.Ver)
 	require.NoError(t, err)
@@ -133,18 +136,35 @@ func TestDDLRejectsMissingLocalMetadata(t *testing.T) {
 	}
 }
 
+func TestExchangePartitionRequiresBothTables(t *testing.T) {
+	p := newPersistentStorageForTest(t.TempDir(), []mockDBInfo{{
+		dbInfo: &model.DBInfo{ID: 10, Name: ast.NewCIStr("db")},
+		tables: []*model.TableInfo{newEligibleTableInfoForTest(30, "t")},
+	}})
+	defer p.close()
+	job := buildExchangePartitionJobForTest(10, 30, 20, "p", []int64{30, 22}, 100)
+	require.ErrorIs(t, p.handleDDLJob(job), errors.ErrSchemaStorageTableMiss)
+
+	p.tableMap[20] = &BasicTableInfo{SchemaID: 11, Name: "p"}
+	require.ErrorIs(t, p.handleDDLJob(job), errors.ErrSnapshotSchemaNotFound)
+	require.Empty(t, p.tableTriggerDDLHistory)
+	require.Empty(t, p.tablesDDLHistory)
+}
+
 func TestPitrExistingTableReceivesCatalogRefresh(t *testing.T) {
 	raw := &PersistedDDLEvent{
 		Type: byte(model.ActionRefreshMeta), StartTs: 100, FinishedTs: 100,
 		Catalog: []SchemaCatalog{{SchemaID: 10, SchemaName: "db", Tables: []*model.TableInfo{
 			newEligibleTableInfoForTest(20, "existing"), newEligibleTableInfoForTest(30, "new"),
-		}, NewTableIDs: []int64{30}}},
+		}}},
+		CatalogBefore: []SchemaCatalog{{SchemaID: 10, SchemaName: "db", Tables: []*model.TableInfo{newEligibleTableInfoForTest(20, "existing")}}},
 	}
 	trigger, ok, err := buildDDLEventForCatalog(raw, nil, 0)
 	require.NoError(t, err)
 	require.True(t, ok)
 	require.Nil(t, trigger.BlockedTables)
-	require.Len(t, trigger.NeedAddedTables, 2)
+	require.Len(t, trigger.NeedAddedTables, 1)
+	require.Equal(t, int64(30), trigger.NeedAddedTables[0].TableID)
 	existing, ok, err := buildTableDDLEvent(raw, nil, nil, 20)
 	require.NoError(t, err)
 	require.True(t, ok)
@@ -155,9 +175,6 @@ func TestPitrExistingTableReceivesCatalogRefresh(t *testing.T) {
 	require.Equal(t, "existing", existing.TableInfo.GetTableName())
 	_, err = existing.Marshal()
 	require.NoError(t, err)
-	_, ok, err = buildTableDDLEvent(raw, nil, nil, 30)
-	require.NoError(t, err)
-	require.False(t, ok)
 }
 
 func TestPitrRegisterChecksUpstreamGC(t *testing.T) {
@@ -169,7 +186,7 @@ func TestPitrRegisterChecksUpstreamGC(t *testing.T) {
 	defer p.close()
 	raw := &PersistedDDLEvent{
 		Type: byte(model.ActionRefreshMeta), StartTs: 100, FinishedTs: 100,
-		Catalog: []SchemaCatalog{{SchemaID: 10, SchemaName: "db", Tables: []*model.TableInfo{newEligibleTableInfoForTest(20, "t")}, NewTableIDs: []int64{20}}},
+		Catalog: []SchemaCatalog{{SchemaID: 10, SchemaName: "db", Tables: []*model.TableInfo{newEligibleTableInfoForTest(20, "t")}}},
 	}
 	require.NoError(t, writePersistedDDLEvent(p.db, raw))
 	p.tableTriggerDDLHistory = updateDDLHistoryForCatalog(updateDDLHistoryFuncArgs{ddlEvent: raw, tablesDDLHistory: p.tablesDDLHistory})

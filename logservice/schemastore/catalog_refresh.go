@@ -98,15 +98,6 @@ func (p *persistentStorage) reloadCatalog(ctx context.Context, ts uint64, versio
 	if err := p.captureCatalogBefore(raw, schemaID, tableID); err != nil {
 		return nil, err
 	}
-	p.mu.RLock()
-	for i := range raw.Catalog {
-		for _, info := range raw.Catalog[i].Tables {
-			if _, exists := p.tableMap[info.ID]; !exists {
-				raw.Catalog[i].NewTableIDs = append(raw.Catalog[i].NewTableIDs, info.ID)
-			}
-		}
-	}
-	p.mu.RUnlock()
 	// One atomic record for every database at this boundary avoids overwriting
 	// another database's event under the same commit-ts key.
 	if err := writePersistedDDLEventWithEncryption(p.db, raw, p.encryptionManager, p.keyspaceID); err != nil {
@@ -311,34 +302,24 @@ func buildDDLEventForCatalog(raw *PersistedDDLEvent, f filter.Filter, tableID in
 	}
 	if tableID == common.DDLSpanTableID || len(raw.CatalogBefore) > 0 {
 		applyCatalogScheduling(raw, f, &ddl)
-	}
-	if tableID != common.DDLSpanTableID {
-		if ddl.BlockedTables != nil && slices.Contains(ddl.BlockedTables.TableIDs, tableID) {
+		if tableID == common.DDLSpanTableID || (ddl.BlockedTables != nil && slices.Contains(ddl.BlockedTables.TableIDs, tableID)) {
 			return ddl, true, nil
 		}
-		// Other existing tables receive metadata without participating in a
-		// removal barrier or repeating table-trigger scheduling instructions.
+		// Only the trigger and participants in a removal or move need the barrier.
 		ddl.BlockedTables, ddl.NeedDroppedTables, ddl.NeedAddedTables = nil, nil, nil
 		ddl.UpdatedSchemas, ddl.TableNameChange = nil, nil
-		// Existing dispatchers need an ordered metadata event too: updating
-		// the version store alone does not refresh a remote collector's cache.
-		for _, db := range raw.Catalog {
-			for _, info := range db.Tables {
-				if info.IsView() {
-					continue
-				}
-				if info.ID == tableID || (isPartitionTable(info) && slices.Contains(getAllPartitionIDs(info), tableID)) {
-					if slices.Contains(db.NewTableIDs, info.ID) {
-						return commonEvent.DDLEvent{}, false, nil
-					}
-					ddl.SchemaID, ddl.SchemaName, ddl.TableName = db.SchemaID, db.SchemaName, info.Name.O
-					return ddl, true, nil
-				}
+	}
+	// New dispatchers scan (startTs, endTs] and skip their own refresh.
+	// A surviving physical ID needs its current owner even after an exchange.
+	for _, db := range raw.Catalog {
+		for _, info := range db.Tables {
+			if slices.Contains(catalogPhysicalIDs(info), tableID) {
+				ddl.SchemaID, ddl.SchemaName, ddl.TableName = db.SchemaID, db.SchemaName, info.Name.O
+				return ddl, true, nil
 			}
 		}
-		return commonEvent.DDLEvent{}, false, nil
 	}
-	return ddl, true, nil
+	return commonEvent.DDLEvent{}, false, nil
 }
 
 // isCatalogRefreshAt identifies the restored start boundary without adding a
@@ -368,9 +349,8 @@ type catalogIndex struct {
 	before map[int64]catalogEntry
 }
 type catalogEntry struct {
-	db    *SchemaCatalog
-	info  *model.TableInfo
-	added bool
+	db   *SchemaCatalog
+	info *model.TableInfo
 }
 
 func newCatalogIndex(raw *PersistedDDLEvent) *catalogIndex {
@@ -380,13 +360,9 @@ func newCatalogIndex(raw *PersistedDDLEvent) *catalogIndex {
 			db := &dbs[i]
 			// The serialized copy has already been committed to Pebble.
 			db.TableValues = nil
-			added := make(map[int64]bool, len(db.NewTableIDs))
-			for _, id := range db.NewTableIDs {
-				added[id] = true
-			}
 			for _, info := range db.Tables {
 				for _, id := range catalogPhysicalIDs(info) {
-					result[id] = catalogEntry{db, info, added[info.ID]}
+					result[id] = catalogEntry{db, info}
 				}
 			}
 		}
@@ -422,9 +398,6 @@ func (idx *catalogIndex) forTable(id int64, f filter.Filter) PersistedDDLEvent {
 func (idx *catalogIndex) single(entry catalogEntry, deleted bool) PersistedDDLEvent {
 	raw := *idx.raw
 	db := SchemaCatalog{SchemaID: entry.db.SchemaID, SchemaName: entry.db.SchemaName, Tables: []*model.TableInfo{entry.info}}
-	if entry.added {
-		db.NewTableIDs = []int64{entry.info.ID}
-	}
 	raw.Catalog, raw.CatalogBefore = nil, nil
 	if deleted {
 		raw.CatalogBefore = []SchemaCatalog{db}

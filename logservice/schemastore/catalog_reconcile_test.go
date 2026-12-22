@@ -162,6 +162,53 @@ func TestPitrCatalogReconcileScopeAndReplay(t *testing.T) {
 	}
 }
 
+func TestPitrCatalogExchangePartition(t *testing.T) {
+	ctx := t.Context()
+	source, err := mockstore.NewMockStore()
+	require.NoError(t, err)
+	defer source.Close()
+	db := &model.DBInfo{ID: 10, Name: ast.NewCIStr("db")}
+	partitioned := func(id int64) *model.TableInfo {
+		info := newEligibleTableInfoForTest(20, "p")
+		info.Partition = &model.PartitionInfo{Enable: true, Definitions: []model.PartitionDefinition{{ID: id}, {ID: 22}}}
+		return info
+	}
+	p := newPersistentStorageForTest(t.TempDir(), []mockDBInfo{{
+		dbInfo: db, tables: []*model.TableInfo{partitioned(21), newEligibleTableInfoForTest(30, "t")},
+	}})
+	defer p.close()
+	p.kvStorage = source
+
+	// BR writes the final state directly. The same physical IDs now have
+	// different owners, with no EXCHANGE PARTITION job in the DDL stream.
+	txn, err := source.Begin()
+	require.NoError(t, err)
+	m := meta.NewMutator(txn)
+	require.NoError(t, m.CreateDatabase(db))
+	require.NoError(t, m.CreateTableOrView(db.ID, partitioned(30)))
+	require.NoError(t, m.CreateTableOrView(db.ID, newEligibleTableInfoForTest(21, "t")))
+	require.NoError(t, txn.Commit(ctx))
+	v, err := source.CurrentVersion(kv.GlobalTxnScope)
+	require.NoError(t, err)
+	raw, err := p.reloadCatalog(ctx, v.Ver, 1, 0, 0)
+	require.NoError(t, err)
+	trigger, ok, err := buildDDLEventForCatalog(raw, nil, common.DDLSpanTableID)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Empty(t, trigger.NeedAddedTables)
+	require.Nil(t, trigger.NeedDroppedTables)
+	for id, name := range map[int64]string{21: "t", 22: "p", 30: "p"} {
+		events, err := p.fetchTableDDLEvents(common.NewDispatcherID(), id, nil, nil, 0, v.Ver)
+		require.NoError(t, err)
+		require.Len(t, events, 1, "physical ID %d", id)
+		require.True(t, events[0].NotSync)
+		require.Empty(t, events[0].NeedAddedTables)
+		require.Equal(t, commonEvent.TableStateUpdated, events[0].TableStateChange.Kind)
+		require.Equal(t, id, events[0].TableStateChange.PhysicalTableID)
+		require.Equal(t, name, events[0].TableInfo.GetTableName())
+	}
+}
+
 func TestPitrCatalogRemovalRespectsEligibilityAndFilter(t *testing.T) {
 	prior := newEligibleTableInfoForTest(21, "key_lost")
 	withoutKey := prior.Clone()
