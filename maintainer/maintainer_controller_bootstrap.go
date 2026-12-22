@@ -220,12 +220,12 @@ func (c *Controller) FinishBootstrap(
 	}, nil
 }
 
-func bootstrapTableFilters(f filter.Filter, sinkScheme string) (primary, redo filter.Filter) {
-	withoutMV := filter.ExcludeMaterializedViews(f)
+func bootstrapTableFilters(baseFilter filter.Filter, sinkScheme string) (primaryFilter, redoFilter filter.Filter) {
+	filterExcludingMVs := filter.ExcludeMaterializedViews(baseFilter)
 	if config.IsKafkaScheme(sinkScheme) {
-		return f, withoutMV
+		return baseFilter, filterExcludingMVs
 	}
-	return withoutMV, withoutMV
+	return filterExcludingMVs, filterExcludingMVs
 }
 
 func (c *Controller) determineStartTs(allNodesResp map[node.ID]*heartbeatpb.MaintainerBootstrapResponse) (uint64, uint64, error) {
