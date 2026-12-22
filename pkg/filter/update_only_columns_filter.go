@@ -14,6 +14,7 @@
 package filter
 
 import (
+	"bytes"
 	"strings"
 	"sync"
 
@@ -257,6 +258,9 @@ func columnValueEqualFastPath(preRow, row chunk.Row, offset int, ft *types.Field
 		return preRow.GetFloat32(offset) == row.GetFloat32(offset), true
 	case mysql.TypeDouble:
 		return preRow.GetFloat64(offset) == row.GetFloat64(offset), true
+	case mysql.TypeJSON:
+		// Datum.Compare treats 1 and 1.0 as equal, but JSON_TYPE can distinguish them.
+		return bytes.Equal(preRow.GetRaw(offset), row.GetRaw(offset)), true
 	case mysql.TypeVarchar, mysql.TypeVarString, mysql.TypeString,
 		mysql.TypeBlob, mysql.TypeTinyBlob, mysql.TypeMediumBlob, mysql.TypeLongBlob:
 		return preRow.GetString(offset) == row.GetString(offset), true
