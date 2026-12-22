@@ -2,29 +2,6 @@
 
 set -eu
 
-# Keep explicit test settings and leave cases that inspect or seed
-# tidb_cdc.ddl_ts_v1 on their original URIs.
-if [[ ${TEST_SINK_TYPE:-} == mysql && $TEST_NAME != changefeed_finish && $TEST_NAME != redo_apply_table_route ]]; then
-	args=("$@")
-	for i in "${!args[@]}"; do
-		case "${args[i]}" in
-		--sink-uri=mysql://* | --sink-uri=mysql+ssl://* | --sink-uri=tidb://* | --sink-uri=tidb+ssl://*)
-			for option in safe-mode=true batch-dml-enable=false enable-ddl-ts=false; do
-				if [[ ${args[i]} == *[\?\&]"${option%%=*}="* ]]; then
-					continue
-				fi
-				if [[ ${args[i]} == *\?* ]]; then
-					args[i]+="&$option"
-				else
-					args[i]+="?$option"
-				fi
-			done
-			;;
-		esac
-	done
-	set -- "${args[@]}"
-fi
-
 if [ "$NEXT_GEN" = 1 ]; then
 	cdc cli changefeed -k "$KEYSPACE_NAME" "$@"
 else

@@ -70,7 +70,7 @@ function run() {
 	# wait for cdc run
 	sleep 2
 
-	SINK_URI="mysql://normal:123456@127.0.0.1:3306/?safe-mode=true&batch-dml-enable=false&enable-ddl-ts=false"
+	SINK_URI="mysql://normal:123456@127.0.0.1:3306/"
 
 	python3 $CUR/util/test_case.py check_health $TLS_DIR
 	python3 $CUR/util/test_case.py get_status $TLS_DIR

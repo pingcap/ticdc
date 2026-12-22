@@ -49,7 +49,6 @@ run_case() {
 	PATH="$CUR/../bin:$CUR/_utils:$PATH" \
 		LD_LIBRARY_PATH="$CUR/../bin:$CUR/_utils:$PATH" \
 		OUT_DIR=$OUT_DIR \
-		TEST_SINK_TYPE=$sink_type \
 		TEST_NAME=$case \
 		bash "$script" "$sink_type"
 	end_ts=$(date +%s)
