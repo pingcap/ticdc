@@ -20,7 +20,19 @@ copied = [e for e in events if e.get("table") == "mv_copy"]
 assert [e["type"] for e in copied] == ["CREATE", "INSERT", "ERASE"], copied
 assert " LIKE " not in copied[0]["sql"].upper(), copied[0]
 
-for name in ("mv_parent", "mv_child"):
+expected = {
+    "mv_parent": [
+        ("INSERT", None, [{"g": "1", "s": "10", "n": "1"}]),
+        ("INSERT", None, [{"g": "3", "s": "30", "n": "1"}]),
+        ("UPDATE", [{"g": "2", "s": "20", "n": "1"}], [{"g": "2", "s": "25", "n": "1"}]),
+        ("INSERT", None, [{"g": "4", "s": "40", "n": "1"}]),
+    ],
+    "mv_child": [
+        ("INSERT", None, [{"g": "1", "s": "10", "n": "1", "nn": "1"}]),
+    ],
+}
+
+for name, expected_rows in expected.items():
     changes = [e for e in events if e.get("table") == name]
     ddl = [e for e in changes if e["isDdl"]]
     assert [e["type"] for e in ddl] == ["CREATE", "ERASE"], ddl
@@ -29,10 +41,13 @@ for name in ("mv_parent", "mv_child"):
     assert ddl[1]["sql"].startswith(f"DROP TABLE `mv_it`.`{name}`"), ddl
 
     assert changes[0] == ddl[0] and changes[-1] == ddl[1], changes
-    rows = []
+    # Each FAST refresh changes one group. Allow an identical replay after restart.
+    rows = {}
     for change in changes[1:-1]:
-        assert change["type"] == "INSERT", change
-        rows.extend((int(row["g"]), int(row["s"])) for row in change["data"])
-    expected = {(1, 10), (3, 30), (4, 40)} if name == "mv_parent" else {(1, 10)}
-    assert set(rows) == expected, (name, rows)
+        ts = change["_tidb"]["commitTs"]
+        row = (change["type"], change["old"], change["data"])
+        if ts in rows:
+            assert rows[ts] == row, (name, ts, rows[ts], row)
+        rows[ts] = row
+    assert list(rows.values()) == expected_rows, (name, rows)
     print(name, "FAST refresh rows", rows)

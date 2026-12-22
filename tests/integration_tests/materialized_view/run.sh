@@ -28,11 +28,11 @@ wait_for_feeds() {
 	ts=$(upstream "BEGIN; SELECT TIDB_CURRENT_TSO(); COMMIT;")
 	[[ "$ts" =~ ^[1-9][0-9]+$ ]]
 	for _ in $(seq 1 90); do
-		state=$(curl -fsS --max-time 5 "$API?keyspace=$KEYSPACE_NAME")
-		if jq -e --argjson ts "$ts" '
-			[.items[] | select(.id == "mv-kafka" or .id == "mv-mysql")] |
-			length == 2 and all(.state == "normal" and .checkpoint_tso > $ts)
-		' <<<"$state" >/dev/null; then
+		if state=$(curl -fsS --max-time 5 "$API?keyspace=$KEYSPACE_NAME") &&
+			jq -e --argjson ts "$ts" '
+				[.items[] | select(.id == "mv-kafka" or .id == "mv-mysql")] |
+				length == 2 and all(.state == "normal" and .checkpoint_tso > $ts)
+			' <<<"$state" >/dev/null; then
 			return
 		fi
 		sleep 1
@@ -46,7 +46,8 @@ check_tables() {
 	shift
 	# All feeds have a DDL dispatcher (0).
 	expected=$(printf '%s\n' 0 "$@" | jq -sc 'sort')
-	actual=$(curl -fsS "$API/$feed/tables?keyspace=$KEYSPACE_NAME" | jq -c '[.items[].table_ids[]] | sort')
+	actual=$(curl -fsS --max-time 5 --retry 2 --retry-connrefused "$API/$feed/tables?keyspace=$KEYSPACE_NAME" |
+		jq -c '[.items[].table_ids[]] | sort')
 	echo "$feed scheduled IDs $actual, expected $expected"
 	[[ "$actual" == "$expected" ]]
 }
@@ -55,6 +56,7 @@ check_routing() {
 	wait_for_feeds
 	check_tables mv-kafka "$base" "$@"
 	check_tables mv-mysql "$base"
+	[[ "$(downstream "SHOW TABLES FROM mv_it")" == src ]]
 }
 
 output_log_id() {
@@ -78,8 +80,7 @@ mkdir -p "$WORK_DIR"
 start_tidb_cluster --workdir "$WORK_DIR"
 run_cdc_server --workdir "$WORK_DIR" --binary cdc.test
 
-# The 8.5 MV branch has no session switch. On master each SQL connection
-# needs to enable materialized views.
+# Enable materialized views on each connection if TiDB exposes the session variable.
 mv_setting=$(upstream "SHOW VARIABLES LIKE 'tidb_mview_enable'")
 if [[ -n "$mv_setting" ]]; then
 	enable_mv="SET SESSION tidb_mview_enable=ON;"
@@ -110,7 +111,6 @@ base=$(get_table_id mv_it src)
 parent=$(get_table_id mv_it mv_parent)
 child=$(get_table_id mv_it mv_child)
 check_routing "$parent" "$child"
-[[ "$(downstream "SHOW TABLES FROM mv_it")" == src ]]
 
 # The LIKE target is an ordinary table. Its DDL must not wait for an MV
 # dispatcher or require the source MV to exist in MySQL.
@@ -129,9 +129,16 @@ cutover
 upstream "USE mv_it; INSERT INTO src VALUES (3,3,30); REFRESH MATERIALIZED VIEW mv_parent FAST"
 check_routing "$parent" "$child"
 cutover
+
+# Group 2 was built in the shadow table. On restart, Kafka should receive
+# only the update committed while TiCDC was offline.
 kill_cdc_pid "$(get_cdc_pid "$CDC_HOST" "$CDC_PORT")"
+upstream "USE mv_it;
+	UPDATE src SET v=25 WHERE id=2;
+	REFRESH MATERIALIZED VIEW mv_parent FAST;"
 run_cdc_server --workdir "$WORK_DIR" --binary cdc.test
 check_routing "$parent" "$child"
+[[ "$(downstream "SELECT v FROM mv_it.src WHERE id=2")" == 25 ]]
 
 upstream "USE mv_it;
 	INSERT INTO src VALUES (4,4,40);
@@ -144,12 +151,11 @@ upstream "USE mv_it;
 	INSERT INTO src VALUES (5,5,50);"
 check_routing
 [[ "$(downstream "SELECT GROUP_CONCAT(id ORDER BY id) FROM mv_it.src")" == "0,1,2,3,4,5" ]]
-[[ "$(downstream "SHOW TABLES FROM mv_it")" == src ]]
 
 # Canal-JSON carries the marker table name on both CREATE and INSERT.
 # Consume through the INSERT on the same partition after both DROP events.
 upstream "CREATE TABLE mv_it.mv_done(id INT PRIMARY KEY); INSERT INTO mv_it.mv_done VALUES (1)"
-kafka_dump --topic "$TOPIC" --until-table mv_done --until-count 2 >"$WORK_DIR/events.jsonl"
-python3 "$CUR/check_events.py" "$WORK_DIR/events.jsonl"
+kafka_dump --topic "$TOPIC" --until-table mv_done --until-count 2 >"$WORK_DIR/events.log"
+python3 "$CUR/check_events.py" "$WORK_DIR/events.log"
 kill_cdc_pid "$(get_cdc_pid "$CDC_HOST" "$CDC_PORT")"
 check_logs "$WORK_DIR"
