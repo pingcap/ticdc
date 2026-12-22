@@ -10,7 +10,7 @@ require (
 	github.com/golang/mock v1.7.0-rc.1
 	github.com/golangci/golangci-lint/v2 v2.15.0
 	github.com/grpc-ecosystem/grpc-gateway v1.16.0
-	github.com/grpc-ecosystem/grpc-gateway/v2 v2.11.0
+	github.com/grpc-ecosystem/grpc-gateway/v2 v2.29.0
 	github.com/mattn/goveralls v0.0.8
 	github.com/oapi-codegen/oapi-codegen/v2 v2.8.2
 	github.com/pingcap/failpoint v0.0.0-20210316064728-7acb0f0a3dfd
