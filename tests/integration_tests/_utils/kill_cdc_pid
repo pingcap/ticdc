@@ -2,23 +2,20 @@
 # parameter 1: process
 
 pid=$1
-retry_count=60
+# Allow time for cleanup after the server's 30s graceful shutdown timeout.
+retry_count=90
 
-kill $pid || true
+kill -TERM "$pid" 2>/dev/null || true
 
 counter=0
-while [ $counter -lt $retry_count ]; do
-	ps $pid >/dev/null 2>&1
-	ret=$?
-	if [ "$ret" != "0" ]; then
-		echo "process $pid already exit"
-		exit 0
+while kill -0 "$pid" 2>/dev/null; do
+	if [ "$counter" -ge "$retry_count" ]; then
+		echo "wait process $pid exit timeout"
+		exit 1
 	fi
 	((counter += 1))
 	sleep 0.5
-	kill $pid || true
 	echo "wait process $pid exit for $counter-th time..."
 done
 
-echo "wait process $pid exit timeout"
-exit 1
+echo "process $pid already exit"
