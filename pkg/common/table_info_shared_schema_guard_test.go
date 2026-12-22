@@ -96,6 +96,9 @@ func TestLatestTiDBTableInfoSharedSchemaGuard(t *testing.T) {
 				"ID", "Name", "Offset", "OriginDefaultValue", "OriginDefaultValueBit", "DefaultValue", "DefaultValueBit",
 				"DefaultIsExpr", "GeneratedExprString", "GeneratedStored", "Dependences", "FieldType", "ChangingFieldType",
 				"State", "Comment", "Hidden", "ChangeStateInfo", "Version",
+				// TODO: When the pinned TiDB version includes these fields, update
+				// hashTableInfo and sameColumnsAndIndices to distinguish an omitted SRID from SRID 0.
+				"HasSRID", "SRID",
 			},
 		},
 		{
