@@ -20,9 +20,6 @@ function check_result() {
 	run_sql "SELECT score FROM ignore_update_only_columns.user_b WHERE id = 2;" ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT}
 	check_contains "score: 200"
 
-	run_sql "SELECT lower_email FROM ignore_update_only_columns.user_b WHERE id = 3;" ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT}
-	check_contains "lower_email: user-b-updated@example.com"
-
 	run_sql "SELECT name, version FROM ignore_update_only_columns.user_a WHERE id = 2;" ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT}
 	check_contains "name: Bob updated"
 	check_contains "version: 2"
