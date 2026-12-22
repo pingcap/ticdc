@@ -258,6 +258,11 @@ func columnValueEqualFastPath(preRow, row chunk.Row, offset int, ft *types.Field
 		return preRow.GetFloat32(offset) == row.GetFloat32(offset), true
 	case mysql.TypeDouble:
 		return preRow.GetFloat64(offset) == row.GetFloat64(offset), true
+	case mysql.TypeSet:
+		// For SET and ENUM, zero and an empty-string member can share the same name.
+		return preRow.GetSet(offset).Value == row.GetSet(offset).Value, true
+	case mysql.TypeEnum:
+		return preRow.GetEnum(offset).Value == row.GetEnum(offset).Value, true
 	case mysql.TypeJSON:
 		// Datum.Compare treats 1 and 1.0 as equal, but JSON_TYPE can distinguish them.
 		return bytes.Equal(preRow.GetRaw(offset), row.GetRaw(offset)), true
