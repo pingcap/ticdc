@@ -22,9 +22,10 @@ export -f check_rows
 function run_case() {
 	local filter_type=$1
 	local batch_enable=$2
-	local changefeed_id="safe-mode-$filter_type-$batch_enable"
+	local ddl_ts=$3
+	local changefeed_id="safe-mode-$filter_type-$batch_enable-$ddl_ts"
 	local config="$WORK_DIR/$changefeed_id.toml"
-	echo "Testing safe mode: delete filter=$filter_type, batch-dml-enable=$batch_enable"
+	echo "Testing safe mode: delete filter=$filter_type, batch-dml-enable=$batch_enable, enable-ddl-ts=$ddl_ts"
 
 	run_sql_file "$CUR/data/create_table.sql" "$UP_TIDB_HOST" "$UP_TIDB_PORT"
 	run_sql_file "$CUR/data/create_table.sql" "$DOWN_TIDB_HOST" "$DOWN_TIDB_PORT"
@@ -47,13 +48,17 @@ EOF
 			echo 'ignore-delete-value-expr = "id > 0"' >>"$config"
 		fi
 	fi
+	local options="safe-mode=true&batch-dml-enable=$batch_enable&enable-ddl-ts=$ddl_ts"
 	cdc_cli_changefeed create --changefeed-id="$changefeed_id" --config="$config" \
-		--sink-uri="mysql://normal:123456@$DOWN_TIDB_HOST:$DOWN_TIDB_PORT/?safe-mode=true&batch-dml-enable=$batch_enable"
+		--sink-uri="mysql://normal:123456@$DOWN_TIDB_HOST:$DOWN_TIDB_PORT/?$options"
 	ensure 30 check_changefeed_state "http://$UP_PD_HOST_1:$UP_PD_PORT_1" "$changefeed_id" normal null ""
 	local row_count
 	row_count=$(mysql -uroot -h"$DOWN_TIDB_HOST" -P"$DOWN_TIDB_PORT" -N -B -e "SELECT COUNT(*) FROM safe_mode.t")
 	[ "$row_count" = "0" ]
 
+	if [ "$ddl_ts" = false ]; then
+		run_sql "ALTER TABLE safe_mode.t ADD COLUMN b INT DEFAULT 7" "$UP_TIDB_HOST" "$UP_TIDB_PORT"
+	fi
 	run_sql_file "$CUR/data/update.sql" "$UP_TIDB_HOST" "$UP_TIDB_PORT"
 	if [ "$filter_type" = "none" ]; then
 		run_sql "UPDATE safe_mode.t SET a = 'multi' WHERE id = 3;"
@@ -77,9 +82,10 @@ function run() {
 	export GO_FAILPOINTS=''
 	run_cdc_server --workdir "$WORK_DIR" --binary "$CDC_BINARY"
 	for filter_type in none event expr; do
-		for batch_enable in false true; do
-			run_case "$filter_type" "$batch_enable"
-		done
+		# The last two arguments control batch DML and DDL timestamps.
+		run_case "$filter_type" false false
+		run_case "$filter_type" false true
+		run_case "$filter_type" true true
 	done
 	if grep -Eq '^panic:|\[PANIC\]' "$WORK_DIR/stdout.log" "$WORK_DIR/cdc.log"; then
 		echo "CDC panicked while recovering missing rows in safe mode"
