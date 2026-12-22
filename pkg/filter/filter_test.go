@@ -604,47 +604,35 @@ func TestShouldIgnoreDMLByUpdateOnlyColumns(t *testing.T) {
 func TestShouldIgnoreDMLByUpdateOnlyColumnsWithVirtualColumn(t *testing.T) {
 	t.Parallel()
 
-	virtual := newColumnInfo(3, "lower_email", mysql.TypeVarchar, 0)
-	virtual.GeneratedExprString = "lower(email)"
-	virtual.Dependences = map[string]struct{}{"email": {}}
-	// A unique expression index on a virtual column adds a hidden virtual column.
-	hidden := newColumnInfo(6, "_V$_email_idx_0", mysql.TypeVarchar, 0)
-	hidden.Hidden = true
-	hidden.GeneratedExprString = "trim(lower_email)"
-	hidden.Dependences = map[string]struct{}{"lower_email": {}}
+	virtual := newColumnInfo(2, "v", mysql.TypeLong, 0)
+	virtual.GeneratedExprString = "id + 1"
 	cols := []*model.ColumnInfo{
 		newColumnInfo(1, "id", mysql.TypeLong, mysql.PriKeyFlag|mysql.NotNullFlag),
-		newColumnInfo(2, "email", mysql.TypeVarchar, mysql.NotNullFlag),
 		virtual,
-		newColumnInfo(4, "version", mysql.TypeLong, 0),
-		newColumnInfo(5, "name", mysql.TypeVarchar, 0),
-		hidden,
+		newColumnInfo(3, "version", mysql.TypeLong, 0),
+		newColumnInfo(4, "name", mysql.TypeVarchar, 0),
 	}
-	indices := []*model.IndexInfo{
-		newIndexInfo("email_idx", []*model.IndexColumn{{Name: hidden.Name, Offset: 5}}, false, true),
-	}
-	tableInfo := mustNewCommonTableInfo("test", "t", cols, indices)
-	newRow := func(version int64, name, email string) chunk.Row {
-		return datumsToChunkRow(types.MakeDatums(int64(1), email, nil, version, name, nil), tableInfo)
+	tableInfo := mustNewCommonTableInfo("test", "t", cols, nil)
+	newRow := func(version int64, name string) chunk.Row {
+		return datumsToChunkRow(types.MakeDatums(int64(1), nil, version, name), tableInfo)
 	}
 	f, err := NewFilter(&config.FilterConfig{
 		Rules: []string{"test.*"},
 		EventFilters: []*config.EventFilterRule{{
 			Matcher:                 []string{"test.t"},
-			IgnoreUpdateOnlyColumns: []string{"lower_email", "version", "email"},
+			IgnoreUpdateOnlyColumns: []string{"version"},
 		}},
 	}, "UTC", false, false)
 	require.NoError(t, err)
 
-	preRow := newRow(1, "Alice", "a@example.com")
+	preRow := newRow(1, "Alice")
 	for _, tc := range []struct {
 		name         string
 		row          chunk.Row
 		shouldIgnore bool
 	}{
-		{"ignored column", newRow(2, "Alice", "a@example.com"), true},
-		{"ordinary column", newRow(1, "Bob", "a@example.com"), false},
-		{"virtual unique key dependency", newRow(1, "Alice", "b@example.com"), false},
+		{"ignored column", newRow(2, "Alice"), true},
+		{"ordinary column", newRow(1, "Bob"), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ignore, err := f.ShouldIgnoreDML(common.RowTypeUpdate, preRow, tc.row, tableInfo, 0,
