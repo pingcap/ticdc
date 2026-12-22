@@ -851,6 +851,11 @@ func persistSchemaSnapshotWithEncryption(
 						callbackErr = err
 						return err
 					}
+					// TiDB publishes the result table before the initial build finishes.
+					// Snapshotting it now would make us skip the completed CREATE as a duplicate.
+					if mv := tableInfo.MaterializedView; mv != nil && !mv.InitBuildState.IsReady() {
+						return nil
+					}
 					tableID, _, partitionIDs, marshalBuf, err := addTableInfoToBatchWithEncryption(
 						ctx, batch, snapTs, dbInfo, tableInfo, encMgr, keyspaceID,
 						tableInfoEntryMarshalBuf)

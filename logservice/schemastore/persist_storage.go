@@ -924,14 +924,9 @@ func shouldSkipDDL(job *model.Job, tableMap map[int64]*BasicTableInfo) bool {
 		model.ActionCreateMaterializedView,
 		model.ActionCreateMaterializedViewShadow,
 		model.ActionCreateMaterializedViewLog:
-		var tableID int64
-		switch job.Type {
-		case model.ActionCreateMaterializedView:
-			// job.TableID identifies the MV even when BinlogInfo.TableInfo describes a base table.
-			tableID = job.TableID
-		case model.ActionCreateMaterializedViewLog:
-			tableID = getCreateMaterializedViewLogTableInfo(job).ID
-		default:
+		// MV and MLog jobs update multiple tables. job.TableID identifies the new table.
+		tableID := job.TableID
+		if job.Type == model.ActionCreateTable || job.Type == model.ActionCreateMaterializedViewShadow {
 			tableID = job.BinlogInfo.TableInfo.ID
 		}
 		// Note: partition table's logical table id is also in tableMap

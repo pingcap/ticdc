@@ -57,12 +57,16 @@ func TestVerifyTablesSelectsMaterializedViewsBySink(t *testing.T) {
 	mvWithoutKey.ID = 205
 	mvWithoutKey.Name = ast.NewCIStr("mv_no_key")
 	mvWithoutKey.MaterializedView = &model.MaterializedViewInfo{}
+	building := mv.Clone()
+	building.ID = 206
+	building.Name = ast.NewCIStr("mv_building")
+	building.MaterializedView.InitBuildState = model.MViewInitBuildBuilding
 
 	txn, err := store.Begin()
 	require.NoError(t, err)
 	metaMutator := meta.NewMutator(txn)
 	require.NoError(t, metaMutator.CreateDatabase(dbInfo))
-	for _, tableInfo := range []*model.TableInfo{eligibleTable, ineligibleTable, mlogTable, shadowTable, mv, mvWithoutKey} {
+	for _, tableInfo := range []*model.TableInfo{eligibleTable, ineligibleTable, mlogTable, shadowTable, mv, mvWithoutKey, building} {
 		require.NoError(t, metaMutator.CreateTableOrView(dbInfo.ID, tableInfo))
 	}
 	require.NoError(t, txn.Commit(context.Background()))
@@ -90,6 +94,7 @@ func TestVerifyTablesSelectsMaterializedViewsBySink(t *testing.T) {
 		{Schema: "test", Table: "__mv_shadow_200_1", TableID: 203},
 		{Schema: "test", Table: "mv", TableID: 204},
 		{Schema: "test", Table: "mv_no_key", TableID: 205},
+		{Schema: "test", Table: "mv_building", TableID: 206},
 	}, allTables)
 
 	kafkaInfos, ineligible, eligible, all, err := VerifyTables(tableFilter, store, version.Ver, true)

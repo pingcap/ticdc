@@ -149,6 +149,54 @@ func TestDDLIgnoreSQLForRewrittenQueries(t *testing.T) {
 	}
 }
 
+// TestDDLIgnoreSQLForMaterializedView checks that filtering uses the upstream MV statements after persistence.
+func TestDDLIgnoreSQLForMaterializedView(t *testing.T) {
+	const selectSQL = "SELECT a, COUNT(*) FROM base_150 GROUP BY a"
+	create := buildCreateMaterializedViewJobForTest(1, 200, "mv", []int64{150}, selectSQL, 1010)
+	create.Query = "CREATE MATERIALIZED VIEW mv (a, b) REFRESH FAST AS " + selectSQL
+	drop := buildDropMaterializedViewJobForTest(1, 200, 1020)
+	drop.Query = "DROP MATERIALIZED VIEW mv"
+
+	storage := newPersistentStorageForTest(t.TempDir(), nil)
+	t.Cleanup(func() { require.NoError(t, storage.close()) })
+	require.NoError(t, storage.handleDDLJob(buildCreateSchemaJobForTest(1, "test", 1000)))
+	require.NoError(t, storage.handleDDLJob(create))
+	require.NoError(t, storage.handleDDLJob(drop))
+
+	for _, tc := range []struct {
+		name         string
+		pattern      string
+		ignoreCreate bool
+		ignoreDrop   bool
+	}{
+		{"upstream create", "^" + regexp.QuoteMeta(create.Query) + "$", true, false},
+		{"upstream drop", "^" + regexp.QuoteMeta(drop.Query) + "$", false, true},
+		{"rewritten SQL", "^(CREATE|DROP) TABLE", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, err := filter.NewFilter(&config.FilterConfig{
+				Rules: []string{"test.mv"},
+				EventFilters: []*config.EventFilterRule{{
+					Matcher:   []string{"test.mv"},
+					IgnoreSQL: []string{tc.pattern},
+				}},
+			}, "UTC", false, false)
+			require.NoError(t, err)
+			events, err := storage.fetchTableTriggerDDLEvents(f, nil, 1000, 0, 10)
+			require.NoError(t, err)
+			require.Len(t, events, 2)
+			require.Equal(t, tc.ignoreCreate, events[0].NotSync)
+			require.Contains(t, events[0].Query, "CREATE TABLE `test`.`mv` (")
+			require.Len(t, events[0].NeedAddedTables, 1)
+			require.Equal(t, int64(200), events[0].NeedAddedTables[0].TableID)
+			require.Equal(t, tc.ignoreDrop, events[1].NotSync)
+			require.Equal(t, "DROP TABLE `test`.`mv`", events[1].Query)
+			require.NotNil(t, events[1].NeedDroppedTables)
+			require.Equal(t, []int64{200}, events[1].NeedDroppedTables.TableIDs)
+		})
+	}
+}
+
 // TestDDLIgnoreSQLForBatchedQueries checks rebuilt renames with per-table matching.
 func TestDDLIgnoreSQLForBatchedQueries(t *testing.T) {
 	jobs := []*model.Job{

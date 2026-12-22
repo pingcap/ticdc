@@ -160,7 +160,7 @@ func (v *tableVerifier) worker() {
 			}
 			// Excluded MVs must not produce missing-key warnings or participate
 			// in sink-specific routing and column checks.
-			if tableInfo.IsMaterializedView() && !v.includeMaterializedViews {
+			if mv := tbInfo.MaterializedView; mv != nil && (!v.includeMaterializedViews || !mv.InitBuildState.IsReady()) {
 				continue
 			}
 

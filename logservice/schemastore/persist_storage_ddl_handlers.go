@@ -405,7 +405,7 @@ var allDDLHandlers = map[model.ActionType]*persistStorageDDLHandler{
 	model.ActionMViewRefreshOutOfPlaceCutover: {
 		buildPersistedDDLEventFunc: buildPersistedDDLEventForMViewRefreshOutOfPlaceCutover,
 		updateDDLHistoryFunc:       updateDDLHistoryForMViewRefreshOutOfPlaceCutover,
-		updateFullTableInfoFunc:    updateFullTableInfoForMViewRefreshOutOfPlaceCutover,
+		updateFullTableInfoFunc:    updateFullTableInfoForTruncateTable,
 		updateSchemaMetadataFunc:   updateSchemaMetadataForMViewRefreshOutOfPlaceCutover,
 		iterateEventTablesFunc:     iterateEventTablesForMViewRefreshOutOfPlaceCutover,
 		extractTableInfoFunc:       extractTableInfoFuncForMViewRefreshOutOfPlaceCutover,
@@ -994,58 +994,41 @@ func resolveCreateTableLikeReferSchema(
 }
 
 func buildPersistedDDLEventForCreateMaterializedView(args buildPersistedDDLEventFuncArgs) (PersistedDDLEvent, error) {
-	tableInfo, err := getCreateMaterializedViewTableInfo(args.job)
+	// The job arguments contain the MV schema even when BinlogInfo.TableInfo describes a base table.
+	job := args.job
+	mvArgs, err := model.GetCreateMaterializedViewArgs(job)
 	if err != nil {
-		return PersistedDDLEvent{}, err
+		return PersistedDDLEvent{}, cerror.WrapError(cerror.ErrInvalidDDLJob, err, job.ID)
+	}
+	if mvArgs == nil || !isMaterializedViewTable(mvArgs.TableInfo) || job.TableID <= 0 || mvArgs.TableInfo.ID != job.TableID {
+		return PersistedDDLEvent{}, cerror.ErrInvalidDDLJob.GenWithStackByArgs(job.ID)
 	}
 	event := buildPersistedDDLEventCommon(args)
 	event.SchemaName = getSchemaName(args.databaseMap, event.SchemaID)
-	event.TableInfo = tableInfo
-	event.TableID = event.TableInfo.ID
+	event.TableInfo = mvArgs.TableInfo
 	event.TableName = event.TableInfo.Name.O
 	return event, nil
-}
-
-func getCreateMaterializedViewTableInfo(job *model.Job) (*model.TableInfo, error) {
-	// The job arguments contain the MV schema even when BinlogInfo.TableInfo describes a base table.
-	args, err := model.GetCreateMaterializedViewArgs(job)
-	if err != nil {
-		return nil, cerror.WrapError(cerror.ErrInvalidDDLJob, err, job.ID)
-	}
-	if args == nil || !isMaterializedViewTable(args.TableInfo) {
-		return nil, cerror.ErrInvalidDDLJob.GenWithStackByArgs(job.ID)
-	}
-	return args.TableInfo, nil
 }
 
 func buildPersistedDDLEventForCreateMaterializedViewLog(args buildPersistedDDLEventFuncArgs) (PersistedDDLEvent, error) {
+	job := args.job
 	event := buildPersistedDDLEventCommon(args)
+	if !isMaterializedViewLogTable(event.TableInfo) {
+		logArgs, err := model.GetCreateMaterializedViewLogArgs(job)
+		if err != nil {
+			return PersistedDDLEvent{}, cerror.WrapError(cerror.ErrInvalidDDLJob, err, job.ID)
+		}
+		if logArgs == nil || !isMaterializedViewLogTable(logArgs.TableInfo) {
+			return PersistedDDLEvent{}, cerror.ErrInvalidDDLJob.GenWithStackByArgs(job.ID)
+		}
+		event.TableInfo = logArgs.TableInfo
+	}
+	if event.TableID <= 0 || event.TableInfo.ID != event.TableID {
+		return PersistedDDLEvent{}, cerror.ErrInvalidDDLJob.GenWithStackByArgs(job.ID)
+	}
 	event.SchemaName = getSchemaName(args.databaseMap, event.SchemaID)
-	event.TableInfo = getCreateMaterializedViewLogTableInfo(args.job)
-	event.TableID = event.TableInfo.ID
 	event.TableName = event.TableInfo.Name.O
 	return event, nil
-}
-
-func getCreateMaterializedViewLogTableInfo(job *model.Job) *model.TableInfo {
-	args, err := model.GetCreateMaterializedViewLogArgs(job)
-	if err == nil && args != nil && args.TableInfo != nil {
-		return args.TableInfo
-	}
-	if job.BinlogInfo != nil && job.BinlogInfo.TableInfo != nil {
-		log.Warn("fallback to binlog table info for create materialized view log",
-			zap.Error(err),
-			zap.Int64("jobID", job.ID),
-			zap.Int64("tableID", job.TableID),
-			zap.String("tableName", job.TableName))
-		return job.BinlogInfo.TableInfo
-	}
-	log.Panic("table info not found for create materialized view log",
-		zap.Error(err),
-		zap.Int64("jobID", job.ID),
-		zap.Int64("tableID", job.TableID),
-		zap.String("tableName", job.TableName))
-	return nil
 }
 
 func buildPersistedDDLEventForDropTable(args buildPersistedDDLEventFuncArgs) (PersistedDDLEvent, error) {
@@ -1078,12 +1061,6 @@ func buildPersistedDDLEventForDropTable(args buildPersistedDDLEventFuncArgs) (Pe
 			event.TableInfo = &tableInfo
 		}
 		event.TableInfo.MaterializedView = &model.MaterializedViewInfo{}
-		if partitionIDs := args.partitionMap[event.TableID]; len(partitionIDs) > 0 && event.TableInfo.Partition == nil {
-			event.TableInfo.Partition = &model.PartitionInfo{Enable: true}
-			for id := range partitionIDs {
-				event.TableInfo.Partition.Definitions = append(event.TableInfo.Partition.Definitions, model.PartitionDefinition{ID: id})
-			}
-		}
 	}
 	// The query in job maybe "DROP TABLE test1.table1, test2.table2", we need rebuild it here.
 	event.Query = fmt.Sprintf("DROP TABLE %s", common.QuoteSchema(event.SchemaName, event.TableName))
@@ -1135,47 +1112,33 @@ func buildPersistedDDLEventForMViewRefreshOutOfPlaceCutover(args buildPersistedD
 	if err != nil {
 		return PersistedDDLEvent{}, cerror.WrapError(cerror.ErrInvalidDDLJob, err, event.ID)
 	}
-	mlogIDs, err := decodeMViewCutoverMLogIDs(args.job)
-	if err != nil {
-		return PersistedDDLEvent{}, err
-	}
-	if event.TableInfo == nil {
-		log.Panic("table info should not be nil for materialized view cutover",
-			zap.Int64("jobID", event.ID),
-			zap.String("query", event.Query))
-	}
-	if event.TableInfo.ID != cutoverArgs.ShadowTableID {
-		log.Panic("shadow table id mismatch for materialized view cutover",
-			zap.Int64("jobID", event.ID),
-			zap.Int64("oldMViewID", cutoverArgs.OldMViewID),
-			zap.Int64("shadowTableID", cutoverArgs.ShadowTableID),
-			zap.Int64("tableInfoID", event.TableInfo.ID))
+	if cutoverArgs == nil || !isMaterializedViewTable(event.TableInfo) ||
+		event.TableID <= 0 || event.TableID != cutoverArgs.OldMViewID ||
+		event.TableInfo.ID <= 0 || event.TableInfo.ID != cutoverArgs.ShadowTableID || event.TableInfo.ID == event.TableID {
+		return PersistedDDLEvent{}, cerror.ErrInvalidDDLJob.GenWithStackByArgs(event.ID)
 	}
 	event.ExtraTableID = cutoverArgs.ShadowTableID
 	event.SchemaName = getSchemaName(args.databaseMap, event.SchemaID)
 	event.TableName = event.TableInfo.Name.O
-	if (mlogIDs.OldMLogID == 0) != (mlogIDs.NewMLogID == 0) {
-		log.Panic("old and new materialized view log ids must both be set or unset",
-			zap.Int64("jobID", event.ID),
-			zap.Int64("oldMLogID", mlogIDs.OldMLogID),
-			zap.Int64("newMLogID", mlogIDs.NewMLogID))
+
+	mlogIDs, err := decodeMViewCutoverMLogIDs(args.job)
+	if err != nil {
+		return PersistedDDLEvent{}, err
 	}
-	if mlogIDs.OldMLogID != 0 {
-		oldMLogInfo := args.tableMap[mlogIDs.OldMLogID]
-		if oldMLogInfo == nil || oldMLogInfo.Kind != TableKindMaterializedViewLog {
-			log.Panic("old materialized view log not found for materialized view cutover",
-				zap.Int64("jobID", event.ID),
-				zap.Int64("oldMLogID", mlogIDs.OldMLogID))
-		}
-		event.OldMLogID = mlogIDs.OldMLogID
-		event.NewMLogID = mlogIDs.NewMLogID
-		event.MLogTableName = oldMLogInfo.Name
+	base := event.TableInfo.MaterializedViewBase
+	if mlogIDs.OldMLogID == 0 && mlogIDs.NewMLogID == 0 && (base == nil || base.MLogID == 0) {
+		return event, nil
 	}
-	if isPartitionTable(event.TableInfo) {
-		for id := range args.partitionMap[event.TableID] {
-			event.PrevPartitions = append(event.PrevPartitions, id)
-		}
+	// A cutover with an output log replaces both tables in the same job.
+	oldMLog := args.tableMap[mlogIDs.OldMLogID]
+	if oldMLog == nil || oldMLog.Kind != TableKindMaterializedViewLog || oldMLog.SchemaID != event.SchemaID ||
+		mlogIDs.NewMLogID <= 0 || args.tableMap[mlogIDs.NewMLogID] != nil ||
+		base == nil || base.MLogID != mlogIDs.NewMLogID {
+		return PersistedDDLEvent{}, cerror.ErrInvalidDDLJob.GenWithStackByArgs(event.ID)
 	}
+	event.OldMLogID = mlogIDs.OldMLogID
+	event.NewMLogID = mlogIDs.NewMLogID
+	event.MLogTableName = oldMLog.Name
 	return event, nil
 }
 
@@ -1218,94 +1181,8 @@ func decodeMViewCutoverMLogIDs(job *model.Job) (mviewCutoverMLogIDs, error) {
 	return ids, nil
 }
 
-func fillMLogReplacementFromLegacyMViewCutoverEvent(
-	event *PersistedDDLEvent, tableMap map[int64]*BasicTableInfo,
-) {
-	if event.OldMLogID != 0 || event.NewMLogID != 0 || event.TableInfo == nil ||
-		event.TableInfo.MaterializedViewBase == nil || event.TableInfo.MaterializedViewBase.MLogID == 0 {
-		return
-	}
-
-	mlogName := model.MaterializedViewLogTableName(event.TableInfo.Name).O
-	for tableID, tableInfo := range tableMap {
-		if tableInfo.SchemaID != event.SchemaID || tableInfo.Kind != TableKindMaterializedViewLog ||
-			!strings.EqualFold(tableInfo.Name, mlogName) {
-			continue
-		}
-		if event.OldMLogID != 0 {
-			log.Panic("multiple old materialized view logs found for legacy materialized view cutover",
-				zap.Int64("firstMLogID", event.OldMLogID),
-				zap.Int64("secondMLogID", tableID),
-				zap.String("mlogName", mlogName))
-		}
-		event.OldMLogID = tableID
-		event.NewMLogID = event.TableInfo.MaterializedViewBase.MLogID
-		event.MLogTableName = tableInfo.Name
-	}
-	if event.OldMLogID == 0 {
-		log.Panic("old materialized view log not found for legacy materialized view cutover",
-			zap.Int64("oldMViewID", event.TableID),
-			zap.Int64("newMLogID", event.TableInfo.MaterializedViewBase.MLogID),
-			zap.String("mlogName", mlogName))
-	}
-}
-
-func fillMLogReplacementFromLegacyMViewCutoverFullTableInfo(
-	event *PersistedDDLEvent, tableInfoMap map[int64]*model.TableInfo,
-) {
-	if event.OldMLogID != 0 || event.NewMLogID != 0 || event.TableInfo == nil ||
-		event.TableInfo.MaterializedViewBase == nil || event.TableInfo.MaterializedViewBase.MLogID == 0 {
-		return
-	}
-
-	for tableID, tableInfo := range tableInfoMap {
-		if !isMaterializedViewLogTable(tableInfo) || tableInfo.MaterializedViewLog.BaseTableID != event.TableID {
-			continue
-		}
-		if event.OldMLogID != 0 {
-			log.Panic("multiple old materialized view logs found for legacy materialized view cutover",
-				zap.Int64("firstMLogID", event.OldMLogID),
-				zap.Int64("secondMLogID", tableID))
-		}
-		event.OldMLogID = tableID
-		event.NewMLogID = event.TableInfo.MaterializedViewBase.MLogID
-		event.MLogTableName = tableInfo.Name.O
-	}
-	if event.OldMLogID == 0 {
-		log.Panic("old materialized view log table info not found for legacy materialized view cutover",
-			zap.Int64("oldMViewID", event.TableID),
-			zap.Int64("newMLogID", event.TableInfo.MaterializedViewBase.MLogID))
-	}
-}
-
-func getMLogReplacementFromMViewCutoverEvent(event *PersistedDDLEvent) (int64, string) {
-	if event.NewMLogID != 0 {
-		return event.NewMLogID, event.MLogTableName
-	}
-	if event.TableInfo == nil || event.TableInfo.MaterializedViewBase == nil ||
-		event.TableInfo.MaterializedViewBase.MLogID == 0 {
-		return 0, ""
-	}
-	return event.TableInfo.MaterializedViewBase.MLogID,
-		model.MaterializedViewLogTableName(event.TableInfo.Name).O
-}
-
 func isMLogIDInMViewCutoverEvent(event *PersistedDDLEvent, tableID int64) bool {
-	newMLogID, _ := getMLogReplacementFromMViewCutoverEvent(event)
-	if newMLogID == 0 {
-		return false
-	}
-	if event.OldMLogID != 0 {
-		return tableID == event.OldMLogID || tableID == newMLogID
-	}
-	if tableID == newMLogID {
-		return true
-	}
-	if isPartitionTable(event.TableInfo) {
-		return !slices.Contains(event.PrevPartitions, tableID) &&
-			!slices.Contains(getAllPartitionIDs(event.TableInfo), tableID)
-	}
-	return tableID != event.TableID && tableID != event.ExtraTableID
+	return event.OldMLogID != 0 && (tableID == event.OldMLogID || tableID == event.NewMLogID)
 }
 
 func buildPersistedDDLEventForRenameTable(args buildPersistedDDLEventFuncArgs) (PersistedDDLEvent, error) {
@@ -1871,19 +1748,11 @@ func enrichPersistedDDLEventForDropMaterializedView(getTableInfo func(int64, uin
 
 	// Some DROP jobs carry only the table ID. Recover the previous schema so
 	// the drop uses the same eligibility rules as the create and the DML feed.
-	physicalTableID := event.TableID
-	if isPartitionTable(event.TableInfo) {
-		physicalTableID = event.TableInfo.Partition.Definitions[0].ID
-	}
-	previous, err := getTableInfo(physicalTableID, event.FinishedTs-1)
+	previous, err := getTableInfo(event.TableID, event.FinishedTs-1)
 	if err != nil {
 		return err
 	}
-	tableInfo := previous.ToTiDBTableInfo()
-	tableInfo.ID = event.TableID
-	tableInfo.MaterializedView = event.TableInfo.MaterializedView
-	tableInfo.Partition = event.TableInfo.Partition
-	event.TableInfo = tableInfo
+	event.TableInfo = previous.ToTiDBTableInfo()
 	return nil
 }
 
@@ -1920,18 +1789,12 @@ func updateDDLHistoryForTruncateTable(args updateDDLHistoryFuncArgs) []uint64 {
 }
 
 func updateDDLHistoryForMViewRefreshOutOfPlaceCutover(args updateDDLHistoryFuncArgs) []uint64 {
-	fillMLogReplacementFromLegacyMViewCutoverEvent(args.ddlEvent, args.tableMap)
-	args.appendTableTriggerDDLHistory(args.ddlEvent.FinishedTs)
-	if isPartitionTable(args.ddlEvent.TableInfo) {
-		args.appendTablesDDLHistory(args.ddlEvent.FinishedTs, getAllPartitionIDs(args.ddlEvent.TableInfo)...)
-		args.appendTablesDDLHistory(args.ddlEvent.FinishedTs, args.ddlEvent.PrevPartitions...)
-	} else {
-		args.appendTablesDDLHistory(args.ddlEvent.FinishedTs, args.ddlEvent.TableID, args.ddlEvent.ExtraTableID)
+	history := updateDDLHistoryForTruncateTable(args)
+	event := args.ddlEvent
+	if event.OldMLogID != 0 {
+		args.appendTablesDDLHistory(event.FinishedTs, event.OldMLogID, event.NewMLogID)
 	}
-	if args.ddlEvent.OldMLogID != 0 {
-		args.appendTablesDDLHistory(args.ddlEvent.FinishedTs, args.ddlEvent.OldMLogID, args.ddlEvent.NewMLogID)
-	}
-	return args.tableTriggerDDLHistory
+	return history
 }
 
 func updateDDLHistoryForAddPartition(args updateDDLHistoryFuncArgs) []uint64 {
@@ -2076,27 +1939,6 @@ func updateFullTableInfoForPartitioningDDL(args updateFullTableInfoFuncArgs) {
 	args.tableInfoMap[args.event.TableID] = args.event.TableInfo
 }
 
-func updateFullTableInfoForMViewRefreshOutOfPlaceCutover(args updateFullTableInfoFuncArgs) {
-	fillMLogReplacementFromLegacyMViewCutoverFullTableInfo(args.event, args.tableInfoMap)
-	updateFullTableInfoForTruncateTable(args)
-	if args.event.OldMLogID == 0 {
-		return
-	}
-
-	oldMLogInfo, ok := args.tableInfoMap[args.event.OldMLogID]
-	if !ok || !isMaterializedViewLogTable(oldMLogInfo) {
-		log.Panic("old materialized view log table info not found for materialized view cutover",
-			zap.Int64("oldMLogID", args.event.OldMLogID),
-			zap.Int64("newMLogID", args.event.NewMLogID))
-	}
-	newMLogInfo := oldMLogInfo.Clone()
-	newMLogInfo.ID = args.event.NewMLogID
-	newMLogInfo.Name = ast.NewCIStr(args.event.MLogTableName)
-	newMLogInfo.MaterializedViewLog.BaseTableID = args.event.ExtraTableID
-	delete(args.tableInfoMap, args.event.OldMLogID)
-	args.tableInfoMap[args.event.NewMLogID] = newMLogInfo
-}
-
 func updateFullTableInfoForExchangeTablePartition(args updateFullTableInfoFuncArgs) {
 	physicalIDs := getAllPartitionIDs(args.event.TableInfo)
 	droppedIDs := getDroppedIDs(args.event.PrevPartitions, physicalIDs)
@@ -2199,18 +2041,11 @@ func updateSchemaMetadataForTruncateTable(args updateSchemaMetadataFuncArgs) {
 }
 
 func updateSchemaMetadataForMViewRefreshOutOfPlaceCutover(args updateSchemaMetadataFuncArgs) {
-	fillMLogReplacementFromLegacyMViewCutoverEvent(args.event, args.tableMap)
 	updateSchemaMetadataForTruncateTable(args)
 	if args.event.OldMLogID == 0 {
 		return
 	}
 
-	oldMLogInfo := args.tableMap[args.event.OldMLogID]
-	if oldMLogInfo == nil || oldMLogInfo.Kind != TableKindMaterializedViewLog {
-		log.Panic("old materialized view log metadata not found for materialized view cutover",
-			zap.Int64("oldMLogID", args.event.OldMLogID),
-			zap.Int64("newMLogID", args.event.NewMLogID))
-	}
 	args.removeTableFromDB(args.event.OldMLogID, args.event.SchemaID)
 	delete(args.tableMap, args.event.OldMLogID)
 	args.addTableToDB(args.event.NewMLogID, args.event.SchemaID)
@@ -2636,14 +2471,13 @@ func extractTableInfoFuncForTruncateTable(event *PersistedDDLEvent, tableID int6
 }
 
 func extractTableInfoFuncForMViewRefreshOutOfPlaceCutover(event *PersistedDDLEvent, tableID int64) (*common.TableInfo, bool) {
-	newMLogID, mlogTableName := getMLogReplacementFromMViewCutoverEvent(event)
 	if isMLogIDInMViewCutoverEvent(event, tableID) {
-		if tableID != newMLogID {
+		if tableID == event.OldMLogID {
 			return nil, true
 		}
 		return common.WrapTableInfo(event.SchemaName, &model.TableInfo{
-			ID:   newMLogID,
-			Name: ast.NewCIStr(mlogTableName),
+			ID:   event.NewMLogID,
+			Name: ast.NewCIStr(event.MLogTableName),
 			MaterializedViewLog: &model.MaterializedViewLogInfo{
 				BaseTableID: event.ExtraTableID,
 			},
@@ -3348,7 +3182,7 @@ func buildDDLEventForNormalDDLOnSingleTable(rawEvent *PersistedDDLEvent, tableFi
 }
 
 func buildDDLEventForMViewRefreshOutOfPlaceCutover(rawEvent *PersistedDDLEvent, tableFilter filter.Filter, tableID int64) (commonEvent.DDLEvent, bool, error) {
-	if tableID != common.DDLSpanTableID && isMLogIDInMViewCutoverEvent(rawEvent, tableID) {
+	if isMLogIDInMViewCutoverEvent(rawEvent, tableID) {
 		return commonEvent.DDLEvent{}, false, nil
 	}
 	ddlEvent, ok, err := buildDDLEventForTruncateTable(rawEvent, tableFilter, tableID)
