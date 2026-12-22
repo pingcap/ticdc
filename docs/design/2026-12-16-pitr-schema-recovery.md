@@ -99,10 +99,9 @@ changes from 20 to 30, a lookup by the new ID returns only 30. SchemaStore
 also looks up the previous table by database ID and table name. It includes
 ID 20 in the previous catalog so the scheduler can remove it.
 
-A single Pebble record stores the previous catalog (`CatalogBefore`), the new
-catalog (`Catalog`), and the flag that allows tables to join replication
-(`CatalogAdmission`). A global refresh uses one record for all affected
-databases. After flushing the record, SchemaStore updates the in-memory
+A single Pebble record stores the previous catalog (`CatalogBefore`) and the
+new catalog (`Catalog`) for all databases in the refresh scope.
+After flushing the record, SchemaStore updates the in-memory
 database, table, and partition mappings and the DDL history. It then advances
 the schema `resolvedTs`.
 
@@ -112,17 +111,10 @@ the old schema, a lookup at 105 reports a dropped table, and a lookup at 110
 returns the restored schema. The same rules apply when SchemaStore rebuilds
 version history from disk.
 
-### Recovering missing metadata for regular DDL
-
-If a DDL event committed at T lacks database or table metadata, SchemaStore
-can load the missing schema from a snapshot at T − 1 and then apply the DDL
-once. The snapshot must be newer than the published schema `resolvedTs`.
-For a table missing from the local catalog, each physical ID must already
-have DDL history or a registered version store.
-
-SchemaStore sets `CatalogAdmission=false` on these records. They repair the
-history of objects TiCDC already tracks. The upstream refresh marker determines
-when a new table joins replication.
+If a regular DDL requires a database or table missing from the local catalog,
+SchemaStore reports an error and stops before advancing the schema `resolvedTs`
+past that DDL. A later DDL cannot establish when a restored table first became
+visible or which earlier writes to replicate.
 
 ## Adding Restored Tables to a Changefeed
 

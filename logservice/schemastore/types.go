@@ -115,8 +115,6 @@ type PersistedDDLEvent struct {
 	// drives ordered dispatcher removal without discarding pre-refresh history.
 	CatalogBefore         []SchemaCatalog `msg:"catalog_before"`
 	CatalogDroppedSchemas []int64         `msg:"catalog_dropped_schemas"`
-	// Historical metadata repair must not admit tables at a guessed timestamp.
-	CatalogAdmission bool `msg:"catalog_admission"`
 	// The restored baseline already includes snapshot objects and repaired
 	// indexes. Preserve the decision on replay under the original message key.
 	BRMetadataOnly bool `msg:"restore_snapshot_ddl"`

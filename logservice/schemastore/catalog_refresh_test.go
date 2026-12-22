@@ -23,6 +23,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/config/kerneltype"
 	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/filter"
+	"github.com/pingcap/ticdc/pkg/pdutil"
 	"github.com/pingcap/ticdc/pkg/txnutil/gc"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
@@ -74,19 +75,15 @@ func TestPitrCatalogHistoricalScopeAndRetry(t *testing.T) {
 	historical, err := p.getTableInfoAtTs(101, boundary.Ver)
 	require.NoError(t, err)
 	require.Equal(t, "original", historical.GetTableName())
-	// A missing object is a valid, idempotent RefreshMeta deletion. Historical
-	// repair still reports notFound and must never substitute latest metadata.
+	// Missing objects are valid, idempotent deletions in a refresh.
 	_, err = p.reloadCatalog(context.Background(), boundary.Ver+1, 11, 999, 0)
 	require.NoError(t, err)
-	_, err = p.reloadCatalogWithAdmission(context.Background(), boundary.Ver+2, 12, 999, 0, false)
-	require.ErrorContains(t, err, "schema 999")
-	_, err = p.reloadCatalog(context.Background(), boundary.Ver+3, 13, 100, 999)
+	_, err = p.reloadCatalog(context.Background(), boundary.Ver+2, 12, 100, 999)
 	require.NoError(t, err)
-	_, err = p.reloadCatalogWithAdmission(context.Background(), boundary.Ver+4, 14, 100, 999, false)
-	require.ErrorContains(t, err, "table 999")
+	require.Contains(t, p.tableMap, int64(101))
 }
 
-func TestPitrHistoricalRepairDoesNotInventAdmission(t *testing.T) {
+func TestDDLRejectsMissingLocalMetadata(t *testing.T) {
 	kvStore, err := mockstore.NewMockStore()
 	require.NoError(t, err)
 	defer kvStore.Close()
@@ -100,34 +97,45 @@ func TestPitrHistoricalRepairDoesNotInventAdmission(t *testing.T) {
 	require.NoError(t, txn.Commit(context.Background()))
 	version, err := kvStore.CurrentVersion(kv.GlobalTxnScope)
 	require.NoError(t, err)
-	p := newPersistentStorageForTest(t.TempDir(), []mockDBInfo{{dbInfo: db, tables: []*model.TableInfo{info}}})
-	defer p.close()
-	p.kvStorage = kvStore
-	// Losing just the database directory must be repairable at the historical
-	// boundary, while preserving the already tracked table's subscription.
-	delete(p.databaseMap, 100)
-	raw, err := p.reloadCatalogWithAdmission(context.Background(), version.Ver, 1, 100, 101, false)
-	require.NoError(t, err)
-	require.Empty(t, raw.Catalog[0].NewTableIDs)
-	repaired, ok, err := buildDDLEventForCatalog(raw, nil, 0)
-	require.NoError(t, err)
-	require.True(t, ok)
-	require.Empty(t, repaired.NeedAddedTables)
-	require.Contains(t, p.databaseMap[100].Tables, int64(101))
-	// Metadata alone does not tell when a previously unknown table appeared.
-	// Never quietly admit it at the timestamp of a later notFound error.
-	unknown := newPersistentStorageForTest(t.TempDir(), nil)
-	defer unknown.close()
-	unknown.kvStorage = kvStore
-	_, err = unknown.reloadCatalogWithAdmission(context.Background(), version.Ver, 1, 100, 101, false)
-	require.ErrorContains(t, err, "no recorded table history")
-	require.Empty(t, unknown.tableMap)
-	require.Empty(t, unknown.tableTriggerDDLHistory)
+	// The upstream snapshot contains both objects, but an ordinary DDL
+	// cannot establish when a missing object first became visible.
+	ts := version.Ver + 1
+	for _, tc := range []struct {
+		name    string
+		wantErr error
+	}{
+		{"database", errors.ErrSnapshotSchemaNotFound},
+		{"table", errors.ErrSchemaStorageTableMiss},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newPersistentStorageForTest(t.TempDir(), []mockDBInfo{{dbInfo: db, tables: []*model.TableInfo{info}}})
+			defer p.close()
+			p.kvStorage = kvStore
+			if tc.name == "database" {
+				delete(p.databaseMap, db.ID)
+			} else {
+				delete(p.tableMap, info.ID)
+			}
+			local := &keyspaceSchemaStore{ctx: t.Context(), pdClock: pdutil.NewClock4Test(), dataStorage: p, unsortedCache: newDDLCache()}
+			job := buildAddColumnJobForTest(db.ID, info.ID, ts)
+			job.BinlogInfo.SchemaVersion = 1
+			local.unsortedCache.addDDLEvent(DDLJobWithCommitTs{Job: job, CommitTs: ts})
+			local.pendingResolvedTs.Store(ts + 1)
+			local.tryUpdateResolvedTs()
+
+			require.True(t, local.ingestionStopped.Load())
+			require.Equal(t, ts-1, local.resolvedTs.Load())
+			require.Len(t, local.schemaErrors, 1)
+			require.ErrorIs(t, local.schemaErrors[0].Err, tc.wantErr)
+			require.Empty(t, p.tableTriggerDDLHistory)
+			require.Empty(t, p.tablesDDLHistory[info.ID])
+		})
+	}
 }
 
 func TestPitrExistingTableReceivesCatalogRefresh(t *testing.T) {
 	raw := &PersistedDDLEvent{
-		CatalogAdmission: true, Type: byte(model.ActionRefreshMeta), StartTs: 100, FinishedTs: 100,
+		Type: byte(model.ActionRefreshMeta), StartTs: 100, FinishedTs: 100,
 		Catalog: []SchemaCatalog{{SchemaID: 10, SchemaName: "db", Tables: []*model.TableInfo{
 			newEligibleTableInfoForTest(20, "existing"), newEligibleTableInfoForTest(30, "new"),
 		}, NewTableIDs: []int64{30}}},
@@ -160,7 +168,7 @@ func TestPitrRegisterChecksUpstreamGC(t *testing.T) {
 	p := newPersistentStorageForTest(t.TempDir(), nil)
 	defer p.close()
 	raw := &PersistedDDLEvent{
-		Type: byte(model.ActionRefreshMeta), CatalogAdmission: true, StartTs: 100, FinishedTs: 100,
+		Type: byte(model.ActionRefreshMeta), StartTs: 100, FinishedTs: 100,
 		Catalog: []SchemaCatalog{{SchemaID: 10, SchemaName: "db", Tables: []*model.TableInfo{newEligibleTableInfoForTest(20, "t")}, NewTableIDs: []int64{20}}},
 	}
 	require.NoError(t, writePersistedDDLEvent(p.db, raw))
@@ -197,13 +205,13 @@ func TestPitrRegisterChecksUpstreamGC(t *testing.T) {
 	require.NoError(t, p.unregisterTable(20))
 }
 
-func TestPitrCatalogRepairRejectsTableOnlyDDLCollision(t *testing.T) {
+func TestPitrCatalogRefreshRejectsTableOnlyDDLCollision(t *testing.T) {
 	p := newPersistentStorageForTest(t.TempDir(), nil)
 	defer p.close()
 	raw := &PersistedDDLEvent{Type: byte(model.ActionAddColumn), FinishedTs: 100, TableID: 20}
 	require.NoError(t, writePersistedDDLEvent(p.db, raw))
 	// Table-only DDLs are absent from trigger history, and KV must not be read.
-	_, err := p.reloadCatalogWithAdmission(context.Background(), 100, 1, 1, 20, false)
+	_, err := p.reloadCatalog(context.Background(), 100, 1, 1, 20)
 	require.ErrorContains(t, err, "collides with DDL")
 	snap := p.db.NewSnapshot()
 	defer snap.Close()
@@ -219,10 +227,9 @@ func TestCatalogRevivesPhysicalID(t *testing.T) {
 	for _, raw := range []*PersistedDDLEvent{
 		{FinishedTs: 90, Catalog: db},
 		{FinishedTs: 100, CatalogBefore: db},
-		{FinishedTs: 107, CatalogBefore: db}, // Repeated removal must keep the gap starting at 100.
 		{FinishedTs: 110, Catalog: db},
 	} {
-		raw.Type, raw.CatalogAdmission = byte(model.ActionRefreshMeta), true
+		raw.Type = byte(model.ActionRefreshMeta)
 		require.NoError(t, writePersistedDDLEvent(p.db, raw))
 		p.tablesDDLHistory[20] = append(p.tablesDDLHistory[20], raw.FinishedTs)
 		live.applyDDL(raw)

@@ -158,7 +158,7 @@ func TestDDLJobFetcherInputLegacyFormat(t *testing.T) {
 		ID:         100,
 		Type:       model.ActionCreateTable,
 		State:      model.JobStateDone,
-		BinlogInfo: &model.HistoryInfo{},
+		BinlogInfo: &model.HistoryInfo{SchemaVersion: 1},
 	}
 	rawJob, err := job.Encode(true)
 	require.NoError(t, err)
@@ -182,6 +182,22 @@ func TestDDLJobFetcherInputLegacyFormat(t *testing.T) {
 	require.Equal(t, int64(100), cached[0].Job.ID)
 }
 
+func TestDDLJobFetcherSkipsNoOpJob(t *testing.T) {
+	job := &model.Job{
+		Type:       model.ActionAddColumn,
+		State:      model.JobStateDone,
+		BinlogInfo: &model.HistoryInfo{},
+	}
+	rawJob, err := job.Encode(true)
+	require.NoError(t, err)
+	fetcher := &ddlJobFetcher{cacheDDLEvent: func(DDLJobWithCommitTs) {
+		t.Fatal("a no-op job should not enter the DDL cache")
+	}}
+	fetcher.input([]common.RawKVEntry{
+		{OpType: common.OpTypePut, Key: []byte("mDDLJobList"), Value: rawJob, CRTs: 100},
+	}, nil)
+}
+
 func TestDDLJobFetcherInputJobTableFormat(t *testing.T) {
 	// The test inserts a synthetic row into mysql.tidb_ddl_job, which the DDL
 	// worker of a shared test store cannot process, so it needs a store of its
@@ -194,7 +210,7 @@ func TestDDLJobFetcherInputJobTableFormat(t *testing.T) {
 		State:      model.JobStateDone,
 		SchemaID:   10,
 		TableID:    20,
-		BinlogInfo: &model.HistoryInfo{},
+		BinlogInfo: &model.HistoryInfo{SchemaVersion: 1},
 	}
 	rawJob, err := job.Encode(true)
 	require.NoError(t, err)

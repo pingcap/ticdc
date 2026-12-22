@@ -164,7 +164,9 @@ func (p *ddlJobFetcher) input(kvs []common.RawKVEntry, _ func()) bool {
 			log.Fatal("unmarshal ddl failed", zap.Any("entry", entry), zap.Error(err))
 		}
 
-		if job == nil {
+		// Skip no-op jobs before caching. RefreshMeta is handled at the
+		// SchemaDiff commit above, which can precede the Done job.
+		if job == nil || job.BinlogInfo.SchemaVersion == 0 || job.Type == model.ActionRefreshMeta {
 			continue
 		}
 
@@ -190,13 +192,7 @@ func (p *ddlJobFetcher) unmarshalDDL(rawKV *common.RawKVEntry) (*model.Job, erro
 		})
 	}
 
-	job, err := event.ParseDDLJob(rawKV, p.ddlTableInfo)
-	// RefreshMeta is consumed at its SchemaDiff commit, which can precede the
-	// Done job and does not depend on BinlogInfo.SchemaVersion being populated.
-	if job != nil && job.Type == model.ActionRefreshMeta {
-		return nil, err
-	}
-	return job, err
+	return event.ParseDDLJob(rawKV, p.ddlTableInfo)
 }
 
 // getSnapshotMeta returns tidb meta information

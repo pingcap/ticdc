@@ -846,6 +846,10 @@ func (p *persistentStorage) handleDDLJobWithRestore(job *model.Job, metadataOnly
 		p.mu.Unlock()
 		return nil
 	}
+	if err := p.checkDDLMetadata(job); err != nil {
+		p.mu.Unlock()
+		return err
+	}
 	p.mu.Unlock()
 
 	if handler.prepareJobFunc != nil {
@@ -944,6 +948,31 @@ func (p *persistentStorage) handleDDLJobWithRestore(job *model.Job, metadataOnly
 	})
 
 	return nil
+}
+
+// checkDDLMetadata requires p.mu. Only a refresh marker can establish the
+// replication start of an object restored outside the DDL stream.
+func (p *persistentStorage) checkDDLMetadata(job *model.Job) error {
+	if job.SchemaID <= 0 || job.Type == model.ActionCreateSchema || job.Type == model.ActionRecoverSchema {
+		return nil
+	}
+	if p.databaseMap[job.SchemaID] == nil {
+		return errors.ErrSnapshotSchemaNotFound.GenWithStackByArgs(job.SchemaID)
+	}
+	if job.TableID <= 0 || p.tableMap[job.TableID] != nil {
+		return nil
+	}
+	switch job.Type {
+	case model.ActionCreateTable, model.ActionCreateTables, model.ActionRecoverTable,
+		model.ActionCreateView, model.ActionDropView, model.ActionRenameTable, model.ActionRenameTables:
+		// These jobs carry their own metadata. A rename can introduce a
+		// table whose creation in a system schema was filtered out.
+		return nil
+	}
+	if info := job.BinlogInfo.TableInfo; info != nil && info.IsView() {
+		return nil
+	}
+	return errors.ErrSchemaStorageTableMiss.GenWithStackByArgs(job.TableID)
 }
 
 func shouldSkipDDL(job *model.Job, tableMap map[int64]*BasicTableInfo) bool {

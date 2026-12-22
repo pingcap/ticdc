@@ -169,7 +169,7 @@ func TestPitrCatalogRemovalRespectsEligibilityAndFilter(t *testing.T) {
 	withoutKey.Indices = nil
 	moved := newEligibleTableInfoForTest(20, "moved")
 	raw := &PersistedDDLEvent{
-		Type: byte(model.ActionRefreshMeta), CatalogAdmission: true, StartTs: 100, FinishedTs: 100,
+		Type: byte(model.ActionRefreshMeta), StartTs: 100, FinishedTs: 100,
 		CatalogBefore: []SchemaCatalog{{SchemaID: 1, SchemaName: "a", Tables: []*model.TableInfo{moved, prior}}},
 		Catalog: []SchemaCatalog{
 			{SchemaID: 1, SchemaName: "a", Tables: []*model.TableInfo{withoutKey}},
@@ -214,7 +214,7 @@ func TestPitrCatalogRemovalRespectsEligibilityAndFilter(t *testing.T) {
 
 func TestPitrCatalogSchemaMoveWithoutDrops(t *testing.T) {
 	raw := &PersistedDDLEvent{
-		CatalogAdmission: true, Type: byte(model.ActionRefreshMeta), FinishedTs: 100,
+		Type: byte(model.ActionRefreshMeta), FinishedTs: 100,
 		CatalogBefore: []SchemaCatalog{{SchemaID: 1, SchemaName: "a", Tables: []*model.TableInfo{newEligibleTableInfoForTest(20, "t")}}},
 		Catalog:       []SchemaCatalog{{SchemaID: 2, SchemaName: "b", Tables: []*model.TableInfo{newEligibleTableInfoForTest(20, "t")}}},
 	}

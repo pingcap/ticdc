@@ -397,12 +397,6 @@ func (z *PersistedDDLEvent) DecodeMsg(dc *msgp.Reader) (err error) {
 					return
 				}
 			}
-		case "catalog_admission":
-			z.CatalogAdmission, err = dc.ReadBool()
-			if err != nil {
-				err = msgp.WrapError(err, "CatalogAdmission")
-				return
-			}
 		case "restore_snapshot_ddl":
 			z.BRMetadataOnly, err = dc.ReadBool()
 			if err != nil {
@@ -422,9 +416,9 @@ func (z *PersistedDDLEvent) DecodeMsg(dc *msgp.Reader) (err error) {
 
 // EncodeMsg implements msgp.Encodable
 func (z *PersistedDDLEvent) EncodeMsg(en *msgp.Writer) (err error) {
-	// map header, size 36
+	// map header, size 35
 	// write "id"
-	err = en.Append(0xde, 0x0, 0x24, 0xa2, 0x69, 0x64)
+	err = en.Append(0xde, 0x0, 0x23, 0xa2, 0x69, 0x64)
 	if err != nil {
 		return
 	}
@@ -854,16 +848,6 @@ func (z *PersistedDDLEvent) EncodeMsg(en *msgp.Writer) (err error) {
 			return
 		}
 	}
-	// write "catalog_admission"
-	err = en.Append(0xb1, 0x63, 0x61, 0x74, 0x61, 0x6c, 0x6f, 0x67, 0x5f, 0x61, 0x64, 0x6d, 0x69, 0x73, 0x73, 0x69, 0x6f, 0x6e)
-	if err != nil {
-		return
-	}
-	err = en.WriteBool(z.CatalogAdmission)
-	if err != nil {
-		err = msgp.WrapError(err, "CatalogAdmission")
-		return
-	}
 	// write "restore_snapshot_ddl"
 	err = en.Append(0xb4, 0x72, 0x65, 0x73, 0x74, 0x6f, 0x72, 0x65, 0x5f, 0x73, 0x6e, 0x61, 0x70, 0x73, 0x68, 0x6f, 0x74, 0x5f, 0x64, 0x64, 0x6c)
 	if err != nil {
@@ -880,9 +864,9 @@ func (z *PersistedDDLEvent) EncodeMsg(en *msgp.Writer) (err error) {
 // MarshalMsg implements msgp.Marshaler
 func (z *PersistedDDLEvent) MarshalMsg(b []byte) (o []byte, err error) {
 	o = msgp.Require(b, z.Msgsize())
-	// map header, size 36
+	// map header, size 35
 	// string "id"
-	o = append(o, 0xde, 0x0, 0x24, 0xa2, 0x69, 0x64)
+	o = append(o, 0xde, 0x0, 0x23, 0xa2, 0x69, 0x64)
 	o = msgp.AppendInt64(o, z.ID)
 	// string "type"
 	o = append(o, 0xa4, 0x74, 0x79, 0x70, 0x65)
@@ -1030,9 +1014,6 @@ func (z *PersistedDDLEvent) MarshalMsg(b []byte) (o []byte, err error) {
 	for za0013 := range z.CatalogDroppedSchemas {
 		o = msgp.AppendInt64(o, z.CatalogDroppedSchemas[za0013])
 	}
-	// string "catalog_admission"
-	o = append(o, 0xb1, 0x63, 0x61, 0x74, 0x61, 0x6c, 0x6f, 0x67, 0x5f, 0x61, 0x64, 0x6d, 0x69, 0x73, 0x73, 0x69, 0x6f, 0x6e)
-	o = msgp.AppendBool(o, z.CatalogAdmission)
 	// string "restore_snapshot_ddl"
 	o = append(o, 0xb4, 0x72, 0x65, 0x73, 0x74, 0x6f, 0x72, 0x65, 0x5f, 0x73, 0x6e, 0x61, 0x70, 0x73, 0x68, 0x6f, 0x74, 0x5f, 0x64, 0x64, 0x6c)
 	o = msgp.AppendBool(o, z.BRMetadataOnly)
@@ -1430,12 +1411,6 @@ func (z *PersistedDDLEvent) UnmarshalMsg(bts []byte) (o []byte, err error) {
 					return
 				}
 			}
-		case "catalog_admission":
-			z.CatalogAdmission, bts, err = msgp.ReadBoolBytes(bts)
-			if err != nil {
-				err = msgp.WrapError(err, "CatalogAdmission")
-				return
-			}
 		case "restore_snapshot_ddl":
 			z.BRMetadataOnly, bts, err = msgp.ReadBoolBytes(bts)
 			if err != nil {
@@ -1484,7 +1459,7 @@ func (z *PersistedDDLEvent) Msgsize() (s int) {
 	for za0012 := range z.CatalogBefore {
 		s += z.CatalogBefore[za0012].Msgsize()
 	}
-	s += 24 + msgp.ArrayHeaderSize + (len(z.CatalogDroppedSchemas) * (msgp.Int64Size)) + 18 + msgp.BoolSize + 21 + msgp.BoolSize
+	s += 24 + msgp.ArrayHeaderSize + (len(z.CatalogDroppedSchemas) * (msgp.Int64Size)) + 21 + msgp.BoolSize
 	return
 }
 

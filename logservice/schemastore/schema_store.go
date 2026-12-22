@@ -202,18 +202,6 @@ func (s *keyspaceSchemaStore) tryUpdateResolvedTs() {
 	}
 	resolvedEvents := s.unsortedCache.fetchSortedDDLEventBeforeTS(pendingTs)
 	for idx, event := range resolvedEvents {
-		// SchemaVersion zero means the DDL was ignored upstream, except for refresh control events.
-		if event.Err == nil && event.Job.BinlogInfo.SchemaVersion == 0 && event.Job.Type != model.ActionRefreshMeta {
-			log.Info("skip ddl job with empty SchemaVersion",
-				zap.Any("type", event.Job.Type),
-				zap.String("job", event.Job.Query),
-				zap.Int64("jobSchemaVersion", event.Job.BinlogInfo.SchemaVersion),
-				zap.Uint64("jobFinishTs", event.Job.BinlogInfo.FinishedTS),
-				zap.Uint64("jobCommitTs", event.CommitTs),
-				zap.Any("storeSchemaVersion", s.schemaVersion),
-				zap.Uint64("storeFinishedDDLTS", s.finishedDDLTs))
-			continue
-		}
 		if event.Err == nil && event.Job.BinlogInfo.FinishedTS <= s.finishedDDLTs {
 			log.Info("skip already applied ddl job",
 				zap.Any("type", event.Job.Type),
@@ -253,10 +241,7 @@ func (s *keyspaceSchemaStore) tryUpdateResolvedTs() {
 			_, err = s.dataStorage.reloadCatalog(
 				s.ctx, event.CommitTs, event.Job.BinlogInfo.SchemaVersion, event.Job.SchemaID, event.Job.TableID)
 		} else if err == nil {
-			err = s.recoverMissingDDLMetadata(event.Job)
-			if err == nil {
-				err = s.dataStorage.handleDDLJobWithRestore(event.Job, isBRMetadataOnlyDDL(event.Job))
-			}
+			err = s.dataStorage.handleDDLJobWithRestore(event.Job, isBRMetadataOnlyDDL(event.Job))
 		}
 		if err != nil {
 			if event.Err != nil || isPermanentSchemaError(err) {
@@ -563,7 +548,7 @@ func (s *schemaStore) RegisterTable(ctx context.Context, keyspaceMeta common.Key
 	if err := store.waitResolvedTs(ctx, tableID, startTs, 5*time.Second, nil); err != nil {
 		return err
 	}
-	if store.dataStorage.isCatalogAdmissionAt(tableID, startTs) {
+	if store.dataStorage.isCatalogRefreshAt(tableID, startTs) {
 		var safePoint uint64
 		if kerneltype.IsClassic() {
 			// Zero reads PD's monotonic GC safepoint without advancing it.

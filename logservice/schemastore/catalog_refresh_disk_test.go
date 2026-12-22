@@ -35,7 +35,7 @@ func TestPitrCatalogDiskReplay(t *testing.T) {
 		{ID: 501, Name: ast.NewCIStr("p0")}, {ID: 502, Name: ast.NewCIStr("p1")},
 	}}
 	raw := PersistedDDLEvent{
-		CatalogAdmission: true, Type: byte(model.ActionRefreshMeta),
+		Type: byte(model.ActionRefreshMeta),
 		Catalog: []SchemaCatalog{
 			{SchemaID: 100, SchemaName: "pitr_exp", Tables: []*model.TableInfo{newEligibleTableInfoForTest(300, "late")}, NewTableIDs: []int64{300}},
 			{SchemaID: 101, SchemaName: "another_db", Tables: []*model.TableInfo{newEligibleTableInfoForTest(400, "other"), partitioned}, NewTableIDs: []int64{400, 500}},
@@ -110,7 +110,7 @@ func BenchmarkBootstrapRefreshCatalog(b *testing.B) {
 			for i := range n {
 				catalog.Tables = append(catalog.Tables, newEligibleTableInfoForTest(int64(i+10), fmt.Sprintf("t%d", i)))
 			}
-			raw := PersistedDDLEvent{Type: byte(model.ActionRefreshMeta), CatalogAdmission: true, Catalog: []SchemaCatalog{catalog}, FinishedTs: 100, StartTs: 100}
+			raw := PersistedDDLEvent{Type: byte(model.ActionRefreshMeta), Catalog: []SchemaCatalog{catalog}, FinishedTs: 100, StartTs: 100}
 			require.NoError(b, writePersistedDDLEventWithEncryption(p.db, &raw, nil, 0))
 			b.ReportAllocs()
 			for b.Loop() {

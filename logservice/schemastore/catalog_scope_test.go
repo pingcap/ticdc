@@ -82,10 +82,11 @@ func TestPitrCatalogPointReadsAndCoveredRefresh(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			reader := &countedCatalogReader{Reader: getSnapshotMeta(store, v.Ver)}
-			_, foundDB, foundTable, err := readCatalogScope(ctx, reader, tc.dbID, tc.tableID)
+			catalogs, err := readCatalogScope(ctx, reader, tc.dbID, tc.tableID)
 			require.NoError(t, err)
-			require.True(t, foundDB)
-			require.True(t, foundTable)
+			require.Len(t, catalogs, 1)
+			require.Equal(t, int64(100), catalogs[0].SchemaID)
+			require.NotEmpty(t, catalogs[0].Tables)
 			require.Equal(t, []int{tc.dbReads, tc.dbScans, tc.tblReads, tc.tblScans}, []int{reader.databaseReads, reader.databaseScans, reader.tableReads, reader.tableScans})
 		})
 	}
@@ -113,6 +114,11 @@ func TestPitrCatalogPointReadsAndCoveredRefresh(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, updated)
 	require.Equal(t, "renamed", p.tableMap[101].Name)
+	// A refresh can update the schema without admitting the same physical ID again.
+	event, ok, err := buildDDLEventForCatalog(updated, nil, common.DDLSpanTableID)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Empty(t, event.NeedAddedTables)
 	// Ordinary DDL invalidates the optimization even for another object.
 	require.NoError(t, p.handleDDLJob(buildCreateSchemaJobForTest(200, "another", changed.Ver+1)))
 	require.Empty(t, p.catalogFingerprints)
@@ -121,7 +127,7 @@ func TestPitrCatalogPointReadsAndCoveredRefresh(t *testing.T) {
 	require.NotNil(t, afterDDL)
 }
 
-func TestIgnoredControlDDLDoesNotBlockHistoricalRecovery(t *testing.T) {
+func TestIgnoredControlDDLSkipsMetadataCheck(t *testing.T) {
 	p := newPersistentStorageForTest(t.TempDir(), nil)
 	defer p.close()
 	local := &keyspaceSchemaStore{ctx: context.Background(), pdClock: pdutil.NewClock4Test(), dataStorage: p, unsortedCache: newDDLCache()}
@@ -133,8 +139,7 @@ func TestIgnoredControlDDLDoesNotBlockHistoricalRecovery(t *testing.T) {
 		model.ActionCreatePlacementPolicy, model.ActionAlterPlacementPolicy, model.ActionDropPlacementPolicy,
 		model.ActionAlterTableMode, model.ActionType(255),
 	} {
-		// Resource-group IDs occupy SchemaID but are not database IDs. A nil
-		// KV store ensures ignored DDLs never attempt historical catalog reads.
+		// Control jobs can use SchemaID for a resource group instead of a database.
 		ts := uint64(100 + i)
 		local.unsortedCache.addDDLEvent(DDLJobWithCommitTs{
 			Job: &model.Job{
@@ -188,14 +193,10 @@ func TestPitrRefreshFailureReportsWithoutRegistry(t *testing.T) {
 	local.stopGCRenewal = cancel
 	local.resolvedTs.Store(90)
 	local.pendingResolvedTs.Store(120)
-	local.unsortedCache.addDDLEvent(DDLJobWithCommitTs{
-		Job: &model.Job{BinlogInfo: &model.HistoryInfo{FinishedTS: 100}}, CommitTs: 100,
-		Err: errors.ErrUnmarshalFailed.GenWithStackByArgs(),
-	})
-	// A job with the same commit TS and zero schema version must not replace the error.
-	local.unsortedCache.addDDLEvent(DDLJobWithCommitTs{
-		Job: &model.Job{BinlogInfo: &model.HistoryInfo{FinishedTS: 100}}, CommitTs: 100,
-	})
+	fetcher := &ddlJobFetcher{cacheDDLEvent: local.writeDDLEvent}
+	fetcher.input([]common.RawKVEntry{
+		{Key: schemaDiffStart, Value: []byte("{"), OpType: common.OpTypePut, CRTs: 100},
+	}, nil)
 	local.tryUpdateResolvedTs()
 	require.Equal(t, uint64(99), local.resolvedTs.Load())
 	require.ErrorIs(t, gcCtx.Err(), context.Canceled)
@@ -371,7 +372,7 @@ func BenchmarkCatalogDispatcherLookup(b *testing.B) {
 				db.Tables = append(db.Tables, newEligibleTableInfoForTest(int64(i), fmt.Sprintf("t%d", i)))
 			}
 			raw := &PersistedDDLEvent{
-				Type: byte(model.ActionRefreshMeta), CatalogAdmission: true,
+				Type:    byte(model.ActionRefreshMeta),
 				Catalog: []SchemaCatalog{db}, CatalogBefore: []SchemaCatalog{db}, FinishedTs: 100,
 			}
 			p := &persistentStorage{}

@@ -83,12 +83,6 @@ func TestPitrSnapshotCreateIsMetadataOnly(t *testing.T) {
 func TestPitrTableModeDoesNotChangeReplication(t *testing.T) {
 	p := newPersistentStorageForTest(t.TempDir(), nil)
 	defer p.close()
-	// A control-only job must not trigger historical KV repair, even when its
-	// table is outside the local catalog. No KV client is needed in this case.
-	local := &keyspaceSchemaStore{dataStorage: p}
-	require.NoError(t, local.recoverMissingDDLMetadata(&model.Job{
-		Type: model.ActionAlterTableMode, SchemaID: 100, TableID: 200,
-	}))
 	require.NoError(t, p.handleDDLJob(buildCreateSchemaJobForTest(100, "shop", 100)))
 	info := newEligibleTableInfoForTest(200, "orders")
 	job := buildCreateTableJobForTest(100, 200, "orders", 200)

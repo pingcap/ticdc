@@ -37,12 +37,6 @@ import (
 // It reconciles the requested scope; it never replaces another database's catalog
 // or manufactures CREATE statements for a downstream already prepared by BR.
 func (p *persistentStorage) reloadCatalog(ctx context.Context, ts uint64, version, schemaID, tableID int64) (*PersistedDDLEvent, error) {
-	return p.reloadCatalogWithAdmission(ctx, ts, version, schemaID, tableID, true)
-}
-
-func (p *persistentStorage) reloadCatalogWithAdmission(
-	ctx context.Context, ts uint64, version, schemaID, tableID int64, admit bool,
-) (*PersistedDDLEvent, error) {
 	// Every DDL shares this key, including DDLs absent from trigger history.
 	key, err := ddlJobKey(ts)
 	if err != nil {
@@ -67,79 +61,47 @@ func (p *persistentStorage) reloadCatalogWithAdmission(
 		failpoint.Return(nil, errors.ErrMetaOpFailed.GenWithStack("injected catalog snapshot read failure"))
 	})
 	reader := getSnapshotMeta(p.kvStorage, ts)
-	catalogs, foundSchema, foundTable, err := readCatalogScope(ctx, reader, schemaID, tableID)
+	catalogs, err := readCatalogScope(ctx, reader, schemaID, tableID)
 	if err != nil {
 		return nil, err
 	}
 	raw := &PersistedDDLEvent{
-		CatalogAdmission: admit, Type: byte(model.ActionRefreshMeta), FinishedTs: ts, StartTs: ts, SchemaVersion: version,
+		Type: byte(model.ActionRefreshMeta), FinishedTs: ts, StartTs: ts, SchemaVersion: version,
+		Catalog: catalogs,
 	}
-	raw.Catalog = catalogs
-	if !foundSchema {
-		if !admit {
-			return nil, errors.ErrSnapshotSchemaNotFound.GenWithStackByArgs(schemaID)
-		}
-	}
-	if !foundTable {
-		if !admit {
-			return nil, errors.ErrSchemaStorageTableMiss.GenWithStackByArgs(tableID)
-		}
-	}
-	// RefreshMeta also represents deletion. A preceding database refresh may
-	// already have removed this ID; repeated explicit deletions are harmless.
 	fingerprints := make(map[int64][32]byte)
-	if admit {
-		for _, db := range raw.Catalog {
-			for _, info := range db.Tables {
-				value, err := json.Marshal(struct {
-					SchemaID   int64
-					SchemaName string
-					Table      *model.TableInfo
-				}{db.SchemaID, db.SchemaName, info})
-				if err != nil {
-					return nil, errors.WrapError(errors.ErrMarshalFailed, err)
-				}
-				fingerprints[info.ID] = sha256.Sum256(value)
+	for _, db := range raw.Catalog {
+		for _, info := range db.Tables {
+			value, err := json.Marshal(struct {
+				SchemaID   int64
+				SchemaName string
+				Table      *model.TableInfo
+			}{db.SchemaID, db.SchemaName, info})
+			if err != nil {
+				return nil, errors.WrapError(errors.ErrMarshalFailed, err)
 			}
-		}
-		if tableID > 0 && len(fingerprints) == 1 {
-			p.mu.RLock()
-			previous, covered := p.catalogFingerprints[tableID]
-			current := p.tableMap[tableID]
-			unchanged := covered && current != nil && current.SchemaID == schemaID && previous == fingerprints[tableID]
-			p.mu.RUnlock()
-			if unchanged {
-				// The preceding catalog event already owns admission and history.
-				// Do not emit another add-table event or change its start boundary.
-				return nil, nil
-			}
+			fingerprints[info.ID] = sha256.Sum256(value)
 		}
 	}
-	if admit {
-		if err := p.captureCatalogBefore(raw, schemaID, tableID); err != nil {
-			return nil, err
+	if tableID > 0 && len(fingerprints) == 1 {
+		p.mu.RLock()
+		previous, covered := p.catalogFingerprints[tableID]
+		current := p.tableMap[tableID]
+		unchanged := covered && current != nil && current.SchemaID == schemaID && previous == fingerprints[tableID]
+		p.mu.RUnlock()
+		if unchanged {
+			// The preceding catalog event already owns admission and history.
+			// Do not emit another add-table event or change its start boundary.
+			return nil, nil
 		}
+	}
+	if err := p.captureCatalogBefore(raw, schemaID, tableID); err != nil {
+		return nil, err
 	}
 	p.mu.RLock()
 	for i := range raw.Catalog {
 		for _, info := range raw.Catalog[i].Tables {
 			if _, exists := p.tableMap[info.ID]; !exists {
-				if !admit {
-					// A missing catalog entry is repairable for an already
-					// tracked table, but is not evidence of its replay start.
-					ids := []int64{info.ID}
-					if isPartitionTable(info) {
-						ids = getAllPartitionIDs(info)
-					}
-					for _, id := range ids {
-						if len(p.tablesDDLHistory[id]) == 0 && p.tableInfoStoreMap[id] == nil {
-							p.mu.RUnlock()
-							return nil, errors.ErrChangefeedUnretryable.GenWithStack(
-								"table %d metadata exists at %d but no recorded table history proves a safe replay boundary", id, ts)
-						}
-					}
-					continue
-				}
 				raw.Catalog[i].NewTableIDs = append(raw.Catalog[i].NewTableIDs, info.ID)
 			}
 		}
@@ -186,29 +148,26 @@ func (p *persistentStorage) reloadCatalogWithAdmission(
 		event:       raw,
 		databaseMap: p.databaseMap, tableMap: p.tableMap, partitionMap: p.partitionMap,
 	})
-	if !admit {
-		clear(p.catalogFingerprints)
-	} else {
-		if p.catalogFingerprints == nil {
-			p.catalogFingerprints = make(map[int64][32]byte)
-		}
-		for _, db := range raw.CatalogBefore {
-			for _, info := range db.Tables {
-				delete(p.catalogFingerprints, info.ID)
-			}
-		}
-		maps.Copy(p.catalogFingerprints, fingerprints)
+	if p.catalogFingerprints == nil {
+		p.catalogFingerprints = make(map[int64][32]byte)
 	}
+	for _, db := range raw.CatalogBefore {
+		for _, info := range db.Tables {
+			delete(p.catalogFingerprints, info.ID)
+		}
+	}
+	maps.Copy(p.catalogFingerprints, fingerprints)
 	return raw, nil
 }
 
 // readCatalogScope performs point reads when the refresh names an object.
-func readCatalogScope(ctx context.Context, reader meta.Reader, schemaID, tableID int64) ([]SchemaCatalog, bool, bool, error) {
+// An absent database or table represents a deletion in the refreshed scope.
+func readCatalogScope(ctx context.Context, reader meta.Reader, schemaID, tableID int64) ([]SchemaCatalog, error) {
 	var dbs []*model.DBInfo
 	if schemaID > 0 {
 		db, err := reader.GetDatabase(schemaID)
 		if err != nil {
-			return nil, false, false, errors.WrapError(errors.ErrMetaOpFailed, err)
+			return nil, errors.WrapError(errors.ErrMetaOpFailed, err)
 		}
 		if db != nil {
 			dbs = append(dbs, db)
@@ -217,21 +176,19 @@ func readCatalogScope(ctx context.Context, reader meta.Reader, schemaID, tableID
 		var err error
 		dbs, err = reader.ListDatabases()
 		if err != nil {
-			return nil, false, false, errors.WrapError(errors.ErrMetaOpFailed, err)
+			return nil, errors.WrapError(errors.ErrMetaOpFailed, err)
 		}
 	}
-	foundSchema, foundTable := schemaID <= 0, tableID <= 0
 	var catalogs []SchemaCatalog
 	for _, db := range dbs {
 		if filter.IsSysSchema(db.Name.O) {
 			continue
 		}
-		foundSchema = true
 		var tables []*model.TableInfo
 		if tableID > 0 {
 			info, err := reader.GetTable(db.ID, tableID)
 			if err != nil {
-				return nil, false, false, errors.WrapError(errors.ErrMetaOpFailed, err)
+				return nil, errors.WrapError(errors.ErrMetaOpFailed, err)
 			}
 			if info != nil {
 				tables = append(tables, info)
@@ -240,19 +197,18 @@ func readCatalogScope(ctx context.Context, reader meta.Reader, schemaID, tableID
 			var err error
 			tables, err = reader.ListTables(ctx, db.ID)
 			if err != nil {
-				return nil, false, false, errors.WrapError(errors.ErrMetaOpFailed, err)
+				return nil, errors.WrapError(errors.ErrMetaOpFailed, err)
 			}
 		}
 		catalog := SchemaCatalog{SchemaID: db.ID, SchemaName: db.Name.O}
 		for _, info := range tables {
-			foundTable = true
 			if !info.IsSequence() {
 				catalog.Tables = append(catalog.Tables, info)
 			}
 		}
 		catalogs = append(catalogs, catalog)
 	}
-	return catalogs, foundSchema, foundTable, nil
+	return catalogs, nil
 }
 
 func updateDDLHistoryForCatalog(args updateDDLHistoryFuncArgs) []uint64 {
@@ -353,7 +309,7 @@ func buildDDLEventForCatalog(raw *PersistedDDLEvent, f filter.Filter, tableID in
 		Version: commonEvent.DDLEventVersion1, Type: raw.Type,
 		StartTs: raw.StartTs, FinishedTs: raw.FinishedTs, NotSync: true,
 	}
-	if raw.CatalogAdmission && (tableID == common.DDLSpanTableID || len(raw.CatalogBefore) > 0) {
+	if tableID == common.DDLSpanTableID || len(raw.CatalogBefore) > 0 {
 		applyCatalogScheduling(raw, f, &ddl)
 	}
 	if tableID != common.DDLSpanTableID {
@@ -385,76 +341,23 @@ func buildDDLEventForCatalog(raw *PersistedDDLEvent, f filter.Filter, tableID in
 	return ddl, true, nil
 }
 
-// recoverMissingDDLMetadata is a bounded historical fallback. It uses the
-// pre-DDL snapshot so the pending DDL can still be applied exactly once.
-// It cannot replace the earlier restore signal or invent a new start boundary.
-func (s *keyspaceSchemaStore) recoverMissingDDLMetadata(job *model.Job) error {
-	if job.Type == model.ActionCreateSchema || job.Type == model.ActionRecoverSchema || job.Type == model.ActionRefreshMeta ||
-		job.SchemaID <= 0 || allDDLHandlers[job.Type] == nil {
-		// Ignored control DDLs can reuse SchemaID for a resource group or
-		// another object. Only handled catalog DDLs need historical repair.
-		return nil
-	}
-	p := s.dataStorage
-	p.mu.RLock()
-	missingDB := p.databaseMap[job.SchemaID] == nil
-	needTable := job.TableID > 0
-	switch job.Type {
-	case model.ActionCreateTable, model.ActionCreateTables, model.ActionCreateView,
-		model.ActionRecoverTable, model.ActionDropView, model.ActionRenameTable, model.ActionRenameTables:
-		// These handlers carry their own table metadata. Renames can also
-		// introduce tables whose system-schema creation was filtered out.
-		needTable = false
-	}
-	if job.BinlogInfo.TableInfo != nil && job.BinlogInfo.TableInfo.IsView() {
-		needTable = false
-	}
-	missingTable := needTable && p.tableMap[job.TableID] == nil
-	p.mu.RUnlock()
-	if !missingDB && !missingTable {
-		return nil
-	}
-	ts := job.BinlogInfo.FinishedTS - 1
-	if p.kvStorage == nil || ts <= s.resolvedTs.Load() {
-		return errors.ErrChangefeedUnretryable.GenWithStack(
-			"cannot recover missing historical catalog for schema %d table %d at %d after resolvedTs %d",
-			job.SchemaID, job.TableID, ts, s.resolvedTs.Load())
-	}
-	schemaID, tableID := job.SchemaID, int64(0)
-	if missingTable {
-		tableID = job.TableID
-	}
-	if _, err := p.reloadCatalogWithAdmission(s.ctx, ts, s.schemaVersion, schemaID, tableID, false); err != nil {
-		return err
-	}
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	if p.databaseMap[job.SchemaID] == nil {
-		return errors.ErrSnapshotSchemaNotFound.GenWithStackByArgs(job.SchemaID)
-	}
-	if missingTable && p.tableMap[job.TableID] == nil {
-		return errors.ErrSchemaStorageTableMiss.GenWithStackByArgs(job.TableID)
-	}
-	return nil
-}
-
-// isCatalogAdmissionAt identifies the restored start boundary without adding a
+// isCatalogRefreshAt identifies the restored start boundary without adding a
 // PD round trip to ordinary table registration or relying on latest metadata.
-func (p *persistentStorage) isCatalogAdmissionAt(tableID int64, ts uint64) bool {
+func (p *persistentStorage) isCatalogRefreshAt(tableID int64, ts uint64) bool {
 	p.mu.RLock()
 	if !slices.Contains(p.tablesDDLHistory[tableID], ts) {
 		p.mu.RUnlock()
 		return false
 	}
-	if idx, ok := p.catalogIndexes.Load(ts); ok {
+	if _, ok := p.catalogIndexes.Load(ts); ok {
 		p.mu.RUnlock()
-		return idx.(*catalogIndex).raw.CatalogAdmission
+		return true
 	}
 	snap := p.db.NewSnapshot()
 	p.mu.RUnlock()
 	defer func() { _ = snap.Close() }()
 	raw := readPersistedDDLEventWithEncryption(snap, ts, p.encryptionManager, p.keyspaceID)
-	return model.ActionType(raw.Type) == model.ActionRefreshMeta && raw.CatalogAdmission
+	return model.ActionType(raw.Type) == model.ActionRefreshMeta
 }
 
 // catalogIndex shares immutable metadata across table scans at one refresh.

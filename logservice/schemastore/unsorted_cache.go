@@ -23,7 +23,7 @@ import (
 
 type ddlCache struct {
 	mutex sync.Mutex
-	// ordered by FinishedTs
+	// Ordered by KV commit TS, then schema version.
 	ddlEvents *btree.BTreeG[DDLJobWithCommitTs]
 }
 
@@ -32,11 +32,7 @@ func ddlEventLess(a, b DDLJobWithCommitTs) bool {
 	if a.CommitTs != b.CommitTs {
 		return a.CommitTs < b.CommitTs
 	}
-	if a.Job.BinlogInfo.SchemaVersion != b.Job.BinlogInfo.SchemaVersion {
-		return a.Job.BinlogInfo.SchemaVersion < b.Job.BinlogInfo.SchemaVersion
-	}
-	// Keep a malformed diff distinct so ReplaceOrInsert cannot discard its error.
-	return a.Err != nil && b.Err == nil
+	return a.Job.BinlogInfo.SchemaVersion < b.Job.BinlogInfo.SchemaVersion
 }
 
 func newDDLCache() *ddlCache {
