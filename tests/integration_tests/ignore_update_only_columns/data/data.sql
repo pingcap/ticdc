@@ -19,7 +19,8 @@ CREATE TABLE user_b (
   version INT,
   score INT,
   updated_at INT,
-  UNIQUE KEY uk_email (lower_email)
+  normalized_email VARCHAR(128) AS (TRIM(lower_email)) VIRTUAL,
+  UNIQUE KEY uk_email (normalized_email)
 );
 
 INSERT INTO user_a VALUES
@@ -45,5 +46,55 @@ UPDATE user_a SET email = 'd-updated@example.com', version = 2 WHERE id = 4;
 
 INSERT INTO user_a VALUES (6, 'f@example.com', 'Frank', 1, 10);
 DELETE FROM user_a WHERE id = 5;
+
+CREATE TABLE t_loss (
+  id INT PRIMARY KEY,
+  v INT AS (id + 1) VIRTUAL,
+  amount INT,
+  version INT
+);
+INSERT INTO t_loss (id, amount, version) VALUES (1, 100, 1);
+UPDATE t_loss SET amount = 9999 WHERE id = 1;
+
+CREATE TABLE t_crash (
+  id INT PRIMARY KEY,
+  v INT AS (id + 1) VIRTUAL,
+  name VARCHAR(32),
+  version INT
+);
+INSERT INTO t_crash (id, name, version) VALUES (1, 'alice', 1);
+UPDATE t_crash SET version = 2 WHERE id = 1;
+
+CREATE TABLE users_expr_uk (
+  id INT PRIMARY KEY,
+  email VARCHAR(128) NOT NULL,
+  version INT,
+  UNIQUE KEY uk_lower_email ((LOWER(email)))
+);
+INSERT INTO users_expr_uk VALUES (1, 'a@example.com', 1);
+UPDATE users_expr_uk SET email = 'b@example.com', version = 2 WHERE id = 1;
+UPDATE users_expr_uk SET version = 3 WHERE id = 1;
+
+CREATE TABLE tags_uk (
+  id INT PRIMARY KEY,
+  tags JSON,
+  version INT,
+  UNIQUE KEY uk_tags ((CAST(tags AS SIGNED ARRAY)))
+);
+INSERT INTO tags_uk VALUES (1, '[1]', 1);
+UPDATE tags_uk SET tags = '[2]', version = 2 WHERE id = 1;
+UPDATE tags_uk SET version = 3 WHERE id = 1;
+
+CREATE TABLE json_events (
+  id INT PRIMARY KEY,
+  payload JSON,
+  version INT,
+  payload_type VARCHAR(32) AS (JSON_TYPE(payload)) VIRTUAL,
+  UNIQUE KEY uk_payload_type (payload_type)
+);
+
+INSERT INTO json_events (id, payload, version) VALUES (1, '1', 1);
+UPDATE json_events SET payload = '1.0', version = 2 WHERE id = 1;
+UPDATE json_events SET version = 3 WHERE id = 1;
 
 CREATE TABLE finish_mark (id INT PRIMARY KEY);

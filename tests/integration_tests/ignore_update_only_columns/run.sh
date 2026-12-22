@@ -20,8 +20,8 @@ function check_result() {
 	run_sql "SELECT score FROM ignore_update_only_columns.user_b WHERE id = 2;" ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT}
 	check_contains "score: 200"
 
-	run_sql "SELECT lower_email FROM ignore_update_only_columns.user_b WHERE id = 3;" ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT}
-	check_contains "lower_email: user-b-updated@example.com"
+	run_sql "SELECT normalized_email FROM ignore_update_only_columns.user_b WHERE id = 3;" ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT}
+	check_contains "normalized_email: user-b-updated@example.com"
 
 	run_sql "SELECT name, version FROM ignore_update_only_columns.user_a WHERE id = 2;" ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT}
 	check_contains "name: Bob updated"
@@ -42,6 +42,24 @@ function check_result() {
 
 	run_sql "select count(1) from ignore_update_only_columns.user_a where id = 6;" ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT}
 	check_contains "count(1): 1"
+
+	run_sql "SELECT amount FROM ignore_update_only_columns.t_loss WHERE id = 1;" ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT}
+	check_contains "amount: 9999"
+
+	run_sql "SELECT version FROM ignore_update_only_columns.t_crash WHERE id = 1;" ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT}
+	check_contains "version: 1"
+
+	run_sql "SELECT email, version FROM ignore_update_only_columns.users_expr_uk WHERE id = 1;" ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT}
+	check_contains "email: b@example.com"
+	check_contains "version: 2"
+
+	run_sql "SELECT tags, version FROM ignore_update_only_columns.tags_uk WHERE id = 1;" ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT}
+	check_contains "tags: [2]"
+	check_contains "version: 2"
+
+	run_sql "SELECT payload_type, version FROM ignore_update_only_columns.json_events WHERE id = 1;" ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT}
+	check_contains "payload_type: DOUBLE"
+	check_contains "version: 2"
 }
 export -f check_result
 
