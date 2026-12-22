@@ -61,6 +61,14 @@ function check_result() {
 	run_sql "SELECT k, version FROM ignore_update_only_columns.set_events WHERE id = 1;" ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT}
 	check_contains "k: 1"
 	check_contains "version: 2"
+
+	run_sql "SELECT k, version FROM ignore_update_only_columns.vector_events WHERE id = 1;" ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT}
+	check_contains "k: [-0]"
+	check_contains "version: 2"
+
+	run_sql "SELECT COUNT(*) AS matching_rows FROM ignore_update_only_columns.partial_uk
+		WHERE v = 8 AND (id, is_active) IN ((1, 0), (2, 1));" ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT}
+	check_contains "matching_rows: 2"
 }
 export -f check_result
 

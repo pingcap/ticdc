@@ -106,4 +106,29 @@ INSERT INTO set_events (id, s, version, amount) VALUES (1, 0, 1, 100);
 UPDATE set_events SET s = 1, version = 2 WHERE id = 1;
 UPDATE set_events SET version = 3 WHERE id = 1;
 
+CREATE TABLE vector_events (
+  id INT PRIMARY KEY,
+  v VECTOR(1),
+  k VARCHAR(32) AS (VEC_AS_TEXT(v)) VIRTUAL,
+  version INT,
+  amount INT,
+  UNIQUE KEY uk (k)
+);
+INSERT INTO vector_events (id, v, version, amount) VALUES (1, '[0]', 1, 100);
+UPDATE vector_events SET v = '[-0]', version = 2 WHERE id = 1;
+UPDATE vector_events SET version = 3 WHERE id = 1;
+
+CREATE TABLE partial_uk (
+  id INT PRIMARY KEY,
+  x INT,
+  v INT AS (x + 1) VIRTUAL,
+  is_active INT,
+  amount INT,
+  UNIQUE KEY uk (v) WHERE is_active = 1
+);
+INSERT INTO partial_uk (id, x, is_active, amount) VALUES (1, 7, 1, 100);
+-- Row 1 must release the unique key before row 2 can reuse it.
+UPDATE partial_uk SET is_active = 0 WHERE id = 1;
+INSERT INTO partial_uk (id, x, is_active, amount) VALUES (2, 7, 1, 100);
+
 CREATE TABLE finish_mark (id INT PRIMARY KEY);

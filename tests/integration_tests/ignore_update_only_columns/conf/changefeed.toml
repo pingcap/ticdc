@@ -14,8 +14,13 @@ matcher = [
     "ignore_update_only_columns.t_crash",
     "ignore_update_only_columns.json_events",
     "ignore_update_only_columns.set_events",
+    "ignore_update_only_columns.vector_events",
 ]
 ignore-update-only-columns = ["version"]
+
+[[filter.event-filters]]
+matcher = ["ignore_update_only_columns.partial_uk"]
+ignore-update-only-columns = ["is_active"]
 
 [[filter.event-filters]]
 matcher = ["ignore_update_only_columns.users_expr_uk"]
