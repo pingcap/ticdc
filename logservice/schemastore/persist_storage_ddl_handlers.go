@@ -2765,14 +2765,6 @@ func extractTableInfoFuncForRemovePartitioning(event *PersistedDDLEvent, tableID
 // =======
 
 func buildDDLEventCommon(rawEvent *PersistedDDLEvent, tableFilter filter.Filter, tiDBOnly bool) (commonEvent.DDLEvent, bool, error) {
-	tableID := int64(0)
-	if rawEvent.TableInfo != nil {
-		tableID = rawEvent.TableInfo.ID
-	}
-	return buildDDLEventCommonWithTableID(rawEvent, tableID, tableFilter, tiDBOnly)
-}
-
-func buildDDLEventCommonWithTableID(rawEvent *PersistedDDLEvent, tableID int64, tableFilter filter.Filter, tiDBOnly bool) (commonEvent.DDLEvent, bool, error) {
 	var wrapTableInfo *common.TableInfo
 	// Note: not all ddl types will respect the `filtered` result: create tables, rename tables, rename table, exchange table partition.
 	filtered, notSync := false, false
@@ -2840,7 +2832,7 @@ func buildDDLEventCommonWithTableID(rawEvent *PersistedDDLEvent, tableID int64, 
 	}
 
 	if rawEvent.TableInfo != nil {
-		wrapTableInfo = common.WrapTableInfoWithTableID(rawEvent.SchemaName, rawEvent.TableInfo, tableID)
+		wrapTableInfo = common.WrapTableInfo(rawEvent.SchemaName, rawEvent.TableInfo)
 	}
 
 	return commonEvent.DDLEvent{
@@ -3356,12 +3348,10 @@ func buildDDLEventForNormalDDLOnSingleTable(rawEvent *PersistedDDLEvent, tableFi
 }
 
 func buildDDLEventForMViewRefreshOutOfPlaceCutover(rawEvent *PersistedDDLEvent, tableFilter filter.Filter, tableID int64) (commonEvent.DDLEvent, bool, error) {
-	if tableID == common.DDLSpanTableID {
-		tableID = rawEvent.ExtraTableID
-	} else if isMLogIDInMViewCutoverEvent(rawEvent, tableID) {
+	if tableID != common.DDLSpanTableID && isMLogIDInMViewCutoverEvent(rawEvent, tableID) {
 		return commonEvent.DDLEvent{}, false, nil
 	}
-	ddlEvent, ok, err := buildDDLEventForTableReplacement(rawEvent, tableFilter, tableID)
+	ddlEvent, ok, err := buildDDLEventForTruncateTable(rawEvent, tableFilter, tableID)
 	if ok {
 		ddlEvent.NotSync = true
 	}
@@ -3398,11 +3388,7 @@ func buildDDLEventForNormalDDLOnSingleTableForTiDB(rawEvent *PersistedDDLEvent, 
 }
 
 func buildDDLEventForTruncateTable(rawEvent *PersistedDDLEvent, tableFilter filter.Filter, tableID int64) (commonEvent.DDLEvent, bool, error) {
-	return buildDDLEventForTableReplacement(rawEvent, tableFilter, rawEvent.ExtraTableID)
-}
-
-func buildDDLEventForTableReplacement(rawEvent *PersistedDDLEvent, tableFilter filter.Filter, tableID int64) (commonEvent.DDLEvent, bool, error) {
-	ddlEvent, ok, err := buildDDLEventCommonWithTableID(rawEvent, tableID, tableFilter, WithoutTiDBOnly)
+	ddlEvent, ok, err := buildDDLEventCommon(rawEvent, tableFilter, WithoutTiDBOnly)
 	if err != nil {
 		return commonEvent.DDLEvent{}, false, err
 	}

@@ -3458,8 +3458,12 @@ func TestActionMViewRefreshOutOfPlaceCutoverDDL(t *testing.T) {
 			{SchemaName: schemaName, TableName: mviewName},
 		}, ddl.BlockedTableNames)
 		require.NotNil(t, ddl.TableInfo)
-		require.Equal(t, oldMViewID, ddl.TableInfo.TableName.TableID)
+		require.Equal(t, shadowTableID, ddl.TableInfo.TableName.TableID)
 		require.Equal(t, mviewName, ddl.TableInfo.TableName.Table)
+		require.Equal(t, &commonEvent.TableStateChange{
+			PhysicalTableID: oldMViewID,
+			Kind:            commonEvent.TableStateUnchanged,
+		}, ddl.TableStateChange)
 
 		newTableEvents, err := pStorage.fetchTableDDLEvents(common.NewDispatcherID(), shadowTableID, nil, nil, 0, 2000)
 		require.NoError(t, err)
@@ -3467,6 +3471,10 @@ func TestActionMViewRefreshOutOfPlaceCutoverDDL(t *testing.T) {
 		require.NotNil(t, newTableEvents[0].TableInfo)
 		require.Equal(t, shadowTableID, newTableEvents[0].TableInfo.TableName.TableID)
 		require.Equal(t, mviewName, newTableEvents[0].TableInfo.TableName.Table)
+		require.Equal(t, &commonEvent.TableStateChange{
+			PhysicalTableID: shadowTableID,
+			Kind:            commonEvent.TableStateUpdated,
+		}, newTableEvents[0].TableStateChange)
 
 		// Cutover must check table selection without consulting event rules.
 		f := mock.NewMockFilter(gomock.NewController(t))
@@ -3477,6 +3485,9 @@ func TestActionMViewRefreshOutOfPlaceCutoverDDL(t *testing.T) {
 		require.Equal(t, byte(model.ActionMViewRefreshOutOfPlaceCutover), triggerEvents[0].Type)
 		require.Equal(t, uint64(1030), triggerEvents[0].FinishedTs)
 		require.True(t, triggerEvents[0].NotSync)
+		require.NotNil(t, triggerEvents[0].TableInfo)
+		require.Equal(t, shadowTableID, triggerEvents[0].TableInfo.TableName.TableID)
+		require.Nil(t, triggerEvents[0].TableStateChange)
 	}
 
 	pStorage := newPersistentStorageForTest(dbPath, nil)
@@ -3563,11 +3574,15 @@ func TestActionMViewRefreshOutOfPlaceCutoverDDLReplacesOutputMLog(t *testing.T) 
 		model.RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs
 		mviewCutoverMLogIDs
 	}{
-		OldMViewID:    oldMViewID,
-		ShadowTableID: newMViewID,
-		BuildReadTSO:  1039,
-		OldMLogID:     oldMLogID,
-		NewMLogID:     newMLogID,
+		RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs: model.RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs{
+			OldMViewID:    oldMViewID,
+			ShadowTableID: newMViewID,
+			BuildReadTSO:  1039,
+		},
+		mviewCutoverMLogIDs: mviewCutoverMLogIDs{
+			OldMLogID: oldMLogID,
+			NewMLogID: newMLogID,
+		},
 	})
 	require.NoError(t, err)
 	cutoverJob.RawArgs = rawArgs
@@ -3602,6 +3617,11 @@ func TestActionMViewRefreshOutOfPlaceCutoverDDLReplacesOutputMLog(t *testing.T) 
 		mlogEvents, err := pStorage.fetchTableDDLEvents(common.NewDispatcherID(), newMLogID, nil, nil, 0, 1040)
 		require.NoError(t, err)
 		require.Empty(t, mlogEvents)
+
+		triggerEvents, err := pStorage.fetchTableTriggerDDLEvents(nil, nil, 1030, 1040, 1)
+		require.NoError(t, err)
+		require.Len(t, triggerEvents, 1)
+		require.Equal(t, newMViewID, triggerEvents[0].GetTableID())
 	}
 
 	pStorage := newPersistentStorageForTest(dbPath, nil)
