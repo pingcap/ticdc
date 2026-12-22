@@ -19,7 +19,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -902,30 +901,24 @@ func TestResolveSnapshotBeforeDefaultStartTS(t *testing.T) {
 	middleware.SetKeyspaceInContext(c, &keyspacepb.KeyspaceMeta{Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: 7}, Name: "tenant", State: keyspacepb.KeyspaceState_ENABLED})
 	previous := config.GetGlobalServerConfig()
 	server := *previous
-	server.SnapshotCSEBinary = filepath.Join(t.TempDir(), "inspect")
-	const script = `#!/bin/sh
-set -eu
-test "$1" = snapshot
-test "$2" = inspect
-grep -q '"keyspace_id":7' "$4"
-grep -q '"keyspace_name":"tenant"' "$4"
-echo '{"snapshot_ts":42,"cluster_id":123,"source_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","packed":false}' > "$(dirname "$4")/identity.json"
-`
-	inspect := script
-	if kerneltype.IsClassic() {
-		inspect = strings.Replace(script, `"tenant"`, `"`+common.DefaultKeyspaceName+`"`, 1)
-	}
-	require.NoError(t, os.WriteFile(server.SnapshotCSEBinary, []byte(inspect), 0o700))
+	server.SnapshotCSEBinary = "cse-ctl"
+	// PackedBackup{cluster_id:123,backup_ts:42,keyspace_id:7}
+	store := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte{0x10, 123, 0x18, 42, 0x28, 7})
+	}))
+	defer store.Close()
+	t.Setenv("DFS_S3_ENDPOINT", store.URL)
+	t.Setenv("DFS_S3_KEY_ID", "test")
+	t.Setenv("DFS_S3_SECRET_KEY", "test")
 	config.StoreGlobalServerConfig(&server)
 	t.Cleanup(func() { config.StoreGlobalServerConfig(previous) })
 	cfg := &ChangefeedConfig{ReplicaConfig: GetDefaultReplicaConfig()}
 	require.NoError(t, h.resolveSnapshot(c, cfg))
 	require.Zero(t, cfg.StartTs)
-	require.NoError(t, json.Unmarshal([]byte(`{"snapshot":{"backup-uri":"s3://bucket/prefix/backup/20261221/100000.meta"}}`), cfg.ReplicaConfig))
+	require.NoError(t, json.Unmarshal([]byte(`{"snapshot":{"backup-uri":"s3://bucket/100000.packed.meta"}}`), cfg.ReplicaConfig))
 	require.NoError(t, h.resolveSnapshot(c, cfg))
 	require.EqualValues(t, 42, cfg.StartTs)
-	require.NotEmpty(t, cfg.ReplicaConfig.Snapshot.SourceDigest)
-	require.Empty(t, cfg.ReplicaConfig.Snapshot.BackupDigest)
+	require.NotEmpty(t, cfg.ReplicaConfig.Snapshot.BackupDigest)
 	cfg.StartTs = 43
 	require.ErrorContains(t, h.resolveSnapshot(c, cfg), "start-ts")
 }

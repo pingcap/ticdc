@@ -76,15 +76,12 @@ func TestRuntimeLimits(t *testing.T) {
 }
 
 func TestSnapshotSourceFrozenOnUpdate(t *testing.T) {
-	old := Config{BackupURI: "s3://bucket/a.meta", BackupDigest: Digest(nil), SourceDigest: Digest([]byte("a"))}
+	old := Config{BackupURI: "s3://bucket/a.packed.meta", BackupDigest: Digest(nil)}
 	next := old
 	next.ApplyWorkers++
 	require.True(t, next.SameSource(&old))
 	require.False(t, next.SameSource(nil))
-	next.BackupURI = "s3://bucket/b.meta"
-	require.False(t, next.SameSource(&old))
-	next = old
-	next.SourceDigest = ""
+	next.BackupURI = "s3://bucket/b.packed.meta"
 	require.False(t, next.SameSource(&old))
 	next = old
 	next.BackupDigest = ""

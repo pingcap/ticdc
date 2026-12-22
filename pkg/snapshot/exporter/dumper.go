@@ -31,81 +31,27 @@ type Dumper struct {
 	stop        func()
 }
 
-func writeTask(dir string, task map[string]any) (string, error) {
-	task["protocol_version"] = 1
-	task["output_dir"] = dir
-	data, err := json.Marshal(task)
-	if err != nil || len(data) > 4<<20 {
-		return "", protocol.Invalid("invalid snapshot task")
-	}
-	path := filepath.Join(dir, "task.json")
-	return path, protocol.Wrap(os.WriteFile(path, data, 0o600))
-}
-
-// Inspect reads metadata only. Bind the original source before installing the
-// upstream GC service so a replaced manifest can never shift the boundary.
-func Inspect(ctx context.Context, binary string, cfg *protocol.Config, cluster uint64, keyspace uint32, name string, start uint64) (uint64, error) {
-	if binary == "" || cfg.BackupURI == "" {
-		return 0, protocol.Invalid("backup URI and snapshot CSE binary required")
-	}
-	dir, err := os.MkdirTemp("", "cdc-inspect-")
-	if err != nil {
-		return 0, protocol.Wrap(err)
-	}
-	defer func() { _ = os.RemoveAll(dir) }()
-	spec := protocol.Spec{BackupURI: cfg.BackupURI, BackupDigest: cfg.BackupDigest, KeyspaceID: keyspace}
-	path, err := writeTask(dir, map[string]any{"spec": spec, "keyspace_name": name})
-	if err != nil {
-		return 0, err
-	}
-	ctx, cancel := context.WithTimeout(ctx, time.Minute)
-	defer cancel()
-	// #nosec G204 -- trusted server binary. Backup URIs never enter argv.
-	cmd := exec.CommandContext(ctx, binary, "snapshot", "inspect", "--task-spec", path)
-	configureProcess(cmd)
-	if err = cmd.Run(); err != nil {
-		return 0, protocol.Invalid("cannot inspect backup metadata for selected keyspace")
-	}
-	var result struct {
-		Cluster uint64 `json:"cluster_id"`
-		TS      uint64 `json:"snapshot_ts"`
-		Digest  string `json:"source_digest"`
-		Packed  bool   `json:"packed"`
-	}
-	ref, err := protocol.Ref(filepath.Join(dir, "identity.json"))
-	if err != nil || protocol.Read(ref, &result) != nil || !protocol.ValidDigest(result.Digest) || result.Cluster != cluster || result.TS <= 1 {
-		return 0, protocol.Invalid("invalid backup identity or upstream cluster mismatch")
-	}
-	if start != 0 && start != result.TS {
-		return 0, protocol.Invalid("start-ts must equal backup timestamp")
-	}
-	if cfg.BackupDigest != "" && (!result.Packed || result.Digest != cfg.BackupDigest) {
-		return 0, protocol.Invalid("packed backup digest mismatch")
-	}
-	if result.Packed {
-		cfg.BackupDigest = result.Digest
-	}
-	cfg.SourceDigest = result.Digest
-	return result.TS, nil
-}
-
 func (s *Runner) Serve(ctx context.Context, spec protocol.Spec) (*Dumper, error) {
+	bucket, key, err := packedPath(spec.BackupURI)
+	if err != nil {
+		return nil, err
+	}
+	if !protocol.ValidDigest(spec.BackupDigest) || spec.SnapshotTS <= 1 {
+		return nil, protocol.Invalid("missing packed backup identity")
+	}
 	dir, err := os.MkdirTemp("", "cdc-dump-")
 	if err != nil {
 		return nil, protocol.Wrap(err)
 	}
-	// The child only needs the verified manifest. A large table list can exceed
-	// the task limit and must stay on the CDC side.
-	spec.SelectedSpans = nil
 	socket := filepath.Join(dir, "d.sock")
-	path, err := writeTask(dir, map[string]any{"spec": spec, "socket": socket, "workers": s.Workers})
-	if err != nil {
-		_ = os.RemoveAll(dir)
-		return nil, err
-	}
 	ctx, cancel := context.WithCancel(ctx)
-	// #nosec G204 -- binary and memory limit are server-controlled.
-	cmd := exec.CommandContext(ctx, s.Binary, "snapshot", "serve", "--task-spec", path, "--file-memory-limit-mib", strconv.FormatInt(s.ReadMemoryQuota>>20, 10))
+	// #nosec G204 -- The executable is server configuration. The metadata path has no URI options.
+	cmd := exec.CommandContext(ctx, s.Binary, "packed-backup-dumper",
+		"--metadata-url", bucket+"/"+key, "--unix-socket", socket,
+		"--snapshot", strconv.FormatUint(spec.SnapshotTS, 10),
+		"--scan-concurrency", strconv.Itoa(s.Workers),
+		"--strict-file-memory-quota", strconv.FormatInt(s.ReadMemoryQuota>>20, 10)+"MiB")
+	cmd.Env = append(os.Environ(), "DFS_BACKEND=s3", "DFS_S3_BUCKET="+bucket, "DFS_S3_REGION="+backupRegion())
 	configureProcess(cmd)
 	if err = cmd.Start(); err != nil {
 		cancel()
@@ -155,6 +101,17 @@ func (s *Runner) Serve(ctx context.Context, spec protocol.Spec) (*Dumper, error)
 			return nil, protocol.Invalid("snapshot dumper startup timed out")
 		case <-ticker.C:
 			if st, e := os.Stat(socket); e == nil && st.Mode()&os.ModeSocket != 0 {
+				// The stock dumper opens the manifest before binding the socket.
+				// Recheck its immutable key on each start before allowing any scans.
+				data, err := readManifest(ctx, bucket, key)
+				if err != nil {
+					d.Close()
+					return nil, err
+				}
+				if protocol.Digest(data) != spec.BackupDigest {
+					d.Close()
+					return nil, protocol.Invalid("packed backup changed since creation")
+				}
 				return d, nil
 			}
 		}

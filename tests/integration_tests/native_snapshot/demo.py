@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Native snapshot demo operations. Run on the Linux host sharing the artifact FS."""
+"""Packed backup demo operations. Run on the Linux host sharing the artifact FS."""
 import argparse
 import json
 import os
@@ -67,6 +67,13 @@ def main():
             return re.search(r"^"+name+r'\s*=\s*"([^"]*)"', text, re.M).group(1)
         return get
 
+    def dfs_env():
+        get = cse_config()
+        env = os.environ.copy()
+        for field in ("s3-bucket", "s3-endpoint", "s3-region", "s3-key-id", "s3-secret-key", "prefix"):
+            env["DFS_"+field.upper().replace("-", "_")] = get(field)
+        return env
+
     if args.action == "prepare":
         if (root / "manifest.json").exists():
             raise SystemExit("use a fresh run directory; existing manifest is immutable")
@@ -92,16 +99,20 @@ def main():
              backup["backup_name"]],
              stderr=subprocess.STDOUT,
              text=True)
-        (root / "logs/backup-info.log").write_text(info)
         ts = int(re.search(r"backup_ts:\s*(\d+)", info).group(1))
-        # Let the changefeed prepare the selected keyspace from the native backup.
-        config = cse_config()
-        path = "/".join((config("s3-bucket"), config("prefix").strip("/") or "default",
-                         "backup", backup["backup_name"].strip("/")))
+        # Publish the remote packed backup before creating the changefeed.
+        packed = subprocess.check_output(
+            [args.cse_binary, "pack-backup",
+             "--backup-name", backup["backup_name"], "--keyspace-name", args.keyspace,
+             "--data-dir", str(root / "pack")],
+            env=dfs_env(), stderr=subprocess.STDOUT, text=True, timeout=1800)
+        match = re.search(r'Copyable path:\s*([^\s"]+\.packed\.meta)(?:[\s"]|$)', packed)
+        if not match or not match[1].startswith(cse_config()("s3-bucket")+"/"):
+            raise SystemExit("missing packed backup path")
         keyspace = http(args.pd+"/pd/api/v2/keyspaces/"+args.keyspace)
         manifest = {"snapshot_ts": ts,
              "keyspace_id": keyspace["id"],
-             "backup_uri": "s3://"+path+"?endpoint="+config("s3-endpoint")+"&region=local"}
+             "backup_uri": "s3://"+match[1]}
         sql("USE "+database+"; UPDATE accounts SET balance=99999,note='updated-after-B' W"
             'HERE id=1; DELETE FROM accounts WHERE id=2; INSERT INTO acco'
             "unts VALUES(3001,30010,'inserted-after-B'); ALTER TABLE acco"
@@ -121,9 +132,7 @@ def main():
         print(json.dumps({"snapshot_ts": ts, "keyspace_id": keyspace["id"], "target_ts": target}))
     elif args.action == "start":
         (root / "cdc.toml").write_text("newarch = true\nenable-legacy-safepoint = true\n")
-        env = os.environ.copy()
-        config = cse_config()
-        env.update(DFS_S3_KEY_ID=config("s3-key-id"), DFS_S3_SECRET_KEY=config("s3-secret-key"))
+        env = dfs_env()
         from urllib.parse import urlsplit
         commands = {
             "cdc": [str(root/"bin/cdc"),

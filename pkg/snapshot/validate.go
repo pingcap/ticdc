@@ -18,7 +18,7 @@ func Validate(cfg *config.ChangefeedConfig) error {
 		return err
 	}
 	if cfg.Snapshot.BackupURI == "" || (cfg.Snapshot.BackupDigest != "" && !protocol.ValidDigest(cfg.Snapshot.BackupDigest)) {
-		return protocol.Invalid("snapshot requires a backup URI and, for pre-packed input, a SHA256 digest")
+		return protocol.Invalid("snapshot requires a packed backup URI and a valid optional digest")
 	}
 	uri, err := url.Parse(cfg.SinkURI)
 	if err != nil {

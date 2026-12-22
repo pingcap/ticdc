@@ -3,7 +3,6 @@ package bootstrap
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -13,7 +12,6 @@ import (
 
 	"github.com/golang/mock/gomock"
 	"github.com/pingcap/ticdc/pkg/common"
-	"github.com/pingcap/ticdc/pkg/snapshot/exporter"
 	"github.com/pingcap/ticdc/pkg/snapshot/protocol"
 	"github.com/pingcap/ticdc/pkg/snapshot/store"
 	"github.com/stretchr/testify/require"
@@ -105,16 +103,9 @@ func TestApplyReadyBoundedReceiptsAndCancellation(t *testing.T) {
 }
 
 func TestControllerRecoversCommitFailureWithoutReexport(t *testing.T) {
-	for _, native := range []bool{true, false} {
-		t.Run(fmt.Sprintf("native=%t", native), func(t *testing.T) {
-			testControllerRecovery(t, native)
-		})
-	}
-}
-
-func testControllerRecovery(t *testing.T, native bool) {
 	root := t.TempDir()
-	binary := fakeCSE(t, root)
+	binary := filepath.Join(root, "cse")
+	require.NoError(t, os.WriteFile(binary, nil, 0o600))
 	ctrl := gomock.NewController(t)
 	repo := NewMockRepository(ctrl)
 	capture := NewMockCapture(ctrl)
@@ -145,11 +136,7 @@ func testControllerRecovery(t *testing.T, native bool) {
 	}).AnyTimes()
 	capture.EXPECT().DrainSnapshot(gomock.Any(), id, uint64(1)).DoAndReturn(func(context.Context, common.ChangeFeedID, uint64) error { drained = true; return nil }).Times(2)
 	capture.EXPECT().AbortSnapshot(id).Times(2)
-	c := Controller{ID: id, Epoch: 1, TS: 42, Config: &protocol.Config{BackupURI: "existing-backup", BackupDigest: protocol.Digest(nil)}, ArtifactDir: root, CSEBinary: binary, Repository: repo, Capture: capture, Freeze: func() (SchemaBundle, []protocol.Span, error) { return SchemaBundle{SnapshotTS: 42}, nil, nil }}
-	if native {
-		c.Keyspace = 7
-		c.Config = &protocol.Config{BackupURI: "s3://bucket/prefix/backup/20261201/120000.meta"}
-	}
+	c := Controller{ID: id, Epoch: 1, TS: 42, Config: &protocol.Config{BackupURI: "s3://bucket/a.packed.meta", BackupDigest: protocol.Digest(nil)}, ArtifactDir: root, CSEBinary: binary, Repository: repo, Capture: capture, Freeze: func() (SchemaBundle, []protocol.Span, error) { return SchemaBundle{SnapshotTS: 42}, nil, nil }}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	publications := 0
@@ -167,21 +154,11 @@ func testControllerRecovery(t *testing.T, native bool) {
 	require.Equal(t, "DRAINING", saved.Phase)
 	var spec protocol.Spec
 	require.NoError(t, protocol.Read(saved.SpecRef, &spec))
-	if native {
-		require.FileExists(t, filepath.Join(spec.PreparedDir, "manifest.pb"))
-		require.Equal(t, protocol.Digest([]byte("packed")), spec.BackupDigest)
-		require.Empty(t, c.Config.BackupDigest)
-	} else {
-		require.Empty(t, spec.PreparedDir)
-		require.NoFileExists(t, binary+".prepared")
-	}
+	require.Equal(t, c.Config.BackupDigest, spec.BackupDigest)
 	require.NoError(t, os.Remove(binary))
 	require.NoError(t, c.Run(ctx))
 	require.Equal(t, "SNAPSHOT_COMMITTED", saved.Phase)
 	require.Equal(t, 2, publications, "accepted plan should not replay acknowledged DDLs")
-	if native {
-		require.NoDirExists(t, spec.PreparedDir)
-	}
 	// A committed snapshot skips CSE, freeze and sink entirely.
 	c.Freeze = func() (SchemaBundle, []protocol.Span, error) {
 		t.Fatal("committed snapshot refrozen")
@@ -263,7 +240,7 @@ func TestControllerPersistsTargetIntentBeforeDDLAndResumes(t *testing.T) {
 	capture.EXPECT().AbortSnapshot(id).Times(3)
 	checks, prepares := 0, 0
 	c := Controller{
-		ID: id, Epoch: 1, TS: 42, CSEBinary: fakeCSE(t, t.TempDir()), ArtifactDir: t.TempDir(), Config: &protocol.Config{BackupDigest: protocol.Digest(nil)}, Repository: repo, Capture: capture,
+		ID: id, Epoch: 1, TS: 42, CSEBinary: "unused", ArtifactDir: t.TempDir(), Config: &protocol.Config{BackupDigest: protocol.Digest(nil)}, Repository: repo, Capture: capture,
 		Freeze: func() (SchemaBundle, []protocol.Span, error) { return SchemaBundle{SnapshotTS: 42}, nil, nil },
 		CheckTarget: func(context.Context, SchemaBundle) error {
 			checks++
@@ -287,13 +264,13 @@ func TestControllerPersistsTargetIntentBeforeDDLAndResumes(t *testing.T) {
 	require.Equal(t, 2, prepares)
 }
 
-func TestRepackChecksOriginalBackupBeforeDDL(t *testing.T) {
+func TestExecutorChangeChecksPackedIdentityBeforeDDL(t *testing.T) {
 	root := t.TempDir()
-	binary := fakeCSE(t, root)
+	binary := filepath.Join(root, "unused")
 	ctrl := gomock.NewController(t)
 	repo := NewMockRepository(ctrl)
 	capture := NewMockCapture(ctrl)
-	id := common.NewChangeFeedIDWithName("repack", "tenant")
+	id := common.NewChangeFeedIDWithName("move", "tenant")
 	saved := protocol.State{Generation: "job", SnapshotID: "job", SnapshotTS: 42, Phase: "PREPARING"}
 	repo.EXPECT().LoadSnapshot(gomock.Any(), id, uint64(1)).DoAndReturn(func(context.Context, common.ChangeFeedID, uint64) (*protocol.State, error) {
 		copy := saved
@@ -306,7 +283,7 @@ func TestRepackChecksOriginalBackupBeforeDDL(t *testing.T) {
 	}).Times(2)
 	capture.EXPECT().AbortSnapshot(id).Times(3)
 	c := Controller{
-		ID: id, Epoch: 1, TS: 42, Keyspace: 7, Config: &protocol.Config{BackupURI: "s3://bucket/prefix/backup/20261201/120000.meta"}, CSEBinary: binary, Repository: repo, Capture: capture,
+		ID: id, Epoch: 1, TS: 42, Keyspace: 7, Config: &protocol.Config{BackupURI: "s3://bucket/a.packed.meta"}, CSEBinary: binary, Repository: repo, Capture: capture,
 		Freeze:      func() (SchemaBundle, []protocol.Span, error) { return SchemaBundle{SnapshotTS: 42}, nil, nil },
 		CheckTarget: func(context.Context, SchemaBundle) error { return protocol.Invalid("preflight reached") },
 		PrepareTarget: func(context.Context, SchemaBundle, *protocol.State, func() error) error {
@@ -315,65 +292,13 @@ func TestRepackChecksOriginalBackupBeforeDDL(t *testing.T) {
 		},
 	}
 	for _, source := range []string{"original", "original", "changed"} {
-		require.NoError(t, os.WriteFile(binary+".source", []byte(source), 0o600))
+		c.Config.BackupDigest = protocol.Digest([]byte(source))
 		c.ArtifactDir = t.TempDir()
 		if source == "changed" {
 			require.ErrorContains(t, c.Run(t.Context()), "frozen snapshot input changed")
 		} else {
 			require.ErrorContains(t, c.Run(t.Context()), "preflight reached")
 		}
-	}
-}
-
-func fakeCSE(t *testing.T, root string) string {
-	binary := filepath.Join(root, "cse")
-	exe, err := os.Executable()
-	require.NoError(t, err)
-	require.NoError(t, os.Symlink(exe, binary))
-	return binary
-}
-
-func TestMain(m *testing.M) {
-	if len(os.Args) < 5 || os.Args[1] != "snapshot" {
-		os.Exit(m.Run())
-	}
-	path := os.Args[4]
-	dir := filepath.Dir(path)
-	data, err := os.ReadFile(path)
-	var task struct {
-		Spec     protocol.Spec `json:"spec"`
-		Keyspace string        `json:"keyspace_name"`
-	}
-	if err != nil || json.Unmarshal(data, &task) != nil {
-		os.Exit(1)
-	}
-	write := func(name string, data []byte) {
-		if os.WriteFile(filepath.Join(dir, name), data, 0o600) != nil {
-			os.Exit(1)
-		}
-	}
-
-	spec := task.Spec
-	switch os.Args[2] {
-	case "prepare":
-		if len(os.Args) != 5 || spec.BackupURI != "s3://bucket/prefix/backup/20261201/120000.meta" || spec.KeyspaceID != 7 || task.Keyspace != "tenant" {
-			os.Exit(1)
-		}
-		source, err := os.ReadFile(os.Args[0] + ".source")
-		manifest := []byte(filepath.Base(dir))
-		if os.IsNotExist(err) {
-			marker, err := os.OpenFile(os.Args[0]+".prepared", os.O_CREATE|os.O_EXCL, 0o600)
-			if err != nil {
-				os.Exit(1)
-			}
-			_ = marker.Close()
-			manifest = []byte("packed")
-		}
-		write("manifest.pb", manifest)
-		result, _ := json.Marshal(map[string]any{"snapshot_ts": 42, "keyspace_id": 7, "source_digest": protocol.Digest(source), "backup_digest": protocol.Digest(manifest)})
-		write("prepared.json", result)
-	default:
-		os.Exit(1)
 	}
 }
 
@@ -412,20 +337,14 @@ func TestSnapshotRetryOnlyUnappliedRanges(t *testing.T) {
 }
 
 func TestLocalSpecRecovery(t *testing.T) {
-	for _, lost := range []string{"spec", "plan", "schema", "manifest.pb", "overlay", "corrupt"} {
+	for _, lost := range []string{"spec", "plan", "schema", "corrupt"} {
 		t.Run(lost, func(t *testing.T) {
 			objects := store.Local{Root: t.TempDir()}
 			schema, err := objects.Put("schema", SchemaBundle{})
 			require.NoError(t, err)
 			plan, err := objects.Put("plan", protocol.Plan{})
 			require.NoError(t, err)
-			_, err = objects.Put("pack/manifest.pb", struct{}{})
-			require.NoError(t, err)
-			dir := filepath.Join(objects.Root, "pack")
-			require.NoError(t, os.WriteFile(filepath.Join(dir, "overlay"), []byte{1}, 0o600))
-			names, err := exporter.PreparedFileSet(dir)
-			require.NoError(t, err)
-			ref, err := objects.Put("spec", protocol.Spec{SchemaRef: schema, PreparedDir: dir, PreparedFileSet: names})
+			ref, err := objects.Put("spec", protocol.Spec{SchemaRef: schema})
 			require.NoError(t, err)
 			state := protocol.State{InputDigest: "frozen", TargetPreparationStarted: true, SpecRef: ref, PlanRef: plan, Applied: 1, Total: 2}
 			if lost == "corrupt" {
@@ -435,12 +354,8 @@ func TestLocalSpecRecovery(t *testing.T) {
 				require.Equal(t, ref, state.SpecRef)
 				return
 			}
-			base := objects.Root
-			if lost == "manifest.pb" || lost == "overlay" {
-				base = dir
-			}
-			require.NoError(t, os.Remove(filepath.Join(base, lost)))
-			if lost == "manifest.pb" {
+			require.NoError(t, os.Remove(filepath.Join(objects.Root, lost)))
+			if lost == "schema" {
 				done := state
 				done.Applied = done.Total
 				_, err = localSpec(&done)

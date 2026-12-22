@@ -115,20 +115,6 @@ func (c Controller) Run(ctx context.Context) (result error) {
 			BackupURI:       c.Config.BackupURI,
 			BackupDigest:    c.Config.BackupDigest,
 		}
-		if spec.BackupDigest == "" {
-			if err = local.Prepare(ctx, &spec, c.ID.Keyspace()); err != nil {
-				return err
-			}
-		}
-	}
-	// Repacking on another executor may assign new file IDs. Pin the
-	// original manifest instead of these executor-local artifacts.
-	backupDigest := c.Config.BackupDigest
-	if backupDigest == "" {
-		if c.Config.SourceDigest != "" && spec.SourceDigest != c.Config.SourceDigest {
-			return protocol.Invalid("native backup changed since creation")
-		}
-		backupDigest = "native:" + spec.SourceDigest
 	}
 	input, err := json.Marshal(struct {
 		BackupURI, BackupDigest string
@@ -136,7 +122,7 @@ func (c Controller) Run(ctx context.Context) (result error) {
 		Keyspace                uint32
 		Bundle                  SchemaBundle
 		Spans                   []protocol.Span
-	}{c.Config.BackupURI, backupDigest, c.DestinationDigest, c.Keyspace, bundle, spans})
+	}{c.Config.BackupURI, c.Config.BackupDigest, c.DestinationDigest, c.Keyspace, bundle, spans})
 	if err != nil {
 		return protocol.Wrap(err)
 	}
@@ -145,7 +131,6 @@ func (c Controller) Run(ctx context.Context) (result error) {
 		return protocol.Invalid("frozen snapshot input changed")
 	}
 	state.InputDigest = digest
-	// Direct packed inputs and retries bypass Prepare's disk monitor.
 	if err = local.CheckSpace(); err != nil {
 		return err
 	}
@@ -321,14 +306,7 @@ func (c Controller) Run(ctx context.Context) (result error) {
 		}
 	}
 	state.Phase = "SNAPSHOT_COMMITTED"
-	if err = save(); err != nil {
-		return err
-	}
-	if spec.PreparedDir != "" {
-		// Cleanup cannot turn a committed snapshot into a failure.
-		_ = local.CleanupPrepared(spec.JobID)
-	}
-	return nil
+	return save()
 }
 
 // applyRanges feeds a fixed pool from the validated plan. Only this
@@ -439,16 +417,6 @@ func localSpec(state *protocol.State) (protocol.Spec, error) {
 	paths := []string{state.PlanRef.URI}
 	if state.PlanRef.URI == "" || state.Applied < state.Total {
 		paths = append(paths, spec.SchemaRef.URI)
-		if spec.PreparedDir != "" {
-			digest, err := exporter.PreparedFileSet(spec.PreparedDir)
-			if os.IsNotExist(err) || (err == nil && spec.PreparedFileSet != "" && digest != spec.PreparedFileSet) {
-				return reset()
-			}
-			if err != nil {
-				return spec, protocol.Wrap(err)
-			}
-			paths = append(paths, filepath.Join(spec.PreparedDir, "manifest.pb"))
-		}
 	}
 	for _, path := range paths {
 		if path == "" {

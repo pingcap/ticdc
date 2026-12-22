@@ -2,12 +2,10 @@
 package exporter
 
 import (
-	"context"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"syscall"
-	"time"
 
 	"github.com/pingcap/ticdc/pkg/snapshot/protocol"
 )
@@ -41,7 +39,7 @@ func directoryUsage(root string) (int64, error) {
 func (s *Runner) CheckSpace() error {
 	if s.MinFreeBytes > 0 {
 		var stat syscall.Statfs_t
-		if err := syscall.Statfs(s.Objects.Root, &stat); err != nil {
+		if err := syscall.Statfs(s.root, &stat); err != nil {
 			return protocol.Wrap(err)
 		}
 		if stat.Bavail*uint64(stat.Bsize) < uint64(s.MinFreeBytes) {
@@ -49,7 +47,7 @@ func (s *Runner) CheckSpace() error {
 		}
 	}
 	if s.DiskQuota > 0 {
-		used, err := directoryUsage(s.Objects.Root)
+		used, err := directoryUsage(s.root)
 		if err != nil {
 			return err
 		}
@@ -59,24 +57,4 @@ func (s *Runner) CheckSpace() error {
 		}
 	}
 	return nil
-}
-
-func (s *Runner) monitorDisk(ctx context.Context, cancel context.CancelCauseFunc) {
-	if s.DiskQuota == 0 && s.MinFreeBytes == 0 {
-		<-ctx.Done()
-		return
-	}
-	ticker := time.NewTicker(100 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			if err := s.CheckSpace(); err != nil {
-				cancel(err)
-				return
-			}
-		}
-	}
 }

@@ -53,7 +53,7 @@ func TestSchemaFreezeDoesNotCloseServerStorage(t *testing.T) {
 func TestSnapshotBackupSelection(t *testing.T) {
 	cfg := &config.ChangefeedConfig{SinkURI: "file:///unused", Snapshot: &protocol.Config{}}
 	require.Error(t, Validate(cfg))
-	cfg.Snapshot.BackupURI = "s3://bucket/prefix/backup/20261201/120000.meta"
+	cfg.Snapshot.BackupURI = "s3://bucket/prefix/100000.packed.meta"
 	require.NoError(t, Validate(cfg))
 	cfg.Snapshot.BackupDigest = "truncated"
 	require.Error(t, Validate(cfg))
@@ -146,8 +146,8 @@ func TestSnapshotStopWaitsForCurrentExecutor(t *testing.T) {
 	config.StoreGlobalServerConfig(&server)
 	t.Cleanup(func() { config.StoreGlobalServerConfig(previous) })
 	dir := snapshotDir(server.DataDir, id)
-	pack := filepath.Join(dir, "br", "job", "prepare")
-	require.NoError(t, os.MkdirAll(pack, 0o700))
+	artifacts := filepath.Join(dir, "cdc", "job", "tasks")
+	require.NoError(t, os.MkdirAll(artifacts, 0o700))
 	done := make(chan error, 1)
 	go func() { done <- s.Bootstrap(ctx, cfg, 1) }()
 	var job context.Context
@@ -157,15 +157,15 @@ func TestSnapshotStopWaitsForCurrentExecutor(t *testing.T) {
 		t.Fatal(ctx.Err())
 	}
 	require.True(t, s.TryStop(id, 1, true))
-	require.DirExists(t, pack)
+	require.DirExists(t, artifacts)
 	require.NoError(t, job.Err())
 	require.False(t, s.TryStop(id, 2, true))
-	require.DirExists(t, pack)
+	require.DirExists(t, artifacts)
 	require.ErrorIs(t, job.Err(), context.Canceled)
 	close(release)
 	require.ErrorIs(t, <-done, context.Canceled)
 	require.True(t, s.TryStop(id, 2, false))
-	require.DirExists(t, pack)
+	require.DirExists(t, artifacts)
 	require.True(t, s.TryStop(id, 2, true))
 	require.NoDirExists(t, dir)
 	require.True(t, s.TryStop(id, 2, true))

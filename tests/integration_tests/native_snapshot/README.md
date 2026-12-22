@@ -1,4 +1,4 @@
-# Bootstrap a changefeed from an NG backup
+# Bootstrap a changefeed from an NG Packed Backup
 
 A single changefeed loads existing rows and then follows live writes. For
 example, a search index created at 10:10 can load a 10:00 backup and then
@@ -6,19 +6,21 @@ receive a payment update committed at 10:03.
 
 ## Create the changefeed
 
-Use a native NG cluster manifest or a keyspace-specific packed manifest from
+Use an existing, immutable, keyspace-specific Packed Backup on S3 from
 the same upstream. The keyspace must still be enabled with its original ID.
 Keep the upstream online for schema metadata and incremental history. The
 backup timestamp must be newer than the GC safe point at creation. Retain
-the manifest, SSTs and archived WAL throughout initialization and retries.
+the manifest and all referenced files in the same bucket throughout
+initialization and retries. Never overwrite or repoint the manifest.
 
-Install the matching NG CDC and `cse-ctl` on every capture. The default
-path is `/usr/local/bin/cse-ctl`. Use an absolute path for the server flag
-`--snapshot-cse-binary`. The helper needs read access to the backup using
-the service identity. Keep credentials out of URIs. The image recipe in
-`deployments/snapshot.Dockerfile` checks all three required commands.
+Install NG TiCDC and the stock `cse-ctl` with `packed-backup-dumper` on
+each capture. The default path is `/usr/local/bin/cse-ctl`. Override it with
+`--snapshot-cse-binary`. Both processes need read access to the backup.
+Configure `DFS_S3_REGION` and, for an S3-compatible service, `DFS_S3_ENDPOINT`
+on the server. Keep credentials and query parameters out of the URI.
+`deployments/snapshot.Dockerfile` checks for the dumper command.
 
-Send this request to `POST /api/v2/changefeeds?keyspace=shop-prod`.
+`POST /api/v2/changefeeds?keyspace=shop-prod`.
 
 ```json
 {
@@ -27,15 +29,15 @@ Send this request to `POST /api/v2/changefeeds?keyspace=shop-prod`.
   "replica_config": {
     "filter": { "rules": ["shop.orders"] },
     "snapshot": {
-      "backup-uri": "s3://example-bucket/cluster-a/backup/20261221/100000.meta"
+      "backup-uri": "s3://example-bucket/cluster-a/packed_backup/shop/100000.packed.meta"
     }
   }
 }
 ```
 
-An existing `.packed.meta` URI skips packing. CDC inspects both formats and
-uses the backup timestamp B as the start TSO. If supplied, `start_ts` must
-equal B. Classic BR backup directories are unsupported.
+TiCDC reads the packed manifest at creation, checks the cluster and keyspace
+IDs, and uses the backup timestamp B as the start TSO. If supplied, `start_ts`
+must equal B. Native cluster manifests and Classic BR directories are unsupported.
 
 ## Execution and recovery
 
@@ -46,11 +48,8 @@ sequenceDiagram
     participant D as cse-ctl
     participant S as Sink
     U->>C: Create changefeed with a backup URI
-    C->>D: Inspect source, keyspace and timestamp B
+    C->>C: Read packed metadata and validate cluster, keyspace and B
     C->>C: Check GC, protect history and freeze schema at B
-    opt Native backup
-        C->>D: Prepare a local packed manifest
-    end
     C->>D: Serve ranges over HTTP/2 on a private Unix socket
     D-->>C: Stream visible record KVs at B
     C->>S: Send initial schema where supported and insert rows
@@ -61,8 +60,8 @@ sequenceDiagram
 
 Each snapshot runs on its maintainer's node with a dedicated dumper.
 The reader streams into the sink workers. A range becomes durable after
-its sink callbacks complete. A retry on the same disk can reuse the plan,
-local pack and range receipts. Losing the disk or moving to a new node
+its sink callbacks complete. A retry on the same disk can reuse the plan
+and range receipts. Losing the disk or moving to a new node
 can cause a full replay. Consumers must tolerate duplicates. Upgrade all
 captures together before enabling the feature.
 
@@ -82,7 +81,7 @@ The smaller value limits concurrent scans. One dumper shares the
 default). Adjust it for the data layout and concurrency. Each apply worker
 has a separate 128 MiB `write-memory-quota-per-worker` for mounted batches
 awaiting confirmation. Process RSS also includes transport and sink buffers.
-The sampled `disk-quota` defaults to 200 GB per feed for local packing and
+The sampled `disk-quota` defaults to 200 GB per feed for local
 metadata under `<data-dir>/snapshot/<changefeed-id>/`.
 
 Dashboard export counters advance when a scan completes. Apply counters
@@ -102,6 +101,7 @@ go build -o "$RUN/bin/snapshot-verify" ./tests/integration_tests/native_snapshot
 ```
 
 Use `demo.py` with the same `--root` for `prepare`, `start`, `create`, `wait`,
-`verify` and `stop`. Supply `--cse-config` for the fixture's backup service.
+`verify` and `stop`. The fixture creates and packs a backup before submitting the changefeed.
+Supply `--cse-config` for the fixture's backup service.
 Use the same broker, database, topic and changefeed name with `live.py`.
 The fixture uses Open Protocol and leaves upstream GC settings unchanged.

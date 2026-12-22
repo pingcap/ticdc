@@ -6,9 +6,11 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"sync"
@@ -57,32 +59,21 @@ func TestStreamRequiresCompleteTrailerAndValidFrames(t *testing.T) {
 }
 
 // Spawn the test binary as a real child to exercise private sockets, HTTP/2
-// trailers, shutdown, and task files without access to cloud infrastructure.
+// trailers, shutdown, and stock dumper flags without access to cloud infrastructure.
 func TestStreamHelper(t *testing.T) {
 	if os.Getenv("CDC_TEST_DUMPER") != "1" {
 		return
 	}
-	var task struct {
-		Socket string        `json:"socket"`
-		Output string        `json:"output_dir"`
-		Spec   protocol.Spec `json:"spec"`
-	}
-	idx := 0
-	for i, arg := range os.Args {
-		if arg == "--task-spec" {
-			idx = i + 1
-		}
-	}
-	data, err := os.ReadFile(os.Args[idx])
-	require.NoError(t, err)
-	require.NoError(t, json.Unmarshal(data, &task))
-	if task.Socket == "" {
-		result := map[string]any{"cluster_id": 3, "snapshot_ts": 42, "packed": true, "source_digest": protocol.Digest([]byte("manifest"))}
-		b, _ := json.Marshal(result)
-		require.NoError(t, os.WriteFile(filepath.Join(task.Output, "identity.json"), b, 0o600))
-		return
-	}
-	listener, err := net.Listen("unix", task.Socket)
+	args := os.Args[len(os.Args)-11:]
+	require.Equal(t, "packed-backup-dumper", args[0])
+	require.Equal(t, "--metadata-url", args[1])
+	require.Equal(t, "--unix-socket", args[3])
+	require.Equal(t, []string{"--snapshot", "42", "--scan-concurrency", "2", "--strict-file-memory-quota", "512MiB"}, args[5:])
+	require.Equal(t, "us-east-1", os.Getenv("DFS_S3_REGION"))
+	bucket := os.Getenv("DFS_S3_BUCKET")
+	require.Equal(t, bucket+"/a.packed.meta", args[2])
+	id := bucket[len(bucket)-1] - '0'
+	listener, err := net.Listen("unix", args[4])
 	require.NoError(t, err)
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Get("start_key_hex") == "00" {
@@ -96,7 +87,7 @@ func TestStreamHelper(t *testing.T) {
 			return
 		}
 		w.Header().Add("Trailer", "X-Dumper-Scan-Status")
-		_, _ = w.Write(testFrame(append(testSpan().Start, byte(task.Spec.KeyspaceID))))
+		_, _ = w.Write(testFrame(append(testSpan().Start, id)))
 		w.Header().Set("X-Dumper-Scan-Status", "complete")
 	})
 	server := &http.Server{Handler: handler, Protocols: new(http.Protocols), ReadHeaderTimeout: 5 * time.Second}
@@ -110,25 +101,45 @@ func TestDumperIsolatedFeedsAndInspect(t *testing.T) {
 	require.NoError(t, err)
 	path := filepath.Join(t.TempDir(), "helper")
 	require.NoError(t, os.WriteFile(path, []byte("#!/bin/sh\nexec \""+exe+"\" -test.run=^TestStreamHelper$ -- \"$@\"\n"), 0o700))
-	cfg := &protocol.Config{BackupURI: "s3://bucket/a.packed.meta"}
+	manifest := []byte{0x0a, 0, 0x10, 3, 0x18, 42, 0x28, 1}
+	store := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/bucket2/a.packed.meta" {
+			_, _ = w.Write(append(bytes.Clone(manifest[:7]), 2))
+			return
+		}
+		_, _ = w.Write(manifest)
+	}))
+	defer store.Close()
+	t.Setenv("DFS_S3_REGION", "")
+	t.Setenv("DFS_S3_ENDPOINT", store.URL)
+	t.Setenv("DFS_S3_KEY_ID", "test")
+	t.Setenv("DFS_S3_SECRET_KEY", "test")
 	ctx := t.Context()
-	ts, err := Inspect(ctx, path, cfg, 3, 1, "tenant", 0)
-	require.NoError(t, err)
-	require.EqualValues(t, 42, ts)
-	require.Equal(t, protocol.Digest([]byte("manifest")), cfg.BackupDigest)
-	_, err = Inspect(ctx, path, cfg, 4, 1, "tenant", 0)
+	cfg := &protocol.Config{BackupURI: "s3://bucket1/a.packed.meta"}
+	_, err = Inspect(ctx, cfg, 4, 1, 0)
 	require.ErrorContains(t, err, "cluster")
-	_, err = Inspect(ctx, path, cfg, 3, 1, "tenant", 43)
+	_, err = Inspect(ctx, cfg, 3, 2, 0)
+	require.ErrorContains(t, err, "keyspace")
+	_, err = Inspect(ctx, cfg, 3, 1, 43)
 	require.ErrorContains(t, err, "start-ts")
 	cfg.BackupDigest = protocol.Digest(nil)
-	_, err = Inspect(ctx, path, cfg, 3, 1, "tenant", 0)
+	_, err = Inspect(ctx, cfg, 3, 1, 0)
 	require.ErrorContains(t, err, "digest")
 	var wg sync.WaitGroup
 	for id := range 2 {
 		runner := New(t.TempDir(), path)
 		runner.Workers = 2
 		runner.ReadMemoryQuota = 512 << 20
-		spec := protocol.Spec{JobID: "j", SnapshotID: "s", SnapshotTS: 42, KeyspaceID: uint32(id + 1), SelectedSpans: []protocol.Span{testSpan()}}
+		cfg := &protocol.Config{BackupURI: fmt.Sprintf("s3://bucket%d/a.packed.meta", id+1)}
+		ts, err := Inspect(ctx, cfg, 3, uint32(id+1), 0)
+		require.NoError(t, err)
+		require.EqualValues(t, 42, ts)
+		if id == 0 {
+			require.Equal(t, protocol.Digest(manifest), cfg.BackupDigest)
+			_, err = runner.Serve(ctx, protocol.Spec{BackupURI: cfg.BackupURI, BackupDigest: protocol.Digest(nil), SnapshotTS: 42})
+			require.ErrorContains(t, err, "changed")
+		}
+		spec := protocol.Spec{BackupURI: cfg.BackupURI, BackupDigest: cfg.BackupDigest, JobID: "j", SnapshotID: "s", SnapshotTS: 42, KeyspaceID: uint32(id + 1), SelectedSpans: []protocol.Span{testSpan()}}
 		d, err := runner.Serve(ctx, spec)
 		require.NoError(t, err)
 		defer d.Close()
@@ -167,4 +178,37 @@ func TestDumperCancelQueuedScan(t *testing.T) {
 	cancel()
 	require.Error(t, d.Scan(ctx, testSpan(), nil))
 	require.Len(t, d.scans, 1)
+}
+
+func TestRejectNonPackedInputs(t *testing.T) {
+	for _, raw := range []string{"s3://bucket/native.meta", "s3://bucket/../a.packed.meta", "s3://bucket/a.packed.meta?endpoint=http://other", "s3://user:secret@bucket/a.packed.meta", "s3://bucket/%3Fsecret.packed.meta", "file:///a.packed.meta"} {
+		_, _, err := packedPath(raw)
+		require.Error(t, err)
+		require.NotContains(t, err.Error(), "secret")
+	}
+}
+
+func TestInspectInvalidPackedManifest(t *testing.T) {
+	t.Setenv("DFS_S3_KEY_ID", "test")
+	t.Setenv("DFS_S3_SECRET_KEY", "test")
+	for _, tc := range []struct {
+		name, reason string
+		data         []byte
+	}{
+		{"unpacked", "unpacked", []byte{0x60, 1}},
+		{"before-safe-ts", "invalid packed", []byte{0x20, 43}},
+		{"other-content-bucket", "manifest bucket", []byte{0x3a, 1, 'b'}},
+		{"truncated", "invalid packed", []byte{0x3a, 4}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := append([]byte{0x0a, 0, 0x10, 3, 0x18, 42, 0x28, 1}, tc.data...)
+			store := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(body) }))
+			defer store.Close()
+			t.Setenv("DFS_S3_ENDPOINT", store.URL)
+			cfg := &protocol.Config{BackupURI: "s3://bucket/a.packed.meta"}
+			_, err := Inspect(t.Context(), cfg, 3, 1, 0)
+			require.ErrorContains(t, err, tc.reason)
+			require.Empty(t, cfg.BackupDigest)
+		})
+	}
 }

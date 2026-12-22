@@ -3,9 +3,9 @@ package bootstrap
 
 import (
 	"context"
-	"encoding/json"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -24,11 +24,7 @@ func TestStreamServer(t *testing.T) {
 	if os.Getenv("CDC_TEST_STREAM_SERVER") != "1" {
 		return
 	}
-	var task struct{ Socket string }
-	body, err := os.ReadFile(os.Args[len(os.Args)-1])
-	require.NoError(t, err)
-	require.NoError(t, json.Unmarshal(body, &task))
-	listener, err := net.Listen("unix", task.Socket)
+	listener, err := net.Listen("unix", os.Args[len(os.Args)-1])
 	require.NoError(t, err)
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/shards" {
@@ -53,9 +49,15 @@ func TestStreamNoCommitBeforeSuccessfulRetry(t *testing.T) {
 	exe, err := os.Executable()
 	require.NoError(t, err)
 	binary := filepath.Join(root, "cse")
+	manifest := []byte{0x10, 3, 0x18, 42}
+	store := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(manifest) }))
+	defer store.Close()
+	t.Setenv("DFS_S3_ENDPOINT", store.URL)
+	t.Setenv("DFS_S3_KEY_ID", "test")
+	t.Setenv("DFS_S3_SECRET_KEY", "test")
 	t.Setenv("CDC_TEST_STREAM_SERVER", "1")
 	t.Setenv("CDC_TEST_RETRY", filepath.Join(root, "retry"))
-	require.NoError(t, os.WriteFile(binary, []byte("#!/bin/sh\nexec \""+exe+"\" -test.run=^TestStreamServer$ -- \"$4\"\n"), 0o700))
+	require.NoError(t, os.WriteFile(binary, []byte("#!/bin/sh\nexec \""+exe+"\" -test.run=^TestStreamServer$ -- \"$5\"\n"), 0o700))
 	ctrl := gomock.NewController(t)
 	repo := NewMockRepository(ctrl)
 	capture := NewMockCapture(ctrl)
@@ -82,7 +84,7 @@ func TestStreamNoCommitBeforeSuccessfulRetry(t *testing.T) {
 	capture.EXPECT().AbortSnapshot(id).Times(4)
 	capture.EXPECT().DrainSnapshot(gomock.Any(), id, uint64(1)).Return(protocol.Invalid("drain interrupted"))
 	capture.EXPECT().DrainSnapshot(gomock.Any(), id, uint64(1)).Return(nil)
-	c := Controller{ID: id, TS: 42, Epoch: 1, ArtifactDir: root, CSEBinary: binary, Repository: repo, Capture: capture, Config: &protocol.Config{BackupURI: "s3://bucket/a.packed.meta", BackupDigest: protocol.Digest(nil)}, Freeze: func() (SchemaBundle, []protocol.Span, error) {
+	c := Controller{ID: id, TS: 42, Epoch: 1, ArtifactDir: root, CSEBinary: binary, Repository: repo, Capture: capture, Config: &protocol.Config{BackupURI: "s3://bucket/a.packed.meta", BackupDigest: protocol.Digest(manifest)}, Freeze: func() (SchemaBundle, []protocol.Span, error) {
 		return SchemaBundle{SnapshotTS: 42}, []protocol.Span{{TableID: 1, Start: []byte("a"), End: []byte("z")}}, nil
 	}}
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)

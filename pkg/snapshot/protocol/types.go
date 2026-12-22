@@ -39,18 +39,13 @@ type Span struct {
 	End     []byte `json:"end_key"`
 }
 type Spec struct {
-	ProtocolVersion int    `json:"protocol_version"`
-	JobID           string `json:"job_id"`
-	SnapshotID      string `json:"snapshot_id"`
-	SnapshotTS      uint64 `json:"snapshot_ts"`
-	KeyspaceID      uint32 `json:"keyspace_id"`
-	BackupURI       string `json:"backup_uri"`
-	BackupDigest    string `json:"backup_digest"`
-	// Native backups are packed once on the executor. The source identity
-	// survives relocation even when the newly packed manifest differs.
-	SourceDigest    string    `json:"source_digest,omitempty"`
-	PreparedDir     string    `json:"prepared_dir,omitempty"`
-	PreparedFileSet string    `json:"prepared_file_set,omitempty"`
+	ProtocolVersion int       `json:"protocol_version"`
+	JobID           string    `json:"job_id"`
+	SnapshotID      string    `json:"snapshot_id"`
+	SnapshotTS      uint64    `json:"snapshot_ts"`
+	KeyspaceID      uint32    `json:"keyspace_id"`
+	BackupURI       string    `json:"backup_uri"`
+	BackupDigest    string    `json:"backup_digest"`
 	SelectedSpans   []Span    `json:"selected_spans"`
 	SchemaRef       ObjectRef `json:"schema_ref"`
 }
@@ -98,17 +93,15 @@ type Config struct {
 	ReadMemoryQuotaPerProcess int64 `toml:"read-memory-quota-per-process" json:"read-memory-quota-per-process,omitempty"`
 	ExportWorkers             int   `toml:"export-workers" json:"export-workers,omitempty"`
 	// DiskQuota covers this changefeed's complete snapshot directory. Default: 200 GB.
-	DiskQuota int64 `toml:"disk-quota" json:"disk-quota,omitempty"`
-	// SourceDigest pins the original metadata across local repacks.
-	SourceDigest string `toml:"-" json:"source-digest,omitempty"`
-	BackupURI    string `toml:"backup-uri" json:"backup-uri,omitempty"`
-	// A pre-packed backup supplies its manifest digest and skips native preparation.
+	DiskQuota int64  `toml:"disk-quota" json:"disk-quota,omitempty"`
+	BackupURI string `toml:"backup-uri" json:"backup-uri,omitempty"`
+	// BackupDigest pins the packed manifest across retries and executor changes.
 	BackupDigest string `toml:"backup-digest" json:"backup-digest"`
 }
 
 // SameSource preserves the identity inspected before installing GC protection.
 func (c *Config) SameSource(old *Config) bool {
-	return old != nil && c.BackupURI == old.BackupURI && c.BackupDigest == old.BackupDigest && c.SourceDigest == old.SourceDigest
+	return old != nil && c.BackupURI == old.BackupURI && c.BackupDigest == old.BackupDigest
 }
 
 // Each apply worker owns a stream and a byte budget for batches awaiting ACK.

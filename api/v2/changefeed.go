@@ -46,6 +46,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/routing"
 	"github.com/pingcap/ticdc/pkg/server"
 	"github.com/pingcap/ticdc/pkg/snapshot/exporter"
+	"github.com/pingcap/ticdc/pkg/snapshot/protocol"
 	"github.com/pingcap/ticdc/pkg/txnutil/gc"
 	"github.com/pingcap/ticdc/pkg/util"
 	"github.com/pingcap/ticdc/pkg/version"
@@ -489,8 +490,11 @@ func (h *OpenAPIV2) resolveSnapshot(c *gin.Context, cfg *ChangefeedConfig) error
 		return nil
 	}
 	ctx := c.Request.Context()
-	ts, err := exporter.Inspect(ctx, config.GetGlobalServerConfig().SnapshotCSEBinary, cfg.ReplicaConfig.Snapshot,
-		h.server.GetPdClient().GetClusterID(ctx), middleware.GetKeyspaceFromContext(c).GetId(), GetKeyspaceValueWithDefault(c), cfg.StartTs)
+	if config.GetGlobalServerConfig().SnapshotCSEBinary == "" {
+		return protocol.Invalid("snapshot requires a configured CSE binary")
+	}
+	ts, err := exporter.Inspect(ctx, cfg.ReplicaConfig.Snapshot,
+		h.server.GetPdClient().GetClusterID(ctx), middleware.GetKeyspaceFromContext(c).GetId(), cfg.StartTs)
 	if err != nil {
 		return err
 	}
