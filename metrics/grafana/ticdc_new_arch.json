@@ -29337,7 +29337,7 @@
           "dashLength": 10,
           "dashes": false,
           "datasource": "${DS_TEST-CLUSTER}",
-          "description": "Export counts validated published chunks; apply counts downstream PostFlush acknowledgments, including replay. Both use logical KV key+value bytes, not SST or sink wire bytes.",
+          "description": "Export counts completed streams including time under backpressure. Apply counts downstream PostFlush acknowledgments, including replay. Both use logical KV key+value bytes, not SST or sink wire bytes.",
           "fieldConfig": {
             "defaults": {
               "links": []
@@ -30064,7 +30064,7 @@
           "targets": [
             {
               "exemplar": true,
-              "expr": "histogram_quantile(0.99,sum(rate(ticdc_snapshot_operation_duration_seconds_bucket{k8s_cluster=\"$k8s_cluster\", tidb_cluster=\"$tidb_cluster\", namespace=~\"$namespace\", changefeed=~\"$changefeed\",stage=~\"plan|materialize-range|write_budget_wait\"}[$__rate_interval])) by (le,namespace,changefeed,stage))",
+              "expr": "histogram_quantile(0.99,sum(rate(ticdc_snapshot_operation_duration_seconds_bucket{k8s_cluster=\"$k8s_cluster\", tidb_cluster=\"$tidb_cluster\", namespace=~\"$namespace\", changefeed=~\"$changefeed\",stage=~\"prepare|plan|write_budget_wait\"}[$__rate_interval])) by (le,namespace,changefeed,stage))",
               "format": "time_series",
               "interval": "",
               "intervalFactor": 1,

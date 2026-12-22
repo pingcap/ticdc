@@ -30,8 +30,9 @@ import (
 )
 
 type optionalString struct {
-	value  string
-	isNull bool
+	value    string
+	isNull   bool
+	isBinary bool
 }
 
 func mysqlType2JavaType(t byte, isBinary bool) common.JavaSQLType {
@@ -112,16 +113,9 @@ func formatColumnValue(row *chunk.Row, idx int, columnInfo *model.ColumnInfo) (o
 		value = strconv.FormatUint(uintValue, 10)
 	case mysql.TypeTinyBlob, mysql.TypeMediumBlob, mysql.TypeLongBlob, mysql.TypeBlob,
 		mysql.TypeVarchar, mysql.TypeVarString, mysql.TypeString:
-		bytes := d.GetBytes()
-		if isBinary {
-			decoded, err := bytesDecoder.Bytes(bytes)
-			if err != nil {
-				log.Panic("failed to decode bytes", zap.String("bytes", util.RedactAny(bytes)), zap.Error(err))
-			}
-			value = string(decoded)
-		} else {
-			value = string(bytes)
-		}
+		// The encoder consumes the row synchronously. Keep the original bytes
+		// for update comparison and encode binary strings directly into JSON.
+		return optionalString{value: d.GetString(), isBinary: isBinary}, javaType
 	case mysql.TypeEnum:
 		enumValue := d.GetMysqlEnum().Value
 		value = fmt.Sprintf("%d", enumValue)

@@ -101,7 +101,7 @@ func (mr *MockCaptureMockRecorder) AbortSnapshot(arg0 interface{}) *gomock.Call 
 }
 
 // ApplySnapshot mocks base method.
-func (m *MockCapture) ApplySnapshot(arg0 context.Context, arg1 common.ChangeFeedID, arg2 uint64, arg3 protocol.Spec, arg4 protocol.ObjectRef, arg5 protocol.Export) (uint64, error) {
+func (m *MockCapture) ApplySnapshot(arg0 context.Context, arg1 common.ChangeFeedID, arg2 uint64, arg3 protocol.Spec, arg4 protocol.Span, arg5 protocol.Scan) (uint64, error) {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "ApplySnapshot", arg0, arg1, arg2, arg3, arg4, arg5)
 	ret0, _ := ret[0].(uint64)

@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -890,4 +891,60 @@ func newTableInfoWithPrimaryKeyForTest() *common.TableInfo {
 			},
 		},
 	})
+}
+
+func TestResolveSnapshotBeforeDefaultStartTS(t *testing.T) {
+	srv := mock.NewMockServer(gomock.NewController(t))
+	srv.EXPECT().GetPdClient().Return(&gc.MockPDClient{ClusterID: 123}).Times(2)
+	h := OpenAPIV2{server: srv}
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/changefeeds?keyspace=tenant", nil)
+	middleware.SetKeyspaceInContext(c, &keyspacepb.KeyspaceMeta{Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: 7}, Name: "tenant", State: keyspacepb.KeyspaceState_ENABLED})
+	previous := config.GetGlobalServerConfig()
+	server := *previous
+	server.SnapshotCSEBinary = filepath.Join(t.TempDir(), "inspect")
+	const script = `#!/bin/sh
+set -eu
+test "$1" = snapshot
+test "$2" = inspect
+grep -q '"keyspace_id":7' "$4"
+grep -q '"keyspace_name":"tenant"' "$4"
+echo '{"snapshot_ts":42,"cluster_id":123,"source_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","packed":false}' > "$(dirname "$4")/identity.json"
+`
+	inspect := script
+	if kerneltype.IsClassic() {
+		inspect = strings.Replace(script, `"tenant"`, `"`+common.DefaultKeyspaceName+`"`, 1)
+	}
+	require.NoError(t, os.WriteFile(server.SnapshotCSEBinary, []byte(inspect), 0o700))
+	config.StoreGlobalServerConfig(&server)
+	t.Cleanup(func() { config.StoreGlobalServerConfig(previous) })
+	cfg := &ChangefeedConfig{ReplicaConfig: GetDefaultReplicaConfig()}
+	require.NoError(t, h.resolveSnapshot(c, cfg))
+	require.Zero(t, cfg.StartTs)
+	require.NoError(t, json.Unmarshal([]byte(`{"snapshot":{"backup-uri":"s3://bucket/prefix/backup/20261221/100000.meta"}}`), cfg.ReplicaConfig))
+	require.NoError(t, h.resolveSnapshot(c, cfg))
+	require.EqualValues(t, 42, cfg.StartTs)
+	require.NotEmpty(t, cfg.ReplicaConfig.Snapshot.SourceDigest)
+	require.Empty(t, cfg.ReplicaConfig.Snapshot.BackupDigest)
+	cfg.StartTs = 43
+	require.ErrorContains(t, h.resolveSnapshot(c, cfg), "start-ts")
+}
+
+func TestSnapshotGCProtection(t *testing.T) {
+	previous := config.GetGlobalServerConfig()
+	server := *previous
+	server.EnableLegacySafePoint = false
+	config.StoreGlobalServerConfig(&server)
+	t.Cleanup(func() { config.StoreGlobalServerConfig(previous) })
+	require.EqualValues(t, 42, protectionTS(42, false))
+	require.Zero(t, protectionTS(0, true))
+	if kerneltype.IsNextGen() {
+		require.EqualValues(t, 41, protectionTS(42, true))
+	} else {
+		require.EqualValues(t, 42, protectionTS(42, true))
+	}
+	legacy := server
+	legacy.EnableLegacySafePoint = true
+	config.StoreGlobalServerConfig(&legacy)
+	require.EqualValues(t, 42, protectionTS(42, true))
 }

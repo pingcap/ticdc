@@ -241,11 +241,8 @@ func (c *server) initialize(ctx context.Context) error {
 	}
 
 	snapshotService := snapshot.NewService(
-		ctx,
-		c.info,
-		nodeManager,
+		c.info.AdvertiseAddr,
 		&snapshotstate.Repository{Client: c.EtcdClient, RequireRunning: true},
-		appctx.GetService[messaging.MessageCenter](appctx.MessageCenter),
 		appctx.GetService[keyspace.Manager](appctx.KeyspaceManager).GetStorage,
 	)
 	c.subModules = []common.SubModule{

@@ -4,7 +4,6 @@ package snapshot
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -50,9 +49,10 @@ func TestStorageSnapshotConcurrentRangesAndReplay(t *testing.T) {
 		SnapshotTS: spec.SnapshotTS, Tables: []bootstrap.Schema{{TableID: table.TableName.TableID, Data: schema}},
 	})
 	require.NoError(t, err)
-	plan := protocol.ObjectRef{Digest: "storage-plan"}
+
 	const rangeCount, rowsPerRange = 8, 16
-	exports := make([]protocol.Export, rangeCount)
+	exports := make([]protocol.Span, rangeCount)
+	rowsByRange := make(map[string][]*common.RawKVEntry)
 	for i := range exports {
 		values := make([]string, rowsPerRange)
 		for j := range values {
@@ -62,14 +62,15 @@ func TestStorageSnapshotConcurrentRangesAndReplay(t *testing.T) {
 		raw := helper.DML2RawKv(table.TableName.TableID, spec.SnapshotTS,
 			values...)
 		require.Len(t, raw, rowsPerRange)
-		exports[i] = storageTestExport(t, objects.Root, spec, plan, table.TableName.TableID, i, raw)
+		exports[i] = protocol.Span{RangeID: fmt.Sprint(i), TableID: table.TableName.TableID, Start: raw[0].Key, End: append(bytes.Clone(raw[len(raw)-1].Key), 0)}
+		rowsByRange[exports[i].RangeID] = raw
 	}
 
 	dir := t.TempDir()
 	// LocalStorage's lazy parent creation can race between concurrent writes.
 	// Prepare the fixture prefixes while leaving all sink writes concurrent.
 	require.NoError(t, os.MkdirAll(filepath.Join(dir, "test", "snapshot_storage", "meta"), 0o700))
-	require.NoError(t, os.MkdirAll(filepath.Join(dir, "test", "snapshot_storage", fmt.Sprint(spec.SnapshotTS), "meta"), 0o700))
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "test", "snapshot_storage", fmt.Sprint(initialTableVersion(spec.SnapshotTS)), "meta"), 0o700))
 	sinkConfig := config.GetDefaultReplicaConfig().Sink
 	sinkConfig.Protocol = util.AddressOf("canal-json")
 	sinkConfig.DateSeparator = util.AddressOf(config.DateSeparatorNone)
@@ -95,9 +96,17 @@ func TestStorageSnapshotConcurrentRangesAndReplay(t *testing.T) {
 	initial := readInitialSchema(t, dir, "test/snapshot_storage")
 	require.Contains(t, initial.Query, "CREATE TABLE")
 	group, runCtx := errgroup.WithContext(ctx)
+	scan := func(ctx context.Context, r protocol.Span, emit func([]byte, []byte) error) error {
+		for _, kv := range rowsByRange[r.RangeID] {
+			if err := emit(kv.Key, kv.Value); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	for _, ex := range exports {
 		group.Go(func() error {
-			n, err := w.ApplySnapshot(runCtx, cfg.ChangefeedID, cfg.Epoch, spec, plan, ex)
+			n, err := w.ApplySnapshot(runCtx, cfg.ChangefeedID, cfg.Epoch, spec, ex, scan)
 			if err == nil && n != rowsPerRange {
 				return fmt.Errorf("unexpected range row count %d", n)
 			}
@@ -106,7 +115,7 @@ func TestStorageSnapshotConcurrentRangesAndReplay(t *testing.T) {
 	}
 	require.NoError(t, group.Wait())
 	// A replay gets a fresh dispatcher namespace, retaining both copies.
-	n, err := w.ApplySnapshot(ctx, cfg.ChangefeedID, cfg.Epoch, spec, plan, exports[0])
+	n, err := w.ApplySnapshot(ctx, cfg.ChangefeedID, cfg.Epoch, spec, exports[0], scan)
 	require.NoError(t, err)
 	require.EqualValues(t, rowsPerRange, n)
 	require.NoError(t, w.DrainSnapshot(ctx, cfg.ChangefeedID, cfg.Epoch))
@@ -155,50 +164,6 @@ func TestStorageSnapshotConcurrentRangesAndReplay(t *testing.T) {
 	require.Equal(t, initial, readInitialSchema(t, dir, "test/snapshot_storage"))
 	require.True(t, legacyFile, "incremental sink must keep its original filename mode")
 	require.False(t, cfg.EnableTableAcrossNodes)
-}
-
-func storageTestExport(
-	t *testing.T, dir string, spec protocol.Spec, plan protocol.ObjectRef, tableID int64, index int, raw []*common.RawKVEntry,
-) protocol.Export {
-	t.Helper()
-	span := protocol.Span{
-		RangeID: fmt.Sprintf("range-%d", index), TableID: tableID,
-		Start: raw[0].Key, End: append(bytes.Clone(raw[len(raw)-1].Key), 0),
-	}
-	header := protocol.Header{
-		Version: 1, Compression: "none", JobID: spec.JobID, SnapshotID: spec.SnapshotID,
-		SnapshotTS: spec.SnapshotTS, PlanDigest: plan.Digest, RangeID: span.RangeID, AttemptID: "first", TableID: tableID,
-	}
-	var file, block bytes.Buffer
-	u32 := func(b *bytes.Buffer, n int) { require.NoError(t, binary.Write(b, binary.LittleEndian, uint32(n))) }
-	metadata := func(v any) []byte { b, err := json.Marshal(v); require.NoError(t, err); return b }
-	file.WriteString("SNAPKV01")
-	h := metadata(header)
-	u32(&file, len(h))
-	file.Write(h)
-	var size uint64
-	for _, kv := range raw {
-		u32(&block, len(kv.Key))
-		u32(&block, len(kv.Value))
-		block.Write(kv.Key)
-		block.Write(kv.Value)
-		size += uint64(len(kv.Key) + len(kv.Value))
-	}
-	u32(&file, block.Len())
-	u32(&file, len(raw))
-	file.Write(block.Bytes())
-	footer := metadata(protocol.Footer{Blocks: 1, KVCount: uint64(len(raw)), LogicalBytes: size, First: raw[0].Key, Last: raw[len(raw)-1].Key})
-	u32(&file, 0)
-	u32(&file, len(footer))
-	file.Write(footer)
-	file.WriteString("SNAPEND1")
-	path := filepath.Join(dir, span.RangeID+".skv")
-	require.NoError(t, os.WriteFile(path, file.Bytes(), 0o600))
-	ref, err := protocol.Ref(path)
-	require.NoError(t, err)
-	return protocol.Export{Range: span, AttemptID: header.AttemptID, KVCount: uint64(len(raw)), Chunks: []protocol.Chunk{{
-		ObjectRef: ref, KVCount: uint64(len(raw)), LogicalBytes: size, First: raw[0].Key, Last: raw[len(raw)-1].Key,
-	}}}
 }
 
 func readStorageTestRows(t *testing.T, dir string) (map[int]int, []string) {

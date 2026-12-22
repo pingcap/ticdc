@@ -21,13 +21,13 @@ var (
 		Namespace: "ticdc",
 		Subsystem: "snapshot",
 		Name:      "bytes_total",
-		Help:      "Logical KV bytes published by export or acknowledged by the sink, including replayed writes.",
+		Help:      "Logical KV bytes read from completed streams or acknowledged by the sink, including replayed writes.",
 	}, snapshotLabels)
 	snapshotRows = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Namespace: "ticdc",
 		Subsystem: "snapshot",
 		Name:      "rows_total",
-		Help:      "KV rows published by export or acknowledged by the sink, including replayed writes.",
+		Help:      "KV rows read from completed streams or acknowledged by the sink, including replayed writes.",
 	}, snapshotLabels)
 	snapshotStarted = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Namespace: "ticdc",

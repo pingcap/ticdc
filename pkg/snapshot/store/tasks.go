@@ -10,11 +10,10 @@ import (
 const PageSize = 256
 
 type Task struct {
-	Range  protocol.Span      `json:"range"`
-	State  string             `json:"state"`
-	Export protocol.ObjectRef `json:"export"`
-	Lease  uint64             `json:"lease"`
-	Rows   uint64             `json:"rows"`
+	Range protocol.Span `json:"range"`
+	State string        `json:"state"`
+	Lease uint64        `json:"lease"`
+	Rows  uint64        `json:"rows"`
 }
 type Page struct {
 	Job        string `json:"job"`
@@ -41,7 +40,7 @@ func (t *Tasks) Init() error {
 		page := Page{Job: t.Job, PlanDigest: t.Digest, Epoch: t.Epoch}
 		end := min(start+PageSize, len(t.Plan.Ranges))
 		for _, r := range t.Plan.Ranges[start:end] {
-			page.Tasks = append(page.Tasks, Task{Range: r, State: "WAIT_SOURCE"})
+			page.Tasks = append(page.Tasks, Task{Range: r, State: "READY"})
 		}
 		_, e := t.Objects.CAS(t.key(start/PageSize), "", page)
 		if e != nil {
@@ -53,7 +52,7 @@ func (t *Tasks) Init() error {
 			}
 			p.Epoch = t.Epoch
 			for i := range p.Tasks {
-				if p.Tasks[i].State == "APPLYING" {
+				if p.Tasks[i].State == "APPLYING" || p.Tasks[i].State == "WAIT_SOURCE" {
 					p.Tasks[i].State = "READY"
 				}
 			}
@@ -66,6 +65,21 @@ func (t *Tasks) Init() error {
 	return nil
 }
 
+// A valid page must cover the exact slice of the frozen plan, including
+// the tail. An incomplete receipt list must never authorize a commit.
+func (t Tasks) validPage(index int, p Page) bool {
+	start := index * PageSize
+	if p.Job != t.Job || p.PlanDigest != t.Digest || len(p.Tasks) != min(PageSize, len(t.Plan.Ranges)-start) {
+		return false
+	}
+	for i, task := range p.Tasks {
+		if !protocol.SameSpan(task.Range, t.Plan.Ranges[start+i]) {
+			return false
+		}
+	}
+	return true
+}
+
 func (t Tasks) edit(index int, fn func(*Page) error, adopt bool) error {
 	for range 20 {
 		var p Page
@@ -73,7 +87,7 @@ func (t Tasks) edit(index int, fn func(*Page) error, adopt bool) error {
 		if e != nil {
 			return e
 		}
-		if v == "" || p.Job != t.Job || p.PlanDigest != t.Digest || !adopt && p.Epoch != t.Epoch {
+		if v == "" || !t.validPage(index, p) || !adopt && p.Epoch != t.Epoch {
 			return protocol.Invalid("task page identity/epoch mismatch")
 		}
 		if e = fn(&p); e != nil {
@@ -90,38 +104,11 @@ func (t Tasks) edit(index int, fn func(*Page) error, adopt bool) error {
 	return protocol.Invalid("task CAS contention")
 }
 
-func (t Tasks) Span(id string) (protocol.Span, bool) {
-	i, ok := t.index[id]
-	if !ok {
-		return protocol.Span{}, false
-	}
-	return t.Plan.Ranges[i], true
-}
-
 func (t Tasks) locate(id string) (int, int, error) {
 	if i, ok := t.index[id]; ok {
 		return i / PageSize, i % PageSize, nil
 	}
 	return 0, 0, protocol.Invalid("unknown range %s", id)
-}
-
-func (t Tasks) Ready(id string, ref protocol.ObjectRef) error {
-	p, i, e := t.locate(id)
-	if e != nil {
-		return e
-	}
-	return t.edit(p, func(p *Page) error {
-		x := &p.Tasks[i]
-		if x.State != "WAIT_SOURCE" {
-			if x.Export != ref {
-				return protocol.Invalid("contradictory ready export")
-			}
-			return nil
-		}
-		x.Export = ref
-		x.State = "READY"
-		return nil
-	}, false)
 }
 
 func (t Tasks) Assign(id string) (Task, error) {
@@ -173,7 +160,7 @@ func (t Tasks) List() ([]Task, error) {
 		if e != nil {
 			return nil, e
 		}
-		if v == "" || p.Epoch != t.Epoch || p.PlanDigest != t.Digest {
+		if v == "" || p.Epoch != t.Epoch || !t.validPage(i/PageSize, p) {
 			return nil, protocol.Invalid("invalid task page")
 		}
 		tasks = append(tasks, p.Tasks...)

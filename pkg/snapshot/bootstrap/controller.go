@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -28,7 +29,7 @@ type Controller struct {
 	Keyspace          uint32
 	Config            *protocol.Config
 	ArtifactDir       string
-	recovery          *exporter.Runner
+	scan              protocol.Scan
 	CSEBinary         string
 	MinFreeBytes      int64
 	Repository        Repository
@@ -100,27 +101,11 @@ func (c Controller) Run(ctx context.Context) (result error) {
 	local.MinFreeBytes = c.MinFreeBytes
 	local.ReadMemoryQuota = c.Config.ReadLimit()
 	local.DiskQuota = c.Config.DiskLimit()
-	defer local.Close()
-	// A replacement capture may advertise the same address with an empty disk.
-	// Preserve frozen inputs and DDL intent, but never reuse its predecessor's cursor.
-	if state.SpecRef.URI != "" {
-		if _, statErr := os.Stat(state.SpecRef.URI); os.IsNotExist(statErr) {
-			state.SpecRef = protocol.ObjectRef{}
-			state.PlanRef = protocol.ObjectRef{}
-			state.Cursor = ""
-			state.Applied = 0
-			state.Total = 0
-		} else if statErr != nil {
-			return protocol.Wrap(statErr)
-		}
+	spec, err := localSpec(state)
+	if err != nil {
+		return err
 	}
-	var spec protocol.Spec
-	if state.SpecRef.URI != "" {
-		c.recovery = local
-		if err = protocol.Read(state.SpecRef, &spec); err != nil {
-			return err
-		}
-	} else {
+	if state.SpecRef.URI == "" {
 		spec = protocol.Spec{
 			ProtocolVersion: 1,
 			JobID:           uuid.NewString(),
@@ -140,6 +125,9 @@ func (c Controller) Run(ctx context.Context) (result error) {
 	// original manifest instead of these executor-local artifacts.
 	backupDigest := c.Config.BackupDigest
 	if backupDigest == "" {
+		if c.Config.SourceDigest != "" && spec.SourceDigest != c.Config.SourceDigest {
+			return protocol.Invalid("native backup changed since creation")
+		}
 		backupDigest = "native:" + spec.SourceDigest
 	}
 	input, err := json.Marshal(struct {
@@ -157,6 +145,10 @@ func (c Controller) Run(ctx context.Context) (result error) {
 		return protocol.Invalid("frozen snapshot input changed")
 	}
 	state.InputDigest = digest
+	// Direct packed inputs and retries bypass Prepare's disk monitor.
+	if err = local.CheckSpace(); err != nil {
+		return err
+	}
 	if state.SpecRef.URI == "" {
 		schema, err := objects.Put("cdc/"+spec.JobID+"/schema.json", bundle)
 		if err != nil {
@@ -174,38 +166,52 @@ func (c Controller) Run(ctx context.Context) (result error) {
 			return err
 		}
 	}
-	job, err := local.Ensure(state.SpecRef)
-	if err != nil {
+	// The verified plan is sufficient to scan any range, including after a
+	// restart. No per-range publication journal or export cursor is needed.
+	var dumper *exporter.Dumper
+	start := func() error {
+		var err error
+		dumper, err = local.Serve(ctx, spec)
 		return err
 	}
-	wait := func() error {
-		select {
-		case <-ctx.Done():
-			return protocol.Wrap(ctx.Err())
-		case <-time.After(200 * time.Millisecond):
-			return nil
+	defer func() {
+		if dumper != nil {
+			dumper.Close()
 		}
-	}
-	for job.PlanRef.URI == "" {
-		if job.Phase == "FAILED" || job.Phase == "CANCELED" {
-			return protocol.Invalid("export failed: %s", job.Error)
-		}
-		if err = wait(); err != nil {
-			return err
-		}
-		if job, err = local.Status(spec.JobID); err != nil {
-			return err
-		}
-	}
+	}()
 	var plan protocol.Plan
-	if err = protocol.Read(job.PlanRef, &plan); err != nil {
+	planRef := state.PlanRef
+	if planRef.URI == "" {
+		if len(spec.SelectedSpans) > 0 {
+			if err = start(); err != nil {
+				return err
+			}
+		}
+		started := time.Now()
+		plan, err = dumper.Plan(ctx, spec)
+		c.Statistics.Observe("plan", time.Since(started))
+		if err != nil {
+			return err
+		}
+		planRef, err = objects.Put("cdc/"+spec.JobID+"/plan.json", plan)
+		if err != nil {
+			return err
+		}
+	} else {
+		if err = protocol.Read(planRef, &plan); err != nil {
+			return err
+		}
+		if err = protocol.ValidatePlan(spec, plan); err != nil {
+			return err
+		}
+	}
+	tasks := store.Tasks{Objects: objects, Job: spec.JobID, Digest: planRef.Digest, Epoch: c.Epoch, Plan: plan}
+	if err = tasks.Init(); err != nil {
 		return err
 	}
-	if err = protocol.ValidatePlan(spec, plan); err != nil {
+	// Account for the plan and task pages before mutating the destination.
+	if err = local.CheckSpace(); err != nil {
 		return err
-	}
-	if state.PlanRef.URI != "" && state.PlanRef != job.PlanRef {
-		return protocol.Invalid("accepted plan changed")
 	}
 	if c.PrepareTarget != nil {
 		c.Statistics.Start("schema")
@@ -239,7 +245,7 @@ func (c Controller) Run(ctx context.Context) (result error) {
 		}
 		c.Statistics.Finish("schema")
 	}
-	state.PlanRef = job.PlanRef
+	state.PlanRef = planRef
 	state.Total = len(plan.Ranges)
 	c.Statistics.Set("total_ranges", float64(state.Total))
 	c.Statistics.Set("committed_ranges", float64(state.Applied))
@@ -247,53 +253,43 @@ func (c Controller) Run(ctx context.Context) (result error) {
 	if err = save(); err != nil {
 		return err
 	}
-	tasks := store.Tasks{Objects: objects, Job: spec.JobID, Digest: job.PlanRef.Digest, Epoch: c.Epoch, Plan: plan}
-	if err = tasks.Init(); err != nil {
+	// After the last durable ACK a retry only needs to drain and commit.
+	// Avoid reopening the backup in that case.
+	all, err := tasks.List()
+	if err != nil {
 		return err
 	}
-	{
-		if err = cleanupAppliedChunks(artifactDir, spec.JobID, tasks); err != nil {
+	var pending atomic.Int64
+	for _, task := range all {
+		if task.State != "APPLIED" {
+			pending.Add(1)
+		}
+	}
+	if pending.Load() > 0 {
+		if dumper == nil {
+			if err = start(); err != nil {
+				return err
+			}
+		}
+		c.Statistics.Start("export")
+		c.Statistics.Start("apply")
+		// The last scan can finish before the last downstream ACK.
+		c.scan = func(ctx context.Context, span protocol.Span, emit func([]byte, []byte) error) error {
+			err := dumper.Scan(ctx, span, emit)
+			if err == nil && pending.Add(-1) == 0 {
+				c.Statistics.Finish("export")
+			}
 			return err
 		}
 	}
-	err = c.applyRanges(ctx, tasks, spec, state.PlanRef, func() (bool, error) {
-		page, err := local.List(spec.JobID, state.Cursor, 64)
-		if err != nil {
-			return false, err
-		}
-		for _, ref := range page.Exports {
-			var ex protocol.Export
-			if err = protocol.Read(ref, &ex); err != nil {
-				return false, err
-			}
-			r, found := tasks.Span(ex.Range.RangeID)
-			if !found {
-				return false, protocol.Invalid("exporter returned unknown range")
-			}
-			if err = protocol.ValidateExport(spec, state.PlanRef, r, ex); err != nil {
-				return false, err
-			}
-			if err = tasks.Ready(ex.Range.RangeID, ref); err != nil {
-				return false, err
-			}
-		}
-		// Task pages are durable before advancing the runtime cursor.
-		if state.Cursor != page.Cursor {
-			state.Cursor = page.Cursor
-			if err = save(); err != nil {
-				return false, err
-			}
-		}
-		if job, err = local.Status(spec.JobID); err != nil {
-			return false, err
-		}
-		if job.Phase == "FAILED" || job.Phase == "CANCELED" {
-			return false, protocol.Invalid("source job failed: %s", job.Error)
-		}
-		return page.Complete, nil
-	}, func(applied int) error {
+	err = c.applyRanges(ctx, tasks, all, spec, func(applied int) error {
 		if state.Applied == applied {
 			return nil
+		}
+		if applied%store.PageSize == 0 {
+			if err := local.CheckSpace(); err != nil {
+				return err
+			}
 		}
 		state.Applied = applied
 		return save()
@@ -306,13 +302,18 @@ func (c Controller) Run(ctx context.Context) (result error) {
 	if err = save(); err != nil {
 		return err
 	}
-	local.Close() // Join export workers before closing the sink and committing.
 	if err = c.Capture.DrainSnapshot(ctx, c.ID, c.Epoch); err != nil {
 		return err
 	}
-	all, err := tasks.List()
+	if c.scan != nil {
+		c.Statistics.Finish("apply")
+	}
+	all, err = tasks.List()
 	if err != nil {
 		return err
+	}
+	if len(all) != len(plan.Ranges) {
+		return protocol.Invalid("incomplete snapshot plan")
 	}
 	for i, t := range all {
 		if !protocol.SameSpan(t.Range, plan.Ranges[i]) || t.State != "APPLIED" {
@@ -330,20 +331,19 @@ func (c Controller) Run(ctx context.Context) (result error) {
 	return nil
 }
 
-// applyRanges continuously feeds a fixed pool as exports arrive. Only this
+// applyRanges feeds a fixed pool from the validated plan. Only this
 // goroutine mutates task pages; receiving completions never waits for a full wave.
 // All workers are joined before Run can abort outputs or release writer.lock.
-func (c Controller) applyRanges(ctx context.Context, tasks store.Tasks, spec protocol.Spec,
-	ref protocol.ObjectRef, poll func() (bool, error), progress func(int) error,
+func (c Controller) applyRanges(ctx context.Context, tasks store.Tasks, all []store.Task, spec protocol.Spec,
+	progress func(int) error,
 ) error {
 	ctx, cancel := context.WithCancel(ctx)
 	var workers sync.WaitGroup
 	defer func() { cancel(); workers.Wait() }()
 	type receipt struct {
-		task   store.Task
-		export protocol.Export
-		rows   uint64
-		err    error
+		task store.Task
+		rows uint64
+		err  error
 	}
 	jobs := make(chan store.Task, c.Config.ApplyConcurrency())
 	results := make(chan receipt, c.Config.ApplyConcurrency())
@@ -355,23 +355,7 @@ func (c Controller) applyRanges(ctx context.Context, tasks store.Tasks, spec pro
 					return
 				case task := <-jobs:
 					result := receipt{task: task}
-					if result.err = protocol.Read(task.Export, &result.export); result.err == nil {
-						result.err = protocol.ValidateExport(spec, ref, task.Range, result.export)
-					}
-					// Only assigned, unacknowledged work enters this path. An APPLIED
-					// task may legitimately have no chunks. Keep its journal entry immutable.
-					if result.err == nil && c.recovery != nil && exporter.VerifyChunks(result.export) != nil {
-						if result.err = removeExportChunks(c.ArtifactDir, spec.JobID, result.export); result.err == nil {
-							expected := result.export.KVCount
-							result.export, result.err = c.recovery.ExportRange(ctx, spec, ref, task.Range)
-							if result.err == nil && result.export.KVCount != expected {
-								result.err = protocol.Invalid("repaired snapshot range count changed")
-							}
-						}
-					}
-					if result.err == nil {
-						result.rows, result.err = c.Capture.ApplySnapshot(ctx, c.ID, c.Epoch, spec, ref, result.export)
-					}
+					result.rows, result.err = c.Capture.ApplySnapshot(ctx, c.ID, c.Epoch, spec, task.Range, c.scan)
 					select {
 					case results <- result:
 					case <-ctx.Done():
@@ -384,42 +368,34 @@ func (c Controller) applyRanges(ctx context.Context, tasks store.Tasks, spec pro
 			}
 		})
 	}
-	ticker := time.NewTicker(200 * time.Millisecond)
-	defer ticker.Stop()
-	complete, err := poll()
-	if err != nil {
-		return err
+	ready := all[:0]
+	for _, task := range all {
+		switch task.State {
+		case "READY":
+			ready = append(ready, task)
+		case "APPLIED":
+		default:
+			return protocol.Invalid("invalid recovered task state")
+		}
 	}
 	active := 0
 	for {
-		all, err := tasks.List()
-		if err != nil {
-			return err
-		}
-		applied, ready := 0, 0
-		for _, task := range all {
-			switch task.State {
-			case "APPLIED":
-				applied++
-			case "READY":
-				ready++
-				if active < c.Config.ApplyConcurrency() {
-					assigned, err := tasks.Assign(task.Range.RangeID)
-					if err != nil {
-						return err
-					}
-					jobs <- assigned // Capacity is at least the number of outstanding assignments.
-					active++
-					ready--
-				}
+		for len(ready) > 0 && active < cap(jobs) {
+			assigned, err := tasks.Assign(ready[0].Range.RangeID)
+			if err != nil {
+				return err
 			}
+			jobs <- assigned
+			active++
+			ready = ready[1:]
 		}
-		c.Statistics.Set("ready_ranges", float64(ready))
+		applied := len(all) - len(ready) - active
+		c.Statistics.Set("ready_ranges", float64(len(ready)))
 		c.Statistics.Set("committed_ranges", float64(applied))
-		if err = progress(applied); err != nil {
+		if err := progress(applied); err != nil {
 			return err
 		}
-		if complete && applied == len(all) && active == 0 {
+		if active == 0 {
 			return nil
 		}
 		select {
@@ -430,24 +406,59 @@ func (c Controller) applyRanges(ctx context.Context, tasks store.Tasks, spec pro
 			if result.err != nil {
 				return result.err
 			}
-			if err = ctx.Err(); err != nil {
+			if err := ctx.Err(); err != nil {
 				return protocol.Wrap(err)
 			}
-			if err = tasks.Commit(result.task.Range.RangeID, result.task.Lease, result.rows); err != nil {
+			if err := tasks.Commit(result.task.Range.RangeID, result.task.Lease, result.rows); err != nil {
 				return err
-			}
-			if err = removeExportChunks(c.artifactDir(), spec.JobID, result.export); err != nil {
-				return err
-			}
-		case <-ticker.C:
-			if !complete {
-				complete, err = poll()
-				if err != nil {
-					return err
-				}
 			}
 		}
 	}
 }
 
-func (c Controller) artifactDir() string { return c.ArtifactDir }
+// A replacement executor can inherit the same address with a partial disk.
+// Rebuild lost files, but never silently accept a modified spec. The frozen
+// input digest and target preparation intent survive local replay.
+func localSpec(state *protocol.State) (protocol.Spec, error) {
+	var spec protocol.Spec
+	if state.SpecRef.URI == "" {
+		return spec, nil
+	}
+	reset := func() (protocol.Spec, error) {
+		state.SpecRef, state.PlanRef = protocol.ObjectRef{}, protocol.ObjectRef{}
+		state.Cursor = ""
+		state.Applied, state.Total = 0, 0
+		return protocol.Spec{}, nil
+	}
+	if _, err := os.Stat(state.SpecRef.URI); os.IsNotExist(err) {
+		return reset()
+	}
+	if err := protocol.Read(state.SpecRef, &spec); err != nil {
+		return spec, err
+	}
+	paths := []string{state.PlanRef.URI}
+	if state.PlanRef.URI == "" || state.Applied < state.Total {
+		paths = append(paths, spec.SchemaRef.URI)
+		if spec.PreparedDir != "" {
+			digest, err := exporter.PreparedFileSet(spec.PreparedDir)
+			if os.IsNotExist(err) || (err == nil && spec.PreparedFileSet != "" && digest != spec.PreparedFileSet) {
+				return reset()
+			}
+			if err != nil {
+				return spec, protocol.Wrap(err)
+			}
+			paths = append(paths, filepath.Join(spec.PreparedDir, "manifest.pb"))
+		}
+	}
+	for _, path := range paths {
+		if path == "" {
+			continue
+		}
+		if _, err := os.Stat(path); os.IsNotExist(err) {
+			return reset()
+		} else if err != nil {
+			return spec, protocol.Wrap(err)
+		}
+	}
+	return spec, nil
+}

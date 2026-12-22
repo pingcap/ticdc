@@ -2,11 +2,13 @@
 package exporter
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"os"
 	"path/filepath"
 
+	"github.com/google/uuid"
 	"github.com/pingcap/ticdc/pkg/snapshot/protocol"
 )
 
@@ -25,11 +27,27 @@ func (s *Runner) Prepare(ctx context.Context, spec *protocol.Spec, keyspace stri
 	if err := ctx.Err(); err != nil {
 		return protocol.Wrap(err)
 	}
-	if err := s.CleanupPrepared(spec.JobID); err != nil {
+	if !validID(spec.JobID) {
+		return protocol.Invalid("invalid snapshot preparation job")
+	}
+	// Prepare is called under the feed's writer lock only when there is no
+	// accepted spec. A previous owner may have died midway through packing.
+	entries, err := os.ReadDir(filepath.Join(s.Objects.Root, "br"))
+	if err != nil && !os.IsNotExist(err) {
+		return protocol.Wrap(err)
+	}
+	for _, entry := range entries {
+		if entry.IsDir() && (entry.Name() == spec.JobID || uuid.Validate(entry.Name()) == nil) {
+			if err := s.CleanupPrepared(entry.Name()); err != nil {
+				return err
+			}
+		}
+	}
+	if err := s.CheckSpace(); err != nil {
 		return err
 	}
 	ref, err := retryBatch(ctx, func() (protocol.ObjectRef, error) {
-		return s.batch(ctx, spec.JobID, "prepare", map[string]any{"spec": *spec, "keyspace_name": keyspace})
+		return s.prepareAttempt(ctx, *spec, keyspace)
 	}, func() { s.Statistics.Retry("prepare") })
 	if err != nil {
 		return err
@@ -65,19 +83,27 @@ func (s *Runner) Prepare(ctx context.Context, spec *protocol.Spec, keyspace stri
 	if manifest.Size == 0 || result.BackupDigest != manifest.Digest {
 		return protocol.Invalid("prepared manifest checksum mismatch")
 	}
-	// A pack stays resident until commit. Waiting for these bytes to be
-	// released would deadlock the very first range.
-	if s.DiskQuota > 0 {
-		used, err := directoryUsage(s.Objects.Root)
-		if err != nil {
-			return err
-		}
-		if used+(64<<20) >= s.DiskQuota {
-			return protocol.Invalid("snapshot disk-quota cannot fit packed backup and one chunk")
-		}
+	spec.PreparedFileSet, err = PreparedFileSet(dir)
+	if err != nil {
+		return protocol.Wrap(err)
 	}
 	spec.PreparedDir = dir
 	spec.SourceDigest = result.SourceDigest
 	spec.BackupDigest = manifest.Digest
 	return nil
+}
+
+// PreparedFileSet fingerprints sorted names, without rereading packed SSTs.
+// The directory is immutable once Prepare has returned.
+func PreparedFileSet(dir string) (string, error) {
+	files, err := os.ReadDir(dir)
+	if err != nil {
+		return "", err
+	}
+	var names bytes.Buffer
+	for _, f := range files {
+		names.WriteString(f.Name())
+		names.WriteByte(0)
+	}
+	return protocol.Digest(names.Bytes()), nil
 }

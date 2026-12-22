@@ -17,7 +17,7 @@ type Repository interface {
 }
 type Capture interface {
 	AbortSnapshot(common.ChangeFeedID)
-	ApplySnapshot(context.Context, common.ChangeFeedID, uint64, protocol.Spec, protocol.ObjectRef, protocol.Export) (uint64, error)
+	ApplySnapshot(context.Context, common.ChangeFeedID, uint64, protocol.Spec, protocol.Span, protocol.Scan) (uint64, error)
 	DrainSnapshot(context.Context, common.ChangeFeedID, uint64) error
 }
 type Schema struct {

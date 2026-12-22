@@ -17,7 +17,7 @@ def main():
     parser.add_argument("--topic", required=True)
     parser.add_argument("--keyspace", default="snap_demo_0921")
     parser.add_argument("--server", default="http://127.0.0.1:18300")
-    parser.add_argument("--broker", default="10.2.15.7:9092")
+    parser.add_argument("--broker", default="127.0.0.1:9092")
     parser.add_argument("--sql-port", default="4400")
     parser.add_argument("--duration", type=float, default=60)
     parser.add_argument("--interval", type=float, default=0.1)

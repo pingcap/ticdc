@@ -3,73 +3,34 @@ package snapshot
 
 import (
 	"context"
-	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
 	"github.com/golang/mock/gomock"
 	"github.com/pingcap/ticdc/pkg/common"
 	"github.com/pingcap/ticdc/pkg/config"
-	"github.com/pingcap/ticdc/pkg/messaging"
-	messagingmock "github.com/pingcap/ticdc/pkg/messaging/mock"
-	"github.com/pingcap/ticdc/pkg/node"
 	"github.com/pingcap/ticdc/pkg/snapshot/protocol"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/stretchr/testify/require"
 )
 
-func TestRemoteStatusKeepsOriginalExecutorAfterMaintainerMove(t *testing.T) {
-	for _, failed := range []bool{false, true} {
-		t.Run(fmt.Sprint(failed), func(t *testing.T) {
-			ctrl := gomock.NewController(t)
-			repo := NewMockRepository(ctrl)
-			nodes := NewMockNodes(ctrl)
-			a := &node.Info{ID: "executor", AdvertiseAddr: "original:8300"}
-			b := &node.Info{ID: "maintainer", AdvertiseAddr: "new:8300"}
-			id := common.NewChangeFeedIDWithName("remote", common.DefaultKeyspaceName)
-			repo.EXPECT().LoadSnapshot(gomock.Any(), id, uint64(7)).Return(&protocol.State{Executor: a.AdvertiseAddr, Phase: "APPLYING"}, nil)
-			nodes.EXPECT().GetAliveNodes().Return(map[node.ID]*node.Info{a.ID: a, b.ID: b})
-			ma := messagingmock.NewMockMessageCenter(ctrl)
-			mb := messagingmock.NewMockMessageCenter(ctrl)
-			for _, mc := range []*messagingmock.MockMessageCenter{ma, mb} {
-				mc.EXPECT().RegisterHandler(controlTopic, gomock.Any())
-				mc.EXPECT().DeRegisterHandler(controlTopic)
-			}
-			sa := NewService(context.Background(), a, nodes, repo, ma, nil)
-			sb := NewService(context.Background(), b, nodes, repo, mb, nil)
-			defer sa.Close(context.Background())
-			defer sb.Close(context.Background())
-			done := make(chan struct{})
-			close(done)
-			j := &execution{epoch: 7, cancel: func() {}, done: done}
-			if failed {
-				j.err = protocol.Invalid("CSE retries exhausted")
-			}
-			sa.jobs[id] = j
-			mb.EXPECT().SendCommand(gomock.Any()).DoAndReturn(func(m *messaging.TargetMessage) error {
-				require.Equal(t, a.ID, m.To)
-				m.From = b.ID
-				return sa.handle(context.Background(), m)
-			})
-			ma.EXPECT().SendCommand(gomock.Any()).DoAndReturn(func(m *messaging.TargetMessage) error {
-				require.Equal(t, b.ID, m.To)
-				m.From = a.ID
-				return sb.handle(context.Background(), m)
-			})
-			cfg := &config.ChangefeedConfig{ChangefeedID: id, Epoch: 7, StartTS: 42, SinkURI: "file:///unused", Snapshot: &protocol.Config{BackupURI: "existing", BackupDigest: strings.Repeat("0", 64)}}
-			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			defer cancel()
-			err := sb.Bootstrap(ctx, cfg, 1)
-			if failed {
-				require.ErrorContains(t, err, "CSE retries exhausted")
-			} else {
-				require.NoError(t, err)
-			}
-		})
-	}
+func TestMaintainerBindsLocallyBeforeStarting(t *testing.T) {
+	repo := NewMockRepository(gomock.NewController(t))
+	id := common.NewChangeFeedIDWithName("move", common.DefaultKeyspaceName)
+	cfg := &config.ChangefeedConfig{ChangefeedID: id, Epoch: 7, StartTS: 42, SinkURI: "file:///unused", Snapshot: &protocol.Config{BackupURI: "backup"}}
+	state := &protocol.State{Executor: "old", SnapshotTS: 42, InputDigest: "frozen", TargetPreparationStarted: true, Applied: 2, PlanRef: protocol.ObjectRef{URI: "old"}}
+	repo.EXPECT().LoadSnapshot(gomock.Any(), id, uint64(7)).Return(state, nil)
+	repo.EXPECT().Bind(gomock.Any(), id, uint64(7), gomock.Any(), "old").Return(protocol.Invalid("fenced"))
+	s := NewService("new", repo, nil)
+	require.ErrorContains(t, s.Bootstrap(t.Context(), cfg, 1), "fenced")
+	require.Equal(t, "new", state.Executor)
+	require.Empty(t, state.PlanRef)
+	require.Zero(t, state.Applied)
+	require.True(t, state.TargetPreparationStarted)
+	require.Equal(t, "frozen", state.InputDigest)
+	require.Empty(t, s.jobs)
 }
 
 type borrowedStorage struct {
@@ -107,12 +68,78 @@ func TestSnapshotDestinationIdentity(t *testing.T) {
 	require.NotEqual(t, a, destinationIdentity("tidb://user:old@db:4000/?time-zone=SYSTEM"))
 }
 
+func TestMaintainerHandoffWaitsForDrain(t *testing.T) {
+	repo := NewMockRepository(gomock.NewController(t))
+	id := common.NewChangeFeedIDWithName("handoff", common.DefaultKeyspaceName)
+	service := NewService("local", repo, nil)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	started, stopping := make(chan uint64, 2), make(chan uint64, 2)
+	release := make(chan struct{})
+	// Pause an in-flight metadata read to expose the interval between
+	// cancellation and the prior execution releasing its resources.
+	repo.EXPECT().LoadSnapshot(gomock.Any(), id, gomock.Any()).DoAndReturn(func(request context.Context, _ common.ChangeFeedID, epoch uint64) (*protocol.State, error) {
+		started <- epoch
+		<-request.Done()
+		stopping <- epoch
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+		return nil, protocol.Wrap(request.Err())
+	}).Times(2)
+	start := func(epoch uint64) <-chan error {
+		cfg := &config.ChangefeedConfig{ChangefeedID: id, Epoch: epoch, StartTS: 42, SinkURI: "file:///unused", Snapshot: &protocol.Config{BackupURI: "backup"}}
+		done := make(chan error, 1)
+		go func() { done <- service.Bootstrap(ctx, cfg, 1) }()
+		return done
+	}
+	expect := func(ch <-chan uint64, epoch uint64) {
+		t.Helper()
+		select {
+		case got := <-ch:
+			require.Equal(t, epoch, got)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	first := start(1)
+	expect(started, 1)
+	second := start(2)
+	expect(stopping, 1)
+	require.Empty(t, started)
+	release <- struct{}{}
+	require.ErrorIs(t, <-first, context.Canceled)
+	expect(started, 2)
+	require.ErrorContains(t, <-start(1), "stale snapshot owner")
+	closed := make(chan error, 1)
+	go func() { closed <- service.Close(ctx) }()
+	expect(stopping, 2)
+	require.Empty(t, closed)
+	close(release)
+	require.ErrorIs(t, <-second, context.Canceled)
+	require.NoError(t, <-closed)
+	require.ErrorContains(t, <-start(3), "service stopped")
+	require.Empty(t, service.jobs)
+}
+
 func TestSnapshotStopWaitsForCurrentExecutor(t *testing.T) {
 	id := common.NewChangeFeedIDWithName("stop", common.DefaultKeyspaceName)
-	ctx, cancel := context.WithCancel(t.Context())
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	j := &execution{epoch: 2, cancel: cancel, done: make(chan struct{})}
-	s := &Service{jobs: map[common.ChangeFeedID]*execution{id: j}}
+	repo := NewMockRepository(gomock.NewController(t))
+	s := NewService("local", repo, nil)
+	entered := make(chan context.Context, 1)
+	release := make(chan struct{})
+	repo.EXPECT().LoadSnapshot(gomock.Any(), id, uint64(2)).DoAndReturn(func(request context.Context, _ common.ChangeFeedID, _ uint64) (*protocol.State, error) {
+		entered <- request
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+		return nil, protocol.Wrap(request.Err())
+	})
+	cfg := &config.ChangefeedConfig{ChangefeedID: id, Epoch: 2, StartTS: 42, SinkURI: "file:///unused", Snapshot: &protocol.Config{BackupURI: "backup"}}
 	previous := config.GetGlobalServerConfig()
 	server := *previous
 	server.DataDir = t.TempDir()
@@ -121,20 +148,28 @@ func TestSnapshotStopWaitsForCurrentExecutor(t *testing.T) {
 	dir := snapshotDir(server.DataDir, id)
 	pack := filepath.Join(dir, "br", "job", "prepare")
 	require.NoError(t, os.MkdirAll(pack, 0o700))
+	done := make(chan error, 1)
+	go func() { done <- s.Bootstrap(ctx, cfg, 1) }()
+	var job context.Context
+	select {
+	case job = <-entered:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
 	require.True(t, s.TryStop(id, 1, true))
 	require.DirExists(t, pack)
-	require.NoError(t, ctx.Err())
+	require.NoError(t, job.Err())
 	require.False(t, s.TryStop(id, 2, true))
 	require.DirExists(t, pack)
-	require.ErrorIs(t, ctx.Err(), context.Canceled)
-	close(j.done)
+	require.ErrorIs(t, job.Err(), context.Canceled)
+	close(release)
+	require.ErrorIs(t, <-done, context.Canceled)
 	require.True(t, s.TryStop(id, 2, false))
 	require.DirExists(t, pack)
 	require.True(t, s.TryStop(id, 2, true))
 	require.NoDirExists(t, dir)
 	require.True(t, s.TryStop(id, 2, true))
 	require.Empty(t, s.jobs)
-	require.Error(t, s.handle(t.Context(), &messaging.TargetMessage{}))
 }
 
 func TestSnapshotRejectsUnsupportedSettings(t *testing.T) {

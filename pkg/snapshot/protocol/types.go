@@ -3,12 +3,12 @@ package protocol
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
-	"math"
 	"os"
 	"sort"
 	"strings"
@@ -48,54 +48,22 @@ type Spec struct {
 	BackupDigest    string `json:"backup_digest"`
 	// Native backups are packed once on the executor. The source identity
 	// survives relocation even when the newly packed manifest differs.
-	SourceDigest  string    `json:"source_digest,omitempty"`
-	PreparedDir   string    `json:"prepared_dir,omitempty"`
-	SelectedSpans []Span    `json:"selected_spans"`
-	SchemaRef     ObjectRef `json:"schema_ref"`
+	SourceDigest    string    `json:"source_digest,omitempty"`
+	PreparedDir     string    `json:"prepared_dir,omitempty"`
+	PreparedFileSet string    `json:"prepared_file_set,omitempty"`
+	SelectedSpans   []Span    `json:"selected_spans"`
+	SchemaRef       ObjectRef `json:"schema_ref"`
 }
+
+// Scan passes borrowed buffers to emit and succeeds only after a complete range.
+type Scan func(ctx context.Context, span Span, emit func(key, value []byte) error) error
+
 type Plan struct {
 	ProtocolVersion int    `json:"protocol_version"`
 	JobID           string `json:"job_id"`
 	SnapshotID      string `json:"snapshot_id"`
 	SnapshotTS      uint64 `json:"snapshot_ts"`
 	Ranges          []Span `json:"ranges"`
-}
-type Chunk struct {
-	ObjectRef
-	KVCount      uint64 `json:"kv_count"`
-	LogicalBytes uint64 `json:"logical_bytes"`
-	First        []byte `json:"first_key"`
-	Last         []byte `json:"last_key"`
-}
-type Export struct {
-	ProtocolVersion int     `json:"protocol_version"`
-	JobID           string  `json:"job_id"`
-	SnapshotID      string  `json:"snapshot_id"`
-	SnapshotTS      uint64  `json:"snapshot_ts"`
-	PlanDigest      string  `json:"plan_digest"`
-	Range           Span    `json:"range"`
-	AttemptID       string  `json:"attempt_id"`
-	Chunks          []Chunk `json:"chunks"`
-	KVCount         uint64  `json:"kv_count"`
-}
-type Header struct {
-	Version     int    `json:"chunk_format_version"`
-	Compression string `json:"compression"`
-	JobID       string `json:"job_id"`
-	SnapshotID  string `json:"snapshot_id"`
-	SnapshotTS  uint64 `json:"snapshot_ts"`
-	PlanDigest  string `json:"plan_digest"`
-	RangeID     string `json:"range_id"`
-	AttemptID   string `json:"attempt_id"`
-	TableID     int64  `json:"physical_table_id"`
-	Seq         uint64 `json:"chunk_seq"`
-}
-type Footer struct {
-	Blocks       uint64 `json:"block_count"`
-	KVCount      uint64 `json:"kv_count"`
-	LogicalBytes uint64 `json:"logical_bytes"`
-	First        []byte `json:"first_key"`
-	Last         []byte `json:"last_key"`
 }
 
 // State is the optional snapshot child of ChangeFeedStatus, never a second job key.
@@ -124,21 +92,26 @@ type State struct {
 type Config struct {
 	ApplyWorkers int `toml:"apply-workers" json:"apply-workers,omitempty"`
 	// WriteMemoryQuotaPerWorker bounds mounted rows awaiting sink ACKs in each
-	// apply worker. Default: 128 MiB. Chunk buffers and sink overhead are additional.
+	// apply worker. Default: 128 MiB. Stream buffers and sink overhead are additional.
 	WriteMemoryQuotaPerWorker int64 `toml:"write-memory-quota-per-worker" json:"write-memory-quota-per-worker,omitempty"`
 	// ReadMemoryQuotaPerProcess bounds SST file contents cached in memory, not process RSS.
 	ReadMemoryQuotaPerProcess int64 `toml:"read-memory-quota-per-process" json:"read-memory-quota-per-process,omitempty"`
 	ExportWorkers             int   `toml:"export-workers" json:"export-workers,omitempty"`
 	// DiskQuota covers this changefeed's complete snapshot directory. Default: 200 GB.
-	DiskQuota int64  `toml:"disk-quota" json:"disk-quota,omitempty"`
-	BackupURI string `toml:"backup-uri" json:"backup-uri"`
+	DiskQuota int64 `toml:"disk-quota" json:"disk-quota,omitempty"`
+	// SourceDigest pins the original metadata across local repacks.
+	SourceDigest string `toml:"-" json:"source-digest,omitempty"`
+	BackupURI    string `toml:"backup-uri" json:"backup-uri,omitempty"`
 	// A pre-packed backup supplies its manifest digest and skips native preparation.
 	BackupDigest string `toml:"backup-digest" json:"backup-digest"`
 }
 
-// ApplyConcurrency and InflightLimit bound capture-side work independently of
-// CSE export workers. Each worker owns a byte budget for mounted data awaiting ACK;
-// each worker additionally owns at most one bounded input chunk and batch.
+// SameSource preserves the identity inspected before installing GC protection.
+func (c *Config) SameSource(old *Config) bool {
+	return old != nil && c.BackupURI == old.BackupURI && c.BackupDigest == old.BackupDigest && c.SourceDigest == old.SourceDigest
+}
+
+// Each apply worker owns a stream and a byte budget for batches awaiting ACK.
 func (c *Config) ApplyConcurrency() int {
 	if c == nil || c.ApplyWorkers == 0 {
 		return 4
@@ -169,7 +142,7 @@ func (c *Config) DiskLimit() int64 {
 
 func (c *Config) ExportConcurrency() int {
 	if c == nil || c.ExportWorkers == 0 {
-		return 1
+		return c.ApplyConcurrency()
 	}
 	return c.ExportWorkers
 }
@@ -296,38 +269,6 @@ func ValidatePlan(spec Spec, p Plan) error {
 	}
 	if idx != len(ranges) {
 		return Invalid("unselected range")
-	}
-	return nil
-}
-
-func ValidateExport(spec Spec, plan ObjectRef, r Span, e Export) error {
-	if e.ProtocolVersion != 1 ||
-		e.JobID != spec.JobID ||
-		e.SnapshotID != spec.SnapshotID ||
-		e.SnapshotTS != spec.SnapshotTS ||
-		e.PlanDigest != plan.Digest ||
-		!SameSpan(r, e.Range) ||
-		e.AttemptID == "" {
-		return Invalid("export identity mismatch")
-	}
-	var count uint64
-	var last []byte
-	for _, c := range e.Chunks {
-		if c.Size <= 0 ||
-			c.Size > 64<<20 ||
-			c.KVCount == 0 ||
-			!ValidDigest(c.Digest) || c.KVCount > math.MaxUint64-count ||
-			bytes.Compare(c.First, r.Start) < 0 ||
-			bytes.Compare(c.First, c.Last) > 0 ||
-			bytes.Compare(c.Last, r.End) >= 0 ||
-			last != nil && bytes.Compare(last, c.First) >= 0 {
-			return Invalid("invalid chunk bounds or size")
-		}
-		last = c.Last
-		count += c.KVCount
-	}
-	if count != e.KVCount {
-		return Invalid("export count mismatch")
 	}
 	return nil
 }

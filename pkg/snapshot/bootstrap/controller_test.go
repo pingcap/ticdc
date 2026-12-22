@@ -34,18 +34,12 @@ func TestApplyReadyBoundedReceiptsAndCancellation(t *testing.T) {
 			require.NoError(t, err)
 			tasks := store.Tasks{Objects: objects, Job: "j", Digest: ref.Digest, Epoch: 1, Plan: plan}
 			require.NoError(t, tasks.Init())
-			for _, r := range plan.Ranges {
-				ex := protocol.Export{ProtocolVersion: 1, JobID: "j", SnapshotID: "s", SnapshotTS: 42, PlanDigest: ref.Digest, Range: r, AttemptID: "a"}
-				export, err := objects.Put("export-"+r.RangeID, ex)
-				require.NoError(t, err)
-				require.NoError(t, tasks.Ready(r.RangeID, export))
-			}
 			capture := NewMockCapture(gomock.NewController(t))
 			started := make(chan struct{}, 6)
 			release := make(chan struct{})
 			var active, peak atomic.Int32
 			failure := protocol.Invalid("injected sink failure")
-			capture.EXPECT().ApplySnapshot(gomock.Any(), gomock.Any(), uint64(1), spec, ref, gomock.Any()).DoAndReturn(func(ctx context.Context, _ common.ChangeFeedID, _ uint64, _ protocol.Spec, _ protocol.ObjectRef, ex protocol.Export) (uint64, error) {
+			capture.EXPECT().ApplySnapshot(gomock.Any(), gomock.Any(), uint64(1), spec, gomock.Any(), gomock.Any()).DoAndReturn(func(ctx context.Context, _ common.ChangeFeedID, _ uint64, _ protocol.Spec, span protocol.Span, _ protocol.Scan) (uint64, error) {
 				n := active.Add(1)
 				defer active.Add(-1)
 				for old := peak.Load(); n > old; old = peak.Load() {
@@ -54,7 +48,7 @@ func TestApplyReadyBoundedReceiptsAndCancellation(t *testing.T) {
 					}
 				}
 				started <- struct{}{}
-				if fail && ex.Range.RangeID != "0" {
+				if fail && span.RangeID != "0" {
 					<-ctx.Done()
 					return 0, protocol.Wrap(ctx.Err())
 				}
@@ -69,9 +63,11 @@ func TestApplyReadyBoundedReceiptsAndCancellation(t *testing.T) {
 				return 0, nil
 			}).AnyTimes()
 			c := Controller{Epoch: 1, Config: &protocol.Config{ApplyWorkers: 2}, Capture: capture}
+			all, err := tasks.List()
+			require.NoError(t, err)
 			done := make(chan error, 1)
 			go func() {
-				done <- c.applyRanges(ctx, tasks, spec, ref, func() (bool, error) { return true, nil }, func(int) error { return nil })
+				done <- c.applyRanges(ctx, tasks, all, spec, func(int) error { return nil })
 			}()
 			for range 2 {
 				select {
@@ -207,43 +203,29 @@ func TestApplyRangesDiscoversWorkWhileAnotherRangeWaitsForAck(t *testing.T) {
 	require.NoError(t, err)
 	tasks := store.Tasks{Objects: objects, Job: spec.JobID, Digest: ref.Digest, Epoch: 1, Plan: plan}
 	require.NoError(t, tasks.Init())
-	exports := make([]protocol.ObjectRef, 3)
-	for i, span := range plan.Ranges {
-		exports[i], err = objects.Put("export-"+span.RangeID, protocol.Export{ProtocolVersion: 1, JobID: spec.JobID, SnapshotID: "s", SnapshotTS: 42, PlanDigest: ref.Digest, Range: span, AttemptID: "a"})
-		require.NoError(t, err)
-		if i < 2 {
-			require.NoError(t, tasks.Ready(span.RangeID, exports[i]))
-		}
-	}
 	releaseSlow := make(chan struct{})
-	fastDone, lateStarted := make(chan struct{}), make(chan struct{})
+	lateStarted := make(chan struct{})
 	capture := NewMockCapture(gomock.NewController(t))
-	capture.EXPECT().ApplySnapshot(gomock.Any(), gomock.Any(), uint64(1), spec, ref, gomock.Any()).DoAndReturn(func(ctx context.Context, _ common.ChangeFeedID, _ uint64, _ protocol.Spec, _ protocol.ObjectRef, ex protocol.Export) (uint64, error) {
-		switch ex.Range.RangeID {
+	capture.EXPECT().ApplySnapshot(gomock.Any(), gomock.Any(), uint64(1), spec, gomock.Any(), gomock.Any()).DoAndReturn(func(ctx context.Context, _ common.ChangeFeedID, _ uint64, _ protocol.Spec, span protocol.Span, _ protocol.Scan) (uint64, error) {
+		switch span.RangeID {
 		case "0":
 			select {
 			case <-releaseSlow:
 			case <-ctx.Done():
 				return 0, ctx.Err()
 			}
-		case "1":
-			close(fastDone)
 		case "2":
 			close(lateStarted)
 		}
 		return 0, nil
 	}).Times(3)
 	c := Controller{Epoch: 1, Config: &protocol.Config{ApplyWorkers: 2}, Capture: capture}
+	c.scan = func(context.Context, protocol.Span, func([]byte, []byte) error) error { return nil }
+	all, err := tasks.List()
+	require.NoError(t, err)
 	done := make(chan error, 1)
 	go func() {
-		done <- c.applyRanges(ctx, tasks, spec, ref, func() (bool, error) {
-			select {
-			case <-fastDone:
-				return true, tasks.Ready("2", exports[2])
-			default:
-				return false, nil
-			}
-		}, func(int) error { return nil })
+		done <- c.applyRanges(ctx, tasks, all, spec, func(int) error { return nil })
 	}()
 	select {
 	case <-lateStarted:
@@ -359,10 +341,8 @@ func TestMain(m *testing.M) {
 	dir := filepath.Dir(path)
 	data, err := os.ReadFile(path)
 	var task struct {
-		Range      protocol.Span `json:"range"`
-		PlanDigest string        `json:"plan_digest"`
-		Spec       protocol.Spec `json:"spec"`
-		Keyspace   string        `json:"keyspace_name"`
+		Spec     protocol.Spec `json:"spec"`
+		Keyspace string        `json:"keyspace_name"`
 	}
 	if err != nil || json.Unmarshal(data, &task) != nil {
 		os.Exit(1)
@@ -375,23 +355,6 @@ func TestMain(m *testing.M) {
 
 	spec := task.Spec
 	switch os.Args[2] {
-	case "materialize-range":
-		write("chunk-0.skv", []byte("restored"))
-		ref, err := protocol.Ref(filepath.Join(dir, "chunk-0.skv"))
-		if err != nil {
-			os.Exit(1)
-		}
-		b, _ := json.Marshal(protocol.Export{ProtocolVersion: 1, JobID: spec.JobID, SnapshotID: spec.SnapshotID, SnapshotTS: spec.SnapshotTS, Range: task.Range, PlanDigest: task.PlanDigest, AttemptID: "repair", KVCount: 1, Chunks: []protocol.Chunk{{ObjectRef: ref, KVCount: 1, First: []byte("b"), Last: []byte("b")}}})
-		write("candidate.json", b)
-	case "plan":
-		if spec.PreparedDir != "" {
-			b, err := os.ReadFile(filepath.Join(spec.PreparedDir, "manifest.pb"))
-			if err != nil || protocol.Digest(b) != spec.BackupDigest {
-				os.Exit(1)
-			}
-		}
-		b, _ := json.Marshal(protocol.Plan{ProtocolVersion: 1, JobID: spec.JobID, SnapshotID: spec.SnapshotID, SnapshotTS: spec.SnapshotTS})
-		write("plan.json", b)
 	case "prepare":
 		if len(os.Args) != 5 || spec.BackupURI != "s3://bucket/prefix/backup/20261201/120000.meta" || spec.KeyspaceID != 7 || task.Keyspace != "tenant" {
 			os.Exit(1)
@@ -414,33 +377,84 @@ func TestMain(m *testing.M) {
 	}
 }
 
-func TestSnapshotRepairOnlyUnappliedChunks(t *testing.T) {
-	root := t.TempDir()
-	runner := exporter.New(root, fakeCSE(t, root))
-	defer runner.Close()
-	spec := protocol.Spec{ProtocolVersion: 1, JobID: "job", SnapshotID: "s", SnapshotTS: 42}
+func TestSnapshotRetryOnlyUnappliedRanges(t *testing.T) {
+	spec := protocol.Spec{JobID: "retry", SnapshotID: "s", SnapshotTS: 42}
 	ref := protocol.ObjectRef{Digest: "plan"}
-	span := protocol.Span{RangeID: "range", TableID: 1, Start: []byte("a"), End: []byte("z")}
-	tasks := store.Tasks{Objects: runner.Objects, Job: spec.JobID, Epoch: 1, Digest: ref.Digest, Plan: protocol.Plan{Ranges: []protocol.Span{span}}}
+	tasks := store.Tasks{
+		Objects: store.Local{Root: t.TempDir()}, Job: spec.JobID, Epoch: 1, Digest: ref.Digest,
+		Plan: protocol.Plan{Ranges: []protocol.Span{{RangeID: "applied"}, {RangeID: "interrupted"}}},
+	}
 	require.NoError(t, tasks.Init())
-	path := filepath.Join(root, "br", "job", "attempts", "old", "chunk-0.skv")
-	winner := protocol.Export{ProtocolVersion: 1, JobID: "job", SnapshotID: "s", SnapshotTS: 42, PlanDigest: "plan", Range: span, AttemptID: "old", KVCount: 1, Chunks: []protocol.Chunk{{URI: path, Digest: protocol.Digest([]byte("lost")), Size: 4, KVCount: 1, First: []byte("b"), Last: []byte("b")}}}
-	exportRef, err := runner.Objects.Put("winner", winner)
+	applied, err := tasks.Assign("applied")
 	require.NoError(t, err)
-	require.NoError(t, tasks.Ready(span.RangeID, exportRef))
+	require.NoError(t, tasks.Commit("applied", applied.Lease, 10))
+	_, err = tasks.Assign("interrupted")
+	require.NoError(t, err)
 	capture := NewMockCapture(gomock.NewController(t))
-	capture.EXPECT().ApplySnapshot(gomock.Any(), gomock.Any(), uint64(1), spec, ref, gomock.Any()).DoAndReturn(func(_ context.Context, _ common.ChangeFeedID, _ uint64, _ protocol.Spec, _ protocol.ObjectRef, ex protocol.Export) (uint64, error) {
-		if ex.AttemptID != "repair" {
-			return 0, protocol.Invalid("missing repair")
+	capture.EXPECT().ApplySnapshot(gomock.Any(), gomock.Any(), uint64(2), spec, gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, _ common.ChangeFeedID, _ uint64, _ protocol.Spec, span protocol.Span, _ protocol.Scan) (uint64, error) {
+		if span.RangeID != "interrupted" {
+			return 0, protocol.Invalid("replayed acknowledged range")
 		}
-		return 1, exporter.VerifyChunks(ex)
+		return 1, nil
 	}).Times(1)
-	c := Controller{Epoch: 1, ArtifactDir: root, recovery: runner, Config: &protocol.Config{ApplyWorkers: 1}, Capture: capture}
+	tasks.Epoch = 2
+	c := Controller{Epoch: 2, Config: &protocol.Config{ApplyWorkers: 1}, Capture: capture}
 	for range 2 {
-		require.NoError(t, c.applyRanges(t.Context(), tasks, spec, ref, func() (bool, error) { return true, nil }, func(int) error { return nil }))
+		require.NoError(t, tasks.Init())
+		all, err := tasks.List()
+		require.NoError(t, err)
+		require.NoError(t, c.applyRanges(t.Context(), tasks, all, spec, func(int) error { return nil }))
 	}
 	all, err := tasks.List()
 	require.NoError(t, err)
-	require.Equal(t, "APPLIED", all[0].State)
-	require.Equal(t, exportRef, all[0].Export)
+	require.EqualValues(t, 10, all[0].Rows)
+	require.EqualValues(t, 1, all[1].Rows)
+}
+
+func TestLocalSpecRecovery(t *testing.T) {
+	for _, lost := range []string{"spec", "plan", "schema", "manifest.pb", "overlay", "corrupt"} {
+		t.Run(lost, func(t *testing.T) {
+			objects := store.Local{Root: t.TempDir()}
+			schema, err := objects.Put("schema", SchemaBundle{})
+			require.NoError(t, err)
+			plan, err := objects.Put("plan", protocol.Plan{})
+			require.NoError(t, err)
+			_, err = objects.Put("pack/manifest.pb", struct{}{})
+			require.NoError(t, err)
+			dir := filepath.Join(objects.Root, "pack")
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "overlay"), []byte{1}, 0o600))
+			names, err := exporter.PreparedFileSet(dir)
+			require.NoError(t, err)
+			ref, err := objects.Put("spec", protocol.Spec{SchemaRef: schema, PreparedDir: dir, PreparedFileSet: names})
+			require.NoError(t, err)
+			state := protocol.State{InputDigest: "frozen", TargetPreparationStarted: true, SpecRef: ref, PlanRef: plan, Applied: 1, Total: 2}
+			if lost == "corrupt" {
+				require.NoError(t, os.WriteFile(ref.URI, []byte("{}"), 0o600))
+				_, err = localSpec(&state)
+				require.Error(t, err)
+				require.Equal(t, ref, state.SpecRef)
+				return
+			}
+			base := objects.Root
+			if lost == "manifest.pb" || lost == "overlay" {
+				base = dir
+			}
+			require.NoError(t, os.Remove(filepath.Join(base, lost)))
+			if lost == "manifest.pb" {
+				done := state
+				done.Applied = done.Total
+				_, err = localSpec(&done)
+				require.NoError(t, err)
+				require.Equal(t, ref, done.SpecRef)
+			}
+			_, err = localSpec(&state)
+			require.NoError(t, err)
+			require.Empty(t, state.SpecRef)
+			require.Empty(t, state.PlanRef)
+			require.Zero(t, state.Applied)
+			require.Zero(t, state.Total)
+			require.True(t, state.TargetPreparationStarted)
+			require.Equal(t, "frozen", state.InputDigest)
+		})
+	}
 }

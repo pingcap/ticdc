@@ -20,16 +20,16 @@ def main():
     parser.add_argument("--database", default="snapshot_demo")
     parser.add_argument("--pd", default="http://127.0.0.1:2379")
     parser.add_argument("--sql-port", default="4400")
-    parser.add_argument("--broker", default="10.2.15.7:9092")
+    parser.add_argument("--broker", default="127.0.0.1:9092")
     parser.add_argument("--server", default="http://127.0.0.1:18300")
-    parser.add_argument("--export-workers", type=int, default=1)
+    parser.add_argument("--export-workers", type=int)
     parser.add_argument("--worker", default="http://127.0.0.1:39000")
     parser.add_argument("--name", default="native-snapshot-demo")
     parser.add_argument("--topic", default="native-snapshot-demo-20260921")
-    parser.add_argument("--cse-binary", default="/data/nvme0n1/cdc-snapshotkv-runner-20260909/target/debug/cse-ctl")
-    parser.add_argument("--cse-config", default="/data/nvme0n1/cdc-snapshotkv-runner-20260909/cse-pack-backup.toml")
+    parser.add_argument("--cse-binary", default="/usr/local/bin/cse-ctl")
+    parser.add_argument("--cse-config", default="cse-pack-backup.toml")
     parser.add_argument("--cluster-id", default="snapshot-demo-20260921")
-    parser.add_argument("--advertise-addr", default="10.2.15.7:18300")
+    parser.add_argument("--advertise-addr", default="127.0.0.1:18300")
     parser.add_argument("--reset-fixture", action="store_true", help="drop only snapshot_demo before seeding")
     args = parser.parse_args()
     if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", args.database):
@@ -112,7 +112,8 @@ def main():
         write("target.json", {"checkpoint_ts": target})
         config_text = '[filter]\nrules=['+json.dumps(args.database+".*")+']\n[snapshot]\n'
         snapshot_config = {"backup-uri": manifest["backup_uri"]}
-        snapshot_config["export-workers"] = args.export_workers
+        if args.export_workers is not None:
+            snapshot_config["export-workers"] = args.export_workers
         for k, v in snapshot_config.items():
             config_text += k+"="+json.dumps(v)+"\n"
         (root / "changefeed.toml").write_text(config_text)
@@ -175,7 +176,6 @@ def main():
                     raise SystemExit(name+" has not drained")
             pidfile.unlink()
     elif args.action == "create":
-        manifest = json.loads((root/"manifest.json").read_text())
         subprocess.run([str(root/"bin/cdc"),
              "cli",
              "changefeed",
@@ -185,7 +185,6 @@ def main():
              "--changefeed-id="+args.name,
              "--sink-uri=kafka://"+args.broker+"/"+args.topic+"?protocol=open-protocol&partition-num=1"
              "&replication-factor=1&required-acks=-1",
-             "--start-ts="+str(manifest["snapshot_ts"]),
              "--config="+str(root/"changefeed.toml"),
              "--no-confirm"],
              check=True)
@@ -193,8 +192,6 @@ def main():
         target = json.loads((root/"target.json").read_text())["checkpoint_ts"]
         state = {}
         for _ in range(300):
-            if proc.poll() is not None:
-                raise SystemExit("capture exited before becoming ready; inspect logs/cdc.log")
             try:
                 state = http(args.server+"/api/v2/changefeeds/"+args.name+"?keyspace="+args.keyspace)
             except urllib.error.HTTPError as error:

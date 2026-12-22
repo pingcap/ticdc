@@ -151,7 +151,8 @@ type Maintainer struct {
 
 	runningErrors struct {
 		sync.Mutex
-		m map[node.ID]*heartbeatpb.RunningError
+		m        map[node.ID]*heartbeatpb.RunningError
+		snapshot *heartbeatpb.RunningError
 	}
 
 	ctx    context.Context
@@ -373,7 +374,7 @@ func (m *Maintainer) HandleEvent(event *Event) bool {
 			return false
 		}
 		if event.snapshotError != nil {
-			m.handleError(event.snapshotError)
+			m.reportError(event.snapshotError, true)
 		} else {
 			m.snapshotDone = true
 			if err := m.initialize(); err != nil {
@@ -413,6 +414,13 @@ func (m *Maintainer) GetMaintainerStatus() *heartbeatpb.MaintainerStatus {
 			runningErrors = append(runningErrors, e)
 		}
 		m.runningErrors.m = make(map[node.ID]*heartbeatpb.RunningError)
+	}
+
+	// Bootstrap failures end this epoch's only snapshot attempt. A status
+	// read is not delivery acknowledgement (e.g. coordinator failover).
+	if failure := m.runningErrors.snapshot; failure != nil && !m.removing.Load() {
+		copy := *failure
+		runningErrors = append(runningErrors, &copy)
 	}
 
 	status := &heartbeatpb.MaintainerStatus{
@@ -1364,6 +1372,10 @@ func (m *Maintainer) trySendMaintainerCloseRequestToAllNode() bool {
 // handleError set the caches the error, the error will be reported to coordinator
 // and coordinator remove this maintainer
 func (m *Maintainer) handleError(err error) {
+	m.reportError(err, false)
+}
+
+func (m *Maintainer) reportError(err error, snapshot bool) {
 	log.Error("an error occurred in maintainer",
 		zap.Stringer("changefeedID", m.changefeedID), zap.Error(err))
 	var code string
@@ -1375,11 +1387,16 @@ func (m *Maintainer) handleError(err error) {
 
 	m.runningErrors.Lock()
 	defer m.runningErrors.Unlock()
-	m.runningErrors.m[m.selfNode.ID] = &heartbeatpb.RunningError{
+	failure := &heartbeatpb.RunningError{
 		Time:    time.Now().String(),
 		Node:    m.selfNode.AdvertiseAddr,
 		Code:    code,
 		Message: err.Error(),
+	}
+	if snapshot {
+		m.runningErrors.snapshot = failure
+	} else {
+		m.runningErrors.m[m.selfNode.ID] = failure
 	}
 	m.markStatusChanged()
 }

@@ -45,6 +45,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/ordering"
 	"github.com/pingcap/ticdc/pkg/routing"
 	"github.com/pingcap/ticdc/pkg/server"
+	"github.com/pingcap/ticdc/pkg/snapshot/exporter"
 	"github.com/pingcap/ticdc/pkg/txnutil/gc"
 	"github.com/pingcap/ticdc/pkg/util"
 	"github.com/pingcap/ticdc/pkg/version"
@@ -168,6 +169,11 @@ func (h *OpenAPIV2) CreateChangefeed(c *gin.Context) {
 		}
 	}
 
+	// Resolve B before defaulting to now or installing the GC service.
+	if err = h.resolveSnapshot(c, cfg); err != nil {
+		_ = c.Error(err)
+		return
+	}
 	ts, logical, err := h.server.GetPdClient().GetTS(ctx)
 	if err != nil {
 		_ = c.Error(errors.ErrPDEtcdAPIError.GenWithStackByArgs("fail to get ts from pd client"))
@@ -226,7 +232,7 @@ func (h *OpenAPIV2) CreateChangefeed(c *gin.Context) {
 		createGcServiceID,
 		keyspaceMeta.GetId(),
 		changefeedID,
-		ensureTTL, cfg.StartTs); err != nil {
+		ensureTTL, protectionTS(cfg.StartTs, replicaCfg.Snapshot != nil)); err != nil {
 		if !errors.ErrStartTsBeforeGC.Equal(err) {
 			_ = c.Error(errors.ErrPDEtcdAPIError.Wrap(err))
 			return
@@ -468,6 +474,30 @@ func (h *OpenAPIV2) GetAllTables(c *gin.Context) {
 	c.JSON(http.StatusOK, tables)
 }
 
+// The coordinator protects checkpoint-1. Use the same boundary while the
+// temporary NG barrier owns the snapshot, without moving the actual start TS.
+// Legacy GC already checks startTS strictly against the returned safe point.
+func protectionTS(ts uint64, snapshot bool) uint64 {
+	if snapshot && ts > 1 && kerneltype.IsNextGen() && !config.GetGlobalServerConfig().EnableLegacySafePoint {
+		return ts - 1
+	}
+	return ts
+}
+
+func (h *OpenAPIV2) resolveSnapshot(c *gin.Context, cfg *ChangefeedConfig) error {
+	if cfg.ReplicaConfig == nil || cfg.ReplicaConfig.Snapshot == nil {
+		return nil
+	}
+	ctx := c.Request.Context()
+	ts, err := exporter.Inspect(ctx, config.GetGlobalServerConfig().SnapshotCSEBinary, cfg.ReplicaConfig.Snapshot,
+		h.server.GetPdClient().GetClusterID(ctx), middleware.GetKeyspaceFromContext(c).GetId(), GetKeyspaceValueWithDefault(c), cfg.StartTs)
+	if err != nil {
+		return err
+	}
+	cfg.StartTs = ts
+	return nil
+}
+
 func (h *OpenAPIV2) VerifyTable(c *gin.Context) {
 	ctx := c.Request.Context()
 	cfg := &ChangefeedConfig{ReplicaConfig: GetDefaultReplicaConfig()}
@@ -479,6 +509,10 @@ func (h *OpenAPIV2) VerifyTable(c *gin.Context) {
 
 	// fill replicaConfig
 	replicaCfg := cfg.ReplicaConfig.ToInternalReplicaConfig()
+	if err := h.resolveSnapshot(c, cfg); err != nil {
+		_ = c.Error(err)
+		return
+	}
 	// VerifyTable is a preflight API. Keep configuration validation free of
 	// storage side effects; CreateChangefeed performs the actual accessibility
 	// check before persisting the changefeed.
@@ -860,9 +894,10 @@ func (h *OpenAPIV2) ResumeChangefeed(c *gin.Context) {
 	// If there is no overrideCheckpointTs, then check whether the currentCheckpointTs is smaller than gc safepoint or not.
 	newCheckpointTs := status.CheckpointTs
 	overwriteCheckpointTs := false
+	snapshotPending := cfInfo.Config != nil && cfInfo.Config.Snapshot != nil &&
+		(status.Snapshot == nil || status.Snapshot.Phase != "SNAPSHOT_COMMITTED")
 	if cfg.OverwriteCheckpointTs != 0 {
-		if cfInfo.Config != nil && cfInfo.Config.Snapshot != nil &&
-			(status.Snapshot == nil || status.Snapshot.Phase != "SNAPSHOT_COMMITTED") && cfg.OverwriteCheckpointTs != cfInfo.StartTs {
+		if snapshotPending && cfg.OverwriteCheckpointTs != cfInfo.StartTs {
 			_ = c.Error(errors.ErrAPIInvalidParam.GenWithStack("cannot change checkpoint during snapshot bootstrap"))
 			return
 		}
@@ -911,7 +946,7 @@ func (h *OpenAPIV2) ResumeChangefeed(c *gin.Context) {
 		resumeGcServiceID,
 		keyspaceMeta.GetId(),
 		cfInfo.ChangefeedID,
-		newCheckpointTs); err != nil {
+		newCheckpointTs, snapshotPending); err != nil {
 		_ = c.Error(err)
 		return
 	}
@@ -1086,8 +1121,8 @@ func (h *OpenAPIV2) UpdateChangefeed(c *gin.Context) {
 			_ = c.Error(errors.WrapError(errors.ErrAPIInvalidParam, err))
 			return
 		}
-		if oldCfInfo.Config.Snapshot == nil && replicaConfig.Snapshot != nil && status.CheckpointTs > oldCfInfo.StartTs {
-			_ = c.Error(errors.ErrChangefeedUpdateRefused.GenWithStackByArgs("cannot enable snapshot after incremental progress"))
+		if next := replicaConfig.Snapshot; next != nil && !next.SameSource(oldCfInfo.Config.Snapshot) {
+			_ = c.Error(errors.ErrChangefeedUpdateRefused.GenWithStackByArgs("snapshot source can only be set at creation"))
 			return
 		}
 		if oldCfInfo.Config.Snapshot != nil && replicaConfig.Snapshot == nil &&
@@ -1225,6 +1260,7 @@ func verifyResumeChangefeedConfig(
 	keyspaceID uint32,
 	changefeedID common.ChangeFeedID,
 	overrideCheckpointTs uint64,
+	snapshotPending bool,
 ) error {
 	if overrideCheckpointTs == 0 {
 		return nil
@@ -1248,7 +1284,7 @@ func verifyResumeChangefeedConfig(
 		gcServiceID,
 		keyspaceID,
 		changefeedID,
-		gcTTL, overrideCheckpointTs)
+		gcTTL, protectionTS(overrideCheckpointTs, snapshotPending))
 	if err != nil {
 		if !errors.ErrStartTsBeforeGC.Equal(err) {
 			return errors.ErrPDEtcdAPIError.Wrap(err)

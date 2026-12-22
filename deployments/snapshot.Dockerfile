@@ -9,7 +9,9 @@ COPY bin/cse-ctl /usr/local/bin/cse-ctl
 RUN mkdir -p /var/lib/ticdc && chown 10001:10001 /var/lib/ticdc
 WORKDIR /var/lib/ticdc
 USER 10001:10001
-RUN /usr/local/bin/cse-ctl snapshot --help >/dev/null
+RUN /usr/local/bin/cse-ctl snapshot inspect --help >/dev/null \
+    && /usr/local/bin/cse-ctl snapshot prepare --help >/dev/null \
+    && /usr/local/bin/cse-ctl snapshot serve --help >/dev/null
 EXPOSE 8300
 ENTRYPOINT ["/cdc"]
 CMD ["server", "--newarch=true", "--data-dir=/var/lib/ticdc"]

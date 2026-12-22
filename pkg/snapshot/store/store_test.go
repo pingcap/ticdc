@@ -43,8 +43,6 @@ func TestCASAndTaskRecovery(t *testing.T) {
 	plan := protocol.Plan{Ranges: []protocol.Span{{RangeID: "r0"}, {RangeID: "empty"}}}
 	tasks := Tasks{Objects: s, Job: "job", Digest: "plan", Epoch: 1, Plan: plan}
 	require.NoError(t, tasks.Init())
-	ref := protocol.ObjectRef{URI: "x", Digest: "d"}
-	require.NoError(t, tasks.Ready("r0", ref))
 	first, e := tasks.Assign("r0")
 	require.NoError(t, e)
 	next := tasks
@@ -56,9 +54,6 @@ func TestCASAndTaskRecovery(t *testing.T) {
 	require.Greater(t, second.Lease, first.Lease)
 	require.Error(t, next.Commit("r0", first.Lease, 5))
 	require.NoError(t, next.Commit("r0", second.Lease, 5))
-	require.NoError(t, next.Ready("r0", ref))
-	require.Error(t, next.Ready("r0", protocol.ObjectRef{URI: "other"}))
-	require.NoError(t, next.Ready("empty", ref))
 	empty, e := next.Assign("empty")
 	require.NoError(t, e)
 	require.NoError(t, next.Commit("empty", empty.Lease, 0))
@@ -67,4 +62,34 @@ func TestCASAndTaskRecovery(t *testing.T) {
 	require.NoError(t, e)
 	require.Equal(t, "APPLIED", all[0].State)
 	require.Equal(t, "APPLIED", all[1].State)
+}
+
+func TestSnapshotRecoveryChecksPlanCoverage(t *testing.T) {
+	for _, changed := range []string{"short", "long", "different"} {
+		t.Run(changed, func(t *testing.T) {
+			tasks := Tasks{
+				Objects: Local{Root: t.TempDir()}, Job: "j", Digest: "p", Epoch: 1,
+				Plan: protocol.Plan{Ranges: []protocol.Span{{RangeID: "a"}, {RangeID: "b"}}},
+			}
+			require.NoError(t, tasks.Init())
+			var page Page
+			version, err := tasks.Objects.Read(tasks.key(0), &page)
+			require.NoError(t, err)
+			require.Equal(t, "READY", page.Tasks[0].State)
+			switch changed {
+			case "short":
+				page.Tasks = page.Tasks[:1]
+			case "long":
+				page.Tasks = append(page.Tasks, Task{})
+			case "different":
+				page.Tasks[0].Range.End = []byte("z")
+			}
+			ok, err := tasks.Objects.CAS(tasks.key(0), version, page)
+			require.NoError(t, err)
+			require.True(t, ok)
+			_, err = tasks.List()
+			require.Error(t, err)
+			require.Error(t, tasks.Init())
+		})
+	}
 }

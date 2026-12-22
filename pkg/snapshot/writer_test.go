@@ -4,11 +4,8 @@ package snapshot
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
-	"encoding/json"
 	"fmt"
 	"os"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -39,37 +36,19 @@ func TestSnapshotBatchAcksBudgetAndFence(t *testing.T) {
 	schemaRef, err := objects.Put("schema.json", bootstrap.SchemaBundle{SnapshotTS: 42, Tables: []bootstrap.Schema{{TableID: table.TableName.TableID, Data: schema}}})
 	require.NoError(t, err)
 	spec := protocol.Spec{JobID: "j", SnapshotID: "s", SnapshotTS: 42, SchemaRef: schemaRef}
-	plan := protocol.ObjectRef{Digest: "p"}
 	span := protocol.Span{RangeID: "r", TableID: table.TableName.TableID, Start: raw[0].Key, End: append(bytes.Clone(raw[2].Key), 0)}
-	header := protocol.Header{Version: 1, Compression: "none", JobID: "j", SnapshotID: "s", SnapshotTS: 42, PlanDigest: "p", RangeID: "r", AttemptID: "a", TableID: span.TableID}
-	var file, block bytes.Buffer
-	u32 := func(b *bytes.Buffer, n int) { require.NoError(t, binary.Write(b, binary.LittleEndian, uint32(n))) }
-	metadata := func(v any) []byte { b, err := json.Marshal(v); require.NoError(t, err); return b }
-	file.WriteString("SNAPKV01")
-	h := metadata(header)
-	u32(&file, len(h))
-	file.Write(h)
-	var size uint64
+	var size int
 	for _, kv := range raw {
-		u32(&block, len(kv.Key))
-		u32(&block, len(kv.Value))
-		block.Write(kv.Key)
-		block.Write(kv.Value)
-		size += uint64(len(kv.Key) + len(kv.Value))
+		size += len(kv.Key) + len(kv.Value)
 	}
-	u32(&file, block.Len())
-	u32(&file, len(raw))
-	file.Write(block.Bytes())
-	footer := metadata(protocol.Footer{Blocks: 1, KVCount: 3, LogicalBytes: size, First: raw[0].Key, Last: raw[2].Key})
-	u32(&file, 0)
-	u32(&file, len(footer))
-	file.Write(footer)
-	file.WriteString("SNAPEND1")
-	path := filepath.Join(objects.Root, "chunk")
-	require.NoError(t, os.WriteFile(path, file.Bytes(), 0o600))
-	object, err := protocol.Ref(path)
-	require.NoError(t, err)
-	ex := protocol.Export{Range: span, AttemptID: "a", KVCount: 3, Chunks: []protocol.Chunk{{ObjectRef: object, KVCount: 3, LogicalBytes: size, First: raw[0].Key, Last: raw[2].Key}}}
+	scan := func(ctx context.Context, r protocol.Span, emit func([]byte, []byte) error) error {
+		for _, kv := range raw {
+			if err := emit(kv.Key, kv.Value); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	sk := mock.NewMockSink(gomock.NewController(t))
 	submitted := make(chan *commonEvent.DMLEvent, 4)
 	sk.EXPECT().AddDMLEvent(gomock.Any()).Do(func(ev *commonEvent.DMLEvent) { submitted <- ev }).AnyTimes()
@@ -81,7 +60,7 @@ func TestSnapshotBatchAcksBudgetAndFence(t *testing.T) {
 	run := func(ctx context.Context) <-chan error {
 		done := make(chan error, 1)
 		go func() {
-			n, err := manager.ApplySnapshot(ctx, common.ChangeFeedID{}, 7, spec, plan, ex)
+			n, err := manager.ApplySnapshot(ctx, common.ChangeFeedID{}, 7, spec, span, scan)
 			if err == nil && n != 3 {
 				done <- protocol.Invalid("unexpected count")
 				return
@@ -110,7 +89,9 @@ func TestSnapshotBatchAcksBudgetAndFence(t *testing.T) {
 		t.Fatal("range completed before ACK")
 	default:
 	}
-	// Metrics must count downstream confirmation, never enqueue.
+	// This stream has ended, but the last batch has no downstream ACK yet.
+	require.Equal(t, float64(3), snapshotMetricValue(t, "rows_total", metricFeed, "export"))
+	require.Equal(t, float64(size), snapshotMetricValue(t, "bytes_total", metricFeed, "export"))
 	require.Equal(t, float64(0), snapshotMetricValue(t, "rows_total", metricFeed, "apply"))
 	ev.PostFlush()
 	ev.PostFlush() // duplicate callback must not release budget twice

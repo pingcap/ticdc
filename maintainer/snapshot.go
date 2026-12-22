@@ -16,7 +16,7 @@ func (m *Maintainer) snapshotBeforeBootstrap() bool {
 	}
 	service, ok := appcontext.TryGetService[*snapshot.Service](snapshot.ServiceName)
 	if !ok {
-		m.handleError(protocol.Invalid("snapshot service unavailable"))
+		m.reportError(protocol.Invalid("snapshot service unavailable"), true)
 		return false
 	}
 	m.snapshotRunning = true

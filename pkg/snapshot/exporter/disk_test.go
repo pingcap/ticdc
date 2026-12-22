@@ -18,8 +18,8 @@ func TestDiskQuotaCountsTemporaryAttemptsAndCancels(t *testing.T) {
 	root := t.TempDir()
 	s := New(root, "unused")
 	s.DiskQuota = 1024
-	require.NoError(t, os.MkdirAll(filepath.Join(root, "br", "job", "attempts", "partial"), 0o700))
-	require.NoError(t, os.WriteFile(filepath.Join(root, "br", "job", "attempts", "partial", "chunk.skv"), make([]byte, 2048), 0o600))
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "br", "job", "prepare", "partial"), 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "br", "job", "prepare", "partial", "manifest.pb"), make([]byte, 2048), 0o600))
 	used, err := directoryUsage(root)
 	require.NoError(t, err)
 	require.EqualValues(t, 2048, used)
@@ -33,27 +33,6 @@ func TestDiskQuotaCountsTemporaryAttemptsAndCancels(t *testing.T) {
 		t.Fatal("quota violation did not stop exporter")
 	}
 	require.ErrorContains(t, context.Cause(ctx), "disk-quota exceeded")
-}
-
-func TestEnsureCanRecoverFailedJob(t *testing.T) {
-	s := New(t.TempDir(), "unused")
-	defer s.Close()
-	spec := protocol.Spec{ProtocolVersion: 1, JobID: "retry", SnapshotID: "s", SnapshotTS: 42}
-	ref, err := s.Objects.Put("spec", spec)
-	require.NoError(t, err)
-	planRef, err := s.Objects.Put("plan", protocol.Plan{ProtocolVersion: 1, JobID: "retry", SnapshotID: "s", SnapshotTS: 42})
-	require.NoError(t, err)
-	_, err = s.Objects.Put(key("retry"), Job{Spec: spec, SpecRef: ref, PlanRef: planRef, Phase: "FAILED", Error: "old attempt failed"})
-	require.NoError(t, err)
-	j, err := s.Ensure(ref)
-	require.NoError(t, err)
-	require.NotEqual(t, "FAILED", j.Phase)
-	require.Empty(t, j.Error)
-	require.Eventually(t, func() bool {
-		var got Job
-		_, err := s.Objects.Read(key("retry"), &got)
-		return err == nil && got.Phase == "SOURCE_COMPLETE"
-	}, 3*time.Second, 10*time.Millisecond)
 }
 
 func TestChildDiagnosticsMaskSecretsAndBoundOutput(t *testing.T) {
@@ -79,41 +58,14 @@ func TestDiagnosticsBoundedCopy(t *testing.T) {
 	require.Empty(t, d.safe())
 }
 
-func TestSnapshotFixedQuotaAndChunkIntegrity(t *testing.T) {
+func TestSnapshotRepackCleansOnlyOrphanPreparation(t *testing.T) {
 	root := t.TempDir()
-	r := New(root, "unused")
-	r.Workers = 16
-	r.DiskQuota = 128 << 20
-	require.NoError(t, r.waitForSpace(t.Context(), "job"))
-	file := filepath.Join(root, "metadata")
-	require.NoError(t, os.WriteFile(file, []byte("first"), 0o600))
-	ref, err := protocol.Ref(file)
-	require.NoError(t, err)
-	ex := protocol.Export{Chunks: []protocol.Chunk{{ObjectRef: ref}}}
-	require.NoError(t, VerifyChunks(ex))
-	require.NoError(t, os.WriteFile(file, []byte("other"), 0o600))
-	require.ErrorContains(t, VerifyChunks(ex), "checksum")
-	require.NoError(t, os.Truncate(file, 64<<20))
-	require.ErrorContains(t, r.waitForSpace(t.Context(), "job"), "retained metadata")
-	require.NoError(t, os.Remove(file))
-	require.Error(t, VerifyChunks(ex))
-}
-
-func TestSnapshotFailedAttemptsReleaseSpace(t *testing.T) {
-	root := t.TempDir()
-	runner := New(root, "/usr/bin/true")
-	_, err := runner.batch(t.Context(), "job", "materialize-range", map[string]any{})
-	require.Error(t, err)
-	entries, err := os.ReadDir(filepath.Join(root, "br", "job", "attempts"))
-	require.NoError(t, err)
-	require.Empty(t, entries)
-}
-
-func TestSnapshotStatusSurfacesUnpersistedFailure(t *testing.T) {
-	r := New(t.TempDir(), "unused")
-	_, err := r.Objects.Put(key("job"), Job{Phase: "PLANNING"})
-	require.NoError(t, err)
-	r.failures["job"] = protocol.Invalid("failed to persist terminal phase")
-	_, err = r.List("job", "", 1)
-	require.ErrorContains(t, err, "terminal phase")
+	old := filepath.Join(root, "br", "c8961efc-6fd6-425b-97d8-d24f047bd583")
+	require.NoError(t, os.MkdirAll(filepath.Join(old, "prepare"), 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(old, "other"), nil, 0o600))
+	s := New(root, "unused")
+	s.MinFreeBytes = 1 << 62
+	require.ErrorContains(t, s.Prepare(t.Context(), &protocol.Spec{JobID: "new"}, "ks"), "minimum free space")
+	require.NoDirExists(t, filepath.Join(old, "prepare"))
+	require.FileExists(t, filepath.Join(old, "other"))
 }
