@@ -1147,8 +1147,8 @@ type mviewCutoverMLogIDs struct {
 	NewMLogID int64 `json:"new_mlog_id"`
 }
 
-// decodeMViewCutoverMLogIDs reads the output log IDs added by TiDB 8.5.8.
-// The TiDB model pinned by TiCDC only decodes the original cutover arguments.
+// decodeMViewCutoverMLogIDs reads the old and new MLog IDs from the raw
+// job arguments because the current TiDB model does not expose these fields.
 func decodeMViewCutoverMLogIDs(job *model.Job) (mviewCutoverMLogIDs, error) {
 	var ids mviewCutoverMLogIDs
 	if len(job.RawArgs) == 0 {
