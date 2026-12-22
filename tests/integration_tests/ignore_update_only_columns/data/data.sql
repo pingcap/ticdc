@@ -17,7 +17,6 @@ CREATE TABLE user_b (
   name VARCHAR(128),
   lower_email VARCHAR(128) AS (LOWER(email)) VIRTUAL,
   version INT,
-  score INT,
   updated_at INT,
   normalized_email VARCHAR(128) AS (TRIM(lower_email)) VIRTUAL,
   UNIQUE KEY uk_email (normalized_email)
@@ -30,15 +29,13 @@ INSERT INTO user_a VALUES
   (4, 'd@example.com', 'Dave', 1, 10),
   (5, 'e@example.com', 'Eve', 1, 10);
 
-INSERT INTO user_b (id, email, name, version, score, updated_at) VALUES
-  (1, 'user-b-a@example.com', 'User B Alice', 1, 100, 10),
-  (2, 'user-b-b@example.com', 'User B Bob', 1, 100, 10),
-  (3, 'user-b-c@example.com', 'User B Carol', 1, 100, 10);
+INSERT INTO user_b (id, email, name, version, updated_at) VALUES
+  (1, 'user-b-a@example.com', 'User B Alice', 1, 10),
+  (2, 'user-b-b@example.com', 'User B Bob', 1, 10);
 
 UPDATE user_a SET version = 2, updated_at = 20 WHERE id = 1;
 UPDATE user_b SET version = 2, updated_at = 20 WHERE id = 1;
-UPDATE user_b SET score = 200 WHERE id = 2;
-UPDATE user_b SET email = 'User-B-Updated@example.com' WHERE id = 3;
+UPDATE user_b SET email = 'User-B-Updated@example.com' WHERE id = 2;
 
 UPDATE user_a SET name = 'Bob updated', version = 2 WHERE id = 2;
 UPDATE user_a SET id = 30, version = 2 WHERE id = 3;
@@ -96,5 +93,17 @@ CREATE TABLE json_events (
 INSERT INTO json_events (id, payload, version) VALUES (1, '1', 1);
 UPDATE json_events SET payload = '1.0', version = 2 WHERE id = 1;
 UPDATE json_events SET version = 3 WHERE id = 1;
+
+CREATE TABLE set_events (
+  id INT PRIMARY KEY,
+  s SET('', 'x'),
+  k INT AS (CAST(s AS UNSIGNED)) VIRTUAL,
+  version INT,
+  amount INT,
+  UNIQUE KEY uk (k)
+);
+INSERT INTO set_events (id, s, version, amount) VALUES (1, 0, 1, 100);
+UPDATE set_events SET s = 1, version = 2 WHERE id = 1;
+UPDATE set_events SET version = 3 WHERE id = 1;
 
 CREATE TABLE finish_mark (id INT PRIMARY KEY);

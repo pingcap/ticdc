@@ -17,10 +17,7 @@ function check_result() {
 	check_contains "version: 1"
 	check_contains "updated_at: 10"
 
-	run_sql "SELECT score FROM ignore_update_only_columns.user_b WHERE id = 2;" ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT}
-	check_contains "score: 200"
-
-	run_sql "SELECT normalized_email FROM ignore_update_only_columns.user_b WHERE id = 3;" ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT}
+	run_sql "SELECT normalized_email FROM ignore_update_only_columns.user_b WHERE id = 2;" ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT}
 	check_contains "normalized_email: user-b-updated@example.com"
 
 	run_sql "SELECT name, version FROM ignore_update_only_columns.user_a WHERE id = 2;" ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT}
@@ -59,6 +56,10 @@ function check_result() {
 
 	run_sql "SELECT payload_type, version FROM ignore_update_only_columns.json_events WHERE id = 1;" ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT}
 	check_contains "payload_type: DOUBLE"
+	check_contains "version: 2"
+
+	run_sql "SELECT k, version FROM ignore_update_only_columns.set_events WHERE id = 1;" ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT}
+	check_contains "k: 1"
 	check_contains "version: 2"
 }
 export -f check_result

@@ -681,73 +681,30 @@ func TestUpdateOnlyColumnsVirtualIndexDDL(t *testing.T) {
 		configured: []string{"email", "tenant", lower.Name.O, hidden.Name.O},
 		tables:     make(map[int64]resolvedUpdateOnlyColumns),
 	}
-	resolved := rule.resolveColumns(common.WrapTableInfo("test", table))
+	before := common.WrapTableInfo("test", table)
+	resolved := rule.resolveColumns(before)
 	require.Equal(t, map[int64]struct{}{email.ID: {}, tenant.ID: {}}, resolved.ignoredColID)
-	require.NotContains(t, resolved.keyColID, email.ID)
-	require.NotContains(t, resolved.keyColID, tenant.ID)
+
+	preRow := datumsToChunkRow(types.MakeDatums(1, "a@example.com", 1, nil, nil, nil), before)
+	checkUpdate := func(info *common.TableInfo, addr string, tenantID int64, shouldIgnore bool) {
+		t.Helper()
+		row := datumsToChunkRow(types.MakeDatums(1, addr, tenantID, nil, nil, nil), info)
+		ignore, err := rule.shouldSkipUpdate(preRow, row, info)
+		require.NoError(t, err)
+		require.Equal(t, shouldIgnore, ignore)
+	}
+	checkUpdate(before, "b@example.com", 1, true)
+	checkUpdate(before, "a@example.com", 2, true)
 
 	// Replacing the index with a unique one must invalidate the cached key columns.
 	table = table.Clone()
 	table.UpdateTS++
 	table.Indices[0].Unique = true
-	resolved = rule.resolveColumns(common.WrapTableInfo("test", table))
-	require.Contains(t, resolved.keyColID, email.ID)
-	require.Contains(t, resolved.keyColID, tenant.ID)
-}
-
-func TestShouldIgnoreDMLByUpdateOnlyColumnsWithVirtualColumn(t *testing.T) {
-	t.Parallel()
-
-	virtual := newColumnInfo(3, "lower_email", mysql.TypeVarchar, 0)
-	virtual.GeneratedExprString = "lower(email)"
-	virtual.Dependences = map[string]struct{}{"email": {}}
-	// A unique expression index on a virtual column adds a hidden virtual column.
-	hidden := newColumnInfo(6, "_V$_email_idx_0", mysql.TypeVarchar, 0)
-	hidden.Hidden = true
-	hidden.GeneratedExprString = "trim(lower_email)"
-	hidden.Dependences = map[string]struct{}{"lower_email": {}}
-	cols := []*model.ColumnInfo{
-		newColumnInfo(1, "id", mysql.TypeLong, mysql.PriKeyFlag|mysql.NotNullFlag),
-		newColumnInfo(2, "email", mysql.TypeVarchar, mysql.NotNullFlag),
-		virtual,
-		newColumnInfo(4, "version", mysql.TypeLong, 0),
-		newColumnInfo(5, "name", mysql.TypeVarchar, 0),
-		hidden,
-	}
-	indices := []*model.IndexInfo{
-		newIndexInfo("email_idx", []*model.IndexColumn{{Name: hidden.Name, Offset: 5}}, false, true),
-	}
-	tableInfo := mustNewCommonTableInfo("test", "t", cols, indices)
-	newRow := func(version int64, name, email string) chunk.Row {
-		return datumsToChunkRow(types.MakeDatums(int64(1), email, nil, version, name, nil), tableInfo)
-	}
-	f, err := NewFilter(&config.FilterConfig{
-		Rules: []string{"test.*"},
-		EventFilters: []*config.EventFilterRule{{
-			Matcher:                 []string{"test.t"},
-			IgnoreUpdateOnlyColumns: []string{"version", "email"},
-		}},
-	}, "UTC", false, false)
-	require.NoError(t, err)
-
-	preRow := newRow(1, "Alice", "a@example.com")
-	for _, tc := range []struct {
-		name         string
-		row          chunk.Row
-		shouldIgnore bool
-	}{
-		{"ignored column", newRow(2, "Alice", "a@example.com"), true},
-		{"ordinary column", newRow(1, "Bob", "a@example.com"), false},
-		{"virtual unique key dependency", newRow(1, "Alice", "b@example.com"), false},
-		{"dependency changed but virtual key stayed equal", newRow(1, "Alice", "A@example.com"), false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ignore, err := f.ShouldIgnoreDML(common.RowTypeUpdate, preRow, tc.row, tableInfo, 0,
-				DMLFilterContext{EnableIgnoreUpdateOnlyColumns: true})
-			require.NoError(t, err)
-			require.Equal(t, tc.shouldIgnore, ignore)
-		})
-	}
+	after := common.WrapTableInfo("test", table)
+	checkUpdate(after, "b@example.com", 1, false)
+	checkUpdate(after, "a@example.com", 2, false)
+	// A case-only change must be kept even though LOWER(email) stays the same.
+	checkUpdate(after, "A@example.com", 1, false)
 }
 
 func TestShouldIgnoreDMLByUpdateOnlyColumnsWithJSON(t *testing.T) {
@@ -868,6 +825,20 @@ func TestColumnValueEqual(t *testing.T) {
 			tp:    mysql.TypeVarchar,
 			pre:   nil,
 			row:   "alice",
+			equal: false,
+		},
+		{
+			name:  "SET empty set and empty member",
+			tp:    mysql.TypeSet,
+			pre:   types.Set{},
+			row:   types.Set{Name: "", Value: 1},
+			equal: false,
+		},
+		{
+			name:  "ENUM zero value and empty member",
+			tp:    mysql.TypeEnum,
+			pre:   types.Enum{},
+			row:   types.Enum{Name: "", Value: 1},
 			equal: false,
 		},
 		{
