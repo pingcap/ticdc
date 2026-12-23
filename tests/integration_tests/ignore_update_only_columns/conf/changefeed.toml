@@ -32,3 +32,9 @@ ignore-update-only-columns = ["tags", "version"]
 
 [sink.kafka-config]
 output-raw-change-event = true
+
+[sink.mysql-config]
+# Open Protocol omits the virtual column v, so the consumer cannot detect
+# conflicts on uk(v). Keep writes in order so row 1 releases the key before
+# row 2 reuses it.
+txn-order-tables = ["ignore_update_only_columns.partial_uk"]
