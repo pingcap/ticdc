@@ -4,6 +4,10 @@ set -eo pipefail
 
 CUR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
+sink_type=$1
+group=$2
+group_num=${group#G}
+
 # This file is used for running heavy integration tests in CI pipelines.
 # If we implement a new test case, which is heavy, we should add it to this file.
 # If the new test case is light, please add it to run_light_it_in_ci.sh.
@@ -169,15 +173,7 @@ storage_groups=(
 
 # Source shared functions and check test coverage
 source "$CUR/_utils/check_coverage.sh"
-if [[ $1 == --list-cases ]]; then
-	list_test_cases
-	exit 0
-fi
 check_test_coverage "$CUR"
-
-sink_type=$1
-group=$2
-group_num=${group#G}
 
 case "$sink_type" in
 mysql) groups=("${mysql_groups[@]}") ;;
