@@ -65,6 +65,11 @@ func (p *persistentStorage) prepareCatalog(ctx context.Context, ts uint64, versi
 	if err != nil {
 		return nil, err
 	}
+	if tableID > 0 && len(catalogs) == 1 && len(catalogs[0].Tables) == 0 {
+		if err := p.findExchangeReplacement(reader, &catalogs[0], tableID); err != nil {
+			return nil, err
+		}
+	}
 	raw := &PersistedDDLEvent{
 		Type: byte(model.ActionRefreshMeta), FinishedTs: ts, StartTs: ts, SchemaVersion: version,
 		Catalog: catalogs,
@@ -83,11 +88,11 @@ func (p *persistentStorage) prepareCatalog(ctx context.Context, ts uint64, versi
 			fingerprints[info.ID] = sha256.Sum256(value)
 		}
 	}
-	if tableID > 0 && len(fingerprints) == 1 {
+	if fingerprint, ok := fingerprints[tableID]; tableID > 0 && ok {
 		p.mu.RLock()
 		previous, covered := p.catalogFingerprints[tableID]
 		current := p.tableMap[tableID]
-		unchanged := covered && current != nil && current.SchemaID == schemaID && previous == fingerprints[tableID]
+		unchanged := covered && current != nil && current.SchemaID == schemaID && previous == fingerprint
 		p.mu.RUnlock()
 		if unchanged {
 			// The preceding catalog event already owns admission and history.

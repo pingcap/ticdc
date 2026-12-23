@@ -39,6 +39,45 @@ func catalogPhysicalIDs(info *model.TableInfo) []int64 {
 	return []int64{info.ID}
 }
 
+// BR can report the deleted standalone ID before the database markers.
+// If its name now refers to another existing physical ID, start the same
+// exchange walk from the replacement. A fresh ID is a separate creation.
+func (p *persistentStorage) findExchangeReplacement(reader meta.Reader, db *SchemaCatalog, tableID int64) error {
+	p.mu.RLock()
+	old := p.tableMap[tableID]
+	if old == nil || old.SchemaID != db.SchemaID || len(p.partitionMap) == 0 || p.partitionMap[tableID] != nil {
+		p.mu.RUnlock()
+		return nil
+	}
+	name := old.Name
+	p.mu.RUnlock()
+
+	tables, err := reader.ListSimpleTables(db.SchemaID)
+	if err != nil {
+		return errors.WrapError(errors.ErrMetaOpFailed, err)
+	}
+	for _, table := range tables {
+		if !strings.EqualFold(table.Name.O, name) {
+			continue
+		}
+		p.mu.RLock()
+		known := p.tableMap[p.logicalTableID(table.ID)] != nil
+		p.mu.RUnlock()
+		if !known {
+			return nil
+		}
+		info, err := reader.GetTable(db.SchemaID, table.ID)
+		if err != nil {
+			return errors.WrapError(errors.ErrMetaOpFailed, err)
+		}
+		if info != nil && !isPartitionTable(info) && !info.IsView() && !info.IsSequence() {
+			db.Tables = append(db.Tables, info)
+		}
+		return nil
+	}
+	return nil
+}
+
 // BR may refresh the two databases of an EXCHANGE PARTITION in either
 // order. Include both owners at the same commit so a later refresh cannot
 // retire a physical ID that another database already claimed.

@@ -75,6 +75,7 @@ func TestPitrCatalogReconcileScopeAndReplay(t *testing.T) {
 		schema, table int64
 		dropped       []int64
 	}{
+		{"deleted_id", 100, 101, []int64{101}},
 		{"one_table", 100, 111, []int64{101}},
 		{"one_database", 100, 0, []int64{101, 102, 1041}},
 		{"global", 0, 0, []int64{101, 102, 1041, 202}},
@@ -152,7 +153,13 @@ func TestPitrCatalogReconcileScopeAndReplay(t *testing.T) {
 			p = loadPersistentStorageFromPathForTest(path, version.Ver+1)
 			defer p.close()
 			require.NotContains(t, p.tableMap, int64(101))
-			require.Contains(t, p.tableMap, int64(111))
+			if tc.table == 101 {
+				// A new ID under the same name has its own admission marker.
+				require.Empty(t, event.NeedAddedTables)
+				require.NotContains(t, p.tableMap, int64(111))
+			} else {
+				require.Contains(t, p.tableMap, int64(111))
+			}
 			require.Contains(t, p.tableMap, int64(301))
 			for _, id := range tc.dropped {
 				_, err = p.getTableInfoAtTs(id, version.Ver-1)
@@ -336,17 +343,18 @@ func TestPitrScopedExchangePartition(t *testing.T) {
 		{dbInfo: a, tables: []*model.TableInfo{parts(22)}},
 		{dbInfo: b, tables: []*model.TableInfo{newEligibleTableInfoForTest(30, "t"), newEligibleTableInfoForTest(31, "unrelated")}},
 	}
-	for _, first := range []*model.DBInfo{a, b} {
-		t.Run(first.Name.O, func(t *testing.T) {
-			other := a
-			if first == a {
-				other = b
-			}
+	type marker struct{ db, table int64 }
+	for name, markers := range map[string][]marker{
+		"a":              {{a.ID, 0}, {b.ID, 0}},
+		"b":              {{b.ID, 0}, {a.ID, 0}},
+		"deletion first": {{b.ID, 30}, {b.ID, 0}, {a.ID, 0}},
+	} {
+		t.Run(name, func(t *testing.T) {
 			p := newPersistentStorageForTest(t.TempDir(), initial)
 			defer p.close()
 			p.kvStorage = source
-			for i, db := range []*model.DBInfo{first, other} {
-				raw, err := p.reloadCatalog(ctx, v.Ver+uint64(i), int64(i+1), db.ID, 0)
+			for i, marker := range markers {
+				raw, err := p.reloadCatalog(ctx, v.Ver+uint64(i), int64(i+1), marker.db, marker.table)
 				require.NoError(t, err)
 				trigger, ok, err := buildDDLEventForCatalog(raw, nil, common.DDLSpanTableID)
 				require.NoError(t, err)
@@ -354,7 +362,7 @@ func TestPitrScopedExchangePartition(t *testing.T) {
 				require.Empty(t, trigger.NeedAddedTables)
 				require.Nil(t, trigger.NeedDroppedTables)
 				if i == 0 {
-					if first == a {
+					if marker.db != b.ID || marker.table != 0 {
 						require.Empty(t, p.tablesDDLHistory[31], "unrelated tables must wait for their own database refresh")
 					}
 					require.ElementsMatch(t, []commonEvent.SchemaIDChange{
@@ -367,14 +375,15 @@ func TestPitrScopedExchangePartition(t *testing.T) {
 					require.Nil(t, trigger.BlockedTables)
 				}
 			}
-			duplicate, err := p.reloadCatalog(ctx, v.Ver+2, 3, b.ID, 22)
+			end := v.Ver + uint64(len(markers))
+			duplicate, err := p.reloadCatalog(ctx, end, int64(len(markers)+1), b.ID, 22)
 			require.NoError(t, err)
 			require.Nil(t, duplicate)
 			require.Contains(t, p.partitionMap[20], int64(21))
 			require.Contains(t, p.partitionMap[20], int64(30))
 			require.NotContains(t, p.partitionMap[20], int64(22))
 			require.Equal(t, b.ID, p.tableMap[22].SchemaID)
-			tables, err := p.getAllPhysicalTables(v.Ver+2, nil, nil)
+			tables, err := p.getAllPhysicalTables(end, nil, nil)
 			require.NoError(t, err)
 			owners := map[int64]string{}
 			for _, table := range tables {
@@ -424,13 +433,22 @@ func TestPitrScopedExchangePartition(t *testing.T) {
 	require.NoError(t, txn.Commit(ctx))
 	v, err = source.CurrentVersion(kv.GlobalTxnScope)
 	require.NoError(t, err)
-	for _, order := range []string{"abc", "acb", "bac", "bca", "cab", "cba"} {
-		t.Run(order, func(t *testing.T) {
+	for name, markers := range map[string][]marker{
+		"abc":             {{a.ID, 0}, {b.ID, 0}, {c.ID, 0}},
+		"acb":             {{a.ID, 0}, {c.ID, 0}, {b.ID, 0}},
+		"bac":             {{b.ID, 0}, {a.ID, 0}, {c.ID, 0}},
+		"bca":             {{b.ID, 0}, {c.ID, 0}, {a.ID, 0}},
+		"cab":             {{c.ID, 0}, {a.ID, 0}, {b.ID, 0}},
+		"cba":             {{c.ID, 0}, {b.ID, 0}, {a.ID, 0}},
+		"delete b then c": {{b.ID, 30}, {c.ID, 32}, {b.ID, 0}, {c.ID, 0}, {a.ID, 0}},
+		"delete c then b": {{c.ID, 32}, {b.ID, 30}, {c.ID, 0}, {b.ID, 0}, {a.ID, 0}},
+	} {
+		t.Run(name, func(t *testing.T) {
 			p := newPersistentStorageForTest(t.TempDir(), initial)
 			defer p.close()
 			p.kvStorage = source
-			for i, db := range order {
-				raw, err := p.reloadCatalog(ctx, v.Ver+uint64(i), int64(i+1), initial[db-'a'].dbInfo.ID, 0)
+			for i, marker := range markers {
+				raw, err := p.reloadCatalog(ctx, v.Ver+uint64(i), int64(i+1), marker.db, marker.table)
 				require.NoError(t, err)
 				ddl, _, err := buildDDLEventForCatalog(raw, nil, common.DDLSpanTableID)
 				require.NoError(t, err)
