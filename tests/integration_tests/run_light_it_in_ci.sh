@@ -4,10 +4,6 @@ set -eo pipefail
 
 CUR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
-sink_type=$1
-group=$2
-group_num=${group#G}
-
 # This file is used for running light integration tests in CI pipelines.
 # If we implement a new test case, which is light, we should add it to this file.
 # If the new test case is heavy, please add it to run_heavy_it_in_ci.sh.
@@ -56,14 +52,14 @@ mysql_groups=(
 	# G11
 	'pause_changefeed_with_long_time_ddl kill_owner_with_ddl multi_tables_ddl ddl_attributes multi_cdc_cluster fail_over_ddl_L rename_atomic'
 	# G12
-	# ds_memory_control
 	'update_changefeed_check_config row_format tiflash multi_rocks fail_over_ddl_M correctness_for_shared_column_schema partial_index'
 	# G13
 	'cli_with_auth fail_over_ddl_N maintainer_failover_when_operator cli_missing_keyspace_error changefeed_query_toml_api'
 	# G14
 	"batch_add_table batch_update_to_no_batch batch_dml_with_filter fail_over_ddl_O"
 	# G15
-	'split_region changefeed_resume_with_checkpoint_ts autorandom gc_safepoint foreign_key_check old_arch_compatibility bootstrap_retry_after_error'
+	"split_region changefeed_resume_with_checkpoint_ts autorandom gc_safepoint \
+foreign_key_check old_arch_compatibility bootstrap_retry_after_error mysql_txn_order"
 )
 
 # Resource allocation for kafka light integration tests in CI pipelines:
@@ -182,7 +178,15 @@ storage_groups=(
 
 # Source shared functions and check test coverage
 source "$CUR/_utils/check_coverage.sh"
+if [[ $1 == --list-cases ]]; then
+	list_test_cases
+	exit 0
+fi
 check_test_coverage "$CUR"
+
+sink_type=$1
+group=$2
+group_num=${group#G}
 
 case "$sink_type" in
 mysql) groups=("${mysql_groups[@]}") ;;
