@@ -634,6 +634,7 @@ func TestUpdateOnlyColumnsVirtualColumnOffsets(t *testing.T) {
 		{"consecutive virtuals", newTable(id, v, v2, amount, version), []any{1, nil, nil, nil, 1}, []any{1, nil, nil, 100, 1}, false},
 		{"version before virtual", newTable(id, version, v, name), []any{1, 1, nil, "alice"}, []any{1, 2, nil, "alice"}, true},
 		{"null before virtual", newTable(id, amount, v, version), []any{1, 100, nil, 1}, []any{1, nil, nil, 2}, false},
+		{"null after virtual", newTable(id, v, version, amount), []any{1, nil, 1, 100}, []any{1, nil, 2, nil}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// In #7158 the chunk holds the INSERT followed by both images of the UPDATE.
@@ -753,6 +754,7 @@ func TestShouldIgnoreDMLByUpdateOnlyColumnsWithJSON(t *testing.T) {
 		{"JSON type changed", []string{"version"}, newRow(1.0, 2), false},
 		{"ignored virtual key dependency changed", []string{"version", "payload"}, newRow(1.0, 2), false},
 		{"only version changed", []string{"version"}, newRow(int64(1), 2), true},
+		{"ignored virtual key dependency unchanged", []string{"version", "payload"}, newRow(int64(1), 2), true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f, err := NewFilter(&config.FilterConfig{
