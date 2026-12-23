@@ -20,6 +20,7 @@ a unique key on non-null columns unless `force-replicate` is enabled.
 | TiDB operation | How TiCDC tracks the result table | Kafka output for the MV |
 | --- | --- | --- |
 | `CREATE MATERIALIZED VIEW` | Record the result table ID | `CREATE TABLE` for the result schema |
+| `ALTER MATERIALIZED VIEW ... COMMENT` | Update the result table comment | `ALTER TABLE ... COMMENT` |
 | `REFRESH ... FAST` | Keep the same table ID | Row changes written by the refresh |
 | `REFRESH ... COMPLETE OUT OF PLACE` | Switch to the new table ID at commit | No event for the switch |
 | `DROP MATERIALIZED VIEW` | Remove the mapping | `DROP TABLE` |
@@ -49,7 +50,7 @@ rule when validating a changefeed, loading tables at startup and processing
 subsequent DDL. All changefeeds exclude MLogs and shadow tables.
 `force-replicate` only relaxes the key requirement.
 
-### Create and drop
+### Create, alter and drop
 
 The schema store reads the MV ID and result schema from the create job
 arguments because the job's binlog metadata can describe a base table.
@@ -61,6 +62,10 @@ An ordinary table created with `CREATE TABLE t LIKE mv` can be selected
 independently of the MV. TiCDC builds a standalone `CREATE TABLE` from
 the schema of `t` so the DDL can proceed without an MV dispatcher or a
 copy of the MV downstream.
+
+When a user changes an MV's comment, TiCDC generates `ALTER TABLE ... COMMENT`
+from the comment stored by TiDB. If the same statement also changes the
+refresh schedule, only the comment is sent to Kafka.
 
 Dropping an MV reuses the ordinary table drop path. When the job carries
 only the table ID, the schema store looks up the schema immediately before

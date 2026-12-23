@@ -189,9 +189,12 @@ upstream "CREATE DATABASE mv_simple; USE mv_simple;
 	CREATE MATERIALIZED VIEW LOG ON src(g,v);
 	CREATE MATERIALIZED VIEW totals(g,s,n) REFRESH FAST AS
 		SELECT g,SUM(v),COUNT(*) FROM src GROUP BY g;
+	ALTER MATERIALIZED VIEW totals COMMENT = 'owner''s totals';
 	INSERT INTO src VALUES (1,1,10);
 	REFRESH MATERIALIZED VIEW totals FAST;"
 wait_for_simple_rows "1:10:1"
+[[ "$(downstream "SELECT TABLE_COMMENT FROM information_schema.tables
+	WHERE table_schema='mv_simple' AND table_name='totals'")" == "owner's totals" ]]
 
 # Keep group 1 across the switch, skip shadow-only group 2 and decode group 3.
 old_id=$(get_table_id mv_simple totals)

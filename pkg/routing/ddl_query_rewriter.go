@@ -227,7 +227,7 @@ func routeDatabaseName(name *ast.CIStr, router Router) (bool, error) {
 // Returned DDL uses StringSingleQuotes, KeyWordUppercase and NameBackQuotes.
 func restoreDDLStmt(stmt ast.StmtNode) (string, error) {
 	bf := &bytes.Buffer{}
-	err := stmt.Restore(&format.RestoreCtx{
+	ctx := &format.RestoreCtx{
 		// TiDB stores the original SQL in sessionctx.QueryString and copies it into
 		// DDL job.Query:
 		// https://github.com/pingcap/tidb/blob/8f2630e53d5d/pkg/session/session.go#L2905
@@ -237,8 +237,16 @@ func restoreDDLStmt(stmt ast.StmtNode) (string, error) {
 		// charset handling consistent with CDC's DDL query normalization.
 		Flags: format.DefaultRestoreFlags | format.RestoreTiDBSpecialComment | format.RestoreStringWithoutDefaultCharset,
 		In:    bf,
-	})
-	if err != nil {
+	}
+	// ALTER TABLE ... COMMENT stores the decoded string directly on the
+	// option. A trailing backslash would escape the closing quote on replay.
+	if alter, ok := stmt.(*ast.AlterTableStmt); ok && len(alter.Specs) == 1 {
+		spec := alter.Specs[0]
+		if spec.Tp == ast.AlterTableOption && len(spec.Options) == 1 && spec.Options[0].Tp == ast.TableOptionComment {
+			ctx.Flags |= format.RestoreStringEscapeBackslash
+		}
+	}
+	if err := stmt.Restore(ctx); err != nil {
 		return "", errors.WrapError(errors.ErrTableRoutingFailed, err)
 	}
 	return bf.String(), nil

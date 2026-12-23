@@ -25,7 +25,11 @@ import (
 	"github.com/pingcap/ticdc/pkg/config"
 	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/filter"
+	"github.com/pingcap/ticdc/pkg/sink/codec"
+	codecCommon "github.com/pingcap/ticdc/pkg/sink/codec/common"
 	"github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/parser"
+	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/stretchr/testify/require"
 	"github.com/tinylib/msgp/msgp"
@@ -193,6 +197,73 @@ func TestDDLIgnoreSQLForMaterializedView(t *testing.T) {
 			require.Equal(t, "DROP TABLE `test`.`mv`", events[1].Query)
 			require.NotNil(t, events[1].NeedDroppedTables)
 			require.Equal(t, []int64{200}, events[1].NeedDroppedTables.TableIDs)
+		})
+	}
+}
+
+func TestMaterializedViewCommentDDL(t *testing.T) {
+	const query = `ALTER MATERIALIZED VIEW mv COMMENT = 'owner''s \\notes\\', REFRESH NEXT 300`
+	const comment = `owner's \notes\`
+	info := newEligibleMaterializedViewTableInfoForTest(200, "mv", []int64{150}, "SELECT a, COUNT(*) FROM t GROUP BY a")
+	info.Comment = comment
+	job := &model.Job{
+		Type:       model.ActionModifyTableComment,
+		SchemaID:   1,
+		TableID:    info.ID,
+		Query:      query,
+		BinlogInfo: &model.HistoryInfo{TableInfo: info, FinishedTS: 1020},
+	}
+	raw, err := buildPersistedDDLEventForNormalDDLOnSingleTable(buildPersistedDDLEventFuncArgs{
+		job:         job,
+		databaseMap: map[int64]*BasicDatabaseInfo{1: {Name: "test"}},
+		tableMap:    map[int64]*BasicTableInfo{info.ID: {SchemaID: 1, Name: "mv", Kind: TableKindMaterializedView}},
+	})
+	require.NoError(t, err)
+	f, err := filter.NewFilter(&config.FilterConfig{
+		Rules: []string{"test.mv"},
+		EventFilters: []*config.EventFilterRule{{
+			Matcher:   []string{"test.mv"},
+			IgnoreSQL: []string{"^" + regexp.QuoteMeta(query) + "$"},
+		}},
+	}, "UTC", false, false)
+	require.NoError(t, err)
+	ignored, ok, err := buildTableDDLEvent(&raw, f, nil, info.ID)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.True(t, ignored.NotSync)
+
+	ddl, ok, err := buildTableDDLEvent(&raw, nil, nil, info.ID)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.False(t, ddl.NotSync)
+	stmt, err := parser.New().ParseOneStmt(ddl.Query, "", "")
+	require.NoError(t, err)
+	require.IsType(t, &ast.AlterTableStmt{}, stmt)
+	alter := stmt.(*ast.AlterTableStmt)
+	require.Equal(t, "test", alter.Table.Schema.O)
+	require.Equal(t, "mv", alter.Table.Name.O)
+	require.Len(t, alter.Specs, 1)
+	require.Len(t, alter.Specs[0].Options, 1)
+	require.Equal(t, ast.TableOptionComment, alter.Specs[0].Options[0].Tp)
+	require.Equal(t, comment, alter.Specs[0].Options[0].StrValue)
+
+	// Both consumers infer the DDL action by parsing the SQL on the wire.
+	for _, protocol := range []config.Protocol{config.ProtocolCanalJSON, config.ProtocolSimple} {
+		t.Run(protocol.String(), func(t *testing.T) {
+			cfg := codecCommon.NewConfig(protocol)
+			encoder, err := codec.NewEventEncoder(cfg, nil, nil)
+			require.NoError(t, err)
+			msg, err := encoder.EncodeDDLEvent(&ddl)
+			require.NoError(t, err)
+			decoder, err := codec.NewEventDecoder(t.Context(), cfg, "topic", nil, nil, nil)
+			require.NoError(t, err)
+			decoder.AddKeyValue(msg.Key, msg.Value)
+			kind, ok := decoder.HasNext()
+			require.True(t, ok)
+			require.Equal(t, codecCommon.MessageTypeDDL, kind)
+			decoded := decoder.NextDDLEvent()
+			require.Equal(t, model.ActionModifyTableComment, decoded.GetDDLType())
+			require.Equal(t, ddl.Query, decoded.Query)
 		})
 	}
 }

@@ -39,6 +39,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/charset"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/types"
+	"github.com/pingcap/tidb/pkg/util/sqlescape"
 	"go.uber.org/zap"
 )
 
@@ -355,7 +356,7 @@ var allDDLHandlers = map[model.ActionType]*persistStorageDDLHandler{
 		updateSchemaMetadataFunc:   updateSchemaMetadataIgnore,
 		iterateEventTablesFunc:     iterateEventTablesForSingleTableDDL,
 		extractTableInfoFunc:       extractTableInfoFuncForSingleTableDDL,
-		buildDDLEventFunc:          buildDDLEventForNormalDDLOnSingleTable,
+		buildDDLEventFunc:          buildDDLEventForModifyTableComment,
 	},
 	model.ActionRenameIndex: {
 		buildPersistedDDLEventFunc: buildPersistedDDLEventForNormalDDLOnSingleTable,
@@ -3121,6 +3122,20 @@ func buildDDLEventForDropMaterializedView(rawEvent *PersistedDDLEvent, tableFilt
 		return ddlEvent, ok, err
 	}
 	ddlEvent.Type = byte(model.ActionDropTable)
+	return ddlEvent, true, nil
+}
+
+func buildDDLEventForModifyTableComment(
+	rawEvent *PersistedDDLEvent, tableFilter filter.Filter, tableID int64,
+) (commonEvent.DDLEvent, bool, error) {
+	ddlEvent, ok, err := buildDDLEventForNormalDDLOnSingleTable(rawEvent, tableFilter, tableID)
+	if err != nil || !ok || !isMaterializedViewTable(rawEvent.TableInfo) {
+		return ddlEvent, ok, err
+	}
+	// ALTER MATERIALIZED VIEW can also change the refresh schedule. Emit only
+	// the comment applied by this job after filtering the original statement.
+	ddlEvent.Query = sqlescape.MustEscapeSQL("ALTER TABLE %n.%n COMMENT = %?",
+		rawEvent.SchemaName, rawEvent.TableName, rawEvent.TableInfo.Comment)
 	return ddlEvent, true, nil
 }
 
