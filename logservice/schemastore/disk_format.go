@@ -1147,9 +1147,8 @@ func loadAllPhysicalTablesAtTs(
 		if model.ActionType(ddlEvent.Type) == model.ActionRefreshMeta {
 			catalogs[ddlEvent.FinishedTs] = newCatalogIndex(&ddlEvent)
 		}
-		// PiTR admissions skip downstream SQL and therefore have no per-table
-		// ddl_ts. Recover their boundaries in this pass, without replaying
-		// already executed ordinary DDLs against the current changefeed filter.
+		// Recover snapshot boundaries even when downstream DDL timestamps
+		// are unavailable. Do not revalidate ordinary DDLs with today's filter.
 		if model.ActionType(ddlEvent.Type) == model.ActionRefreshMeta || ddlEvent.BRMetadataOnly {
 			ddl, ok, err := buildDDLEvent(&ddlEvent, tableFilter, nil, common.DDLSpanTableID)
 			if err != nil {

@@ -202,14 +202,19 @@ registration handshake. The Dispatcher reports the failure to the Maintainer.
 This path works even when the Table Trigger and the new Dispatcher run on
 different captures.
 
-A `NotSync` refresh skips the per-table MySQL `ddl_ts_v1` write. An unrelated
-DDL can advance the Table Trigger past R while the changefeed checkpoint
-still precedes R. During bootstrap, the Maintainer reads the filtered DDL
-history between those two timestamps. For a restored table already in the
-snapshot, it uses the snapshot's current schema and starts missing spans at R.
-For example, with a checkpoint of 90, a restore at 100 and a Table Trigger at
-120, a new span starts at 100 so it can read the write at 105. A surviving
-span keeps its own progress.
+A `NotSync` refresh skips the user DDL. When the refresh adds tables and
+MySQL DDL timestamps are enabled, the writer records the Table Trigger and
+the added physical IDs together in `ddl_ts_v1`. Existing spans keep their
+own progress. Recording the admission while the original filter is active
+matters when a restore renames a table into the changefeed. After a filter
+change, both names may match and the snapshot alone cannot tell when the
+table joined.
+
+SchemaStore also derives admission timestamps during snapshot replay.
+The Maintainer uses these for missing spans and preserves live spans.
+For example, if the checkpoint is 90 and the table joined at 100, MySQL
+recovery starts the table at 100 even if the new filter caused the
+Maintainer to request 90. This includes the write at 105.
 
 ## Handling BR Repair DDL
 

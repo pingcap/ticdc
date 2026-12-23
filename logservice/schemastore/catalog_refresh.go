@@ -34,10 +34,15 @@ import (
 	"go.uber.org/zap"
 )
 
+type catalogRefresh struct {
+	event        *PersistedDDLEvent
+	fingerprints map[int64][32]byte
+}
+
 // Reuse a persisted refresh on retry so the original before/after transition
 // is preserved. On first delivery, read the TiKV snapshot at the diff commit.
 // Both global and scoped BR markers use this path.
-func (p *persistentStorage) reloadCatalog(ctx context.Context, ts uint64, version, schemaID, tableID int64) (*PersistedDDLEvent, error) {
+func (p *persistentStorage) prepareCatalog(ctx context.Context, ts uint64, version, schemaID, tableID int64) (*catalogRefresh, error) {
 	snap := p.db.NewSnapshot()
 	persisted, err := lookupPersistedDDLEvent(snap, ts, p.encryptionManager, p.keyspaceID)
 	_ = snap.Close()
@@ -50,7 +55,7 @@ func (p *persistentStorage) reloadCatalog(ctx context.Context, ts uint64, versio
 		if model.ActionType(persisted.Type) != model.ActionRefreshMeta {
 			return nil, errors.ErrChangefeedUnretryable.GenWithStack("catalog refresh collides with DDL at %d", ts)
 		}
-		return persisted, nil
+		return &catalogRefresh{event: persisted}, nil
 	}
 	failpoint.Inject("failCatalogSnapshotRead", func() {
 		failpoint.Return(nil, errors.ErrMetaOpFailed.GenWithStack("injected catalog snapshot read failure"))
@@ -93,10 +98,20 @@ func (p *persistentStorage) reloadCatalog(ctx context.Context, ts uint64, versio
 	if err := p.captureCatalogBefore(ctx, reader, raw, schemaID, tableID); err != nil {
 		return nil, err
 	}
+	return &catalogRefresh{event: raw, fingerprints: fingerprints}, nil
+}
+
+func (p *persistentStorage) applyCatalog(refresh *catalogRefresh) error {
+	if refresh.fingerprints == nil {
+		// Already persisted and applied by replay.
+		return nil
+	}
+	raw := refresh.event
+	ts := raw.FinishedTs
 	// One atomic record for every database at this boundary avoids overwriting
 	// another database's event under the same commit-ts key.
 	if err := writePersistedDDLEventWithEncryption(p.db, raw, p.encryptionManager, p.keyspaceID); err != nil {
-		return nil, errors.WrapError(errors.ErrMarshalFailed, err)
+		return errors.WrapError(errors.ErrMarshalFailed, err)
 	}
 	failpoint.Inject("pauseAfterPersistingCatalog", func(v failpoint.Value) {
 		// TestInfra uses return(0) to observe earlier records before crashing
@@ -142,8 +157,8 @@ func (p *persistentStorage) reloadCatalog(ctx context.Context, ts uint64, versio
 			delete(p.catalogFingerprints, info.ID)
 		}
 	}
-	maps.Copy(p.catalogFingerprints, fingerprints)
-	return raw, nil
+	maps.Copy(p.catalogFingerprints, refresh.fingerprints)
+	return nil
 }
 
 // readCatalogScope performs point reads when the refresh names an object.

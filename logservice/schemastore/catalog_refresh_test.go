@@ -33,6 +33,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func (p *persistentStorage) reloadCatalog(ctx context.Context, ts uint64, version, schemaID, tableID int64) (*PersistedDDLEvent, error) {
+	refresh, err := p.prepareCatalog(ctx, ts, version, schemaID, tableID)
+	if err != nil || refresh == nil {
+		return nil, err
+	}
+	return refresh.event, p.applyCatalog(refresh)
+}
+
 func TestPitrCatalogHistoricalScopeAndRetry(t *testing.T) {
 	kvStore, err := mockstore.NewMockStore()
 	require.NoError(t, err)

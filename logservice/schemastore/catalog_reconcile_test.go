@@ -21,7 +21,9 @@ import (
 	"github.com/pingcap/ticdc/pkg/common"
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/config"
+	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/filter"
+	"github.com/pingcap/ticdc/pkg/pdutil"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
@@ -330,16 +332,17 @@ func TestPitrScopedExchangePartition(t *testing.T) {
 	v, err := source.CurrentVersion(kv.GlobalTxnScope)
 	require.NoError(t, err)
 
+	initial := []mockDBInfo{
+		{dbInfo: a, tables: []*model.TableInfo{parts(22)}},
+		{dbInfo: b, tables: []*model.TableInfo{newEligibleTableInfoForTest(30, "t"), newEligibleTableInfoForTest(31, "unrelated")}},
+	}
 	for _, first := range []*model.DBInfo{a, b} {
 		t.Run(first.Name.O, func(t *testing.T) {
 			other := a
 			if first == a {
 				other = b
 			}
-			p := newPersistentStorageForTest(t.TempDir(), []mockDBInfo{
-				{dbInfo: a, tables: []*model.TableInfo{parts(22)}},
-				{dbInfo: b, tables: []*model.TableInfo{newEligibleTableInfoForTest(30, "t"), newEligibleTableInfoForTest(31, "unrelated")}},
-			})
+			p := newPersistentStorageForTest(t.TempDir(), initial)
 			defer p.close()
 			p.kvStorage = source
 			for i, db := range []*model.DBInfo{first, other} {
@@ -379,6 +382,70 @@ func TestPitrScopedExchangePartition(t *testing.T) {
 				owners[table.TableID] = table.TableName
 			}
 			require.Equal(t, map[int64]string{21: "p", 22: "t", 30: "p", 31: "unrelated"}, owners)
+		})
+	}
+
+	t.Run("failed exchange peer", func(t *testing.T) {
+		p := newPersistentStorageForTest(t.TempDir(), initial)
+		defer p.close()
+		p.kvStorage = source
+		s := &keyspaceSchemaStore{ctx: ctx, pdClock: pdutil.NewClock4Test(), dataStorage: p, unsortedCache: newDDLCache()}
+		s.recordSchemaError(95, a.ID, 0, errors.ErrSnapshotLostByGC.GenWithStackByArgs(95, 96))
+		s.resolvedTs.Store(96)
+		s.pendingResolvedTs.Store(v.Ver)
+		s.unsortedCache.addDDLEvent(DDLJobWithCommitTs{CommitTs: v.Ver, Job: &model.Job{
+			Type: model.ActionRefreshMeta, SchemaID: b.ID, BinlogInfo: &model.HistoryInfo{FinishedTS: v.Ver, SchemaVersion: 2},
+		}})
+		s.tryUpdateResolvedTs()
+		require.True(t, s.ingestionStopped.Load())
+		require.Equal(t, v.Ver-1, s.resolvedTs.Load())
+		require.NotNil(t, s.schemaErrorForTable(22, 96))
+		require.Nil(t, s.schemaErrorForTable(30, 96))
+		require.NotNil(t, s.schemaErrorForTable(30, v.Ver))
+		require.Contains(t, p.partitionMap[20], int64(22))
+		snap := p.db.NewSnapshot()
+		defer snap.Close()
+		raw, err := lookupPersistedDDLEvent(snap, v.Ver, nil, 0)
+		require.NoError(t, err)
+		require.Nil(t, raw)
+	})
+
+	// Exchange the same partition first with C.u, then B.t. All three
+	// owners must change at the first marker, regardless of its scope.
+	c := &model.DBInfo{ID: 12, Name: ast.NewCIStr("c")}
+	initial = append(initial, mockDBInfo{dbInfo: c, tables: []*model.TableInfo{newEligibleTableInfoForTest(32, "u")}})
+	txn, err = source.Begin()
+	require.NoError(t, err)
+	m = meta.NewMutator(txn)
+	require.NoError(t, m.CreateDatabase(c))
+	require.NoError(t, m.DropTableOrView(b.ID, 22))
+	require.NoError(t, m.CreateTableOrView(b.ID, newEligibleTableInfoForTest(32, "t")))
+	require.NoError(t, m.CreateTableOrView(c.ID, newEligibleTableInfoForTest(22, "u")))
+	require.NoError(t, txn.Commit(ctx))
+	v, err = source.CurrentVersion(kv.GlobalTxnScope)
+	require.NoError(t, err)
+	for _, order := range []string{"abc", "acb", "bac", "bca", "cab", "cba"} {
+		t.Run(order, func(t *testing.T) {
+			p := newPersistentStorageForTest(t.TempDir(), initial)
+			defer p.close()
+			p.kvStorage = source
+			for i, db := range order {
+				raw, err := p.reloadCatalog(ctx, v.Ver+uint64(i), int64(i+1), initial[db-'a'].dbInfo.ID, 0)
+				require.NoError(t, err)
+				ddl, _, err := buildDDLEventForCatalog(raw, nil, common.DDLSpanTableID)
+				require.NoError(t, err)
+				require.Empty(t, ddl.NeedAddedTables)
+				require.Nil(t, ddl.NeedDroppedTables)
+				if i == 0 {
+					require.ElementsMatch(t, []commonEvent.SchemaIDChange{
+						{TableID: 22, OldSchemaID: a.ID, NewSchemaID: c.ID},
+						{TableID: 30, OldSchemaID: b.ID, NewSchemaID: a.ID},
+						{TableID: 32, OldSchemaID: c.ID, NewSchemaID: b.ID},
+					}, ddl.UpdatedSchemas)
+				} else {
+					require.Nil(t, ddl.BlockedTables)
+				}
+			}
 		})
 	}
 }

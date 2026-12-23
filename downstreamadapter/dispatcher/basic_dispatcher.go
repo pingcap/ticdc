@@ -29,6 +29,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/config"
 	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/routing"
+	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	tidbTypes "github.com/pingcap/tidb/pkg/types"
 	"go.uber.org/atomic"
@@ -357,14 +358,10 @@ func (d *BasicDispatcher) InitializeTableSchemaStore(schemaInfo []*heartbeatpb.S
 // AddBlockEventToSink writes a block event to downstream.
 // Must make sure the previous events have been flushed to downstream before calling this function
 func (d *BasicDispatcher) AddBlockEventToSink(event commonEvent.BlockEvent) error {
-	// For ddl event, we need to check whether it should be sent to downstream.
-	// It may be marked as not sync by filter when building the event.
-	if event.GetType() == commonEvent.TypeDDLEvent {
-		ddl := event.(*commonEvent.DDLEvent)
-		// If NotSync is true, it means the DDL should not be sent to downstream.
-		// So we just call PassBlockEventToSink to update the table progress and call the postFlush func.
-		if ddl.NotSync {
-			log.Info("ignore DDL by NotSync", zap.Stringer("dispatcherID", d.id), zap.String("ddl", ddl.GetDDLQuery()))
+	if ddl, ok := event.(*commonEvent.DDLEvent); ok && ddl.NotSync {
+		// Only MySQL needs a durable record of the tables admitted by this
+		// refresh. A new filter at restart cannot reconstruct the old decision.
+		if ddl.GetDDLType() != model.ActionRefreshMeta || len(ddl.NeedAddedTables) == 0 || d.sink.SinkType() != common.MysqlSinkType {
 			d.PassBlockEventToSink(event)
 			return nil
 		}
@@ -1153,15 +1150,8 @@ func (d *BasicDispatcher) DealWithBlockEvent(event commonEvent.BlockEvent) {
 		d.offerBlockStatus(status)
 	})
 
-	// dealing with events which update schema ids
-	// Only rename table and rename tables may update schema ids(rename db1.table1 to db2.table2)
-	// Here we directly update schema id of dispatcher when we begin to handle the ddl event,
-	// but not waiting maintainer response for ready to write/pass the ddl event.
-	// Because the schemaID of each dispatcher is only use to dealing with the db-level ddl event(like drop db) or drop table.
-	// Both the rename table/rename tables, drop table and db-level ddl event will be send to the table trigger event dispatcher in order.
-	// So there won't be a related db-level ddl event is in dealing when we get update schema id events.
-	// Thus, whether to update schema id before or after current ddl event is not important.
-	// To make it easier, we choose to directly update schema id here.
+	// Renames and catalog refreshes can move individual spans. The table
+	// trigger orders them before any subsequent database-wide barrier.
 	if event.GetUpdatedSchemas() != nil && !d.IsTableTriggerDispatcher() {
 		for _, schemaIDChange := range event.GetUpdatedSchemas() {
 			if schemaIDChange.TableID == d.tableSpan.TableID {
@@ -1173,7 +1163,7 @@ func (d *BasicDispatcher) DealWithBlockEvent(event commonEvent.BlockEvent) {
 					return
 				} else {
 					d.schemaID = schemaIDChange.NewSchemaID
-					d.schemaIDToDispatchers.Update(schemaIDChange.OldSchemaID, schemaIDChange.NewSchemaID)
+					d.schemaIDToDispatchers.Update(schemaIDChange.OldSchemaID, schemaIDChange.NewSchemaID, d.id)
 					return
 				}
 			}

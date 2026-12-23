@@ -48,8 +48,9 @@ func (p *persistentStorage) includeExchangePeers(
 	if schemaID <= 0 {
 		return nil
 	}
-	// Follow physical IDs across the affected tables only. A partitioned
-	// table can exchange different partitions with several other databases.
+	// A newly selected standalone table can itself have taken another
+	// table's ID. Follow that ID back to its previous owner exactly once.
+	visited := make(map[int64]bool)
 	for pending := raw.Catalog; len(pending) > 0; {
 		physical := make(map[int64]bool)
 		for _, db := range pending {
@@ -64,9 +65,10 @@ func (p *persistentStorage) includeExchangePeers(
 		p.mu.RLock()
 		include := func(id int64) {
 			info := p.tableMap[id]
-			if selected[id] || info == nil || (info.SchemaID == schemaID && tableID <= 0) {
+			if visited[id] || info == nil || (info.SchemaID == schemaID && (tableID <= 0 || id == tableID)) {
 				return
 			}
+			visited[id] = true
 			selected[id] = true
 			peerIDs[id] = true
 			if peers[info.SchemaID] == nil {

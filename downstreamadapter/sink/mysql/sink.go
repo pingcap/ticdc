@@ -417,6 +417,18 @@ func (s *Sink) WriteBlockEvent(event commonEvent.BlockEvent) error {
 	switch event.GetType() {
 	case commonEvent.TypeDDLEvent:
 		ddl := event.(*commonEvent.DDLEvent)
+		if ddl.NotSync {
+			// Commit admissions with the trigger so a replay cannot overwrite
+			// a newer table-only DDL. Leave other barrier participants alone.
+			err = s.ddlWriter.FlushDDLTs(&commonEvent.DDLEvent{
+				FinishedTs: ddl.FinishedTs,
+				BlockedTables: &commonEvent.InfluencedTables{
+					InfluenceType: commonEvent.InfluenceTypeNormal, TableIDs: []int64{common.DDLSpanTableID},
+				},
+				NeedAddedTables: ddl.NeedAddedTables,
+			})
+			break
+		}
 		// In enable-active-active mode, TiCDC maintains a downstream progress table for
 		// hard delete safety checks. DDLs that drop/rename tables must also clean up the
 		// corresponding progress rows by TiCDC. The cleanup is idempotent and must run before

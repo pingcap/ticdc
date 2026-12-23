@@ -154,3 +154,18 @@ func (s *keyspaceSchemaStore) failedDependency(job *model.Job) (skip bool, err e
 	}
 	return false, nil
 }
+
+func (s *keyspaceSchemaStore) failedCatalogDependency(event *PersistedDDLEvent) error {
+	s.schemaErrorMu.RLock()
+	defer s.schemaErrorMu.RUnlock()
+	for _, failure := range s.schemaErrors {
+		for _, catalogs := range [][]SchemaCatalog{event.CatalogBefore, event.Catalog} {
+			for _, db := range catalogs {
+				if db.SchemaID == failure.SchemaID {
+					return failure.Err
+				}
+			}
+		}
+	}
+	return nil
+}

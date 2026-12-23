@@ -241,8 +241,19 @@ func (s *keyspaceSchemaStore) tryUpdateResolvedTs() {
 
 		err := event.Err
 		if err == nil && event.Job.Type == model.ActionRefreshMeta {
-			_, err = s.dataStorage.reloadCatalog(
+			var refresh *catalogRefresh
+			refresh, err = s.dataStorage.prepareCatalog(
 				s.ctx, event.CommitTs, event.Job.BinlogInfo.SchemaVersion, event.Job.SchemaID, event.Job.TableID)
+			if err == nil && refresh != nil {
+				// A scoped refresh may discover other owners during reconciliation.
+				// Check both sides before publishing any part of the exchange.
+				if dependencyErr := s.failedCatalogDependency(refresh.event); dependencyErr != nil {
+					s.recordSchemaError(event.CommitTs, 0, 0, dependencyErr)
+					pendingTs = s.stopIngestion(resolvedTs, event.CommitTs)
+					break
+				}
+				err = s.dataStorage.applyCatalog(refresh)
+			}
 		} else if err == nil {
 			err = s.dataStorage.handleDDLJobWithRestore(event.Job, isBRMetadataOnlyDDL(event.Job))
 		}
