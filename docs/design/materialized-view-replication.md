@@ -106,6 +106,12 @@ both changes take effect at commit timestamp T.
    Sending a truncate would erase the consumer's rows without supplying
    the replacement result.
 
+Simple consumers look up the schema version referenced by each row. TiDB
+assigns the replacement table a new version even when the columns stay the
+same. Each Simple encoder group sends a `BOOTSTRAP` message before its first
+row for an MV table ID and schema version, even when periodic bootstrap is
+disabled. This message carries the schema without executing any SQL.
+
 If TiDB inserts a row into table 300 before T and updates it after T,
 Kafka receives only the update under the MV's original name.
 

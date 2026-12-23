@@ -2,7 +2,7 @@
 
 set -euo pipefail
 
-# Run both feeds against the same DDL history. Only the Kafka job needs a broker.
+# The Kafka suite also checks that a MySQL changefeed excludes MVs.
 if [ "$1" != kafka ]; then
 	exit 0
 fi
@@ -73,6 +73,19 @@ cutover() {
 	echo "Cutover replaced parent $old_parent with $parent, output log $old_log with $new_log"
 	[[ "$old_parent" != "$parent" && -n "$old_log" && -n "$new_log" && "$old_log" != "$new_log" ]]
 	check_routing "$parent" "$child"
+}
+
+wait_for_simple_rows() {
+	local expected=$1 actual
+	local query="SELECT GROUP_CONCAT(CONCAT(g, ':', s, ':', n) ORDER BY g) FROM mv_simple.totals"
+	for _ in $(seq 1 90); do
+		if actual=$(downstream "$query" 2>&1) && [[ "$actual" == "$expected" ]]; then
+			return
+		fi
+		sleep 1
+	done
+	echo "Simple consumer produced $actual, expected $expected" >&2
+	return 1
 }
 
 trap 'stop_test "$WORK_DIR"' EXIT
@@ -157,5 +170,40 @@ check_routing
 upstream "CREATE TABLE mv_it.mv_done(id INT PRIMARY KEY); INSERT INTO mv_it.mv_done VALUES (1)"
 kafka_dump --topic "$TOPIC" --until-table mv_done --until-count 2 >"$WORK_DIR/events.log"
 python3 "$CUR/check_events.py" "$WORK_DIR/events.log"
+
+# The Simple consumer needs the replacement schema even with periodic
+# bootstrap disabled. Only this feed writes to the downstream mv_simple schema.
+simple_uri="kafka://127.0.0.1:9092/${TOPIC}-simple?protocol=simple&partition-num=1"
+cat >"$WORK_DIR/simple.toml" <<'EOF'
+[filter]
+rules = ["mv_simple.totals"]
+
+[sink]
+send-bootstrap-interval-in-sec = 0
+send-bootstrap-in-msg-count = 0
+EOF
+cdc_cli_changefeed create -c mv-simple --config="$WORK_DIR/simple.toml" --sink-uri="$simple_uri" </dev/null
+run_consumer "$WORK_DIR" "$simple_uri" "$WORK_DIR/simple.toml"
+upstream "CREATE DATABASE mv_simple; USE mv_simple;
+	CREATE TABLE src(id INT PRIMARY KEY, g INT NOT NULL, v INT NOT NULL);
+	CREATE MATERIALIZED VIEW LOG ON src(g,v);
+	CREATE MATERIALIZED VIEW totals(g,s,n) REFRESH FAST AS
+		SELECT g,SUM(v),COUNT(*) FROM src GROUP BY g;
+	INSERT INTO src VALUES (1,1,10);
+	REFRESH MATERIALIZED VIEW totals FAST;"
+wait_for_simple_rows "1:10:1"
+
+# Keep group 1 across the switch, skip shadow-only group 2 and decode group 3.
+old_id=$(get_table_id mv_simple totals)
+upstream "USE mv_simple;
+	INSERT INTO src VALUES (2,2,20);
+	REFRESH MATERIALIZED VIEW totals COMPLETE OUT OF PLACE;
+	INSERT INTO src VALUES (3,3,30);
+	REFRESH MATERIALIZED VIEW totals FAST;"
+new_id=$(get_table_id mv_simple totals)
+[[ "$new_id" != "$old_id" ]]
+wait_for_simple_rows "1:10:1,3:30:1"
+check_tables mv-simple "$new_id"
+
 kill_cdc_pid "$(get_cdc_pid "$CDC_HOST" "$CDC_PORT")"
 check_logs "$WORK_DIR"
