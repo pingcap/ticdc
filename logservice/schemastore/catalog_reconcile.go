@@ -15,6 +15,8 @@
 package schemastore
 
 import (
+	"context"
+	"maps"
 	"slices"
 	"sort"
 	"strings"
@@ -23,6 +25,7 @@ import (
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/filter"
+	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
 )
 
@@ -36,9 +39,89 @@ func catalogPhysicalIDs(info *model.TableInfo) []int64 {
 	return []int64{info.ID}
 }
 
+// BR may refresh the two databases of an EXCHANGE PARTITION in either
+// order. Include both owners at the same commit so a later refresh cannot
+// retire a physical ID that another database already claimed.
+func (p *persistentStorage) includeExchangePeers(
+	ctx context.Context, reader meta.Reader, raw *PersistedDDLEvent, schemaID, tableID int64, selected map[int64]bool,
+) error {
+	if schemaID <= 0 {
+		return nil
+	}
+	// Follow physical IDs across the affected tables only. A partitioned
+	// table can exchange different partitions with several other databases.
+	for pending := raw.Catalog; len(pending) > 0; {
+		physical := make(map[int64]bool)
+		for _, db := range pending {
+			for _, info := range db.Tables {
+				for _, id := range catalogPhysicalIDs(info) {
+					physical[id] = true
+				}
+			}
+		}
+		peers := make(map[int64]map[string]bool)
+		peerIDs := make(map[int64]bool)
+		p.mu.RLock()
+		include := func(id int64) {
+			info := p.tableMap[id]
+			if selected[id] || info == nil || (info.SchemaID == schemaID && tableID <= 0) {
+				return
+			}
+			selected[id] = true
+			peerIDs[id] = true
+			if peers[info.SchemaID] == nil {
+				peers[info.SchemaID] = make(map[string]bool)
+			}
+			peers[info.SchemaID][strings.ToLower(info.Name)] = true
+		}
+		for id := range physical {
+			include(id)
+		}
+		for id, parts := range p.partitionMap {
+			if selected[id] {
+				continue
+			}
+			for pid := range parts {
+				if physical[pid] {
+					include(id)
+					break
+				}
+			}
+		}
+		p.mu.RUnlock()
+		start := len(raw.Catalog)
+		for _, dbID := range slices.Sorted(maps.Keys(peers)) {
+			dbs, err := readCatalogScope(ctx, reader, dbID, 0)
+			if err != nil {
+				return err
+			}
+			// A partitioned table keeps its logical ID. The exchanged
+			// standalone table takes the old partition ID, so use its name.
+			for _, db := range dbs {
+				db.Tables = slices.DeleteFunc(db.Tables, func(info *model.TableInfo) bool {
+					if isPartitionTable(info) {
+						return !peerIDs[info.ID]
+					}
+					return selected[info.ID] || !peers[dbID][info.Name.L]
+				})
+				if len(db.Tables) > 0 {
+					for _, info := range db.Tables {
+						selected[info.ID] = true
+					}
+					raw.Catalog = append(raw.Catalog, db)
+				}
+			}
+		}
+		pending = raw.Catalog[start:]
+	}
+	return nil
+}
+
 // captureCatalogBefore records the previous scope before publishing any change.
 // Nothing is removed from historical indexes; retirement becomes a version at R.
-func (p *persistentStorage) captureCatalogBefore(raw *PersistedDDLEvent, schemaID, tableID int64) error {
+func (p *persistentStorage) captureCatalogBefore(
+	ctx context.Context, reader meta.Reader, raw *PersistedDDLEvent, schemaID, tableID int64,
+) error {
 	currentIDs := make(map[int64]bool)
 	currentDBs := make(map[int64]bool)
 	currentNames := make(map[int64]map[string]bool)
@@ -49,6 +132,9 @@ func (p *persistentStorage) captureCatalogBefore(raw *PersistedDDLEvent, schemaI
 			currentIDs[info.ID] = true
 			currentNames[db.SchemaID][info.Name.L] = true
 		}
+	}
+	if err := p.includeExchangePeers(ctx, reader, raw, schemaID, tableID, currentIDs); err != nil {
+		return err
 	}
 	type previousTable struct {
 		id, schemaID int64
@@ -125,10 +211,15 @@ func catalogEligible(f filter.Filter, db SchemaCatalog, info *model.TableInfo) b
 		(!f.ShouldIgnoreTable(db.SchemaName, info.Name.O) && f.IsEligibleTable(common.WrapTableInfo(db.SchemaName, info))))
 }
 
-// applyCatalogScheduling uses the existing DDL barrier for retiring or moving spans.
+// applyCatalogScheduling blocks retiring, moving and renamed spans until the
+// table trigger has submitted the source name changes for route validation.
 // New spans join at R through the usual add-table ACK/checkpoint protection.
 func applyCatalogScheduling(raw *PersistedDDLEvent, f filter.Filter, ddl *commonEvent.DDLEvent) {
-	after := make(map[int64]int64)
+	type owner struct {
+		schemaID int64
+		name     commonEvent.SchemaTableName
+	}
+	after := make(map[int64]owner)
 	afterNames := make(map[commonEvent.SchemaTableName]bool)
 	before := make(map[int64]bool)
 	beforeNames := make(map[commonEvent.SchemaTableName]bool)
@@ -155,7 +246,7 @@ func applyCatalogScheduling(raw *PersistedDDLEvent, f filter.Filter, ddl *common
 				names.AddName = append(names.AddName, name)
 			}
 			for _, id := range catalogPhysicalIDs(info) {
-				after[id] = db.SchemaID
+				after[id] = owner{db.SchemaID, name}
 				if before[id] {
 					continue
 				}
@@ -165,7 +256,7 @@ func applyCatalogScheduling(raw *PersistedDDLEvent, f filter.Filter, ddl *common
 			}
 		}
 	}
-	var dropped []int64
+	var dropped, blocked []int64
 	for _, db := range raw.CatalogBefore {
 		for _, info := range db.Tables {
 			name := commonEvent.SchemaTableName{SchemaName: db.SchemaName, TableName: info.Name.O}
@@ -179,10 +270,13 @@ func applyCatalogScheduling(raw *PersistedDDLEvent, f filter.Filter, ddl *common
 				current, exists := after[id]
 				if !exists {
 					dropped = append(dropped, id)
-				} else if current != db.SchemaID {
+				} else if current.schemaID != db.SchemaID {
 					ddl.UpdatedSchemas = append(ddl.UpdatedSchemas, commonEvent.SchemaIDChange{
-						TableID: id, OldSchemaID: db.SchemaID, NewSchemaID: current,
+						TableID: id, OldSchemaID: db.SchemaID, NewSchemaID: current.schemaID,
 					})
+				}
+				if !exists || current.schemaID != db.SchemaID || current.name != name {
+					blocked = append(blocked, id)
 				}
 			}
 		}
@@ -193,10 +287,6 @@ func applyCatalogScheduling(raw *PersistedDDLEvent, f filter.Filter, ddl *common
 	if len(dropped) > 0 {
 		slices.Sort(dropped)
 		ddl.NeedDroppedTables = &commonEvent.InfluencedTables{InfluenceType: commonEvent.InfluenceTypeNormal, TableIDs: dropped}
-	}
-	blocked := slices.Clone(dropped)
-	for _, change := range ddl.UpdatedSchemas {
-		blocked = append(blocked, change.TableID)
 	}
 	if len(blocked) > 0 {
 		slices.Sort(blocked)

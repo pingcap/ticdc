@@ -158,6 +158,14 @@ func TestBRRepairKeepsSchedulingOnReplay(t *testing.T) {
 			require.Len(t, events[1].NeedAddedTables, 1)
 			require.Equal(t, create.TableID, events[1].NeedAddedTables[0].TableID)
 		}
+		snapshot, err := p.getAllPhysicalTables(end, f, nil)
+		require.NoError(t, err)
+		require.Len(t, snapshot, 1)
+		if force {
+			require.Zero(t, snapshot[0].RestoreTs)
+		} else {
+			require.Equal(t, events[1].FinishedTs, snapshot[0].RestoreTs)
+		}
 		perTable, err := p.fetchTableDDLEvents(common.NewDispatcherID(), create.TableID, f, nil, create.BinlogInfo.FinishedTS, end)
 		require.NoError(t, err)
 		if force {

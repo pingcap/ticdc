@@ -214,6 +214,9 @@ func (s *keyspaceSchemaStore) tryUpdateResolvedTs() {
 			continue
 		}
 		if event.Err == nil {
+			// A failed refresh fences its database. Skip jobs wholly inside
+			// that scope, but stop before a cross-scope job can apply stale
+			// metadata to a healthy database.
 			skip, dependencyErr := s.failedDependency(event.Job)
 			if dependencyErr != nil {
 				s.recordSchemaError(event.CommitTs, 0, 0, dependencyErr)
@@ -552,7 +555,8 @@ func (s *schemaStore) RegisterTable(ctx context.Context, keyspaceMeta common.Key
 	if store.dataStorage.isCatalogRefreshAt(tableID, startTs) {
 		var safePoint uint64
 		if kerneltype.IsClassic() {
-			// Zero reads PD's monotonic GC safepoint without advancing it.
+			// A service safepoint can be ahead of actual GC. Read PD's
+			// monotonic GC safepoint without advancing it.
 			safePoint, err = s.pdCli.UpdateGCSafePoint(ctx, 0) //nolint:staticcheck // Required for TiDB 8.5 compatibility.
 		} else {
 			state, gcErr := s.pdCli.GetGCStatesClient(keyspaceMeta.ID).GetGCState(ctx)

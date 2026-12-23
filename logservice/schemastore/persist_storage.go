@@ -19,6 +19,7 @@ import (
 	"os"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -42,6 +43,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	pd "github.com/tikv/pd/client"
 	"go.uber.org/zap"
+	"golang.org/x/sync/singleflight"
 )
 
 // The parent folder to store schema data
@@ -102,7 +104,8 @@ type persistentStorage struct {
 	// 2. build table info store for a table
 	tableTriggerDDLHistory []uint64
 
-	catalogIndexes sync.Map // refresh timestamp -> *catalogIndex, evicted with DDL history
+	catalogIndexes sync.Map // refresh timestamp -> *catalogIndex
+	catalogLoads   singleflight.Group
 
 	// tableID -> versioned store
 	// it just contains tables which is used by dispatchers
@@ -385,20 +388,31 @@ func (p *persistentStorage) getTableInfo(tableID int64, ts uint64) (*common.Tabl
 }
 
 func (p *persistentStorage) readTableDDL(snap *pebble.Snapshot, ts uint64, id int64, f filter.Filter) PersistedDDLEvent {
-	if cached, ok := p.catalogIndexes.Load(ts); ok {
-		return cached.(*catalogIndex).forTable(id, f)
+	if idx := p.cachedCatalogIndex(ts); idx != nil {
+		return idx.forTable(id, f)
 	}
-	raw := readPersistedDDLEventWithEncryption(snap, ts, p.encryptionManager, p.keyspaceID)
-	if model.ActionType(raw.Type) != model.ActionRefreshMeta {
-		return raw
+	// A single refresh may be read by thousands of dispatchers after idle
+	// eviction. Share the decode, but select the table and filter per caller.
+	result, _, _ := p.catalogLoads.Do(strconv.FormatUint(ts, 10), func() (any, error) {
+		if idx := p.cachedCatalogIndex(ts); idx != nil {
+			return idx, nil
+		}
+		raw := readPersistedDDLEventWithEncryption(snap, ts, p.encryptionManager, p.keyspaceID)
+		if model.ActionType(raw.Type) != model.ActionRefreshMeta {
+			return &raw, nil
+		}
+		idx := newCatalogIndex(&raw)
+		p.mu.RLock()
+		if ts > p.gcTs {
+			p.catalogIndexes.Store(ts, idx)
+		}
+		p.mu.RUnlock()
+		return idx, nil
+	})
+	if idx, ok := result.(*catalogIndex); ok {
+		return idx.forTable(id, f)
 	}
-	idx := newCatalogIndex(&raw)
-	p.mu.RLock()
-	if ts > p.gcTs {
-		p.catalogIndexes.LoadOrStore(ts, idx)
-	}
-	p.mu.RUnlock()
-	return idx.forTable(id, f)
+	return *result.(*PersistedDDLEvent)
 }
 
 // getTableInfoAtTs reads the table schema at ts without
@@ -650,7 +664,8 @@ func (p *persistentStorage) gc(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case now := <-ticker.C:
+			p.evictIdleCatalogIndexes(now)
 			gcSafePoint, err := p.getGcSafePoint(ctx)
 			if err != nil {
 				log.Warn("get ts failed", zap.Error(err))

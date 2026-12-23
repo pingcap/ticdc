@@ -1782,11 +1782,13 @@ func TestFinishBootstrapRestoredSnapshotTable(t *testing.T) {
 			// The table trigger has a downstream DDL-ts at 120, but the restored
 			// table has none. Its snapshot includes the change of schema at 110.
 			store.SetTables([]commonEvent.Table{
-				{TableID: 1, SchemaID: 2, SchemaTableName: &commonEvent.SchemaTableName{SchemaName: "db", TableName: "t1"}},
+				{TableID: 1, SchemaID: 2, RestoreTs: 100, SchemaTableName: &commonEvent.SchemaTableName{SchemaName: "db", TableName: "t1"}},
 				{TableID: 2, SchemaID: 2, SchemaTableName: &commonEvent.SchemaTableName{SchemaName: "db", TableName: "existing"}},
 			})
 			store.AppendDDLEvent(common.DDLSpanTableID,
 				commonEvent.DDLEvent{FinishedTs: 100, NotSync: true, NeedAddedTables: []commonEvent.Table{{TableID: 1, SchemaID: 1, Restored: true}}},
+				// A new filter excludes the old name of an already applied RENAME.
+				commonEvent.DDLEvent{FinishedTs: 105, Err: cerrors.ErrSyncRenameTableFailed.GenWithStackByArgs(2, "RENAME TABLE db.a TO db.existing").Error()},
 				commonEvent.DDLEvent{FinishedTs: 110, NotSync: true, UpdatedSchemas: []commonEvent.SchemaIDChange{{TableID: 1, OldSchemaID: 1, NewSchemaID: 2}}},
 				commonEvent.DDLEvent{FinishedTs: 120},
 			)

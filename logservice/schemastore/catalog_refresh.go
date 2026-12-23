@@ -20,8 +20,9 @@ import (
 	"encoding/json"
 	"maps"
 	"slices"
+	"sync/atomic"
+	"time"
 
-	"github.com/cockroachdb/pebble"
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/log"
 	"github.com/pingcap/ticdc/pkg/common"
@@ -33,29 +34,23 @@ import (
 	"go.uber.org/zap"
 )
 
-// reloadCatalog reads exactly the metadata at the refresh transaction's commit.
-// It reconciles the requested scope; it never replaces another database's catalog
-// or manufactures CREATE statements for a downstream already prepared by BR.
+// Reuse a persisted refresh on retry so the original before/after transition
+// is preserved. On first delivery, read the TiKV snapshot at the diff commit.
+// Both global and scoped BR markers use this path.
 func (p *persistentStorage) reloadCatalog(ctx context.Context, ts uint64, version, schemaID, tableID int64) (*PersistedDDLEvent, error) {
-	// Every DDL shares this key, including DDLs absent from trigger history.
-	key, err := ddlJobKey(ts)
-	if err != nil {
-		return nil, errors.WrapError(errors.ErrMarshalFailed, err)
-	}
 	snap := p.db.NewSnapshot()
-	_, closer, _, err := getValueWithMaskKey(snap, key)
-	if err == nil {
-		_ = closer.Close()
-		raw := readPersistedDDLEventWithEncryption(snap, ts, p.encryptionManager, p.keyspaceID)
-		_ = snap.Close()
-		if model.ActionType(raw.Type) != model.ActionRefreshMeta {
+	persisted, err := lookupPersistedDDLEvent(snap, ts, p.encryptionManager, p.keyspaceID)
+	_ = snap.Close()
+	if err != nil {
+		return nil, err
+	}
+	if persisted != nil {
+		// FinishedTS dedup normally skips duplicates. Protect the shared
+		// Pebble key even if a different DDL has already been persisted.
+		if model.ActionType(persisted.Type) != model.ActionRefreshMeta {
 			return nil, errors.ErrChangefeedUnretryable.GenWithStack("catalog refresh collides with DDL at %d", ts)
 		}
-		return &raw, nil
-	}
-	_ = snap.Close()
-	if !errors.Is(err, pebble.ErrNotFound) {
-		return nil, errors.WrapError(errors.ErrMetaOpFailed, err)
+		return persisted, nil
 	}
 	failpoint.Inject("failCatalogSnapshotRead", func() {
 		failpoint.Return(nil, errors.ErrMetaOpFailed.GenWithStack("injected catalog snapshot read failure"))
@@ -95,7 +90,7 @@ func (p *persistentStorage) reloadCatalog(ctx context.Context, ts uint64, versio
 			return nil, nil
 		}
 	}
-	if err := p.captureCatalogBefore(raw, schemaID, tableID); err != nil {
+	if err := p.captureCatalogBefore(ctx, reader, raw, schemaID, tableID); err != nil {
 		return nil, err
 	}
 	// One atomic record for every database at this boundary avoids overwriting
@@ -305,7 +300,7 @@ func buildDDLEventForCatalog(raw *PersistedDDLEvent, f filter.Filter, tableID in
 		if tableID == common.DDLSpanTableID || (ddl.BlockedTables != nil && slices.Contains(ddl.BlockedTables.TableIDs, tableID)) {
 			return ddl, true, nil
 		}
-		// Only the trigger and participants in a removal or move need the barrier.
+		// Only the trigger and affected dispatchers need the barrier.
 		ddl.BlockedTables, ddl.NeedDroppedTables, ddl.NeedAddedTables = nil, nil, nil
 		ddl.UpdatedSchemas, ddl.TableNameChange = nil, nil
 	}
@@ -330,23 +325,48 @@ func (p *persistentStorage) isCatalogRefreshAt(tableID int64, ts uint64) bool {
 		p.mu.RUnlock()
 		return false
 	}
-	if _, ok := p.catalogIndexes.Load(ts); ok {
+	if p.cachedCatalogIndex(ts) != nil {
 		p.mu.RUnlock()
 		return true
 	}
 	snap := p.db.NewSnapshot()
 	p.mu.RUnlock()
 	defer func() { _ = snap.Close() }()
-	raw := readPersistedDDLEventWithEncryption(snap, ts, p.encryptionManager, p.keyspaceID)
+	raw := p.readTableDDL(snap, ts, tableID, nil)
 	return model.ActionType(raw.Type) == model.ActionRefreshMeta
 }
 
+// Keep an index across bursts of dispatcher registrations. Idle entries
+// can be rebuilt from Pebble even when schema history GC is disabled.
+const catalogIndexIdleTTL = 15 * time.Minute
+
+func (p *persistentStorage) cachedCatalogIndex(ts uint64) *catalogIndex {
+	value, ok := p.catalogIndexes.Load(ts)
+	if !ok {
+		return nil
+	}
+	idx := value.(*catalogIndex)
+	idx.lastUsed.Store(time.Now().UnixNano())
+	return idx
+}
+
+func (p *persistentStorage) evictIdleCatalogIndexes(now time.Time) {
+	cutoff := now.Add(-catalogIndexIdleTTL).UnixNano()
+	p.catalogIndexes.Range(func(key, value any) bool {
+		if value.(*catalogIndex).lastUsed.Load() <= cutoff {
+			p.catalogIndexes.CompareAndDelete(key, value)
+		}
+		return true
+	})
+}
+
 // catalogIndex shares immutable metadata across table scans at one refresh.
-// Retiring and moving spans still need the full, filter-specific barrier.
+// Retiring, moving and renamed spans still need the full, filter-specific barrier.
 type catalogIndex struct {
-	raw    *PersistedDDLEvent
-	after  map[int64]catalogEntry
-	before map[int64]catalogEntry
+	lastUsed atomic.Int64
+	raw      *PersistedDDLEvent
+	after    map[int64]catalogEntry
+	before   map[int64]catalogEntry
 }
 type catalogEntry struct {
 	db   *SchemaCatalog
@@ -368,7 +388,9 @@ func newCatalogIndex(raw *PersistedDDLEvent) *catalogIndex {
 		}
 		return result
 	}
-	return &catalogIndex{raw: raw, after: index(raw.Catalog), before: index(raw.CatalogBefore)}
+	idx := &catalogIndex{raw: raw, after: index(raw.Catalog), before: index(raw.CatalogBefore)}
+	idx.lastUsed.Store(time.Now().UnixNano())
+	return idx
 }
 
 // forReplay reconstructs one physical table without building scheduling
@@ -389,6 +411,7 @@ func (idx *catalogIndex) forTable(id int64, f filter.Filter) PersistedDDLEvent {
 		return *idx.raw
 	}
 	if before, exists := idx.before[id]; exists && (before.db.SchemaID != after.db.SchemaID ||
+		before.db.SchemaName != after.db.SchemaName || before.info.Name.O != after.info.Name.O ||
 		(catalogEligible(f, *before.db, before.info) && !catalogEligible(f, *after.db, after.info))) {
 		return *idx.raw
 	}

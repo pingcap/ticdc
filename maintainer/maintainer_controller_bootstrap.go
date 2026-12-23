@@ -497,9 +497,9 @@ type bootstrapAddedTable struct {
 	startTs uint64
 }
 
-// loadBootstrapAddedTables recovers start timestamps from filtered DDL history.
-// Snapshot tables are bounded by the table trigger. For tables missing from
-// that snapshot, only replay up to their reported span or operator timestamp.
+// Snapshot tables carry their PiTR admission timestamps. Only scan later
+// history for runtime tables missing from the snapshot, up to the timestamp
+// reported by a span or operator. A reported span may already have been dropped.
 func (c *Controller) loadBootstrapAddedTables(
 	allNodesResp map[node.ID]*heartbeatpb.MaintainerBootstrapResponse,
 	tables []commonEvent.Table,
@@ -509,20 +509,20 @@ func (c *Controller) loadBootstrapAddedTables(
 	f filter.Filter,
 	txnOrderMatcher *ordering.TxnOrderMatcher,
 ) (map[int64]bootstrapAddedTable, error) {
-	snapshot := make(map[int64]*commonEvent.Table, len(tables))
-	for i := range tables {
-		snapshot[tables[i].TableID] = &tables[i]
+	snapshot := buildTableSplitMap(tables)
+	addedTables := make(map[int64]bootstrapAddedTable)
+	for _, table := range tables {
+		if table.RestoreTs > c.startTs {
+			addedTables[table.TableID] = bootstrapAddedTable{table: table, startTs: table.RestoreTs}
+		}
 	}
 	candidates := make(map[int64]uint64)
-	cursor, endTs := startTs, startTs
-	if len(snapshot) > 0 && c.startTs < startTs {
-		cursor = c.startTs
-	}
+	endTs := startTs
 	recordCandidate := func(span *heartbeatpb.TableSpan, ts uint64) {
 		if span == nil || span.TableID == common.DDLSpanTableID || ts <= startTs {
 			return
 		}
-		if snapshot[span.TableID] != nil {
+		if _, ok := snapshot[span.TableID]; ok {
 			return
 		}
 		candidates[span.TableID] = max(candidates[span.TableID], ts)
@@ -540,14 +540,13 @@ func (c *Controller) loadBootstrapAddedTables(
 			}
 		}
 	}
-	if cursor == endTs {
-		return nil, nil
+	if startTs == endTs {
+		return addedTables, nil
 	}
 
 	dispatcherID := c.getSpanController(mode).GetDDLDispatcherID()
-	addedTables := make(map[int64]bootstrapAddedTable)
 	// Keep tracking each candidate after an add: a later drop can invalidate it.
-	for cursor < endTs {
+	for cursor := startTs; cursor < endTs; {
 		events, resolvedTs, err := schemaStore.FetchTableTriggerDDLEvents(
 			c.keyspaceMeta, dispatcherID, f, txnOrderMatcher, cursor, endTs, 100,
 		)
@@ -557,19 +556,6 @@ func (c *Controller) loadBootstrapAddedTables(
 		for _, event := range events {
 			if err := event.GetError(); err != nil {
 				return nil, err
-			}
-			if event.FinishedTs <= startTs {
-				// NotSync skips the per-table MySQL ddl_ts write. The trigger
-				// may already be ahead, so keep the snapshot's current schema
-				// but start missing ranges at the DDL that admitted the ID.
-				if event.NotSync {
-					for _, added := range event.NeedAddedTables {
-						if table := snapshot[added.TableID]; table != nil {
-							addedTables[added.TableID] = bootstrapAddedTable{table: *table, startTs: event.FinishedTs}
-						}
-					}
-				}
-				continue
 			}
 			if dropped := event.NeedDroppedTables; dropped != nil {
 				switch dropped.InfluenceType {

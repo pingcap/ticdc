@@ -42,7 +42,8 @@ func (p *ddlJobFetcher) schemaRefreshEntry(entry *common.RawKVEntry) bool {
 	}
 	var diff model.SchemaDiff
 	if err := json.Unmarshal(entry.Value, &diff); err != nil {
-		// Do not allow a malformed metadata control entry to advance resolved.
+		// An undecodable diff could be a refresh marker. Queue the error
+		// in commit order so resolved can advance only up to its boundary.
 		p.cacheDDLEvent(DDLJobWithCommitTs{
 			Job:      &model.Job{BinlogInfo: &model.HistoryInfo{FinishedTS: entry.CRTs}},
 			CommitTs: entry.CRTs, Err: errors.WrapError(errors.ErrUnmarshalFailed, err),

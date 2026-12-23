@@ -187,6 +187,9 @@ type Table struct {
 	TableID          int64 `msg:"table"`
 	Splitable        bool  `msg:"-"` // whether the table is eligible for split
 	*SchemaTableName `msg:"-"`
+
+	// RestoreTs is the PiTR admission boundary for a physical table in a bootstrap snapshot.
+	RestoreTs uint64 `msg:"-"`
 }
 
 //msgp:ignore SchemaIDChange

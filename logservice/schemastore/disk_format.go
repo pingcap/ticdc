@@ -614,27 +614,39 @@ func readPersistedDDLEvent(snap *pebble.Snapshot, version uint64) PersistedDDLEv
 // readPersistedDDLEventWithEncryption reads a DDL event and decrypts it when
 // its persisted key says the value passed through the encryption layer.
 func readPersistedDDLEventWithEncryption(snap *pebble.Snapshot, version uint64, encMgr encryption.EncryptionManager, keyspaceID uint32) PersistedDDLEvent {
+	raw, err := lookupPersistedDDLEvent(snap, version, encMgr, keyspaceID)
+	if err != nil {
+		log.Fatal("read persisted ddl event failed", zap.Uint64("version", version),
+			zap.Uint32("keyspaceID", keyspaceID), zap.String("errorCode", string(errors.ErrorCode(err))))
+	}
+	if raw == nil {
+		log.Fatal("missing persisted ddl event", zap.Uint64("version", version), zap.Uint32("keyspaceID", keyspaceID))
+	}
+	return *raw
+}
+
+// lookupPersistedDDLEvent returns nil when a refresh has not been recorded yet.
+func lookupPersistedDDLEvent(
+	snap *pebble.Snapshot, version uint64, encMgr encryption.EncryptionManager, keyspaceID uint32,
+) (*PersistedDDLEvent, error) {
 	plainKey, err := ddlJobKey(version)
 	if err != nil {
-		log.Fatal("generate ddl job key failed", zap.Error(err))
+		return nil, errors.WrapError(errors.ErrMarshalFailed, err)
 	}
-	ddlValue, closer, ddlKey, err := getValueWithMaskKey(snap, plainKey)
+	value, closer, key, err := getValueWithMaskKey(snap, plainKey)
+	if errors.Is(err, pebble.ErrNotFound) {
+		return nil, nil
+	}
 	if err != nil {
-		log.Fatal("get ddl job failed",
-			zap.Uint64("version", version),
-			zap.Error(err))
+		return nil, errors.WrapError(errors.ErrMetaOpFailed, err)
 	}
 	defer closer.Close()
-
-	ddlValue, err = decryptValueIfNeeded(ddlKey, ddlValue, encMgr, keyspaceID)
+	value, err = decryptValueIfNeeded(key, value, encMgr, keyspaceID)
 	if err != nil {
-		log.Fatal("decrypt ddl event failed",
-			zap.Uint64("version", version),
-			zap.Uint32("keyspaceID", keyspaceID),
-			zap.Error(err))
+		return nil, errors.WrapError(errors.ErrDecryptionFailed, err, "persisted DDL")
 	}
-
-	return unmarshalPersistedDDLEvent(ddlValue)
+	raw := unmarshalPersistedDDLEvent(value)
+	return &raw, nil
 }
 
 func writePersistedDDLEvent(db *pebble.DB, ddlEvent *PersistedDDLEvent) error {
@@ -1117,6 +1129,7 @@ func loadAllPhysicalTablesAtTs(
 	}
 	defer snapIter.Close()
 	catalogs := make(map[uint64]*catalogIndex)
+	restoreTs := make(map[int64]uint64)
 	tablesDDLHistory := make(map[int64][]uint64)
 	tableTriggerDDLHistory := make([]uint64, 0)
 	for snapIter.First(); snapIter.Valid(); snapIter.Next() {
@@ -1133,6 +1146,20 @@ func loadAllPhysicalTablesAtTs(
 		// full decode per table or a cache from a different Pebble revision.
 		if model.ActionType(ddlEvent.Type) == model.ActionRefreshMeta {
 			catalogs[ddlEvent.FinishedTs] = newCatalogIndex(&ddlEvent)
+		}
+		// PiTR admissions skip downstream SQL and therefore have no per-table
+		// ddl_ts. Recover their boundaries in this pass, without replaying
+		// already executed ordinary DDLs against the current changefeed filter.
+		if model.ActionType(ddlEvent.Type) == model.ActionRefreshMeta || ddlEvent.BRMetadataOnly {
+			ddl, ok, err := buildDDLEvent(&ddlEvent, tableFilter, nil, common.DDLSpanTableID)
+			if err != nil {
+				return nil, err
+			}
+			if ok {
+				for _, table := range ddl.NeedAddedTables {
+					restoreTs[table.TableID] = ddlEvent.FinishedTs
+				}
+			}
 		}
 		handler, ok := allDDLHandlers[model.ActionType(ddlEvent.Type)]
 		if !ok {
@@ -1218,6 +1245,7 @@ func loadAllPhysicalTablesAtTs(
 				tables = append(tables, commonEvent.Table{
 					SchemaID:  tableInfo.SchemaID,
 					TableID:   partitionID,
+					RestoreTs: restoreTs[partitionID],
 					Splitable: splitable,
 					SchemaTableName: &commonEvent.SchemaTableName{
 						SchemaName: schemaName,
@@ -1229,6 +1257,7 @@ func loadAllPhysicalTablesAtTs(
 			tables = append(tables, commonEvent.Table{
 				SchemaID:  tableInfo.SchemaID,
 				TableID:   tableID,
+				RestoreTs: restoreTs[tableID],
 				Splitable: splitable,
 				SchemaTableName: &commonEvent.SchemaTableName{
 					SchemaName: schemaName,

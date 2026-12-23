@@ -16,7 +16,9 @@ package schemastore
 
 import (
 	"fmt"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/pingcap/ticdc/pkg/common"
 	"github.com/pingcap/tidb/pkg/meta/model"
@@ -69,6 +71,11 @@ func TestPitrCatalogDiskReplay(t *testing.T) {
 	var physicalIDs []int64
 	for _, table := range tables {
 		physicalIDs = append(physicalIDs, table.TableID)
+		if table.TableID == 200 {
+			require.Zero(t, table.RestoreTs)
+		} else {
+			require.Equal(t, raw.FinishedTs, table.RestoreTs)
+		}
 	}
 	require.ElementsMatch(t, []int64{200, 300, 400, 501, 502}, physicalIDs)
 
@@ -124,4 +131,53 @@ func BenchmarkBootstrapRefreshCatalog(b *testing.B) {
 			}
 		})
 	}
+}
+
+func TestPitrCatalogIdleEviction(t *testing.T) {
+	p := newPersistentStorageForTest(t.TempDir(), nil)
+	defer p.close()
+	counter := &countingEncryptionManagerForTest{}
+	p.encryptionManager = counter
+	raw := &PersistedDDLEvent{
+		Type: byte(model.ActionRefreshMeta), FinishedTs: 100,
+		Catalog: []SchemaCatalog{{SchemaID: 1, SchemaName: "shop", Tables: []*model.TableInfo{newEligibleTableInfoForTest(20, "t")}}},
+	}
+	require.NoError(t, writePersistedDDLEventWithEncryption(p.db, raw, counter, p.keyspaceID))
+	p.tablesDDLHistory[20] = []uint64{100}
+	index := newCatalogIndex(raw)
+	p.catalogIndexes.Store(uint64(100), index)
+	expired := time.Now().Add(-2 * catalogIndexIdleTTL).UnixNano()
+	index.lastUsed.Store(expired)
+	require.True(t, p.isCatalogRefreshAt(20, 100))
+	p.evictIdleCatalogIndexes(time.Now())
+	_, ok := p.catalogIndexes.Load(uint64(100))
+	require.True(t, ok)
+	require.Zero(t, counter.decryptCalls)
+
+	// The cache may expire before a lagging dispatcher registers, independently of GC.
+	index.lastUsed.Store(expired)
+	p.evictIdleCatalogIndexes(time.Now())
+	_, ok = p.catalogIndexes.Load(uint64(100))
+	require.False(t, ok)
+	require.Zero(t, p.gcTs)
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			if !p.isCatalogRefreshAt(20, 100) {
+				t.Error("missing refresh boundary")
+			}
+		})
+	}
+	wg.Wait()
+	events, err := p.fetchTableDDLEvents(common.NewDispatcherID(), 20, nil, nil, 0, 100)
+	require.NoError(t, err)
+	require.Len(t, events, 1)
+	require.Equal(t, "t", events[0].TableInfo.GetTableName())
+	require.Equal(t, 1, counter.decryptCalls)
+	snap := p.db.NewSnapshot()
+	defer snap.Close()
+	p.cleanObsoleteDataInMemory(100)
+	require.Equal(t, uint64(100), p.readTableDDL(snap, 100, 20, nil).FinishedTs)
+	_, ok = p.catalogIndexes.Load(uint64(100))
+	require.False(t, ok, "an older snapshot must not repopulate GCed entries")
 }

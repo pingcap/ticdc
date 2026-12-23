@@ -305,3 +305,80 @@ func TestPitrCatalogTableEventsAfterWins(t *testing.T) {
 	_, deleted = extractTableInfoForCatalog(&gone, 21)
 	require.True(t, deleted)
 }
+
+func TestPitrScopedExchangePartition(t *testing.T) {
+	ctx := t.Context()
+	source, err := mockstore.NewMockStore()
+	require.NoError(t, err)
+	defer source.Close()
+	a := &model.DBInfo{ID: 10, Name: ast.NewCIStr("a")}
+	b := &model.DBInfo{ID: 11, Name: ast.NewCIStr("b")}
+	parts := func(id int64) *model.TableInfo {
+		info := newEligibleTableInfoForTest(20, "p")
+		info.Partition = &model.PartitionInfo{Enable: true, Definitions: []model.PartitionDefinition{{ID: 21}, {ID: id}}}
+		return info
+	}
+	txn, err := source.Begin()
+	require.NoError(t, err)
+	m := meta.NewMutator(txn)
+	require.NoError(t, m.CreateDatabase(a))
+	require.NoError(t, m.CreateDatabase(b))
+	require.NoError(t, m.CreateTableOrView(a.ID, parts(30)))
+	require.NoError(t, m.CreateTableOrView(b.ID, newEligibleTableInfoForTest(22, "t")))
+	require.NoError(t, m.CreateTableOrView(b.ID, newEligibleTableInfoForTest(31, "unrelated")))
+	require.NoError(t, txn.Commit(ctx))
+	v, err := source.CurrentVersion(kv.GlobalTxnScope)
+	require.NoError(t, err)
+
+	for _, first := range []*model.DBInfo{a, b} {
+		t.Run(first.Name.O, func(t *testing.T) {
+			other := a
+			if first == a {
+				other = b
+			}
+			p := newPersistentStorageForTest(t.TempDir(), []mockDBInfo{
+				{dbInfo: a, tables: []*model.TableInfo{parts(22)}},
+				{dbInfo: b, tables: []*model.TableInfo{newEligibleTableInfoForTest(30, "t"), newEligibleTableInfoForTest(31, "unrelated")}},
+			})
+			defer p.close()
+			p.kvStorage = source
+			for i, db := range []*model.DBInfo{first, other} {
+				raw, err := p.reloadCatalog(ctx, v.Ver+uint64(i), int64(i+1), db.ID, 0)
+				require.NoError(t, err)
+				trigger, ok, err := buildDDLEventForCatalog(raw, nil, common.DDLSpanTableID)
+				require.NoError(t, err)
+				require.True(t, ok)
+				require.Empty(t, trigger.NeedAddedTables)
+				require.Nil(t, trigger.NeedDroppedTables)
+				if i == 0 {
+					if first == a {
+						require.Empty(t, p.tablesDDLHistory[31], "unrelated tables must wait for their own database refresh")
+					}
+					require.ElementsMatch(t, []commonEvent.SchemaIDChange{
+						{TableID: 22, OldSchemaID: a.ID, NewSchemaID: b.ID},
+						{TableID: 30, OldSchemaID: b.ID, NewSchemaID: a.ID},
+					}, trigger.UpdatedSchemas)
+					require.NotNil(t, trigger.BlockedTables)
+					require.ElementsMatch(t, []int64{common.DDLSpanTableID, 22, 30}, trigger.BlockedTables.TableIDs)
+				} else {
+					require.Nil(t, trigger.BlockedTables)
+				}
+			}
+			duplicate, err := p.reloadCatalog(ctx, v.Ver+2, 3, b.ID, 22)
+			require.NoError(t, err)
+			require.Nil(t, duplicate)
+			require.Contains(t, p.partitionMap[20], int64(21))
+			require.Contains(t, p.partitionMap[20], int64(30))
+			require.NotContains(t, p.partitionMap[20], int64(22))
+			require.Equal(t, b.ID, p.tableMap[22].SchemaID)
+			tables, err := p.getAllPhysicalTables(v.Ver+2, nil, nil)
+			require.NoError(t, err)
+			owners := map[int64]string{}
+			for _, table := range tables {
+				require.Zero(t, table.RestoreTs)
+				owners[table.TableID] = table.TableName
+			}
+			require.Equal(t, map[int64]string{21: "p", 22: "t", 30: "p", 31: "unrelated"}, owners)
+		})
+	}
+}
