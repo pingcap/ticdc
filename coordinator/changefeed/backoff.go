@@ -62,8 +62,9 @@ type Backoff struct {
 	// checkpointTs is the last reported checkpointTs of the changefeed
 	checkpointTs uint64
 
-	diskFull              bool
-	diskFullRecoveryStart time.Time
+	// After a storage failure, track when error-free checkpoint progress resumed.
+	storageRecoveryPending bool
+	progressResumedAt      time.Time
 
 	changefeedErrorStuckDuration time.Duration
 }
@@ -111,8 +112,8 @@ func (m *Backoff) resetErrRetry() {
 	m.nextRetryTime.Store(time.Time{})
 	m.failed.Store(false)
 	m.retrying.Store(false)
-	m.diskFull = false
-	m.diskFullRecoveryStart = time.Time{}
+	m.storageRecoveryPending = false
+	m.progressResumedAt = time.Time{}
 }
 
 func (m *Backoff) checkFailedStatus(status *heartbeatpb.MaintainerStatus) (bool, config.FeedState, *heartbeatpb.RunningError) {
@@ -159,23 +160,23 @@ func (m *Backoff) CheckStatus(status *heartbeatpb.MaintainerStatus) (bool, confi
 	if advanced {
 		m.checkpointTs = status.CheckpointTs
 	}
-	diskFull := m.diskFull || findDiskFullError(status.Err) != nil
-	if diskFull && len(status.Err) == 0 {
+	storageFailure := m.storageRecoveryPending || findDiskFullError(status.Err) != nil
+	if storageFailure && len(status.Err) == 0 {
 		// Buffered events can advance the checkpoint between reports. Start
 		// observing progress after restart, excluding time spent in backoff.
 		if !advanced {
 			return false, config.StateWarning, nil
 		}
 		now := m.errBackoff.Clock.Now()
-		if m.diskFullRecoveryStart.IsZero() {
-			m.diskFullRecoveryStart = now
+		if m.progressResumedAt.IsZero() {
+			m.progressResumedAt = now
 		}
-		if now.Sub(m.diskFullRecoveryStart) < 2*common.DiskFullReportInterval {
+		if now.Sub(m.progressResumedAt) < 2*common.DiskFullReportInterval {
 			return false, config.StateWarning, nil
 		}
 	}
 
-	if advanced && (!diskFull || len(status.Err) == 0) {
+	if advanced && (!storageFailure || len(status.Err) == 0) {
 		if m.retrying.Load() {
 			// the checkpointTs is advanced, we should reset the error retry、
 			log.Info("changefeed is recovered from warning state,"+
@@ -246,9 +247,9 @@ func (m *Backoff) HandleError(errs []*heartbeatpb.RunningError) (bool, *heartbea
 	selected := errs[len(errs)-1]
 	if diskErr := findDiskFullError(errs); diskErr != nil {
 		selected = diskErr
-		m.diskFull = true
+		m.storageRecoveryPending = true
 	}
-	m.diskFullRecoveryStart = time.Time{}
+	m.progressResumedAt = time.Time{}
 	// set the next retry time
 	m.backoffInterval = m.errBackoff.NextBackOff()
 	m.nextRetryTime.Store(time.Now().Add(m.backoffInterval))

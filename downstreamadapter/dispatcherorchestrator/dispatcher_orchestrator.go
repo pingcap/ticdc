@@ -111,19 +111,26 @@ func (m *DispatcherOrchestrator) Run(ctx context.Context, storageErrCh <-chan er
 					return
 				}
 			}
-			if m.fenced.Load() || !limiter.Allow() {
+			if m.fenced.Load() {
 				continue
 			}
-			log.Error("local storage error, reporting to affected changefeeds", zap.Error(err))
 			m.mutex.Lock()
 			managers := maps.Clone(m.dispatcherManagers)
 			m.mutex.Unlock()
 
-			runningErr := newRunningError(node.ID(appcontext.GetID()), err)
+			var runningErr *heartbeatpb.RunningError
 			for id, manager := range managers {
 				// Remote readers can switch back to their own local subscription.
 				if manager.IsClosingOrClosed() || !manager.HasDispatchers() {
 					continue
+				}
+				// Spend one token per report, only after finding its first recipient.
+				if runningErr == nil {
+					if !limiter.Allow() {
+						break
+					}
+					log.Error("local storage error, reporting to affected changefeeds", zap.Error(err))
+					runningErr = newRunningError(node.ID(appcontext.GetID()), err)
 				}
 				// Each maintainer resolves the reporting node to its own address.
 				report := *runningErr

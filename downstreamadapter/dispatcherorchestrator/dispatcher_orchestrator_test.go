@@ -537,10 +537,21 @@ func TestStorageErrorsOnlyReachChangefeedsWithLocalDispatchers(t *testing.T) {
 
 	synctest.Test(t, func(t *testing.T) {
 		mc := messaging.NewMockMessageCenter()
-		m := &DispatcherOrchestrator{mc: mc, dispatcherManagers: managers}
+		m := &DispatcherOrchestrator{
+			mc:                 mc,
+			dispatcherManagers: map[common.ChangeFeedID]*dispatchermanager.DispatcherManager{idle: managers[idle]},
+		}
 		storageErrCh := make(chan error, 1)
 		m.Run(t.Context(), storageErrCh)
 		defer m.cancel()
+
+		// A failure before any dispatcher starts must not consume the first report.
+		storageErrCh <- errors.ErrDiskFull
+		synctest.Wait()
+		require.Empty(t, mc.GetMessageChannel())
+		m.mutex.Lock()
+		m.dispatcherManagers = managers
+		m.mutex.Unlock()
 
 		// Several DBs fail together. Each affected changefeed gets one report per burst.
 		for range 2 {

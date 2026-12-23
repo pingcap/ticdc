@@ -233,7 +233,7 @@ func TestDiskFullWithCheckpointProgress(t *testing.T) {
 	require.Equal(t, config.StateNormal, state)
 	require.Nil(t, err)
 	require.True(t, cf.ShouldRun())
-	require.False(t, cf.backoff.diskFull)
+	require.False(t, cf.backoff.storageRecoveryPending)
 }
 
 func TestDiskFullWarningSurvivesBootstrap(t *testing.T) {
