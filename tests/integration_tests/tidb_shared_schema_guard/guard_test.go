@@ -28,7 +28,10 @@ import (
 // Review new fields for their impact on hashTableInfo and sameColumnsAndIndices
 // before updating the list. The binary reflects the kernel's actual build tags.
 func TestTiDBTableInfoSharedSchemaGuard(t *testing.T) {
-	const model = "github.com/pingcap/tidb/pkg/meta/model."
+	const (
+		model = "github.com/pingcap/tidb/pkg/meta/model."
+		types = "github.com/pingcap/tidb/pkg/parser/types."
+	)
 	expected := map[string][]string{
 		model + "TableInfo": {
 			"ID", "Name", "Charset", "Collate", "Columns", "Indices", "Constraints", "ForeignKeys", "State",
@@ -56,12 +59,16 @@ func TestTiDBTableInfoSharedSchemaGuard(t *testing.T) {
 			"ConditionExprString", "AffectColumn", "RegionSplitPolicy", "GlobalIndexVersion",
 		},
 		model + "IndexColumn": {"Name", "Offset", "Length", "UseChangingType"},
-		"github.com/pingcap/tidb/pkg/parser/types.FieldType": {
+		types + "FieldType": {
 			"tp", "flag", "flen", "decimal", "charset", "collate", "elems", "elemsIsBinaryLit", "array", "subtype",
 		},
 	}
 
-	data := readDWARF(t, os.Getenv("TIDB_BINARY"))
+	binary := os.Getenv("TIDB_BINARY")
+	if binary == "" {
+		t.Fatal("TIDB_BINARY is unset. Run make integration_test_mysql CASE=tidb_shared_schema_guard from the repository root.")
+	}
+	data := readDWARF(t, binary)
 	reader := data.Reader()
 	for len(expected) > 0 {
 		entry, err := reader.Next()
