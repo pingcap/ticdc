@@ -158,12 +158,7 @@ func newSubscribedSpan(
 func (span *subscribedSpan) recordResolvedTs(resolvedTs uint64) {
 	span.resolvedTs.Store(resolvedTs)
 	span.resolvedTsUpdated.Store(time.Now().Unix())
-	if span.priorityPolicy.observeSpanResolved(resolvedTs) {
-		log.Info("subscription catches up for the first time",
-			zap.Uint64("subscriptionID", uint64(span.subID)),
-			zap.Uint64("resolvedTs", resolvedTs),
-			zap.Duration("threshold", span.priorityPolicy.lagThreshold))
-	}
+	span.priorityPolicy.observeSpanResolved(resolvedTs)
 }
 
 func (span *subscribedSpan) clearKVEventsCache() {
@@ -179,13 +174,9 @@ func (span *subscribedSpan) markRegionInitialized(state *regionFeedState) {
 	if span.initialized.Load() {
 		return
 	}
-	regionID := state.region.verID.GetID()
 	spanFullyInitialized := span.initializationTracker.add(span.span, state.region.span)
-	if spanFullyInitialized && span.initialized.CompareAndSwap(false, true) {
-		log.Info("span is initialized",
-			zap.Uint64("subscriptionID", uint64(span.subID)),
-			zap.Uint64("regionID", regionID),
-			zap.Uint64("resolvedTs", span.resolvedTs.Load()))
+	if spanFullyInitialized {
+		span.initialized.CompareAndSwap(false, true)
 	}
 }
 

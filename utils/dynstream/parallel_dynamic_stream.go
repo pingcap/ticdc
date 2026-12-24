@@ -21,7 +21,6 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/pingcap/log"
 	. "github.com/pingcap/ticdc/pkg/errors"
 )
 
@@ -72,7 +71,6 @@ func newParallelDynamicStream[A Area, P Path, T Event, D Dest, H Handler[A, P, T
 	s.batchConfigRegistry = newAreaBatchConfigRegistry[A](newBatchConfig(option.BatchCount, option.BatchBytes))
 
 	if option.EnableMemoryControl {
-		log.Info("Dynamic stream enable memory control")
 		s.feedbackChan = make(chan Feedback[A, P, D], 1024)
 		s.memControl = newMemControl[A, P, T, D, H]()
 	}

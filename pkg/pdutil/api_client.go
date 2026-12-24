@@ -185,8 +185,6 @@ func (pc *pdAPIClient) UpdateMetaLabel(ctx context.Context) error {
 			log.Error("Fail to add meta region label to PD", zap.Error(err))
 			return err
 		}
-
-		log.Info("Succeed to add meta region label to PD")
 		return nil
 	}, retry.WithMaxTries(pc.maxRetries),
 		retry.WithBackoffBaseDelay(200),

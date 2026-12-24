@@ -313,22 +313,24 @@ func (c *changefeedStatus) updateMemoryUsage(now time.Time, usageRatio float64, 
 	c.scanInterval.Store(int64(decision.newInterval))
 	eventServiceScanWindowIntervalGaugeVec.WithLabelValues(c.changefeedID.String()).Set(decision.newInterval.Seconds())
 
-	log.Info("scan interval adjusted",
-		zap.Stringer("changefeedID", c.changefeedID),
-		zap.String("reason", string(decision.reason)),
-		zap.Duration("oldInterval", current),
-		zap.Duration("newInterval", decision.newInterval),
-		zap.Duration("maxInterval", decision.maxInterval),
-		zap.Float64("avgUsage", decision.usage.avg),
-		zap.Float64("maxUsage", decision.usage.max),
-		zap.Float64("firstUsage", decision.usage.first),
-		zap.Float64("lastUsage", decision.usage.last),
-		zap.Float64("fastUsageEMA", decision.fastUsageEMA),
-		zap.Float64("slowUsageEMA", decision.slowUsageEMA),
-		zap.Float64("pressureScore", decision.pressureScore),
-		zap.Uint32("memoryReleaseCount", memoryReleaseCount),
-		zap.Bool("syncPointEnabled", c.isSyncpointEnabled()),
-		zap.Duration("syncPointInterval", c.syncPointInterval))
+	if decision.reason == scanWindowDecisionCriticalBrake || decision.newInterval >= decision.maxInterval {
+		log.Warn("scan interval adjusted",
+			zap.Stringer("changefeedID", c.changefeedID),
+			zap.String("reason", string(decision.reason)),
+			zap.Duration("oldInterval", current),
+			zap.Duration("newInterval", decision.newInterval),
+			zap.Duration("maxInterval", decision.maxInterval),
+			zap.Float64("avgUsage", decision.usage.avg),
+			zap.Float64("maxUsage", decision.usage.max),
+			zap.Float64("firstUsage", decision.usage.first),
+			zap.Float64("lastUsage", decision.usage.last),
+			zap.Float64("fastUsageEMA", decision.fastUsageEMA),
+			zap.Float64("slowUsageEMA", decision.slowUsageEMA),
+			zap.Float64("pressureScore", decision.pressureScore),
+			zap.Uint32("memoryReleaseCount", memoryReleaseCount),
+			zap.Bool("syncPointEnabled", c.isSyncpointEnabled()),
+			zap.Duration("syncPointInterval", c.syncPointInterval))
+	}
 }
 
 func initializeScanWindowMetrics(changefeed string) {

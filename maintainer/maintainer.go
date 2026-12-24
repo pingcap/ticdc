@@ -48,7 +48,24 @@ import (
 const (
 	periodEventInterval = time.Millisecond * 100
 	periodRedoInterval  = time.Second * 1
+
+	missingHeartbeatWarnInterval = 30 * time.Second
 )
+
+type missingHeartbeatWarnState struct {
+	mu           sync.Mutex
+	lastWarnTime time.Time
+}
+
+func (s *missingHeartbeatWarnState) shouldWarn(now time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.lastWarnTime.IsZero() && now.Sub(s.lastWarnTime) < missingHeartbeatWarnInterval {
+		return false
+	}
+	s.lastWarnTime = now
+	return true
+}
 
 // Maintainer is response for handle changefeed replication tasks. Maintainer should:
 // 1. schedule tables to dispatcher manager
@@ -86,6 +103,8 @@ type Maintainer struct {
 	}
 
 	checkpointTsByCapture *WatermarkCaptureMap
+	missingCheckpointWarn missingHeartbeatWarnState
+	missingRedoWarn       missingHeartbeatWarnState
 
 	scheduleState atomic.Int32
 	bootstrapper  *bootstrap.Bootstrapper[heartbeatpb.MaintainerBootstrapResponse]
@@ -497,6 +516,8 @@ func (m *Maintainer) cleanupMetrics() {
 	maintainerResolvedTsLagGauge.DeleteLabelValues(keyspace, name)
 	maintainerSyncPointTsGauge.DeleteLabelValues(keyspace, name)
 	maintainerSyncPointTsLagGauge.DeleteLabelValues(keyspace, name)
+	maintainerMissingCaptureHeartbeatCountGauge.DeleteLabelValues(keyspace, name, "default")
+	maintainerMissingCaptureHeartbeatCountGauge.DeleteLabelValues(keyspace, name, "redo")
 
 	tableStateGauge.DeleteLabelValues(keyspace, name, "Absent", "default")
 	tableStateGauge.DeleteLabelValues(keyspace, name, "Absent", "redo")
@@ -794,6 +815,7 @@ func (m *Maintainer) calculateNewCheckpointTs() (*heartbeatpb.Watermark, bool) {
 
 	// Step 2: Apply heartbeat constraints from all nodes
 	updateCheckpointTs := true
+	missingNodes := make([]node.ID, 0)
 	for _, id := range m.bootstrapper.GetAllNodeIDs() {
 		// maintainer node has the table trigger event dispatcher
 		if id != m.selfNode.ID && m.controller.spanController.GetTaskSizeByNodeID(id) <= 0 {
@@ -803,14 +825,20 @@ func (m *Maintainer) calculateNewCheckpointTs() (*heartbeatpb.Watermark, bool) {
 		watermark, ok := m.checkpointTsByCapture.Get(id)
 		if !ok {
 			updateCheckpointTs = false
-			log.Warn("checkpointTs can not be advanced, since missing capture heartbeat",
-				zap.Stringer("changefeedID", m.changefeedID), zap.Any("node", id),
-				zap.Uint64("checkpointTs", m.getWatermark().CheckpointTs),
-				zap.Uint64("resolvedTs", m.getWatermark().ResolvedTs))
+			missingNodes = append(missingNodes, id)
 			continue
 		}
 		// Apply heartbeat constraint - can only make checkpointTs smaller (safer)
 		newWatermark.UpdateMin(watermark)
+	}
+	m.updateMissingCaptureHeartbeatMetric(common.DefaultMode, len(missingNodes))
+	if len(missingNodes) > 0 && m.missingCheckpointWarn.shouldWarn(time.Now()) {
+		log.Warn("checkpointTs can not be advanced, since missing capture heartbeat",
+			zap.Stringer("changefeedID", m.changefeedID),
+			zap.Int("missingNodeCount", len(missingNodes)),
+			zap.Any("missingNodes", missingNodes),
+			zap.Uint64("checkpointTs", m.getWatermark().CheckpointTs),
+			zap.Uint64("resolvedTs", m.getWatermark().ResolvedTs))
 	}
 
 	if !updateCheckpointTs {
@@ -853,6 +881,7 @@ func (m *Maintainer) calculateNewRedoCheckpointTs() (*heartbeatpb.Watermark, boo
 	minRedoCheckpointTsForBarrier := m.controller.redoBarrier.GetMinBlockedCheckpointTsForNewTables(newWatermark.CheckpointTs)
 
 	updateCheckpointTs := true
+	missingNodes := make([]node.ID, 0)
 	for _, id := range m.bootstrapper.GetAllNodeIDs() {
 		// The maintainer node hosts the table trigger redo dispatcher.
 		if id != m.selfNode.ID && m.controller.redoSpanController.GetTaskSizeByNodeID(id) <= 0 {
@@ -861,12 +890,17 @@ func (m *Maintainer) calculateNewRedoCheckpointTs() (*heartbeatpb.Watermark, boo
 		watermark, ok := m.redoTsByCapture.Get(id)
 		if !ok {
 			updateCheckpointTs = false
-			log.Warn("redo checkpointTs can not be advanced, since missing capture heartbeat",
-				zap.Stringer("changefeedID", m.changefeedID),
-				zap.Any("node", id))
+			missingNodes = append(missingNodes, id)
 			continue
 		}
 		newWatermark.UpdateMin(watermark)
+	}
+	m.updateMissingCaptureHeartbeatMetric(common.RedoMode, len(missingNodes))
+	if len(missingNodes) > 0 && m.missingRedoWarn.shouldWarn(time.Now()) {
+		log.Warn("redo checkpointTs can not be advanced, since missing capture heartbeat",
+			zap.Stringer("changefeedID", m.changefeedID),
+			zap.Int("missingNodeCount", len(missingNodes)),
+			zap.Any("missingNodes", missingNodes))
 	}
 
 	if !updateCheckpointTs {
@@ -892,6 +926,12 @@ func (m *Maintainer) calculateNewRedoCheckpointTs() (*heartbeatpb.Watermark, boo
 		zap.Uint64("minCheckpointTsForScheduler", minRedoCheckpointTsForScheduler),
 		zap.Uint64("minCheckpointTsForBarrier", minRedoCheckpointTsForBarrier))
 	return newWatermark, true
+}
+
+func (m *Maintainer) updateMissingCaptureHeartbeatMetric(mode int64, count int) {
+	maintainerMissingCaptureHeartbeatCountGauge.WithLabelValues(
+		m.changefeedID.Keyspace(), m.changefeedID.Name(), common.StringMode(mode),
+	).Set(float64(count))
 }
 
 func (m *Maintainer) updateMetrics() {

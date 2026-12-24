@@ -134,6 +134,8 @@ type metricsSnapshot struct {
 	dispatcherCount       int
 	pendingTaskCount      int
 	slowestDispatchers    []*dispatcherStat // top 10 dispatchers with slowest checkpointTs
+	slowDispatcherCount   int
+	slowDispatcherMaxLag  time.Duration
 	pdTime                time.Time
 }
 
@@ -230,6 +232,15 @@ func (mc *metricsCollector) collectDispatcherMetrics(snapshot *metricsSnapshot) 
 
 		// Maintain a min-heap of size 10 for the slowest dispatchers
 		checkpointTs := dispatcher.checkpointTs.Load()
+		if dispatcher.startTableInfo != nil {
+			lag := snapshot.pdTime.Sub(oracle.GetTimeFromTS(checkpointTs))
+			if lag > 60*time.Second {
+				snapshot.slowDispatcherCount++
+				if lag > snapshot.slowDispatcherMaxLag {
+					snapshot.slowDispatcherMaxLag = lag
+				}
+			}
+		}
 		if h.Len() < maxSlowestCount {
 			// Heap not full, add directly
 			item := &dispatcherHeapItem{
@@ -296,6 +307,8 @@ func (mc *metricsCollector) updateMetricsFromSnapshot(snapshot *metricsSnapshot)
 
 	// Update dispatcher status metrics
 	eventServiceDispatcherStatusCount.WithLabelValues("total").Set(float64(snapshot.dispatcherCount))
+	eventServiceSlowDispatcherCount.Set(float64(snapshot.slowDispatcherCount))
+	eventServiceSlowDispatcherMaxLag.Set(snapshot.slowDispatcherMaxLag.Seconds())
 }
 
 // logSlowDispatchers logs warnings for dispatchers that are too slow

@@ -28,12 +28,6 @@ func NewEventDynamicStream(isRedo bool) dynstream.DynamicStream[common.GID, comm
 	option.UseBuffer = false
 	// Enable memory control for dispatcher events dynamic stream.
 	option.EnableMemoryControl = true
-	if option.EnableMemoryControl {
-		log.Info("New EventDynamicStream, memory control is enabled")
-	} else {
-		log.Info("New EventDynamicStream, memory control is disabled")
-	}
-
 	eventsHandler := &EventsHandler{}
 
 	module := "event-collector"
