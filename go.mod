@@ -63,7 +63,7 @@ require (
 	github.com/mailru/easyjson v0.9.1
 	github.com/phayes/freeport v0.0.0-20180830031419-95f893ade6f2
 	github.com/pierrec/lz4/v4 v4.1.33
-	github.com/pingcap/errors v0.11.5-0.20260508054701-306e305bcf41
+	github.com/pingcap/errors v0.11.5-0.20261219015703-a2aaf39d75cb
 	github.com/pingcap/failpoint v0.0.0-20240528011301-b51a646c7c86
 	github.com/pingcap/kvproto v0.0.0-20261029034354-9192d38c8b67
 	github.com/pingcap/log v1.1.1-0.20261007233122-0034994d1a22
