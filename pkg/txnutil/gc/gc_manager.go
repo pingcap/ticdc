@@ -239,12 +239,17 @@ func (m *gcManager) DeleteKeyspaceGCBarrier(ctx context.Context, keyspace common
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	// Unified GC shares the coordinator service ID across keyspaces.
-	meta, err := m.pdClient.LoadKeyspace(ctx, keyspace.Name)
+	// Scan one entry starting at the original ID. An empty result or a
+	// higher ID means the keyspace was deleted and needs no further retries.
+	metas, err := m.pdClient.GetAllKeyspaces(ctx, keyspace.ID, 1)
 	if err != nil {
 		return errors.WrapError(errors.ErrDeleteServiceSafepointFailed, err)
 	}
-	if meta.GetId() != keyspace.ID || !pd.IsKeyspaceUsingKeyspaceLevelGC(meta) {
+	if len(metas) == 0 || metas[0].GetId() != keyspace.ID {
+		return nil
+	}
+	// Unified GC shares the coordinator service ID across keyspaces.
+	if !pd.IsKeyspaceUsingKeyspaceLevelGC(metas[0]) {
 		return nil
 	}
 	if err := UnifyDeleteGcSafepoint(ctx, m.pdClient, keyspace.ID, m.gcServiceID); err != nil {

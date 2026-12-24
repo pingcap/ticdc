@@ -504,8 +504,7 @@ func (c *coordinator) RemoveChangefeed(ctx context.Context, id common.ChangeFeed
 	}
 	c.gcCleaner.OnChangefeedRemoved(id)
 	if kerneltype.IsClassic() {
-		// The last node may stop before the next tick. Skip this attempt
-		// if a refresh is already in progress.
+		// The last node may stop before the next tick.
 		c.deleteGlobalGCSafepointIfUnused(ctx)
 	} else {
 		// Coalesce removals without blocking the API on PD or racing a refresh.
@@ -584,9 +583,16 @@ func (c *coordinator) sendMessages(msgs []*messaging.TargetMessage) {
 
 func (c *coordinator) deleteGlobalGCSafepointIfUnused(ctx context.Context) {
 	if !c.gcMu.TryLock() {
-		return
+		// Only the last removal needs to wait for an in-flight refresh,
+		// which could otherwise restore the safepoint after deletion.
+		if c.controller.calculateGlobalGCSafepoint() != math.MaxUint64 {
+			return
+		}
+		failpoint.Call("github.com/pingcap/ticdc/coordinator/beforeWaitForGCRefresh")
+		c.gcMu.Lock()
 	}
 	defer c.gcMu.Unlock()
+	// A changefeed may have been created or resumed while waiting.
 	if c.controller.calculateGlobalGCSafepoint() == math.MaxUint64 {
 		c.deleteGlobalGCSafepoint(ctx)
 	}

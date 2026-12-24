@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/golang/mock/gomock"
+	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/keyspacepb"
 	"github.com/pingcap/ticdc/coordinator/changefeed"
 	mock_changefeed "github.com/pingcap/ticdc/coordinator/changefeed/mock"
@@ -32,7 +33,6 @@ import (
 	"github.com/pingcap/ticdc/pkg/config"
 	"github.com/pingcap/ticdc/pkg/config/kerneltype"
 	"github.com/pingcap/ticdc/pkg/errors"
-	"github.com/pingcap/ticdc/pkg/keyspace"
 	"github.com/pingcap/ticdc/pkg/messaging"
 	"github.com/pingcap/ticdc/pkg/node"
 	"github.com/pingcap/ticdc/pkg/pdutil"
@@ -777,7 +777,67 @@ func TestClassicGCRefreshWaitsForDeletion(t *testing.T) {
 	})
 }
 
-func TestClassicRemoveDoesNotWaitForGCRefresh(t *testing.T) {
+func TestClassicLastRemovalWaitsForGCRefresh(t *testing.T) {
+	if !kerneltype.IsClassic() {
+		t.Skip("classic mode only")
+	}
+	for _, recreate := range []bool{false, true} {
+		t.Run(fmt.Sprintf("recreate=%t", recreate), func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			manager := gc.NewMockManager(ctrl)
+			co, db := newTestCoordinatorWithGCManager(t, mock_changefeed.NewMockBackend(ctrl), manager)
+			add := func(name string) common.ChangeFeedID {
+				id := common.NewChangeFeedIDWithName(name, common.DefaultKeyspaceName)
+				db.AddAbsentChangefeed(changefeed.NewChangefeed(id, &config.ChangeFeedInfo{
+					ChangefeedID: id, State: config.StateNormal, Config: config.GetDefaultReplicaConfig(),
+				}, 100, false))
+				return id
+			}
+			id := add("old")
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			started, release := make(chan struct{}), make(chan struct{})
+			manager.EXPECT().TryUpdateServiceGCSafepoint(gomock.Any(), uint64(99)).
+				DoAndReturn(func(context.Context, uint64) (bool, error) {
+					close(started)
+					select {
+					case <-release:
+						return true, nil
+					case <-ctx.Done():
+						return false, ctx.Err()
+					}
+				})
+			if !recreate {
+				manager.EXPECT().TryDeleteServiceGCSafepoint(gomock.Any()).Return(nil)
+			}
+			const point = "github.com/pingcap/ticdc/coordinator/beforeWaitForGCRefresh"
+			require.NoError(t, failpoint.EnableCall(point, func() {
+				// The first check saw no protected feeds. Change that before
+				// allowing the refresh to release the lock.
+				if recreate {
+					add("new")
+				}
+				close(release)
+			}))
+			t.Cleanup(func() { require.NoError(t, failpoint.Disable(point)) })
+			refreshed := make(chan error, 1)
+			go func() {
+				_, err := co.updateGlobalGcSafepoint(ctx)
+				refreshed <- err
+			}()
+			select {
+			case <-started:
+			case <-ctx.Done():
+				t.Fatal("GC refresh did not reach PD")
+			}
+			db.StopByChangefeedID(id, true)
+			co.deleteGlobalGCSafepointIfUnused(ctx)
+			require.NoError(t, <-refreshed)
+		})
+	}
+}
+
+func TestClassicNonLastRemovalDoesNotWaitForGCRefresh(t *testing.T) {
 	if !kerneltype.IsClassic() {
 		t.Skip("classic mode only")
 	}
@@ -789,6 +849,10 @@ func TestClassicRemoveDoesNotWaitForGCRefresh(t *testing.T) {
 		db.AddReplicatingMaintainer(changefeed.NewChangefeed(id, &config.ChangeFeedInfo{
 			ChangefeedID: id, State: config.StateNormal, Config: config.GetDefaultReplicaConfig(),
 		}, 100, false), "node1")
+		other := common.NewChangeFeedIDWithName("other", common.DefaultKeyspaceName)
+		db.AddAbsentChangefeed(changefeed.NewChangefeed(other, &config.ChangeFeedInfo{
+			ChangefeedID: other, State: config.StateNormal, Config: config.GetDefaultReplicaConfig(),
+		}, 200, false))
 		backend.EXPECT().SetChangefeedProgress(gomock.Any(), id, config.ProgressRemoving).Return(nil)
 
 		// Simulate a refresh blocked in PD for the entire removal.
@@ -1225,13 +1289,6 @@ func TestNextGenGCWorkerMergesUndrainedRefreshes(t *testing.T) {
 	})
 }
 
-type coordinatorGCClient struct {
-	*gc.MockPDClient
-	*keyspace.MockManager
-}
-
-func (c *coordinatorGCClient) Close() { c.MockManager.Close() }
-
 func TestNextGenCoordinatorGCManagerHandoff(t *testing.T) {
 	if !kerneltype.IsNextGen() {
 		t.Skip("next-gen mode only")
@@ -1239,6 +1296,30 @@ func TestNextGenCoordinatorGCManagerHandoff(t *testing.T) {
 	oldClock, _ := appcontext.TryGetService[pdutil.Clock](appcontext.DefaultPDClock)
 	appcontext.SetService(appcontext.DefaultPDClock, pdutil.NewClock4Test())
 	t.Cleanup(func() { appcontext.SetService(appcontext.DefaultPDClock, oldClock) })
+	t.Run("deleted keyspace", func(t *testing.T) {
+		lookups := 0
+		pd := &gc.MockPDClient{
+			GetAllKeyspacesFunc: func(context.Context, uint32, uint32) ([]*keyspacepb.KeyspaceMeta, error) {
+				lookups++
+				if lookups == 1 {
+					return nil, context.DeadlineExceeded
+				}
+				return nil, nil
+			},
+		}
+		backend := mock_changefeed.NewMockBackend(gomock.NewController(t))
+		co, db := newTestCoordinatorWithGCManager(t, backend, gc.NewManager("shared", pd))
+		id := common.NewChangeFeedIDWithName("feed", "deleted")
+		db.AddStoppedChangefeed(changefeed.NewChangefeed(id, &config.ChangeFeedInfo{
+			ChangefeedID: id, KeyspaceID: 42, State: config.StateStopped, Config: config.GetDefaultReplicaConfig(),
+		}, 100, false))
+		db.StopByChangefeedID(id, true)
+		// Retry the timeout, then stop once PD confirms the keyspace is gone.
+		for _, want := range []int{1, 2, 2} {
+			require.NoError(t, co.updateGCSafepoint(t.Context()))
+			require.Equal(t, want, lookups)
+		}
+	})
 	for _, legacy := range []bool{false, true} {
 		for _, scope := range []string{"keyspace_level", "unified"} {
 			t.Run(fmt.Sprintf("%s/legacy=%t", scope, legacy), func(t *testing.T) {
@@ -1248,11 +1329,15 @@ func TestNextGenCoordinatorGCManagerHandoff(t *testing.T) {
 				config.StoreGlobalServerConfig(cfg)
 				t.Cleanup(func() { config.StoreGlobalServerConfig(original) })
 				ctrl := gomock.NewController(t)
-				pd := &coordinatorGCClient{&gc.MockPDClient{}, keyspace.NewMockManager(ctrl)}
+				pd := &gc.MockPDClient{}
 				const ks = uint32(42)
-				pd.EXPECT().LoadKeyspace(gomock.Any(), "ks").Return(&keyspacepb.KeyspaceMeta{
-					Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: ks}, Config: map[string]string{"gc_management_type": scope},
-				}, nil)
+				lookups := 0
+				pd.GetAllKeyspacesFunc = func(context.Context, uint32, uint32) ([]*keyspacepb.KeyspaceMeta, error) {
+					lookups++
+					return []*keyspacepb.KeyspaceMeta{{
+						Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: ks}, Config: map[string]string{"gc_management_type": scope},
+					}}, nil
+				}
 				native := tikv.NewMockPD(nil).GetGCStatesClient(ks)
 				pd.GetGCStatesClientFunc = func(uint32) pdgc.GCStatesClient { return native }
 				records := make(map[string]uint64)
@@ -1288,6 +1373,7 @@ func TestNextGenCoordinatorGCManagerHandoff(t *testing.T) {
 				})
 				db.StopByChangefeedID(id, true)
 				require.NoError(t, co.updateGCSafepoint(t.Context()))
+				require.Equal(t, 1, lookups)
 				if legacy {
 					require.NotContains(t, records, "creating")
 					_, retained := records["shared"]
