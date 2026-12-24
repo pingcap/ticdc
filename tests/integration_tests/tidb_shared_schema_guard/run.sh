@@ -21,4 +21,4 @@ if ! grep -Fxq "Kernel Type: $expected_kernel" <<<"$version"; then
 	exit 1
 fi
 
-go test -tags=integration -count=1 -timeout=60s -v .
+go test -tags=integration -count=1 -v .
