@@ -65,7 +65,7 @@ mysql_groups=(
 	# disables the no-operator terminal-status fallback; the case depends on that rescheduling path.
 	'cli_with_auth fail_over_ddl_N cli_missing_keyspace_error changefeed_query_toml_api'
 	# G14
-	"batch_add_table batch_update_to_no_batch batch_dml_with_filter fail_over_ddl_O"
+	'batch_add_table batch_update_to_no_batch batch_dml_with_filter fail_over_ddl_O mysql_txn_order'
 	# G15
 	'split_region changefeed_resume_with_checkpoint_ts autorandom gc_safepoint foreign_key_check old_arch_compatibility bootstrap_retry_after_error'
 )
@@ -75,7 +75,7 @@ mysql_groups=(
 # 6 CPU, 16 Gi memory.
 kafka_groups=(
 	# G00
-	'event_filter charset_gbk changefeed_finish changefeed_reconstruct fail_over_ddl_A'
+	'event_filter ignore_update_only_columns charset_gbk changefeed_finish changefeed_reconstruct fail_over_ddl_A'
 	# G01
 	'foreign_key common_1 changefeed_pause_resume fail_over_ddl_B'
 	# G02
