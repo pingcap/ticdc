@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pingcap/errors"
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/oracle"
 	pd "github.com/tikv/pd/client"
@@ -26,10 +27,14 @@ import (
 // MockPDClient mocks pd.Client to facilitate unit testing.
 type MockPDClient struct {
 	pd.Client
+	getTS func(context.Context) (int64, int64, error)
 }
 
 // GetTS implements pd.Client.GetTS.
 func (m *MockPDClient) GetTS(ctx context.Context) (int64, int64, error) {
+	if m.getTS != nil {
+		return m.getTS(ctx)
+	}
 	return oracle.GetPhysical(time.Now()), 0, nil
 }
 
@@ -105,4 +110,36 @@ func TestCurrentTS(t *testing.T) {
 	// Allow 10ms error range
 	diff := physical2 - physical1
 	require.InDelta(t, 100, diff, 10)
+}
+
+func TestNewClockRetryAndClose(t *testing.T) {
+	t.Parallel()
+
+	calls := 0
+	pdClient := &MockPDClient{
+		getTS: func(context.Context) (int64, int64, error) {
+			calls++
+			if calls <= 2 {
+				return 0, 0, errors.New("requested pd is not leader of cluster")
+			}
+			return oracle.GetPhysical(time.Now()), 0, nil
+		},
+	}
+
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	c, err := NewClock(canceledCtx, pdClient)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, c)
+	require.Zero(t, calls)
+
+	c, err = NewClock(t.Context(), pdClient)
+	require.NoError(t, err)
+	require.Equal(t, 3, calls)
+
+	require.NotPanics(t, func() {
+		c.Close()
+		c.Close()
+	})
+	c.Run(t.Context())
 }
