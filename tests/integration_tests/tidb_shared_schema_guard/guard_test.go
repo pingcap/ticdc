@@ -95,7 +95,9 @@ func TestTiDBTableInfoSharedSchemaGuard(t *testing.T) {
 		missing := difference(fields, actual)
 		extra := difference(actual, fields)
 		if len(missing) != 0 || len(extra) != 0 {
-			t.Errorf("%s changed: missing=%v extra=%v. Review shared schema compatibility before updating the guard.",
+			t.Errorf("%s changed: missing=%v extra=%v\n"+
+				"Before updating the guard, check whether sameColumnsAndIndices should compare new fields "+
+				"and whether hashTableInfo needs to change in pkg/common/table_info_helper.go.",
 				name, missing, extra)
 		}
 		delete(expected, name)
