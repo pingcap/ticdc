@@ -196,7 +196,18 @@ wait_for_simple_rows "1:10:1"
 [[ "$(downstream "SELECT TABLE_COMMENT FROM information_schema.tables
 	WHERE table_schema='mv_simple' AND table_name='totals'")" == "owner's totals" ]]
 
-# Keep group 1 across the switch, skip shadow-only group 2 and decode group 3.
+# Only totals is selected. Widening the base column must also widen its group key.
+key_type_sql="SELECT DATA_TYPE FROM information_schema.columns
+	WHERE table_schema='mv_simple' AND table_name='totals' AND column_name='g'"
+[[ "$(downstream "$key_type_sql")" == int ]]
+upstream "USE mv_simple;
+	ALTER TABLE src MODIFY COLUMN g BIGINT NOT NULL;
+	INSERT INTO src VALUES (4,4294967296,40);
+	REFRESH MATERIALIZED VIEW totals FAST;"
+wait_for_simple_rows "1:10:1,4294967296:40:1"
+[[ "$(downstream "$key_type_sql")" == bigint ]]
+
+# Keep existing groups across the switch, skip shadow-only group 2 and decode group 3.
 old_id=$(get_table_id mv_simple totals)
 upstream "USE mv_simple;
 	INSERT INTO src VALUES (2,2,20);
@@ -205,7 +216,7 @@ upstream "USE mv_simple;
 	REFRESH MATERIALIZED VIEW totals FAST;"
 new_id=$(get_table_id mv_simple totals)
 [[ "$new_id" != "$old_id" ]]
-wait_for_simple_rows "1:10:1,3:30:1"
+wait_for_simple_rows "1:10:1,3:30:1,4294967296:40:1"
 check_tables mv-simple "$new_id"
 
 kill_cdc_pid "$(get_cdc_pid "$CDC_HOST" "$CDC_PORT")"

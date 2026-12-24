@@ -358,6 +358,25 @@ func (z *PersistedDDLEvent) DecodeMsg(dc *msgp.Reader) (err error) {
 				err = msgp.WrapError(err, "TableLostReplicationKey")
 				return
 			}
+		case "mv_alter_queries":
+			var zb0012 uint32
+			zb0012, err = dc.ReadArrayHeader()
+			if err != nil {
+				err = msgp.WrapError(err, "MVAlterQueries")
+				return
+			}
+			if cap(z.MVAlterQueries) >= int(zb0012) {
+				z.MVAlterQueries = (z.MVAlterQueries)[:zb0012]
+			} else {
+				z.MVAlterQueries = make([]string, zb0012)
+			}
+			for za0011 := range z.MVAlterQueries {
+				z.MVAlterQueries[za0011], err = dc.ReadString()
+				if err != nil {
+					err = msgp.WrapError(err, "MVAlterQueries", za0011)
+					return
+				}
+			}
 		default:
 			err = dc.Skip()
 			if err != nil {
@@ -371,9 +390,9 @@ func (z *PersistedDDLEvent) DecodeMsg(dc *msgp.Reader) (err error) {
 
 // EncodeMsg implements msgp.Encodable
 func (z *PersistedDDLEvent) EncodeMsg(en *msgp.Writer) (err error) {
-	// map header, size 34
+	// map header, size 35
 	// write "id"
-	err = en.Append(0xde, 0x0, 0x22, 0xa2, 0x69, 0x64)
+	err = en.Append(0xde, 0x0, 0x23, 0xa2, 0x69, 0x64)
 	if err != nil {
 		return
 	}
@@ -782,15 +801,32 @@ func (z *PersistedDDLEvent) EncodeMsg(en *msgp.Writer) (err error) {
 		err = msgp.WrapError(err, "TableLostReplicationKey")
 		return
 	}
+	// write "mv_alter_queries"
+	err = en.Append(0xb0, 0x6d, 0x76, 0x5f, 0x61, 0x6c, 0x74, 0x65, 0x72, 0x5f, 0x71, 0x75, 0x65, 0x72, 0x69, 0x65, 0x73)
+	if err != nil {
+		return
+	}
+	err = en.WriteArrayHeader(uint32(len(z.MVAlterQueries)))
+	if err != nil {
+		err = msgp.WrapError(err, "MVAlterQueries")
+		return
+	}
+	for za0011 := range z.MVAlterQueries {
+		err = en.WriteString(z.MVAlterQueries[za0011])
+		if err != nil {
+			err = msgp.WrapError(err, "MVAlterQueries", za0011)
+			return
+		}
+	}
 	return
 }
 
 // MarshalMsg implements msgp.Marshaler
 func (z *PersistedDDLEvent) MarshalMsg(b []byte) (o []byte, err error) {
 	o = msgp.Require(b, z.Msgsize())
-	// map header, size 34
+	// map header, size 35
 	// string "id"
-	o = append(o, 0xde, 0x0, 0x22, 0xa2, 0x69, 0x64)
+	o = append(o, 0xde, 0x0, 0x23, 0xa2, 0x69, 0x64)
 	o = msgp.AppendInt64(o, z.ID)
 	// string "type"
 	o = append(o, 0xa4, 0x74, 0x79, 0x70, 0x65)
@@ -921,6 +957,12 @@ func (z *PersistedDDLEvent) MarshalMsg(b []byte) (o []byte, err error) {
 	// string "table_lost_replication_key"
 	o = append(o, 0xba, 0x74, 0x61, 0x62, 0x6c, 0x65, 0x5f, 0x6c, 0x6f, 0x73, 0x74, 0x5f, 0x72, 0x65, 0x70, 0x6c, 0x69, 0x63, 0x61, 0x74, 0x69, 0x6f, 0x6e, 0x5f, 0x6b, 0x65, 0x79)
 	o = msgp.AppendBool(o, z.TableLostReplicationKey)
+	// string "mv_alter_queries"
+	o = append(o, 0xb0, 0x6d, 0x76, 0x5f, 0x61, 0x6c, 0x74, 0x65, 0x72, 0x5f, 0x71, 0x75, 0x65, 0x72, 0x69, 0x65, 0x73)
+	o = msgp.AppendArrayHeader(o, uint32(len(z.MVAlterQueries)))
+	for za0011 := range z.MVAlterQueries {
+		o = msgp.AppendString(o, z.MVAlterQueries[za0011])
+	}
 	return
 }
 
@@ -1276,6 +1318,25 @@ func (z *PersistedDDLEvent) UnmarshalMsg(bts []byte) (o []byte, err error) {
 				err = msgp.WrapError(err, "TableLostReplicationKey")
 				return
 			}
+		case "mv_alter_queries":
+			var zb0012 uint32
+			zb0012, bts, err = msgp.ReadArrayHeaderBytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "MVAlterQueries")
+				return
+			}
+			if cap(z.MVAlterQueries) >= int(zb0012) {
+				z.MVAlterQueries = (z.MVAlterQueries)[:zb0012]
+			} else {
+				z.MVAlterQueries = make([]string, zb0012)
+			}
+			for za0011 := range z.MVAlterQueries {
+				z.MVAlterQueries[za0011], bts, err = msgp.ReadStringBytes(bts)
+				if err != nil {
+					err = msgp.WrapError(err, "MVAlterQueries", za0011)
+					return
+				}
+			}
 		default:
 			bts, err = msgp.Skip(bts)
 			if err != nil {
@@ -1310,7 +1371,10 @@ func (z *PersistedDDLEvent) Msgsize() (s int) {
 	for za0009 := range z.MultipleTableInfosValue {
 		s += msgp.BytesPrefixSize + len(z.MultipleTableInfosValue[za0009])
 	}
-	s += 9 + msgp.StringPrefixSize + len(z.BDRRole) + 17 + msgp.Uint64Size + 10 + msgp.ArrayHeaderSize + (len(z.IndexIDs) * (msgp.Int64Size)) + 22 + msgp.BoolSize + 27 + msgp.BoolSize
+	s += 9 + msgp.StringPrefixSize + len(z.BDRRole) + 17 + msgp.Uint64Size + 10 + msgp.ArrayHeaderSize + (len(z.IndexIDs) * (msgp.Int64Size)) + 22 + msgp.BoolSize + 27 + msgp.BoolSize + 17 + msgp.ArrayHeaderSize
+	for za0011 := range z.MVAlterQueries {
+		s += msgp.StringPrefixSize + len(z.MVAlterQueries[za0011])
+	}
 	return
 }
 

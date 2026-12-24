@@ -21,6 +21,7 @@ import (
 
 	"github.com/pingcap/ticdc/pkg/common"
 	"github.com/pingcap/ticdc/pkg/errors"
+	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -398,6 +399,21 @@ func TestDDLEventDecodeV1WithMultipleTableInfos(t *testing.T) {
 	require.Len(t, reverseEvent.MultipleTableInfos, 2)
 	require.Equal(t, ddlEvent.MultipleTableInfos[0].TableName.TableID, reverseEvent.MultipleTableInfos[0].TableName.TableID)
 	require.Equal(t, ddlEvent.MultipleTableInfos[1].TableName.TableID, reverseEvent.MultipleTableInfos[1].TableName.TableID)
+}
+
+func TestGetEventsForSingleTableAlter(t *testing.T) {
+	info := &common.TableInfo{TableName: common.TableName{Schema: "test", Table: "t", TableID: 1}}
+	// Simple includes a slot for the previous schema even if it is absent.
+	ddl := &DDLEvent{
+		Type:               byte(model.ActionModifyColumn),
+		Query:              "ALTER TABLE t MODIFY a BIGINT",
+		TableInfo:          info,
+		BlockedTables:      &InfluencedTables{TableIDs: []int64{1}},
+		MultipleTableInfos: []*common.TableInfo{info, nil},
+	}
+	events := ddl.GetEvents()
+	require.Len(t, events, 1)
+	require.Same(t, ddl, events[0])
 }
 
 // TestSplitQueries tests the SplitQueries function

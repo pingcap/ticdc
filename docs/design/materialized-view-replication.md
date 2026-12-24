@@ -21,6 +21,7 @@ a unique key on non-null columns unless `force-replicate` is enabled.
 | --- | --- | --- |
 | `CREATE MATERIALIZED VIEW` | Record the result table ID | `CREATE TABLE` for the result schema |
 | `ALTER MATERIALIZED VIEW ... COMMENT` | Update the result table comment | `ALTER TABLE ... COMMENT` |
+| `MODIFY COLUMN` on a base table | Update each affected MV's result schema | `ALTER TABLE` for the changed result columns |
 | `REFRESH ... FAST` | Keep the same table ID | Row changes written by the refresh |
 | `REFRESH ... COMPLETE OUT OF PLACE` | Switch to the new table ID at commit | No event for the switch |
 | `DROP MATERIALIZED VIEW` | Remove the mapping | `DROP TABLE` |
@@ -72,13 +73,30 @@ only the table ID, the schema store looks up the schema immediately before
 the drop to apply the same eligibility checks. TiCDC stops replicating
 the result table and emits a `DROP TABLE` event.
 
+### Changes to base table columns
+
+When a base column changes type, TiDB can update the result columns of
+several MVs in the same DDL job. For example, widening `sales.amount` can
+also widen both `MIN(amount)` and `MAX(amount)` in a summary MV.
+
+TiCDC relies on TiDB including the updated MV schemas in the job. The
+schema store compares each result schema with its previous version and
+records the changes at the base table's DDL commit timestamp. This also
+covers nested MVs and statements that modify several columns.
+
+All selected tables share one DDL barrier. TiCDC sends one `ALTER TABLE`
+per affected MV to Kafka, using its result column names and types. A
+changefeed that selects only the MV receives its schema change before
+the next refresh's row events, without receiving the base table's DDL.
+
 ### Filtering
 
 Table filters determine which MVs a changefeed replicates.
 
 In `ignore-event` rules, MV creation and removal match `create table`
 and `drop table`, respectively. TiCDC applies `ignore-sql` to the original
-MV statement when available.
+MV statement when available. For an MV schema change caused by a base
+table `ALTER`, the filter matches the original base table statement.
 
 When a selected MV undergoes an out-of-place refresh, TiCDC switches
 replication to the new physical table regardless of event filter rules.

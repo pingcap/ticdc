@@ -94,7 +94,7 @@ type PersistedDDLEvent struct {
 	// - for TableLostReplicationKey, it is the table info before losing the key
 	ExtraTableInfo      *common.TableInfo `msg:"-"`
 	ExtraTableInfoValue []byte            `msg:"extra_table_info_value"`
-	// the following fields are just used for CreateTables and RenameTables
+	// MultipleTableInfos also holds dependent MVs changed by a base table ALTER.
 	MultipleTableInfos      []*model.TableInfo `msg:"-"`
 	MultipleTableInfosValue [][]byte           `msg:"multi_table_info_value"`
 
@@ -113,6 +113,10 @@ type PersistedDDLEvent struct {
 	// TableLostReplicationKey records loss of the last usable replication key.
 	// ExtraTableInfo holds the pre-DDL schema for filtering the removal event.
 	TableLostReplicationKey bool `msg:"table_lost_replication_key"`
+
+	// MVAlterQueries contains one ALTER per affected MV, in MultipleTableInfos order.
+	// Persist the SQL while the pre-DDL schemas are still available.
+	MVAlterQueries []string `msg:"mv_alter_queries"`
 }
 
 // queryForFilter keeps classic filtering semantics for rewritten special DDLs

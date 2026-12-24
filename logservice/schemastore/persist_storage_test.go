@@ -31,6 +31,7 @@ import (
 	"github.com/pingcap/ticdc/logservice/schemastore/mock"
 	"github.com/pingcap/ticdc/pkg/common"
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
+	"github.com/pingcap/ticdc/pkg/config"
 	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/filter"
 	"github.com/pingcap/tidb/pkg/meta"
@@ -3035,6 +3036,145 @@ func TestActionCreateMaterializedViewDDL(t *testing.T) {
 	pStorage = loadPersistentStorageFromPathForTest(dbPath, math.MaxUint64)
 	defer pStorage.close()
 	checkDroppedState(t, pStorage)
+}
+
+func TestModifyBaseColumnUpdatesMaterializedViews(t *testing.T) {
+	const (
+		baseID  int64 = 150
+		mvID    int64 = 200
+		childID int64 = 300
+	)
+	path := t.TempDir()
+	storage := newPersistentStorageForTest(path, nil)
+	base := buildCreateTableJobForTest(1, baseID, "src", 1005)
+	base.BinlogInfo.TableInfo.Columns[1].AddFlag(mysql.NotNullFlag)
+	// The base column b becomes the group key a in both MVs.
+	mv := buildCreateMaterializedViewJobForTest(1, mvID, "mv", []int64{baseID}, "SELECT b, COUNT(*) FROM src GROUP BY b", 1010)
+	child := buildCreateMaterializedViewJobForTest(1, childID, "child", []int64{mvID}, "SELECT a, COUNT(*) FROM mv GROUP BY a", 1020)
+	for _, job := range []*model.Job{buildCreateSchemaJobForTest(1, "test", 1000), base, mv, child} {
+		require.NoError(t, storage.handleDDLJob(job))
+	}
+	require.NoError(t, storage.registerTable(mvID, 1020))
+
+	widen := func(job *model.Job, offset int) *model.TableInfo {
+		info := job.BinlogInfo.TableInfo.Clone()
+		info.Columns[offset].SetType(mysql.TypeLonglong)
+		info.Columns[offset].SetFlen(20)
+		info.UpdateTS = 1029
+		return info
+	}
+	alter := &model.Job{
+		Type:       model.ActionModifyColumn,
+		SchemaID:   1,
+		TableID:    baseID,
+		Query:      "ALTER TABLE src MODIFY COLUMN b BIGINT NOT NULL",
+		BinlogInfo: &model.HistoryInfo{FinishedTS: 1030},
+	}
+	alter.FinishMultipleTableJob(model.JobStateDone, model.StatePublic, 2, []*model.TableInfo{
+		newEligibleMaterializedViewLogTableInfoForTest(151, "$mlog$src", baseID),
+		widen(mv, 0), widen(child, 0), widen(base, 1),
+	})
+	require.NoError(t, storage.handleDDLJob(alter))
+	require.NotContains(t, storage.tablesDDLHistory, int64(151))
+
+	// The registered MV uses the in-memory store. The child reads from disk.
+	for _, id := range []int64{mvID, childID} {
+		before, err := storage.getTableInfoAtTs(id, 1029)
+		require.NoError(t, err)
+		require.Equal(t, mysql.TypeLong, before.GetColumns()[0].GetType())
+		after, err := storage.getTableInfoAtTs(id, 1030)
+		require.NoError(t, err)
+		require.Equal(t, mysql.TypeLonglong, after.GetColumns()[0].GetType())
+		require.Equal(t, uint64(1029), after.GetUpdateTS())
+	}
+	require.NoError(t, storage.unregisterTable(mvID))
+	require.NoError(t, storage.close())
+	storage = loadPersistentStorageFromPathForTest(path, math.MaxUint64)
+	defer storage.close()
+
+	fetch := func(id int64, f filter.Filter) commonEvent.DDLEvent {
+		t.Helper()
+		events, err := storage.fetchTableDDLEvents(common.NewDispatcherID(), id, f, nil, 1020, 1030)
+		require.NoError(t, err)
+		require.Len(t, events, 1)
+		require.Equal(t, id, events[0].GetTableID())
+		require.Equal(t, commonEvent.TableStateUpdated, events[0].TableStateChange.Kind)
+		return events[0]
+	}
+	mvOnly := fetch(mvID, buildTableFilterByNameForTest("test", "mv"))
+	require.Equal(t, []int64{mvID}, mvOnly.BlockedTables.TableIDs)
+	require.Equal(t, "ALTER TABLE `test`.`mv` MODIFY COLUMN `a` bigint(20) NOT NULL", mvOnly.Query)
+	require.Equal(t, mysql.TypeLonglong, mvOnly.TableInfo.GetColumns()[0].GetType())
+
+	all := buildTableFilterByNameForTest("test", "*")
+	for _, id := range []int64{baseID, mvID, childID} {
+		ddl := fetch(id, all)
+		require.Equal(t, []int64{baseID, mvID, childID}, ddl.BlockedTables.TableIDs)
+		output := ddl.GetEvents()
+		require.Len(t, output, 3)
+		for i, want := range []int64{baseID, mvID, childID} {
+			require.Equal(t, want, output[i].GetTableID())
+			require.Equal(t, uint64(1030), output[i].FinishedTs)
+		}
+		require.Contains(t, output[0].Query, "`b`")
+		require.Contains(t, output[1].Query, "`a`")
+		require.Contains(t, output[2].Query, "`child`")
+	}
+	baseOnly := fetch(baseID, filter.ExcludeMaterializedViews(all))
+	require.Equal(t, []int64{baseID}, baseOnly.BlockedTables.TableIDs)
+	require.Empty(t, baseOnly.MultipleTableInfos)
+	require.NotContains(t, baseOnly.Query, "`mv`")
+
+	ignoreMV, err := filter.NewFilter(&config.FilterConfig{
+		Rules: []string{"test.src", "test.mv"},
+		EventFilters: []*config.EventFilterRule{{
+			Matcher:   []string{"test.mv"},
+			IgnoreSQL: []string{"^ALTER TABLE src "},
+		}},
+	}, "UTC", false, false)
+	require.NoError(t, err)
+	ddl := fetch(mvID, ignoreMV)
+	require.Equal(t, []int64{baseID, mvID}, ddl.BlockedTables.TableIDs)
+	require.False(t, ddl.NotSync)
+	output := ddl.GetEvents()
+	require.Len(t, output, 1)
+	require.Equal(t, baseID, output[0].GetTableID())
+}
+
+func TestMultiSchemaChangeUpdatesMaterializedViewColumns(t *testing.T) {
+	storage := newPersistentStorageForTest(t.TempDir(), nil)
+	defer storage.close()
+	base := buildCreateTableJobForTest(1, 150, "src", 1005)
+	const selectSQL = "SELECT a, MAX(b), COUNT(*) FROM src GROUP BY a"
+	mv := buildCreateMaterializedViewJobForTest(1, 200, "mv", []int64{150}, selectSQL, 1010)
+	mv.Query = "CREATE MATERIALIZED VIEW mv (a, b, n) AS " + selectSQL
+	mvInfo := mv.BinlogInfo.TableInfo
+	mvInfo.Columns = append(mvInfo.Columns, &model.ColumnInfo{
+		ID: 3, Name: ast.NewCIStr("n"), Offset: 2, FieldType: *types.NewFieldType(mysql.TypeLonglong),
+	})
+	for _, job := range []*model.Job{buildCreateSchemaJobForTest(1, "test", 1000), base, mv} {
+		require.NoError(t, storage.handleDDLJob(job))
+	}
+	infos := []*model.TableInfo{mvInfo.Clone(), base.BinlogInfo.TableInfo.Clone()}
+	for _, info := range infos {
+		for _, col := range info.Columns[:2] {
+			col.SetType(mysql.TypeLonglong)
+			col.SetFlen(20)
+		}
+	}
+	alter := &model.Job{
+		Type:       model.ActionMultiSchemaChange,
+		SchemaID:   1,
+		TableID:    150,
+		Query:      "ALTER TABLE src MODIFY a BIGINT NOT NULL, MODIFY b BIGINT",
+		BinlogInfo: &model.HistoryInfo{FinishedTS: 1020},
+	}
+	alter.FinishMultipleTableJob(model.JobStateDone, model.StatePublic, 2, infos)
+	require.NoError(t, storage.handleDDLJob(alter))
+	events, err := storage.fetchTableDDLEvents(common.NewDispatcherID(), 200, buildTableFilterByNameForTest("test", "mv"), nil, 1010, 1020)
+	require.NoError(t, err)
+	require.Len(t, events, 1)
+	require.Equal(t, "ALTER TABLE `test`.`mv` MODIFY COLUMN `a` bigint(20) NOT NULL, MODIFY COLUMN `b` bigint(20)", events[0].Query)
 }
 
 func TestCreateMaterializedViewAndLogRejectInvalidArgs(t *testing.T) {

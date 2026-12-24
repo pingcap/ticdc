@@ -21,6 +21,7 @@ import (
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/sqlname"
+	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/format"
@@ -58,6 +59,16 @@ func (r Router) buildParserBackedDDLRoutePlan(ddl *commonEvent.DDLEvent) (ddlRou
 		return ddlRoutePlan{query: ddl.Query}, nil
 	}
 
+	var plan ddlRoutePlan
+	switch ddl.GetDDLType() {
+	case model.ActionModifyColumn, model.ActionMultiSchemaChange:
+		// An ignored ALTER still updates the dispatcher's table schema.
+		// Its table may be absent from the SQL we route.
+		plan.hasOutOfBandTableMetadata = len(ddl.BlockedTableNames) > 1 || ddl.NotSync
+		if ddl.NotSync && ddl.Query == "" {
+			return plan, nil
+		}
+	}
 	queries, err := splitMultiStmtDDLQuery(ddl.Query)
 	if err != nil {
 		return ddlRoutePlan{}, errors.WrapError(errors.ErrTableRoutingFailed, err)
@@ -65,7 +76,6 @@ func (r Router) buildParserBackedDDLRoutePlan(ddl *commonEvent.DDLEvent) (ddlRou
 
 	var (
 		builder strings.Builder
-		plan    ddlRoutePlan
 		routed  bool
 	)
 	for i := range queries {
