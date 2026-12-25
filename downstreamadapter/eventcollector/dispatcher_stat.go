@@ -412,18 +412,8 @@ func (d *dispatcherStat) handleSingleDataEvents(events []dispatcher.DispatcherEv
 		log.Panic("should not happen: only one event should be sent for DDL/SyncPoint/Handshake event")
 	}
 	from := events[0].From
-	state := d.loadCurrentEpochState()
-	if !d.isFromCurrentEpoch(events[0], state) {
-		log.Info("receive DDL/SyncPoint/Handshake event from a stale epoch, ignore it",
-			zap.Stringer("changefeedID", d.target.GetChangefeedID()),
-			zap.Stringer("dispatcherID", d.getDispatcherID()),
-			zap.String("eventType", commonEvent.TypeToString(events[0].GetType())),
-			zap.Uint64("eventEpoch", events[0].GetEpoch()),
-			zap.Uint64("dispatcherEpoch", state.epoch),
-			zap.Stringer("staleEventService", *from),
-			zap.Stringer("currentEventService", d.session.getEventServiceID()))
-		return false
-	}
+	// REGISTER always uses epoch zero, even after a heartbeat triggers
+	// re-registration of a previously reset stream.
 	// An unsuccessful local REGISTER has no stream yet. Only accept its
 	// unsequenced failure while the matching registration is still pending.
 	if ddl, ok := events[0].Event.(*commonEvent.DDLEvent); ok && ddl.Err != "" && ddl.Seq == 0 && ddl.Epoch == 0 {
@@ -436,6 +426,18 @@ func (d *dispatcherStat) handleSingleDataEvents(events []dispatcher.DispatcherEv
 				target.HandleError(ddl.GetError())
 			}
 		}
+		return false
+	}
+	state := d.loadCurrentEpochState()
+	if !d.isFromCurrentEpoch(events[0], state) {
+		log.Info("receive DDL/SyncPoint/Handshake event from a stale epoch, ignore it",
+			zap.Stringer("changefeedID", d.target.GetChangefeedID()),
+			zap.Stringer("dispatcherID", d.getDispatcherID()),
+			zap.String("eventType", commonEvent.TypeToString(events[0].GetType())),
+			zap.Uint64("eventEpoch", events[0].GetEpoch()),
+			zap.Uint64("dispatcherEpoch", state.epoch),
+			zap.Stringer("staleEventService", *from),
+			zap.Stringer("currentEventService", d.session.getEventServiceID()))
 		return false
 	}
 	if !d.verifyEventSequence(events[0], state) {

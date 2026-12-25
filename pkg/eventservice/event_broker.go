@@ -1450,6 +1450,9 @@ func (c *eventBroker) addDispatcher(info DispatcherInfo) error {
 	dispatcher := newDispatcherStat(info, uint64(len(c.scanTaskQueues)), uint64(len(c.messageCh)), nil, status)
 	dispatcherPtr := &atomic.Pointer[dispatcherStat]{}
 	dispatcherPtr.Store(dispatcher)
+	if !span.Equal(common.KeyspaceDDLSpan(span.KeyspaceID)) {
+		dispatcher.scanState = dispatcherScanRegistering
+	}
 	status.addDispatcher(id, dispatcherPtr)
 	if span.Equal(common.KeyspaceDDLSpan(span.KeyspaceID)) {
 		if _, loaded := c.tableTriggerDispatchers.Swap(id, dispatcherPtr); !loaded {
@@ -1524,6 +1527,14 @@ func (c *eventBroker) addDispatcher(info DispatcherInfo) error {
 	if _, loaded := c.dispatchers.Swap(id, dispatcherPtr); !loaded {
 		c.dispatcherCount.Inc()
 		c.metricsCollector.metricDispatcherCount.Inc()
+	}
+	// Publish READY only after SchemaStore has accepted the start timestamp.
+	// Replay a notification that arrived during registration.
+	dispatcher.scanMu.Lock()
+	dispatcher.scanState = dispatcherScanIdle
+	dispatcher.scanMu.Unlock()
+	if dispatcher.receivedResolvedTs.Load() > info.GetStartTs() {
+		c.requestScanFromNotify(dispatcher)
 	}
 	log.Info("register dispatcher",
 		zap.Uint64("clusterID", c.tidbClusterID),

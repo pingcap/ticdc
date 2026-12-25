@@ -2519,3 +2519,31 @@ func TestRegistrationFailureBeforeHandshake(t *testing.T) {
 	send("B")
 	require.Len(t, reported, 1)
 }
+
+func TestLocalReregistrationFailureAfterReset(t *testing.T) {
+	local := node.ID("B")
+	id := common.NewDispatcherID()
+	mock := newMockDispatcher(id, 100)
+	var reported []string
+	mock.handleError = func(err error) { reported = append(reported, err.Error()) }
+	ec := newTestEventCollector(local)
+	stat := newDispatcherStat(mock, ec, nil)
+	ec.dispatcherMap.Store(id, stat)
+	stat.run()
+	requireDispatcherRequests(t, readDispatcherRequests(t, ec, 1), dispatcherRequestRecord{to: local, action: eventpb.ActionType_ACTION_TYPE_REGISTER})
+	stat.session.handleReadyEvent(local, 110)
+	requireDispatcherRequests(t, readDispatcherRequests(t, ec, 1), dispatcherRequestRecord{to: local, action: eventpb.ActionType_ACTION_TYPE_RESET})
+	require.Positive(t, stat.loadCurrentEpochState().epoch)
+	response := commonEvent.NewDispatcherHeartbeatResponse()
+	response.Append(commonEvent.NewDispatcherState(id, commonEvent.DSStateRemoved))
+	ec.handleDispatcherHeartbeatResponse(local, response)
+	requireDispatcherRequests(t, readDispatcherRequests(t, ec, 1), dispatcherRequestRecord{to: local, action: eventpb.ActionType_ACTION_TYPE_REGISTER})
+	_, pending, _ := sessionState(stat.session)
+	require.True(t, pending)
+	failure := &commonEvent.DDLEvent{DispatcherID: id, FinishedTs: mock.GetStartTs(), Err: "snapshot lost"}
+	remote := node.ID("A")
+	stat.handleDataEvents(dispatcher.NewDispatcherEvent(&remote, failure))
+	require.Empty(t, reported)
+	stat.handleDataEvents(dispatcher.NewDispatcherEvent(&local, failure))
+	require.Equal(t, []string{"snapshot lost"}, reported)
+}
