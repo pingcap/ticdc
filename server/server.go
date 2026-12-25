@@ -44,6 +44,8 @@ import (
 	"github.com/pingcap/ticdc/pkg/pdutil"
 	"github.com/pingcap/ticdc/pkg/security"
 	tiserver "github.com/pingcap/ticdc/pkg/server"
+	"github.com/pingcap/ticdc/pkg/snapshot"
+	snapshotstate "github.com/pingcap/ticdc/pkg/snapshot/state"
 	"github.com/pingcap/ticdc/pkg/tcpserver"
 	"github.com/pingcap/ticdc/pkg/upstream"
 	"github.com/pingcap/ticdc/pkg/writelease"
@@ -238,7 +240,13 @@ func (c *server) initialize(ctx context.Context) error {
 		NewElector(c, conf.Debug.Scheduler),
 	}
 
+	snapshotService := snapshot.NewService(
+		c.info.AdvertiseAddr,
+		&snapshotstate.Repository{Client: c.EtcdClient, RequireRunning: true},
+		appctx.GetService[keyspace.Manager](appctx.KeyspaceManager).GetStorage,
+	)
 	c.subModules = []common.SubModule{
+		snapshotService,
 		subscriptionClient,
 		schemaStore,
 		eventStore,
@@ -632,11 +640,6 @@ func (c *server) Close() {
 		log.Info("coordinator closed", zap.String("captureID", string(c.info.ID)))
 	}
 
-	preServicesClosed := make(chan bool, 1)
-	go func() {
-		preServicesClosed <- c.closePreServices()
-	}()
-
 	closeCtx, closeCancel := context.WithTimeout(context.Background(), GracefulShutdownTimeout)
 	defer closeCancel()
 	cleanShutdown := true
@@ -673,7 +676,13 @@ func (c *server) Close() {
 		}
 		log.Info("sub base module closed", zap.String("module", nm.Name()))
 	}
-	cleanShutdown = <-preServicesClosed && cleanShutdown
+	// Snapshot jobs borrow keyspace storage. Do not close it under a writer
+	// which has not joined by the shutdown deadline.
+	if closeCtx.Err() == nil {
+		cleanShutdown = c.closePreServices() && cleanShutdown
+	} else {
+		cleanShutdown = false
+	}
 
 	// Publish a durable proof only after all modules have stopped. The compare on
 	// the lease prevents a slow shutdown from recreating an expired capture key.

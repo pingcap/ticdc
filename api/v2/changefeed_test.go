@@ -957,3 +957,53 @@ func newTableInfoWithPrimaryKeyForTest() *common.TableInfo {
 		},
 	})
 }
+
+func TestResolveSnapshotBeforeDefaultStartTS(t *testing.T) {
+	srv := mock.NewMockServer(gomock.NewController(t))
+	srv.EXPECT().GetPdClient().Return(&gc.MockPDClient{ClusterID: 123}).Times(2)
+	h := OpenAPIV2{server: srv}
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/changefeeds?keyspace=tenant", nil)
+	middleware.SetKeyspaceInContext(c, &keyspacepb.KeyspaceMeta{Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: 7}, Name: "tenant", State: keyspacepb.KeyspaceState_ENABLED})
+	previous := config.GetGlobalServerConfig()
+	server := *previous
+	server.SnapshotCSEBinary = "cse-ctl"
+	// PackedBackup{cluster_id:123,backup_ts:42,keyspace_id:7}
+	store := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte{0x10, 123, 0x18, 42, 0x28, 7})
+	}))
+	defer store.Close()
+	t.Setenv("DFS_S3_ENDPOINT", store.URL)
+	t.Setenv("DFS_S3_KEY_ID", "test")
+	t.Setenv("DFS_S3_SECRET_KEY", "test")
+	config.StoreGlobalServerConfig(&server)
+	t.Cleanup(func() { config.StoreGlobalServerConfig(previous) })
+	cfg := &ChangefeedConfig{ReplicaConfig: GetDefaultReplicaConfig()}
+	require.NoError(t, h.resolveSnapshot(c, cfg))
+	require.Zero(t, cfg.StartTs)
+	require.NoError(t, json.Unmarshal([]byte(`{"snapshot":{"backup-uri":"s3://bucket/100000.packed.meta"}}`), cfg.ReplicaConfig))
+	require.NoError(t, h.resolveSnapshot(c, cfg))
+	require.EqualValues(t, 42, cfg.StartTs)
+	require.NotEmpty(t, cfg.ReplicaConfig.Snapshot.BackupDigest)
+	cfg.StartTs = 43
+	require.ErrorContains(t, h.resolveSnapshot(c, cfg), "start-ts")
+}
+
+func TestSnapshotGCProtection(t *testing.T) {
+	previous := config.GetGlobalServerConfig()
+	server := *previous
+	server.EnableLegacySafePoint = false
+	config.StoreGlobalServerConfig(&server)
+	t.Cleanup(func() { config.StoreGlobalServerConfig(previous) })
+	require.EqualValues(t, 42, protectionTS(42, false))
+	require.Zero(t, protectionTS(0, true))
+	if kerneltype.IsNextGen() {
+		require.EqualValues(t, 41, protectionTS(42, true))
+	} else {
+		require.EqualValues(t, 42, protectionTS(42, true))
+	}
+	legacy := server
+	legacy.EnableLegacySafePoint = true
+	config.StoreGlobalServerConfig(&legacy)
+	require.EqualValues(t, 42, protectionTS(42, true))
+}

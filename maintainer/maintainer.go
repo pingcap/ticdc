@@ -63,10 +63,12 @@ const (
 // 4. checker controller, handled in threadpool, it runs the checkers to dynamically adjust the schedule
 // all threads are read/write information from/to the ReplicationDB
 type Maintainer struct {
-	changefeedID common.ChangeFeedID
-	info         *config.ChangeFeedInfo
-	selfNode     *node.Info
-	controller   *Controller
+	snapshotRunning bool
+	snapshotDone    bool
+	changefeedID    common.ChangeFeedID
+	info            *config.ChangeFeedInfo
+	selfNode        *node.Info
+	controller      *Controller
 
 	pdClock            pdutil.Clock
 	eventCh            *chann.DrainableChann[*Event]
@@ -149,7 +151,8 @@ type Maintainer struct {
 
 	runningErrors struct {
 		sync.Mutex
-		m map[node.ID]*heartbeatpb.RunningError
+		m        map[node.ID]*heartbeatpb.RunningError
+		snapshot *heartbeatpb.RunningError
 	}
 
 	ctx    context.Context
@@ -365,6 +368,19 @@ func (m *Maintainer) HandleEvent(event *Event) bool {
 		m.onMessage(event.message)
 	case EventPeriod:
 		m.onPeriodTask()
+	case EventSnapshotDone:
+		m.snapshotRunning = false
+		if m.removing.Load() {
+			return false
+		}
+		if event.snapshotError != nil {
+			m.reportError(event.snapshotError, true)
+		} else {
+			m.snapshotDone = true
+			if err := m.initialize(); err != nil {
+				m.handleError(err)
+			}
+		}
 	}
 	return false
 }
@@ -398,6 +414,13 @@ func (m *Maintainer) GetMaintainerStatus() *heartbeatpb.MaintainerStatus {
 			runningErrors = append(runningErrors, e)
 		}
 		m.runningErrors.m = make(map[node.ID]*heartbeatpb.RunningError)
+	}
+
+	// Bootstrap failures end this epoch's only snapshot attempt. A status
+	// read is not delivery acknowledgement (e.g. coordinator failover).
+	if failure := m.runningErrors.snapshot; failure != nil && !m.removing.Load() {
+		snapshotErr := *failure
+		runningErrors = append(runningErrors, &snapshotErr)
 	}
 
 	status := &heartbeatpb.MaintainerStatus{
@@ -452,6 +475,9 @@ func (m *Maintainer) SetDispatcherDrainTarget(target node.ID, epoch uint64) {
 }
 
 func (m *Maintainer) initialize() error {
+	if !m.snapshotBeforeBootstrap() {
+		return nil
+	}
 	start := time.Now()
 	log.Info("start to initialize changefeed maintainer",
 		zap.Stringer("changefeedID", m.changefeedID))
@@ -590,6 +616,22 @@ func (m *Maintainer) onMessage(msg *messaging.TargetMessage) {
 }
 
 func (m *Maintainer) onRemoveMaintainer(cascade, changefeedRemoved bool) {
+	if m.info != nil && m.info.Config != nil && m.info.Config.Snapshot != nil && !m.snapshotDone && !m.initialized.Load() {
+		// A handoff leaves the executor available to its successor. Cascade
+		// removal must also join remote writers and any predecessor's managers.
+		m.removing.Store(true)
+		m.cascadeRemoving.Store(cascade)
+		m.changefeedRemoved.Store(changefeedRemoved)
+		if cascade && !m.trySendMaintainerCloseRequestToAllNode() {
+			return
+		}
+		m.markRemoved()
+		m.scheduleState.Store(int32(heartbeatpb.ComponentState_Stopped))
+		m.markStatusChanged()
+		m.cancel()
+		return
+	}
+
 	if !m.initialized.Load() && !cascade && !changefeedRemoved {
 		// A non-cascade remove can arrive before bootstrap finishes in move/restart scenarios.
 		// If we mark the maintainer as removing here, later bootstrap responses may be dropped,
@@ -648,6 +690,9 @@ func (m *Maintainer) onRedoPersisted(req *heartbeatpb.RedoResolvedTsProgressMess
 }
 
 func (m *Maintainer) onNodeChanged() {
+	if m.info.Config.Snapshot != nil && !m.snapshotDone {
+		return
+	}
 	addedNodes, removedNodes, requests, responses := m.bootstrapper.HandleNodesChange(m.nodeManager.GetAliveNodes())
 	log.Info("maintainer node changed", zap.Stringer("changefeedID", m.changefeedID),
 		zap.Int("addedCount", len(addedNodes)),
@@ -1261,6 +1306,10 @@ func (m *Maintainer) handleResendMessage() {
 		// After RemoveMaintainer starts, the old maintainer must stop resending bootstrap/barrier
 		// traffic. Otherwise stale control-plane messages can race with the new maintainer.
 		if m.cascadeRemoving.Load() {
+			if m.info != nil && m.info.Config != nil && m.info.Config.Snapshot != nil && !m.snapshotDone && !m.initialized.Load() {
+				m.onRemoveMaintainer(true, m.changefeedRemoved.Load())
+				return
+			}
 			m.trySendMaintainerCloseRequestToAllNode()
 		}
 		return
@@ -1323,6 +1372,10 @@ func (m *Maintainer) trySendMaintainerCloseRequestToAllNode() bool {
 // handleError set the caches the error, the error will be reported to coordinator
 // and coordinator remove this maintainer
 func (m *Maintainer) handleError(err error) {
+	m.reportError(err, false)
+}
+
+func (m *Maintainer) reportError(err error, snapshot bool) {
 	log.Error("an error occurred in maintainer",
 		zap.Stringer("changefeedID", m.changefeedID), zap.Error(err))
 	var code string
@@ -1334,11 +1387,16 @@ func (m *Maintainer) handleError(err error) {
 
 	m.runningErrors.Lock()
 	defer m.runningErrors.Unlock()
-	m.runningErrors.m[m.selfNode.ID] = &heartbeatpb.RunningError{
+	failure := &heartbeatpb.RunningError{
 		Time:    time.Now().String(),
 		Node:    m.selfNode.AdvertiseAddr,
 		Code:    code,
 		Message: err.Error(),
+	}
+	if snapshot {
+		m.runningErrors.snapshot = failure
+	} else {
+		m.runningErrors.m[m.selfNode.ID] = failure
 	}
 	m.markStatusChanged()
 }

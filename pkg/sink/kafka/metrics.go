@@ -88,6 +88,7 @@ var (
 
 // RegisterMetrics registers all metrics owned by this package.
 func RegisterMetrics(registry *prometheus.Registry) {
+	registerSnapshotProducerMetrics(registry)
 	registry.MustRegister(
 		outgoingBytesTotal,
 		requestsTotal,

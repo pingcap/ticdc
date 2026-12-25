@@ -44,6 +44,9 @@ import (
 	"github.com/pingcap/ticdc/pkg/node"
 	"github.com/pingcap/ticdc/pkg/ordering"
 	"github.com/pingcap/ticdc/pkg/routing"
+	"github.com/pingcap/ticdc/pkg/server"
+	"github.com/pingcap/ticdc/pkg/snapshot/exporter"
+	"github.com/pingcap/ticdc/pkg/snapshot/protocol"
 	"github.com/pingcap/ticdc/pkg/txnutil/gc"
 	"github.com/pingcap/ticdc/pkg/util"
 	"github.com/pingcap/ticdc/pkg/version"
@@ -167,6 +170,11 @@ func (h *OpenAPIV2) CreateChangefeed(c *gin.Context) {
 		}
 	}
 
+	// Resolve B before defaulting to now or installing the GC service.
+	if err = h.resolveSnapshot(c, cfg); err != nil {
+		_ = c.Error(err)
+		return
+	}
 	ts, logical, err := h.server.GetPdClient().GetTS(ctx)
 	if err != nil {
 		_ = c.Error(errors.ErrPDEtcdAPIError.GenWithStackByArgs("fail to get ts from pd client"))
@@ -225,7 +233,7 @@ func (h *OpenAPIV2) CreateChangefeed(c *gin.Context) {
 		createGcServiceID,
 		keyspaceMeta.GetId(),
 		changefeedID,
-		ensureTTL, cfg.StartTs); err != nil {
+		ensureTTL, protectionTS(cfg.StartTs, replicaCfg.Snapshot != nil)); err != nil {
 		if !errors.ErrStartTsBeforeGC.Equal(err) {
 			_ = c.Error(errors.ErrPDEtcdAPIError.Wrap(err))
 			return
@@ -467,6 +475,33 @@ func (h *OpenAPIV2) GetAllTables(c *gin.Context) {
 	c.JSON(http.StatusOK, tables)
 }
 
+// The coordinator protects checkpoint-1. Use the same boundary while the
+// temporary NG barrier owns the snapshot, without moving the actual start TS.
+// Legacy GC already checks startTS strictly against the returned safe point.
+func protectionTS(ts uint64, snapshot bool) uint64 {
+	if snapshot && ts > 1 && kerneltype.IsNextGen() && !config.GetGlobalServerConfig().EnableLegacySafePoint {
+		return ts - 1
+	}
+	return ts
+}
+
+func (h *OpenAPIV2) resolveSnapshot(c *gin.Context, cfg *ChangefeedConfig) error {
+	if cfg.ReplicaConfig == nil || cfg.ReplicaConfig.Snapshot == nil {
+		return nil
+	}
+	ctx := c.Request.Context()
+	if config.GetGlobalServerConfig().SnapshotCSEBinary == "" {
+		return protocol.Invalid("snapshot requires a configured CSE binary")
+	}
+	ts, err := exporter.Inspect(ctx, cfg.ReplicaConfig.Snapshot,
+		h.server.GetPdClient().GetClusterID(ctx), middleware.GetKeyspaceFromContext(c).GetId(), cfg.StartTs)
+	if err != nil {
+		return err
+	}
+	cfg.StartTs = ts
+	return nil
+}
+
 func (h *OpenAPIV2) VerifyTable(c *gin.Context) {
 	ctx := c.Request.Context()
 	cfg := &ChangefeedConfig{ReplicaConfig: GetDefaultReplicaConfig()}
@@ -478,6 +513,10 @@ func (h *OpenAPIV2) VerifyTable(c *gin.Context) {
 
 	// fill replicaConfig
 	replicaCfg := cfg.ReplicaConfig.ToInternalReplicaConfig()
+	if err := h.resolveSnapshot(c, cfg); err != nil {
+		_ = c.Error(err)
+		return
+	}
 	// VerifyTable is a preflight API. Keep configuration validation free of
 	// storage side effects; CreateChangefeed performs the actual accessibility
 	// check before persisting the changefeed.
@@ -621,6 +660,10 @@ func CfInfoToAPIModel(
 	}
 
 	apiInfoModel := &ChangeFeedInfo{
+		Snapshot: status.Snapshot,
+		BootstrapComplete: info.Config == nil ||
+			info.Config.Snapshot == nil ||
+			status.Snapshot != nil && status.Snapshot.Phase == "SNAPSHOT_COMMITTED",
 		UpstreamID:     info.UpstreamID,
 		ID:             info.ChangefeedID.Name(),
 		Keyspace:       info.ChangefeedID.Keyspace(),
@@ -855,7 +898,13 @@ func (h *OpenAPIV2) ResumeChangefeed(c *gin.Context) {
 	// If there is no overrideCheckpointTs, then check whether the currentCheckpointTs is smaller than gc safepoint or not.
 	newCheckpointTs := status.CheckpointTs
 	overwriteCheckpointTs := false
+	snapshotPending := cfInfo.Config != nil && cfInfo.Config.Snapshot != nil &&
+		(status.Snapshot == nil || status.Snapshot.Phase != "SNAPSHOT_COMMITTED")
 	if cfg.OverwriteCheckpointTs != 0 {
+		if snapshotPending && cfg.OverwriteCheckpointTs != cfInfo.StartTs {
+			_ = c.Error(errors.ErrAPIInvalidParam.GenWithStack("cannot change checkpoint during snapshot bootstrap"))
+			return
+		}
 		newCheckpointTs = cfg.OverwriteCheckpointTs
 		overwriteCheckpointTs = true
 	}
@@ -905,7 +954,7 @@ func (h *OpenAPIV2) ResumeChangefeed(c *gin.Context) {
 		resumeGcServiceID,
 		keyspaceMeta.GetId(),
 		cfInfo.ChangefeedID,
-		newCheckpointTs); err != nil {
+		newCheckpointTs, snapshotPending); err != nil {
 		_ = c.Error(err)
 		return
 	}
@@ -1086,6 +1135,15 @@ func (h *OpenAPIV2) UpdateChangefeed(c *gin.Context) {
 			_ = c.Error(errors.WrapError(errors.ErrAPIInvalidParam, err))
 			return
 		}
+		if next := replicaConfig.Snapshot; next != nil && !next.SameSource(oldCfInfo.Config.Snapshot) {
+			_ = c.Error(errors.ErrChangefeedUpdateRefused.GenWithStackByArgs("snapshot source can only be set at creation"))
+			return
+		}
+		if oldCfInfo.Config.Snapshot != nil && replicaConfig.Snapshot == nil &&
+			(status.Snapshot == nil || status.Snapshot.Phase != "SNAPSHOT_COMMITTED") {
+			_ = c.Error(errors.ErrChangefeedUpdateRefused.GenWithStackByArgs("cannot remove an unfinished snapshot"))
+			return
+		}
 		oldCfInfo.Config = replicaConfig.ToInternalReplicaConfig()
 	}
 	if updateCfConfig.SinkURI != "" {
@@ -1216,6 +1274,7 @@ func verifyResumeChangefeedConfig(
 	keyspaceID uint32,
 	changefeedID common.ChangeFeedID,
 	overrideCheckpointTs uint64,
+	snapshotPending bool,
 ) error {
 	if overrideCheckpointTs == 0 {
 		return nil
@@ -1239,7 +1298,7 @@ func verifyResumeChangefeedConfig(
 		gcServiceID,
 		keyspaceID,
 		changefeedID,
-		gcTTL, overrideCheckpointTs)
+		gcTTL, protectionTS(overrideCheckpointTs, snapshotPending))
 	if err != nil {
 		if !errors.ErrStartTsBeforeGC.Equal(err) {
 			return errors.ErrPDEtcdAPIError.Wrap(err)
@@ -1675,6 +1734,17 @@ func (h *OpenAPIV2) getDispatcherCount(c *gin.Context) {
 // status returns the status of a changefeed.
 // Usage:
 // curl -X GET http://127.0.0.1:8300/api/v2/changefeeds/changefeed-test1/status
+func runtimeChangefeed(
+	ctx context.Context, co server.Coordinator, id common.ChangeFeedDisplayName,
+) (*config.ChangeFeedInfo, *config.ChangeFeedStatus, error) {
+	if reader, ok := co.(interface {
+		GetRuntimeChangefeed(context.Context, common.ChangeFeedDisplayName) (*config.ChangeFeedInfo, *config.ChangeFeedStatus, error)
+	}); ok {
+		return reader.GetRuntimeChangefeed(ctx, id)
+	}
+	return co.GetChangefeed(ctx, id)
+}
+
 func (h *OpenAPIV2) status(c *gin.Context) {
 	changefeedDisplayName := common.NewChangeFeedDisplayName(c.Param(api.APIOpVarChangefeedID), GetKeyspaceValueWithDefault(c))
 	co, err := h.server.GetCoordinator()
@@ -1689,7 +1759,7 @@ func (h *OpenAPIV2) status(c *gin.Context) {
 		return
 	}
 
-	info, status, err := co.GetChangefeed(c, changefeedDisplayName)
+	info, status, err := runtimeChangefeed(c, co, changefeedDisplayName)
 	if err != nil {
 		_ = c.Error(err)
 		return
@@ -1749,7 +1819,7 @@ func (h *OpenAPIV2) synced(c *gin.Context) {
 	}
 
 	co.RequestResolvedTsFromLogCoordinator(c, changefeedDisplayName)
-	info, status, err := co.GetChangefeed(c, changefeedDisplayName)
+	info, status, err := runtimeChangefeed(c, co, changefeedDisplayName)
 	if err != nil {
 		_ = c.Error(err)
 		return

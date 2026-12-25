@@ -28,6 +28,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/integrity"
 	"github.com/pingcap/ticdc/pkg/node"
+	"github.com/pingcap/ticdc/pkg/snapshot/protocol"
 	"github.com/pingcap/ticdc/pkg/util"
 	"go.uber.org/zap"
 )
@@ -110,6 +111,7 @@ const (
 	TypeSetNodeLivenessResponse            IOType = 44
 	TypeSetDispatcherDrainTargetRequest    IOType = 45
 	TypeNodeHeartbeatResponse              IOType = 46
+	TypeSnapshot                           IOType = 50
 	TypeEventBrokerDispatcherCount         IOType = 47
 	TypeEventBrokerDispatcherCountRequest  IOType = 48
 	TypeEventBrokerDispatcherCountResponse IOType = 49
@@ -117,6 +119,8 @@ const (
 
 func (t IOType) String() string {
 	switch t {
+	case TypeSnapshot:
+		return "Snapshot"
 	case TypeEventBrokerDispatcherCount:
 		return "EventBrokerDispatcherCount"
 	case TypeEventBrokerDispatcherCountRequest:
@@ -325,6 +329,8 @@ type IOTypeT interface {
 func decodeIOType(ioType IOType, value []byte) (IOTypeT, error) {
 	var m IOTypeT
 	switch ioType {
+	case TypeSnapshot:
+		m = &protocol.Message{}
 	case TypeBatchDMLEvent:
 		m = &commonEvent.BatchDMLEvent{}
 	case TypeDDLEvent:
@@ -455,6 +461,8 @@ type TargetMessage struct {
 func NewSingleTargetMessage(To node.ID, Topic string, Message IOTypeT, Group ...uint64) *TargetMessage {
 	var ioType IOType
 	switch Message.(type) {
+	case *protocol.Message:
+		ioType = TypeSnapshot
 	case *commonEvent.BatchDMLEvent:
 		ioType = TypeBatchDMLEvent
 	case *commonEvent.DDLEvent:

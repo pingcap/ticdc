@@ -31,6 +31,55 @@ import (
 
 var bytesDecoder = charmap.ISO8859_1.NewDecoder()
 
+// Canal represents binary columns as ISO-8859-1 strings. Each byte maps
+// independently to the rune with that number. Let the JSON writer define
+// escaping (including HTML characters) once, instead of transcoding a whole
+// column to UTF-8 and then decoding it again to find JSON escapes.
+type binaryEscape struct {
+	data [6]byte // longest JSON escape is \u00xx
+	size uint8
+}
+
+var binaryEscapes = func() (escapes [256]binaryEscape) {
+	for i := range escapes {
+		var out jwriter.Writer
+		out.String(string(rune(i)))
+		quoted := out.Buffer.BuildBytes()
+		escapes[i].size = uint8(copy(escapes[i].data[:], quoted[1:len(quoted)-1]))
+	}
+	return
+}()
+
+func (s optionalString) writeJSON(out *jwriter.Writer) {
+	switch {
+	case s.isNull:
+		out.RawString("null")
+	case s.isBinary:
+		writeBinaryString(out, s.value)
+	default:
+		out.String(s.value)
+	}
+}
+
+func writeBinaryString(out *jwriter.Writer, value string) {
+	out.RawByte('"')
+	// Batch small escapes on the stack. Copy a fixed width, then advance
+	// by the encoded length so the next byte overwrites unused padding.
+	var buf [2048]byte
+	n := 0
+	for i := 0; i < len(value); i++ {
+		escape := &binaryEscapes[value[i]]
+		if n+len(escape.data) > len(buf) {
+			out.Buffer.AppendBytes(buf[:n])
+			n = 0
+		}
+		copy(buf[n:n+len(escape.data)], escape.data[:])
+		n += int(escape.size)
+	}
+	out.Buffer.AppendBytes(buf[:n])
+	out.RawByte('"')
+}
+
 // TODO: we need to reorg this code later, including use util.jsonWriter and other unreasonable code
 func fillColumns(
 	valueMap map[int64]optionalString,
@@ -62,12 +111,7 @@ func fillColumns(
 			}
 			out.String(col.Name.O)
 			out.RawByte(':')
-			optionalStr := valueMap[colID]
-			if optionalStr.isNull {
-				out.RawString("null")
-			} else {
-				out.String(optionalStr.value)
-			}
+			valueMap[colID].writeJSON(out)
 		}
 	}
 	out.RawByte('}')
@@ -110,12 +154,7 @@ func fillUpdateColumns(
 			}
 			out.String(col.Name.O)
 			out.RawByte(':')
-			optionalStr := oldValueMap[colID]
-			if optionalStr.isNull {
-				out.RawString("null")
-			} else {
-				out.String(optionalStr.value)
-			}
+			oldValueMap[colID].writeJSON(out)
 		}
 	}
 	out.RawByte('}')
