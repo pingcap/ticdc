@@ -1,0 +1,105 @@
+// Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package logpuller
+
+import (
+	"math"
+	"sync/atomic"
+	"time"
+)
+
+const (
+	// scanDensityUpdateWeight is the weight of each new sample in the moving
+	// average. Starting from a measured zero, a 100 MiB/hour sample raises the
+	// estimate to 10 MiB/hour. The next empty scan lowers it to 9 MiB/hour.
+	scanDensityUpdateWeight = 0.1
+
+	// scanPredictionSafetyFactor is the safety multiplier for the density estimate.
+	// scaledBytes = scanPredictionSafetyFactor * bytesPerSecond * lagSeconds
+	scanPredictionSafetyFactor = 2
+
+	// scanEstimateFloorDivisor sets the floor for the density estimate.
+	// floorBytes = max(1, scanBaseSize / scanEstimateFloorDivisor)
+	// reservedBytes = min(lagEstimate, ceil(max(floorBytes, scaledBytes)))
+	scanEstimateFloorDivisor = 2
+)
+
+// scanTableKey identifies the table whose subscribed spans share one density
+// estimate. Including the keyspace keeps equal table IDs in different keyspaces
+// independent.
+type scanTableKey struct {
+	keyspaceID uint32
+	tableID    int64
+}
+
+// tableScanDensity holds the shared estimate for one table. Density observations
+// use atomics; scanMu protects the subscription count and map membership.
+type tableScanDensity struct {
+	density scanWriteDensity
+	// subscriptions counts subscribed spans, not in-flight Region scans.
+	subscriptions int
+}
+
+// scanWriteDensity estimates how many bytes one Region returns per second of
+// historical lag. A scan that covers one hour and returns 6 MiB contributes
+// a sample of 6 MiB/hour, even if receiving those rows takes only two seconds.
+// The table and controller each use these samples to predict future scans.
+// Updates are approximate: a contended sample is dropped without retrying.
+// Successful scans use the same exponential moving average for rises and falls.
+type scanWriteDensity struct {
+	// rateBits holds the float64 bits of the estimated bytes per second.
+	rateBits atomic.Uint64
+	// observed distinguishes an unknown rate from a measured zero. Before the
+	// first successful scan, zero means we still use the lag-based estimate.
+	// After a successful empty scan, zero can justify the reservation floor.
+	// Tables without a successful scan use the global estimate.
+	observed atomic.Bool
+}
+
+func (d *scanWriteDensity) bytesPerSecond() float64 {
+	return math.Float64frombits(d.rateBits.Load())
+}
+
+func (d *scanWriteDensity) observe(rate float64, fallback *scanWriteDensity) {
+	previous := d.rateBits.Load()
+	current := math.Float64frombits(previous)
+	hasEstimate := d.observed.Load()
+	// Seed a new table from the global estimate. Without either estimate,
+	// the first successful sample initializes the average at its full value.
+	if !hasEstimate && fallback != nil && fallback.observed.Load() {
+		current = fallback.bytesPerSecond()
+		hasEstimate = true
+	}
+	if hasEstimate {
+		rate = current + scanDensityUpdateWeight*(rate-current)
+	}
+	// Drop the sample if another scan updated the estimate in the meantime.
+	d.rateBits.CompareAndSwap(previous, math.Float64bits(rate))
+	d.observed.Store(true)
+}
+
+// scanObservation tracks one admission lease's initial scan. Lag is fixed before
+// publication; only the receiver writes bytes. Completion reads the final count
+// after the atomic INITIALIZED marker publishes it. Abort does not read it.
+type scanObservation struct {
+	// lag is fixed before publishing the request, not the scan duration.
+	lag time.Duration
+	// bytes counts row structures, keys, values and old values up to the first
+	// INITIALIZED marker. In [A, B, INITIALIZED, C], only A and B count.
+	bytes uint64
+	// initialized publishes the final byte count to successful completion.
+	// It records receipt of the marker, not successful processing.
+	initialized atomic.Bool
+}

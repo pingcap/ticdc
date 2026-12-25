@@ -371,6 +371,7 @@ func (s *subscriptionClient) onTableDrained(rt *subscribedSpan) {
 			zap.Error(err))
 	}
 	s.spanRegistry.Remove(rt.subID)
+	s.memoryQuota.unregisterSpan(rt)
 	if rt.splitSubscription != nil {
 		rt.splitSubscription.drained(rt.subID)
 	} else {
@@ -399,6 +400,7 @@ func (s *subscriptionClient) activateSubscription(sub *logicalSubscription, span
 	}
 	var subscriptions []*subscribedSpan
 	if len(spans) == 1 {
+		s.memoryQuota.registerSpan(sub.span)
 		s.spanRegistry.Add(sub.span)
 		s.eventSink.AddPath(sub.span)
 		subscriptions = []*subscribedSpan{sub.span}
