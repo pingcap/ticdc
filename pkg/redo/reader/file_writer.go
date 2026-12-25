@@ -76,7 +76,7 @@ func (w *framedFileWriter) Close() error {
 		return nil
 	}
 
-	if _, err := w.writer.FlushN(); err != nil {
+	if err := w.writer.Flush(); err != nil {
 		w.Abort()
 		return errors.WrapError(errors.ErrRedoFileOp, err)
 	}
