@@ -341,59 +341,33 @@ func (z *PersistedDDLEvent) DecodeMsg(dc *msgp.Reader) (err error) {
 				return
 			}
 		case "catalog":
-			var zb0012 uint32
-			zb0012, err = dc.ReadArrayHeader()
+			z.CatalogValue, err = dc.ReadBytes(z.CatalogValue)
 			if err != nil {
-				err = msgp.WrapError(err, "Catalog")
+				err = msgp.WrapError(err, "CatalogValue")
 				return
-			}
-			if cap(z.Catalog) >= int(zb0012) {
-				z.Catalog = (z.Catalog)[:zb0012]
-			} else {
-				z.Catalog = make([]SchemaCatalog, zb0012)
-			}
-			for za0011 := range z.Catalog {
-				err = z.Catalog[za0011].DecodeMsg(dc)
-				if err != nil {
-					err = msgp.WrapError(err, "Catalog", za0011)
-					return
-				}
 			}
 		case "catalog_before":
-			var zb0013 uint32
-			zb0013, err = dc.ReadArrayHeader()
+			z.CatalogBeforeValue, err = dc.ReadBytes(z.CatalogBeforeValue)
 			if err != nil {
-				err = msgp.WrapError(err, "CatalogBefore")
+				err = msgp.WrapError(err, "CatalogBeforeValue")
 				return
 			}
-			if cap(z.CatalogBefore) >= int(zb0013) {
-				z.CatalogBefore = (z.CatalogBefore)[:zb0013]
-			} else {
-				z.CatalogBefore = make([]SchemaCatalog, zb0013)
-			}
-			for za0012 := range z.CatalogBefore {
-				err = z.CatalogBefore[za0012].DecodeMsg(dc)
-				if err != nil {
-					err = msgp.WrapError(err, "CatalogBefore", za0012)
-					return
-				}
-			}
 		case "catalog_dropped_schemas":
-			var zb0014 uint32
-			zb0014, err = dc.ReadArrayHeader()
+			var zb0012 uint32
+			zb0012, err = dc.ReadArrayHeader()
 			if err != nil {
 				err = msgp.WrapError(err, "CatalogDroppedSchemas")
 				return
 			}
-			if cap(z.CatalogDroppedSchemas) >= int(zb0014) {
-				z.CatalogDroppedSchemas = (z.CatalogDroppedSchemas)[:zb0014]
+			if cap(z.CatalogDroppedSchemas) >= int(zb0012) {
+				z.CatalogDroppedSchemas = (z.CatalogDroppedSchemas)[:zb0012]
 			} else {
-				z.CatalogDroppedSchemas = make([]int64, zb0014)
+				z.CatalogDroppedSchemas = make([]int64, zb0012)
 			}
-			for za0013 := range z.CatalogDroppedSchemas {
-				z.CatalogDroppedSchemas[za0013], err = dc.ReadInt64()
+			for za0011 := range z.CatalogDroppedSchemas {
+				z.CatalogDroppedSchemas[za0011], err = dc.ReadInt64()
 				if err != nil {
-					err = msgp.WrapError(err, "CatalogDroppedSchemas", za0013)
+					err = msgp.WrapError(err, "CatalogDroppedSchemas", za0011)
 					return
 				}
 			}
@@ -802,34 +776,20 @@ func (z *PersistedDDLEvent) EncodeMsg(en *msgp.Writer) (err error) {
 	if err != nil {
 		return
 	}
-	err = en.WriteArrayHeader(uint32(len(z.Catalog)))
+	err = en.WriteBytes(z.CatalogValue)
 	if err != nil {
-		err = msgp.WrapError(err, "Catalog")
+		err = msgp.WrapError(err, "CatalogValue")
 		return
-	}
-	for za0011 := range z.Catalog {
-		err = z.Catalog[za0011].EncodeMsg(en)
-		if err != nil {
-			err = msgp.WrapError(err, "Catalog", za0011)
-			return
-		}
 	}
 	// write "catalog_before"
 	err = en.Append(0xae, 0x63, 0x61, 0x74, 0x61, 0x6c, 0x6f, 0x67, 0x5f, 0x62, 0x65, 0x66, 0x6f, 0x72, 0x65)
 	if err != nil {
 		return
 	}
-	err = en.WriteArrayHeader(uint32(len(z.CatalogBefore)))
+	err = en.WriteBytes(z.CatalogBeforeValue)
 	if err != nil {
-		err = msgp.WrapError(err, "CatalogBefore")
+		err = msgp.WrapError(err, "CatalogBeforeValue")
 		return
-	}
-	for za0012 := range z.CatalogBefore {
-		err = z.CatalogBefore[za0012].EncodeMsg(en)
-		if err != nil {
-			err = msgp.WrapError(err, "CatalogBefore", za0012)
-			return
-		}
 	}
 	// write "catalog_dropped_schemas"
 	err = en.Append(0xb7, 0x63, 0x61, 0x74, 0x61, 0x6c, 0x6f, 0x67, 0x5f, 0x64, 0x72, 0x6f, 0x70, 0x70, 0x65, 0x64, 0x5f, 0x73, 0x63, 0x68, 0x65, 0x6d, 0x61, 0x73)
@@ -841,10 +801,10 @@ func (z *PersistedDDLEvent) EncodeMsg(en *msgp.Writer) (err error) {
 		err = msgp.WrapError(err, "CatalogDroppedSchemas")
 		return
 	}
-	for za0013 := range z.CatalogDroppedSchemas {
-		err = en.WriteInt64(z.CatalogDroppedSchemas[za0013])
+	for za0011 := range z.CatalogDroppedSchemas {
+		err = en.WriteInt64(z.CatalogDroppedSchemas[za0011])
 		if err != nil {
-			err = msgp.WrapError(err, "CatalogDroppedSchemas", za0013)
+			err = msgp.WrapError(err, "CatalogDroppedSchemas", za0011)
 			return
 		}
 	}
@@ -990,29 +950,15 @@ func (z *PersistedDDLEvent) MarshalMsg(b []byte) (o []byte, err error) {
 	o = msgp.AppendBool(o, z.TableLostReplicationKey)
 	// string "catalog"
 	o = append(o, 0xa7, 0x63, 0x61, 0x74, 0x61, 0x6c, 0x6f, 0x67)
-	o = msgp.AppendArrayHeader(o, uint32(len(z.Catalog)))
-	for za0011 := range z.Catalog {
-		o, err = z.Catalog[za0011].MarshalMsg(o)
-		if err != nil {
-			err = msgp.WrapError(err, "Catalog", za0011)
-			return
-		}
-	}
+	o = msgp.AppendBytes(o, z.CatalogValue)
 	// string "catalog_before"
 	o = append(o, 0xae, 0x63, 0x61, 0x74, 0x61, 0x6c, 0x6f, 0x67, 0x5f, 0x62, 0x65, 0x66, 0x6f, 0x72, 0x65)
-	o = msgp.AppendArrayHeader(o, uint32(len(z.CatalogBefore)))
-	for za0012 := range z.CatalogBefore {
-		o, err = z.CatalogBefore[za0012].MarshalMsg(o)
-		if err != nil {
-			err = msgp.WrapError(err, "CatalogBefore", za0012)
-			return
-		}
-	}
+	o = msgp.AppendBytes(o, z.CatalogBeforeValue)
 	// string "catalog_dropped_schemas"
 	o = append(o, 0xb7, 0x63, 0x61, 0x74, 0x61, 0x6c, 0x6f, 0x67, 0x5f, 0x64, 0x72, 0x6f, 0x70, 0x70, 0x65, 0x64, 0x5f, 0x73, 0x63, 0x68, 0x65, 0x6d, 0x61, 0x73)
 	o = msgp.AppendArrayHeader(o, uint32(len(z.CatalogDroppedSchemas)))
-	for za0013 := range z.CatalogDroppedSchemas {
-		o = msgp.AppendInt64(o, z.CatalogDroppedSchemas[za0013])
+	for za0011 := range z.CatalogDroppedSchemas {
+		o = msgp.AppendInt64(o, z.CatalogDroppedSchemas[za0011])
 	}
 	// string "restore_snapshot_ddl"
 	o = append(o, 0xb4, 0x72, 0x65, 0x73, 0x74, 0x6f, 0x72, 0x65, 0x5f, 0x73, 0x6e, 0x61, 0x70, 0x73, 0x68, 0x6f, 0x74, 0x5f, 0x64, 0x64, 0x6c)
@@ -1355,59 +1301,33 @@ func (z *PersistedDDLEvent) UnmarshalMsg(bts []byte) (o []byte, err error) {
 				return
 			}
 		case "catalog":
-			var zb0012 uint32
-			zb0012, bts, err = msgp.ReadArrayHeaderBytes(bts)
+			z.CatalogValue, bts, err = msgp.ReadBytesBytes(bts, z.CatalogValue)
 			if err != nil {
-				err = msgp.WrapError(err, "Catalog")
+				err = msgp.WrapError(err, "CatalogValue")
 				return
-			}
-			if cap(z.Catalog) >= int(zb0012) {
-				z.Catalog = (z.Catalog)[:zb0012]
-			} else {
-				z.Catalog = make([]SchemaCatalog, zb0012)
-			}
-			for za0011 := range z.Catalog {
-				bts, err = z.Catalog[za0011].UnmarshalMsg(bts)
-				if err != nil {
-					err = msgp.WrapError(err, "Catalog", za0011)
-					return
-				}
 			}
 		case "catalog_before":
-			var zb0013 uint32
-			zb0013, bts, err = msgp.ReadArrayHeaderBytes(bts)
+			z.CatalogBeforeValue, bts, err = msgp.ReadBytesBytes(bts, z.CatalogBeforeValue)
 			if err != nil {
-				err = msgp.WrapError(err, "CatalogBefore")
+				err = msgp.WrapError(err, "CatalogBeforeValue")
 				return
 			}
-			if cap(z.CatalogBefore) >= int(zb0013) {
-				z.CatalogBefore = (z.CatalogBefore)[:zb0013]
-			} else {
-				z.CatalogBefore = make([]SchemaCatalog, zb0013)
-			}
-			for za0012 := range z.CatalogBefore {
-				bts, err = z.CatalogBefore[za0012].UnmarshalMsg(bts)
-				if err != nil {
-					err = msgp.WrapError(err, "CatalogBefore", za0012)
-					return
-				}
-			}
 		case "catalog_dropped_schemas":
-			var zb0014 uint32
-			zb0014, bts, err = msgp.ReadArrayHeaderBytes(bts)
+			var zb0012 uint32
+			zb0012, bts, err = msgp.ReadArrayHeaderBytes(bts)
 			if err != nil {
 				err = msgp.WrapError(err, "CatalogDroppedSchemas")
 				return
 			}
-			if cap(z.CatalogDroppedSchemas) >= int(zb0014) {
-				z.CatalogDroppedSchemas = (z.CatalogDroppedSchemas)[:zb0014]
+			if cap(z.CatalogDroppedSchemas) >= int(zb0012) {
+				z.CatalogDroppedSchemas = (z.CatalogDroppedSchemas)[:zb0012]
 			} else {
-				z.CatalogDroppedSchemas = make([]int64, zb0014)
+				z.CatalogDroppedSchemas = make([]int64, zb0012)
 			}
-			for za0013 := range z.CatalogDroppedSchemas {
-				z.CatalogDroppedSchemas[za0013], bts, err = msgp.ReadInt64Bytes(bts)
+			for za0011 := range z.CatalogDroppedSchemas {
+				z.CatalogDroppedSchemas[za0011], bts, err = msgp.ReadInt64Bytes(bts)
 				if err != nil {
-					err = msgp.WrapError(err, "CatalogDroppedSchemas", za0013)
+					err = msgp.WrapError(err, "CatalogDroppedSchemas", za0011)
 					return
 				}
 			}
@@ -1451,15 +1371,7 @@ func (z *PersistedDDLEvent) Msgsize() (s int) {
 	for za0009 := range z.MultipleTableInfosValue {
 		s += msgp.BytesPrefixSize + len(z.MultipleTableInfosValue[za0009])
 	}
-	s += 9 + msgp.StringPrefixSize + len(z.BDRRole) + 17 + msgp.Uint64Size + 10 + msgp.ArrayHeaderSize + (len(z.IndexIDs) * (msgp.Int64Size)) + 22 + msgp.BoolSize + 27 + msgp.BoolSize + 8 + msgp.ArrayHeaderSize
-	for za0011 := range z.Catalog {
-		s += z.Catalog[za0011].Msgsize()
-	}
-	s += 15 + msgp.ArrayHeaderSize
-	for za0012 := range z.CatalogBefore {
-		s += z.CatalogBefore[za0012].Msgsize()
-	}
-	s += 24 + msgp.ArrayHeaderSize + (len(z.CatalogDroppedSchemas) * (msgp.Int64Size)) + 21 + msgp.BoolSize
+	s += 9 + msgp.StringPrefixSize + len(z.BDRRole) + 17 + msgp.Uint64Size + 10 + msgp.ArrayHeaderSize + (len(z.IndexIDs) * (msgp.Int64Size)) + 22 + msgp.BoolSize + 27 + msgp.BoolSize + 8 + msgp.BytesPrefixSize + len(z.CatalogValue) + 15 + msgp.BytesPrefixSize + len(z.CatalogBeforeValue) + 24 + msgp.ArrayHeaderSize + (len(z.CatalogDroppedSchemas) * (msgp.Int64Size)) + 21 + msgp.BoolSize
 	return
 }
 
@@ -1613,198 +1525,6 @@ func (z *PersistedTableInfoEntry) UnmarshalMsg(bts []byte) (o []byte, err error)
 // Msgsize returns an upper bound estimate of the number of bytes occupied by the serialized message
 func (z *PersistedTableInfoEntry) Msgsize() (s int) {
 	s = 1 + 10 + msgp.Int64Size + 12 + msgp.StringPrefixSize + len(z.SchemaName) + 17 + msgp.BytesPrefixSize + len(z.TableInfoValue)
-	return
-}
-
-// DecodeMsg implements msgp.Decodable
-func (z *SchemaCatalog) DecodeMsg(dc *msgp.Reader) (err error) {
-	var field []byte
-	_ = field
-	var zb0001 uint32
-	zb0001, err = dc.ReadMapHeader()
-	if err != nil {
-		err = msgp.WrapError(err)
-		return
-	}
-	for zb0001 > 0 {
-		zb0001--
-		field, err = dc.ReadMapKeyPtr()
-		if err != nil {
-			err = msgp.WrapError(err)
-			return
-		}
-		switch msgp.UnsafeString(field) {
-		case "schema_id":
-			z.SchemaID, err = dc.ReadInt64()
-			if err != nil {
-				err = msgp.WrapError(err, "SchemaID")
-				return
-			}
-		case "schema_name":
-			z.SchemaName, err = dc.ReadString()
-			if err != nil {
-				err = msgp.WrapError(err, "SchemaName")
-				return
-			}
-		case "tables":
-			var zb0002 uint32
-			zb0002, err = dc.ReadArrayHeader()
-			if err != nil {
-				err = msgp.WrapError(err, "TableValues")
-				return
-			}
-			if cap(z.TableValues) >= int(zb0002) {
-				z.TableValues = (z.TableValues)[:zb0002]
-			} else {
-				z.TableValues = make([][]byte, zb0002)
-			}
-			for za0001 := range z.TableValues {
-				z.TableValues[za0001], err = dc.ReadBytes(z.TableValues[za0001])
-				if err != nil {
-					err = msgp.WrapError(err, "TableValues", za0001)
-					return
-				}
-			}
-		default:
-			err = dc.Skip()
-			if err != nil {
-				err = msgp.WrapError(err)
-				return
-			}
-		}
-	}
-	return
-}
-
-// EncodeMsg implements msgp.Encodable
-func (z *SchemaCatalog) EncodeMsg(en *msgp.Writer) (err error) {
-	// map header, size 3
-	// write "schema_id"
-	err = en.Append(0x83, 0xa9, 0x73, 0x63, 0x68, 0x65, 0x6d, 0x61, 0x5f, 0x69, 0x64)
-	if err != nil {
-		return
-	}
-	err = en.WriteInt64(z.SchemaID)
-	if err != nil {
-		err = msgp.WrapError(err, "SchemaID")
-		return
-	}
-	// write "schema_name"
-	err = en.Append(0xab, 0x73, 0x63, 0x68, 0x65, 0x6d, 0x61, 0x5f, 0x6e, 0x61, 0x6d, 0x65)
-	if err != nil {
-		return
-	}
-	err = en.WriteString(z.SchemaName)
-	if err != nil {
-		err = msgp.WrapError(err, "SchemaName")
-		return
-	}
-	// write "tables"
-	err = en.Append(0xa6, 0x74, 0x61, 0x62, 0x6c, 0x65, 0x73)
-	if err != nil {
-		return
-	}
-	err = en.WriteArrayHeader(uint32(len(z.TableValues)))
-	if err != nil {
-		err = msgp.WrapError(err, "TableValues")
-		return
-	}
-	for za0001 := range z.TableValues {
-		err = en.WriteBytes(z.TableValues[za0001])
-		if err != nil {
-			err = msgp.WrapError(err, "TableValues", za0001)
-			return
-		}
-	}
-	return
-}
-
-// MarshalMsg implements msgp.Marshaler
-func (z *SchemaCatalog) MarshalMsg(b []byte) (o []byte, err error) {
-	o = msgp.Require(b, z.Msgsize())
-	// map header, size 3
-	// string "schema_id"
-	o = append(o, 0x83, 0xa9, 0x73, 0x63, 0x68, 0x65, 0x6d, 0x61, 0x5f, 0x69, 0x64)
-	o = msgp.AppendInt64(o, z.SchemaID)
-	// string "schema_name"
-	o = append(o, 0xab, 0x73, 0x63, 0x68, 0x65, 0x6d, 0x61, 0x5f, 0x6e, 0x61, 0x6d, 0x65)
-	o = msgp.AppendString(o, z.SchemaName)
-	// string "tables"
-	o = append(o, 0xa6, 0x74, 0x61, 0x62, 0x6c, 0x65, 0x73)
-	o = msgp.AppendArrayHeader(o, uint32(len(z.TableValues)))
-	for za0001 := range z.TableValues {
-		o = msgp.AppendBytes(o, z.TableValues[za0001])
-	}
-	return
-}
-
-// UnmarshalMsg implements msgp.Unmarshaler
-func (z *SchemaCatalog) UnmarshalMsg(bts []byte) (o []byte, err error) {
-	var field []byte
-	_ = field
-	var zb0001 uint32
-	zb0001, bts, err = msgp.ReadMapHeaderBytes(bts)
-	if err != nil {
-		err = msgp.WrapError(err)
-		return
-	}
-	for zb0001 > 0 {
-		zb0001--
-		field, bts, err = msgp.ReadMapKeyZC(bts)
-		if err != nil {
-			err = msgp.WrapError(err)
-			return
-		}
-		switch msgp.UnsafeString(field) {
-		case "schema_id":
-			z.SchemaID, bts, err = msgp.ReadInt64Bytes(bts)
-			if err != nil {
-				err = msgp.WrapError(err, "SchemaID")
-				return
-			}
-		case "schema_name":
-			z.SchemaName, bts, err = msgp.ReadStringBytes(bts)
-			if err != nil {
-				err = msgp.WrapError(err, "SchemaName")
-				return
-			}
-		case "tables":
-			var zb0002 uint32
-			zb0002, bts, err = msgp.ReadArrayHeaderBytes(bts)
-			if err != nil {
-				err = msgp.WrapError(err, "TableValues")
-				return
-			}
-			if cap(z.TableValues) >= int(zb0002) {
-				z.TableValues = (z.TableValues)[:zb0002]
-			} else {
-				z.TableValues = make([][]byte, zb0002)
-			}
-			for za0001 := range z.TableValues {
-				z.TableValues[za0001], bts, err = msgp.ReadBytesBytes(bts, z.TableValues[za0001])
-				if err != nil {
-					err = msgp.WrapError(err, "TableValues", za0001)
-					return
-				}
-			}
-		default:
-			bts, err = msgp.Skip(bts)
-			if err != nil {
-				err = msgp.WrapError(err)
-				return
-			}
-		}
-	}
-	o = bts
-	return
-}
-
-// Msgsize returns an upper bound estimate of the number of bytes occupied by the serialized message
-func (z *SchemaCatalog) Msgsize() (s int) {
-	s = 1 + 10 + msgp.Int64Size + 12 + msgp.StringPrefixSize + len(z.SchemaName) + 7 + msgp.ArrayHeaderSize
-	for za0001 := range z.TableValues {
-		s += msgp.BytesPrefixSize + len(z.TableValues[za0001])
-	}
 	return
 }
 

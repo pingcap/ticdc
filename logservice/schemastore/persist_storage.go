@@ -1117,7 +1117,7 @@ func buildDDLEvent(rawEvent *PersistedDDLEvent, tableFilter filter.Filter, txnOr
 		// A continuing dispatcher only changes its own schema. The trigger
 		// and barrier participants validate the full scheduling change.
 		if rawEvent.catalogIndex != nil && tableID != common.DDLSpanTableID && ddl.BlockedTables == nil {
-			entry := rawEvent.catalogIndex.after[tableID]
+			entry := rawEvent.catalogIndex.entries[tableID]
 			rawEvent = &PersistedDDLEvent{Type: rawEvent.Type, SchemaName: entry.db.SchemaName, TableInfo: entry.info}
 		}
 		if validationErr := applyTxnOrderDDLPolicy(rawEvent, tableFilter, txnOrderMatcher, ddl.NeedAddedTables); validationErr != nil {

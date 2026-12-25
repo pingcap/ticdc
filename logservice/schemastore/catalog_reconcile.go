@@ -24,7 +24,6 @@ import (
 	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/filter"
 	"github.com/pingcap/tidb/pkg/meta/model"
-	"github.com/pingcap/tidb/pkg/parser/ast"
 )
 
 func catalogPhysicalIDs(info *model.TableInfo) []int64 {
@@ -41,7 +40,7 @@ func catalogPhysicalIDs(info *model.TableInfo) []int64 {
 // permits writes. A source-first removal drains the old dispatcher at its
 // barrier. The destination admits the ID at refresh or unlock.
 // A destination-first refresh must also retire any prior local owner.
-func (p *persistentStorage) selectCatalogTables(raw *PersistedDDLEvent, schemaID, tableID int64) (map[int64]bool, error) {
+func (p *persistentStorage) captureCatalogBefore(raw *PersistedDDLEvent, schemaID, tableID int64) error {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 
@@ -89,7 +88,7 @@ func (p *persistentStorage) selectCatalogTables(raw *PersistedDDLEvent, schemaID
 			}
 			for _, id := range catalogPhysicalIDs(info) {
 				if physical[id] {
-					return nil, errors.ErrMetaOpFailed.GenWithStack("ambiguous catalog owner for %d at %d", id, raw.FinishedTs)
+					return errors.ErrMetaOpFailed.GenWithStack("ambiguous catalog owner for %d at %d", id, raw.FinishedTs)
 				}
 				physical[id] = true
 				if p.tableMap[id] != nil {
@@ -113,142 +112,92 @@ func (p *persistentStorage) selectCatalogTables(raw *PersistedDDLEvent, schemaID
 			}
 		}
 	}
-	return selected, nil
-}
 
-func (p *persistentStorage) captureCatalogBefore(raw *PersistedDDLEvent, schemaID, tableID int64) error {
-	selected, err := p.selectCatalogTables(raw, schemaID, tableID)
-	if err != nil {
-		return err
-	}
-	byDB := make(map[int64]int)
+	raw.CatalogBefore = make([]previousTable, 0, len(selected))
 	for _, id := range slices.Sorted(maps.Keys(selected)) {
-		p.mu.RLock()
 		old := p.tableMap[id]
-		schema := old.SchemaID
-		db := p.databaseMap[schema]
-		partitions, partitioned := p.partitionMap[id]
-		physicalIDs := slices.Sorted(maps.Keys(partitions))
-		p.mu.RUnlock()
+		db := p.databaseMap[old.SchemaID]
 		if db == nil {
-			return errors.ErrSnapshotSchemaNotFound.GenWithStackByArgs(schema)
+			return errors.ErrSnapshotSchemaNotFound.GenWithStackByArgs(old.SchemaID)
 		}
-		physicalID := id
-		if partitioned {
-			if len(physicalIDs) == 0 {
+		table := previousTable{BasicTableInfo: *old, SchemaName: db.Name, TableID: id}
+		if partitions, ok := p.partitionMap[id]; ok {
+			if len(partitions) == 0 {
 				return errors.ErrChangefeedUnretryable.GenWithStack(
 					"table %d has no physical partitions before catalog refresh at %d", id, raw.FinishedTs)
 			}
-			physicalID = physicalIDs[0]
+			table.PhysicalIDs = slices.Sorted(maps.Keys(partitions))
+		} else if !old.NonPhysical {
+			table.PhysicalIDs = []int64{id}
 		}
-		// No changefeed can own a table still in Restore mode. Its IDs
-		// suffice for removing the old mapping, including on replay.
-		modelInfo := &model.TableInfo{ID: id, Name: ast.NewCIStr(old.Name), Mode: model.TableModeRestore}
-		if !old.Restoring {
-			info, err := p.getTableInfoAtTs(physicalID, raw.FinishedTs-1)
-			if err != nil {
-				return err
-			}
-			modelInfo = info.ToTiDBTableInfo()
-			modelInfo.ID = id
-		}
-		if partitioned {
-			modelInfo.Partition = &model.PartitionInfo{Enable: true}
-			for _, pid := range physicalIDs {
-				modelInfo.Partition.Definitions = append(modelInfo.Partition.Definitions, model.PartitionDefinition{ID: pid})
-			}
-		}
-		index, ok := byDB[schema]
-		if !ok {
-			index = len(raw.CatalogBefore)
-			byDB[schema] = index
-			raw.CatalogBefore = append(raw.CatalogBefore, SchemaCatalog{SchemaID: schema, SchemaName: db.Name})
-		}
-		raw.CatalogBefore[index].Tables = append(raw.CatalogBefore[index].Tables, modelInfo)
+		raw.CatalogBefore = append(raw.CatalogBefore, table)
 	}
 	return nil
-}
-
-func catalogEligible(f filter.Filter, db SchemaCatalog, info *model.TableInfo) bool {
-	return info.Mode != model.TableModeRestore && !info.IsView() && !info.IsSequence() && (f == nil ||
-		(!f.ShouldIgnoreTable(db.SchemaName, info.Name.O) && f.IsEligibleTable(common.WrapTableInfo(db.SchemaName, info))))
 }
 
 // applyCatalogScheduling blocks retiring, moving and renamed spans until the
 // table trigger has submitted the source name changes for route validation.
 // New spans join at refresh or unlock through the usual add-table ACK.
 func applyCatalogScheduling(raw *PersistedDDLEvent, f filter.Filter, ddl *commonEvent.DDLEvent) {
-	type owner struct {
-		schemaID int64
-		name     commonEvent.SchemaTableName
-	}
-	after := make(map[int64]owner)
-	afterNames := make(map[commonEvent.SchemaTableName]bool)
-	before := make(map[int64]bool)
+	before := make(map[int64]*previousTable)
 	beforeNames := make(map[commonEvent.SchemaTableName]bool)
-	for _, db := range raw.CatalogBefore {
-		for _, info := range db.Tables {
-			if !catalogEligible(f, db, info) {
-				continue
-			}
-			beforeNames[commonEvent.SchemaTableName{SchemaName: db.SchemaName, TableName: info.Name.O}] = true
-			for _, id := range catalogPhysicalIDs(info) {
-				before[id] = true
-			}
+	for i := range raw.CatalogBefore {
+		old := &raw.CatalogBefore[i]
+		if !old.eligible(f) || f != nil && f.ShouldIgnoreTable(old.SchemaName, old.Name) {
+			continue
+		}
+		beforeNames[commonEvent.SchemaTableName{SchemaName: old.SchemaName, TableName: old.Name}] = true
+		for _, id := range old.PhysicalIDs {
+			before[id] = old
 		}
 	}
+
 	var names commonEvent.TableNameChange
+	var blocked []int64
 	for _, db := range raw.Catalog {
 		for _, info := range db.Tables {
-			if !catalogEligible(f, db, info) {
+			table := basicTableInfo(db.SchemaID, info)
+			if !table.eligible(f) || f != nil && f.ShouldIgnoreTable(db.SchemaName, table.Name) {
 				continue
 			}
-			name := commonEvent.SchemaTableName{SchemaName: db.SchemaName, TableName: info.Name.O}
-			afterNames[name] = true
+			name := commonEvent.SchemaTableName{SchemaName: db.SchemaName, TableName: table.Name}
 			if !beforeNames[name] {
 				names.AddName = append(names.AddName, name)
 			}
+			delete(beforeNames, name)
 			for _, id := range catalogPhysicalIDs(info) {
-				after[id] = owner{db.SchemaID, name}
-				if before[id] {
+				old := before[id]
+				if old == nil {
+					ddl.NeedAddedTables = append(ddl.NeedAddedTables, commonEvent.Table{
+						SchemaID: db.SchemaID, TableID: id, Splitable: table.Splitable, Restored: true,
+					})
 					continue
 				}
-				ddl.NeedAddedTables = append(ddl.NeedAddedTables, commonEvent.Table{
-					SchemaID: db.SchemaID, TableID: id, Splitable: isSplitable(info), Restored: true,
-				})
-			}
-		}
-	}
-	var dropped, blocked []int64
-	for _, db := range raw.CatalogBefore {
-		for _, info := range db.Tables {
-			name := commonEvent.SchemaTableName{SchemaName: db.SchemaName, TableName: info.Name.O}
-			if !beforeNames[name] {
-				continue
-			}
-			if !afterNames[name] {
-				names.DropName = append(names.DropName, name)
-			}
-			for _, id := range catalogPhysicalIDs(info) {
-				current, exists := after[id]
-				if !exists {
-					dropped = append(dropped, id)
-				} else if current.schemaID != db.SchemaID {
+				delete(before, id)
+				if old.SchemaID != db.SchemaID {
 					ddl.UpdatedSchemas = append(ddl.UpdatedSchemas, commonEvent.SchemaIDChange{
-						TableID: id, OldSchemaID: db.SchemaID, NewSchemaID: current.schemaID,
+						TableID: id, OldSchemaID: old.SchemaID, NewSchemaID: db.SchemaID,
 					})
 				}
-				if !exists || current.schemaID != db.SchemaID || current.name != name {
+				if old.SchemaID != db.SchemaID || old.SchemaName != db.SchemaName || old.Name != table.Name {
 					blocked = append(blocked, id)
 				}
 			}
 		}
 	}
+	// Emit removals in the same order for the trigger and every dispatcher.
+	for _, old := range raw.CatalogBefore {
+		name := commonEvent.SchemaTableName{SchemaName: old.SchemaName, TableName: old.Name}
+		if beforeNames[name] {
+			names.DropName = append(names.DropName, name)
+		}
+	}
 	if len(names.AddName)+len(names.DropName) > 0 {
 		ddl.TableNameChange = &names
 	}
-	if len(dropped) > 0 {
-		slices.Sort(dropped)
+	if len(before) > 0 {
+		dropped := slices.Sorted(maps.Keys(before))
+		blocked = append(blocked, dropped...)
 		ddl.NeedDroppedTables = &commonEvent.InfluencedTables{InfluenceType: commonEvent.InfluenceTypeNormal, TableIDs: dropped}
 	}
 	if len(blocked) > 0 {

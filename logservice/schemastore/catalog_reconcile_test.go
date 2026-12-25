@@ -32,6 +32,17 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func previousTablesForTest(db SchemaCatalog) []previousTable {
+	var tables []previousTable
+	for _, info := range db.Tables {
+		tables = append(tables, previousTable{
+			BasicTableInfo: basicTableInfo(db.SchemaID, info), SchemaName: db.SchemaName,
+			TableID: info.ID, PhysicalIDs: catalogPhysicalIDs(info),
+		})
+	}
+	return tables
+}
+
 func TestPitrCatalogReconcileScopeAndReplay(t *testing.T) {
 	ctx := context.Background()
 	source, err := mockstore.NewMockStore()
@@ -104,7 +115,7 @@ func TestPitrCatalogReconcileScopeAndReplay(t *testing.T) {
 			if tc.schema == 0 {
 				cached, found := p.catalogIndexes.Load(version.Ver)
 				require.True(t, found)
-				require.NotNil(t, cached.(*catalogIndex).after[103].info)
+				require.NotNil(t, cached.(*catalogIndex).entries[103].info)
 				events, err := p.fetchTableDDLEvents(common.NewDispatcherID(), 103, nil, nil, 0, version.Ver)
 				require.NoError(t, err)
 				require.Len(t, events, 1)
@@ -222,7 +233,7 @@ func TestPitrCatalogRemovalRespectsEligibilityAndFilter(t *testing.T) {
 	moved := newEligibleTableInfoForTest(20, "moved")
 	raw := &PersistedDDLEvent{
 		Type: byte(model.ActionRefreshMeta), StartTs: 100, FinishedTs: 100,
-		CatalogBefore: []SchemaCatalog{{SchemaID: 1, SchemaName: "a", Tables: []*model.TableInfo{moved, prior}}},
+		CatalogBefore: previousTablesForTest(SchemaCatalog{SchemaID: 1, SchemaName: "a", Tables: []*model.TableInfo{moved, prior}}),
 		Catalog: []SchemaCatalog{
 			{SchemaID: 1, SchemaName: "a", Tables: []*model.TableInfo{withoutKey}},
 			{SchemaID: 2, SchemaName: "b", Tables: []*model.TableInfo{moved}},
@@ -267,8 +278,10 @@ func TestPitrCatalogRemovalRespectsEligibilityAndFilter(t *testing.T) {
 func TestPitrCatalogSchemaMoveWithoutDrops(t *testing.T) {
 	raw := &PersistedDDLEvent{
 		Type: byte(model.ActionRefreshMeta), FinishedTs: 100,
-		CatalogBefore: []SchemaCatalog{{SchemaID: 1, SchemaName: "a", Tables: []*model.TableInfo{newEligibleTableInfoForTest(20, "t")}}},
-		Catalog:       []SchemaCatalog{{SchemaID: 2, SchemaName: "b", Tables: []*model.TableInfo{newEligibleTableInfoForTest(20, "t")}}},
+		CatalogBefore: previousTablesForTest(SchemaCatalog{
+			SchemaID: 1, SchemaName: "a", Tables: []*model.TableInfo{newEligibleTableInfoForTest(20, "t")},
+		}),
+		Catalog: []SchemaCatalog{{SchemaID: 2, SchemaName: "b", Tables: []*model.TableInfo{newEligibleTableInfoForTest(20, "t")}}},
 	}
 	trigger, ok, err := buildDDLEventForCatalog(raw, nil, 0)
 	require.NoError(t, err)
@@ -281,7 +294,7 @@ func TestPitrCatalogSchemaMoveWithoutDrops(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, trigger.UpdatedSchemas, physical.UpdatedSchemas)
 	require.Empty(t, trigger.NeedAddedTables)
-	raw.CatalogBefore = raw.Catalog
+	raw.CatalogBefore = previousTablesForTest(raw.Catalog[0])
 	stable, _, err := buildDDLEventForCatalog(raw, nil, 0)
 	require.NoError(t, err)
 	require.Empty(t, stable.NeedAddedTables)
@@ -296,9 +309,9 @@ func TestPitrCatalogSchemaMoveWithoutDrops(t *testing.T) {
 func TestPitrCatalogTableEventsAfterWins(t *testing.T) {
 	raw := &PersistedDDLEvent{
 		FinishedTs: 100,
-		CatalogBefore: []SchemaCatalog{{SchemaID: 1, SchemaName: "a", Tables: []*model.TableInfo{
+		CatalogBefore: previousTablesForTest(SchemaCatalog{SchemaID: 1, SchemaName: "a", Tables: []*model.TableInfo{
 			newEligibleTableInfoForTest(20, "old"), newEligibleTableInfoForTest(21, "gone"),
-		}}},
+		}}),
 		Catalog: []SchemaCatalog{{SchemaID: 2, SchemaName: "b", Tables: []*model.TableInfo{newEligibleTableInfoForTest(20, "new")}}},
 	}
 	index := newCatalogIndex(raw)

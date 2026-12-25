@@ -503,7 +503,7 @@ func TestRenameTableFromSystemSchema(t *testing.T) {
 			store.advancePendingResolvedTs(1010)
 			store.tryUpdateResolvedTs()
 			require.Equal(t, uint64(1010), store.resolvedTs.Load())
-			require.Equal(t, &BasicTableInfo{SchemaID: 100, Name: "a"}, pstorage.tableMap[101])
+			require.Equal(t, &BasicTableInfo{SchemaID: 100, Name: "a", HasPKOrNotNullUK: true, Splitable: true}, pstorage.tableMap[101])
 			require.True(t, pstorage.databaseMap[100].Tables[101])
 			require.NotContains(t, pstorage.databaseMap, int64(1))
 			if tc.multiple {

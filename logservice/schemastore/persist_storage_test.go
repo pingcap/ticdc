@@ -2513,6 +2513,10 @@ func TestApplyDDLJobs(t *testing.T) {
 
 			dbPath := fmt.Sprintf("/tmp/testdb-%s", t.Name())
 			pStorage := newPersistentStorageForTest(dbPath, tt.initailDBInfos)
+			// The fixtures use clustered primary keys without additional unique indexes.
+			for _, table := range tt.tableMap {
+				table.HasPKOrNotNullUK, table.Splitable = true, true
+			}
 			checkState := func(fromDisk bool) {
 				if (tt.tableMap != nil && !reflect.DeepEqual(tt.tableMap, pStorage.tableMap)) ||
 					(tt.tableMap == nil && len(pStorage.tableMap) != 0) {

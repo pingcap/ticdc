@@ -168,7 +168,9 @@ func TestPitrExistingTableReceivesCatalogRefresh(t *testing.T) {
 		Catalog: []SchemaCatalog{{SchemaID: 10, SchemaName: "db", Tables: []*model.TableInfo{
 			newEligibleTableInfoForTest(20, "existing"), newEligibleTableInfoForTest(30, "new"),
 		}}},
-		CatalogBefore: []SchemaCatalog{{SchemaID: 10, SchemaName: "db", Tables: []*model.TableInfo{newEligibleTableInfoForTest(20, "existing")}}},
+		CatalogBefore: previousTablesForTest(SchemaCatalog{
+			SchemaID: 10, SchemaName: "db", Tables: []*model.TableInfo{newEligibleTableInfoForTest(20, "existing")},
+		}),
 	}
 	trigger, ok, err := buildDDLEventForCatalog(raw, nil, 0)
 	require.NoError(t, err)
@@ -254,7 +256,7 @@ func TestCatalogRevivesPhysicalID(t *testing.T) {
 	live.setTableInfoInitialized()
 	for _, raw := range []*PersistedDDLEvent{
 		{FinishedTs: 90, Catalog: db},
-		{FinishedTs: 100, CatalogBefore: db},
+		{FinishedTs: 100, CatalogBefore: previousTablesForTest(db[0])},
 		{FinishedTs: 110, Catalog: db},
 	} {
 		raw.Type = byte(model.ActionRefreshMeta)

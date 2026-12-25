@@ -110,23 +110,32 @@ type PersistedDDLEvent struct {
 
 	// Catalog is an internal metadata refresh, never downstream SQL. All databases
 	// from one refresh transaction share a record because DDL keys are commit-ts.
-	Catalog []SchemaCatalog `msg:"catalog"`
-	// Shared only by dispatcher reads. Never part of the persisted catalog.
-	catalogIndex *catalogIndex `msg:"-"`
-	// CatalogBefore retains the prior membership of the refreshed scope. It
-	// drives ordered dispatcher removal without discarding pre-refresh history.
-	CatalogBefore         []SchemaCatalog `msg:"catalog_before"`
+	Catalog      []SchemaCatalog `msg:"-"`
+	CatalogValue []byte          `msg:"catalog"`
+	// The old membership is enough to drain dispatchers. Historical schemas
+	// for decoding DML remain in the ordinary versioned table store.
+	CatalogBefore         []previousTable `msg:"-"`
+	CatalogBeforeValue    []byte          `msg:"catalog_before"`
 	CatalogDroppedSchemas []int64         `msg:"catalog_dropped_schemas"`
+	catalogIndex          *catalogIndex   `msg:"-"`
 	// The restored baseline already includes snapshot objects and repaired
 	// indexes. Preserve the decision on replay under the original message key.
 	BRMetadataOnly bool `msg:"restore_snapshot_ddl"`
 }
 
+//msgp:ignore SchemaCatalog
 type SchemaCatalog struct {
-	SchemaID    int64              `msg:"schema_id"`
-	SchemaName  string             `msg:"schema_name"`
-	Tables      []*model.TableInfo `msg:"-"`
-	TableValues [][]byte           `msg:"tables"`
+	SchemaID   int64
+	SchemaName string
+	Tables     []*model.TableInfo
+}
+
+//msgp:ignore previousTable
+type previousTable struct {
+	BasicTableInfo
+	SchemaName  string
+	TableID     int64
+	PhysicalIDs []int64
 }
 
 // queryForFilter keeps classic filtering semantics for rewritten special DDLs
@@ -164,9 +173,12 @@ type BasicDatabaseInfo struct {
 
 //msgp:ignore BasicTableInfo
 type BasicTableInfo struct {
-	SchemaID  int64
-	Name      string
-	Restoring bool
+	SchemaID         int64
+	Name             string
+	Restoring        bool
+	NonPhysical      bool
+	HasPKOrNotNullUK bool
+	Splitable        bool
 }
 
 type BasicPartitionInfo map[int64]interface{}

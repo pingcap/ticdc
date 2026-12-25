@@ -159,11 +159,14 @@ func (s *keyspaceSchemaStore) failedCatalogDependency(event *PersistedDDLEvent) 
 	s.schemaErrorMu.RLock()
 	defer s.schemaErrorMu.RUnlock()
 	for _, failure := range s.schemaErrors {
-		for _, catalogs := range [][]SchemaCatalog{event.CatalogBefore, event.Catalog} {
-			for _, db := range catalogs {
-				if db.SchemaID == failure.SchemaID {
-					return failure.Err
-				}
+		for _, old := range event.CatalogBefore {
+			if old.SchemaID == failure.SchemaID {
+				return failure.Err
+			}
+		}
+		for _, db := range event.Catalog {
+			if db.SchemaID == failure.SchemaID {
+				return failure.Err
 			}
 		}
 	}

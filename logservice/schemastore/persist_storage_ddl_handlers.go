@@ -138,7 +138,7 @@ type persistStorageDDLHandler struct {
 var allDDLHandlers = map[model.ActionType]*persistStorageDDLHandler{
 	model.ActionRefreshMeta: {
 		updateDDLHistoryFunc:     updateDDLHistoryForCatalog,
-		updateFullTableInfoFunc:  updateFullTableInfoForCatalog,
+		updateFullTableInfoFunc:  updateFullTableInfoIgnore,
 		updateSchemaMetadataFunc: updateSchemaMetadataForCatalog,
 		iterateEventTablesFunc:   iterateEventTablesForCatalog,
 		extractTableInfoFunc:     extractTableInfoForCatalog,
@@ -184,7 +184,7 @@ var allDDLHandlers = map[model.ActionType]*persistStorageDDLHandler{
 		buildPersistedDDLEventFunc: buildPersistedDDLEventForNormalDDLOnSingleTable,
 		updateDDLHistoryFunc:       updateDDLHistoryForNormalDDLOnSingleTable,
 		updateFullTableInfoFunc:    updateFullTableInfoForSingleTableDDL,
-		updateSchemaMetadataFunc:   updateSchemaMetadataIgnore,
+		updateSchemaMetadataFunc:   updateSchemaMetadataForIndexChange,
 		iterateEventTablesFunc:     iterateEventTablesForSingleTableDDL,
 		extractTableInfoFunc:       extractTableInfoFuncForSingleTableDDL,
 		buildDDLEventFunc:          buildDDLEventForNormalDDLOnSingleTable,
@@ -194,7 +194,7 @@ var allDDLHandlers = map[model.ActionType]*persistStorageDDLHandler{
 		enrichPersistedDDLEventFunc: enrichPersistedDDLEventForReplicationKey,
 		updateDDLHistoryFunc:        updateDDLHistoryForNormalDDLOnSingleTable,
 		updateFullTableInfoFunc:     updateFullTableInfoForSingleTableDDL,
-		updateSchemaMetadataFunc:    updateSchemaMetadataIgnore,
+		updateSchemaMetadataFunc:    updateSchemaMetadataForIndexChange,
 		iterateEventTablesFunc:      iterateEventTablesForSingleTableDDL,
 		extractTableInfoFunc:        extractTableInfoFuncForSingleTableDDL,
 		buildDDLEventFunc:           buildDDLEventForNormalDDLOnSingleTable,
@@ -204,7 +204,7 @@ var allDDLHandlers = map[model.ActionType]*persistStorageDDLHandler{
 		enrichPersistedDDLEventFunc: enrichPersistedDDLEventForReplicationKey,
 		updateDDLHistoryFunc:        updateDDLHistoryForNormalDDLOnSingleTable,
 		updateFullTableInfoFunc:     updateFullTableInfoForSingleTableDDL,
-		updateSchemaMetadataFunc:    updateSchemaMetadataIgnore,
+		updateSchemaMetadataFunc:    updateSchemaMetadataForIndexChange,
 		iterateEventTablesFunc:      iterateEventTablesForSingleTableDDL,
 		extractTableInfoFunc:        extractTableInfoFuncForSingleTableDDL,
 		buildDDLEventFunc:           buildDDLEventForNormalDDLOnSingleTable,
@@ -214,7 +214,7 @@ var allDDLHandlers = map[model.ActionType]*persistStorageDDLHandler{
 		enrichPersistedDDLEventFunc: enrichPersistedDDLEventForReplicationKey,
 		updateDDLHistoryFunc:        updateDDLHistoryForNormalDDLOnSingleTable,
 		updateFullTableInfoFunc:     updateFullTableInfoForSingleTableDDL,
-		updateSchemaMetadataFunc:    updateSchemaMetadataIgnore,
+		updateSchemaMetadataFunc:    updateSchemaMetadataForIndexChange,
 		iterateEventTablesFunc:      iterateEventTablesForSingleTableDDL,
 		extractTableInfoFunc:        extractTableInfoFuncForSingleTableDDL,
 		buildDDLEventFunc:           buildDDLEventForNormalDDLOnSingleTable,
@@ -251,7 +251,7 @@ var allDDLHandlers = map[model.ActionType]*persistStorageDDLHandler{
 		enrichPersistedDDLEventFunc: enrichPersistedDDLEventForReplicationKey,
 		updateDDLHistoryFunc:        updateDDLHistoryForNormalDDLOnSingleTable,
 		updateFullTableInfoFunc:     updateFullTableInfoForSingleTableDDL,
-		updateSchemaMetadataFunc:    updateSchemaMetadataIgnore,
+		updateSchemaMetadataFunc:    updateSchemaMetadataForIndexChange,
 		iterateEventTablesFunc:      iterateEventTablesForSingleTableDDL,
 		extractTableInfoFunc:        extractTableInfoFuncForSingleTableDDL,
 		buildDDLEventFunc:           buildDDLEventForNormalDDLOnSingleTable,
@@ -397,7 +397,7 @@ var allDDLHandlers = map[model.ActionType]*persistStorageDDLHandler{
 		enrichPersistedDDLEventFunc: enrichPersistedDDLEventForReplicationKey,
 		updateDDLHistoryFunc:        updateDDLHistoryForNormalDDLOnSingleTable,
 		updateFullTableInfoFunc:     updateFullTableInfoForSingleTableDDL,
-		updateSchemaMetadataFunc:    updateSchemaMetadataIgnore,
+		updateSchemaMetadataFunc:    updateSchemaMetadataForIndexChange,
 		iterateEventTablesFunc:      iterateEventTablesForSingleTableDDL,
 		extractTableInfoFunc:        extractTableInfoFuncForSingleTableDDL,
 		buildDDLEventFunc:           buildDDLEventForNormalDDLOnSingleTable,
@@ -407,7 +407,7 @@ var allDDLHandlers = map[model.ActionType]*persistStorageDDLHandler{
 		enrichPersistedDDLEventFunc: enrichPersistedDDLEventForReplicationKey,
 		updateDDLHistoryFunc:        updateDDLHistoryForNormalDDLOnSingleTable,
 		updateFullTableInfoFunc:     updateFullTableInfoForSingleTableDDL,
-		updateSchemaMetadataFunc:    updateSchemaMetadataIgnore,
+		updateSchemaMetadataFunc:    updateSchemaMetadataForIndexChange,
 		iterateEventTablesFunc:      iterateEventTablesForSingleTableDDL,
 		extractTableInfoFunc:        extractTableInfoFuncForSingleTableDDL,
 		buildDDLEventFunc:           buildDDLEventForNormalDDLOnSingleTable,
@@ -454,7 +454,7 @@ var allDDLHandlers = map[model.ActionType]*persistStorageDDLHandler{
 		enrichPersistedDDLEventFunc: enrichPersistedDDLEventForReplicationKey,
 		updateDDLHistoryFunc:        updateDDLHistoryForNormalDDLOnSingleTable,
 		updateFullTableInfoFunc:     updateFullTableInfoForSingleTableDDL,
-		updateSchemaMetadataFunc:    updateSchemaMetadataIgnore,
+		updateSchemaMetadataFunc:    updateSchemaMetadataForIndexChange,
 		iterateEventTablesFunc:      iterateEventTablesForSingleTableDDL,
 		extractTableInfoFunc:        extractTableInfoFuncForSingleTableDDL,
 		buildDDLEventFunc:           buildDDLEventForNormalDDLOnSingleTable,
@@ -499,7 +499,7 @@ var allDDLHandlers = map[model.ActionType]*persistStorageDDLHandler{
 		buildPersistedDDLEventFunc: buildPersistedDDLEventForRemovePartitioning,
 		updateDDLHistoryFunc:       updateDDLHistoryForRemovePartitioning,
 		updateFullTableInfoFunc:    updateFullTableInfoForPartitioningDDL,
-		updateSchemaMetadataFunc:   updateSchemaMetadataForRemovePartitioning,
+		updateSchemaMetadataFunc:   updateSchemaMetadataForAlterTablePartitioning,
 		iterateEventTablesFunc:     iterateEventTablesForRemovePartitioning,
 		extractTableInfoFunc:       extractTableInfoFuncForRemovePartitioning,
 		buildDDLEventFunc:          buildDDLEventForRemovePartitioning,
@@ -1717,11 +1717,30 @@ func updateSchemaMetadataForNewTableDDL(args updateSchemaMetadataFuncArgs) {
 	args.addTable(args.event.SchemaID, args.event.TableInfo)
 }
 
+// Keep filter-independent traits alongside the current table binding. A
+// refresh can then identify prior dispatchers without reading old schemas.
+func basicTableInfo(schemaID int64, info *model.TableInfo) BasicTableInfo {
+	table := BasicTableInfo{
+		SchemaID: schemaID, Name: info.Name.O, Restoring: info.Mode == model.TableModeRestore,
+		NonPhysical: info.IsView() || info.IsSequence(),
+	}
+	table.updateKeys(info)
+	return table
+}
+
+func (t *BasicTableInfo) updateKeys(info *model.TableInfo) {
+	t.HasPKOrNotNullUK = common.OriginalHasPKOrNotNullUK(info)
+	t.Splitable = isSplitable(info)
+}
+
+func (t BasicTableInfo) eligible(f filter.Filter) bool {
+	return !t.NonPhysical && !t.Restoring && (f == nil || t.HasPKOrNotNullUK || f.IsForceReplicateEnabled())
+}
+
 func (args *updateSchemaMetadataFuncArgs) addTable(schemaID int64, info *model.TableInfo) {
 	args.addTableToDB(info.ID, schemaID)
-	args.tableMap[info.ID] = &BasicTableInfo{
-		SchemaID: schemaID, Name: info.Name.O, Restoring: info.Mode == model.TableModeRestore,
-	}
+	table := basicTableInfo(schemaID, info)
+	args.tableMap[info.ID] = &table
 	if isPartitionTable(info) {
 		partitions := make(BasicPartitionInfo)
 		partitions.AddPartitionIDs(getAllPartitionIDs(info)...)
@@ -1729,17 +1748,23 @@ func (args *updateSchemaMetadataFuncArgs) addTable(schemaID int64, info *model.T
 	}
 }
 
-func updateSchemaMetadataForDropTable(args updateSchemaMetadataFuncArgs) {
-	tableID := args.event.TableID
-	schemaID := args.event.SchemaID
+func (args *updateSchemaMetadataFuncArgs) dropTable(schemaID, tableID int64) {
 	args.removeTableFromDB(tableID, schemaID)
 	delete(args.tableMap, tableID)
-	if isPartitionTable(args.event.TableInfo) {
-		delete(args.partitionMap, tableID)
-	}
+	delete(args.partitionMap, tableID)
+}
+
+func updateSchemaMetadataForDropTable(args updateSchemaMetadataFuncArgs) {
+	args.dropTable(args.event.SchemaID, args.event.TableID)
 }
 
 func updateSchemaMetadataIgnore(args updateSchemaMetadataFuncArgs) {}
+
+func updateSchemaMetadataForIndexChange(args updateSchemaMetadataFuncArgs) {
+	if table := args.tableMap[args.event.TableID]; table != nil && args.event.TableInfo != nil {
+		table.updateKeys(args.event.TableInfo)
+	}
+}
 
 func updateSchemaMetadataForCreateView(args updateSchemaMetadataFuncArgs) {
 	if args.event.ExtraTableID != 0 {
@@ -1749,42 +1774,32 @@ func updateSchemaMetadataForCreateView(args updateSchemaMetadataFuncArgs) {
 }
 
 func updateSchemaMetadataForTruncateTable(args updateSchemaMetadataFuncArgs) {
-	oldTableID := args.event.TableID
-	newTableID := args.event.ExtraTableID
-	schemaID := args.event.SchemaID
-	args.removeTableFromDB(oldTableID, schemaID)
-	delete(args.tableMap, oldTableID)
-	args.addTableToDB(newTableID, schemaID)
-	args.tableMap[newTableID] = &BasicTableInfo{
-		SchemaID: schemaID,
-		Name:     args.event.TableInfo.Name.O,
+	args.dropTable(args.event.SchemaID, args.event.TableID)
+	args.addTable(args.event.SchemaID, args.event.TableInfo)
+}
+
+func (args *updateSchemaMetadataFuncArgs) renameTable(oldSchemaID, schemaID int64, oldSchemaName string, info *model.TableInfo) {
+	// Incrementally created views are absent from tableMap. Snapshot views
+	// still need their existing metadata updated.
+	table := args.tableMap[info.ID]
+	if info.IsView() && table == nil {
+		return
 	}
-	if isPartitionTable(args.event.TableInfo) {
-		delete(args.partitionMap, oldTableID)
-		partitionInfo := make(BasicPartitionInfo)
-		partitionInfo.AddPartitionIDs(getAllPartitionIDs(args.event.TableInfo)...)
-		args.partitionMap[newTableID] = partitionInfo
+	if filter.IsSysSchema(oldSchemaName) {
+		args.addTable(schemaID, info)
+		return
 	}
+	if oldSchemaID != schemaID {
+		args.removeTableFromDB(info.ID, oldSchemaID)
+		args.addTableToDB(info.ID, schemaID)
+	}
+	table.SchemaID, table.Name = schemaID, info.Name.O
+	table.updateKeys(info)
 }
 
 func updateSchemaMetadataForRenameTable(args updateSchemaMetadataFuncArgs) {
-	// Incrementally created views are absent from tableMap. Views loaded from
-	// a snapshot still need their existing metadata updated.
-	if args.event.TableInfo != nil && args.event.TableInfo.IsView() && args.tableMap[args.event.TableID] == nil {
-		return
-	}
-	if filter.IsSysSchema(args.event.ExtraSchemaName) {
-		// The old table was filtered out. Register its metadata in the new schema.
-		updateSchemaMetadataForNewTableDDL(args)
-		return
-	}
-	tableID := args.event.TableID
-	if args.event.ExtraSchemaID != args.event.SchemaID {
-		args.tableMap[tableID].SchemaID = args.event.SchemaID
-		args.removeTableFromDB(tableID, args.event.ExtraSchemaID)
-		args.addTableToDB(tableID, args.event.SchemaID)
-	}
-	args.tableMap[tableID].Name = args.event.TableName
+	e := args.event
+	args.renameTable(e.ExtraSchemaID, e.SchemaID, e.ExtraSchemaName, e.TableInfo)
 }
 
 func updateSchemaMetadataForAddPartition(args updateSchemaMetadataFuncArgs) {
@@ -1823,47 +1838,26 @@ func updateSchemaMetadataForExchangeTablePartition(args updateSchemaMetadataFunc
 	}
 	normalTableID := args.event.TableID
 	normalSchemaID := args.event.SchemaID
-	normalTableName := getTableName(args.tableMap, normalTableID)
+	normalTable := args.tableMap[normalTableID]
 	partitionTableID := args.event.ExtraTableID
 	targetPartitionID := droppedIDs[0]
 	args.removeTableFromDB(normalTableID, normalSchemaID)
 	delete(args.tableMap, normalTableID)
 	args.addTableToDB(targetPartitionID, normalSchemaID)
-	args.tableMap[targetPartitionID] = &BasicTableInfo{
-		SchemaID: normalSchemaID,
-		Name:     normalTableName,
-	}
+	args.tableMap[targetPartitionID] = normalTable
 	delete(args.partitionMap[partitionTableID], targetPartitionID)
 	args.partitionMap[partitionTableID][normalTableID] = nil
 }
 
 func updateSchemaMetadataForRenameTables(args updateSchemaMetadataFuncArgs) {
-	if args.event.MultipleTableInfos == nil {
+	e := args.event
+	if e.MultipleTableInfos == nil {
 		log.Panic("multiple table infos should not be nil")
 	}
-	for i, info := range args.event.MultipleTableInfos {
-		if info.ID == InvalidTableID {
-			continue
+	for i, info := range e.MultipleTableInfos {
+		if info.ID != InvalidTableID {
+			args.renameTable(e.ExtraSchemaIDs[i], e.SchemaIDs[i], e.ExtraSchemaNames[i], info)
 		}
-		if info.IsView() && args.tableMap[info.ID] == nil {
-			continue
-		}
-		if filter.IsSysSchema(args.event.ExtraSchemaNames[i]) {
-			newTableArgs := args
-			newTableArgs.event = &PersistedDDLEvent{
-				SchemaID:  args.event.SchemaIDs[i],
-				TableID:   info.ID,
-				TableInfo: info,
-			}
-			updateSchemaMetadataForNewTableDDL(newTableArgs)
-			continue
-		}
-		if args.event.ExtraSchemaIDs[i] != args.event.SchemaIDs[i] {
-			args.tableMap[info.ID].SchemaID = args.event.SchemaIDs[i]
-			args.removeTableFromDB(info.ID, args.event.ExtraSchemaIDs[i])
-			args.addTableToDB(info.ID, args.event.SchemaIDs[i])
-		}
-		args.tableMap[info.ID].Name = info.Name.O
 	}
 }
 
@@ -1898,37 +1892,8 @@ func updateSchemaMetadataForReorganizePartition(args updateSchemaMetadataFuncArg
 }
 
 func updateSchemaMetadataForAlterTablePartitioning(args updateSchemaMetadataFuncArgs) {
-	// drop old table and its partitions(if old table is a partition table)
-	oldTableID := args.event.ExtraTableID
-	schemaID := args.event.SchemaID
-	args.removeTableFromDB(oldTableID, schemaID)
-	delete(args.tableMap, oldTableID)
-	delete(args.partitionMap, oldTableID)
-	// add new normal table
-	newTableID := args.event.TableID
-	args.addTableToDB(newTableID, schemaID)
-	args.tableMap[newTableID] = &BasicTableInfo{
-		SchemaID: args.event.SchemaID,
-		Name:     args.event.TableName,
-	}
-	args.partitionMap[newTableID] = make(BasicPartitionInfo)
-	args.partitionMap[newTableID].AddPartitionIDs(getAllPartitionIDs(args.event.TableInfo)...)
-}
-
-func updateSchemaMetadataForRemovePartitioning(args updateSchemaMetadataFuncArgs) {
-	// drop old partition table and its partitions
-	oldTableID := args.event.ExtraTableID
-	schemaID := args.event.SchemaID
-	args.removeTableFromDB(oldTableID, schemaID)
-	delete(args.tableMap, oldTableID)
-	delete(args.partitionMap, oldTableID)
-	// add new normal table
-	newTableID := args.event.TableID
-	args.addTableToDB(newTableID, schemaID)
-	args.tableMap[newTableID] = &BasicTableInfo{
-		SchemaID: args.event.SchemaID,
-		Name:     args.event.TableName,
-	}
+	args.dropTable(args.event.SchemaID, args.event.ExtraTableID)
+	args.addTable(args.event.SchemaID, args.event.TableInfo)
 }
 
 // =======

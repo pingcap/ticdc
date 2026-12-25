@@ -405,7 +405,7 @@ func BenchmarkCatalogDispatcherLookup(b *testing.B) {
 			}
 			raw := &PersistedDDLEvent{
 				Type:    byte(model.ActionRefreshMeta),
-				Catalog: []SchemaCatalog{db}, CatalogBefore: []SchemaCatalog{db}, FinishedTs: 100,
+				Catalog: []SchemaCatalog{db}, CatalogBefore: previousTablesForTest(db), FinishedTs: 100,
 			}
 			p := &persistentStorage{}
 			p.catalogIndexes.Store(uint64(100), newCatalogIndex(raw))

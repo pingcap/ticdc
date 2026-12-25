@@ -101,11 +101,16 @@ from Import mode on an existing table does not trigger this path. Log-only
 tables that stay in Normal mode rely on R.
 
 A single Pebble record holds the previous membership (`CatalogBefore`) and
-the new definitions (`Catalog`). A previously protected table only needs its
-identity and partition IDs in the previous membership. SchemaStore uses the
-ordinary DDL write path and updates DDL history, registered table versions
-and current mappings before advancing the schema `resolvedTs`. Repeating a
-refresh with unchanged membership produces no new admission.
+the new definitions (`Catalog`). SchemaStore reads the old names, physical
+IDs, restore mode and key eligibility from the same metadata that ordinary
+DDLs maintain. It keeps complete historical definitions in the versioned
+table store for decoding earlier writes.
+
+SchemaStore updates DDL history, registered table versions and current
+mappings before advancing the schema `resolvedTs`. Bootstrap replays the
+same DDL handlers once in commit order to rebuild table membership and
+splitting eligibility. Repeating a refresh with unchanged membership
+produces no new admission.
 
 A physical table ID can reappear after a drop. If BR restores ID 20 at 110
 after a drop at 100, version history preserves the gap. A lookup at 99 returns
@@ -142,7 +147,7 @@ Dispatcher 21 drains and exits at the barrier. Partition 22 keeps its
 progress and receives the new schema. Partition 23 starts at R.
 
 [SchemaStore](../../logservice/schemastore/catalog_refresh.go) shares a
-physical ID index for multi-table or partitioned refreshes. It caches one
+single physical ID index for multi-table or partitioned refreshes. It caches one
 filter's scheduling decisions. Each participant gets a private copy of the
 barrier. A continuing Dispatcher receives only its own schema update.
 Single-table events without partitions use the decoded record directly.

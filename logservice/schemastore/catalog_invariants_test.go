@@ -470,12 +470,80 @@ func TestPitrAmbiguousOwnerRetry(t *testing.T) {
 	require.Equal(t, b.ID, p.tableMap[20].SchemaID)
 }
 
+// The dispatcher set just before a refresh must match a bootstrap at the
+// same timestamp, including after index DDLs and with force-replicate.
+func TestPitrMembershipAfterIndexDDL(t *testing.T) {
+	helper := commonEvent.NewEventTestHelper(t)
+	t.Cleanup(helper.Close)
+	helper.Tk().MustExec("use test")
+	create := helper.DDL2Job("create table t (id int not null, unique key uk(id))")
+	drop := helper.DDL2Job("alter table t drop index uk")
+	clustered := helper.DDL2Job("create table s (id int primary key clustered, v int)")
+	add := helper.DDL2Job("alter table s add unique key uk(v)")
+	p := newPersistentStorageForTest(t.TempDir(), []mockDBInfo{{
+		dbInfo: &model.DBInfo{ID: create.SchemaID, Name: ast.NewCIStr("test")},
+	}})
+	defer p.close()
+	counter := &countingEncryptionManagerForTest{}
+	p.encryptionManager = counter
+	jobs := []*model.Job{create, drop, clustered, add}
+	for _, job := range jobs {
+		require.NoError(t, p.handleDDLJob(job))
+	}
+	ts := add.BinlogInfo.FinishedTS + 1
+	normal := buildTableFilterByNameForTest("test", "*")
+	forced, err := filter.NewFilter(config.NewDefaultFilterConfig(), "", false, true)
+	require.NoError(t, err)
+	counter.decryptCalls = 0
+	tables, err := p.getAllPhysicalTables(ts-1, normal, nil)
+	require.NoError(t, err)
+	require.Equal(t, len(jobs), counter.decryptCalls, "bootstrap reads each DDL once")
+	require.Len(t, tables, 1)
+	require.Equal(t, clustered.TableID, tables[0].TableID)
+	require.False(t, tables[0].Splitable)
+
+	// Refresh t back to its original definition, then repeat after replay.
+	for _, at := range []uint64{ts, ts + 1} {
+		raw := &PersistedDDLEvent{
+			Type: byte(model.ActionRefreshMeta), StartTs: at, FinishedTs: at,
+			Catalog: []SchemaCatalog{{SchemaID: create.SchemaID, SchemaName: "test", Tables: []*model.TableInfo{create.BinlogInfo.TableInfo}}},
+		}
+		counter.decryptCalls = 0
+		require.NoError(t, p.captureCatalogBefore(raw, create.SchemaID, create.TableID))
+		require.Zero(t, counter.decryptCalls, "membership must not load the old schema")
+		require.NoError(t, p.applyCatalog(&catalogRefresh{event: raw}))
+		p.upperBound.FinishedDDLTs = at
+		p.initializeFromDisk()
+		for _, f := range []filter.Filter{normal, forced} {
+			events, err := p.fetchTableTriggerDDLEvents(f, nil, ts-1, at, 10)
+			require.NoError(t, err)
+			var start uint64
+			if f == normal {
+				require.Len(t, events, 1)
+				require.Len(t, events[0].NeedAddedTables, 1)
+				require.Equal(t, create.TableID, events[0].NeedAddedTables[0].TableID)
+				start = ts
+			} else {
+				require.Empty(t, events)
+			}
+			tables, err := p.getAllPhysicalTables(at, f, nil)
+			require.NoError(t, err)
+			require.Len(t, tables, 2)
+			for _, table := range tables {
+				if table.TableID == create.TableID {
+					require.Equal(t, start, table.RestoreTs)
+				}
+			}
+		}
+	}
+}
+
 func TestPitrDispatcherBarrierIsolation(t *testing.T) {
 	raw := &PersistedDDLEvent{
 		Type: byte(model.ActionRefreshMeta), FinishedTs: 100,
-		CatalogBefore: []SchemaCatalog{{SchemaID: 1, SchemaName: "a", Tables: []*model.TableInfo{
+		CatalogBefore: previousTablesForTest(SchemaCatalog{SchemaID: 1, SchemaName: "a", Tables: []*model.TableInfo{
 			newEligibleTableInfoForTest(21, "moved"), newEligibleTableInfoForTest(22, "gone"),
-		}}},
+		}}),
 		Catalog: []SchemaCatalog{{SchemaID: 2, SchemaName: "b", Tables: []*model.TableInfo{
 			newEligibleTableInfoForTest(21, "renamed"), newEligibleTableInfoForTest(23, "added"),
 		}}},
@@ -522,7 +590,7 @@ func BenchmarkPitrCatalogBarriers(b *testing.B) {
 			}
 			raw := &PersistedDDLEvent{
 				Type: byte(model.ActionRefreshMeta), FinishedTs: 100,
-				CatalogBefore: []SchemaCatalog{before}, Catalog: []SchemaCatalog{after},
+				CatalogBefore: previousTablesForTest(before), Catalog: []SchemaCatalog{after},
 			}
 			b.ReportAllocs()
 			b.ResetTimer()

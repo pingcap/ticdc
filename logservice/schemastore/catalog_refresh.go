@@ -187,28 +187,9 @@ func updateDDLHistoryForCatalog(args updateDDLHistoryFuncArgs) []uint64 {
 	return args.tableTriggerDDLHistory
 }
 
-func updateFullTableInfoForCatalog(args updateFullTableInfoFuncArgs) {
-	for _, db := range args.event.CatalogBefore {
-		for _, info := range db.Tables {
-			delete(args.tableInfoMap, info.ID)
-		}
-	}
-	for _, db := range args.event.Catalog {
-		for _, info := range db.Tables {
-			args.tableInfoMap[info.ID] = info
-		}
-	}
-}
-
 func updateSchemaMetadataForCatalog(args updateSchemaMetadataFuncArgs) {
-	for _, db := range args.event.CatalogBefore {
-		for _, info := range db.Tables {
-			if prior := args.databaseMap[db.SchemaID]; prior != nil {
-				delete(prior.Tables, info.ID)
-			}
-			delete(args.tableMap, info.ID)
-			delete(args.partitionMap, info.ID)
-		}
+	for _, old := range args.event.CatalogBefore {
+		args.dropTable(old.SchemaID, old.TableID)
 	}
 	for _, id := range args.event.CatalogDroppedSchemas {
 		delete(args.databaseMap, id)
@@ -227,46 +208,39 @@ func updateSchemaMetadataForCatalog(args updateSchemaMetadataFuncArgs) {
 	}
 }
 
-func iterateEventTablesForCatalog(args iterateEventTablesFuncArgs) {
-	seen := make(map[int64]bool)
-	for _, catalogs := range [][]SchemaCatalog{args.event.CatalogBefore, args.event.Catalog} {
-		for _, db := range catalogs {
-			for _, info := range db.Tables {
-				for _, id := range catalogPhysicalIDs(info) {
-					if !seen[id] {
-						seen[id] = true
-						args.apply(id)
-					}
-				}
+// A present ID with no definition is a deletion. Install the new owners
+// last so a move or exchange contributes exactly one history entry per ID.
+func (raw *PersistedDDLEvent) catalogEntries() map[int64]catalogEntry {
+	if raw.catalogIndex != nil {
+		return raw.catalogIndex.entries
+	}
+	entries := make(map[int64]catalogEntry, len(raw.CatalogBefore))
+	for _, old := range raw.CatalogBefore {
+		for _, id := range old.PhysicalIDs {
+			entries[id] = catalogEntry{}
+		}
+	}
+	for i := range raw.Catalog {
+		db := &raw.Catalog[i]
+		for _, info := range db.Tables {
+			for _, id := range catalogPhysicalIDs(info) {
+				entries[id] = catalogEntry{db, info}
 			}
 		}
 	}
+	return entries
 }
 
-func catalogLookup(raw *PersistedDDLEvent, id int64) (catalogEntry, bool) {
-	if idx := raw.catalogIndex; idx != nil {
-		if owner, ok := idx.after[id]; ok {
-			return owner, false
-		}
-		_, deleted := idx.before[id]
-		return catalogEntry{}, deleted
+func iterateEventTablesForCatalog(args iterateEventTablesFuncArgs) {
+	for id := range args.event.catalogEntries() {
+		args.apply(id)
 	}
-	for i, catalog := range [][]SchemaCatalog{raw.Catalog, raw.CatalogBefore} {
-		for j := range catalog {
-			for _, info := range catalog[j].Tables {
-				if slices.Contains(catalogPhysicalIDs(info), id) {
-					return catalogEntry{&catalog[j], info}, i == 1
-				}
-			}
-		}
-	}
-	return catalogEntry{}, false
 }
 
 func extractTableInfoForCatalog(event *PersistedDDLEvent, id int64) (*common.TableInfo, bool) {
-	entry, deleted := catalogLookup(event, id)
-	if deleted || entry.info == nil {
-		return nil, deleted
+	entry, affected := event.catalogEntries()[id]
+	if entry.info == nil {
+		return nil, affected
 	}
 	return common.WrapTableInfo(entry.db.SchemaName, entry.info), false
 }
@@ -293,8 +267,8 @@ func buildDDLEventForCatalog(raw *PersistedDDLEvent, f filter.Filter, tableID in
 			}
 		}
 	}
-	entry, deleted := catalogLookup(raw, tableID)
-	if deleted || entry.info == nil {
+	entry := raw.catalogEntries()[tableID]
+	if entry.info == nil {
 		return commonEvent.DDLEvent{}, false, nil
 	}
 	ddl.SchemaID, ddl.SchemaName, ddl.TableName = entry.db.SchemaID, entry.db.SchemaName, entry.info.Name.O
@@ -326,18 +300,14 @@ func (raw *PersistedDDLEvent) needsCatalogIndex() bool {
 	if model.ActionType(raw.Type) != model.ActionRefreshMeta {
 		return false
 	}
-	for _, side := range [][]SchemaCatalog{raw.Catalog, raw.CatalogBefore} {
-		if len(side) > 1 {
-			return true
-		}
-		if len(side) == 1 {
-			tables := side[0].Tables
-			if len(tables) > 1 || len(tables) == 1 && isPartitionTable(tables[0]) {
-				return true
-			}
-		}
+	if len(raw.CatalogBefore) > 1 || len(raw.CatalogBefore) == 1 && len(raw.CatalogBefore[0].PhysicalIDs) > 1 {
+		return true
 	}
-	return false
+	if len(raw.Catalog) != 1 {
+		return len(raw.Catalog) > 1
+	}
+	tables := raw.Catalog[0].Tables
+	return len(tables) > 1 || len(tables) == 1 && isPartitionTable(tables[0])
 }
 
 // Keep an index across bursts of dispatcher registrations. Idle entries
@@ -369,8 +339,7 @@ func (p *persistentStorage) evictIdleCatalogIndexes(now time.Time) {
 type catalogIndex struct {
 	lastUsed atomic.Int64
 	raw      *PersistedDDLEvent
-	after    map[int64]catalogEntry
-	before   map[int64]catalogEntry
+	entries  map[int64]catalogEntry
 	// Bound memory to one filter per refresh. Dispatchers of a changefeed share its filter.
 	mu      sync.Mutex
 	filter  filter.Filter
@@ -382,21 +351,7 @@ type catalogEntry struct {
 }
 
 func newCatalogIndex(raw *PersistedDDLEvent) *catalogIndex {
-	index := func(dbs []SchemaCatalog) map[int64]catalogEntry {
-		result := make(map[int64]catalogEntry)
-		for i := range dbs {
-			db := &dbs[i]
-			// The serialized copy has already been committed to Pebble.
-			db.TableValues = nil
-			for _, info := range db.Tables {
-				for _, id := range catalogPhysicalIDs(info) {
-					result[id] = catalogEntry{db, info}
-				}
-			}
-		}
-		return result
-	}
-	idx := &catalogIndex{raw: raw, after: index(raw.Catalog), before: index(raw.CatalogBefore)}
+	idx := &catalogIndex{raw: raw, entries: raw.catalogEntries()}
 	idx.lastUsed.Store(time.Now().UnixNano())
 	return idx
 }
