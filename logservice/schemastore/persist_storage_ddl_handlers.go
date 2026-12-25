@@ -1714,18 +1714,18 @@ func updateSchemaMetadataForDropSchema(args updateSchemaMetadataFuncArgs) {
 }
 
 func updateSchemaMetadataForNewTableDDL(args updateSchemaMetadataFuncArgs) {
-	tableID := args.event.TableID
-	schemaID := args.event.SchemaID
-	args.addTableToDB(tableID, schemaID)
-	args.tableMap[tableID] = &BasicTableInfo{
-		SchemaID:  schemaID,
-		Name:      args.event.TableInfo.Name.O,
-		Restoring: args.event.TableInfo.Mode == model.TableModeRestore,
+	args.addTable(args.event.SchemaID, args.event.TableInfo)
+}
+
+func (args *updateSchemaMetadataFuncArgs) addTable(schemaID int64, info *model.TableInfo) {
+	args.addTableToDB(info.ID, schemaID)
+	args.tableMap[info.ID] = &BasicTableInfo{
+		SchemaID: schemaID, Name: info.Name.O, Restoring: info.Mode == model.TableModeRestore,
 	}
-	if isPartitionTable(args.event.TableInfo) {
-		partitionInfo := make(BasicPartitionInfo)
-		partitionInfo.AddPartitionIDs(getAllPartitionIDs(args.event.TableInfo)...)
-		args.partitionMap[tableID] = partitionInfo
+	if isPartitionTable(info) {
+		partitions := make(BasicPartitionInfo)
+		partitions.AddPartitionIDs(getAllPartitionIDs(info)...)
+		args.partitionMap[info.ID] = partitions
 	}
 }
 
@@ -1872,17 +1872,7 @@ func updateSchemaMetadataForCreateTables(args updateSchemaMetadataFuncArgs) {
 		log.Panic("multiple table infos should not be nil")
 	}
 	for _, info := range args.event.MultipleTableInfos {
-		args.addTableToDB(info.ID, args.event.SchemaID)
-		args.tableMap[info.ID] = &BasicTableInfo{
-			SchemaID:  args.event.SchemaID,
-			Name:      info.Name.O,
-			Restoring: info.Mode == model.TableModeRestore,
-		}
-		if isPartitionTable(info) {
-			partitionInfo := make(BasicPartitionInfo)
-			partitionInfo.AddPartitionIDs(getAllPartitionIDs(info)...)
-			args.partitionMap[info.ID] = partitionInfo
-		}
+		args.addTable(args.event.SchemaID, info)
 	}
 }
 
@@ -3480,6 +3470,9 @@ func buildDDLEventForCreateTables(rawEvent *PersistedDDLEvent, tableFilter filte
 	logicalTableCount := 0
 	allFiltered := true
 	for _, info := range rawEvent.MultipleTableInfos {
+		if info.Mode == model.TableModeRestore {
+			continue
+		}
 		if tableFilter != nil && tableFilter.ShouldDiscardDDL(
 			rawEvent.SchemaName, info.Name.O, model.ActionType(rawEvent.Type), common.WrapTableInfo(rawEvent.SchemaName, info)) {
 			continue
@@ -3514,6 +3507,9 @@ func buildDDLEventForCreateTables(rawEvent *PersistedDDLEvent, tableFilter filte
 	resultQuerys := make([]string, 0, logicalTableCount)
 	tableInfos := make([]*common.TableInfo, 0, logicalTableCount)
 	for i, info := range rawEvent.MultipleTableInfos {
+		if info.Mode == model.TableModeRestore {
+			continue
+		}
 		filtered, notSync := false, false
 		if tableFilter != nil {
 			query := rawEvent.queryForFilter()

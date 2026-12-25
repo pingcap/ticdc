@@ -721,10 +721,6 @@ func writePersistedDDLEventWithEncryption(db *pebble.DB, ddlEvent *PersistedDDLE
 	if err := batch.Commit(pebble.NoSync); err != nil {
 		return errors.WrapError(errors.ErrMetaOpFailed, err)
 	}
-	if model.ActionType(ddlEvent.Type) == model.ActionRefreshMeta {
-		// Production disables WAL. Flush the restore boundary before acknowledging it.
-		return errors.WrapError(errors.ErrMetaOpFailed, db.Flush())
-	}
 	return nil
 }
 
@@ -1155,7 +1151,7 @@ func loadAllPhysicalTablesAtTs(
 		ddlEvent := unmarshalPersistedDDLEvent(ddlValue)
 		// Reuse the catalog decoded by this snapshot's iterator, not a second
 		// full decode per table or a cache from a different Pebble revision.
-		if model.ActionType(ddlEvent.Type) == model.ActionRefreshMeta {
+		if ddlEvent.needsCatalogIndex() {
 			catalogs[ddlEvent.FinishedTs] = newCatalogIndex(&ddlEvent)
 		}
 		// Recover snapshot boundaries even when downstream DDL timestamps
@@ -1196,6 +1192,9 @@ func loadAllPhysicalTablesAtTs(
 		zap.Int("partitionMapLen", len(partitionMap)))
 	tables := make([]commonEvent.Table, 0)
 	for tableID, tableInfo := range tableMap {
+		if tableInfo.Restoring {
+			continue
+		}
 		if _, ok := databaseMap[tableInfo.SchemaID]; !ok {
 			log.Panic("database not found",
 				zap.Int64("schemaID", tableInfo.SchemaID),

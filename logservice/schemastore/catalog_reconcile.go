@@ -24,6 +24,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/filter"
 	"github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/parser/ast"
 )
 
 func catalogPhysicalIDs(info *model.TableInfo) []int64 {
@@ -38,7 +39,7 @@ func catalogPhysicalIDs(info *model.TableInfo) []int64 {
 
 // Refresh only the notified scope. BR refreshes the destination before it
 // permits writes. A source-first removal drains the old dispatcher at its
-// barrier, and a later admission can start at the destination's refresh.
+// barrier. The destination admits the ID at refresh or unlock.
 // A destination-first refresh must also retire any prior local owner.
 func (p *persistentStorage) selectCatalogTables(raw *PersistedDDLEvent, schemaID, tableID int64) (map[int64]bool, error) {
 	p.mu.RLock()
@@ -49,7 +50,8 @@ func (p *persistentStorage) selectCatalogTables(raw *PersistedDDLEvent, schemaID
 		if old := p.tableMap[tableID]; old != nil && old.SchemaID == schemaID {
 			selected[tableID] = true
 		}
-	} else {
+	} else if schemaID <= 0 || len(raw.Catalog) == 0 {
+		// Only a global refresh or a dropped database covers every old table.
 		live := make(map[int64]bool, len(raw.Catalog))
 		for _, db := range raw.Catalog {
 			live[db.SchemaID] = true
@@ -122,7 +124,8 @@ func (p *persistentStorage) captureCatalogBefore(raw *PersistedDDLEvent, schemaI
 	byDB := make(map[int64]int)
 	for _, id := range slices.Sorted(maps.Keys(selected)) {
 		p.mu.RLock()
-		schema := p.tableMap[id].SchemaID
+		old := p.tableMap[id]
+		schema := old.SchemaID
 		db := p.databaseMap[schema]
 		partitions, partitioned := p.partitionMap[id]
 		physicalIDs := slices.Sorted(maps.Keys(partitions))
@@ -138,12 +141,17 @@ func (p *persistentStorage) captureCatalogBefore(raw *PersistedDDLEvent, schemaI
 			}
 			physicalID = physicalIDs[0]
 		}
-		info, err := p.getTableInfoAtTs(physicalID, raw.FinishedTs-1)
-		if err != nil {
-			return err
+		// No changefeed can own a table still in Restore mode. Its IDs
+		// suffice for removing the old mapping, including on replay.
+		modelInfo := &model.TableInfo{ID: id, Name: ast.NewCIStr(old.Name), Mode: model.TableModeRestore}
+		if !old.Restoring {
+			info, err := p.getTableInfoAtTs(physicalID, raw.FinishedTs-1)
+			if err != nil {
+				return err
+			}
+			modelInfo = info.ToTiDBTableInfo()
+			modelInfo.ID = id
 		}
-		modelInfo := info.ToTiDBTableInfo()
-		modelInfo.ID = id
 		if partitioned {
 			modelInfo.Partition = &model.PartitionInfo{Enable: true}
 			for _, pid := range physicalIDs {
@@ -162,13 +170,13 @@ func (p *persistentStorage) captureCatalogBefore(raw *PersistedDDLEvent, schemaI
 }
 
 func catalogEligible(f filter.Filter, db SchemaCatalog, info *model.TableInfo) bool {
-	return !info.IsView() && !info.IsSequence() && (f == nil ||
+	return info.Mode != model.TableModeRestore && !info.IsView() && !info.IsSequence() && (f == nil ||
 		(!f.ShouldIgnoreTable(db.SchemaName, info.Name.O) && f.IsEligibleTable(common.WrapTableInfo(db.SchemaName, info))))
 }
 
 // applyCatalogScheduling blocks retiring, moving and renamed spans until the
 // table trigger has submitted the source name changes for route validation.
-// New spans join at R through the usual add-table ACK/checkpoint protection.
+// New spans join at refresh or unlock through the usual add-table ACK.
 func applyCatalogScheduling(raw *PersistedDDLEvent, f filter.Filter, ddl *commonEvent.DDLEvent) {
 	type owner struct {
 		schemaID int64
@@ -244,8 +252,8 @@ func applyCatalogScheduling(raw *PersistedDDLEvent, f filter.Filter, ddl *common
 		ddl.NeedDroppedTables = &commonEvent.InfluencedTables{InfluenceType: commonEvent.InfluenceTypeNormal, TableIDs: dropped}
 	}
 	if len(blocked) > 0 {
-		slices.Sort(blocked)
 		blocked = append(blocked, common.DDLSpanTableID)
+		slices.Sort(blocked)
 		ddl.BlockedTables = &commonEvent.InfluencedTables{InfluenceType: commonEvent.InfluenceTypeNormal, TableIDs: blocked}
 	}
 }

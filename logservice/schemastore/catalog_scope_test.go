@@ -58,7 +58,7 @@ func (r *countedCatalogReader) ListTables(ctx context.Context, id int64) ([]*mod
 	return r.Reader.ListTables(ctx, id)
 }
 
-func TestPitrCatalogPointReadsAndCoveredRefresh(t *testing.T) {
+func TestPitrCatalogPointReads(t *testing.T) {
 	ctx := context.Background()
 	store, err := mockstore.NewMockStore()
 	require.NoError(t, err)
@@ -78,7 +78,7 @@ func TestPitrCatalogPointReadsAndCoveredRefresh(t *testing.T) {
 		dbID, tableID                        int64
 		dbReads, dbScans, tblReads, tblScans int
 	}{
-		{"table", 100, 101, 1, 0, 1, 0}, {"database", 100, 0, 1, 0, 0, 1}, {"global", 0, 0, 0, 1, 0, 1},
+		{"table", 100, 101, 1, 0, 1, 0}, {"database", 100, 0, 1, 0, 0, 0}, {"global", 0, 0, 0, 1, 0, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			reader := &countedCatalogReader{Reader: getSnapshotMeta(store, v.Ver)}
@@ -86,7 +86,7 @@ func TestPitrCatalogPointReadsAndCoveredRefresh(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, catalogs, 1)
 			require.Equal(t, int64(100), catalogs[0].SchemaID)
-			require.NotEmpty(t, catalogs[0].Tables)
+			require.Equal(t, tc.name == "database", len(catalogs[0].Tables) == 0)
 			require.Equal(t, []int{tc.dbReads, tc.dbScans, tc.tblReads, tc.tblScans}, []int{reader.databaseReads, reader.databaseScans, reader.tableReads, reader.tableScans})
 		})
 	}
@@ -95,13 +95,18 @@ func TestPitrCatalogPointReadsAndCoveredRefresh(t *testing.T) {
 	p.kvStorage = store
 	dbEvent, err := p.reloadCatalog(ctx, v.Ver, 1, 100, 0)
 	require.NoError(t, err)
-	require.Len(t, dbEvent.Catalog[0].Tables, 100)
-	for id := int64(101); id < 201; id++ {
-		duplicate, err := p.reloadCatalog(ctx, v.Ver+uint64(id), 2, 100, id)
-		require.NoError(t, err)
-		require.Nil(t, duplicate)
-	}
-	require.Equal(t, []uint64{v.Ver}, p.tableTriggerDDLHistory)
+	require.Empty(t, dbEvent.Catalog[0].Tables)
+	require.Empty(t, p.databaseMap[100].Tables)
+	_, err = p.reloadCatalog(ctx, v.Ver+1, 2, 100, 101)
+	require.NoError(t, err)
+	require.Len(t, p.tableMap, 1)
+	require.Empty(t, p.tablesDDLHistory[102])
+	require.Nil(t, p.cachedCatalogIndex(v.Ver+1))
+	// An existing database marker must not disturb a live dispatcher.
+	_, err = p.reloadCatalog(ctx, v.Ver+2, 3, 100, 0)
+	require.NoError(t, err)
+	require.Contains(t, p.databaseMap[100].Tables, int64(101))
+	require.Equal(t, []uint64{v.Ver + 1}, p.tablesDDLHistory[101])
 	// A later real KV change is not swallowed by an earlier database refresh.
 	txn, err = store.Begin()
 	require.NoError(t, err)
@@ -122,17 +127,36 @@ func TestPitrCatalogPointReadsAndCoveredRefresh(t *testing.T) {
 	require.NotNil(t, event.BlockedTables)
 	require.ElementsMatch(t, []int64{common.DDLSpanTableID, 101}, event.BlockedTables.TableIDs)
 	require.Equal(t, "renamed", event.TableNameChange.AddName[0].TableName)
-	perTable, err := p.fetchTableDDLEvents(common.NewDispatcherID(), 101, nil, nil, v.Ver, changed.Ver)
+	perTable, err := p.fetchTableDDLEvents(common.NewDispatcherID(), 101, nil, nil, v.Ver+2, changed.Ver)
 	require.NoError(t, err)
 	require.Len(t, perTable, 1)
 	require.Equal(t, event.BlockedTables, perTable[0].BlockedTables)
 	require.Equal(t, "renamed", perTable[0].TableInfo.GetTableName())
-	// Ordinary DDL invalidates the optimization even for another object.
+	// An unrelated DDL and another refresh must preserve the first admission.
 	require.NoError(t, p.handleDDLJob(buildCreateSchemaJobForTest(200, "another", changed.Ver+1)))
-	require.Empty(t, p.catalogFingerprints)
 	afterDDL, err := p.reloadCatalog(ctx, changed.Ver+2, 4, 100, 101)
 	require.NoError(t, err)
 	require.NotNil(t, afterDDL)
+	tables, err := p.getAllPhysicalTables(changed.Ver+2, nil, nil)
+	require.NoError(t, err)
+	require.Len(t, tables, 1)
+	require.Equal(t, v.Ver+1, tables[0].RestoreTs)
+
+	// DROP DATABASE still retires all locally known tables, even if
+	// no individual deletion marker was observed.
+	txn, err = store.Begin()
+	require.NoError(t, err)
+	require.NoError(t, meta.NewMutator(txn).DropDatabase(100))
+	require.NoError(t, txn.Commit(ctx))
+	dropped, err := store.CurrentVersion(kv.GlobalTxnScope)
+	require.NoError(t, err)
+	_, err = p.reloadCatalog(ctx, dropped.Ver, 5, 100, 0)
+	require.NoError(t, err)
+	require.NotContains(t, p.databaseMap, int64(100))
+	events, err := p.fetchTableTriggerDDLEvents(nil, nil, changed.Ver+2, dropped.Ver, 10)
+	require.NoError(t, err)
+	require.Len(t, events, 1)
+	require.Equal(t, []int64{101}, events[0].NeedDroppedTables.TableIDs)
 }
 
 func TestIgnoredControlDDLSkipsMetadataCheck(t *testing.T) {
@@ -278,7 +302,7 @@ func TestPitrSnapshotReadRetryKeepsBoundary(t *testing.T) {
 	s.resolvedTs.Store(boundary.Ver - 1)
 	s.pendingResolvedTs.Store(boundary.Ver + 1)
 	s.unsortedCache.addDDLEvent(DDLJobWithCommitTs{CommitTs: boundary.Ver, Job: &model.Job{
-		Type: model.ActionRefreshMeta, SchemaID: 100,
+		Type: model.ActionRefreshMeta, SchemaID: 100, TableID: 101,
 		BinlogInfo: &model.HistoryInfo{FinishedTS: boundary.Ver, SchemaVersion: 1},
 	}})
 	const name = "github.com/pingcap/ticdc/logservice/schemastore/failCatalogSnapshotRead"
@@ -387,7 +411,7 @@ func BenchmarkCatalogDispatcherLookup(b *testing.B) {
 			p.catalogIndexes.Store(uint64(100), newCatalogIndex(raw))
 			b.ReportAllocs()
 			for b.Loop() {
-				entry := p.readTableDDL(nil, 100, int64(size), nil)
+				entry := p.readTableDDL(nil, 100)
 				_, ok, err := buildTableDDLEvent(&entry, nil, nil, int64(size))
 				if err != nil || !ok {
 					b.Fatal(err)

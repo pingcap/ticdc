@@ -83,9 +83,6 @@ type persistentStorage struct {
 	upperBoundChanged bool
 
 	tableMap map[int64]*BasicTableInfo
-	// Fingerprints cover only successfully applied catalog snapshots. Ordinary
-	// DDL invalidates them; they are a disposable optimization, not history.
-	catalogFingerprints map[int64][32]byte
 
 	partitionMap map[int64]BasicPartitionInfo
 
@@ -387,18 +384,18 @@ func (p *persistentStorage) getTableInfo(tableID int64, ts uint64) (*common.Tabl
 	return store.getTableInfo(ts)
 }
 
-func (p *persistentStorage) readTableDDL(snap *pebble.Snapshot, ts uint64, id int64, f filter.Filter) PersistedDDLEvent {
+func (p *persistentStorage) readTableDDL(snap *pebble.Snapshot, ts uint64) PersistedDDLEvent {
 	if idx := p.cachedCatalogIndex(ts); idx != nil {
-		return idx.forTable(id, f)
+		return idx.indexedEvent()
 	}
 	// A single refresh may be read by thousands of dispatchers after idle
-	// eviction. Share the decode, but select the table and filter per caller.
+	// eviction. Share the decode and let each caller apply its own filter.
 	result, _, _ := p.catalogLoads.Do(strconv.FormatUint(ts, 10), func() (any, error) {
 		if idx := p.cachedCatalogIndex(ts); idx != nil {
 			return idx, nil
 		}
 		raw := readPersistedDDLEventWithEncryption(snap, ts, p.encryptionManager, p.keyspaceID)
-		if model.ActionType(raw.Type) != model.ActionRefreshMeta {
+		if !raw.needsCatalogIndex() {
 			return &raw, nil
 		}
 		idx := newCatalogIndex(&raw)
@@ -410,7 +407,7 @@ func (p *persistentStorage) readTableDDL(snap *pebble.Snapshot, ts uint64, id in
 		return idx, nil
 	})
 	if idx, ok := result.(*catalogIndex); ok {
-		return idx.forTable(id, f)
+		return idx.indexedEvent()
 	}
 	return *result.(*PersistedDDLEvent)
 }
@@ -442,7 +439,7 @@ func (p *persistentStorage) getTableInfoAtTs(tableID int64, ts uint64) (*common.
 	}()
 
 	for _, version := range slices.Backward(history) {
-		event := p.readTableDDL(storageSnap, version, tableID, nil)
+		event := p.readTableDDL(storageSnap, version)
 		handler := allDDLHandlers[model.ActionType(event.Type)]
 		tableInfo, deleted := handler.extractTableInfoFunc(&event, tableID)
 		if tableInfo != nil {
@@ -515,7 +512,7 @@ func (p *persistentStorage) fetchTableDDLEvents(dispatcherID common.DispatcherID
 	// TODO: if the first event is a create table ddl, return error?
 	events := make([]commonEvent.DDLEvent, 0, len(allTargetTs))
 	for _, ts := range allTargetTs {
-		rawEvent := p.readTableDDL(storageSnap, ts, tableID, tableFilter)
+		rawEvent := p.readTableDDL(storageSnap, ts)
 		ddlEvent, ok, err := buildTableDDLEvent(&rawEvent, tableFilter, txnOrderMatcher, tableID)
 		if err != nil {
 			return nil, errors.Trace(err)
@@ -634,7 +631,7 @@ func (p *persistentStorage) buildVersionedTableInfoStore(store *versionedTableIn
 	}
 
 	for _, version := range allDDLFinishedTs {
-		ddlEvent := p.readTableDDL(storageSnap, version, tableID, nil)
+		ddlEvent := p.readTableDDL(storageSnap, version)
 		store.applyDDLFromPersistStorage(&ddlEvent)
 	}
 	store.setTableInfoInitialized()
@@ -842,7 +839,6 @@ func (p *persistentStorage) handleDDLJobWithRestore(job *model.Job, metadataOnly
 		p.mu.Unlock()
 		return nil
 	}
-	clear(p.catalogFingerprints)
 
 	// ALTER TABLE t2 ADD FULLTEXT INDEX (b) WITH PARSER standard;
 	// TODO: remove this after ADD FULLTEXT INDEX has a dedicated action type in tidb repo
@@ -919,13 +915,25 @@ func (p *persistentStorage) handleDDLJobWithRestore(job *model.Job, metadataOnly
 		failpoint.Call("github.com/pingcap/ticdc/logservice/schemastore/afterPersistingDDL")
 	})
 
+	p.applyPersistedDDL(&ddlEvent)
+	return nil
+}
+
+// Refreshes and regular DDLs publish the same history, registered table
+// versions and current metadata, in that order, after the Pebble write.
+func (p *persistentStorage) applyPersistedDDL(ddlEvent *PersistedDDLEvent) {
+	handler := getDDLHandler(ddlEvent)
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if ddlEvent.needsCatalogIndex() {
+		ddlEvent.catalogIndex = newCatalogIndex(ddlEvent)
+		p.catalogIndexes.Store(ddlEvent.FinishedTs, ddlEvent.catalogIndex)
+	}
 	// Note: `updateDDLHistory` must be before `updateDatabaseInfoAndTableInfo`,
 	// because `updateDDLHistory` will refer to the info in databaseMap and tableMap,
 	// and `updateDatabaseInfoAndTableInfo` may delete some info from databaseMap and tableMap
 	p.tableTriggerDDLHistory = handler.updateDDLHistoryFunc(updateDDLHistoryFuncArgs{
-		ddlEvent:               &ddlEvent,
+		ddlEvent:               ddlEvent,
 		databaseMap:            p.databaseMap,
 		tableMap:               p.tableMap,
 		partitionMap:           p.partitionMap,
@@ -936,33 +944,31 @@ func (p *persistentStorage) handleDDLJobWithRestore(job *model.Job, metadataOnly
 	// Iterate before updating schema metadata because some DDLs, such as drop
 	// schema, need the old metadata to determine their affected physical tables.
 	handler.iterateEventTablesFunc(iterateEventTablesFuncArgs{
-		event:        &ddlEvent,
+		event:        ddlEvent,
 		databaseMap:  p.databaseMap,
 		partitionMap: p.partitionMap,
 		apply: func(tableIDs ...int64) {
 			for _, tableID := range tableIDs {
 				if store, ok := p.tableInfoStoreMap[tableID]; ok {
-					switch job.Type {
+					switch model.ActionType(ddlEvent.Type) {
 					case model.ActionCreateTable, model.ActionCreateTables:
 						log.Warn("table was registered before create DDL was handled",
 							zap.Int64("tableID", tableID),
 							zap.Uint64("finishedTs", ddlEvent.FinishedTs))
 					default:
 					}
-					store.applyDDL(&ddlEvent)
+					store.applyDDL(ddlEvent)
 				}
 			}
 		},
 	})
 
 	handler.updateSchemaMetadataFunc(updateSchemaMetadataFuncArgs{
-		event:        &ddlEvent,
+		event:        ddlEvent,
 		databaseMap:  p.databaseMap,
 		tableMap:     p.tableMap,
 		partitionMap: p.partitionMap,
 	})
-
-	return nil
 }
 
 // Check decoded source names after cyclic rename IDs have been resolved,
@@ -1098,11 +1104,22 @@ func getDDLHandler(rawEvent *PersistedDDLEvent) *persistStorageDDLHandler {
 // NOTE: tableID identifies the dispatcher for exchange partition, rename tables,
 // and eligibility-changing DDLs. Table trigger callers use common.DDLSpanTableID.
 func buildDDLEvent(rawEvent *PersistedDDLEvent, tableFilter filter.Filter, txnOrderMatcher *ordering.TxnOrderMatcher, tableID int64) (commonEvent.DDLEvent, bool, error) {
+	// Restore mode determines admission independently of SQL markers.
+	// The unlock job publishes the final schema for scheduling.
+	if rawEvent.TableInfo != nil && rawEvent.TableInfo.Mode == model.TableModeRestore {
+		return commonEvent.DDLEvent{}, false, nil
+	}
 	ddl, ok, err := getDDLHandler(rawEvent).buildDDLEventFunc(rawEvent, tableFilter, tableID)
 	if rawEvent.BRMetadataOnly {
 		ddl.NotSync = true
 	}
-	if err == nil && ok {
+	if err == nil && ok && txnOrderMatcher != nil {
+		// A continuing dispatcher only changes its own schema. The trigger
+		// and barrier participants validate the full scheduling change.
+		if rawEvent.catalogIndex != nil && tableID != common.DDLSpanTableID && ddl.BlockedTables == nil {
+			entry := rawEvent.catalogIndex.after[tableID]
+			rawEvent = &PersistedDDLEvent{Type: rawEvent.Type, SchemaName: entry.db.SchemaName, TableInfo: entry.info}
+		}
 		if validationErr := applyTxnOrderDDLPolicy(rawEvent, tableFilter, txnOrderMatcher, ddl.NeedAddedTables); validationErr != nil {
 			// Deliver permanent validation failures through the dispatcher error path.
 			ddl.Err = errors.WrapChangefeedUnretryableErr(validationErr).Error()
@@ -1122,7 +1139,7 @@ func applyTxnOrderDDLPolicy(rawEvent *PersistedDDLEvent, tableFilter filter.Filt
 		orderedIDs = make(map[int64]struct{}, len(addedTables))
 	}
 	verify := func(schema string, info *model.TableInfo) error {
-		if info == nil || !txnOrderMatcher.Match(schema, info.Name.O) {
+		if info == nil || info.Mode == model.TableModeRestore || !txnOrderMatcher.Match(schema, info.Name.O) {
 			return nil
 		}
 		if info.GetPartitionInfo() == nil {

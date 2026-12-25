@@ -176,26 +176,28 @@ func TestPitrPhysicalOwnership(t *testing.T) {
 		check(f, map[int64]string{21: "a.p", 30: "a.p", 32: "b.renamed", 40: "b.moved", 42: "a.old"})
 	}
 
-	// Exercise every order of the database markers with each possible
-	// earlier deletion, as well as the global and table-only paths.
+	// BR publishes deletions, database metadata, then individual tables.
+	// Vary both the source notifications and the destination order.
 	var permute func([]marker, int)
-	permute = func(dbs []marker, i int) {
-		if i < len(dbs) {
-			for j := i; j < len(dbs); j++ {
-				dbs[i], dbs[j] = dbs[j], dbs[i]
-				permute(dbs, i+1)
-				dbs[i], dbs[j] = dbs[j], dbs[i]
+	permute = func(tables []marker, i int) {
+		if i < len(tables) {
+			for j := i; j < len(tables); j++ {
+				tables[i], tables[j] = tables[j], tables[i]
+				permute(tables, i+1)
+				tables[i], tables[j] = tables[j], tables[i]
 			}
 			return
 		}
-		for _, prefix := range [][]marker{nil, {{10, 40}}, {{11, 30}}, {{12, 32}}, {{10, 41}, {11, 30}, {10, 40}, {12, 32}}} {
-			order := slices.Concat(prefix, dbs)
+		for _, prefix := range [][]marker{
+			{{10, 41}},
+			{{10, 41}, {11, 30}, {10, 40}, {12, 32}, {10, 0}, {11, 0}, {12, 0}},
+		} {
+			order := slices.Concat(prefix, tables)
 			t.Run(fmt.Sprint(order), func(t *testing.T) { run(t, order) })
 		}
 	}
-	permute([]marker{{10, 0}, {11, 0}, {12, 0}}, 0)
+	permute([]marker{{10, 42}, {11, 32}, {12, 22}, {10, 20}, {11, 40}}, 0)
 	t.Run("global", func(t *testing.T) { run(t, []marker{{0, 0}}) })
-	t.Run("table", func(t *testing.T) { run(t, []marker{{10, 42}, {10, 41}, {11, 32}, {12, 22}, {10, 20}, {11, 40}}) })
 }
 
 // Start with an empty GC snapshot, admit a table, then move its physical
@@ -253,11 +255,11 @@ func TestPitrColdRestartAcrossReadmission(t *testing.T) {
 				case 0:
 					require.Len(t, tables, 1)
 					require.Equal(t, first, tables[0].RestoreTs)
-				case 1, 2:
+				case 1, 2, 3:
 					require.Empty(t, tables)
 				default:
 					require.Len(t, tables, 1)
-					require.Equal(t, markers[3].ts, tables[0].RestoreTs)
+					require.Equal(t, markers[4].ts, tables[0].RestoreTs)
 				}
 			}
 			for i := range markers {
@@ -272,10 +274,10 @@ func TestPitrColdRestartAcrossReadmission(t *testing.T) {
 			}
 			events, err := p.fetchTableTriggerDDLEvents(nil, nil, gcTs, markers[len(markers)-1].ts, 20)
 			require.NoError(t, err)
-			require.Len(t, events, 4)
+			require.Len(t, events, 3)
 			require.Equal(t, int64(20), events[0].NeedAddedTables[0].TableID)
 			require.Equal(t, []int64{20}, events[1].NeedDroppedTables.TableIDs)
-			require.Equal(t, int64(20), events[3].NeedAddedTables[0].TableID)
+			require.Equal(t, int64(20), events[2].NeedAddedTables[0].TableID)
 			// Old writes may still be queued when the last marker is read.
 			require.NoError(t, p.registerTable(20, first))
 			before, err := p.getTableInfo(20, moved-1)
@@ -293,39 +295,98 @@ func TestPitrColdRestartAcrossReadmission(t *testing.T) {
 // A retry after the first unlock can overwrite the earlier raw metadata
 // while a lagging reader is still processing the first attempt. The unlock
 // job contains the published schema even if the old refresh missed the table.
+// The first writable version must have the same admission whether TiCDC
+// observed CREATE, replayed a refresh of an old span, or bootstrapped at GC.
 func TestPitrFirstWriteAfterPartialUnlock(t *testing.T) {
-	for _, stage := range []string{"absent", "intermediate", "import"} {
-		t.Run(stage, func(t *testing.T) {
+	ctx := t.Context()
+	db := &model.DBInfo{ID: 10, Name: ast.NewCIStr("shop")}
+	locked := newEligibleTableInfoForTest(20, "orders")
+	locked.Mode = model.TableModeRestore
+	for _, start := range []string{"gc", "create", "batch", "existing", "absent", "intermediate", "import"} {
+		t.Run(start, func(t *testing.T) {
 			path := t.TempDir()
-			db := &model.DBInfo{ID: 10, Name: ast.NewCIStr("shop")}
-			p := newPersistentStorageForTest(path, []mockDBInfo{{dbInfo: db}})
+			initial := mockDBInfo{dbInfo: db}
+			switch start {
+			case "gc":
+				initial.tables = []*model.TableInfo{locked}
+			case "existing":
+				initial.tables = []*model.TableInfo{newEligibleTableInfoForTest(20, "old")}
+			}
+			p := newPersistentStorageForTest(path, []mockDBInfo{initial})
 			defer func() { require.NoError(t, p.close()) }()
-			if stage != "absent" {
-				info := newEligibleTableInfoForTest(20, "intermediate")
-				info.Mode = model.TableModeImport
-				if stage == "intermediate" {
-					info.Mode = model.TableModeRestore
+			switch start {
+			case "create":
+				// Schema mode alone keeps an unmarked snapshot CREATE out of scheduling.
+				job := buildCreateTableJobForTest(10, 20, "orders", 90)
+				job.BinlogInfo.TableInfo = locked
+				require.NoError(t, p.handleDDLJob(job))
+			case "batch":
+				job := buildCreateTablesJobForTest(10, []int64{20, 21}, []string{"orders", "other"}, 90)
+				job.BinlogInfo.MultipleTableInfos[0] = locked
+				job.BinlogInfo.MultipleTableInfos[1].Mode = model.TableModeRestore
+				require.NoError(t, p.handleDDLJobWithRestore(job, true))
+			case "existing", "intermediate", "import":
+				info := locked.Clone()
+				if start == "import" {
+					info.Mode = model.TableModeImport
 				}
-				require.NoError(t, p.applyCatalog(&catalogRefresh{event: &PersistedDDLEvent{
-					Type: byte(model.ActionRefreshMeta), FinishedTs: 100, StartTs: 100,
-					Catalog: []SchemaCatalog{{SchemaID: db.ID, SchemaName: db.Name.O, Tables: []*model.TableInfo{info}}},
-				}}))
+				if start == "existing" {
+					require.NoError(t, p.registerTable(20, 0))
+				}
+				for _, ts := range []uint64{100, 101} {
+					raw := &PersistedDDLEvent{
+						Type: byte(model.ActionRefreshMeta), FinishedTs: ts, StartTs: ts,
+						Catalog: []SchemaCatalog{{SchemaID: 10, SchemaName: "shop", Tables: []*model.TableInfo{info}}},
+					}
+					require.NoError(t, p.captureCatalogBefore(raw, 10, 20))
+					require.NoError(t, p.applyCatalog(&catalogRefresh{event: raw}))
+				}
+				if start != "existing" {
+					break
+				}
+				before, err := p.getTableInfo(20, 99)
+				require.NoError(t, err)
+				require.Equal(t, "old", before.GetTableName())
+				trigger, err := p.fetchTableTriggerDDLEvents(nil, nil, 0, 101, 10)
+				require.NoError(t, err)
+				require.Len(t, trigger, 1)
+				require.Equal(t, []int64{20}, trigger[0].NeedDroppedTables.TableIDs)
+				events, err := p.fetchTableDDLEvents(common.NewDispatcherID(), 20, nil, nil, 99, 100)
+				require.NoError(t, err)
+				require.Len(t, events, 1)
+				require.Equal(t, trigger[0].BlockedTables, events[0].BlockedTables)
 			}
 			require.NoError(t, p.close())
-			p = loadPersistentStorageFromPathForTest(path, 100)
-			local := &keyspaceSchemaStore{ctx: t.Context(), pdClock: pdutil.NewClock4Test(), dataStorage: p, unsortedCache: newDDLCache()}
+			p = loadPersistentStorageFromPathForTest(path, 101)
+			if start != "import" {
+				tables, err := p.getAllPhysicalTables(101, nil, nil)
+				require.NoError(t, err)
+				require.Empty(t, tables)
+				events, err := p.fetchTableTriggerDDLEvents(nil, nil, 0, 101, 10)
+				require.NoError(t, err)
+				for _, e := range events {
+					require.Empty(t, e.NeedAddedTables)
+				}
+			}
+			local := &keyspaceSchemaStore{ctx: ctx, pdClock: pdutil.NewClock4Test(), dataStorage: p, unsortedCache: newDDLCache()}
 			unlock := &model.Job{
-				Type: model.ActionAlterTableMode, SchemaID: db.ID, SchemaName: db.Name.O, TableID: 20,
-				BinlogInfo: &model.HistoryInfo{FinishedTS: 110, SchemaVersion: 2, TableInfo: newEligibleTableInfoForTest(20, "final")},
+				Type: model.ActionAlterTableMode, SchemaID: 10, SchemaName: "shop", TableID: 20,
+				BinlogInfo: &model.HistoryInfo{FinishedTS: 110, SchemaVersion: 3, TableInfo: newEligibleTableInfoForTest(20, "final")},
 			}
 			local.unsortedCache.addDDLEvent(DDLJobWithCommitTs{Job: unlock, CommitTs: 110})
 			local.pendingResolvedTs.Store(111)
 			local.tryUpdateResolvedTs()
 			require.Equal(t, uint64(111), local.resolvedTs.Load())
-			if stage == "import" {
-				require.Equal(t, []uint64{100}, p.tableTriggerDDLHistory)
+			if start == "import" {
+				require.Equal(t, []uint64{100, 101}, p.tableTriggerDDLHistory)
 				return
 			}
+			events, err := p.fetchTableTriggerDDLEvents(nil, nil, 101, 111, 10)
+			require.NoError(t, err)
+			require.Len(t, events, 1)
+			require.Equal(t, uint64(110), events[0].FinishedTs)
+			require.Len(t, events[0].NeedAddedTables, 1)
+			require.True(t, events[0].NeedAddedTables[0].Restored)
 			// The first write at 111 must use the final schema even if the
 			// next restore attempt has not emitted a single marker yet.
 			for attempt := range 2 {
@@ -339,11 +400,7 @@ func TestPitrFirstWriteAfterPartialUnlock(t *testing.T) {
 				tables, err := p.getAllPhysicalTables(111, nil, nil)
 				require.NoError(t, err)
 				require.Len(t, tables, 1)
-				if stage == "absent" {
-					require.Equal(t, uint64(110), tables[0].RestoreTs)
-				} else {
-					require.Equal(t, uint64(100), tables[0].RestoreTs)
-				}
+				require.Equal(t, uint64(110), tables[0].RestoreTs)
 			}
 		})
 	}
@@ -427,7 +484,7 @@ func TestPitrDispatcherBarrierIsolation(t *testing.T) {
 	f, err := filter.NewFilter(&config.FilterConfig{Rules: []string{"a.*"}}, "", false, false)
 	require.NoError(t, err)
 	read := func(f filter.Filter) commonEvent.DDLEvent {
-		r := idx.forTable(21, f)
+		r := idx.indexedEvent()
 		ddl, ok, err := buildTableDDLEvent(&r, f, nil, 21)
 		require.NoError(t, err)
 		require.True(t, ok)
@@ -472,7 +529,7 @@ func BenchmarkPitrCatalogBarriers(b *testing.B) {
 			for range b.N {
 				idx := newCatalogIndex(raw)
 				for id := int64(1); id <= size; id++ {
-					entry := idx.forTable(id, nil)
+					entry := idx.indexedEvent()
 					event, ok, err := buildTableDDLEvent(&entry, nil, nil, id)
 					if err != nil || !ok || event.BlockedTables == nil || len(event.BlockedTables.TableIDs) != size+1 {
 						b.Fatalf("incomplete barrier for %d, err=%v", id, err)

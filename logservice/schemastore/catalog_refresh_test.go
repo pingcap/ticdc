@@ -66,11 +66,11 @@ func TestPitrCatalogHistoricalScopeAndRetry(t *testing.T) {
 	defer p.close()
 	p.kvStorage = kvStore
 	p.encryptionManager = &flakyEncryptionManagerForTest{failTimes: 1}
-	_, err = p.reloadCatalog(context.Background(), boundary.Ver, 10, 100, 0)
+	_, err = p.reloadCatalog(context.Background(), boundary.Ver, 10, 100, 101)
 	require.Error(t, err)
 	require.Empty(t, p.databaseMap)
 	require.Empty(t, p.tableTriggerDDLHistory)
-	raw, err := p.reloadCatalog(context.Background(), boundary.Ver, 10, 100, 0)
+	raw, err := p.reloadCatalog(context.Background(), boundary.Ver, 10, 100, 101)
 	require.NoError(t, err)
 	require.Len(t, raw.Catalog, 1)
 	require.Equal(t, int64(101), raw.Catalog[0].Tables[0].ID)
@@ -78,7 +78,7 @@ func TestPitrCatalogHistoricalScopeAndRetry(t *testing.T) {
 	require.NotContains(t, p.tableMap, int64(102))
 	require.NotContains(t, p.tableMap, int64(201))
 	// Retrying the same boundary preserves the original scheduling decision.
-	again, err := p.reloadCatalog(context.Background(), boundary.Ver, 10, 100, 0)
+	again, err := p.reloadCatalog(context.Background(), boundary.Ver, 10, 100, 101)
 	require.NoError(t, err)
 	trigger, ok, err := buildDDLEventForCatalog(again, nil, common.DDLSpanTableID)
 	require.NoError(t, err)

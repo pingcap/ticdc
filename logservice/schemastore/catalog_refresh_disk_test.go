@@ -140,7 +140,7 @@ func TestPitrCatalogIdleEviction(t *testing.T) {
 	p.encryptionManager = counter
 	raw := &PersistedDDLEvent{
 		Type: byte(model.ActionRefreshMeta), FinishedTs: 100,
-		Catalog: []SchemaCatalog{{SchemaID: 1, SchemaName: "shop", Tables: []*model.TableInfo{newEligibleTableInfoForTest(20, "t")}}},
+		Catalog: []SchemaCatalog{{SchemaID: 1, SchemaName: "shop", Tables: []*model.TableInfo{newEligibleTableInfoForTest(20, "t"), newEligibleTableInfoForTest(21, "s")}}},
 	}
 	require.NoError(t, writePersistedDDLEventWithEncryption(p.db, raw, counter, p.keyspaceID))
 	p.tablesDDLHistory[20] = []uint64{100}
@@ -177,7 +177,7 @@ func TestPitrCatalogIdleEviction(t *testing.T) {
 	snap := p.db.NewSnapshot()
 	defer snap.Close()
 	p.cleanObsoleteDataInMemory(100)
-	require.Equal(t, uint64(100), p.readTableDDL(snap, 100, 20, nil).FinishedTs)
+	require.Equal(t, uint64(100), p.readTableDDL(snap, 100).FinishedTs)
 	_, ok = p.catalogIndexes.Load(uint64(100))
 	require.False(t, ok, "an older snapshot must not repopulate GCed entries")
 }

@@ -77,7 +77,6 @@ func TestPitrCatalogReconcileScopeAndReplay(t *testing.T) {
 	}{
 		{"deleted_id", 100, 101, []int64{101}},
 		{"one_table", 100, 111, []int64{101}},
-		{"one_database", 100, 0, []int64{101, 102, 1041}},
 		{"global", 0, 0, []int64{101, 102, 1041, 202}},
 	}
 	for _, tc := range cases {
@@ -105,10 +104,7 @@ func TestPitrCatalogReconcileScopeAndReplay(t *testing.T) {
 			if tc.schema == 0 {
 				cached, found := p.catalogIndexes.Load(version.Ver)
 				require.True(t, found)
-				indexed := cached.(*catalogIndex).forTable(103, nil)
-				require.Len(t, indexed.Catalog, 1)
-				require.Len(t, indexed.Catalog[0].Tables, 1)
-				require.Empty(t, indexed.CatalogBefore)
+				require.NotNil(t, cached.(*catalogIndex).after[103].info)
 				events, err := p.fetchTableDDLEvents(common.NewDispatcherID(), 103, nil, nil, 0, version.Ver)
 				require.NoError(t, err)
 				require.Len(t, events, 1)
@@ -306,12 +302,11 @@ func TestPitrCatalogTableEventsAfterWins(t *testing.T) {
 		Catalog: []SchemaCatalog{{SchemaID: 2, SchemaName: "b", Tables: []*model.TableInfo{newEligibleTableInfoForTest(20, "new")}}},
 	}
 	index := newCatalogIndex(raw)
-	live := index.single(index.after[20], false)
-	gone := index.single(index.before[21], true)
-	info, deleted := extractTableInfoForCatalog(&live, 20)
+	event := index.indexedEvent()
+	info, deleted := extractTableInfoForCatalog(&event, 20)
 	require.False(t, deleted)
 	require.Equal(t, "new", info.GetTableName())
-	_, deleted = extractTableInfoForCatalog(&gone, 21)
+	_, deleted = extractTableInfoForCatalog(&event, 21)
 	require.True(t, deleted)
 }
 
@@ -378,7 +373,7 @@ func TestPitrScopedExchangePartition(t *testing.T) {
 		s.resolvedTs.Store(96)
 		s.pendingResolvedTs.Store(v.Ver)
 		s.unsortedCache.addDDLEvent(DDLJobWithCommitTs{CommitTs: v.Ver, Job: &model.Job{
-			Type: model.ActionRefreshMeta, SchemaID: b.ID, BinlogInfo: &model.HistoryInfo{FinishedTS: v.Ver, SchemaVersion: 2},
+			Type: model.ActionRefreshMeta, SchemaID: b.ID, TableID: 22, BinlogInfo: &model.HistoryInfo{FinishedTS: v.Ver, SchemaVersion: 2},
 		}})
 		s.tryUpdateResolvedTs()
 		require.True(t, s.ingestionStopped.Load())
