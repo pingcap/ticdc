@@ -18,7 +18,6 @@ import (
 	"context"
 	"maps"
 	"slices"
-	"sort"
 	"strings"
 
 	"github.com/pingcap/ticdc/pkg/common"
@@ -39,208 +38,229 @@ func catalogPhysicalIDs(info *model.TableInfo) []int64 {
 	return []int64{info.ID}
 }
 
-// BR can report the deleted standalone ID before the database markers.
-// If its name now refers to another existing physical ID, start the same
-// exchange walk from the replacement. A fresh ID is a separate creation.
-func (p *persistentStorage) findExchangeReplacement(reader meta.Reader, db *SchemaCatalog, tableID int64) error {
-	p.mu.RLock()
-	old := p.tableMap[tableID]
-	if old == nil || old.SchemaID != db.SchemaID || len(p.partitionMap) == 0 || p.partitionMap[tableID] != nil {
-		p.mu.RUnlock()
-		return nil
-	}
-	name := old.Name
-	p.mu.RUnlock()
-
-	tables, err := reader.ListSimpleTables(db.SchemaID)
-	if err != nil {
-		return errors.WrapError(errors.ErrMetaOpFailed, err)
-	}
-	for _, table := range tables {
-		if !strings.EqualFold(table.Name.O, name) {
-			continue
-		}
-		p.mu.RLock()
-		known := p.tableMap[p.logicalTableID(table.ID)] != nil
-		p.mu.RUnlock()
-		if !known {
-			return nil
-		}
-		info, err := reader.GetTable(db.SchemaID, table.ID)
-		if err != nil {
-			return errors.WrapError(errors.ErrMetaOpFailed, err)
-		}
-		if info != nil && !isPartitionTable(info) && !info.IsView() && !info.IsSequence() {
-			db.Tables = append(db.Tables, info)
-		}
-		return nil
-	}
-	return nil
+// A scoped marker describes one location. A missing key here can still be a
+// live table or partition elsewhere. Resolve ownership at the very same R.
+// TiDB's InfoSchema loader returns IDs for ordinary tables and full metadata
+// for partitioned ones. Fetch full table definitions only for matched owners.
+type catalogOwner struct {
+	db      *model.DBInfo
+	tableID int64
 }
 
-// BR may refresh the two databases of an EXCHANGE PARTITION in either
-// order. Include both owners at the same commit so a later refresh cannot
-// retire a physical ID that another database already claimed.
-func (p *persistentStorage) includeExchangePeers(
-	ctx context.Context, reader meta.Reader, raw *PersistedDDLEvent, schemaID, tableID int64, selected map[int64]bool,
-) error {
-	if schemaID <= 0 {
-		return nil
+func snapshotOwners(ctx context.Context, reader meta.Reader) (map[int64]catalogOwner, error) {
+	dbs, err := reader.ListDatabases()
+	if err != nil {
+		return nil, errors.WrapError(errors.ErrMetaOpFailed, err)
 	}
-	// A newly selected standalone table can itself have taken another
-	// table's ID. Follow that ID back to its previous owner exactly once.
-	visited := make(map[int64]bool)
-	for pending := raw.Catalog; len(pending) > 0; {
-		physical := make(map[int64]bool)
-		for _, db := range pending {
-			for _, info := range db.Tables {
-				for _, id := range catalogPhysicalIDs(info) {
-					physical[id] = true
+	owners := make(map[int64]catalogOwner)
+	// A concurrent rewrite can expose two claimants. Do not guess between
+	// them or let an unrelated ID prevent this refresh from completing.
+	record := func(id int64, owner catalogOwner) {
+		if _, exists := owners[id]; exists {
+			owner = catalogOwner{}
+		}
+		owners[id] = owner
+	}
+	for _, db := range dbs {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if filter.IsSysSchema(db.Name.O) {
+			continue
+		}
+		ids, tables, err := reader.GetAllNameToIDAndTheMustLoadedTableInfo(db.ID)
+		if err != nil {
+			return nil, errors.WrapError(errors.ErrMetaOpFailed, err)
+		}
+		for _, id := range ids {
+			record(id, catalogOwner{db, id})
+		}
+		for _, info := range tables {
+			if isPartitionTable(info) {
+				for _, pid := range getAllPartitionIDs(info) {
+					record(pid, catalogOwner{db, info.ID})
 				}
 			}
 		}
-		peers := make(map[int64]map[string]bool)
-		peerIDs := make(map[int64]bool)
-		p.mu.RLock()
-		include := func(id int64) {
-			info := p.tableMap[id]
-			if visited[id] || info == nil || (info.SchemaID == schemaID && (tableID <= 0 || id == tableID)) {
-				return
-			}
-			visited[id] = true
-			selected[id] = true
-			peerIDs[id] = true
-			if peers[info.SchemaID] == nil {
-				peers[info.SchemaID] = make(map[string]bool)
-			}
-			peers[info.SchemaID][strings.ToLower(info.Name)] = true
+	}
+	return owners, nil
+}
+
+// Include both owners of every affected physical ID. Starting at the
+// marker, follow IDs in both directions until no displaced ID is left.
+// A reused name displaces its old binding but never proves an ID was dropped.
+func (p *persistentStorage) selectCatalogTables(
+	ctx context.Context, reader meta.Reader, raw *PersistedDDLEvent, schemaID, tableID int64,
+) (map[int64]bool, error) {
+	selected := make(map[int64]bool)
+	covered := make(map[int64]bool)
+	var pending []int64
+	include := func(id int64) {
+		if selected[id] || p.tableMap[id] == nil {
+			return
 		}
-		for id := range physical {
-			include(id)
+		selected[id] = true
+		if schemaID <= 0 {
+			return
 		}
-		for id, parts := range p.partitionMap {
-			if selected[id] {
+		pending = append(pending, id)
+		for pid := range p.partitionMap[id] {
+			pending = append(pending, pid)
+		}
+	}
+	// Schema ingestion serializes updates. Release the read lock before
+	// looking up a displaced owner in TiKV.
+	p.mu.RLock()
+	if tableID > 0 {
+		if old := p.tableMap[tableID]; old != nil && old.SchemaID == schemaID {
+			include(tableID)
+		}
+	} else {
+		live := make(map[int64]bool, len(raw.Catalog))
+		for _, db := range raw.Catalog {
+			live[db.SchemaID] = true
+		}
+		for id, db := range p.databaseMap {
+			if schemaID > 0 && schemaID != id {
 				continue
 			}
-			for pid := range parts {
-				if physical[pid] {
-					include(id)
-					break
-				}
+			for tid := range db.Tables {
+				include(tid)
 			}
-		}
-		p.mu.RUnlock()
-		start := len(raw.Catalog)
-		for _, dbID := range slices.Sorted(maps.Keys(peers)) {
-			dbs, err := readCatalogScope(ctx, reader, dbID, 0)
-			if err != nil {
-				return err
-			}
-			// A partitioned table keeps its logical ID. The exchanged
-			// standalone table takes the old partition ID, so use its name.
-			for _, db := range dbs {
-				db.Tables = slices.DeleteFunc(db.Tables, func(info *model.TableInfo) bool {
-					if isPartitionTable(info) {
-						return !peerIDs[info.ID]
-					}
-					return selected[info.ID] || !peers[dbID][info.Name.L]
-				})
-				if len(db.Tables) > 0 {
-					for _, info := range db.Tables {
-						selected[info.ID] = true
-					}
-					raw.Catalog = append(raw.Catalog, db)
-				}
-			}
-		}
-		pending = raw.Catalog[start:]
-	}
-	return nil
-}
-
-// captureCatalogBefore records the previous scope before publishing any change.
-// Nothing is removed from historical indexes; retirement becomes a version at R.
-func (p *persistentStorage) captureCatalogBefore(
-	ctx context.Context, reader meta.Reader, raw *PersistedDDLEvent, schemaID, tableID int64,
-) error {
-	currentIDs := make(map[int64]bool)
-	currentDBs := make(map[int64]bool)
-	currentNames := make(map[int64]map[string]bool)
-	for _, db := range raw.Catalog {
-		currentDBs[db.SchemaID] = true
-		currentNames[db.SchemaID] = make(map[string]bool)
-		for _, info := range db.Tables {
-			currentIDs[info.ID] = true
-			currentNames[db.SchemaID][info.Name.L] = true
-		}
-	}
-	if err := p.includeExchangePeers(ctx, reader, raw, schemaID, tableID, currentIDs); err != nil {
-		return err
-	}
-	type previousTable struct {
-		id, schemaID int64
-		name         string
-		physicalIDs  []int64
-		partitioned  bool
-	}
-	var previous []previousTable
-	p.mu.RLock()
-	for id, info := range p.tableMap {
-		inScope := (schemaID <= 0 || info.SchemaID == schemaID) &&
-			(tableID <= 0 || id == tableID || currentNames[info.SchemaID][strings.ToLower(info.Name)])
-		// A stable ID may have moved into the refreshed database.
-		if !inScope && !currentIDs[id] {
-			continue
-		}
-		db := p.databaseMap[info.SchemaID]
-		if db == nil {
-			p.mu.RUnlock()
-			return errors.ErrSnapshotSchemaNotFound.GenWithStackByArgs(info.SchemaID)
-		}
-		prior := previousTable{id: id, schemaID: info.SchemaID, name: db.Name, physicalIDs: []int64{id}}
-		if partitions, ok := p.partitionMap[id]; ok {
-			prior.partitioned = true
-			prior.physicalIDs = nil
-			for physicalID := range partitions {
-				prior.physicalIDs = append(prior.physicalIDs, physicalID)
-			}
-			slices.Sort(prior.physicalIDs)
-		}
-		previous = append(previous, prior)
-	}
-	if tableID <= 0 {
-		for id := range p.databaseMap {
-			if (schemaID <= 0 || id == schemaID) && !currentDBs[id] {
+			if !live[id] {
 				raw.CatalogDroppedSchemas = append(raw.CatalogDroppedSchemas, id)
 			}
 		}
+		slices.Sort(raw.CatalogDroppedSchemas)
+	}
+	if schemaID <= 0 {
+		p.mu.RUnlock()
+		return selected, nil // Both global snapshots are already complete.
+	}
+	parts := make(map[int64]int64)
+	for id, partitions := range p.partitionMap {
+		for pid := range partitions {
+			parts[pid] = id
+		}
+	}
+	names := make(map[int64]map[string]int64)
+	visit := func(dbID int64, info *model.TableInfo) {
+		covered[info.ID] = true
+		include(info.ID)
+		for _, id := range catalogPhysicalIDs(info) {
+			covered[id] = true
+			include(id)
+			include(parts[id])
+		}
+		db := p.databaseMap[dbID]
+		if db == nil || (schemaID == dbID && tableID == 0) {
+			return
+		}
+		if old := p.tableMap[info.ID]; old != nil && old.SchemaID == dbID && strings.EqualFold(old.Name, info.Name.O) {
+			return
+		}
+		if names[dbID] == nil {
+			names[dbID] = make(map[string]int64, len(db.Tables))
+			for id := range db.Tables {
+				if old := p.tableMap[id]; old != nil {
+					names[dbID][strings.ToLower(old.Name)] = id
+				}
+			}
+		}
+		include(names[dbID][info.Name.L])
+	}
+	for _, db := range raw.Catalog {
+		for _, info := range db.Tables {
+			visit(db.SchemaID, info)
+		}
 	}
 	p.mu.RUnlock()
-	slices.Sort(raw.CatalogDroppedSchemas)
-	sort.Slice(previous, func(i, j int) bool { return previous[i].id < previous[j].id })
-	byDB := make(map[int64]int)
-	for _, prior := range previous {
-		if len(prior.physicalIDs) == 0 {
-			return errors.ErrChangefeedUnretryable.GenWithStack(
-				"table %d has no physical partitions before catalog refresh at %d", prior.id, raw.FinishedTs)
+
+	// Most markers need only the original point read. Build the reverse
+	// index at most once, only if a previous ID is absent from this scope.
+	var owners map[int64]catalogOwner
+	for i := 0; i < len(pending); i++ {
+		id := pending[i]
+		if covered[id] {
+			continue
 		}
-		info, err := p.getTableInfoAtTs(prior.physicalIDs[0], raw.FinishedTs-1)
+		if owners == nil {
+			var err error
+			owners, err = snapshotOwners(ctx, reader)
+			if err != nil {
+				return nil, err
+			}
+		}
+		owner, ok := owners[id]
+		if !ok || covered[owner.tableID] {
+			continue
+		}
+		if owner.db == nil {
+			return nil, errors.ErrMetaOpFailed.GenWithStack("ambiguous catalog owner for %d at %d", id, raw.FinishedTs)
+		}
+		info, err := reader.GetTable(owner.db.ID, owner.tableID)
+		if err != nil {
+			return nil, errors.WrapError(errors.ErrMetaOpFailed, err)
+		}
+		if info == nil || (info.ID != id && !slices.Contains(catalogPhysicalIDs(info), id)) {
+			return nil, errors.ErrMetaOpFailed.GenWithStack("inconsistent catalog owner for %d at %d", id, raw.FinishedTs)
+		}
+		if info.IsSequence() || info.IsView() {
+			continue
+		}
+		raw.Catalog = append(raw.Catalog, SchemaCatalog{
+			SchemaID: owner.db.ID, SchemaName: owner.db.Name.O, Tables: []*model.TableInfo{info},
+		})
+		p.mu.RLock()
+		visit(owner.db.ID, info)
+		p.mu.RUnlock()
+	}
+	return selected, nil
+}
+
+func (p *persistentStorage) captureCatalogBefore(
+	ctx context.Context, reader meta.Reader, raw *PersistedDDLEvent, schemaID, tableID int64,
+) error {
+	selected, err := p.selectCatalogTables(ctx, reader, raw, schemaID, tableID)
+	if err != nil {
+		return err
+	}
+	byDB := make(map[int64]int)
+	for _, id := range slices.Sorted(maps.Keys(selected)) {
+		p.mu.RLock()
+		schema := p.tableMap[id].SchemaID
+		db := p.databaseMap[schema]
+		partitions, partitioned := p.partitionMap[id]
+		physicalIDs := slices.Sorted(maps.Keys(partitions))
+		p.mu.RUnlock()
+		if db == nil {
+			return errors.ErrSnapshotSchemaNotFound.GenWithStackByArgs(schema)
+		}
+		physicalID := id
+		if partitioned {
+			if len(physicalIDs) == 0 {
+				return errors.ErrChangefeedUnretryable.GenWithStack(
+					"table %d has no physical partitions before catalog refresh at %d", id, raw.FinishedTs)
+			}
+			physicalID = physicalIDs[0]
+		}
+		info, err := p.getTableInfoAtTs(physicalID, raw.FinishedTs-1)
 		if err != nil {
 			return err
 		}
 		modelInfo := info.ToTiDBTableInfo()
-		modelInfo.ID = prior.id
-		if prior.partitioned {
+		modelInfo.ID = id
+		if partitioned {
 			modelInfo.Partition = &model.PartitionInfo{Enable: true}
-			for _, id := range prior.physicalIDs {
-				modelInfo.Partition.Definitions = append(modelInfo.Partition.Definitions, model.PartitionDefinition{ID: id})
+			for _, pid := range physicalIDs {
+				modelInfo.Partition.Definitions = append(modelInfo.Partition.Definitions, model.PartitionDefinition{ID: pid})
 			}
 		}
-		index, ok := byDB[prior.schemaID]
+		index, ok := byDB[schema]
 		if !ok {
 			index = len(raw.CatalogBefore)
-			byDB[prior.schemaID] = index
-			raw.CatalogBefore = append(raw.CatalogBefore, SchemaCatalog{SchemaID: prior.schemaID, SchemaName: prior.name})
+			byDB[schema] = index
+			raw.CatalogBefore = append(raw.CatalogBefore, SchemaCatalog{SchemaID: schema, SchemaName: db.Name})
 		}
 		raw.CatalogBefore[index].Tables = append(raw.CatalogBefore[index].Tables, modelInfo)
 	}

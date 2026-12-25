@@ -1,0 +1,407 @@
+// Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package schemastore
+
+import (
+	"fmt"
+	"slices"
+	"testing"
+
+	"github.com/pingcap/ticdc/pkg/common"
+	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
+	"github.com/pingcap/ticdc/pkg/config"
+	"github.com/pingcap/ticdc/pkg/filter"
+	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/meta"
+	"github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/store/mockstore"
+	"github.com/stretchr/testify/require"
+)
+
+// One completed metadata snapshot with a cross-schema move, two exchanges,
+// renames, name reuse, a real deletion and a newly admitted table. The oracle
+// below is the physical ownership of the snapshot, independent of marker order.
+func TestPitrPhysicalOwnership(t *testing.T) {
+	ctx := t.Context()
+	source, err := mockstore.NewMockStore()
+	require.NoError(t, err)
+	defer source.Close()
+	a := &model.DBInfo{ID: 10, Name: ast.NewCIStr("a")}
+	b := &model.DBInfo{ID: 11, Name: ast.NewCIStr("b")}
+	c := &model.DBInfo{ID: 12, Name: ast.NewCIStr("c")}
+	tbl := newEligibleTableInfoForTest
+	parts := func(last int64) *model.TableInfo {
+		p := tbl(20, "p")
+		p.Partition = &model.PartitionInfo{Enable: true, Definitions: []model.PartitionDefinition{{ID: 21}, {ID: last}}}
+		return p
+	}
+	initial := []mockDBInfo{
+		{dbInfo: a, tables: []*model.TableInfo{parts(22), tbl(40, "old"), tbl(41, "gone")}},
+		{dbInfo: b, tables: []*model.TableInfo{tbl(30, "t")}},
+		{dbInfo: c, tables: []*model.TableInfo{tbl(32, "u")}},
+	}
+	final := []mockDBInfo{
+		{dbInfo: a, tables: []*model.TableInfo{parts(30), tbl(42, "old")}},
+		{dbInfo: b, tables: []*model.TableInfo{tbl(32, "renamed"), tbl(40, "moved")}},
+		{dbInfo: c, tables: []*model.TableInfo{tbl(22, "other")}},
+	}
+	txn, err := source.Begin()
+	require.NoError(t, err)
+	m := meta.NewMutator(txn)
+	for _, db := range final {
+		require.NoError(t, m.CreateDatabase(db.dbInfo))
+		for _, info := range db.tables {
+			require.NoError(t, m.CreateTableOrView(db.dbInfo.ID, info))
+		}
+	}
+	require.NoError(t, txn.Commit(ctx))
+	v, err := source.CurrentVersion(kv.GlobalTxnScope)
+	require.NoError(t, err)
+
+	type marker struct{ db, table int64 }
+	run := func(t *testing.T, order []marker) {
+		path := t.TempDir()
+		p := newPersistentStorageForTest(path, initial)
+		defer func() { require.NoError(t, p.close()) }()
+		p.kvStorage = source
+		start := v.Ver
+		require.NoError(t, p.registerTable(30, start-1))
+		for i, mark := range order {
+			ts := start + uint64(i)
+			_, err := p.reloadCatalog(ctx, ts, int64(i+1), mark.db, mark.table)
+			require.NoError(t, err)
+			if i == len(order)/2 {
+				// Repeat the last committed marker after a crash, then let BR
+				// retry the entire stream with fresh commit timestamps.
+				require.NoError(t, p.close())
+				p = loadPersistentStorageFromPathForTest(path, ts)
+				p.kvStorage = source
+				_, err = p.reloadCatalog(ctx, ts, int64(i+1), mark.db, mark.table)
+				require.NoError(t, err)
+			}
+		}
+		for i, mark := range order {
+			_, err := p.reloadCatalog(ctx, start+uint64(len(order)+i), int64(len(order)+i+1), mark.db, mark.table)
+			require.NoError(t, err)
+		}
+		end := start + uint64(2*len(order))
+		check := func(f filter.Filter, want map[int64]string, drops, adds []int64) {
+			triggers, err := p.fetchTableTriggerDDLEvents(f, nil, start-1, end, 100)
+			require.NoError(t, err)
+			var removed, added, blocked []int64
+			var moved []int64
+			admitted := make(map[int64]uint64)
+			for _, e := range triggers {
+				if e.NeedDroppedTables != nil {
+					removed = append(removed, e.NeedDroppedTables.TableIDs...)
+				}
+				for _, a := range e.NeedAddedTables {
+					added = append(added, a.TableID)
+					require.Less(t, e.FinishedTs, start+uint64(len(order)))
+					admitted[a.TableID] = e.FinishedTs
+				}
+				for _, change := range e.UpdatedSchemas {
+					moved = append(moved, change.TableID)
+				}
+				if e.BlockedTables == nil {
+					continue
+				}
+				require.Contains(t, e.BlockedTables.TableIDs, common.DDLSpanTableID)
+				for _, id := range e.BlockedTables.TableIDs {
+					if id == common.DDLSpanTableID {
+						continue
+					}
+					blocked = append(blocked, id)
+					events, err := p.fetchTableDDLEvents(common.NewDispatcherID(), id, f, nil, e.FinishedTs-1, e.FinishedTs)
+					require.NoError(t, err)
+					require.Len(t, events, 1)
+					require.Equal(t, e.BlockedTables, events[0].BlockedTables)
+					require.Equal(t, e.NeedDroppedTables, events[0].NeedDroppedTables)
+					require.Equal(t, e.NeedAddedTables, events[0].NeedAddedTables)
+					require.Equal(t, e.UpdatedSchemas, events[0].UpdatedSchemas)
+				}
+			}
+			require.ElementsMatch(t, drops, removed)
+			require.ElementsMatch(t, adds, added)
+			// Every surviving move crosses a schema boundary. Only the
+			// old owners in this feed can participate in the barrier.
+			wantMoves := []int64{30, 40}
+			if f == nil {
+				wantMoves = append(wantMoves, 22, 32)
+			}
+			require.ElementsMatch(t, wantMoves, moved)
+			require.ElementsMatch(t, slices.Concat(wantMoves, drops), blocked)
+			tables, err := p.getAllPhysicalTables(end, f, nil)
+			require.NoError(t, err)
+			got := map[int64]string{}
+			for _, table := range tables {
+				require.Equal(t, admitted[table.TableID], table.RestoreTs)
+				got[table.TableID] = table.SchemaName + "." + table.TableName
+				info, err := p.getTableInfoAtTs(table.TableID, end)
+				require.NoError(t, err)
+				require.Equal(t, got[table.TableID], info.GetSchemaName()+"."+info.GetTableName())
+			}
+			require.Len(t, tables, len(want))
+			require.Equal(t, want, got)
+		}
+		check(nil, map[int64]string{21: "a.p", 30: "a.p", 22: "c.other", 32: "b.renamed", 40: "b.moved", 42: "a.old"}, []int64{41}, []int64{42})
+		cfg := config.NewDefaultFilterConfig()
+		cfg.Rules = []string{"a.*", "b.*"}
+		f, err := filter.NewFilter(cfg, "", false, false)
+		require.NoError(t, err)
+		check(f, map[int64]string{21: "a.p", 30: "a.p", 32: "b.renamed", 40: "b.moved", 42: "a.old"}, []int64{22, 41}, []int64{32, 42})
+	}
+
+	// Exercise every order of the database markers with each possible
+	// earlier deletion, as well as the global and table-only paths.
+	var permute func([]marker, int)
+	permute = func(dbs []marker, i int) {
+		if i < len(dbs) {
+			for j := i; j < len(dbs); j++ {
+				dbs[i], dbs[j] = dbs[j], dbs[i]
+				permute(dbs, i+1)
+				dbs[i], dbs[j] = dbs[j], dbs[i]
+			}
+			return
+		}
+		for _, prefix := range [][]marker{nil, {{10, 40}}, {{11, 30}}, {{12, 32}}, {{10, 41}, {11, 30}, {10, 40}, {12, 32}}} {
+			order := slices.Concat(prefix, dbs)
+			t.Run(fmt.Sprint(order), func(t *testing.T) { run(t, order) })
+		}
+	}
+	permute([]marker{{10, 0}, {11, 0}, {12, 0}}, 0)
+	t.Run("global", func(t *testing.T) { run(t, []marker{{0, 0}}) })
+	t.Run("table", func(t *testing.T) { run(t, []marker{{10, 42}, {10, 41}, {11, 32}, {12, 22}, {10, 20}, {11, 40}}) })
+}
+
+// Start with an empty GC snapshot, admit a table, then move its physical
+// ID across schemas in the next restore. Rebuild through the production
+// initialization path from the same pre-restore snapshot at every cut.
+func TestPitrColdRestartKeepsAdmission(t *testing.T) {
+	ctx := t.Context()
+	kvs, err := mockstore.NewMockStore()
+	require.NoError(t, err)
+	defer kvs.Close()
+	version := func() uint64 {
+		v, err := kvs.CurrentVersion(kv.GlobalTxnScope)
+		require.NoError(t, err)
+		return v.Ver
+	}
+	gcTs := version()
+	txn, err := kvs.Begin()
+	require.NoError(t, err)
+	m := meta.NewMutator(txn)
+	require.NoError(t, m.CreateDatabase(&model.DBInfo{ID: 10, Name: ast.NewCIStr("a")}))
+	require.NoError(t, m.CreateDatabase(&model.DBInfo{ID: 11, Name: ast.NewCIStr("b")}))
+	require.NoError(t, m.CreateTableOrView(10, newEligibleTableInfoForTest(20, "old")))
+	require.NoError(t, txn.Commit(ctx))
+	first := version()
+	txn, err = kvs.Begin()
+	require.NoError(t, err)
+	m = meta.NewMutator(txn)
+	require.NoError(t, m.DropTableOrView(10, 20))
+	require.NoError(t, m.CreateTableOrView(11, newEligibleTableInfoForTest(20, "new")))
+	require.NoError(t, txn.Commit(ctx))
+	moved := version()
+	markers := []struct {
+		ts        uint64
+		db, table int64
+	}{
+		{first, 10, 20}, {moved, 10, 20}, {version(), 10, 0}, {version(), 11, 0}, {version(), 11, 20},
+	}
+	for cut := 0; cut <= len(markers); cut++ {
+		t.Run(fmt.Sprint(cut), func(t *testing.T) {
+			path := t.TempDir()
+			open := func() *persistentStorage {
+				p := newPersistentStorage(ctx, path, 0, nil, kvs)
+				require.NoError(t, p.initialize(ctx, gcTs))
+				return p
+			}
+			p := open()
+			defer func() { require.NoError(t, p.close()) }()
+			replay := func(i int) {
+				mark := markers[i]
+				_, err := p.reloadCatalog(ctx, mark.ts, int64(i+1), mark.db, mark.table)
+				require.NoError(t, err)
+				tables, err := p.getAllPhysicalTables(mark.ts, nil, nil)
+				require.NoError(t, err)
+				require.Len(t, tables, 1)
+				require.Equal(t, first, tables[0].RestoreTs)
+				info, err := p.getTableInfoAtTs(20, mark.ts)
+				require.NoError(t, err)
+				if i == 0 {
+					require.Equal(t, "old", info.GetTableName())
+				} else {
+					require.Equal(t, "new", info.GetTableName())
+				}
+			}
+			for i := range markers {
+				replay(i)
+				if i+1 == cut {
+					require.NoError(t, p.close())
+					p = open()
+					for j := 0; j <= i; j++ {
+						replay(j)
+					}
+				}
+			}
+			events, err := p.fetchTableTriggerDDLEvents(nil, nil, gcTs, markers[len(markers)-1].ts, 20)
+			require.NoError(t, err)
+			var moves, adds int
+			for _, e := range events {
+				moves += len(e.UpdatedSchemas)
+				adds += len(e.NeedAddedTables)
+				require.Nil(t, e.NeedDroppedTables)
+			}
+			require.Equal(t, 1, moves)
+			require.Equal(t, 1, adds)
+		})
+	}
+}
+
+func TestPitrPersistedRefreshAheadOfUpperBound(t *testing.T) {
+	path := t.TempDir()
+	p := newPersistentStorageForTest(path, nil)
+	raw := &PersistedDDLEvent{
+		Type: byte(model.ActionRefreshMeta), StartTs: 100, FinishedTs: 100, SchemaVersion: 1,
+		Catalog: []SchemaCatalog{{SchemaID: 10, SchemaName: "a", Tables: []*model.TableInfo{newEligibleTableInfoForTest(20, "t")}}},
+	}
+	require.NoError(t, writePersistedDDLEvent(p.db, raw))
+	require.NoError(t, p.close())
+	p = loadPersistentStorageFromPathForTest(path, 99)
+	defer p.close()
+	for range 2 {
+		_, err := p.reloadCatalog(t.Context(), 100, 1, 10, 20)
+		require.NoError(t, err)
+		require.Equal(t, []uint64{100}, p.tableTriggerDDLHistory)
+		require.Equal(t, []uint64{100}, p.tablesDDLHistory[20])
+		require.Equal(t, "t", p.tableMap[20].Name)
+	}
+}
+
+// An inconsistent snapshot must not publish a guessed owner. Replay the same
+// marker against a complete snapshot and check that it can still move the ID.
+func TestPitrAmbiguousOwnerRetry(t *testing.T) {
+	ctx := t.Context()
+	source, err := mockstore.NewMockStore()
+	require.NoError(t, err)
+	defer source.Close()
+	a := &model.DBInfo{ID: 10, Name: ast.NewCIStr("a")}
+	b := &model.DBInfo{ID: 11, Name: ast.NewCIStr("b")}
+	c := &model.DBInfo{ID: 12, Name: ast.NewCIStr("c")}
+	txn, err := source.Begin()
+	require.NoError(t, err)
+	m := meta.NewMutator(txn)
+	for _, db := range []*model.DBInfo{a, b, c} {
+		require.NoError(t, m.CreateDatabase(db))
+	}
+	for _, db := range []*model.DBInfo{b, c} {
+		require.NoError(t, m.CreateTableOrView(db.ID, newEligibleTableInfoForTest(20, "t")))
+	}
+	require.NoError(t, txn.Commit(ctx))
+	p := newPersistentStorageForTest(t.TempDir(), []mockDBInfo{{dbInfo: a, tables: []*model.TableInfo{newEligibleTableInfoForTest(20, "t")}}})
+	defer p.close()
+	p.kvStorage = source
+	// Use a current read here to model a replay rewriting an older MVCC key.
+	const ts = uint64(1 << 62)
+	_, err = p.reloadCatalog(ctx, ts, 1, a.ID, 20)
+	require.ErrorContains(t, err, "ambiguous catalog owner")
+	require.False(t, isPermanentSchemaError(err))
+	require.Empty(t, p.tableTriggerDDLHistory)
+	require.Equal(t, a.ID, p.tableMap[20].SchemaID)
+	txn, err = source.Begin()
+	require.NoError(t, err)
+	require.NoError(t, meta.NewMutator(txn).DropTableOrView(c.ID, 20))
+	require.NoError(t, txn.Commit(ctx))
+	raw, err := p.reloadCatalog(ctx, ts, 1, a.ID, 20)
+	require.NoError(t, err)
+	ddl, ok, err := buildDDLEventForCatalog(raw, nil, common.DDLSpanTableID)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Nil(t, ddl.NeedDroppedTables)
+	require.Empty(t, ddl.NeedAddedTables)
+	require.Equal(t, b.ID, p.tableMap[20].SchemaID)
+}
+
+func TestPitrDispatcherBarrierIsolation(t *testing.T) {
+	raw := &PersistedDDLEvent{
+		Type: byte(model.ActionRefreshMeta), FinishedTs: 100,
+		CatalogBefore: []SchemaCatalog{{SchemaID: 1, SchemaName: "a", Tables: []*model.TableInfo{
+			newEligibleTableInfoForTest(21, "moved"), newEligibleTableInfoForTest(22, "gone"),
+		}}},
+		Catalog: []SchemaCatalog{{SchemaID: 2, SchemaName: "b", Tables: []*model.TableInfo{
+			newEligibleTableInfoForTest(21, "renamed"), newEligibleTableInfoForTest(23, "added"),
+		}}},
+	}
+	idx := newCatalogIndex(raw)
+	f, err := filter.NewFilter(&config.FilterConfig{Rules: []string{"a.*"}}, "", false, false)
+	require.NoError(t, err)
+	read := func(f filter.Filter) commonEvent.DDLEvent {
+		r := idx.forTable(21, f)
+		ddl, ok, err := buildTableDDLEvent(&r, f, nil, 21)
+		require.NoError(t, err)
+		require.True(t, ok)
+		return ddl
+	}
+	first := read(nil)
+	first.BlockedTables.TableIDs[0] = 99
+	first.NeedDroppedTables.TableIDs[0] = 99
+	first.NeedAddedTables[0].TableID = 99
+	first.UpdatedSchemas[0].TableID = 99
+	first.TableNameChange.AddName[0].TableName = "other"
+	for _, rules := range []filter.Filter{nil, f, nil} {
+		got := read(rules)
+		trigger, _, err := buildDDLEventForCatalog(raw, rules, common.DDLSpanTableID)
+		require.NoError(t, err)
+		require.Equal(t, trigger.BlockedTables, got.BlockedTables)
+		require.Equal(t, trigger.NeedDroppedTables, got.NeedDroppedTables)
+		require.Equal(t, trigger.NeedAddedTables, got.NeedAddedTables)
+		require.Equal(t, trigger.UpdatedSchemas, got.UpdatedSchemas)
+		require.Equal(t, trigger.TableNameChange, got.TableNameChange)
+	}
+}
+
+func BenchmarkPitrCatalogBarriers(b *testing.B) {
+	for _, action := range []string{"drop", "rename"} {
+		b.Run(action, func(b *testing.B) {
+			const size = 1000
+			before := SchemaCatalog{SchemaID: 1, SchemaName: "shop"}
+			after := SchemaCatalog{SchemaID: 1, SchemaName: "shop"}
+			for id := int64(1); id <= size; id++ {
+				before.Tables = append(before.Tables, newEligibleTableInfoForTest(id, fmt.Sprintf("t%d", id)))
+				if action == "rename" {
+					after.Tables = append(after.Tables, newEligibleTableInfoForTest(id, fmt.Sprintf("new%d", id)))
+				}
+			}
+			raw := &PersistedDDLEvent{
+				Type: byte(model.ActionRefreshMeta), FinishedTs: 100,
+				CatalogBefore: []SchemaCatalog{before}, Catalog: []SchemaCatalog{after},
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				idx := newCatalogIndex(raw)
+				for id := int64(1); id <= size; id++ {
+					entry := idx.forTable(id, nil)
+					event, ok, err := buildTableDDLEvent(&entry, nil, nil, id)
+					if err != nil || !ok || event.BlockedTables == nil || len(event.BlockedTables.TableIDs) != size+1 {
+						b.Fatalf("incomplete barrier for %d, err=%v", id, err)
+					}
+				}
+			}
+		})
+	}
+}

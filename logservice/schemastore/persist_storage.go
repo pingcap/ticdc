@@ -881,13 +881,13 @@ func (p *persistentStorage) handleDDLJobWithRestore(job *model.Job, metadataOnly
 		tableMap:     p.tableMap,
 		partitionMap: p.partitionMap,
 	})
+	if err == nil && (job.Type == model.ActionRenameTable || job.Type == model.ActionRenameTables) {
+		err = p.checkRenameSources(&ddlEvent)
+	}
+	p.mu.Unlock()
 	if err != nil {
-		p.mu.Unlock()
 		return err
 	}
-
-	p.mu.Unlock()
-
 	ddlEvent.BRMetadataOnly = metadataOnly
 
 	// Bind view dependencies to the catalog at this DDL's commit, before storing
@@ -962,6 +962,26 @@ func (p *persistentStorage) handleDDLJobWithRestore(job *model.Job, metadataOnly
 		partitionMap: p.partitionMap,
 	})
 
+	return nil
+}
+
+// Check decoded source names after cyclic rename IDs have been resolved,
+// before persisting any part of a rename. Requires p.mu.
+func (p *persistentStorage) checkRenameSources(event *PersistedDDLEvent) error {
+	check := func(info *model.TableInfo, source string) error {
+		if info.ID != InvalidTableID && !info.IsView() && !filter.IsSysSchema(source) && p.tableMap[info.ID] == nil {
+			return errors.ErrSchemaStorageTableMiss.GenWithStackByArgs(info.ID)
+		}
+		return nil
+	}
+	if model.ActionType(event.Type) == model.ActionRenameTable {
+		return check(event.TableInfo, event.ExtraSchemaName)
+	}
+	for i, info := range event.MultipleTableInfos {
+		if err := check(info, event.ExtraSchemaNames[i]); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

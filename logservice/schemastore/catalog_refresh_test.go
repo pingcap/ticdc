@@ -276,3 +276,68 @@ func TestCatalogRevivesPhysicalID(t *testing.T) {
 		require.NoError(t, err)
 	}
 }
+
+func TestMissingRenameSourceBeforePersistence(t *testing.T) {
+	for _, multi := range []bool{false, true} {
+		name := "single"
+		if multi {
+			name = "multi"
+		}
+		t.Run(name, func(t *testing.T) {
+			p := newPersistentStorageForTest(t.TempDir(), []mockDBInfo{{dbInfo: &model.DBInfo{ID: 1, Name: ast.NewCIStr("shop")}, tables: []*model.TableInfo{newEligibleTableInfoForTest(21, "u")}}})
+			defer p.close()
+			job := buildRenameTableJobForTest(1, 20, "t2", 100, &model.InvolvingSchemaInfo{Database: "shop", Table: "t"})
+			job.Query = "RENAME TABLE shop.t TO shop.t2"
+			job.Version = model.JobVersion2
+			job.FillArgs(&model.RenameTableArgs{OldSchemaID: 1, NewSchemaID: 1, TableID: 20, OldSchemaName: ast.NewCIStr("shop"), OldTableName: ast.NewCIStr("t"), NewTableName: ast.NewCIStr("t2")})
+			if multi {
+				job = buildRenameTablesJobForTest([]int64{1, 1}, []int64{1, 1}, []int64{21, 20}, []string{"shop", "shop"}, []string{"u", "t"}, []string{"u2", "t2"}, 100)
+				job.Query = "RENAME TABLE shop.u TO shop.u2, shop.t TO shop.t2"
+			}
+			err := p.handleDDLJob(job)
+			require.ErrorIs(t, err, errors.ErrSchemaStorageTableMiss)
+			require.Empty(t, p.tableTriggerDDLHistory)
+			require.Equal(t, "u", p.tableMap[21].Name)
+			snap := p.db.NewSnapshot()
+			defer snap.Close()
+			stored, err := lookupPersistedDDLEvent(snap, 100, nil, 0)
+			require.NoError(t, err)
+			require.Nil(t, stored)
+		})
+	}
+}
+
+func TestDroppedSequenceAfterCatalogGC(t *testing.T) {
+	source, err := mockstore.NewMockStore()
+	require.NoError(t, err)
+	defer source.Close()
+	db := &model.DBInfo{ID: 1, Name: ast.NewCIStr("shop")}
+	seq := &model.TableInfo{ID: 40, Name: ast.NewCIStr("my_seq"), Sequence: &model.SequenceInfo{}}
+	txn, err := source.Begin()
+	require.NoError(t, err)
+	m := meta.NewMutator(txn)
+	require.NoError(t, m.CreateDatabase(db))
+	require.NoError(t, m.CreateSequenceAndSetSeqValue(db.ID, seq, 1))
+	require.NoError(t, txn.Commit(t.Context()))
+	initial, err := source.CurrentVersion(kv.GlobalTxnScope)
+	require.NoError(t, err)
+	p := newPersistentStorage(t.Context(), t.TempDir(), 0, nil, source)
+	require.NoError(t, p.initialize(t.Context(), initial.Ver))
+	defer p.close()
+	require.NotContains(t, p.tableMap, int64(40))
+	txn, err = source.Begin()
+	require.NoError(t, err)
+	require.NoError(t, meta.NewMutator(txn).DropSequence(db.ID, 40))
+	require.NoError(t, txn.Commit(t.Context()))
+	gc, err := source.CurrentVersion(kv.GlobalTxnScope)
+	require.NoError(t, err)
+	require.NoError(t, p.handleDDLJob(&model.Job{Type: model.ActionDropSequence, SchemaID: db.ID, TableID: 40, BinlogInfo: &model.HistoryInfo{FinishedTS: gc.Ver, SchemaVersion: 1}}))
+	p.updateUpperBound(UpperBoundMeta{ResolvedTs: gc.Ver})
+	old := config.GetGlobalServerConfig().Debug.SchemaStore.EnableGC
+	config.GetGlobalServerConfig().Debug.SchemaStore.EnableGC = true
+	defer func() { config.GetGlobalServerConfig().Debug.SchemaStore.EnableGC = old }()
+	p.doGc(t.Context(), gc.Ver)
+	require.Equal(t, gc.Ver, p.gcTs)
+	_, err = p.reloadCatalog(t.Context(), gc.Ver+1, 2, 0, 0)
+	require.NoError(t, err)
+}

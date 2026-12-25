@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"maps"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -36,6 +37,7 @@ import (
 
 type catalogRefresh struct {
 	event        *PersistedDDLEvent
+	persisted    bool
 	fingerprints map[int64][32]byte
 }
 
@@ -55,7 +57,7 @@ func (p *persistentStorage) prepareCatalog(ctx context.Context, ts uint64, versi
 		if model.ActionType(persisted.Type) != model.ActionRefreshMeta {
 			return nil, errors.ErrChangefeedUnretryable.GenWithStack("catalog refresh collides with DDL at %d", ts)
 		}
-		return &catalogRefresh{event: persisted}, nil
+		return &catalogRefresh{event: persisted, persisted: true}, nil
 	}
 	failpoint.Inject("failCatalogSnapshotRead", func() {
 		failpoint.Return(nil, errors.ErrMetaOpFailed.GenWithStack("injected catalog snapshot read failure"))
@@ -64,11 +66,6 @@ func (p *persistentStorage) prepareCatalog(ctx context.Context, ts uint64, versi
 	catalogs, err := readCatalogScope(ctx, reader, schemaID, tableID)
 	if err != nil {
 		return nil, err
-	}
-	if tableID > 0 && len(catalogs) == 1 && len(catalogs[0].Tables) == 0 {
-		if err := p.findExchangeReplacement(reader, &catalogs[0], tableID); err != nil {
-			return nil, err
-		}
 	}
 	raw := &PersistedDDLEvent{
 		Type: byte(model.ActionRefreshMeta), FinishedTs: ts, StartTs: ts, SchemaVersion: version,
@@ -107,15 +104,18 @@ func (p *persistentStorage) prepareCatalog(ctx context.Context, ts uint64, versi
 }
 
 func (p *persistentStorage) applyCatalog(refresh *catalogRefresh) error {
-	if refresh.fingerprints == nil {
-		// Already persisted and applied by replay.
-		return nil
-	}
 	raw := refresh.event
 	ts := raw.FinishedTs
-	// One atomic record for every database at this boundary avoids overwriting
-	// another database's event under the same commit-ts key.
-	if err := writePersistedDDLEventWithEncryption(p.db, raw, p.encryptionManager, p.keyspaceID); err != nil {
+	if refresh.persisted {
+		// The record may have reached Pebble just before a crash, ahead of
+		// the durable upper bound. Only skip it if replay reached it too.
+		p.mu.RLock()
+		_, applied := slices.BinarySearch(p.tableTriggerDDLHistory, ts)
+		p.mu.RUnlock()
+		if applied {
+			return nil
+		}
+	} else if err := writePersistedDDLEventWithEncryption(p.db, raw, p.encryptionManager, p.keyspaceID); err != nil {
 		return errors.WrapError(errors.ErrMarshalFailed, err)
 	}
 	failpoint.Inject("pauseAfterPersistingCatalog", func(v failpoint.Value) {
@@ -293,6 +293,13 @@ func iterateEventTablesForCatalog(args iterateEventTablesFuncArgs) {
 }
 
 func extractTableInfoForCatalog(event *PersistedDDLEvent, id int64) (*common.TableInfo, bool) {
+	if idx := event.catalogIndex; idx != nil {
+		if owner, ok := idx.after[id]; ok {
+			return common.WrapTableInfo(owner.db.SchemaName, owner.info), false
+		}
+		_, deleted := idx.before[id]
+		return nil, deleted
+	}
 	for _, db := range event.Catalog {
 		for _, info := range db.Tables {
 			if slices.Contains(catalogPhysicalIDs(info), id) {
@@ -316,7 +323,11 @@ func buildDDLEventForCatalog(raw *PersistedDDLEvent, f filter.Filter, tableID in
 		StartTs: raw.StartTs, FinishedTs: raw.FinishedTs, NotSync: true,
 	}
 	if tableID == common.DDLSpanTableID || len(raw.CatalogBefore) > 0 {
-		applyCatalogScheduling(raw, f, &ddl)
+		if idx := raw.catalogIndex; idx != nil {
+			idx.copyBarrier(f, &ddl)
+		} else {
+			applyCatalogScheduling(raw, f, &ddl)
+		}
 		if tableID == common.DDLSpanTableID || (ddl.BlockedTables != nil && slices.Contains(ddl.BlockedTables.TableIDs, tableID)) {
 			return ddl, true, nil
 		}
@@ -387,6 +398,10 @@ type catalogIndex struct {
 	raw      *PersistedDDLEvent
 	after    map[int64]catalogEntry
 	before   map[int64]catalogEntry
+	// Bound memory to one filter per refresh. Dispatchers of a changefeed share its filter.
+	mu      sync.Mutex
+	filter  filter.Filter
+	barrier *commonEvent.DDLEvent
 }
 type catalogEntry struct {
 	db   *SchemaCatalog
@@ -426,16 +441,49 @@ func (idx *catalogIndex) forReplay(id int64) (PersistedDDLEvent, bool) {
 }
 
 func (idx *catalogIndex) forTable(id int64, f filter.Filter) PersistedDDLEvent {
+	raw := *idx.raw
+	raw.catalogIndex = idx
 	after, ok := idx.after[id]
 	if !ok {
-		return *idx.raw
+		return raw
 	}
 	if before, exists := idx.before[id]; exists && (before.db.SchemaID != after.db.SchemaID ||
 		before.db.SchemaName != after.db.SchemaName || before.info.Name.O != after.info.Name.O ||
 		(catalogEligible(f, *before.db, before.info) && !catalogEligible(f, *after.db, after.info))) {
-		return *idx.raw
+		return raw
 	}
 	return idx.single(after, false)
+}
+
+// Dispatchers in the same barrier need identical routing and scheduling
+// decisions. Cache the computation but give each caller its own mutable slices.
+func (idx *catalogIndex) copyBarrier(f filter.Filter, ddl *commonEvent.DDLEvent) {
+	idx.mu.Lock()
+	if idx.barrier == nil || idx.filter != f {
+		idx.filter = f
+		idx.barrier = &commonEvent.DDLEvent{}
+		applyCatalogScheduling(idx.raw, f, idx.barrier)
+	}
+	barrier := idx.barrier
+	idx.mu.Unlock()
+	cloneTables := func(src *commonEvent.InfluencedTables) *commonEvent.InfluencedTables {
+		if src == nil {
+			return nil
+		}
+		dst := *src
+		dst.TableIDs = slices.Clone(src.TableIDs)
+		return &dst
+	}
+	ddl.BlockedTables = cloneTables(barrier.BlockedTables)
+	ddl.NeedDroppedTables = cloneTables(barrier.NeedDroppedTables)
+	ddl.NeedAddedTables = slices.Clone(barrier.NeedAddedTables)
+	ddl.UpdatedSchemas = slices.Clone(barrier.UpdatedSchemas)
+	if names := barrier.TableNameChange; names != nil {
+		change := *names
+		change.AddName = slices.Clone(names.AddName)
+		change.DropName = slices.Clone(names.DropName)
+		ddl.TableNameChange = &change
+	}
 }
 
 func (idx *catalogIndex) single(entry catalogEntry, deleted bool) PersistedDDLEvent {

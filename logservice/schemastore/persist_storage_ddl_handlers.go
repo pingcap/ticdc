@@ -1044,6 +1044,9 @@ func buildPersistedDDLEventForRenameTable(args buildPersistedDDLEventFuncArgs) (
 		if event.TableInfo.IsView() && args.tableMap[event.TableID] == nil {
 			return PersistedDDLEvent{}, cerror.ErrDDLEventError.GenWithStackByArgs()
 		}
+		if args.tableMap[event.TableID] == nil {
+			return PersistedDDLEvent{}, cerror.ErrSchemaStorageTableMiss.GenWithStackByArgs(event.TableID)
+		}
 		oldSchemaID = getSchemaID(args.tableMap, event.TableID)
 		oldSchemaName = getSchemaName(args.databaseMap, oldSchemaID)
 		oldTableName = getTableName(args.tableMap, event.TableID)

@@ -344,6 +344,9 @@ func loadTablesInKVSnapWithEncryptionAndCallback(
 		if err := json.Unmarshal(table_info_entry.TableInfoValue, &tableInfo); err != nil {
 			log.Fatal("unmarshal table info failed", zap.Error(err))
 		}
+		if tableInfo.IsSequence() {
+			continue
+		}
 		databaseInfo, ok := databaseMap[table_info_entry.SchemaID]
 		if !ok {
 			log.Panic("database not found",
@@ -435,6 +438,11 @@ func loadAndApplyDDLHistory(
 	startKey, err := ddlJobKey(gcTs + 1)
 	if err != nil {
 		log.Fatal("generate lower bound failed", zap.Error(err))
+	}
+	// FinishedDDLTs is inclusive. Pebble's upper bound excludes the key
+	// and every version with its encryption mask suffix.
+	if maxFinishedDDLTs < math.MaxUint64 {
+		maxFinishedDDLTs++
 	}
 	endKey, err := ddlJobKey(maxFinishedDDLTs)
 	if err != nil {
@@ -896,6 +904,10 @@ func persistSchemaSnapshotWithEncryption(
 					if err := ctx.Err(); err != nil {
 						callbackErr = err
 						return err
+					}
+					// Sequence DDLs are ignored by the incremental schema history.
+					if tableInfo.IsSequence() {
+						return nil
 					}
 					tableID, tableName, partitionIDs, marshalBuf, err := addTableInfoToBatchWithEncryption(
 						ctx, batch, snapTs, dbInfo, tableInfo, encMgr, keyspaceID,

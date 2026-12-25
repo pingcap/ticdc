@@ -111,6 +111,8 @@ type PersistedDDLEvent struct {
 	// Catalog is an internal metadata refresh, never downstream SQL. All databases
 	// from one refresh transaction share a record because DDL keys are commit-ts.
 	Catalog []SchemaCatalog `msg:"catalog"`
+	// Shared only by dispatcher reads. Never part of the persisted catalog.
+	catalogIndex *catalogIndex `msg:"-"`
 	// CatalogBefore retains the prior membership of the refreshed scope. It
 	// drives ordered dispatcher removal without discarding pre-refresh history.
 	CatalogBefore         []SchemaCatalog `msg:"catalog_before"`

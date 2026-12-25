@@ -94,10 +94,15 @@ and a fingerprint of the table definition. It keeps the original start
 timestamp. Regular DDL invalidates these fingerprints.
 
 SchemaStore reads the previous schema at R − 1 from local version history.
-It matches tables by both name and ID. For example, if the ID of `shop.late`
-changes from 20 to 30, a lookup by the new ID returns only 30. SchemaStore
-also looks up the previous table by database ID and table name. It includes
-ID 20 in the previous catalog so the scheduler can remove it.
+A name reused by a new ID brings the previous binding into the comparison.
+The name alone cannot locate a moved table. When an old physical ID is
+missing from a scoped result, SchemaStore uses TiDB's InfoSchema loader
+to index logical table IDs and partition IDs across user databases at R.
+It follows displaced IDs in both directions and includes only the linked
+owners in the refresh. For example, a table that moved to another database
+and became a partition keeps its progress even if its old location is
+refreshed first. A genuine deletion can require a scan of all databases.
+The reverse index lasts for one refresh and never crosses timestamps.
 
 A single Pebble record stores the previous catalog (`CatalogBefore`) and the
 new catalog (`Catalog`) for all databases in the refresh scope.
@@ -148,7 +153,8 @@ A global refresh can cover thousands of tables.
 index per refresh record. The index maps physical IDs to table definitions
 before and after the refresh. The Table Trigger reads the full catalog.
 Dispatchers involved in removals or moves between databases receive the full
-barrier information.
+barrier information. The index caches one filter’s scheduling decisions and
+copies the mutable fields for each Dispatcher.
 
 A Dispatcher that continues replication, such as the one for partition 22,
 fetches only its own table metadata. The refresh arrives in order through the
@@ -274,6 +280,13 @@ the GC safepoint and replays later events in commit order.
 If the process exits after flushing a refresh record but before updating
 in-memory state, the rebuild determines which tables to schedule again.
 
+A consistent snapshot at R is a prerequisite. Keep the bootstrap GC snapshot
+outside the interval from BR’s first metadata write W through the instant
+before publication R. BR retries that write an intermediate schema back at W
+while a reader is loading R can change what that reader sees. Replaying
+completed markers is safe when they describe the same stable state. A marker
+alone cannot prevent a concurrent rewrite at an earlier timestamp.
+
 ## Compatibility
 
 **TiDB/BR v7.5 PiTR is unsupported for an active changefeed.** BR v7.5
@@ -290,6 +303,9 @@ Use a marker-aware BR and TiCDC together for this workflow.
 
 ## Test Coverage
 
+- [Ownership invariants](../../logservice/schemastore/catalog_invariants_test.go)
+  check marker permutations, duplicate deliveries, filter-specific barriers,
+  replay at the last persisted commit and restarts from an older KV snapshot.
 - [Catalog recovery and replay tests](../../logservice/schemastore/catalog_reconcile_test.go)
   cover table replacement under the same name, partition changes, moves
   between databases, and filtering.

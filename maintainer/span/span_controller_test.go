@@ -694,4 +694,15 @@ func TestPitrRejectAdmissionAfterCheckpoint(t *testing.T) {
 	controller.AddNewTable(commonEvent.Table{SchemaID: 1, TableID: 100, Restored: true}, 101)
 	require.NoError(t, reported)
 	require.True(t, controller.IsTableExists(100))
+	// A replay may reach the controller after its checkpoint has advanced.
+	// Both the original boundary and a fresh marker must keep the same task.
+	task := controller.GetTasksByTableID(100)[0]
+	controller.AdvanceMaintainerCommittedCheckpointTs(110)
+	for _, ts := range []uint64{101, 110, 120} {
+		controller.AddNewTable(commonEvent.Table{SchemaID: 1, TableID: 100, Restored: true}, ts)
+		require.NoError(t, reported)
+		require.Len(t, controller.GetTasksByTableID(100), 1)
+		require.Same(t, task, controller.GetTasksByTableID(100)[0])
+		require.Equal(t, uint64(101), task.GetStatus().CheckpointTs)
+	}
 }
