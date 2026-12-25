@@ -25,35 +25,27 @@ import (
 // A terminal ingestion error fences the affected metadata until the store
 // is rebuilt from a fresh upstream snapshot. Registration errors are private.
 type schemaStoreError struct {
-	Ts                    uint64
-	SchemaID, TableID     int64
-	SchemaName, TableName string
-	Err                   error
+	Ts         uint64
+	SchemaID   int64
+	SchemaName string
+	Err        error
 }
 
-func (s *keyspaceSchemaStore) recordSchemaError(ts uint64, schemaID, tableID int64, err error) schemaStoreError {
-	failure := schemaStoreError{Ts: ts, SchemaID: schemaID, TableID: tableID, Err: errors.WrapChangefeedUnretryableErr(err)}
-	if p := s.dataStorage; p != nil {
+func (s *keyspaceSchemaStore) recordSchemaError(ts uint64, schemaID int64, err error) schemaStoreError {
+	// A failed refresh may have changed the table name. Only a known
+	// database can safely narrow the failure to part of the keyspace.
+	failure := schemaStoreError{Ts: ts, Err: errors.WrapChangefeedUnretryableErr(err)}
+	if p := s.dataStorage; schemaID > 0 && p != nil {
 		p.mu.RLock()
-		if table := p.tableMap[p.logicalTableID(tableID)]; table != nil {
-			failure.SchemaID = table.SchemaID
-			failure.TableName = table.Name
-		}
-		if db := p.databaseMap[failure.SchemaID]; db != nil {
-			failure.SchemaName = db.Name
+		if db := p.databaseMap[schemaID]; db != nil && db.Name != "" {
+			failure.SchemaID, failure.SchemaName = schemaID, db.Name
 		}
 		p.mu.RUnlock()
-	}
-	if failure.SchemaName == "" {
-		// Without a stable name no filter can safely exclude this failure.
-		failure.SchemaID, failure.TableID = 0, 0
-	} else if failure.TableName == "" {
-		failure.TableID = 0
 	}
 	s.schemaErrorMu.Lock()
 	defer s.schemaErrorMu.Unlock()
 	for _, previous := range s.schemaErrors {
-		if previous.Ts == ts && previous.SchemaID == failure.SchemaID && previous.TableID == failure.TableID {
+		if previous.Ts == ts && previous.SchemaID == failure.SchemaID {
 			return previous
 		}
 	}
@@ -65,13 +57,8 @@ func (s *keyspaceSchemaStore) schemaErrorForFilter(f filter.Filter) *schemaStore
 	s.schemaErrorMu.RLock()
 	defer s.schemaErrorMu.RUnlock()
 	for _, failure := range s.schemaErrors {
-		if f != nil && failure.SchemaName != "" {
-			if failure.TableName != "" && f.ShouldIgnoreTable(failure.SchemaName, failure.TableName) {
-				continue
-			}
-			if failure.TableName == "" && f.ShouldIgnoreSchema(failure.SchemaName) {
-				continue
-			}
+		if failure.SchemaID != 0 && f != nil && f.ShouldIgnoreSchema(failure.SchemaName) {
+			continue
 		}
 		return &failure
 	}
@@ -85,21 +72,15 @@ func (s *keyspaceSchemaStore) schemaErrorForTable(tableID int64, ts uint64) *sch
 		return nil
 	}
 	var schemaID int64
-	logicalID := tableID
 	if p := s.dataStorage; p != nil {
 		p.mu.RLock()
-		logicalID = p.logicalTableID(tableID)
-		if info := p.tableMap[logicalID]; info != nil {
+		if info := p.tableMap[p.logicalTableID(tableID)]; info != nil {
 			schemaID = info.SchemaID
 		}
 		p.mu.RUnlock()
 	}
 	for _, failure := range s.schemaErrors {
-		if failure.Ts > ts {
-			continue
-		}
-		if failure.TableID == tableID || failure.TableID == logicalID ||
-			(failure.TableID == 0 && (failure.SchemaID <= 0 || failure.SchemaID == schemaID)) {
+		if failure.Ts <= ts && (failure.SchemaID == 0 || failure.SchemaID == schemaID) {
 			return &failure
 		}
 	}
@@ -125,16 +106,12 @@ func (s *keyspaceSchemaStore) failedDependency(job *model.Job) (skip bool, err e
 	defer s.schemaErrorMu.RUnlock()
 	for _, failure := range s.schemaErrors {
 		sameDB := job.SchemaID == failure.SchemaID
-		touches := sameDB && (job.TableID <= 0 || failure.TableID == 0 || job.TableID == failure.TableID)
-		if failure.TableID != 0 && job.TableID == failure.TableID {
-			touches = true
-		}
+		touches := sameDB
 		if job.Type == model.ActionRefreshMeta && job.SchemaID <= 0 {
 			return false, failure.Err
 		}
 		for _, ref := range job.InvolvingSchemaInfo {
-			if (ref.Database == model.InvolvingAll || strings.EqualFold(ref.Database, failure.SchemaName)) &&
-				(failure.TableID == 0 || ref.Table == model.InvolvingAll || strings.EqualFold(ref.Table, failure.TableName)) {
+			if ref.Database == model.InvolvingAll || strings.EqualFold(ref.Database, failure.SchemaName) {
 				touches = true
 			}
 		}
@@ -147,7 +124,7 @@ func (s *keyspaceSchemaStore) failedDependency(job *model.Job) (skip bool, err e
 		if !touches {
 			continue
 		}
-		if sameDB && (failure.TableID == 0 || job.TableID == failure.TableID) {
+		if sameDB {
 			return true, nil
 		}
 		return false, failure.Err

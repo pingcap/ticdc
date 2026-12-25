@@ -829,10 +829,6 @@ func isAddFullTextIndexDDL(job *model.Job) bool {
 }
 
 func (p *persistentStorage) handleDDLJob(job *model.Job) error {
-	return p.handleDDLJobWithRestore(job, false)
-}
-
-func (p *persistentStorage) handleDDLJobWithRestore(job *model.Job, metadataOnly bool) error {
 	p.mu.Lock()
 
 	if shouldSkipDDL(job, p.tableMap) {
@@ -842,7 +838,7 @@ func (p *persistentStorage) handleDDLJobWithRestore(job *model.Job, metadataOnly
 
 	// ALTER TABLE t2 ADD FULLTEXT INDEX (b) WITH PARSER standard;
 	// TODO: remove this after ADD FULLTEXT INDEX has a dedicated action type in tidb repo
-	if isAddFullTextIndexDDL(job) {
+	if job.Type != model.ActionCreateTables && isAddFullTextIndexDDL(job) {
 		job.Type = filter.ActionAddFullTextIndex
 	}
 	// CREATE HYBRID INDEX i_idx ON t(b, c, d, e, g) PARAMETER
@@ -884,7 +880,7 @@ func (p *persistentStorage) handleDDLJobWithRestore(job *model.Job, metadataOnly
 	if err != nil {
 		return err
 	}
-	ddlEvent.BRMetadataOnly = metadataOnly
+	ddlEvent.BRMetadataOnly = isBRMetadataOnlyDDL(job, ddlEvent.OriginalQueries)
 
 	// Bind view dependencies to the catalog at this DDL's commit, before storing
 	// the SQL. Current in-memory metadata omits newly created views, and replay

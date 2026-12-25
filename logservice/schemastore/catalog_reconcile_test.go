@@ -382,7 +382,7 @@ func TestPitrScopedExchangePartition(t *testing.T) {
 		defer p.close()
 		p.kvStorage = source
 		s := &keyspaceSchemaStore{ctx: ctx, pdClock: pdutil.NewClock4Test(), dataStorage: p, unsortedCache: newDDLCache()}
-		s.recordSchemaError(95, a.ID, 0, errors.ErrSnapshotLostByGC.GenWithStackByArgs(95, 96))
+		s.recordSchemaError(95, a.ID, errors.ErrSnapshotLostByGC.GenWithStackByArgs(95, 96))
 		s.resolvedTs.Store(96)
 		s.pendingResolvedTs.Store(v.Ver)
 		s.unsortedCache.addDDLEvent(DDLJobWithCommitTs{CommitTs: v.Ver, Job: &model.Job{

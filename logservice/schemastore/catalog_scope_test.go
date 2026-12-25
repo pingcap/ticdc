@@ -241,7 +241,7 @@ func TestPitrRefreshFailureReportsWithoutRegistry(t *testing.T) {
 	require.Len(t, events, 1)
 	require.NotEmpty(t, events[0].Err)
 	require.Error(t, local.waitResolvedTs(context.Background(), 0, 100, 0, nil))
-	local.recordSchemaError(100, 0, 0, errors.ErrUnmarshalFailed.GenWithStackByArgs())
+	local.recordSchemaError(100, 0, errors.ErrUnmarshalFailed.GenWithStackByArgs())
 	require.Len(t, local.schemaErrors, 1)
 	// A failure beyond the requested end must not block a bounded changefeed.
 	require.NoError(t, local.waitResolvedTs(t.Context(), 0, 99, 0, nil))
@@ -257,25 +257,23 @@ func TestPitrRefreshFailureReportsWithoutRegistry(t *testing.T) {
 	require.Empty(t, events)
 	require.Equal(t, uint64(98), end)
 	local.resolvedTs.Store(90)
-	// A known table's terminal admission failure only stops feeds selecting it.
+	// All partitions in a failed database are fenced, including when the
+	// table name changes. Other databases and earlier timestamps are safe.
 	local.schemaErrors = nil
 	p.databaseMap[1] = &BasicDatabaseInfo{Name: "shop", Tables: map[int64]bool{2: true}}
 	p.tableMap[2] = &BasicTableInfo{SchemaID: 1, Name: "t"}
-	local.recordSchemaError(101, 1, 2, errors.ErrSnapshotLostByGC.GenWithStackByArgs(100, 101))
+	p.partitionMap[2] = BasicPartitionInfo{21: true, 22: true}
+	p.tableMap[3] = &BasicTableInfo{SchemaID: 9, Name: "t"}
+	local.recordSchemaError(102, 1, errors.ErrSnapshotSchemaNotFound.GenWithStackByArgs(1))
+	require.Error(t, local.waitResolvedTs(context.Background(), 2, 102, 0, nil))
+	for _, id := range []int64{21, 22} {
+		require.Nil(t, local.schemaErrorForTable(id, 101))
+		require.NotNil(t, local.schemaErrorForTable(id, 102))
+	}
+	require.Nil(t, local.schemaErrorForTable(3, 102))
 	excluded, err := filter.NewFilter(&config.FilterConfig{Rules: []string{"other.*"}}, "", false, false)
 	require.NoError(t, err)
 	require.Nil(t, local.schemaErrorForFilter(excluded))
-	local.schemaErrors = nil
-	p.partitionMap[2] = BasicPartitionInfo{21: true, 22: true}
-	local.recordSchemaError(101, 0, 21, errors.ErrSnapshotLostByGC.GenWithStackByArgs(100, 101))
-	require.Nil(t, local.schemaErrorForFilter(excluded))
-	require.Equal(t, int64(21), local.schemaErrorForTable(21, 101).TableID)
-	require.Equal(t, "t", local.schemaErrorForTable(21, 101).TableName)
-	require.Nil(t, local.schemaErrorForTable(22, 101))
-	local.schemaErrors = nil
-	local.recordSchemaError(102, 1, 0, errors.ErrSnapshotSchemaNotFound.GenWithStackByArgs(1))
-	require.Error(t, local.waitResolvedTs(context.Background(), 2, 102, 0, nil))
-	require.NotNil(t, local.schemaErrorForTable(22, 102))
 	// Catalog enumeration must also observe a failure recorded while waiting.
 	included, err := filter.NewFilter(&config.FilterConfig{Rules: []string{"shop.*"}}, "", false, false)
 	require.NoError(t, err)

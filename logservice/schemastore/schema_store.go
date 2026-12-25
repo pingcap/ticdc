@@ -219,7 +219,7 @@ func (s *keyspaceSchemaStore) tryUpdateResolvedTs() {
 			// metadata to a healthy database.
 			skip, dependencyErr := s.failedDependency(event.Job)
 			if dependencyErr != nil {
-				s.recordSchemaError(event.CommitTs, 0, 0, dependencyErr)
+				s.recordSchemaError(event.CommitTs, 0, dependencyErr)
 				pendingTs = s.stopIngestion(resolvedTs, event.CommitTs)
 				break
 			}
@@ -244,18 +244,18 @@ func (s *keyspaceSchemaStore) tryUpdateResolvedTs() {
 		if err == nil && refreshMeta {
 			var refresh *catalogRefresh
 			refresh, err = s.dataStorage.prepareCatalog(s.ctx, event.CommitTs, event.Job)
-			if err == nil && refresh != nil {
+			if err == nil {
 				// A scoped refresh may discover other owners during reconciliation.
 				// Check both sides before publishing any part of the exchange.
 				if dependencyErr := s.failedCatalogDependency(refresh.event); dependencyErr != nil {
-					s.recordSchemaError(event.CommitTs, 0, 0, dependencyErr)
+					s.recordSchemaError(event.CommitTs, 0, dependencyErr)
 					pendingTs = s.stopIngestion(resolvedTs, event.CommitTs)
 					break
 				}
 				err = s.dataStorage.applyCatalog(refresh)
 			}
 		} else if err == nil {
-			err = s.dataStorage.handleDDLJobWithRestore(event.Job, isBRMetadataOnlyDDL(event.Job))
+			err = s.dataStorage.handleDDLJob(event.Job)
 		}
 		if err != nil {
 			if event.Err != nil || isPermanentSchemaError(err) {
@@ -267,9 +267,9 @@ func (s *keyspaceSchemaStore) tryUpdateResolvedTs() {
 					// out a filter that selects the restored name.
 					schemaID = event.Job.SchemaID
 				}
-				failure := s.recordSchemaError(event.CommitTs, schemaID, 0, err)
+				failure := s.recordSchemaError(event.CommitTs, schemaID, err)
 				log.Error("schema ingestion failed permanently", zap.Uint64("commitTs", event.CommitTs),
-					zap.Int64("schemaID", failure.SchemaID), zap.Int64("tableID", failure.TableID),
+					zap.Int64("schemaID", failure.SchemaID),
 					zap.String("errorCode", string(errors.ErrorCode(err))))
 				if failure.SchemaID > 0 {
 					continue
@@ -386,9 +386,11 @@ func (s *keyspaceSchemaStore) waitResolvedTs(
 	}()
 	for {
 		resolved := s.resolvedTs.Load()
-		failure := s.schemaErrorForTable(tableID, ts)
-		if tableID == 0 {
+		var failure *schemaStoreError
+		if tableID == common.DDLSpanTableID {
 			failure = s.schemaErrorForFilter(tableFilter)
+		} else {
+			failure = s.schemaErrorForTable(tableID, ts)
 		}
 		if failure != nil && failure.Ts <= ts {
 			return failure.Err

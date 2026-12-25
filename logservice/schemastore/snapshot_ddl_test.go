@@ -26,37 +26,48 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestPitrSnapshotCreateIsMetadataOnly(t *testing.T) {
-	base := &model.Job{
-		Type: model.ActionCreateTables, SchemaName: "pitr_exp", Query: "/*from(br)*/CREATE TABLE a(id int);/*from(br)*/CREATE TABLE b(id int)",
-		BinlogInfo: &model.HistoryInfo{MultipleTableInfos: []*model.TableInfo{newEligibleTableInfoForTest(20, "a"), newEligibleTableInfoForTest(21, "b")}},
-	}
-	require.True(t, isBRMetadataOnlyDDL(base))
+func TestPitrSnapshotCreateBatch(t *testing.T) {
+	const first = "/*from(br)*/CREATE TABLE a(id int primary key) COMMENT='; /*from(br)*/'"
+	const second = "CREATE TABLE b(id int primary key)"
 	for _, tc := range []struct {
-		name          string
-		kind          model.ActionType
-		query, schema string
+		name, query  string
+		metadataOnly bool
 	}{
-		{"business_create", model.ActionCreateTables, "CREATE TABLE a(id int);CREATE TABLE b(id int)", "pitr_exp"},
-		{"mixed_batch", model.ActionCreateTables, "/*from(br)*/CREATE TABLE a(id int);CREATE TABLE b(id int)", "pitr_exp"},
-		{"marker_in_literal", model.ActionCreateTables, "/*from(br)*/CREATE TABLE a(id int) COMMENT='/*from(br)*/';CREATE TABLE b(id int)", "pitr_exp"},
-		{"repair_index", model.ActionAddIndex, "/*from(br)*/ALTER TABLE a ADD INDEX(v)", "pitr_exp"},
-		{"repair_fk", model.ActionAddForeignKey, "/*from(br)*/ALTER TABLE a ADD CONSTRAINT f FOREIGN KEY(v) REFERENCES b(id)", "pitr_exp"},
+		{"all_marked", "  " + first + ";  /*FROM(BR)*/" + second, true},
+		{"mixed_batch_marker_in_literal", first + "; " + second, false},
+		{"business_create", "CREATE TABLE a(id int primary key); " + second, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			job := base.Clone()
-			job.Type = tc.kind
-			job.Query = tc.query
-			job.SchemaName = tc.schema
-			require.False(t, isBRMetadataOnlyDDL(job))
+			p := newPersistentStorageForTest(t.TempDir(), []mockDBInfo{{
+				dbInfo: &model.DBInfo{ID: 100, Name: ast.NewCIStr("other")},
+			}})
+			defer p.close()
+			job := buildCreateTablesJobForTest(100, []int64{20, 21}, []string{"a", "b"}, 101)
+			job.Query, job.SchemaName = tc.query, "other"
+			require.NoError(t, p.handleDDLJob(job))
+			snap := p.db.NewSnapshot()
+			defer snap.Close()
+			raw := readPersistedDDLEvent(snap, 101)
+			require.Len(t, raw.OriginalQueries, 2)
+			require.Equal(t, tc.metadataOnly, raw.BRMetadataOnly)
+			ddl, ok, err := buildDDLEvent(&raw, nil, nil, common.DDLSpanTableID)
+			require.NoError(t, err)
+			require.True(t, ok)
+			require.Equal(t, tc.metadataOnly, ddl.NotSync)
+			require.Len(t, ddl.NeedAddedTables, 2)
+			require.False(t, isBRMetadataOnlyDDL(job, nil))
+			require.False(t, isBRMetadataOnlyDDL(job, raw.OriginalQueries[:1]))
 		})
 	}
+}
+
+func TestPitrSnapshotCreateIsMetadataOnly(t *testing.T) {
 	path := t.TempDir()
 	p := newPersistentStorageForTest(path, nil)
 	job := buildCreateSchemaJobForTest(100, "pitr_exp", 100)
 	job.Query = "/*from(br)*/CREATE DATABASE pitr_exp"
-	require.True(t, isBRMetadataOnlyDDL(job))
-	require.NoError(t, p.handleDDLJobWithRestore(job, true))
+	require.True(t, isBRMetadataOnlyDDL(job, nil))
+	require.NoError(t, p.handleDDLJob(job))
 	require.Contains(t, p.databaseMap, int64(100))
 	require.NoError(t, p.close())
 	p = loadPersistentStorageFromPathForTest(path, 101)
@@ -74,10 +85,6 @@ func TestPitrSnapshotCreateIsMetadataOnly(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, ok)
 	require.False(t, ddl.NotSync)
-	// BR snapshot CREATE has the same policy without task registration,
-	// including plain snapshot restores and another database.
-	base.SchemaName = "other"
-	require.True(t, isBRMetadataOnlyDDL(base))
 }
 
 func TestPitrTableModeDoesNotChangeReplication(t *testing.T) {
@@ -105,18 +112,18 @@ func TestPitrTableModeDoesNotChangeReplication(t *testing.T) {
 func TestBRRepairMarker(t *testing.T) {
 	const marker = "/*br:repair-index*/ "
 	for _, kind := range []model.ActionType{
-		model.ActionAddIndex, model.ActionDropIndex, model.ActionAddPrimaryKey,
+		model.ActionAddIndex, filter.ActionAddFullTextIndex, model.ActionDropIndex, model.ActionAddPrimaryKey,
 		model.ActionDropPrimaryKey, model.ActionAddForeignKey, model.ActionDropForeignKey,
 	} {
 		job := &model.Job{Type: kind, Query: "  " + marker + "ALTER TABLE t ..."}
-		require.True(t, isBRMetadataOnlyDDL(job), kind.String())
+		require.True(t, isBRMetadataOnlyDDL(job, nil), kind.String())
 		for _, prefix := range []string{"", "/*from(br)*/", "/*br:repair-index-extra*/", "/* user */"} {
 			job.Query = prefix + "ALTER TABLE t ADD INDEX i(x) COMMENT '/*br:repair-index*/'"
-			require.False(t, isBRMetadataOnlyDDL(job), kind.String())
+			require.False(t, isBRMetadataOnlyDDL(job, nil), kind.String())
 		}
 	}
 	for _, kind := range []model.ActionType{model.ActionCreateTable, model.ActionDropTable, model.ActionAddColumn, model.ActionMultiSchemaChange} {
-		require.False(t, isBRMetadataOnlyDDL(&model.Job{Type: kind, Query: marker + "ALTER TABLE t ADD COLUMN c INT"}))
+		require.False(t, isBRMetadataOnlyDDL(&model.Job{Type: kind, Query: marker + "ALTER TABLE t ADD COLUMN c INT"}, nil))
 	}
 }
 
@@ -138,7 +145,7 @@ func TestBRRepairKeepsSchedulingOnReplay(t *testing.T) {
 		"ALTER TABLE t DROP INDEX idx_v",
 	} {
 		job := helper.DDL2Job(sql)
-		require.NoError(t, p.handleDDLJobWithRestore(job, isBRMetadataOnlyDDL(job)))
+		require.NoError(t, p.handleDDLJob(job))
 	}
 	end := p.tablesDDLHistory[create.TableID][len(p.tablesDDLHistory[create.TableID])-1]
 	require.NoError(t, p.close())

@@ -1320,6 +1320,13 @@ func buildPersistedDDLEventForCreateTables(args buildPersistedDDLEventFuncArgs) 
 	event := buildPersistedDDLEventCommon(args)
 	event.SchemaName = getSchemaName(args.databaseMap, event.SchemaID)
 	event.MultipleTableInfos = args.job.BinlogInfo.MultipleTableInfos
+	// On retry BR keeps the entire SQL batch, but TiDB omits tables that
+	// already exist. Protected tables need only metadata until unlock.
+	if !slices.ContainsFunc(event.MultipleTableInfos, func(info *model.TableInfo) bool {
+		return info.Mode != model.TableModeRestore
+	}) {
+		return event, nil
+	}
 	if args.job.Query != "" {
 		stmts, err := parseCreateTableQueries(args.job)
 		if err != nil {

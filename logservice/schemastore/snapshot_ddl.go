@@ -17,48 +17,44 @@ package schemastore
 import (
 	"strings"
 
+	"github.com/pingcap/ticdc/pkg/filter"
 	"github.com/pingcap/tidb/pkg/meta/model"
 )
 
 // isBRMetadataOnlyDDL recognizes internal DDL against a prepared downstream
 // baseline. Keep the job for schema history, barriers and eligibility changes.
-// Check the original query before SQL rewriting can strip its leading marker.
-func isBRMetadataOnlyDDL(job *model.Job) bool {
+// For batched CREATE, use the original statements saved by the DDL handler.
+// SQL rewriting can strip markers and a batch may mix BR and user statements.
+func isBRMetadataOnlyDDL(job *model.Job, originalQueries []string) bool {
 	switch job.Type {
-	case model.ActionAddIndex, model.ActionDropIndex, model.ActionAddPrimaryKey, model.ActionDropPrimaryKey,
-		model.ActionAddForeignKey, model.ActionDropForeignKey:
+	case model.ActionAddIndex, filter.ActionAddFullTextIndex, model.ActionDropIndex, model.ActionAddPrimaryKey,
+		model.ActionDropPrimaryKey, model.ActionAddForeignKey, model.ActionDropForeignKey:
 		return strings.HasPrefix(strings.TrimSpace(job.Query), "/*br:repair-index*/")
 	case model.ActionCreateSchema, model.ActionCreateTable, model.ActionCreateTables:
 	default:
 		return false
 	}
-	query := strings.ToLower(strings.TrimSpace(job.Query))
-	const marker = "/*from(br)*/"
-	if !strings.HasPrefix(query, marker) || job.BinlogInfo == nil {
+	marked := func(query string) bool {
+		const marker = "/*from(br)*/"
+		query = strings.TrimSpace(query)
+		return len(query) >= len(marker) && strings.EqualFold(query[:len(marker)], marker)
+	}
+	info := job.BinlogInfo
+	if !marked(job.Query) || info == nil {
 		return false
 	}
-	schema := job.SchemaName
-	if schema == "" && job.BinlogInfo.DBInfo != nil {
-		schema = job.BinlogInfo.DBInfo.Name.O
-	}
-	var tables []string
-	if job.Type == model.ActionCreateTables {
-		for _, info := range job.BinlogInfo.MultipleTableInfos {
-			tables = append(tables, info.Name.O)
-		}
-	} else if job.Type == model.ActionCreateTable && job.BinlogInfo.TableInfo != nil {
-		tables = append(tables, job.BinlogInfo.TableInfo.Name.O)
-	}
-	if schema == "" || (job.Type != model.ActionCreateSchema && len(tables) == 0) {
+	if job.SchemaName == "" && (info.DBInfo == nil || info.DBInfo.Name.O == "") {
 		return false
 	}
+	if job.Type == model.ActionCreateTable {
+		return info.TableInfo != nil
+	}
 	if job.Type == model.ActionCreateTables {
-		statements, err := parseCreateTableQueries(job)
-		if err != nil || len(statements) != len(tables) {
+		if len(originalQueries) == 0 || len(originalQueries) != len(info.MultipleTableInfos) {
 			return false
 		}
-		for _, statement := range statements {
-			if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(statement.Text())), marker) {
+		for _, query := range originalQueries {
+			if !marked(query) {
 				return false
 			}
 		}
