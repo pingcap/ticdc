@@ -2134,6 +2134,47 @@ func TestBarrierEventWithDispatcherScheduling(t *testing.T) {
 	require.True(t, event.selected.Load())
 }
 
+// A source-first BR refresh can detach and later admit the same physical
+// ID. The admission may arrive before the removal's DONE status.
+func TestPitrReadmissionWaitsForRemoval(t *testing.T) {
+	b, _, cf, trigger, old, blocked := newBarrierRoutePrecheckTestFixture(t, nil)
+	c := b.spanController
+	report := func(id common.DispatcherID, state *heartbeatpb.State) bool {
+		_, _, _, ack := b.handleOneStatus(cf.ToPB(), &heartbeatpb.TableSpanBlockStatus{ID: id.ToPB(), State: state})
+		return ack
+	}
+	drop := &heartbeatpb.State{
+		IsBlocked: true, BlockTs: 100, Stage: heartbeatpb.BlockStage_WAITING, BlockTables: blocked,
+		NeedDroppedTables: &heartbeatpb.InfluencedTables{InfluenceType: heartbeatpb.InfluenceType_Normal, TableIDs: []int64{1}},
+	}
+	report(trigger, drop)
+	// No removal until the old dispatcher has flushed its earlier DML.
+	require.Zero(t, b.pendingEvents.Len())
+	require.NotNil(t, c.GetTaskByID(old))
+	report(old, drop)
+	require.Equal(t, 1, b.pendingEvents.Len())
+	add := &heartbeatpb.State{
+		BlockTs: 120, NeedAddedTables: []*heartbeatpb.Table{{SchemaID: 2, TableID: 1, Restored: true}},
+	}
+	require.False(t, report(trigger, add))
+	require.NotNil(t, c.GetTaskByID(old))
+	report(trigger, &heartbeatpb.State{IsBlocked: true, Stage: heartbeatpb.BlockStage_DONE, BlockTs: 100})
+	require.Empty(t, c.GetTasksByTableID(1))
+	c.AdvanceMaintainerCommittedCheckpointTs(119)
+	require.True(t, report(trigger, add))
+	spans := c.GetTasksByTableID(1)
+	require.Len(t, spans, 1)
+	require.NotEqual(t, old, spans[0].ID)
+	require.Equal(t, int64(2), spans[0].GetSchemaID())
+	require.Equal(t, uint64(120), spans[0].GetStatus().CheckpointTs)
+	require.Equal(t, uint64(120), c.GetMinCheckpointTsForNonReplicatingSpans(200))
+
+	// Repeated ACK requests cannot replace the new span or move its start.
+	require.True(t, report(trigger, add))
+	require.Len(t, c.GetTasksByTableID(1), 1)
+	require.Same(t, spans[0], c.GetTasksByTableID(1)[0])
+}
+
 func TestDeferAllDBBlockEventFromDDLDispatcherWhilePendingSchedule(t *testing.T) {
 	testutil.SetUpTestServices(t)
 	nm := appcontext.GetService[*watcher.NodeManager](watcher.NodeManagerName)

@@ -41,10 +41,26 @@ type catalogRefresh struct {
 	fingerprints map[int64][32]byte
 }
 
+// TiDB publishes the final TableInfo when BR unlocks each table. A late
+// reader of the earlier refresh may have seen incomplete metadata during
+// checkpoint retry. IMPORT INTO also switches to Normal on an existing table.
+func (p *persistentStorage) isRestoreUnlock(job *model.Job) bool {
+	if job.Type != model.ActionAlterTableMode || job.TableID <= 0 || job.SchemaID <= 0 ||
+		job.BinlogInfo == nil || job.BinlogInfo.TableInfo == nil || job.BinlogInfo.TableInfo.Mode != model.TableModeNormal ||
+		filter.IsSysSchema(job.SchemaName) {
+		return false
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	old := p.tableMap[job.TableID]
+	return old == nil || old.Restoring
+}
+
 // Reuse a persisted refresh on retry so the original before/after transition
 // is preserved. On first delivery, read the TiKV snapshot at the diff commit.
 // Both global and scoped BR markers use this path.
-func (p *persistentStorage) prepareCatalog(ctx context.Context, ts uint64, version, schemaID, tableID int64) (*catalogRefresh, error) {
+func (p *persistentStorage) prepareCatalog(ctx context.Context, ts uint64, job *model.Job) (*catalogRefresh, error) {
+	schemaID, tableID := job.SchemaID, job.TableID
 	snap := p.db.NewSnapshot()
 	persisted, err := lookupPersistedDDLEvent(snap, ts, p.encryptionManager, p.keyspaceID)
 	_ = snap.Close()
@@ -59,16 +75,27 @@ func (p *persistentStorage) prepareCatalog(ctx context.Context, ts uint64, versi
 		}
 		return &catalogRefresh{event: persisted, persisted: true}, nil
 	}
-	failpoint.Inject("failCatalogSnapshotRead", func() {
-		failpoint.Return(nil, errors.ErrMetaOpFailed.GenWithStack("injected catalog snapshot read failure"))
-	})
-	reader := getSnapshotMeta(p.kvStorage, ts)
-	catalogs, err := readCatalogScope(ctx, reader, schemaID, tableID)
-	if err != nil {
-		return nil, err
+	var catalogs []SchemaCatalog
+	if job.Type == model.ActionAlterTableMode {
+		// The job stores a lower-case database name. Preserve the original case.
+		name := job.SchemaName
+		p.mu.RLock()
+		if db := p.databaseMap[schemaID]; db != nil {
+			name = db.Name
+		}
+		p.mu.RUnlock()
+		catalogs = []SchemaCatalog{{SchemaID: schemaID, SchemaName: name, Tables: []*model.TableInfo{job.BinlogInfo.TableInfo}}}
+	} else {
+		failpoint.Inject("failCatalogSnapshotRead", func() {
+			failpoint.Return(nil, errors.ErrMetaOpFailed.GenWithStack("injected catalog snapshot read failure"))
+		})
+		catalogs, err = readCatalogScope(ctx, getSnapshotMeta(p.kvStorage, ts), schemaID, tableID)
+		if err != nil {
+			return nil, err
+		}
 	}
 	raw := &PersistedDDLEvent{
-		Type: byte(model.ActionRefreshMeta), FinishedTs: ts, StartTs: ts, SchemaVersion: version,
+		Type: byte(model.ActionRefreshMeta), FinishedTs: ts, StartTs: ts, SchemaVersion: job.BinlogInfo.SchemaVersion,
 		Catalog: catalogs,
 	}
 	fingerprints := make(map[int64][32]byte)
@@ -97,7 +124,7 @@ func (p *persistentStorage) prepareCatalog(ctx context.Context, ts uint64, versi
 			return nil, nil
 		}
 	}
-	if err := p.captureCatalogBefore(ctx, reader, raw, schemaID, tableID); err != nil {
+	if err := p.captureCatalogBefore(raw, schemaID, tableID); err != nil {
 		return nil, err
 	}
 	return &catalogRefresh{event: raw, fingerprints: fingerprints}, nil
@@ -132,21 +159,18 @@ func (p *persistentStorage) applyCatalog(refresh *catalogRefresh) error {
 		ddlEvent:         raw,
 		tablesDDLHistory: p.tablesDDLHistory, tableTriggerDDLHistory: p.tableTriggerDDLHistory,
 	})
-	// Narrow each version-store update once, rather than scanning the catalog
-	// again for every registered physical table while holding p.mu.
 	index := newCatalogIndex(raw)
 	p.catalogIndexes.Store(ts, index)
-	for id, entry := range index.before {
+	event := index.indexedEvent()
+	for id := range index.before {
 		if _, kept := index.after[id]; !kept {
 			if store := p.tableInfoStoreMap[id]; store != nil {
-				event := index.single(entry, true)
 				store.applyDDL(&event)
 			}
 		}
 	}
-	for id, entry := range index.after {
+	for id := range index.after {
 		if store := p.tableInfoStoreMap[id]; store != nil {
-			event := index.single(entry, false)
 			store.applyDDL(&event)
 		}
 	}
@@ -262,7 +286,9 @@ func updateSchemaMetadataForCatalog(args updateSchemaMetadataFuncArgs) {
 				continue
 			}
 			args.databaseMap[db.SchemaID].Tables[info.ID] = true
-			args.tableMap[info.ID] = &BasicTableInfo{SchemaID: db.SchemaID, Name: info.Name.O}
+			args.tableMap[info.ID] = &BasicTableInfo{
+				SchemaID: db.SchemaID, Name: info.Name.O, Restoring: info.Mode == model.TableModeRestore,
+			}
 			delete(args.partitionMap, info.ID)
 			if isPartitionTable(info) {
 				partitions := make(BasicPartitionInfo)
@@ -278,9 +304,6 @@ func iterateEventTablesForCatalog(args iterateEventTablesFuncArgs) {
 	for _, catalogs := range [][]SchemaCatalog{args.event.CatalogBefore, args.event.Catalog} {
 		for _, db := range catalogs {
 			for _, info := range db.Tables {
-				if info.IsView() {
-					continue
-				}
 				for _, id := range catalogPhysicalIDs(info) {
 					if !seen[id] {
 						seen[id] = true
@@ -292,29 +315,32 @@ func iterateEventTablesForCatalog(args iterateEventTablesFuncArgs) {
 	}
 }
 
-func extractTableInfoForCatalog(event *PersistedDDLEvent, id int64) (*common.TableInfo, bool) {
-	if idx := event.catalogIndex; idx != nil {
+func catalogLookup(raw *PersistedDDLEvent, id int64) (catalogEntry, bool) {
+	if idx := raw.catalogIndex; idx != nil {
 		if owner, ok := idx.after[id]; ok {
-			return common.WrapTableInfo(owner.db.SchemaName, owner.info), false
+			return owner, false
 		}
 		_, deleted := idx.before[id]
+		return catalogEntry{}, deleted
+	}
+	for i, catalog := range [][]SchemaCatalog{raw.Catalog, raw.CatalogBefore} {
+		for j := range catalog {
+			for _, info := range catalog[j].Tables {
+				if slices.Contains(catalogPhysicalIDs(info), id) {
+					return catalogEntry{&catalog[j], info}, i == 1
+				}
+			}
+		}
+	}
+	return catalogEntry{}, false
+}
+
+func extractTableInfoForCatalog(event *PersistedDDLEvent, id int64) (*common.TableInfo, bool) {
+	entry, deleted := catalogLookup(event, id)
+	if deleted || entry.info == nil {
 		return nil, deleted
 	}
-	for _, db := range event.Catalog {
-		for _, info := range db.Tables {
-			if slices.Contains(catalogPhysicalIDs(info), id) {
-				return common.WrapTableInfo(db.SchemaName, info), false
-			}
-		}
-	}
-	for _, db := range event.CatalogBefore {
-		for _, info := range db.Tables {
-			if slices.Contains(catalogPhysicalIDs(info), id) {
-				return nil, true
-			}
-		}
-	}
-	return nil, false
+	return common.WrapTableInfo(entry.db.SchemaName, entry.info), false
 }
 
 func buildDDLEventForCatalog(raw *PersistedDDLEvent, f filter.Filter, tableID int64) (commonEvent.DDLEvent, bool, error) {
@@ -335,17 +361,12 @@ func buildDDLEventForCatalog(raw *PersistedDDLEvent, f filter.Filter, tableID in
 		ddl.BlockedTables, ddl.NeedDroppedTables, ddl.NeedAddedTables = nil, nil, nil
 		ddl.UpdatedSchemas, ddl.TableNameChange = nil, nil
 	}
-	// New dispatchers scan (startTs, endTs] and skip their own refresh.
-	// A surviving physical ID needs its current owner even after an exchange.
-	for _, db := range raw.Catalog {
-		for _, info := range db.Tables {
-			if slices.Contains(catalogPhysicalIDs(info), tableID) {
-				ddl.SchemaID, ddl.SchemaName, ddl.TableName = db.SchemaID, db.SchemaName, info.Name.O
-				return ddl, true, nil
-			}
-		}
+	entry, deleted := catalogLookup(raw, tableID)
+	if deleted || entry.info == nil {
+		return commonEvent.DDLEvent{}, false, nil
 	}
-	return commonEvent.DDLEvent{}, false, nil
+	ddl.SchemaID, ddl.SchemaName, ddl.TableName = entry.db.SchemaID, entry.db.SchemaName, entry.info.Name.O
+	return ddl, true, nil
 }
 
 // isCatalogRefreshAt identifies the restored start boundary without adding a
@@ -428,21 +449,14 @@ func newCatalogIndex(raw *PersistedDDLEvent) *catalogIndex {
 	return idx
 }
 
-// forReplay reconstructs one physical table without building scheduling
-// barriers. A table present on both sides keeps its new schema after a move.
-func (idx *catalogIndex) forReplay(id int64) (PersistedDDLEvent, bool) {
-	if entry, ok := idx.after[id]; ok {
-		return idx.single(entry, false), true
-	}
-	if entry, ok := idx.before[id]; ok {
-		return idx.single(entry, true), true
-	}
-	return PersistedDDLEvent{}, false
+func (idx *catalogIndex) indexedEvent() PersistedDDLEvent {
+	raw := *idx.raw
+	raw.catalogIndex = idx
+	return raw
 }
 
 func (idx *catalogIndex) forTable(id int64, f filter.Filter) PersistedDDLEvent {
-	raw := *idx.raw
-	raw.catalogIndex = idx
+	raw := idx.indexedEvent()
 	after, ok := idx.after[id]
 	if !ok {
 		return raw

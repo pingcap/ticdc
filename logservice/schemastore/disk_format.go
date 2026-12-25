@@ -357,8 +357,9 @@ func loadTablesInKVSnapWithEncryptionAndCallback(
 		// TODO: add a unit test for this case
 		databaseInfo.Tables[tableInfo.ID] = true
 		tablesInKVSnap[tableInfo.ID] = &BasicTableInfo{
-			SchemaID: table_info_entry.SchemaID,
-			Name:     tableInfo.Name.O,
+			SchemaID:  table_info_entry.SchemaID,
+			Name:      tableInfo.Name.O,
+			Restoring: tableInfo.Mode == model.TableModeRestore,
 		}
 		if onTable != nil {
 			onTable(table_info_entry.SchemaName, &tableInfo)
@@ -919,8 +920,9 @@ func persistSchemaSnapshotWithEncryption(
 					}
 					if collectMetaInfo {
 						tableMap[tableID] = &BasicTableInfo{
-							SchemaID: dbInfo.ID,
-							Name:     tableName,
+							SchemaID:  dbInfo.ID,
+							Name:      tableName,
+							Restoring: tableInfo.Mode == model.TableModeRestore,
 						}
 						tablesInDB[tableID] = true
 						if len(partitionIDs) > 0 {
@@ -1076,10 +1078,7 @@ func loadPhysicalTableTraitsAtTs(
 	for _, version := range ddlHistory {
 		var ddlEvent PersistedDDLEvent
 		if idx := catalogs[version]; idx != nil {
-			var ok bool
-			if ddlEvent, ok = idx.forReplay(physicalTableID); !ok {
-				continue
-			}
+			ddlEvent = idx.indexedEvent()
 		} else {
 			ddlEvent = readPersistedDDLEventWithEncryption(storageSnap, version, encMgr, keyspaceID)
 		}

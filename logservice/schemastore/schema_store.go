@@ -240,10 +240,10 @@ func (s *keyspaceSchemaStore) tryUpdateResolvedTs() {
 			zap.Uint64("storeFinishedDDLTS", s.finishedDDLTs))
 
 		err := event.Err
-		if err == nil && event.Job.Type == model.ActionRefreshMeta {
+		refreshMeta := event.Job.Type == model.ActionRefreshMeta || (err == nil && s.dataStorage.isRestoreUnlock(event.Job))
+		if err == nil && refreshMeta {
 			var refresh *catalogRefresh
-			refresh, err = s.dataStorage.prepareCatalog(
-				s.ctx, event.CommitTs, event.Job.BinlogInfo.SchemaVersion, event.Job.SchemaID, event.Job.TableID)
+			refresh, err = s.dataStorage.prepareCatalog(s.ctx, event.CommitTs, event.Job)
 			if err == nil && refresh != nil {
 				// A scoped refresh may discover other owners during reconciliation.
 				// Check both sides before publishing any part of the exchange.
@@ -262,7 +262,7 @@ func (s *keyspaceSchemaStore) tryUpdateResolvedTs() {
 				// Only a scoped refresh can be isolated before any mutation.
 				// Publish the fence before advancing the shared watermark.
 				var schemaID int64
-				if event.Job.Type == model.ActionRefreshMeta && event.Job.SchemaID > 0 {
+				if refreshMeta && event.Job.SchemaID > 0 {
 					// A restore can rename the table. Its old name cannot rule
 					// out a filter that selects the restored name.
 					schemaID = event.Job.SchemaID

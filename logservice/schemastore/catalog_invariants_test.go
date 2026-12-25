@@ -23,6 +23,7 @@ import (
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/config"
 	"github.com/pingcap/ticdc/pkg/filter"
+	"github.com/pingcap/ticdc/pkg/pdutil"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
@@ -98,33 +99,48 @@ func TestPitrPhysicalOwnership(t *testing.T) {
 			require.NoError(t, err)
 		}
 		end := start + uint64(2*len(order))
-		check := func(f filter.Filter, want map[int64]string, drops, adds []int64) {
+		// Replay the actual schedule, allowing gaps only inside the protected
+		// interval. Both sides of every removal must first drain the old span.
+		check := func(f filter.Filter, want map[int64]string) {
+			active := map[int64]int64{21: a.ID, 22: a.ID, 30: b.ID, 40: a.ID, 41: a.ID}
+			if f == nil {
+				active[32] = c.ID
+			}
+			for id := range active {
+				_, err := p.getTableInfoAtTs(id, start-1)
+				require.NoError(t, err, "unflushed pre-restore write on %d", id)
+			}
 			triggers, err := p.fetchTableTriggerDDLEvents(f, nil, start-1, end, 100)
 			require.NoError(t, err)
-			var removed, added, blocked []int64
-			var moved []int64
 			admitted := make(map[int64]uint64)
 			for _, e := range triggers {
+				var blocked []int64
 				if e.NeedDroppedTables != nil {
-					removed = append(removed, e.NeedDroppedTables.TableIDs...)
-				}
-				for _, a := range e.NeedAddedTables {
-					added = append(added, a.TableID)
-					require.Less(t, e.FinishedTs, start+uint64(len(order)))
-					admitted[a.TableID] = e.FinishedTs
+					for _, id := range e.NeedDroppedTables.TableIDs {
+						require.Contains(t, active, id)
+						delete(active, id)
+						blocked = append(blocked, id)
+					}
 				}
 				for _, change := range e.UpdatedSchemas {
-					moved = append(moved, change.TableID)
+					require.Equal(t, active[change.TableID], change.OldSchemaID)
+					active[change.TableID] = change.NewSchemaID
+					blocked = append(blocked, change.TableID)
 				}
-				if e.BlockedTables == nil {
+				for _, add := range e.NeedAddedTables {
+					require.NotContains(t, active, add.TableID)
+					require.True(t, add.Restored)
+					require.Less(t, e.FinishedTs, start+uint64(len(order)), "retry moved the admission")
+					active[add.TableID] = add.SchemaID
+					admitted[add.TableID] = e.FinishedTs
+				}
+				if len(blocked) == 0 {
+					require.Nil(t, e.BlockedTables)
 					continue
 				}
-				require.Contains(t, e.BlockedTables.TableIDs, common.DDLSpanTableID)
-				for _, id := range e.BlockedTables.TableIDs {
-					if id == common.DDLSpanTableID {
-						continue
-					}
-					blocked = append(blocked, id)
+				require.NotNil(t, e.BlockedTables)
+				require.ElementsMatch(t, append(blocked, common.DDLSpanTableID), e.BlockedTables.TableIDs)
+				for _, id := range blocked {
 					events, err := p.fetchTableDDLEvents(common.NewDispatcherID(), id, f, nil, e.FinishedTs-1, e.FinishedTs)
 					require.NoError(t, err)
 					require.Len(t, events, 1)
@@ -134,35 +150,30 @@ func TestPitrPhysicalOwnership(t *testing.T) {
 					require.Equal(t, e.UpdatedSchemas, events[0].UpdatedSchemas)
 				}
 			}
-			require.ElementsMatch(t, drops, removed)
-			require.ElementsMatch(t, adds, added)
-			// Every surviving move crosses a schema boundary. Only the
-			// old owners in this feed can participate in the barrier.
-			wantMoves := []int64{30, 40}
-			if f == nil {
-				wantMoves = append(wantMoves, 22, 32)
-			}
-			require.ElementsMatch(t, wantMoves, moved)
-			require.ElementsMatch(t, slices.Concat(wantMoves, drops), blocked)
-			tables, err := p.getAllPhysicalTables(end, f, nil)
-			require.NoError(t, err)
-			got := map[int64]string{}
-			for _, table := range tables {
-				require.Equal(t, admitted[table.TableID], table.RestoreTs)
-				got[table.TableID] = table.SchemaName + "." + table.TableName
-				info, err := p.getTableInfoAtTs(table.TableID, end)
+			// Check the first unlock, then the same metadata replayed at new TSs.
+			for _, ts := range []uint64{start + uint64(len(order)) - 1, end} {
+				tables, err := p.getAllPhysicalTables(ts, f, nil)
 				require.NoError(t, err)
-				require.Equal(t, got[table.TableID], info.GetSchemaName()+"."+info.GetTableName())
+				got := map[int64]string{}
+				for _, table := range tables {
+					require.Equal(t, active[table.TableID], table.SchemaID)
+					require.Equal(t, admitted[table.TableID], table.RestoreTs)
+					got[table.TableID] = table.SchemaName + "." + table.TableName
+					info, err := p.getTableInfoAtTs(table.TableID, ts)
+					require.NoError(t, err)
+					require.Equal(t, got[table.TableID], info.GetSchemaName()+"."+info.GetTableName())
+				}
+				require.Len(t, active, len(want))
+				require.Len(t, tables, len(want))
+				require.Equal(t, want, got)
 			}
-			require.Len(t, tables, len(want))
-			require.Equal(t, want, got)
 		}
-		check(nil, map[int64]string{21: "a.p", 30: "a.p", 22: "c.other", 32: "b.renamed", 40: "b.moved", 42: "a.old"}, []int64{41}, []int64{42})
+		check(nil, map[int64]string{21: "a.p", 30: "a.p", 22: "c.other", 32: "b.renamed", 40: "b.moved", 42: "a.old"})
 		cfg := config.NewDefaultFilterConfig()
 		cfg.Rules = []string{"a.*", "b.*"}
 		f, err := filter.NewFilter(cfg, "", false, false)
 		require.NoError(t, err)
-		check(f, map[int64]string{21: "a.p", 30: "a.p", 32: "b.renamed", 40: "b.moved", 42: "a.old"}, []int64{22, 41}, []int64{32, 42})
+		check(f, map[int64]string{21: "a.p", 30: "a.p", 32: "b.renamed", 40: "b.moved", 42: "a.old"})
 	}
 
 	// Exercise every order of the database markers with each possible
@@ -190,7 +201,7 @@ func TestPitrPhysicalOwnership(t *testing.T) {
 // Start with an empty GC snapshot, admit a table, then move its physical
 // ID across schemas in the next restore. Rebuild through the production
 // initialization path from the same pre-restore snapshot at every cut.
-func TestPitrColdRestartKeepsAdmission(t *testing.T) {
+func TestPitrColdRestartAcrossReadmission(t *testing.T) {
 	ctx := t.Context()
 	kvs, err := mockstore.NewMockStore()
 	require.NoError(t, err)
@@ -238,14 +249,15 @@ func TestPitrColdRestartKeepsAdmission(t *testing.T) {
 				require.NoError(t, err)
 				tables, err := p.getAllPhysicalTables(mark.ts, nil, nil)
 				require.NoError(t, err)
-				require.Len(t, tables, 1)
-				require.Equal(t, first, tables[0].RestoreTs)
-				info, err := p.getTableInfoAtTs(20, mark.ts)
-				require.NoError(t, err)
-				if i == 0 {
-					require.Equal(t, "old", info.GetTableName())
-				} else {
-					require.Equal(t, "new", info.GetTableName())
+				switch i {
+				case 0:
+					require.Len(t, tables, 1)
+					require.Equal(t, first, tables[0].RestoreTs)
+				case 1, 2:
+					require.Empty(t, tables)
+				default:
+					require.Len(t, tables, 1)
+					require.Equal(t, markers[3].ts, tables[0].RestoreTs)
 				}
 			}
 			for i := range markers {
@@ -260,14 +272,79 @@ func TestPitrColdRestartKeepsAdmission(t *testing.T) {
 			}
 			events, err := p.fetchTableTriggerDDLEvents(nil, nil, gcTs, markers[len(markers)-1].ts, 20)
 			require.NoError(t, err)
-			var moves, adds int
-			for _, e := range events {
-				moves += len(e.UpdatedSchemas)
-				adds += len(e.NeedAddedTables)
-				require.Nil(t, e.NeedDroppedTables)
+			require.Len(t, events, 4)
+			require.Equal(t, int64(20), events[0].NeedAddedTables[0].TableID)
+			require.Equal(t, []int64{20}, events[1].NeedDroppedTables.TableIDs)
+			require.Equal(t, int64(20), events[3].NeedAddedTables[0].TableID)
+			// Old writes may still be queued when the last marker is read.
+			require.NoError(t, p.registerTable(20, first))
+			before, err := p.getTableInfo(20, moved-1)
+			require.NoError(t, err)
+			require.Equal(t, "old", before.GetTableName())
+			_, err = p.getTableInfo(20, moved)
+			require.ErrorAs(t, err, new(*TableDeletedError))
+			after, err := p.getTableInfo(20, markers[4].ts)
+			require.NoError(t, err)
+			require.Equal(t, "new", after.GetTableName())
+		})
+	}
+}
+
+// A retry after the first unlock can overwrite the earlier raw metadata
+// while a lagging reader is still processing the first attempt. The unlock
+// job contains the published schema even if the old refresh missed the table.
+func TestPitrFirstWriteAfterPartialUnlock(t *testing.T) {
+	for _, stage := range []string{"absent", "intermediate", "import"} {
+		t.Run(stage, func(t *testing.T) {
+			path := t.TempDir()
+			db := &model.DBInfo{ID: 10, Name: ast.NewCIStr("shop")}
+			p := newPersistentStorageForTest(path, []mockDBInfo{{dbInfo: db}})
+			defer func() { require.NoError(t, p.close()) }()
+			if stage != "absent" {
+				info := newEligibleTableInfoForTest(20, "intermediate")
+				info.Mode = model.TableModeImport
+				if stage == "intermediate" {
+					info.Mode = model.TableModeRestore
+				}
+				require.NoError(t, p.applyCatalog(&catalogRefresh{event: &PersistedDDLEvent{
+					Type: byte(model.ActionRefreshMeta), FinishedTs: 100, StartTs: 100,
+					Catalog: []SchemaCatalog{{SchemaID: db.ID, SchemaName: db.Name.O, Tables: []*model.TableInfo{info}}},
+				}}))
 			}
-			require.Equal(t, 1, moves)
-			require.Equal(t, 1, adds)
+			require.NoError(t, p.close())
+			p = loadPersistentStorageFromPathForTest(path, 100)
+			local := &keyspaceSchemaStore{ctx: t.Context(), pdClock: pdutil.NewClock4Test(), dataStorage: p, unsortedCache: newDDLCache()}
+			unlock := &model.Job{
+				Type: model.ActionAlterTableMode, SchemaID: db.ID, SchemaName: db.Name.O, TableID: 20,
+				BinlogInfo: &model.HistoryInfo{FinishedTS: 110, SchemaVersion: 2, TableInfo: newEligibleTableInfoForTest(20, "final")},
+			}
+			local.unsortedCache.addDDLEvent(DDLJobWithCommitTs{Job: unlock, CommitTs: 110})
+			local.pendingResolvedTs.Store(111)
+			local.tryUpdateResolvedTs()
+			require.Equal(t, uint64(111), local.resolvedTs.Load())
+			if stage == "import" {
+				require.Equal(t, []uint64{100}, p.tableTriggerDDLHistory)
+				return
+			}
+			// The first write at 111 must use the final schema even if the
+			// next restore attempt has not emitted a single marker yet.
+			for attempt := range 2 {
+				if attempt == 1 {
+					require.NoError(t, p.close())
+					p = loadPersistentStorageFromPathForTest(path, 111)
+				}
+				info, err := p.getTableInfoAtTs(20, 110)
+				require.NoError(t, err)
+				require.Equal(t, "final", info.GetTableName())
+				tables, err := p.getAllPhysicalTables(111, nil, nil)
+				require.NoError(t, err)
+				require.Len(t, tables, 1)
+				if stage == "absent" {
+					require.Equal(t, uint64(110), tables[0].RestoreTs)
+				} else {
+					require.Equal(t, uint64(100), tables[0].RestoreTs)
+				}
+			}
 		})
 	}
 }
@@ -317,7 +394,7 @@ func TestPitrAmbiguousOwnerRetry(t *testing.T) {
 	p.kvStorage = source
 	// Use a current read here to model a replay rewriting an older MVCC key.
 	const ts = uint64(1 << 62)
-	_, err = p.reloadCatalog(ctx, ts, 1, a.ID, 20)
+	_, err = p.reloadCatalog(ctx, ts, 1, 0, 0)
 	require.ErrorContains(t, err, "ambiguous catalog owner")
 	require.False(t, isPermanentSchemaError(err))
 	require.Empty(t, p.tableTriggerDDLHistory)
@@ -326,7 +403,7 @@ func TestPitrAmbiguousOwnerRetry(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, meta.NewMutator(txn).DropTableOrView(c.ID, 20))
 	require.NoError(t, txn.Commit(ctx))
-	raw, err := p.reloadCatalog(ctx, ts, 1, a.ID, 20)
+	raw, err := p.reloadCatalog(ctx, ts, 1, 0, 0)
 	require.NoError(t, err)
 	ddl, ok, err := buildDDLEventForCatalog(raw, nil, common.DDLSpanTableID)
 	require.NoError(t, err)

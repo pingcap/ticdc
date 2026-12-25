@@ -34,7 +34,10 @@ import (
 )
 
 func (p *persistentStorage) reloadCatalog(ctx context.Context, ts uint64, version, schemaID, tableID int64) (*PersistedDDLEvent, error) {
-	refresh, err := p.prepareCatalog(ctx, ts, version, schemaID, tableID)
+	refresh, err := p.prepareCatalog(ctx, ts, &model.Job{
+		Type: model.ActionRefreshMeta, SchemaID: schemaID, TableID: tableID,
+		BinlogInfo: &model.HistoryInfo{SchemaVersion: version, FinishedTS: ts},
+	})
 	if err != nil || refresh == nil {
 		return nil, err
 	}

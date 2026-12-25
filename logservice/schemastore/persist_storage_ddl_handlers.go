@@ -1718,8 +1718,9 @@ func updateSchemaMetadataForNewTableDDL(args updateSchemaMetadataFuncArgs) {
 	schemaID := args.event.SchemaID
 	args.addTableToDB(tableID, schemaID)
 	args.tableMap[tableID] = &BasicTableInfo{
-		SchemaID: schemaID,
-		Name:     args.event.TableInfo.Name.O,
+		SchemaID:  schemaID,
+		Name:      args.event.TableInfo.Name.O,
+		Restoring: args.event.TableInfo.Mode == model.TableModeRestore,
 	}
 	if isPartitionTable(args.event.TableInfo) {
 		partitionInfo := make(BasicPartitionInfo)
@@ -1873,8 +1874,9 @@ func updateSchemaMetadataForCreateTables(args updateSchemaMetadataFuncArgs) {
 	for _, info := range args.event.MultipleTableInfos {
 		args.addTableToDB(info.ID, args.event.SchemaID)
 		args.tableMap[info.ID] = &BasicTableInfo{
-			SchemaID: args.event.SchemaID,
-			Name:     info.Name.O,
+			SchemaID:  args.event.SchemaID,
+			Name:      info.Name.O,
+			Restoring: info.Mode == model.TableModeRestore,
 		}
 		if isPartitionTable(info) {
 			partitionInfo := make(BasicPartitionInfo)

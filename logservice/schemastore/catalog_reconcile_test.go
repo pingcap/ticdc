@@ -343,56 +343,31 @@ func TestPitrScopedExchangePartition(t *testing.T) {
 		{dbInfo: a, tables: []*model.TableInfo{parts(22)}},
 		{dbInfo: b, tables: []*model.TableInfo{newEligibleTableInfoForTest(30, "t"), newEligibleTableInfoForTest(31, "unrelated")}},
 	}
-	type marker struct{ db, table int64 }
-	for name, markers := range map[string][]marker{
-		"a":              {{a.ID, 0}, {b.ID, 0}},
-		"b":              {{b.ID, 0}, {a.ID, 0}},
-		"deletion first": {{b.ID, 30}, {b.ID, 0}, {a.ID, 0}},
-	} {
-		t.Run(name, func(t *testing.T) {
-			p := newPersistentStorageForTest(t.TempDir(), initial)
-			defer p.close()
-			p.kvStorage = source
-			for i, marker := range markers {
-				raw, err := p.reloadCatalog(ctx, v.Ver+uint64(i), int64(i+1), marker.db, marker.table)
-				require.NoError(t, err)
-				trigger, ok, err := buildDDLEventForCatalog(raw, nil, common.DDLSpanTableID)
-				require.NoError(t, err)
-				require.True(t, ok)
-				require.Empty(t, trigger.NeedAddedTables)
-				require.Nil(t, trigger.NeedDroppedTables)
-				if i == 0 {
-					if marker.db != b.ID || marker.table != 0 {
-						require.Empty(t, p.tablesDDLHistory[31], "unrelated tables must wait for their own database refresh")
-					}
-					require.ElementsMatch(t, []commonEvent.SchemaIDChange{
-						{TableID: 22, OldSchemaID: a.ID, NewSchemaID: b.ID},
-						{TableID: 30, OldSchemaID: b.ID, NewSchemaID: a.ID},
-					}, trigger.UpdatedSchemas)
-					require.NotNil(t, trigger.BlockedTables)
-					require.ElementsMatch(t, []int64{common.DDLSpanTableID, 22, 30}, trigger.BlockedTables.TableIDs)
-				} else {
-					require.Nil(t, trigger.BlockedTables)
-				}
-			}
-			end := v.Ver + uint64(len(markers))
-			duplicate, err := p.reloadCatalog(ctx, end, int64(len(markers)+1), b.ID, 22)
+	// A table refresh cannot pull an unrelated table from another schema.
+	// BR publishes the partition owner separately before enabling writes.
+	t.Run("deletion then exchange", func(t *testing.T) {
+		p := newPersistentStorageForTest(t.TempDir(), initial)
+		defer p.close()
+		p.kvStorage = source
+		for i, mark := range [][2]int64{{b.ID, 30}, {b.ID, 22}, {a.ID, 20}} {
+			raw, err := p.reloadCatalog(ctx, v.Ver+uint64(i), int64(i+1), mark[0], mark[1])
 			require.NoError(t, err)
-			require.Nil(t, duplicate)
-			require.Contains(t, p.partitionMap[20], int64(21))
-			require.Contains(t, p.partitionMap[20], int64(30))
-			require.NotContains(t, p.partitionMap[20], int64(22))
-			require.Equal(t, b.ID, p.tableMap[22].SchemaID)
-			tables, err := p.getAllPhysicalTables(end, nil, nil)
-			require.NoError(t, err)
-			owners := map[int64]string{}
-			for _, table := range tables {
-				require.Zero(t, table.RestoreTs)
-				owners[table.TableID] = table.TableName
-			}
-			require.Equal(t, map[int64]string{21: "p", 22: "t", 30: "p", 31: "unrelated"}, owners)
-		})
-	}
+			require.Len(t, raw.Catalog, 1)
+			require.Equal(t, mark[0], raw.Catalog[0].SchemaID)
+			require.Empty(t, p.tablesDDLHistory[31])
+		}
+		require.Contains(t, p.partitionMap[20], int64(21))
+		require.Contains(t, p.partitionMap[20], int64(30))
+		require.NotContains(t, p.partitionMap[20], int64(22))
+		require.Equal(t, b.ID, p.tableMap[22].SchemaID)
+		tables, err := p.getAllPhysicalTables(v.Ver+2, nil, nil)
+		require.NoError(t, err)
+		owners := map[int64]string{}
+		for _, table := range tables {
+			owners[table.TableID] = table.TableName
+		}
+		require.Equal(t, map[int64]string{21: "p", 22: "t", 30: "p", 31: "unrelated"}, owners)
+	})
 
 	t.Run("failed exchange peer", func(t *testing.T) {
 		p := newPersistentStorageForTest(t.TempDir(), initial)
@@ -418,52 +393,4 @@ func TestPitrScopedExchangePartition(t *testing.T) {
 		require.NoError(t, err)
 		require.Nil(t, raw)
 	})
-
-	// Exchange the same partition first with C.u, then B.t. All three
-	// owners must change at the first marker, regardless of its scope.
-	c := &model.DBInfo{ID: 12, Name: ast.NewCIStr("c")}
-	initial = append(initial, mockDBInfo{dbInfo: c, tables: []*model.TableInfo{newEligibleTableInfoForTest(32, "u")}})
-	txn, err = source.Begin()
-	require.NoError(t, err)
-	m = meta.NewMutator(txn)
-	require.NoError(t, m.CreateDatabase(c))
-	require.NoError(t, m.DropTableOrView(b.ID, 22))
-	require.NoError(t, m.CreateTableOrView(b.ID, newEligibleTableInfoForTest(32, "t")))
-	require.NoError(t, m.CreateTableOrView(c.ID, newEligibleTableInfoForTest(22, "u")))
-	require.NoError(t, txn.Commit(ctx))
-	v, err = source.CurrentVersion(kv.GlobalTxnScope)
-	require.NoError(t, err)
-	for name, markers := range map[string][]marker{
-		"abc":             {{a.ID, 0}, {b.ID, 0}, {c.ID, 0}},
-		"acb":             {{a.ID, 0}, {c.ID, 0}, {b.ID, 0}},
-		"bac":             {{b.ID, 0}, {a.ID, 0}, {c.ID, 0}},
-		"bca":             {{b.ID, 0}, {c.ID, 0}, {a.ID, 0}},
-		"cab":             {{c.ID, 0}, {a.ID, 0}, {b.ID, 0}},
-		"cba":             {{c.ID, 0}, {b.ID, 0}, {a.ID, 0}},
-		"delete b then c": {{b.ID, 30}, {c.ID, 32}, {b.ID, 0}, {c.ID, 0}, {a.ID, 0}},
-		"delete c then b": {{c.ID, 32}, {b.ID, 30}, {c.ID, 0}, {b.ID, 0}, {a.ID, 0}},
-	} {
-		t.Run(name, func(t *testing.T) {
-			p := newPersistentStorageForTest(t.TempDir(), initial)
-			defer p.close()
-			p.kvStorage = source
-			for i, marker := range markers {
-				raw, err := p.reloadCatalog(ctx, v.Ver+uint64(i), int64(i+1), marker.db, marker.table)
-				require.NoError(t, err)
-				ddl, _, err := buildDDLEventForCatalog(raw, nil, common.DDLSpanTableID)
-				require.NoError(t, err)
-				require.Empty(t, ddl.NeedAddedTables)
-				require.Nil(t, ddl.NeedDroppedTables)
-				if i == 0 {
-					require.ElementsMatch(t, []commonEvent.SchemaIDChange{
-						{TableID: 22, OldSchemaID: a.ID, NewSchemaID: c.ID},
-						{TableID: 30, OldSchemaID: b.ID, NewSchemaID: a.ID},
-						{TableID: 32, OldSchemaID: c.ID, NewSchemaID: b.ID},
-					}, ddl.UpdatedSchemas)
-				} else {
-					require.Nil(t, ddl.BlockedTables)
-				}
-			}
-		})
-	}
 }

@@ -93,16 +93,26 @@ SchemaStore recognizes the duplicate using the database ID, database name,
 and a fingerprint of the table definition. It keeps the original start
 timestamp. Regular DDL invalidates these fingerprints.
 
-SchemaStore reads the previous schema at R − 1 from local version history.
-A name reused by a new ID brings the previous binding into the comparison.
-The name alone cannot locate a moved table. When an old physical ID is
-missing from a scoped result, SchemaStore uses TiDB's InfoSchema loader
-to index logical table IDs and partition IDs across user databases at R.
-It follows displaced IDs in both directions and includes only the linked
-owners in the refresh. For example, a table that moved to another database
-and became a partition keeps its progress even if its old location is
-refreshed first. A genuine deletion can require a scan of all databases.
-The reverse index lasts for one refresh and never crosses timestamps.
+SchemaStore compares the reported scope with its local history at R − 1.
+If the destination appears first, the comparison includes local owners
+displaced by the incoming physical IDs or reused name. A missing ID in a
+source refresh can retire its dispatcher without searching other databases
+in TiKV. A destination refresh can later admit that ID again.
+
+This is safe only while the table cannot receive business writes. The old
+dispatcher must flush earlier writes at the removal barrier. The replacement
+must start no later than the first point at which the table can accept
+writes. A partial restore uses TiDB's Restore mode to enforce this condition.
+Full restores require write isolation from the operator.
+
+BR unlocks tables individually. The commit U of a successful transition
+to Normal contains the final table definition in the Done job. A checkpoint
+retry can overwrite earlier raw metadata while TiCDC is catching up. If the
+table was missing or still in Restore mode, SchemaStore uses that definition
+to refresh it at U without waiting for another BR attempt. This also covers
+a crash after one table was unlocked while the others were still protected.
+An existing table returning from Import mode is left alone. Tables that stay
+in Normal mode during log-only replay use the refresh at R.
 
 A single Pebble record stores the previous catalog (`CatalogBefore`) and the
 new catalog (`Catalog`) for all databases in the refresh scope.
@@ -280,12 +290,12 @@ the GC safepoint and replays later events in commit order.
 If the process exits after flushing a refresh record but before updating
 in-memory state, the rebuild determines which tables to schedule again.
 
-A consistent snapshot at R is a prerequisite. Keep the bootstrap GC snapshot
-outside the interval from BR’s first metadata write W through the instant
-before publication R. BR retries that write an intermediate schema back at W
-while a reader is loading R can change what that reader sees. Replaying
-completed markers is safe when they describe the same stable state. A marker
-alone cannot prevent a concurrent rewrite at an earlier timestamp.
+Keep the bootstrap GC snapshot outside the interval from BR’s first
+metadata write W through the instant before publication R. The unlock job
+can repair an incomplete refresh only for the table it releases. A path
+without a per-table unlock still needs complete refresh coverage and a
+stable final snapshot before writes resume. Replaying an unchanged refresh
+must preserve the last admission after the final removal.
 
 ## Compatibility
 
@@ -304,8 +314,11 @@ Use a marker-aware BR and TiCDC together for this workflow.
 ## Test Coverage
 
 - [Ownership invariants](../../logservice/schemastore/catalog_invariants_test.go)
-  check marker permutations, duplicate deliveries, filter-specific barriers,
-  replay at the last persisted commit and restarts from an older KV snapshot.
+  replay scheduling across marker permutations, filters, retries and cold
+  restarts. They verify the prior and final schemas and partial unlocks.
+- [Barrier ordering](../../maintainer/barrier_test.go) and
+  [row scans](../../pkg/eventservice/event_scanner_test.go) exercise delayed
+  removal, admission retries and writes on both sides of the protected gap.
 - [Catalog recovery and replay tests](../../logservice/schemastore/catalog_reconcile_test.go)
   cover table replacement under the same name, partition changes, moves
   between databases, and filtering.
