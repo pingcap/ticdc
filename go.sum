@@ -784,6 +784,8 @@ github.com/pingcap/goleveldb v0.0.0-20191226122134-f82aafb29989/go.mod h1:O17Xtb
 github.com/pingcap/kvproto v0.0.0-20191211054548-3c6b38ea5107/go.mod h1:WWLmULLO7l8IOcQG+t+ItJ3fEcrL5FxF0Wu+HrMy26w=
 github.com/pingcap/kvproto v0.0.0-20261029034354-9192d38c8b67 h1:mrBG0Wco8Z0Poucnu2GQelIr0Hi2Or7uick9UsVwEKQ=
 github.com/pingcap/kvproto v0.0.0-20261029034354-9192d38c8b67/go.mod h1:ruulNAj9r9/X6nG/pJiGJ2Vy20jejKsCUSXfbKLV34k=
+github.com/pingcap/kvproto v0.0.0-20261210065619-4a1a99dfdcdb h1:vDLlyi4xtMrkcmkS97+EkD3PyeA6xeAe2X9j23i7d2Q=
+github.com/pingcap/kvproto v0.0.0-20261210065619-4a1a99dfdcdb/go.mod h1:qG7j7SYAf4RELZLKRljP02ivjFhr0gJL7ii1t13Js+k=
 github.com/pingcap/log v0.0.0-20191012051959-b742a5d432e9/go.mod h1:4rbK1p9ILyIfb6hU7OG2CiWSqMXnp3JMbiaVJ6mvoY8=
 github.com/pingcap/log v0.0.0-20210625125904-98ed8e2eb1c7/go.mod h1:8AanEdAHATuRurdGxZXBz0At+9avep+ub7U1AGYLIMM=
 github.com/pingcap/log v1.1.0/go.mod h1:DWQW5jICDR7UJh4HtxXSM20Churx4CQL0fwL/SoOSA4=
@@ -993,6 +995,8 @@ github.com/tikv/pd v1.1.0-beta.0.20260604125942-9f1c47b1e851 h1:2beLPo1vMSw9gpdc
 github.com/tikv/pd v1.1.0-beta.0.20260604125942-9f1c47b1e851/go.mod h1:Pb3H0cSkdiEdj761wzNziNHFOLVYuQmNgxQKp35UoxQ=
 github.com/tikv/pd/client v0.0.0-20261208034717-d5c1ba0823cb h1:R0Ijy0sooyj8RzU0f8L0KfZ2raeI3rlXD+irzkPy4kE=
 github.com/tikv/pd/client v0.0.0-20261208034717-d5c1ba0823cb/go.mod h1:AY8E4YgwG2LwpGeunktleUptZ22HVPT32YuA+bwsz9c=
+github.com/tikv/pd/client v0.0.0-20261225053424-bbeba9860088 h1:+kbW07WH2p7c42KrGNsQoa8hXu+lXRuwUdnTOSZAPHQ=
+github.com/tikv/pd/client v0.0.0-20261225053424-bbeba9860088/go.mod h1:YEfyMAxCzLYM0Ej9Ot5Ot2jILo1oZ2wfUJBafU6Nf50=
 github.com/tinylib/msgp v1.5.0 h1:GWnqAE54wmnlFazjq2+vgr736Akg58iiHImh+kPY2pc=
 github.com/tinylib/msgp v1.5.0/go.mod h1:cvjFkb4RiC8qSBOPMGPSzSAx47nAsfhLVTCZZNuHv5o=
 github.com/tjfoc/gmsm v1.3.2/go.mod h1:HaUcFuY0auTiaHB9MHFGCPx5IaLhTUd2atbCFBQXn9w=
