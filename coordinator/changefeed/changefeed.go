@@ -21,6 +21,7 @@ import (
 	"github.com/pingcap/ticdc/heartbeatpb"
 	"github.com/pingcap/ticdc/pkg/common"
 	"github.com/pingcap/ticdc/pkg/config"
+	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/messaging"
 	"github.com/pingcap/ticdc/pkg/node"
 	"github.com/pingcap/ticdc/pkg/scheduler/replica"
@@ -81,6 +82,7 @@ func NewChangefeed(cfID common.ChangeFeedID,
 	// Must set retrying to true when the changefeed is in warning state.
 	if info.State == config.StateWarning {
 		res.backoff.retrying.Store(true)
+		res.backoff.storageRecoveryPending = info.Error != nil && info.Error.Code == string(errors.ErrDiskFull.RFCCode())
 	}
 
 	log.Info("changefeed instance created",
@@ -189,7 +191,8 @@ func (c *Changefeed) UpdateStatus(newStatus *heartbeatpb.MaintainerStatus) (bool
 			return changed, state, err
 		}
 
-		if !old.BootstrapDone && newStatus.BootstrapDone {
+		// A new maintainer can finish bootstrap while the store is still stalled.
+		if !old.BootstrapDone && newStatus.BootstrapDone && !c.backoff.storageRecoveryPending && findDiskFullError(newStatus.Err) == nil {
 			// Record accepted progress before returning without CheckStatus.
 			c.backoff.checkpointTs = newStatus.CheckpointTs
 			log.Info("Received changefeed status with bootstrapDone",

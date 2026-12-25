@@ -209,14 +209,22 @@ func (c *server) initialize(ctx context.Context) error {
 		appctx.GetService[messaging.MessageCenter](appctx.MessageCenter).OnNodeChanges)
 
 	conf := config.GetGlobalServerConfig()
-	schemaStore := schemastore.New(conf.DataDir, c.pdClient)
+	storageErrCh := make(chan error, 1)
+	schemaStore := schemastore.New(conf.DataDir, c.pdClient, storageErrCh)
 	subscriptionClient := logpuller.NewSubscriptionClient(
 		c.pdClient,
 		txnutil.NewDataLockResolver(),
 		c.security,
 	)
-	eventStore := eventstore.New(conf.DataDir, subscriptionClient)
+	eventStore := eventstore.New(conf.DataDir, subscriptionClient, storageErrCh)
 	eventService := eventservice.New(eventStore, schemaStore, &c.liveness)
+
+	// Set DispatcherOrchestrator to Global Context
+	dispatcherOrchestrator := dispatcherorchestrator.New()
+	dispatcherOrchestrator.Run(ctx, storageErrCh)
+	appctx.SetService(appctx.DispatcherOrchestrator, dispatcherOrchestrator)
+	c.preServices = append(c.preServices, dispatcherOrchestrator)
+
 	c.upstreamManager = upstream.NewManager(ctx, upstream.NodeTopologyCfg{
 		Info:        c.info,
 		GCServiceID: c.EtcdClient.GetGCServiceID(),
@@ -293,12 +301,6 @@ func (c *server) setPreServices(ctx context.Context) error {
 	hc.Run(ctx)
 	appctx.SetService(appctx.HeartbeatCollector, hc)
 	c.preServices = append(c.preServices, hc)
-
-	// Set DispatcherOrchestrator to Global Context
-	dispatcherOrchestrator := dispatcherorchestrator.New()
-	dispatcherOrchestrator.Run()
-	appctx.SetService(appctx.DispatcherOrchestrator, dispatcherOrchestrator)
-	c.preServices = append(c.preServices, dispatcherOrchestrator)
 
 	keyspaceManager := keyspace.NewManager(c.pdEndpoints)
 	appctx.SetService(appctx.KeyspaceManager, keyspaceManager)

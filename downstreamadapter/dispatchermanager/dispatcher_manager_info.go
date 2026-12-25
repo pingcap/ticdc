@@ -42,6 +42,11 @@ type cleanMap struct {
 	mode     int64
 }
 
+// HasDispatchers includes table triggers even before bootstrap registers them with the event service.
+func (e *DispatcherManager) HasDispatchers() bool {
+	return e.dispatcherMap.hasActiveDispatcher() || e.redoDispatcherMap.hasActiveDispatcher()
+}
+
 func (e *DispatcherManager) GetDispatcherMap() *DispatcherMap[*dispatcher.EventDispatcher] {
 	return e.dispatcherMap
 }

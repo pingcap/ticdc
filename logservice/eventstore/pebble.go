@@ -23,6 +23,7 @@ import (
 	"github.com/cockroachdb/pebble"
 	"github.com/cockroachdb/pebble/bloom"
 	"github.com/pingcap/log"
+	"github.com/pingcap/ticdc/logservice/internal/pebbleutil"
 	"go.uber.org/zap"
 )
 
@@ -74,7 +75,7 @@ func newPebbleOptions(dbNum int) *pebble.Options {
 	return opts
 }
 
-func createPebbleDBs(rootDir string, dbNum int) ([]*pebble.DB, *pebble.Cache, *pebble.TableCache) {
+func createPebbleDBs(rootDir string, dbNum int, storageErrCh chan<- error) ([]*pebble.DB, *pebble.Cache, *pebble.TableCache) {
 	cache := pebble.NewCache(cacheSize)
 	tableCacheSize := dbNum * pebble.TableCacheSize(maxOpenFilesPerDB)
 	tableCache := pebble.NewTableCache(cache, dbNum, tableCacheSize)
@@ -87,9 +88,7 @@ func createPebbleDBs(rootDir string, dbNum int) ([]*pebble.DB, *pebble.Cache, *p
 		opts.Cache = cache
 		opts.TableCache = tableCache
 		opts.EventListener = &pebble.EventListener{
-			BackgroundError: func(err error) {
-				log.Warn("pebble background error", zap.String("id", id), zap.Error(err))
-			},
+			BackgroundError: pebbleutil.BackgroundErrorHandler(storageErrCh, zap.String("id", id)),
 			CompactionEnd: func(info pebble.CompactionInfo) {
 				eventStorePebbleCompactionDurationHistogram.WithLabelValues(id).Observe(info.TotalDuration.Seconds())
 			},

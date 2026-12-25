@@ -17,7 +17,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"testing"
+	"time"
 
+	"github.com/benbjohnson/clock"
 	"github.com/pingcap/ticdc/heartbeatpb"
 	"github.com/pingcap/ticdc/pkg/common"
 	"github.com/pingcap/ticdc/pkg/config"
@@ -176,6 +178,101 @@ func TestBootstrapDoneFastFail(t *testing.T) {
 	require.Same(t, fastFailErr, err)
 	require.Equal(t, newStatus, cf.GetStatus())
 	require.False(t, cf.ShouldRun())
+}
+
+func TestDiskFullWithCheckpointProgress(t *testing.T) {
+	cfID := common.NewChangeFeedIDWithName("test", common.DefaultKeyspaceName)
+	cf := NewChangefeed(cfID, &config.ChangeFeedInfo{
+		SinkURI: "blackhole://",
+		State:   config.StateNormal,
+		Config:  config.GetDefaultReplicaConfig(),
+	}, 100, true)
+	mc := clock.NewMock()
+	cf.backoff.errBackoff.Clock = mc
+	diskFull := &heartbeatpb.RunningError{Code: string(errors.ErrDiskFull.RFCCode()), Message: errors.ErrDiskFull.Error()}
+	report := func(ts uint64, errs ...*heartbeatpb.RunningError) (bool, config.FeedState, *heartbeatpb.RunningError) {
+		return cf.UpdateStatus(&heartbeatpb.MaintainerStatus{
+			CheckpointTs: ts, BootstrapDone: true, Err: errs,
+		})
+	}
+	changed, state, err := report(200, diskFull)
+	require.True(t, changed)
+	require.Equal(t, config.StateWarning, state)
+	require.Same(t, diskFull, err)
+	require.False(t, cf.ShouldRun())
+	firstBackoff := cf.backoff.backoffInterval
+
+	// A retry and some buffered progress precede the next Pebble notification.
+	mc.Add(time.Minute)
+	changed, state, err = report(210)
+	require.False(t, changed)
+	require.Equal(t, config.StateWarning, state)
+	require.Nil(t, err)
+	require.True(t, cf.backoff.retrying.Load())
+	require.Equal(t, uint64(210), cf.GetStatus().CheckpointTs)
+
+	mc.Add(common.DiskFullReportInterval)
+	changed, state, err = report(300, diskFull)
+	require.True(t, changed)
+	require.Equal(t, config.StateWarning, state)
+	require.Same(t, diskFull, err)
+	require.Greater(t, cf.backoff.backoffInterval, firstBackoff)
+
+	mc.Add(time.Minute)
+	changed, _, _ = report(310)
+	require.False(t, changed)
+	mc.Add(common.DiskFullReportInterval)
+	changed, _, _ = report(320)
+	require.False(t, changed)
+	mc.Add(common.DiskFullReportInterval)
+	changed, state, _ = report(320)
+	require.False(t, changed)
+	require.Equal(t, config.StateWarning, state)
+	changed, state, err = report(400)
+	require.True(t, changed)
+	require.Equal(t, config.StateNormal, state)
+	require.Nil(t, err)
+	require.True(t, cf.ShouldRun())
+	require.False(t, cf.backoff.storageRecoveryPending)
+}
+
+func TestDiskFullWarningSurvivesBootstrap(t *testing.T) {
+	cf := NewChangefeed(common.NewChangeFeedIDWithName("test", common.DefaultKeyspaceName), &config.ChangeFeedInfo{
+		SinkURI: "blackhole://",
+		State:   config.StateWarning,
+		Error:   &config.RunningError{Code: string(errors.ErrDiskFull.RFCCode())},
+		Config:  config.GetDefaultReplicaConfig(),
+	}, 100, false)
+	changed, state, err := cf.UpdateStatus(&heartbeatpb.MaintainerStatus{CheckpointTs: 110, BootstrapDone: true})
+	require.False(t, changed)
+	require.Equal(t, config.StateWarning, state)
+	require.Nil(t, err)
+	require.True(t, cf.backoff.retrying.Load())
+}
+
+func TestDiskFullErrorPriority(t *testing.T) {
+	disk := &heartbeatpb.RunningError{Node: "a", Code: string(errors.ErrDiskFull.RFCCode())}
+	otherDisk := &heartbeatpb.RunningError{Node: "b", Code: disk.Code}
+	retryable := &heartbeatpb.RunningError{Code: "CDC:ErrChangefeedRetryable"}
+	fatal := &heartbeatpb.RunningError{Code: string(errors.ErrSnapshotLostByGC.RFCCode())}
+	for _, tc := range []struct {
+		errs  []*heartbeatpb.RunningError
+		state config.FeedState
+		want  *heartbeatpb.RunningError
+	}{
+		{[]*heartbeatpb.RunningError{disk, retryable}, config.StateWarning, disk},
+		{[]*heartbeatpb.RunningError{retryable, disk}, config.StateWarning, disk},
+		{[]*heartbeatpb.RunningError{disk, otherDisk}, config.StateWarning, disk},
+		{[]*heartbeatpb.RunningError{otherDisk, disk}, config.StateWarning, disk},
+		{[]*heartbeatpb.RunningError{disk, fatal}, config.StateFailed, fatal},
+		{[]*heartbeatpb.RunningError{fatal, disk}, config.StateFailed, fatal},
+	} {
+		backoff := NewBackoff(common.NewChangeFeedIDWithName("test", common.DefaultKeyspaceName), time.Hour, 100)
+		changed, state, err := backoff.CheckStatus(&heartbeatpb.MaintainerStatus{CheckpointTs: 110, Err: tc.errs})
+		require.True(t, changed)
+		require.Equal(t, tc.state, state)
+		require.Same(t, tc.want, err)
+	}
 }
 
 func TestBootstrapDoneRetryableError(t *testing.T) {

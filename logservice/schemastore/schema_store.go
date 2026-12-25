@@ -337,11 +337,12 @@ func (s *keyspaceSchemaStore) waitResolvedTs(ctx context.Context, tableID int64,
 }
 
 type schemaStore struct {
-	pdClock pdutil.Clock
-	pdCli   pd.Client
-	root    string
-	ctx     context.Context
-	cancel  context.CancelFunc
+	storageErrCh chan<- error
+	pdClock      pdutil.Clock
+	pdCli        pd.Client
+	root         string
+	ctx          context.Context
+	cancel       context.CancelFunc
 
 	// keyspaceSchemaStoreMap is a map to store *keyspaceSchemaStore for every keyspace.
 	// The key is keyspaceID
@@ -353,9 +354,10 @@ type schemaStore struct {
 	tombstoneKeyspaces map[uint32]struct{}
 }
 
-func New(root string, pdCli pd.Client) SchemaStore {
+func New(root string, pdCli pd.Client, storageErrCh chan<- error) SchemaStore {
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &schemaStore{
+		storageErrCh:           storageErrCh,
 		pdClock:                appcontext.GetService[pdutil.Clock](appcontext.DefaultPDClock),
 		pdCli:                  pdCli,
 		root:                   root,
@@ -654,7 +656,7 @@ func (s *schemaStore) RegisterKeyspace(
 	}
 
 	keyspaceCtx, cancelKeyspace := context.WithCancel(s.ctx)
-	storage := newPersistentStorage(keyspaceCtx, s.root, keyspaceMeta.ID, s.pdCli, kvStorage)
+	storage := newPersistentStorage(keyspaceCtx, s.root, keyspaceMeta.ID, s.pdCli, kvStorage, s.storageErrCh)
 	if err := storage.initialize(initializationCtx, gcSafePoint); err != nil {
 		cancelKeyspace()
 		_ = closeSchemaStoreGCKeeper(keyspaceMeta.ID, gcKeeper)
