@@ -403,7 +403,7 @@ func TestPitrLookupAcrossOrdinaryDDL(t *testing.T) {
 			newEligibleTableInfoForTest(12, "B"),
 			newEligiblePartitionTableInfoForTest(20, "p", []model.PartitionDefinition{{ID: 21}, {ID: 22}}),
 		},
-	}})
+	}, {dbInfo: &model.DBInfo{ID: 30, Name: ast.NewCIStr("tmp")}}})
 	defer func() { require.NoError(t, p.close()) }()
 	check := func(id int64, name string, want ...int64) {
 		raw := &PersistedDDLEvent{Catalog: []SchemaCatalog{{
@@ -422,11 +422,18 @@ func TestPitrLookupAcrossOrdinaryDDL(t *testing.T) {
 		[]int64{10, 10}, []int64{10, 10}, []int64{11, 12},
 		[]string{"shop", "shop"}, []string{"A", "B"}, []string{"B", "A"}, 100)))
 	check(21, "b", 11, 20)
+	// TiDB records the final name in both entries for a two-hop rename.
+	job := buildRenameTablesJobForTest(
+		[]int64{10, 30}, []int64{30, 10}, []int64{12, 12},
+		[]string{"shop", "tmp"}, []string{"A", "t"}, []string{"C", "C"}, 105)
+	job.Query = "RENAME TABLE shop.A TO tmp.t, tmp.t TO shop.C"
+	require.NoError(t, p.handleDDLJob(job))
 	require.NoError(t, p.handleDDLJob(buildExchangePartitionJobForTest(10, 11, 20, "p", []int64{11, 22}, 110)))
 	require.NoError(t, p.handleDDLJob(buildTruncatePartitionJobForTest(10, 20, "p", []int64{11, 23}, 120)))
 	verify := func() {
 		check(11, "B", 20, 21)
-		check(23, "a", 12, 20)
+		check(23, "c", 12, 20)
+		check(99, "a")
 		check(22, "free")
 	}
 	verify()

@@ -279,7 +279,7 @@ func buildDDLEventForCatalog(raw *PersistedDDLEvent, f filter.Filter, tableID in
 // PD round trip to ordinary table registration or relying on latest metadata.
 func (p *persistentStorage) isCatalogRefreshAt(tableID int64, ts uint64) bool {
 	p.mu.RLock()
-	if !slices.Contains(p.tablesDDLHistory[tableID], ts) {
+	if _, found := slices.BinarySearch(p.tablesDDLHistory[tableID], ts); !found {
 		p.mu.RUnlock()
 		return false
 	}

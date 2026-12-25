@@ -1814,18 +1814,20 @@ func updateSchemaMetadataForTruncateTable(args updateSchemaMetadataFuncArgs) {
 	args.addTable(args.event.SchemaID, args.event.TableInfo)
 }
 
-func (args *updateSchemaMetadataFuncArgs) renameTable(oldSchemaID, schemaID int64, oldSchemaName string, info *model.TableInfo) {
+func (args *updateSchemaMetadataFuncArgs) renameTable(schemaID int64, oldSchemaName string, info *model.TableInfo) {
 	// Incrementally created views are absent from tableMap. Snapshot views
 	// still need their existing metadata updated.
 	table := args.tableMap[info.ID]
 	if info.IsView() && table == nil {
 		return
 	}
-	if filter.IsSysSchema(oldSchemaName) {
+	if table == nil && filter.IsSysSchema(oldSchemaName) {
 		args.addTable(schemaID, info)
 		return
 	}
-	args.removeTableFromDB(info.ID, oldSchemaID)
+	// For a multi-hop rename only the final hop survives. Its source
+	// may be a temporary name in a different database.
+	args.removeTableFromDB(info.ID, table.SchemaID)
 	table.SchemaID, table.Name = schemaID, info.Name.O
 	table.updateKeys(info)
 	args.addTableToDB(info.ID, table)
@@ -1833,7 +1835,7 @@ func (args *updateSchemaMetadataFuncArgs) renameTable(oldSchemaID, schemaID int6
 
 func updateSchemaMetadataForRenameTable(args updateSchemaMetadataFuncArgs) {
 	e := args.event
-	args.renameTable(e.ExtraSchemaID, e.SchemaID, e.ExtraSchemaName, e.TableInfo)
+	args.renameTable(e.SchemaID, e.ExtraSchemaName, e.TableInfo)
 }
 
 func updateSchemaMetadataForPartitions(args updateSchemaMetadataFuncArgs) {
@@ -1864,7 +1866,7 @@ func updateSchemaMetadataForRenameTables(args updateSchemaMetadataFuncArgs) {
 	}
 	for i, info := range e.MultipleTableInfos {
 		if info.ID != InvalidTableID {
-			args.renameTable(e.ExtraSchemaIDs[i], e.SchemaIDs[i], e.ExtraSchemaNames[i], info)
+			args.renameTable(e.SchemaIDs[i], e.ExtraSchemaNames[i], info)
 		}
 	}
 }

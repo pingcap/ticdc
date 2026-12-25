@@ -36,11 +36,13 @@ func (s *keyspaceSchemaStore) recordSchemaError(ts uint64, schemaID int64, err e
 	// database can safely narrow the failure to part of the keyspace.
 	failure := schemaStoreError{Ts: ts, Err: errors.WrapChangefeedUnretryableErr(err)}
 	if p := s.dataStorage; schemaID > 0 && p != nil {
-		p.mu.RLock()
+		p.mu.Lock()
 		if db := p.databaseMap[schemaID]; db != nil && db.Name != "" {
 			failure.SchemaID, failure.SchemaName = schemaID, db.Name
+			// Resolve partition ownership once so dispatcher checks stay read-only.
+			p.ensurePartitionOwners()
 		}
-		p.mu.RUnlock()
+		p.mu.Unlock()
 	}
 	s.schemaErrorMu.Lock()
 	defer s.schemaErrorMu.Unlock()
@@ -73,15 +75,15 @@ func (s *keyspaceSchemaStore) schemaErrorForTable(tableID int64, ts uint64) *sch
 	}
 	var schemaID int64
 	if p := s.dataStorage; p != nil {
-		p.mu.Lock()
+		p.mu.RLock()
 		info := p.tableMap[tableID]
 		if info == nil && tableID > 0 {
-			info = p.tableMap[p.partitionOwner(tableID)]
+			info = p.tableMap[p.partitionOwners[tableID]]
 		}
 		if info != nil {
 			schemaID = info.SchemaID
 		}
-		p.mu.Unlock()
+		p.mu.RUnlock()
 	}
 	for _, failure := range s.schemaErrors {
 		if failure.Ts <= ts && (failure.SchemaID == 0 || failure.SchemaID == schemaID) {

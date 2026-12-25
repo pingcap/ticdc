@@ -52,16 +52,16 @@ func (p *persistentStorage) previousNameOwner(schemaID int64, name string) int64
 	return db.tableIDsByName[name]
 }
 
-func (p *persistentStorage) partitionOwner(id int64) int64 {
-	if p.partitionOwners == nil && len(p.partitionMap) > 0 {
-		p.partitionOwners = make(map[int64]int64, len(p.partitionMap))
-		for owner, parts := range p.partitionMap {
-			for part := range parts {
-				p.partitionOwners[part] = owner
-			}
+func (p *persistentStorage) ensurePartitionOwners() {
+	if p.partitionOwners != nil {
+		return
+	}
+	p.partitionOwners = make(map[int64]int64, len(p.partitionMap))
+	for owner, parts := range p.partitionMap {
+		for part := range parts {
+			p.partitionOwners[part] = owner
 		}
 	}
-	return p.partitionOwners[id]
 }
 
 // Refresh only the notified scope. BR refreshes the destination before it
@@ -69,8 +69,13 @@ func (p *persistentStorage) partitionOwner(id int64) int64 {
 // barrier. The destination admits the ID at refresh or unlock.
 // A destination-first refresh must also retire any prior local owner.
 func (p *persistentStorage) captureCatalogBefore(raw *PersistedDDLEvent, schemaID, tableID int64) error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	if tableID > 0 {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+	} else {
+		p.mu.RLock()
+		defer p.mu.RUnlock()
+	}
 
 	selected := make(map[int64]bool)
 	if tableID > 0 {
@@ -115,8 +120,9 @@ func (p *persistentStorage) captureCatalogBefore(raw *PersistedDDLEvent, schemaI
 				physical[id] = true
 				if p.tableMap[id] != nil {
 					selected[id] = true
-				} else if _, own := p.partitionMap[info.ID][id]; !own && schemaID > 0 {
-					if owner := p.partitionOwner(id); owner != 0 {
+				} else if _, own := p.partitionMap[info.ID][id]; !own && tableID > 0 {
+					p.ensurePartitionOwners()
+					if owner := p.partitionOwners[id]; owner != 0 {
 						selected[owner] = true
 					}
 				}
