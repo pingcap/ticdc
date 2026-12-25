@@ -693,6 +693,7 @@ func buildPersistedDDLEventCommon(args buildPersistedDDLEventFuncArgs) Persisted
 		TableID:        job.TableID,
 		Query:          query,
 		OriginalQuery:  job.Query,
+		BRMetadataOnly: isBRMetadataOnlyDDL(job),
 		SchemaVersion:  job.BinlogInfo.SchemaVersion,
 		DBInfo:         job.BinlogInfo.DBInfo,
 		TableInfo:      job.BinlogInfo.TableInfo,
@@ -1341,9 +1342,14 @@ func buildPersistedDDLEventForCreateTables(args buildPersistedDDLEventFuncArgs) 
 		return event, nil
 	}
 	if args.job.Query != "" {
-		stmts, err := parseCreateTableQueries(args.job)
-		if err != nil {
-			return PersistedDDLEvent{}, err
+		stmts, brBatch := parseBRCreateBatch(args.job)
+		event.BRMetadataOnly = brBatch
+		if !brBatch {
+			var err error
+			stmts, err = parseCreateTableQueries(args.job)
+			if err != nil {
+				return PersistedDDLEvent{}, err
+			}
 		}
 		if len(stmts) != len(event.MultipleTableInfos) {
 			return PersistedDDLEvent{}, cerror.ErrTiDBUnexpectedJobMeta.GenWithStack(
@@ -1355,7 +1361,7 @@ func buildPersistedDDLEventForCreateTables(args buildPersistedDDLEventFuncArgs) 
 			// TiDB adds separators when it batches independent CREATE jobs.
 			query := strings.TrimSpace(stmt.OriginalText())
 			event.OriginalQueries = append(event.OriginalQueries, strings.TrimSpace(strings.TrimSuffix(query, ";")))
-			query, err = commonEvent.Restore(stmt)
+			query, err := commonEvent.Restore(stmt)
 			if err != nil {
 				return PersistedDDLEvent{}, cerror.WrapError(cerror.ErrTiDBUnexpectedJobMeta, err)
 			}
@@ -1741,7 +1747,7 @@ func updateSchemaMetadataForNewTableDDL(args updateSchemaMetadataFuncArgs) {
 func basicTableInfo(schemaID int64, info *model.TableInfo) BasicTableInfo {
 	table := BasicTableInfo{
 		SchemaID: schemaID, Name: info.Name.O, Restoring: info.Mode == model.TableModeRestore,
-		NonPhysical: info.IsView() || info.IsSequence(),
+		NonPhysical: !info.IsBaseTable(),
 	}
 	table.updateKeys(info)
 	return table

@@ -55,9 +55,46 @@ func TestPitrSnapshotCreateBatch(t *testing.T) {
 			require.True(t, ok)
 			require.Equal(t, tc.metadataOnly, ddl.NotSync)
 			require.Len(t, ddl.NeedAddedTables, 2)
-			require.False(t, isBRMetadataOnlyDDL(job, nil))
-			require.False(t, isBRMetadataOnlyDDL(job, raw.OriginalQueries[:1]))
 		})
+	}
+}
+
+func TestPitrSnapshotCreateBatchRetry(t *testing.T) {
+	const first = "/*from(br)*/CREATE TABLE a(id int primary key) COMMENT='a;b'"
+	const last = "/*from(br)*/CREATE TABLE b(id int primary key) COMMENT='a\\nb'"
+	path := t.TempDir()
+	p := newPersistentStorageForTest(path, []mockDBInfo{{
+		dbInfo: &model.DBInfo{ID: 100, Name: ast.NewCIStr("shop")},
+		tables: []*model.TableInfo{newEligibleTableInfoForTest(20, "a")},
+	}})
+	// BR retries the whole batch. TiDB only includes the newly created table.
+	job := buildCreateTablesJobForTest(100, []int64{21}, []string{"b"}, 101)
+	job.BinlogInfo.MultipleTableInfos = append(job.BinlogInfo.MultipleTableInfos,
+		&model.TableInfo{ID: 23, Name: ast.NewCIStr("v"), View: &model.ViewInfo{}})
+	job.Query = first + ";/*from(br)*/CREATE SEQUENCE seq;" + last + ";/*from(br)*/CREATE VIEW v AS SELECT 1"
+	job.SchemaName = "shop"
+	require.NoError(t, p.handleDDLJob(job))
+	require.NoError(t, p.close())
+	p = loadPersistentStorageFromPathForTest(path, 101)
+	defer p.close()
+	require.NotContains(t, p.tableMap, int64(23))
+	events, err := p.fetchTableTriggerDDLEvents(nil, nil, 0, 101, 10)
+	require.NoError(t, err)
+	require.Len(t, events, 1)
+	require.True(t, events[0].NotSync)
+	require.Len(t, events[0].NeedAddedTables, 1)
+	require.EqualValues(t, 21, events[0].NeedAddedTables[0].TableID)
+	snap := p.db.NewSnapshot()
+	defer snap.Close()
+	raw := readPersistedDDLEvent(snap, 101)
+	require.Equal(t, []string{last}, raw.OriginalQueries)
+
+	job = buildCreateTablesJobForTest(100, []int64{22}, []string{"c"}, 102)
+	job.SchemaName = "shop"
+	for _, query := range []string{first + ";CREATE TABLE c(id int)", first + ";" + last} {
+		job.Query = query
+		require.Error(t, p.handleDDLJob(job))
+		require.NotContains(t, p.tableMap, int64(22))
 	}
 }
 
@@ -66,7 +103,7 @@ func TestPitrSnapshotCreateIsMetadataOnly(t *testing.T) {
 	p := newPersistentStorageForTest(path, nil)
 	job := buildCreateSchemaJobForTest(100, "pitr_exp", 100)
 	job.Query = "/*from(br)*/CREATE DATABASE pitr_exp"
-	require.True(t, isBRMetadataOnlyDDL(job, nil))
+	require.True(t, isBRMetadataOnlyDDL(job))
 	require.NoError(t, p.handleDDLJob(job))
 	require.Contains(t, p.databaseMap, int64(100))
 	require.NoError(t, p.close())
@@ -116,14 +153,14 @@ func TestBRRepairMarker(t *testing.T) {
 		model.ActionDropPrimaryKey, model.ActionAddForeignKey, model.ActionDropForeignKey,
 	} {
 		job := &model.Job{Type: kind, Query: "  " + marker + "ALTER TABLE t ..."}
-		require.True(t, isBRMetadataOnlyDDL(job, nil), kind.String())
+		require.True(t, isBRMetadataOnlyDDL(job), kind.String())
 		for _, prefix := range []string{"", "/*from(br)*/", "/*br:repair-index-extra*/", "/* user */"} {
 			job.Query = prefix + "ALTER TABLE t ADD INDEX i(x) COMMENT '/*br:repair-index*/'"
-			require.False(t, isBRMetadataOnlyDDL(job, nil), kind.String())
+			require.False(t, isBRMetadataOnlyDDL(job), kind.String())
 		}
 	}
 	for _, kind := range []model.ActionType{model.ActionCreateTable, model.ActionDropTable, model.ActionAddColumn, model.ActionMultiSchemaChange} {
-		require.False(t, isBRMetadataOnlyDDL(&model.Job{Type: kind, Query: marker + "ALTER TABLE t ADD COLUMN c INT"}, nil))
+		require.False(t, isBRMetadataOnlyDDL(&model.Job{Type: kind, Query: marker + "ALTER TABLE t ADD COLUMN c INT"}))
 	}
 }
 

@@ -19,45 +19,65 @@ import (
 
 	"github.com/pingcap/ticdc/pkg/filter"
 	"github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/parser"
+	"github.com/pingcap/tidb/pkg/parser/ast"
 )
+
+func hasBRCreateMarker(query string) bool {
+	const marker = "/*from(br)*/"
+	query = strings.TrimSpace(query)
+	return len(query) >= len(marker) && strings.EqualFold(query[:len(marker)], marker)
+}
+
+// BR generates the entire batch in one session. OnExistIgnore preserves
+// the SQL but omits existing tables from the job. Match new tables in order
+// without guessing a separate SQL mode for each missing entry.
+func parseBRCreateBatch(job *model.Job) ([]ast.StmtNode, bool) {
+	if job.SchemaName == "" || !hasBRCreateMarker(job.Query) {
+		return nil, false
+	}
+	p := parser.New()
+	p.SetSQLMode(job.SQLMode)
+	stmts, _, err := p.Parse(job.Query, job.Charset, job.Collate)
+	if err != nil {
+		return nil, false
+	}
+	tables := job.BinlogInfo.MultipleTableInfos
+	n := 0
+	for _, stmt := range stmts {
+		if !hasBRCreateMarker(stmt.OriginalText()) {
+			return nil, false
+		}
+		switch create := stmt.(type) {
+		case *ast.CreateTableStmt:
+			if n < len(tables) && tables[n].Name.L == create.Table.Name.L {
+				stmts[n] = stmt
+				n++
+			}
+		case *ast.CreateSequenceStmt, *ast.CreateViewStmt:
+			// No physical table to schedule.
+		default:
+			return nil, false
+		}
+	}
+	return stmts[:n], true
+}
 
 // isBRMetadataOnlyDDL recognizes internal DDL against a prepared downstream
 // baseline. Keep the job for schema history, barriers and eligibility changes.
-// For batched CREATE, use the original statements saved by the DDL handler.
-// SQL rewriting can strip markers and a batch may mix BR and user statements.
-func isBRMetadataOnlyDDL(job *model.Job, originalQueries []string) bool {
+// Batched CREATEs are classified by parseBRCreateBatch.
+func isBRMetadataOnlyDDL(job *model.Job) bool {
 	switch job.Type {
 	case model.ActionAddIndex, filter.ActionAddFullTextIndex, model.ActionDropIndex, model.ActionAddPrimaryKey,
 		model.ActionDropPrimaryKey, model.ActionAddForeignKey, model.ActionDropForeignKey:
 		return strings.HasPrefix(strings.TrimSpace(job.Query), "/*br:repair-index*/")
-	case model.ActionCreateSchema, model.ActionCreateTable, model.ActionCreateTables:
+	case model.ActionCreateSchema, model.ActionCreateTable:
 	default:
 		return false
 	}
-	marked := func(query string) bool {
-		const marker = "/*from(br)*/"
-		query = strings.TrimSpace(query)
-		return len(query) >= len(marker) && strings.EqualFold(query[:len(marker)], marker)
-	}
 	info := job.BinlogInfo
-	if !marked(job.Query) || info == nil {
+	if info == nil || !hasBRCreateMarker(job.Query) || job.Type == model.ActionCreateTable && info.TableInfo == nil {
 		return false
 	}
-	if job.SchemaName == "" && (info.DBInfo == nil || info.DBInfo.Name.O == "") {
-		return false
-	}
-	if job.Type == model.ActionCreateTable {
-		return info.TableInfo != nil
-	}
-	if job.Type == model.ActionCreateTables {
-		if len(originalQueries) == 0 || len(originalQueries) != len(info.MultipleTableInfos) {
-			return false
-		}
-		for _, query := range originalQueries {
-			if !marked(query) {
-				return false
-			}
-		}
-	}
-	return true
+	return job.SchemaName != "" || info.DBInfo != nil && info.DBInfo.Name.O != ""
 }

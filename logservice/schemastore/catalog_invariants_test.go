@@ -302,7 +302,7 @@ func TestPitrFirstWriteAfterPartialUnlock(t *testing.T) {
 	db := &model.DBInfo{ID: 10, Name: ast.NewCIStr("shop")}
 	locked := newEligibleTableInfoForTest(20, "orders")
 	locked.Mode = model.TableModeRestore
-	for _, start := range []string{"gc", "create", "batch", "batch retry", "existing", "absent", "intermediate", "import"} {
+	for _, start := range []string{"gc", "create", "batch", "batch retry", "batch sequence", "existing", "absent", "intermediate", "import"} {
 		t.Run(start, func(t *testing.T) {
 			path := t.TempDir()
 			initial := mockDBInfo{dbInfo: db}
@@ -324,19 +324,30 @@ func TestPitrFirstWriteAfterPartialUnlock(t *testing.T) {
 				job := buildCreateTableJobForTest(10, 20, "orders", 90)
 				job.BinlogInfo.TableInfo = locked
 				require.NoError(t, p.handleDDLJob(job))
-			case "batch", "batch retry":
+			case "batch", "batch retry", "batch sequence":
 				job := buildCreateTablesJobForTest(10, []int64{20, 21}, []string{"orders", "other"}, 90)
 				job.BinlogInfo.MultipleTableInfos[0] = locked
 				job.BinlogInfo.MultipleTableInfos[1].Mode = model.TableModeRestore
 				job.SchemaName = db.Name.O
 				job.Query = "/*from(br)*/CREATE TABLE orders(a int primary key);/*from(br)*/CREATE TABLE other(a int primary key)"
+				if start == "batch sequence" {
+					// BR leaves sequences writable while the other tables are locked.
+					job.BinlogInfo.MultipleTableInfos[1] = &model.TableInfo{
+						ID: 21, Name: ast.NewCIStr("other"), Sequence: &model.SequenceInfo{},
+					}
+					job.Query = "/*from(br)*/CREATE TABLE orders(a int primary key);/*from(br)*/CREATE SEQUENCE other"
+				}
 				if start == "batch retry" {
 					// BR keeps the full SQL. TiDB omits the existing table from the job.
 					job.BinlogInfo.MultipleTableInfos = job.BinlogInfo.MultipleTableInfos[:1]
 				}
 				require.NoError(t, p.handleDDLJob(job))
 				require.True(t, p.tableMap[20].Restoring)
-				require.True(t, p.tableMap[21].Restoring)
+				if start == "batch sequence" {
+					require.NotContains(t, p.tableMap, int64(21))
+				} else {
+					require.True(t, p.tableMap[21].Restoring)
+				}
 			case "existing", "intermediate", "import":
 				info := locked.Clone()
 				if start == "import" {

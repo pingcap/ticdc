@@ -104,7 +104,10 @@ A single Pebble record holds the previous membership (`CatalogBefore`) and
 the new definitions (`Catalog`). SchemaStore reads the old names, physical
 IDs, restore mode and key eligibility from the same metadata that ordinary
 DDLs maintain. It keeps complete historical definitions in the versioned
-table store for decoding earlier writes.
+table store for decoding earlier writes. Scoped refreshes build reverse
+lookups for table names and partition owners on demand. Ordinary DDL and
+refreshes maintain these lookups together with the current bindings. A
+restart rebuilds them from the replayed catalog on first use.
 
 SchemaStore updates DDL history, registered table versions and current
 mappings before advancing the schema `resolvedTs`. Bootstrap replays the
@@ -193,8 +196,11 @@ these single-action jobs:
 - Add or drop a foreign key.
 
 Snapshot CREATE jobs retain their separate `/*from(br)*/` marker. SchemaStore
-persists the metadata-only decision for replay. Protected tables wait
-for U. On writable tables a repair can remove and readmit a table when its
+persists the metadata-only decision for replay. A retry can retain the
+entire batch SQL even when TiDB omits existing tables from the job. For
+a fully marked batch, match the newly created tables by name in their
+original order. Ignore views and sequences in this batch. Neither has physical rows to schedule.
+Protected tables need only their metadata until U. On writable tables a repair can remove and readmit a table when its
 last replication key disappears and returns. The resulting
 events carry `NotSync` so the sink skips the SQL. The existing system
 database filter covers the `__tidb_br_temporary_` prefix.
@@ -209,8 +215,9 @@ must reserve the marker for BR or use trusted job metadata.
 
 Changefeeds in the same keyspace share a schema `resolvedTs`. Suppose GC has
 removed the snapshot needed for `shop.late` at 100, and `other.orders` gains
-a column at 120. When SchemaStore can identify the affected table, it
-[records the table and failure timestamp](../../logservice/schemastore/schema_error.go)
+a column at 120. A failed refresh can hide a rename, so the old table name
+cannot identify every affected changefeed. SchemaStore
+[records the known database and failure timestamp](../../logservice/schemastore/schema_error.go)
 and continues processing the DDL at 120.
 
 When a Table Trigger reads events, SchemaStore matches the failure scope
@@ -224,7 +231,7 @@ can use the stale schema.
 | Failure | Response |
 | --- | --- |
 | An upstream snapshot read fails temporarily | Requeue the failed event and all later events. Keep the schema `resolvedTs` before the failure while retrying. |
-| A refresh fails permanently for a known table or database | Record the scope and prevent affected tables from reading stale schemas. Other changefeeds continue processing DDL and DML. |
+| A refresh fails permanently for a known database | Stop changefeeds that include that database. Changefeeds that exclude it can continue. |
 | The scope is unknown, or a later DDL spans the failed scope and cannot be split | Stop schema processing for the keyspace and report the error without further retries. |
 | GC has removed the history required by a registration request | Return the failure to the requesting Dispatcher. Other changefeeds retain their own progress on the table. |
 

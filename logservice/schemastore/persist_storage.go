@@ -833,6 +833,18 @@ func isAddFullTextIndexDDL(job *model.Job) bool {
 }
 
 func (p *persistentStorage) handleDDLJob(job *model.Job) error {
+	if job.Type == model.ActionCreateTables {
+		// BR can batch views and writable sequences with protected tables.
+		// Only base tables participate in the physical table lifecycle.
+		nonPhysical := func(info *model.TableInfo) bool { return !info.IsBaseTable() }
+		infos := job.BinlogInfo.MultipleTableInfos
+		if slices.ContainsFunc(infos, nonPhysical) {
+			job.BinlogInfo.MultipleTableInfos = slices.DeleteFunc(slices.Clone(infos), nonPhysical)
+		}
+		if len(job.BinlogInfo.MultipleTableInfos) == 0 {
+			return nil
+		}
+	}
 	p.mu.Lock()
 
 	if shouldSkipDDL(job, p.tableMap) {
@@ -884,7 +896,6 @@ func (p *persistentStorage) handleDDLJob(job *model.Job) error {
 	if err != nil {
 		return err
 	}
-	ddlEvent.BRMetadataOnly = isBRMetadataOnlyDDL(job, ddlEvent.OriginalQueries)
 
 	// Bind view dependencies to the catalog at this DDL's commit, before storing
 	// the SQL. Current in-memory metadata omits newly created views, and replay

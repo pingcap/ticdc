@@ -27,7 +27,7 @@ import (
 )
 
 func catalogPhysicalIDs(info *model.TableInfo) []int64 {
-	if info.IsView() || info.IsSequence() {
+	if !info.IsBaseTable() {
 		return nil
 	}
 	if isPartitionTable(info) {
