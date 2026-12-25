@@ -73,11 +73,15 @@ func (s *keyspaceSchemaStore) schemaErrorForTable(tableID int64, ts uint64) *sch
 	}
 	var schemaID int64
 	if p := s.dataStorage; p != nil {
-		p.mu.RLock()
-		if info := p.tableMap[p.logicalTableID(tableID)]; info != nil {
+		p.mu.Lock()
+		info := p.tableMap[tableID]
+		if info == nil && tableID > 0 {
+			info = p.tableMap[p.partitionOwner(tableID)]
+		}
+		if info != nil {
 			schemaID = info.SchemaID
 		}
-		p.mu.RUnlock()
+		p.mu.Unlock()
 	}
 	for _, failure := range s.schemaErrors {
 		if failure.Ts <= ts && (failure.SchemaID == 0 || failure.SchemaID == schemaID) {
@@ -85,18 +89,6 @@ func (s *keyspaceSchemaStore) schemaErrorForTable(tableID int64, ts uint64) *sch
 		}
 	}
 	return nil
-}
-
-// logicalTableID requires p.mu and resolves partitions to their owner.
-func (p *persistentStorage) logicalTableID(tableID int64) int64 {
-	if tableID > 0 && p.tableMap[tableID] == nil {
-		for logicalID, partitions := range p.partitionMap {
-			if _, ok := partitions[tableID]; ok {
-				return logicalID
-			}
-		}
-	}
-	return tableID
 }
 
 // Do not apply subsequent jobs against stale metadata. Jobs wholly inside a

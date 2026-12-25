@@ -68,10 +68,11 @@ func (args *updateDDLHistoryFuncArgs) appendTablesDDLHistory(ts uint64, tableIDs
 }
 
 type updateSchemaMetadataFuncArgs struct {
-	event        *PersistedDDLEvent
-	databaseMap  map[int64]*BasicDatabaseInfo
-	tableMap     map[int64]*BasicTableInfo
-	partitionMap map[int64]BasicPartitionInfo
+	event           *PersistedDDLEvent
+	databaseMap     map[int64]*BasicDatabaseInfo
+	tableMap        map[int64]*BasicTableInfo
+	partitionMap    map[int64]BasicPartitionInfo
+	partitionOwners map[int64]int64
 }
 
 type iterateEventTablesFuncArgs struct {
@@ -81,12 +82,17 @@ type iterateEventTablesFuncArgs struct {
 	apply        func(tableIDs ...int64)
 }
 
-func (args *updateSchemaMetadataFuncArgs) addTableToDB(tableID int64, schemaID int64) {
+func (args *updateSchemaMetadataFuncArgs) addTableToDB(tableID int64, table *BasicTableInfo) {
+	schemaID := table.SchemaID
 	databaseInfo, ok := args.databaseMap[schemaID]
 	if !ok {
 		log.Panic("database not found.", zap.Int64("schemaID", schemaID), zap.Int64("tableID", tableID))
 	}
 	databaseInfo.Tables[tableID] = true
+	args.tableMap[tableID] = table
+	if names := databaseInfo.tableIDsByName; names != nil {
+		names[strings.ToLower(table.Name)] = tableID
+	}
 }
 
 func (args *updateSchemaMetadataFuncArgs) removeTableFromDB(tableID int64, schemaID int64) {
@@ -94,7 +100,14 @@ func (args *updateSchemaMetadataFuncArgs) removeTableFromDB(tableID int64, schem
 	if !ok {
 		log.Panic("database not found.", zap.Int64("schemaID", schemaID), zap.Int64("tableID", tableID))
 	}
+	if names, table := databaseInfo.tableIDsByName, args.tableMap[tableID]; names != nil && table != nil {
+		// A cyclic rename can already have reassigned this name.
+		if name := strings.ToLower(table.Name); names[name] == tableID {
+			delete(names, name)
+		}
+	}
 	delete(databaseInfo.Tables, tableID)
+	delete(args.tableMap, tableID)
 }
 
 type updateFullTableInfoFuncArgs struct {
@@ -314,7 +327,7 @@ var allDDLHandlers = map[model.ActionType]*persistStorageDDLHandler{
 		buildPersistedDDLEventFunc: buildPersistedDDLEventForNormalPartitionDDL,
 		updateDDLHistoryFunc:       updateDDLHistoryForAddPartition,
 		updateFullTableInfoFunc:    updateFullTableInfoForSingleTableDDL,
-		updateSchemaMetadataFunc:   updateSchemaMetadataForAddPartition,
+		updateSchemaMetadataFunc:   updateSchemaMetadataForPartitions,
 		iterateEventTablesFunc:     iterateEventTablesForAddPartition,
 		extractTableInfoFunc:       extractTableInfoFuncForAddPartition,
 		buildDDLEventFunc:          buildDDLEventForAddPartition,
@@ -323,7 +336,7 @@ var allDDLHandlers = map[model.ActionType]*persistStorageDDLHandler{
 		buildPersistedDDLEventFunc: buildPersistedDDLEventForNormalPartitionDDL,
 		updateDDLHistoryFunc:       updateDDLHistoryForDropPartition,
 		updateFullTableInfoFunc:    updateFullTableInfoForSingleTableDDL,
-		updateSchemaMetadataFunc:   updateSchemaMetadataForDropPartition,
+		updateSchemaMetadataFunc:   updateSchemaMetadataForPartitions,
 		iterateEventTablesFunc:     iterateEventTablesForDropPartition,
 		extractTableInfoFunc:       extractTableInfoFuncForDropPartition,
 		buildDDLEventFunc:          buildDDLEventForDropPartition,
@@ -350,7 +363,7 @@ var allDDLHandlers = map[model.ActionType]*persistStorageDDLHandler{
 		buildPersistedDDLEventFunc: buildPersistedDDLEventForNormalPartitionDDL,
 		updateDDLHistoryFunc:       updateDDLHistoryForTruncatePartition,
 		updateFullTableInfoFunc:    updateFullTableInfoForSingleTableDDL,
-		updateSchemaMetadataFunc:   updateSchemaMetadataForTruncateTablePartition,
+		updateSchemaMetadataFunc:   updateSchemaMetadataForPartitions,
 		iterateEventTablesFunc:     iterateEventTablesForTruncatePartition,
 		extractTableInfoFunc:       extractTableInfoFuncForTruncateAndReorganizePartition,
 		buildDDLEventFunc:          buildDDLEventForTruncateAndReorganizePartition,
@@ -463,7 +476,7 @@ var allDDLHandlers = map[model.ActionType]*persistStorageDDLHandler{
 		buildPersistedDDLEventFunc: buildPersistedDDLEventForNormalPartitionDDL,
 		updateDDLHistoryFunc:       updateDDLHistoryForReorganizePartition,
 		updateFullTableInfoFunc:    updateFullTableInfoForSingleTableDDL,
-		updateSchemaMetadataFunc:   updateSchemaMetadataForReorganizePartition,
+		updateSchemaMetadataFunc:   updateSchemaMetadataForPartitions,
 		iterateEventTablesFunc:     iterateEventTablesForReorganizePartition,
 		extractTableInfoFunc:       extractTableInfoFuncForTruncateAndReorganizePartition,
 		buildDDLEventFunc:          buildDDLEventForTruncateAndReorganizePartition,
@@ -1714,8 +1727,7 @@ func updateSchemaMetadataForCreateSchema(args updateSchemaMetadataFuncArgs) {
 func updateSchemaMetadataForDropSchema(args updateSchemaMetadataFuncArgs) {
 	schemaID := args.event.SchemaID
 	for tableID := range args.databaseMap[schemaID].Tables {
-		delete(args.tableMap, tableID)
-		delete(args.partitionMap, tableID)
+		args.dropTable(schemaID, tableID)
 	}
 	delete(args.databaseMap, schemaID)
 }
@@ -1745,20 +1757,38 @@ func (t BasicTableInfo) eligible(f filter.Filter) bool {
 }
 
 func (args *updateSchemaMetadataFuncArgs) addTable(schemaID int64, info *model.TableInfo) {
-	args.addTableToDB(info.ID, schemaID)
 	table := basicTableInfo(schemaID, info)
-	args.tableMap[info.ID] = &table
+	args.addTableToDB(info.ID, &table)
 	if isPartitionTable(info) {
-		partitions := make(BasicPartitionInfo)
-		partitions.AddPartitionIDs(getAllPartitionIDs(info)...)
-		args.partitionMap[info.ID] = partitions
+		args.setPartitions(info.ID, info.Partition)
 	}
 }
 
 func (args *updateSchemaMetadataFuncArgs) dropTable(schemaID, tableID int64) {
 	args.removeTableFromDB(tableID, schemaID)
-	delete(args.tableMap, tableID)
-	delete(args.partitionMap, tableID)
+	if args.partitionMap[tableID] != nil {
+		args.setPartitions(tableID, nil)
+	}
+}
+
+func (args *updateSchemaMetadataFuncArgs) setPartitions(tableID int64, info *model.PartitionInfo) {
+	if args.partitionOwners != nil {
+		for id := range args.partitionMap[tableID] {
+			delete(args.partitionOwners, id)
+		}
+	}
+	if info == nil {
+		delete(args.partitionMap, tableID)
+		return
+	}
+	parts := make(BasicPartitionInfo, len(info.Definitions))
+	for _, part := range info.Definitions {
+		parts[part.ID] = nil
+		if args.partitionOwners != nil {
+			args.partitionOwners[part.ID] = tableID
+		}
+	}
+	args.partitionMap[tableID] = parts
 }
 
 func updateSchemaMetadataForDropTable(args updateSchemaMetadataFuncArgs) {
@@ -1775,8 +1805,7 @@ func updateSchemaMetadataForIndexChange(args updateSchemaMetadataFuncArgs) {
 
 func updateSchemaMetadataForCreateView(args updateSchemaMetadataFuncArgs) {
 	if args.event.ExtraTableID != 0 {
-		args.removeTableFromDB(args.event.ExtraTableID, args.event.SchemaID)
-		delete(args.tableMap, args.event.ExtraTableID)
+		args.dropTable(args.event.SchemaID, args.event.ExtraTableID)
 	}
 }
 
@@ -1796,12 +1825,10 @@ func (args *updateSchemaMetadataFuncArgs) renameTable(oldSchemaID, schemaID int6
 		args.addTable(schemaID, info)
 		return
 	}
-	if oldSchemaID != schemaID {
-		args.removeTableFromDB(info.ID, oldSchemaID)
-		args.addTableToDB(info.ID, schemaID)
-	}
+	args.removeTableFromDB(info.ID, oldSchemaID)
 	table.SchemaID, table.Name = schemaID, info.Name.O
 	table.updateKeys(info)
+	args.addTableToDB(info.ID, table)
 }
 
 func updateSchemaMetadataForRenameTable(args updateSchemaMetadataFuncArgs) {
@@ -1809,31 +1836,8 @@ func updateSchemaMetadataForRenameTable(args updateSchemaMetadataFuncArgs) {
 	args.renameTable(e.ExtraSchemaID, e.SchemaID, e.ExtraSchemaName, e.TableInfo)
 }
 
-func updateSchemaMetadataForAddPartition(args updateSchemaMetadataFuncArgs) {
-	newCreatedIDs := getCreatedIDs(args.event.PrevPartitions, getAllPartitionIDs(args.event.TableInfo))
-	for _, id := range newCreatedIDs {
-		args.partitionMap[args.event.TableID][id] = nil
-	}
-}
-
-func updateSchemaMetadataForDropPartition(args updateSchemaMetadataFuncArgs) {
-	droppedIDs := getDroppedIDs(args.event.PrevPartitions, getAllPartitionIDs(args.event.TableInfo))
-	for _, id := range droppedIDs {
-		delete(args.partitionMap[args.event.TableID], id)
-	}
-}
-
-func updateSchemaMetadataForTruncateTablePartition(args updateSchemaMetadataFuncArgs) {
-	tableID := args.event.TableID
-	physicalIDs := getAllPartitionIDs(args.event.TableInfo)
-	droppedIDs := getDroppedIDs(args.event.PrevPartitions, physicalIDs)
-	for _, id := range droppedIDs {
-		delete(args.partitionMap[tableID], id)
-	}
-	newCreatedIDs := getCreatedIDs(args.event.PrevPartitions, physicalIDs)
-	for _, id := range newCreatedIDs {
-		args.partitionMap[tableID][id] = nil
-	}
+func updateSchemaMetadataForPartitions(args updateSchemaMetadataFuncArgs) {
+	args.setPartitions(args.event.TableID, args.event.TableInfo.Partition)
 }
 
 func updateSchemaMetadataForExchangeTablePartition(args updateSchemaMetadataFuncArgs) {
@@ -1849,11 +1853,8 @@ func updateSchemaMetadataForExchangeTablePartition(args updateSchemaMetadataFunc
 	partitionTableID := args.event.ExtraTableID
 	targetPartitionID := droppedIDs[0]
 	args.removeTableFromDB(normalTableID, normalSchemaID)
-	delete(args.tableMap, normalTableID)
-	args.addTableToDB(targetPartitionID, normalSchemaID)
-	args.tableMap[targetPartitionID] = normalTable
-	delete(args.partitionMap[partitionTableID], targetPartitionID)
-	args.partitionMap[partitionTableID][normalTableID] = nil
+	args.addTableToDB(targetPartitionID, normalTable)
+	args.setPartitions(partitionTableID, args.event.TableInfo.Partition)
 }
 
 func updateSchemaMetadataForRenameTables(args updateSchemaMetadataFuncArgs) {
@@ -1887,15 +1888,6 @@ func updateSchemaMetadataForRecoverSchema(args updateSchemaMetadataFuncArgs) {
 		return
 	}
 	updateSchemaMetadataForCreateTables(args)
-}
-
-func updateSchemaMetadataForReorganizePartition(args updateSchemaMetadataFuncArgs) {
-	tableID := args.event.TableID
-	physicalIDs := getAllPartitionIDs(args.event.TableInfo)
-	droppedIDs := getDroppedIDs(args.event.PrevPartitions, physicalIDs)
-	args.partitionMap[tableID].RemovePartitionIDs(droppedIDs...)
-	newCreatedIDs := getCreatedIDs(args.event.PrevPartitions, physicalIDs)
-	args.partitionMap[tableID].AddPartitionIDs(newCreatedIDs...)
 }
 
 func updateSchemaMetadataForAlterTablePartitioning(args updateSchemaMetadataFuncArgs) {

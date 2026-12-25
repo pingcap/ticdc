@@ -394,6 +394,84 @@ func TestFailedRefreshIsolatesProgress(t *testing.T) {
 	}
 }
 
+func TestPitrLookupAcrossOrdinaryDDL(t *testing.T) {
+	path := t.TempDir()
+	p := newPersistentStorageForTest(path, []mockDBInfo{{
+		dbInfo: &model.DBInfo{ID: 10, Name: ast.NewCIStr("shop")},
+		tables: []*model.TableInfo{
+			newEligibleTableInfoForTest(11, "A"),
+			newEligibleTableInfoForTest(12, "B"),
+			newEligiblePartitionTableInfoForTest(20, "p", []model.PartitionDefinition{{ID: 21}, {ID: 22}}),
+		},
+	}})
+	defer func() { require.NoError(t, p.close()) }()
+	check := func(id int64, name string, want ...int64) {
+		raw := &PersistedDDLEvent{Catalog: []SchemaCatalog{{
+			SchemaID: 10, Tables: []*model.TableInfo{newEligibleTableInfoForTest(id, name)},
+		}}}
+		require.NoError(t, p.captureCatalogBefore(raw, 10, id))
+		var got []int64
+		for _, old := range raw.CatalogBefore {
+			got = append(got, old.TableID)
+		}
+		require.Equal(t, want, got)
+	}
+	// Warm both lookups before the owners change.
+	check(21, "a", 11, 20)
+	require.NoError(t, p.handleDDLJob(buildRenameTablesJobForTest(
+		[]int64{10, 10}, []int64{10, 10}, []int64{11, 12},
+		[]string{"shop", "shop"}, []string{"A", "B"}, []string{"B", "A"}, 100)))
+	check(21, "b", 11, 20)
+	require.NoError(t, p.handleDDLJob(buildExchangePartitionJobForTest(10, 11, 20, "p", []int64{11, 22}, 110)))
+	require.NoError(t, p.handleDDLJob(buildTruncatePartitionJobForTest(10, 20, "p", []int64{11, 23}, 120)))
+	verify := func() {
+		check(11, "B", 20, 21)
+		check(23, "a", 12, 20)
+		check(22, "free")
+	}
+	verify()
+	require.NoError(t, p.close())
+	p = loadPersistentStorageFromPathForTest(path, 120)
+	verify()
+	require.NoError(t, p.handleDDLJob(buildDropSchemaJobForTest(10, 130)))
+	check(11, "b")
+}
+
+func BenchmarkCatalogTableRefresh(b *testing.B) {
+	for _, size := range []int{1000, 10000, 100000} {
+		b.Run(fmt.Sprint(size), func(b *testing.B) {
+			db := &BasicDatabaseInfo{Tables: make(map[int64]bool, size)}
+			p := &persistentStorage{
+				databaseMap:  map[int64]*BasicDatabaseInfo{1: db},
+				tableMap:     make(map[int64]*BasicTableInfo, size),
+				partitionMap: make(map[int64]BasicPartitionInfo),
+			}
+			for id := int64(1); id <= int64(size); id++ {
+				db.Tables[id] = true
+				p.tableMap[id] = &BasicTableInfo{SchemaID: 1, Name: fmt.Sprintf("t%d", id)}
+				if id%10 == 0 {
+					p.partitionMap[id] = BasicPartitionInfo{id + 1000000: nil, id + 2000000: nil}
+				}
+			}
+			var batch []*model.TableInfo
+			for i := size + 1; i <= size+100; i++ {
+				batch = append(batch, newEligibleTableInfoForTest(int64(i), fmt.Sprintf("t%d", i)))
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				// Include the first lookup after a cold start in every batch.
+				db.tableIDsByName, p.partitionOwners = nil, nil
+				for _, table := range batch {
+					raw := &PersistedDDLEvent{Catalog: []SchemaCatalog{{SchemaID: 1, Tables: []*model.TableInfo{table}}}}
+					if err := p.captureCatalogBefore(raw, 1, table.ID); err != nil {
+						b.Fatal(err)
+					}
+				}
+			}
+		})
+	}
+}
+
 func BenchmarkCatalogDispatcherLookup(b *testing.B) {
 	for _, size := range []int{1000, 10000} {
 		b.Run(fmt.Sprint(size), func(b *testing.B) {

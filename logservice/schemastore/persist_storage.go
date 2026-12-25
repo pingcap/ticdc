@@ -85,6 +85,8 @@ type persistentStorage struct {
 	tableMap map[int64]*BasicTableInfo
 
 	partitionMap map[int64]BasicPartitionInfo
+	// Built lazily for physical IDs that can change owners during restore.
+	partitionOwners map[int64]int64
 
 	// schemaID -> database info
 	// it contains all databases and deleted databases
@@ -248,6 +250,7 @@ func (p *persistentStorage) initializeFromKVStorage(ctx context.Context, dbPath 
 		return err
 	}
 
+	p.partitionOwners = nil
 	p.gcTs = gcTs
 	p.upperBound = UpperBoundMeta{
 		FinishedDDLTs: 0,
@@ -263,6 +266,7 @@ func (p *persistentStorage) initializeFromKVStorage(ctx context.Context, dbPath 
 }
 
 func (p *persistentStorage) initializeFromDisk() {
+	p.partitionOwners = nil
 	cleanObsoleteData(p.db, 0, p.gcTs)
 
 	storageSnap := p.db.NewSnapshot()
@@ -960,10 +964,11 @@ func (p *persistentStorage) applyPersistedDDL(ddlEvent *PersistedDDLEvent) {
 	})
 
 	handler.updateSchemaMetadataFunc(updateSchemaMetadataFuncArgs{
-		event:        ddlEvent,
-		databaseMap:  p.databaseMap,
-		tableMap:     p.tableMap,
-		partitionMap: p.partitionMap,
+		event:           ddlEvent,
+		databaseMap:     p.databaseMap,
+		tableMap:        p.tableMap,
+		partitionMap:    p.partitionMap,
+		partitionOwners: p.partitionOwners,
 	})
 }
 

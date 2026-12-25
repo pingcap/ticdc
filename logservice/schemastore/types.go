@@ -169,6 +169,8 @@ type UpperBoundMeta struct {
 type BasicDatabaseInfo struct {
 	Name   string
 	Tables map[int64]bool
+	// Built on the first table refresh that needs to find a previous name.
+	tableIDsByName map[string]int64
 }
 
 //msgp:ignore BasicTableInfo

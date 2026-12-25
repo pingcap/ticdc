@@ -36,13 +36,41 @@ func catalogPhysicalIDs(info *model.TableInfo) []int64 {
 	return []int64{info.ID}
 }
 
+// Both reverse lookups require p.mu. Build once on demand and keep them
+// current through the same DDL handlers that update the forward maps.
+func (p *persistentStorage) previousNameOwner(schemaID int64, name string) int64 {
+	db := p.databaseMap[schemaID]
+	if db == nil {
+		return 0
+	}
+	if db.tableIDsByName == nil {
+		db.tableIDsByName = make(map[string]int64, len(db.Tables))
+		for id := range db.Tables {
+			db.tableIDsByName[strings.ToLower(p.tableMap[id].Name)] = id
+		}
+	}
+	return db.tableIDsByName[name]
+}
+
+func (p *persistentStorage) partitionOwner(id int64) int64 {
+	if p.partitionOwners == nil && len(p.partitionMap) > 0 {
+		p.partitionOwners = make(map[int64]int64, len(p.partitionMap))
+		for owner, parts := range p.partitionMap {
+			for part := range parts {
+				p.partitionOwners[part] = owner
+			}
+		}
+	}
+	return p.partitionOwners[id]
+}
+
 // Refresh only the notified scope. BR refreshes the destination before it
 // permits writes. A source-first removal drains the old dispatcher at its
 // barrier. The destination admits the ID at refresh or unlock.
 // A destination-first refresh must also retire any prior local owner.
 func (p *persistentStorage) captureCatalogBefore(raw *PersistedDDLEvent, schemaID, tableID int64) error {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
+	p.mu.Lock()
+	defer p.mu.Unlock()
 
 	selected := make(map[int64]bool)
 	if tableID > 0 {
@@ -68,7 +96,6 @@ func (p *persistentStorage) captureCatalogBefore(raw *PersistedDDLEvent, schemaI
 	}
 
 	physical := make(map[int64]bool)
-	var checkPartitions bool
 	for _, db := range raw.Catalog {
 		for _, info := range db.Tables {
 			old := p.tableMap[info.ID]
@@ -76,14 +103,9 @@ func (p *persistentStorage) captureCatalogBefore(raw *PersistedDDLEvent, schemaI
 				selected[info.ID] = true
 			}
 			// A table marker may replace the old binding under the same name.
-			if tableID > 0 && (old == nil || old.SchemaID != db.SchemaID || !strings.EqualFold(old.Name, info.Name.O)) {
-				if prev := p.databaseMap[db.SchemaID]; prev != nil {
-					for id := range prev.Tables {
-						if t := p.tableMap[id]; t != nil && strings.EqualFold(t.Name, info.Name.O) {
-							selected[id] = true
-							break
-						}
-					}
+			if tableID > 0 && (old == nil || old.SchemaID != db.SchemaID || strings.ToLower(old.Name) != info.Name.L) {
+				if id := p.previousNameOwner(db.SchemaID, info.Name.L); id != 0 {
+					selected[id] = true
 				}
 			}
 			for _, id := range catalogPhysicalIDs(info) {
@@ -93,21 +115,10 @@ func (p *persistentStorage) captureCatalogBefore(raw *PersistedDDLEvent, schemaI
 				physical[id] = true
 				if p.tableMap[id] != nil {
 					selected[id] = true
-				} else if _, own := p.partitionMap[info.ID][id]; !own {
-					checkPartitions = true
-				}
-			}
-		}
-	}
-	if schemaID > 0 && checkPartitions {
-		for id, partitions := range p.partitionMap {
-			if selected[id] {
-				continue
-			}
-			for pid := range partitions {
-				if physical[pid] {
-					selected[id] = true
-					break
+				} else if _, own := p.partitionMap[info.ID][id]; !own && schemaID > 0 {
+					if owner := p.partitionOwner(id); owner != 0 {
+						selected[owner] = true
+					}
 				}
 			}
 		}
