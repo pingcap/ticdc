@@ -21,6 +21,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/golang/mock/gomock"
@@ -561,6 +562,178 @@ func TestStopTaskUsesSubscribedSpanFilterLoop(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, SubscriptionID(1), req.subID)
 	require.True(t, req.filterLoop)
+}
+
+func TestStaleRegionRetryWithFullQueue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, group := newSplitSubscriptionForTest(t, nil, nil)
+		defer client.cancel()
+		sub := group.parent
+		locked := sub.rangeLock.LockRange(client.ctx, []byte("m"), []byte("t"), 2, 10)
+		require.Equal(t, regionlock.LockRangeStatusSuccess, locked.Status)
+		region := newRegionInfo(tikv.NewRegionVerID(1, 1, 9), sub.span, nil, sub, false)
+
+		// The worker must return before the consumer makes room for its retry.
+		client.rangeTaskCh = make(chan rangeTask, 1)
+		client.rangeTaskCh <- rangeTask{}
+		done := make(chan struct{})
+		go func() {
+			client.scheduleRegionRequest(client.ctx, region)
+			close(done)
+		}()
+		synctest.Wait()
+		select {
+		case <-done:
+		default:
+			t.Fatal("stale Region blocked on the full range task queue")
+		}
+
+		// Keep the queue full until both retries are due. Neither gap may be lost.
+		time.Sleep(regionRecoveryBaseDelay)
+		synctest.Wait()
+		<-client.rangeTaskCh
+		var gaps []heartbeatpb.TableSpan
+		for range 2 {
+			synctest.Wait()
+			require.Len(t, client.rangeTaskCh, 1)
+			retry := <-client.rangeTaskCh
+			require.Same(t, sub, retry.subscribedSpan)
+			gaps = append(gaps, retry.span)
+		}
+		require.ElementsMatch(t, []heartbeatpb.TableSpan{
+			{StartKey: []byte("a"), EndKey: []byte("m")},
+			{StartKey: []byte("t"), EndKey: []byte("z")},
+		}, gaps)
+	})
+}
+
+func TestStaleRegionRetryBounds(t *testing.T) {
+	cache, cluster := newTwoRegionCache(t)
+	cluster.Merge(11, 12)
+	synctest.Test(t, func(t *testing.T) {
+		client, group := newSplitSubscriptionForTest(t, nil, nil)
+		defer client.cancel()
+		client.upstream.regionCache = cache
+		sub := group.parent
+		// PD returns [a,z) after clipping to the subscription. Of its three
+		// gaps [a,c), [e,q), [s,z), only [g,m) belongs to this task.
+		left := sub.rangeLock.LockRange(client.ctx, []byte("c"), []byte("e"), 21, 10)
+		right := sub.rangeLock.LockRange(client.ctx, []byte("q"), []byte("s"), 22, 10)
+		require.Equal(t, regionlock.LockRangeStatusSuccess, left.Status)
+		require.Equal(t, regionlock.LockRangeStatusSuccess, right.Status)
+		task := rangeTask{
+			span:           heartbeatpb.TableSpan{StartKey: []byte("g"), EndKey: []byte("m")},
+			subscribedSpan: sub,
+			filterLoop:     true,
+			priority:       ScanPriorityHigh,
+		}
+		for range 2 {
+			require.NoError(t, client.divideSpanAndScheduleRegionRequests(client.ctx, task))
+		}
+		require.Empty(t, client.rangeTaskCh)
+		time.Sleep(2 * regionRecoveryBaseDelay)
+		synctest.Wait()
+		require.Len(t, client.rangeTaskCh, 1)
+		retry := <-client.rangeTaskCh
+		require.Equal(t, task, retry)
+
+		// After the old locks drain, the retry must cover the entire merged Region.
+		sub.rangeLock.UnlockRange([]byte("c"), []byte("e"), 21, 10)
+		sub.rangeLock.UnlockRange([]byte("q"), []byte("s"), 22, 10)
+		require.NoError(t, client.divideSpanAndScheduleRegionRequests(client.ctx, retry))
+		require.Equal(t, 1, client.regionScheduler.taskQueue.Len())
+		region := popRegionPriorityTask(t, client.regionScheduler.taskQueue).regionInfo
+		require.Equal(t, sub.span.StartKey, region.span.StartKey)
+		require.Equal(t, sub.span.EndKey, region.span.EndKey)
+		require.Empty(t, sub.rangeLock.IterAll(nil).UnLockedRanges)
+	})
+}
+
+func TestStaleRegionRetryPreservesOtherGaps(t *testing.T) {
+	// Keep a pre-split view for the stale response to the middle task.
+	stale, _ := newSingleRegionCache(t)
+	current, cluster := newSingleRegionCache(t)
+	for i, key := range []string{"c", "g", "m", "t"} {
+		id := uint64(11 + i)
+		cluster.SplitRaw(id, id+1, []byte(key), []uint64{id + 100}, id+100)
+	}
+
+	synctest.Test(t, func(t *testing.T) {
+		client, group := newSplitSubscriptionForTest(t, nil, nil)
+		defer client.cancel()
+		sub := group.parent
+		queue := client.regionScheduler.taskQueue
+		schedule := func(cache *tikv.RegionCache, task rangeTask) {
+			t.Helper()
+			client.upstream.regionCache = cache
+			require.NoError(t, client.divideSpanAndScheduleRegionRequests(client.ctx, task))
+		}
+		schedule(current, rangeTask{span: sub.span, subscribedSpan: sub, priority: ScanPriorityHigh})
+		require.Equal(t, 5, queue.Len())
+		require.Empty(t, sub.rangeLock.IterAll(nil).UnLockedRanges)
+
+		// Fail alternating Regions, leaving [c,g) and [m,t) locked.
+		const advancedTs = uint64(100)
+		for range 5 {
+			region := popRegionPriorityTask(t, queue).regionInfo
+			switch string(region.span.StartKey) {
+			case "a", "g", "t":
+				err := &eventError{err: &cdcpb.Error{EpochNotMatch: &errorpb.EpochNotMatch{}}}
+				client.failureHandler.Report(newRegionErrorInfo(region, err))
+			default:
+				region.lockedRangeState.ResolvedTs.Store(advancedTs)
+			}
+		}
+		require.Len(t, sub.rangeLock.IterAll(nil).UnLockedRanges, 3)
+		failures := client.failureHandler.cache.popBatch(0)
+		require.Len(t, failures, 3)
+		for _, failure := range failures {
+			require.NoError(t, client.failureHandler.handleError(client.ctx, failure))
+		}
+		time.Sleep(regionRecoveryBaseDelay)
+		synctest.Wait()
+		require.Len(t, client.rangeTaskCh, 3)
+		tasks := make(map[string]rangeTask)
+		for range 3 {
+			task := <-client.rangeTaskCh
+			tasks[string(task.span.StartKey)] = task
+		}
+		for start, end := range map[string]string{"a": "c", "g": "m", "t": "z"} {
+			require.Equal(t, []byte(end), tasks[start].span.EndKey)
+		}
+
+		// The stale Region spans all three gaps. Only [g,m) needs a new task.
+		schedule(stale, tasks["g"])
+		time.Sleep(2 * regionRecoveryBaseDelay)
+		synctest.Wait()
+		require.Len(t, client.rangeTaskCh, 1)
+		middle := <-client.rangeTaskCh
+		require.Equal(t, tasks["g"], middle)
+
+		resumeRange := func(task rangeTask) {
+			t.Helper()
+			schedule(current, task)
+			require.Equal(t, 1, queue.Len())
+			region := popRegionPriorityTask(t, queue).regionInfo
+			require.Equal(t, task.span.StartKey, region.span.StartKey)
+			require.Equal(t, task.span.EndKey, region.span.EndKey)
+			region.lockedRangeState.ResolvedTs.Store(advancedTs)
+		}
+		// The original side tasks recover independently, but the middle gap
+		// must still hold back the subscription's resolved timestamp.
+		resumeRange(tasks["a"])
+		resumeRange(tasks["t"])
+		holes := sub.rangeLock.IterAll(nil).UnLockedRanges
+		require.Len(t, holes, 1)
+		require.Equal(t, middle.span.StartKey, holes[0].Span.StartKey)
+		require.Equal(t, middle.span.EndKey, holes[0].Span.EndKey)
+		require.Equal(t, sub.startTs, sub.rangeLock.ResolvedTs())
+
+		resumeRange(middle)
+		require.Empty(t, sub.rangeLock.IterAll(nil).UnLockedRanges)
+		require.Equal(t, 5, sub.rangeLock.Len())
+		require.Equal(t, advancedTs, sub.rangeLock.ResolvedTs())
+	})
 }
 
 func TestRegionFailureHandlerQueuesCanceledError(t *testing.T) {

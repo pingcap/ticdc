@@ -503,13 +503,20 @@ func (s *subscriptionClient) divideSpanAndScheduleRegionRequests(
 		verID := tikv.NewRegionVerID(regionMeta.Id, regionMeta.RegionEpoch.ConfVer, regionMeta.RegionEpoch.Version)
 		regionInfo := newRegionInfo(verID, intersectSpan, nil, subscribedSpan, task.filterLoop)
 		regionInfo.scanPriority = normalizeScanPriority(task.priority)
-		s.scheduleRegionRequest(ctx, regionInfo)
+		s.scheduleRegionRequestForSpan(ctx, regionInfo, task.span)
 	})
 }
 
-// scheduleRegionRequest locks the region's range before submitting it to the
-// request scheduler.
+// A direct Region retry owns the entire range of the failed request.
 func (s *subscriptionClient) scheduleRegionRequest(ctx context.Context, region regionInfo) {
+	s.scheduleRegionRequestForSpan(ctx, region, region.span)
+}
+
+// Lock the full subscribed part of the Region even when a smaller range task
+// discovers it after a merge. Only stale retries are limited to the task's span.
+func (s *subscriptionClient) scheduleRegionRequestForSpan(
+	ctx context.Context, region regionInfo, requested heartbeatpb.TableSpan,
+) {
 	lockRangeResult := region.subscribedSpan.rangeLock.LockRange(
 		ctx, region.span.StartKey, region.span.EndKey, region.verID.GetID(), region.verID.GetVer())
 
@@ -531,11 +538,20 @@ func (s *subscriptionClient) scheduleRegionRequest(ctx context.Context, region r
 		s.regionScheduler.Submit(region)
 	case regionlock.LockRangeStatusStale:
 		for _, r := range lockRangeResult.RetryRanges {
-			s.scheduleRangeRequest(ctx, rangeTask{
-				span:           r,
+			gap := common.GetIntersectSpan(requested, r)
+			if common.IsEmptySpan(gap) {
+				continue
+			}
+			task := rangeTask{
+				span:           gap,
 				subscribedSpan: region.subscribedSpan,
 				filterLoop:     region.filterLoop,
 				priority:       region.scanPriority,
+			}
+			// Never wait for space in rangeTaskCh while holding a range worker
+			// slot. Its only consumer may be waiting for that slot.
+			s.failureHandler.scheduleRecovery(ctx, task.subscribedSpan, gap, 0, func() {
+				s.scheduleRangeRequest(ctx, task)
 			})
 		}
 	default:
