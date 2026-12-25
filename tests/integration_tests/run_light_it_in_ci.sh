@@ -32,7 +32,7 @@ group_num=${group#G}
 # 4 CPU, 16 Gi memory.
 mysql_groups=(
 	# G00
-	'pitr_restore event_filter charset_gbk changefeed_finish sql_mode changefeed_reconstruct fail_over_ddl_A'
+	'tidb_shared_schema_guard pitr_restore event_filter charset_gbk changefeed_finish sql_mode changefeed_reconstruct fail_over_ddl_A'
 	# G01
 	'common_1 large_txn large_txn_split foreign_key changefeed_pause_resume fail_over_ddl_B'
 	# G02
@@ -61,7 +61,7 @@ mysql_groups=(
 	# G13
 	'cli_with_auth fail_over_ddl_N maintainer_failover_when_operator cli_missing_keyspace_error changefeed_query_toml_api'
 	# G14
-	"batch_add_table batch_update_to_no_batch batch_dml_with_filter fail_over_ddl_O"
+	'batch_add_table batch_update_to_no_batch batch_dml_with_filter fail_over_ddl_O mysql_txn_order'
 	# G15
 	'split_region changefeed_resume_with_checkpoint_ts autorandom gc_safepoint foreign_key_check old_arch_compatibility bootstrap_retry_after_error'
 )
@@ -71,7 +71,7 @@ mysql_groups=(
 # 6 CPU, 16 Gi memory.
 kafka_groups=(
 	# G00
-	'event_filter charset_gbk changefeed_finish changefeed_reconstruct fail_over_ddl_A'
+	'event_filter ignore_update_only_columns charset_gbk changefeed_finish changefeed_reconstruct fail_over_ddl_A'
 	# G01
 	'foreign_key common_1 changefeed_pause_resume fail_over_ddl_B'
 	# G02
