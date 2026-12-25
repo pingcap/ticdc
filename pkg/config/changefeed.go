@@ -347,8 +347,8 @@ func (info *ChangeFeedInfo) NeedBlockGC() bool {
 
 func (info *ChangeFeedInfo) isFailedByGC() bool {
 	if info.Error == nil {
-		log.Panic("changefeed info is not consistent",
-			zap.Any("state", info.State), zap.Any("error", info.Error))
+		// An unknown failure cause is insufficient grounds to remove protection.
+		return false
 	}
 	return errors.IsChangefeedGCFastFailErrorCode(errors.RFCErrorCode(info.Error.Code))
 }

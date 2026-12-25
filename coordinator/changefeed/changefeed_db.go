@@ -21,6 +21,7 @@ import (
 	"github.com/pingcap/log"
 	"github.com/pingcap/ticdc/pkg/common"
 	"github.com/pingcap/ticdc/pkg/config"
+	"github.com/pingcap/ticdc/pkg/config/kerneltype"
 	"github.com/pingcap/ticdc/pkg/metrics"
 	"github.com/pingcap/ticdc/pkg/node"
 	"github.com/pingcap/ticdc/pkg/scheduler/replica"
@@ -38,7 +39,9 @@ type ChangefeedDB struct {
 
 	// stopped changefeeds that failed, stopped or finished
 	stopped map[common.ChangeFeedID]*Changefeed
-	lock    sync.RWMutex
+	// A removed feed may have been protected by the previous coordinator.
+	pendingGCCleanup map[common.KeyspaceMeta]struct{}
+	lock             sync.RWMutex
 }
 
 func NewChangefeedDB(version int64) *ChangefeedDB {
@@ -50,6 +53,7 @@ func NewChangefeedDB(version int64) *ChangefeedDB {
 		changefeeds:            make(map[common.ChangeFeedID]*Changefeed),
 		changefeedDisplayNames: make(map[common.ChangeFeedDisplayName]common.ChangeFeedID),
 		stopped:                make(map[common.ChangeFeedID]*Changefeed),
+		pendingGCCleanup:       make(map[common.KeyspaceMeta]struct{}),
 	}
 	db.ReplicationDB = replica.NewReplicationDB[common.ChangeFeedID, *Changefeed](db.id,
 		db.withRLock, replica.NewEmptyChecker)
@@ -131,13 +135,17 @@ func (db *ChangefeedDB) StopByChangefeedID(cfID common.ChangeFeedID, remove bool
 		cf.SetNodeID("")
 	}
 
+	info := cf.GetInfo()
 	if remove {
 		log.Info("remove changefeed", zap.String("changefeed", cf.ID.String()))
+		if kerneltype.IsNextGen() && info != nil {
+			meta := common.KeyspaceMeta{ID: info.KeyspaceID, Name: cfID.Keyspace()}
+			db.pendingGCCleanup[meta] = struct{}{}
+		}
 		delete(db.changefeeds, cfID)
 		delete(db.changefeedDisplayNames, cf.ID.DisplayName)
 		delete(db.stopped, cfID)
 
-		info := cf.GetInfo()
 		if info != nil {
 			_, downstreamType := config.ParseSinkURI(info.SinkURI)
 			ChangefeedDownstreamInfoGauge.DeleteLabelValues(
@@ -152,7 +160,7 @@ func (db *ChangefeedDB) StopByChangefeedID(cfID common.ChangeFeedID, remove bool
 	}
 
 	keyspaceID := common.DefaultKeyspaceID
-	if info := cf.GetInfo(); info != nil {
+	if info != nil {
 		keyspaceID = info.KeyspaceID
 	}
 	ChangefeedStatusGauge.DeleteLabelValues(
@@ -265,6 +273,22 @@ func (db *ChangefeedDB) Foreach(fn func(*Changefeed)) {
 	}
 }
 
+// Resume publishes the persisted owner and restart point together with a fresh
+// backoff baseline. No PD or metadata calls run under the feed's status lock.
+func (db *ChangefeedDB) Resume(cf *Changefeed, info *config.ChangeFeedInfo, checkpointTs uint64, overwrite bool) {
+	db.lock.Lock()
+	defer db.lock.Unlock()
+	cf.statusMu.Lock()
+	defer cf.statusMu.Unlock()
+	status := cf.GetStatusForResume()
+	status.CheckpointTs = checkpointTs
+	cf.info.Store(info)
+	cf.lastResumeEpoch = info.Epoch
+	cf.status.Store(status)
+	cf.SetLastSavedCheckPointTs(checkpointTs)
+	db.moveToSchedulingQueueLocked(cf.ID, true, overwrite)
+}
+
 // MoveToSchedulingQueue moves a changefeed to the absent map, and waiting for scheduling
 func (db *ChangefeedDB) MoveToSchedulingQueue(
 	id common.ChangeFeedID,
@@ -273,7 +297,10 @@ func (db *ChangefeedDB) MoveToSchedulingQueue(
 ) {
 	db.lock.Lock()
 	defer db.lock.Unlock()
+	db.moveToSchedulingQueueLocked(id, resetBackoff, overwriteCheckpointTs)
+}
 
+func (db *ChangefeedDB) moveToSchedulingQueueLocked(id common.ChangeFeedID, resetBackoff, overwriteCheckpointTs bool) {
 	cf := db.changefeeds[id]
 	if cf != nil {
 		// Reset the backoff if resetBackoff is true.
@@ -285,6 +312,10 @@ func (db *ChangefeedDB) MoveToSchedulingQueue(
 			cf.backoff.checkpointTs = cf.GetStatus().CheckpointTs
 			// Clear any in-progress restarting marker so the next run starts cleanly.
 			cf.backoff.StartFinished()
+		} else if cf.backoff.failed.Load() {
+			// A later heartbeat already failed this feed while Warning was queued.
+			// Keep it stopped until the failure is persisted.
+			return
 		}
 		delete(db.stopped, id)
 		info := cf.GetInfo()
@@ -342,6 +373,15 @@ func (db *ChangefeedDB) CalculateGlobalGCSafepoint() uint64 {
 		}
 	}
 	return minCpts
+}
+
+// TakePendingKeyspaceGCCleanup transfers the removed feeds' keyspaces to the GC worker.
+func (db *ChangefeedDB) TakePendingKeyspaceGCCleanup() map[common.KeyspaceMeta]struct{} {
+	db.lock.Lock()
+	defer db.lock.Unlock()
+	pending := db.pendingGCCleanup
+	db.pendingGCCleanup = make(map[common.KeyspaceMeta]struct{})
+	return pending
 }
 
 // CalculateKeyspaceGCBarrier calculates the minimum keyspace-based checkpointTs of all changefeeds that replicating the upstream TiDB cluster.

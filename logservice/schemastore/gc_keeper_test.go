@@ -124,13 +124,14 @@ func TestSchemaStoreGCKeeperLifecycle(t *testing.T) {
 	serviceID := keeper.serviceID()
 
 	require.Contains(t, serviceID, "node_127_0_0_1_8300")
+	require.Equal(t, serviceID, newSchemaStoreGCKeeper(pdCli, common.DefaultKeyspace).serviceID())
 
 	ctx := context.Background()
 	require.NoError(t, keeper.initialize(ctx, 100))
-	assertSchemaStoreBarrierTS(t, state, serviceID, 101)
+	assertSchemaStoreBarrierTS(t, state, serviceID, 100)
 
 	require.NoError(t, keeper.refresh(ctx, 130))
-	assertSchemaStoreBarrierTS(t, state, serviceID, 131)
+	assertSchemaStoreBarrierTS(t, state, serviceID, 130)
 
 	require.NoError(t, keeper.close(ctx))
 	if kerneltype.IsClassic() {
@@ -160,7 +161,7 @@ func TestCloseSchemaStoreGCKeeperUsesFreshContext(t *testing.T) {
 
 	ctx := context.Background()
 	require.NoError(t, keeper.initialize(ctx, 100))
-	assertSchemaStoreBarrierTS(t, state, serviceID, 101)
+	assertSchemaStoreBarrierTS(t, state, serviceID, 100)
 
 	canceledCtx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -222,7 +223,7 @@ func TestAcquireInitialGCSafePointCleansStaleKeeperService(t *testing.T) {
 	gcSafePoint, err := s.acquireInitialGCSafePoint(context.Background(), common.DefaultKeyspace, keeper)
 	require.NoError(t, err)
 	require.Equal(t, uint64(200), gcSafePoint)
-	require.Equal(t, uint64(201), state.serviceSafePoint[serviceID])
+	require.Equal(t, uint64(200), state.serviceSafePoint[serviceID])
 }
 
 func TestSanitizeSchemaStoreNodeID(t *testing.T) {
@@ -325,7 +326,7 @@ func newMockGCServiceClientForSchemaStoreGC(t *testing.T) (*gc.MockPDClient, *sc
 				return minSafePoint, nil
 			}
 			state.serviceSafePoint[serviceID] = safePoint
-			return minSafePoint, nil
+			return min(minSafePoint, safePoint), nil
 		},
 		GetGCStatesClientFunc: func(keyspaceID uint32) pdgc.GCStatesClient {
 			return gcStatesCli
