@@ -386,7 +386,7 @@ func readDDLHistory(
 		if err != nil {
 			log.Fatal("new iterator failed", zap.Error(err))
 		}
-		defer snapIter.Close()
+		defer func() { _ = snapIter.Close() }()
 		for snapIter.First(); snapIter.Valid(); snapIter.Next() {
 			ddlValue := snapIter.Value()
 			ddlValue, err = decryptValueIfNeeded(snapIter.Key(), ddlValue, encMgr, keyspaceID)

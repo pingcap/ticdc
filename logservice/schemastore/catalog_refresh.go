@@ -210,18 +210,18 @@ func updateSchemaMetadataForCatalog(args updateSchemaMetadataFuncArgs) {
 
 // A present ID with no definition is a deletion. Install the new owners
 // last so a move or exchange contributes exactly one history entry per ID.
-func (raw *PersistedDDLEvent) catalogEntries() map[int64]catalogEntry {
-	if raw.catalogIndex != nil {
-		return raw.catalogIndex.entries
+func (e *PersistedDDLEvent) catalogEntries() map[int64]catalogEntry {
+	if e.catalogIndex != nil {
+		return e.catalogIndex.entries
 	}
-	entries := make(map[int64]catalogEntry, len(raw.CatalogBefore))
-	for _, old := range raw.CatalogBefore {
+	entries := make(map[int64]catalogEntry, len(e.CatalogBefore))
+	for _, old := range e.CatalogBefore {
 		for _, id := range old.PhysicalIDs {
 			entries[id] = catalogEntry{}
 		}
 	}
-	for i := range raw.Catalog {
-		db := &raw.Catalog[i]
+	for i := range e.Catalog {
+		db := &e.Catalog[i]
 		for _, info := range db.Tables {
 			for _, id := range catalogPhysicalIDs(info) {
 				entries[id] = catalogEntry{db, info}
@@ -296,17 +296,17 @@ func (p *persistentStorage) isCatalogRefreshAt(tableID int64, ts uint64) bool {
 
 // Single-table refreshes are already cheap to decode. Only share a
 // dispatcher index when a refresh spans multiple tables or partitions.
-func (raw *PersistedDDLEvent) needsCatalogIndex() bool {
-	if model.ActionType(raw.Type) != model.ActionRefreshMeta {
+func (e *PersistedDDLEvent) needsCatalogIndex() bool {
+	if model.ActionType(e.Type) != model.ActionRefreshMeta {
 		return false
 	}
-	if len(raw.CatalogBefore) > 1 || len(raw.CatalogBefore) == 1 && len(raw.CatalogBefore[0].PhysicalIDs) > 1 {
+	if len(e.CatalogBefore) > 1 || len(e.CatalogBefore) == 1 && len(e.CatalogBefore[0].PhysicalIDs) > 1 {
 		return true
 	}
-	if len(raw.Catalog) != 1 {
-		return len(raw.Catalog) > 1
+	if len(e.Catalog) != 1 {
+		return len(e.Catalog) > 1
 	}
-	tables := raw.Catalog[0].Tables
+	tables := e.Catalog[0].Tables
 	return len(tables) > 1 || len(tables) == 1 && isPartitionTable(tables[0])
 }
 
