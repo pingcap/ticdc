@@ -229,10 +229,9 @@ type SinkConfig struct {
 	// Deprecated since v8.1.1
 	AdvanceTimeoutInSec *uint `toml:"advance-timeout-in-sec" json:"advance-timeout-in-sec,omitempty"`
 
-	// Simple Protocol only config, use to control the behavior of sending bootstrap message.
-	// Note: When one of the following conditions is set to negative value,
-	// bootstrap sending function will be disabled.
-	// SendBootstrapIntervalInSec is the interval in seconds to send bootstrap message.
+	// SendBootstrapIntervalInSec controls periodic bootstrap for Simple.
+	// A nonpositive interval or message count disables periodic sends.
+	// Materialized views still send their schema before the first row of each version.
 	SendBootstrapIntervalInSec *int64 `toml:"send-bootstrap-interval-in-sec" json:"send-bootstrap-interval-in-sec,omitempty"`
 	// SendBootstrapInMsgCount means bootstrap messages are being sent every SendBootstrapInMsgCount row change messages.
 	SendBootstrapInMsgCount *int32 `toml:"send-bootstrap-in-msg-count" json:"send-bootstrap-in-msg-count,omitempty"`
@@ -272,9 +271,7 @@ func (s *SinkConfig) MaskSensitiveData() {
 	}
 }
 
-// ShouldSendBootstrapMsg returns whether the sink should send bootstrap message.
-// Only enable bootstrap sending function for simple protocol
-// and when both send-bootstrap-interval-in-sec and send-bootstrap-in-msg-count are > 0
+// ShouldSendBootstrapMsg reports whether Simple should send periodic bootstrap messages.
 func (s *SinkConfig) ShouldSendBootstrapMsg() bool {
 	if s == nil {
 		return false

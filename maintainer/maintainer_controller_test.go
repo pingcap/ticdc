@@ -1453,7 +1453,7 @@ func TestFinishBootstrap(t *testing.T) {
 			},
 			CheckpointTs: 10,
 		},
-	}, false)
+	}, config.KafkaScheme)
 	_ = msg
 	require.Nil(t, err)
 	require.NotNil(t, s.barrier)
@@ -1475,7 +1475,7 @@ func TestFinishBootstrap(t *testing.T) {
 	require.Equal(t, 0, s.spanController.GetSchedulingSize())
 	require.NotNil(t, s.spanController.GetTaskByID(dispatcherID2))
 
-	postBootstrapRequest, err := s.FinishBootstrap(context.Background(), map[node.ID]*heartbeatpb.MaintainerBootstrapResponse{}, false)
+	postBootstrapRequest, err := s.FinishBootstrap(context.Background(), map[node.ID]*heartbeatpb.MaintainerBootstrapResponse{}, config.KafkaScheme)
 	require.NoError(t, err)
 	require.Nil(t, postBootstrapRequest)
 }
@@ -1502,7 +1502,7 @@ func TestFinishBootstrapReturnsErrorWhenCheckpointMissing(t *testing.T) {
 		"node1": {
 			ChangefeedID: cfID.ToPB(),
 		},
-	}, false)
+	}, config.KafkaScheme)
 	require.Nil(t, postBootstrapRequest)
 	require.Error(t, err)
 	code, ok := cerrors.RFCCode(err)
@@ -1603,7 +1603,7 @@ func TestFinishBootstrapSkipsStaleCreateOperatorForDroppedTable(t *testing.T) {
 
 			_, err := s.FinishBootstrap(context.Background(), map[node.ID]*heartbeatpb.MaintainerBootstrapResponse{
 				"node1": resp,
-			}, false)
+			}, config.KafkaScheme)
 			require.NoError(t, err)
 			require.True(t, s.bootstrapped)
 			require.Nil(t, s.spanController.GetTaskByID(droppedDispatcherID))
@@ -1661,7 +1661,7 @@ func TestFinishBootstrapAdoptsWorkingDispatcherOfTableCreatedAfterStartTs(t *tes
 					}
 					responses := env.bootstrapResponses(nil, spanInfo)
 					responses[env.nodeID].RedoCheckpointTs = 12
-					postBootstrap, err := controller.FinishBootstrap(context.Background(), responses, true)
+					postBootstrap, err := controller.FinishBootstrap(context.Background(), responses, config.MySQLScheme)
 					require.NoError(t, err)
 					// Future table metadata must still be applied by its DDL, not the
 					// schema/name snapshot sent in the post-bootstrap request.
@@ -1754,7 +1754,7 @@ func TestFinishBootstrapReplacesTerminalSpanOfAddedTable(t *testing.T) {
 			terminal := env.bootstrapSpan(env.sourceDispatcherID2, env.sourceSpan2, state)
 			live.CheckpointTs = 25
 			terminal.CheckpointTs = 25
-			_, err := env.controller.FinishBootstrap(context.Background(), env.bootstrapResponses(nil, live, terminal), false)
+			_, err := env.controller.FinishBootstrap(context.Background(), env.bootstrapResponses(nil, live, terminal), config.KafkaScheme)
 			require.NoError(t, err)
 			require.Nil(t, env.controller.spanController.GetTaskByID(env.sourceDispatcherID2))
 			require.NotNil(t, env.controller.spanController.GetTaskByID(env.sourceDispatcherID1))
@@ -1783,7 +1783,7 @@ func TestFinishBootstrapAddedTableHistory(t *testing.T) {
 		appcontext.SetService(appcontext.SchemaStore, schemaStore)
 		spanInfo := env.bootstrapSpan(env.sourceDispatcherID1, env.mergedSpan, heartbeatpb.ComponentState_Working)
 		spanInfo.CheckpointTs = 112
-		_, err := env.controller.FinishBootstrap(context.Background(), env.bootstrapResponses(nil, spanInfo), false)
+		_, err := env.controller.FinishBootstrap(context.Background(), env.bootstrapResponses(nil, spanInfo), config.KafkaScheme)
 		require.ErrorContains(t, err, "txn-order-tables does not support partitioned table")
 		require.True(t, cerrors.ShouldFailChangefeed(err))
 		require.False(t, env.controller.bootstrapped)
@@ -1801,7 +1801,7 @@ func TestFinishBootstrapAddedTableHistory(t *testing.T) {
 		appcontext.SetService(appcontext.SchemaStore, schemaStore)
 		spanInfo := env.bootstrapSpan(env.sourceDispatcherID1, env.mergedSpan, heartbeatpb.ComponentState_Working)
 		spanInfo.CheckpointTs = 112
-		_, err := env.controller.FinishBootstrap(context.Background(), env.bootstrapResponses(nil, spanInfo), false)
+		_, err := env.controller.FinishBootstrap(context.Background(), env.bootstrapResponses(nil, spanInfo), config.KafkaScheme)
 		require.NoError(t, err)
 		require.NotNil(t, env.controller.spanController.GetTaskByID(env.sourceDispatcherID1))
 		require.Equal(t, uint64(112), env.controller.bootstrapAddedTables[common.DefaultMode][1].startTs)
@@ -1818,12 +1818,12 @@ func TestFinishBootstrapAddedTableHistory(t *testing.T) {
 			spanInfo := env.bootstrapSpan(env.sourceDispatcherID1, env.mergedSpan, heartbeatpb.ComponentState_Working)
 			spanInfo.CheckpointTs = 25
 			responses := env.bootstrapResponses(nil, spanInfo)
-			_, err := env.controller.FinishBootstrap(context.Background(), responses, false)
+			_, err := env.controller.FinishBootstrap(context.Background(), responses, config.KafkaScheme)
 			require.ErrorIs(t, err, cerrors.ErrChangefeedRetryable)
 			require.False(t, env.controller.bootstrapped)
 			require.Empty(t, env.controller.spanController.GetTasksByTableID(1))
 			schemaStore.SetResolvedTs(25)
-			_, err = env.controller.FinishBootstrap(context.Background(), responses, false)
+			_, err = env.controller.FinishBootstrap(context.Background(), responses, config.KafkaScheme)
 			require.NoError(t, err)
 			require.NotNil(t, env.controller.spanController.GetTaskByID(env.sourceDispatcherID1))
 		})
@@ -1920,7 +1920,7 @@ func TestFinishBootstrapReplaysAddedTableHistoryThroughCheckpoint(t *testing.T) 
 				otherSpan := common.TableIDToComparableSpan(common.DefaultKeyspaceID, 2)
 				otherSpanInfo := env.bootstrapSpan(env.sourceDispatcherID2, &otherSpan, heartbeatpb.ComponentState_Working)
 				otherSpanInfo.CheckpointTs = 200
-				_, err := env.controller.FinishBootstrap(context.Background(), env.bootstrapResponses(nil, spanInfo, otherSpanInfo), false)
+				_, err := env.controller.FinishBootstrap(context.Background(), env.bootstrapResponses(nil, spanInfo, otherSpanInfo), config.KafkaScheme)
 				require.NoError(t, err)
 				require.Nil(t, env.controller.spanController.GetTaskByID(env.sourceDispatcherID1))
 				require.Empty(t, env.controller.spanController.GetTasksByTableID(otherSpan.TableID))
@@ -1967,7 +1967,7 @@ func TestFinishBootstrapRestoresOperatorsForAddedTable(t *testing.T) {
 				responses[env.nodeID].Spans = []*heartbeatpb.BootstrapTableSpan{spanInfo}
 			}
 			responses[env.nodeID].Operators = []*heartbeatpb.ScheduleDispatcherRequest{req}
-			_, err := env.controller.FinishBootstrap(context.Background(), responses, false)
+			_, err := env.controller.FinishBootstrap(context.Background(), responses, config.KafkaScheme)
 			require.NoError(t, err)
 			require.NotNil(t, env.controller.operatorController.GetOperator(env.sourceDispatcherID1))
 			require.Len(t, env.controller.spanController.GetTasksByTableID(1), 1)
@@ -2008,7 +2008,7 @@ func TestFinishBootstrapDoesNotAdoptDroppedTableWithoutOperator(t *testing.T) {
 			appcontext.SetService(appcontext.SchemaStore, schemaStore)
 			spanInfo := env.bootstrapSpan(env.sourceDispatcherID1, env.mergedSpan, heartbeatpb.ComponentState_Working)
 			spanInfo.CheckpointTs = 25
-			_, err := env.controller.FinishBootstrap(context.Background(), env.bootstrapResponses(nil, spanInfo), false)
+			_, err := env.controller.FinishBootstrap(context.Background(), env.bootstrapResponses(nil, spanInfo), config.KafkaScheme)
 			require.NoError(t, err)
 			require.Nil(t, env.controller.spanController.GetTaskByID(env.sourceDispatcherID1))
 			require.Empty(t, env.controller.spanController.GetTasksByTableID(1))
@@ -2039,7 +2039,7 @@ func TestFinishBootstrapRepairsCoverageAfterRestoredStandaloneRemove(t *testing.
 		env.standaloneRemoveRequest(env.sourceDispatcherID1, env.sourceSpan1),
 	}
 
-	_, err := env.controller.FinishBootstrap(context.Background(), responses, false)
+	_, err := env.controller.FinishBootstrap(context.Background(), responses, config.KafkaScheme)
 	require.NoError(t, err)
 	require.Equal(t, 2, env.controller.spanController.GetReplicatingSize())
 	require.Zero(t, env.controller.spanController.GetAbsentSize())
@@ -2107,7 +2107,7 @@ func TestFinishBootstrapDoesNotRepairDroppedTableAfterRestoredStandaloneRemove(t
 		env.standaloneRemoveRequest(env.sourceDispatcherID1, env.sourceSpan1),
 	}
 
-	_, err := env.controller.FinishBootstrap(context.Background(), responses, false)
+	_, err := env.controller.FinishBootstrap(context.Background(), responses, config.KafkaScheme)
 	require.NoError(t, err)
 	require.Nil(t, env.controller.spanController.GetTaskByID(env.sourceDispatcherID1))
 	require.Zero(t, env.controller.spanController.GetReplicatingSize())
@@ -2147,7 +2147,7 @@ func TestFinishBootstrapRestoresInFlightMergeWithoutDuplicateCoverage(t *testing
 		env.bootstrapSpan(env.sourceDispatcherID1, env.sourceSpan1, heartbeatpb.ComponentState_WaitingMerge),
 		env.bootstrapSpan(env.sourceDispatcherID2, env.sourceSpan2, heartbeatpb.ComponentState_WaitingMerge),
 		env.bootstrapSpan(env.mergedDispatcherID, env.mergedSpan, heartbeatpb.ComponentState_Preparing),
-	), false)
+	), config.KafkaScheme)
 	require.NoError(t, err)
 	require.True(t, env.controller.bootstrapped)
 
@@ -2184,7 +2184,7 @@ func TestFinishBootstrapKeepsOverlapCoveredAfterMergeJournalCleanup(t *testing.T
 		env.bootstrapSpan(env.sourceDispatcherID1, env.sourceSpan1, heartbeatpb.ComponentState_WaitingMerge),
 		env.bootstrapSpan(env.sourceDispatcherID2, env.sourceSpan2, heartbeatpb.ComponentState_WaitingMerge),
 		env.bootstrapSpan(env.mergedDispatcherID, env.mergedSpan, heartbeatpb.ComponentState_Initializing),
-	), false)
+	), config.KafkaScheme)
 	require.NoError(t, err)
 	require.True(t, env.controller.bootstrapped)
 	require.Zero(t, env.controller.spanController.GetAbsentSize())
@@ -2221,7 +2221,7 @@ func TestFinishBootstrapRemovesUnexpectedOverlappingWorkingSpan(t *testing.T) {
 		nil,
 		env.bootstrapSpan(keptDispatcherID, keptSpan, heartbeatpb.ComponentState_Working),
 		env.bootstrapSpan(rejectedDispatcherID, rejectedSpan, heartbeatpb.ComponentState_Working),
-	), false)
+	), config.KafkaScheme)
 	require.NoError(t, err)
 	require.True(t, env.controller.bootstrapped)
 	require.NotNil(t, env.controller.spanController.GetTaskByID(keptDispatcherID))
@@ -2316,7 +2316,7 @@ func TestFinishBootstrapHandlesMissingMergeSource(t *testing.T) {
 			_, err := env.controller.FinishBootstrap(context.Background(), env.bootstrapResponses(
 				[]*heartbeatpb.MergeDispatcherRequest{env.mergeRequest()},
 				spans...,
-			), false)
+			), config.KafkaScheme)
 			require.NoError(t, err)
 			require.True(t, env.controller.bootstrapped)
 
@@ -2395,7 +2395,7 @@ func TestFinishBootstrapRejectsInvalidMergeJournalGeometry(t *testing.T) {
 		env.bootstrapSpan(env.sourceDispatcherID1, env.sourceSpan1, heartbeatpb.ComponentState_WaitingMerge),
 		env.bootstrapSpan(env.sourceDispatcherID2, env.sourceSpan2, heartbeatpb.ComponentState_WaitingMerge),
 		env.bootstrapSpan(env.mergedDispatcherID, env.mergedSpan, heartbeatpb.ComponentState_Preparing),
-	), false)
+	), config.KafkaScheme)
 	require.NoError(t, err)
 	require.Zero(t, env.controller.spanController.GetAbsentSize())
 
@@ -2581,7 +2581,7 @@ func TestFinishBootstrapSkipsMergeOperatorForDroppedTable(t *testing.T) {
 		env.bootstrapSpan(env.sourceDispatcherID1, env.sourceSpan1, heartbeatpb.ComponentState_WaitingMerge),
 		env.bootstrapSpan(env.sourceDispatcherID2, env.sourceSpan2, heartbeatpb.ComponentState_WaitingMerge),
 		env.bootstrapSpan(env.mergedDispatcherID, env.mergedSpan, heartbeatpb.ComponentState_Preparing),
-	), false)
+	), config.KafkaScheme)
 	require.NoError(t, err)
 	require.True(t, env.controller.bootstrapped)
 	require.Zero(t, env.controller.operatorController.OperatorSize())
@@ -2654,7 +2654,7 @@ func TestFinishBootstrapSkipsMergeJournalConflictingWithWorkingOperator(t *testi
 				},
 			}
 
-			_, err := env.controller.FinishBootstrap(context.Background(), responses, false)
+			_, err := env.controller.FinishBootstrap(context.Background(), responses, config.KafkaScheme)
 			require.NoError(t, err)
 			require.True(t, env.controller.bootstrapped)
 
@@ -2682,7 +2682,7 @@ func TestHandleStatusDropsTerminalSourcesCoveredByMergedSpanAfterJournalCleanup(
 		env.bootstrapSpan(env.sourceDispatcherID1, env.sourceSpan1, heartbeatpb.ComponentState_WaitingMerge),
 		env.bootstrapSpan(env.sourceDispatcherID2, env.sourceSpan2, heartbeatpb.ComponentState_WaitingMerge),
 		env.bootstrapSpan(env.mergedDispatcherID, env.mergedSpan, heartbeatpb.ComponentState_Initializing),
-	), false)
+	), config.KafkaScheme)
 	require.NoError(t, err)
 
 	env.controller.HandleStatus(env.nodeID, []*heartbeatpb.TableSpanStatus{
@@ -2780,7 +2780,7 @@ func TestSplitTableWhenBootstrapFinished(t *testing.T) {
 			Spans:        reportedSpans,
 			CheckpointTs: 10,
 		},
-	}, false)
+	}, config.KafkaScheme)
 	require.Nil(t, err)
 	require.NotNil(t, s.barrier)
 	// total 8 regions,

@@ -93,21 +93,13 @@ func NewEncoderGroup(
 	outCh := make(chan *future, defaultInputChanSize*concurrency)
 
 	var bw *bootstrapWorker
-	if cfg.ShouldSendBootstrapMsg() {
+	if encoderConfig.Protocol == config.ProtocolSimple {
 		encoder, err := NewEventEncoder(encoderConfig, claimCheck, schemaM)
 		if err != nil {
 			log.Error("failed to create row event encoder", zap.Error(err))
 			return nil, errors.Trace(err)
 		}
-		bw = newBootstrapWorker(
-			changefeedID,
-			outCh,
-			encoder,
-			util.GetOrZero(cfg.SendBootstrapIntervalInSec),
-			util.GetOrZero(cfg.SendBootstrapInMsgCount),
-			util.GetOrZero(cfg.SendBootstrapToAllPartition),
-			defaultMaxInactiveDuration,
-		)
+		bw = newBootstrapWorker(changefeedID, outCh, encoder, cfg)
 	}
 
 	return &encoderGroup{

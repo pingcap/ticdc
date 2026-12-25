@@ -451,6 +451,70 @@ func TestApplyToDDLEventRejectsAmbiguousSchemaRouting(t *testing.T) {
 	require.Contains(t, err.Error(), "ambiguous schema routing")
 }
 
+func TestApplyToMultiTableAlter(t *testing.T) {
+	t.Parallel()
+
+	router := newTestRouter(t, false, []*config.DispatchRule{{
+		Matcher:      []string{"source_db.mv"},
+		TargetSchema: "target_db",
+		TargetTable:  "target_mv",
+	}})
+	base := &common.TableInfo{TableName: common.TableName{Schema: "source_db", Table: "src", TableID: 1}}
+	mv := &common.TableInfo{
+		TableName:        common.TableName{Schema: "source_db", Table: "mv", TableID: 2},
+		MaterializedView: true,
+	}
+	const baseSQL = "ALTER TABLE source_db.src MODIFY COLUMN a BIGINT"
+	ddl := &event.DDLEvent{
+		Type:       byte(model.ActionMultiSchemaChange),
+		SchemaName: "source_db",
+		TableName:  "src",
+		TableInfo:  mv, // This event is for the MV dispatcher.
+		BlockedTables: &event.InfluencedTables{
+			InfluenceType: event.InfluenceTypeNormal, TableIDs: []int64{1, 2},
+		},
+		BlockedTableNames: []event.SchemaTableName{
+			{SchemaName: "source_db", TableName: "src"},
+			{SchemaName: "source_db", TableName: "mv"},
+		},
+		Query:              baseSQL + ";ALTER TABLE source_db.mv MODIFY COLUMN a BIGINT",
+		MultipleTableInfos: []*common.TableInfo{base, mv},
+	}
+	routed, err := router.ApplyToDDLEvent(ddl)
+	require.NoError(t, err)
+	events := routed.GetEvents()
+	require.Len(t, events, 2)
+	require.Same(t, base, events[0].TableInfo)
+	require.Equal(t, model.ActionMultiSchemaChange, events[1].GetDDLType())
+	require.Equal(t, "mv", events[1].GetTableName())
+	require.Equal(t, "target_mv", events[1].GetTargetTableName())
+	require.Contains(t, events[1].Query, "`target_db`.`target_mv`")
+
+	// The MV schema must still be routed when only the base SQL remains.
+	ddl.Type = byte(model.ActionModifyColumn)
+	ddl.Query = baseSQL
+	ddl.MultipleTableInfos = []*common.TableInfo{base}
+	routed, err = router.ApplyToDDLEvent(ddl)
+	require.NoError(t, err)
+	require.Equal(t, baseSQL, routed.Query)
+	require.Equal(t, "target_mv", routed.TableInfo.GetTargetTableName())
+	events = routed.GetEvents()
+	require.Len(t, events, 1)
+	require.Equal(t, model.ActionModifyColumn, events[0].GetDDLType())
+	require.Same(t, base, events[0].TableInfo)
+
+	// When every statement is ignored, only the metadata needs routing.
+	ddl.NotSync = true
+	ddl.Query = ""
+	ddl.MultipleTableInfos = nil
+	routed, err = router.ApplyToDDLEvent(ddl)
+	require.NoError(t, err)
+	require.True(t, routed.NotSync)
+	require.Equal(t, "target_mv", routed.TableInfo.GetTargetTableName())
+	require.Equal(t, event.SchemaTableName{SchemaName: "target_db", TableName: "target_mv"}, routed.BlockedTableNames[1])
+	require.Equal(t, "mv", ddl.TableInfo.GetTargetTableName())
+}
+
 func TestApplyToRecoverSchemaDDLEvent(t *testing.T) {
 	t.Parallel()
 

@@ -202,6 +202,12 @@ func TestResolveDDL(t *testing.T) {
 			[]commonEvent.SchemaTableName{{SchemaName: "xs1", TableName: "xt1"}, {SchemaName: "xxx", TableName: "xt2"}},
 			"ALTER TABLE `xs1`.`xt1` ADD COLUMN `c1` INT, RENAME AS `xxx`.`xt2`, DROP COLUMN `c2`",
 		},
+		{
+			"ALTER TABLE `t1` COMMENT = 'owner''s \\\\notes\\\\'",
+			[]commonEvent.SchemaTableName{{SchemaName: "", TableName: "t1"}},
+			[]commonEvent.SchemaTableName{{SchemaName: "xtest", TableName: "xt1"}},
+			"ALTER TABLE `xtest`.`xt1` COMMENT = 'owner''s \\\\notes\\\\'",
+		},
 		// ALTER TABLE with IF NOT EXISTS / IF EXISTS
 		// Note: TiDB parser converts these to TiDB-specific comment syntax (/*T! ... */)
 		{

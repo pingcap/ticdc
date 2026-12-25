@@ -1166,16 +1166,6 @@ func (m *Maintainer) logDroppedMaintainerResponse(responseType string, from node
 		zap.Uint64("currentMaintainerEpoch", m.currentMaintainerEpoch()))
 }
 
-// isMysqlCompatible returns true if the sinkURIStr is mysql compatible.
-func isMysqlCompatible(sinkURIStr string) (bool, error) {
-	sinkURI, err := url.Parse(sinkURIStr)
-	if err != nil {
-		return false, errors.WrapError(errors.ErrSinkURIInvalid, err)
-	}
-	scheme := config.GetScheme(sinkURI)
-	return config.IsMySQLCompatibleScheme(scheme), nil
-}
-
 func newDDLSpan(keyspaceID uint32, cfID common.ChangeFeedID, checkpointTs uint64, selfNode *node.Info, mode int64) (common.DispatcherID, *replica.SpanReplication) {
 	tableTriggerEventDispatcherID := common.NewDispatcherID()
 	ddlSpan := replica.NewWorkingSpanReplication(cfID, tableTriggerEventDispatcherID,
@@ -1197,12 +1187,12 @@ func (m *Maintainer) onBootstrapResponses(responses map[node.ID]*heartbeatpb.Mai
 	if responses == nil || m.removing.Load() {
 		return
 	}
-	isMySQLSinkCompatible, err := isMysqlCompatible(m.info.SinkURI)
+	sinkURI, err := url.Parse(m.info.SinkURI)
 	if err != nil {
-		m.handleError(err)
+		m.handleError(errors.WrapError(errors.ErrSinkURIInvalid, util.MaskSensitiveDataInURLError(err)))
 		return
 	}
-	postBootstrapRequest, err := m.controller.FinishBootstrap(m.ctx, responses, isMySQLSinkCompatible)
+	postBootstrapRequest, err := m.controller.FinishBootstrap(m.ctx, responses, config.GetScheme(sinkURI))
 	if err != nil {
 		m.handleError(err)
 		return

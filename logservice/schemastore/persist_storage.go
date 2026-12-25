@@ -888,7 +888,7 @@ func (p *persistentStorage) handleDDLJob(job *model.Job) error {
 			for _, tableID := range tableIDs {
 				if store, ok := p.tableInfoStoreMap[tableID]; ok {
 					switch job.Type {
-					case model.ActionCreateTable, model.ActionCreateTables:
+					case model.ActionCreateTable, model.ActionCreateMaterializedView, model.ActionCreateTables:
 						log.Warn("table was registered before create DDL was handled",
 							zap.Int64("tableID", tableID),
 							zap.Uint64("finishedTs", ddlEvent.FinishedTs))
@@ -912,21 +912,29 @@ func (p *persistentStorage) handleDDLJob(job *model.Job) error {
 
 func shouldSkipDDL(job *model.Job, tableMap map[int64]*BasicTableInfo) bool {
 	switch job.Type {
-	// Skipping ActionCreateTable and ActionCreateTables when the table already exists:
+	// Skipping create-table-like actions when the table already exists:
 	// 1. It is possible to receive ActionCreateTable and ActionCreateTables multiple times,
 	//    and filtering duplicates in a generic way is challenging.
 	//    (SchemaVersion checks are unreliable because versions might not be strictly ordered in some cases.)
-	// 2. ActionCreateTable and ActionCreateTables for the same table may have different commit ts.
+	// 2. Those create-table-like actions for the same table may have different commit ts.
 	//    One of these actions could be garbage collected, leaving the table present in the snapshot.
 	//    Therefore, the only reliable way to determine if a later DDL operation is redundant
 	//    is by verifying whether the table already exists.
-	case model.ActionCreateTable:
+	case model.ActionCreateTable,
+		model.ActionCreateMaterializedView,
+		model.ActionCreateMaterializedViewShadow,
+		model.ActionCreateMaterializedViewLog:
+		// MV and MLog jobs update multiple tables. job.TableID identifies the new table.
+		tableID := job.TableID
+		if job.Type == model.ActionCreateTable || job.Type == model.ActionCreateMaterializedViewShadow {
+			tableID = job.BinlogInfo.TableInfo.ID
+		}
 		// Note: partition table's logical table id is also in tableMap
-		if _, ok := tableMap[job.BinlogInfo.TableInfo.ID]; ok {
+		if _, ok := tableMap[tableID]; ok {
 			log.Debug("table already exists. ignore DDL",
 				zap.Int64("schemaID", job.SchemaID),
 				zap.String("schemaName", job.SchemaName),
-				zap.Int64("tableID", job.TableID),
+				zap.Int64("tableID", tableID),
 				zap.String("tableName", job.TableName),
 				zap.String("DDL", job.Query),
 				zap.Int64("schemaVersion", job.BinlogInfo.SchemaVersion),

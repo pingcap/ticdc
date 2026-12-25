@@ -105,6 +105,12 @@ type TableInfo struct {
 	ActiveActiveTable bool `json:"active-active-table"`
 	SoftDeleteTable   bool `json:"soft-delete-table"`
 
+	// MaterializedView indicates whether this table is a materialized view.
+	// TiCDC exposes materialized views as physical tables, so this marker is
+	// needed to distinguish their generated CREATE TABLE and DROP TABLE events
+	// from events for ordinary tables.
+	MaterializedView bool `json:"materialized-view,omitempty"`
+
 	// UpdateTS is used to record the timestamp of updating the table's schema information.
 	// These changing schema operations don't include 'truncate table', 'rename table',
 	// 'truncate partition' and 'exchange partition'.
@@ -184,6 +190,7 @@ func (ti *TableInfo) CloneWithRouting(targetSchema, targetTable string) *TableIn
 		HasPKOrNotNullUK:  ti.HasPKOrNotNullUK,
 		View:              ti.View,     // Share the pointer (read-only)
 		Sequence:          ti.Sequence, // Share the pointer (read-only)
+		MaterializedView:  ti.MaterializedView,
 		UpdateTS:          ti.UpdateTS,
 		ActiveActiveTable: ti.ActiveActiveTable,
 		SoftDeleteTable:   ti.SoftDeleteTable,
@@ -467,6 +474,11 @@ func (t *TableInfo) IsSequence() bool {
 	return t.Sequence != nil
 }
 
+// IsMaterializedView checks if TableInfo is a materialized view.
+func (ti *TableInfo) IsMaterializedView() bool {
+	return ti != nil && ti.MaterializedView
+}
+
 // GetRowColInfos returns all column infos for rowcodec
 func (ti *TableInfo) GetRowColInfos() ([]int64, map[int64]*types.FieldType, []rowcodec.ColInfo) {
 	return ti.columnSchema.HandleColID, ti.columnSchema.RowColFieldTps, ti.columnSchema.RowColInfos
@@ -725,6 +737,9 @@ func (ti *TableInfo) ToTiDBTableInfo() *model.TableInfo {
 	if ti.SoftDeleteTable {
 		result.SoftdeleteInfo = &model.SoftdeleteInfo{}
 	}
+	if ti.MaterializedView {
+		result.MaterializedView = &model.MaterializedViewInfo{}
+	}
 	return result
 }
 
@@ -740,6 +755,7 @@ func newTableInfo(schema string, table string, tableID int64, isPartition bool, 
 		HasPKOrNotNullUK:  OriginalHasPKOrNotNullUK(tableInfo),
 		View:              tableInfo.View,
 		Sequence:          tableInfo.Sequence,
+		MaterializedView:  tableInfo.MaterializedView != nil,
 		Charset:           tableInfo.Charset,
 		Collate:           tableInfo.Collate,
 		Comment:           tableInfo.Comment,

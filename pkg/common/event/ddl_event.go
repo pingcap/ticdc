@@ -89,8 +89,8 @@ type DDLEvent struct {
 	Seq uint64 `json:"seq"`
 	// The epoch of the event. It is set by event service.
 	Epoch uint64 `json:"epoch"`
-	// MultipleTableInfos holds information for multiple versions of a table.
-	// The first entry always represents the current table information.
+	// MultipleTableInfos follows statement order for multi-table DDLs. Decoders
+	// may also use it for the current and previous schemas of a single table.
 	MultipleTableInfos []*common.TableInfo `json:"-"`
 
 	// TableStateChange is set when the schema store fetches the event for one
@@ -283,11 +283,18 @@ func (d *DDLEvent) GetTableID() int64 {
 	return 0
 }
 
-// GetEvents split the multi tables DDL into single table DDLs.
+// GetEvents splits a multi-table DDL into single-table events.
 func (d *DDLEvent) GetEvents() []*DDLEvent {
-	// Some ddl event may be multi-events, we need to split it into multiple messages.
-	// Such as rename table test.table1 to test.table10, test.table2 to test.table20
-	switch model.ActionType(d.Type) {
+	switch t := d.GetDDLType(); t {
+	case model.ActionModifyColumn, model.ActionMultiSchemaChange:
+		// A single-table ALTER decoded from Simple may also carry two
+		// TableInfos, one for each version of the same table.
+		if len(d.BlockedTableNames) < 2 || len(d.MultipleTableInfos) == 0 {
+			return []*DDLEvent{d}
+		}
+		// Even a single remaining statement may target a different table
+		// from the dispatcher that writes the DDL.
+		fallthrough
 	case model.ActionCreateTables, model.ActionRenameTables:
 		events := make([]*DDLEvent, 0, len(d.MultipleTableInfos))
 		queries, err := SplitQueries(d.Query)
@@ -298,8 +305,9 @@ func (d *DDLEvent) GetEvents() []*DDLEvent {
 			log.Panic("queries length should be equal to multipleTableInfos length", zap.String("query", d.Query), zap.Any("multipleTableInfos", d.MultipleTableInfos))
 		}
 
-		t := model.ActionCreateTable
-		if model.ActionType(d.Type) == model.ActionRenameTables {
+		if t == model.ActionCreateTables {
+			t = model.ActionCreateTable
+		} else if t == model.ActionRenameTables {
 			t = model.ActionRenameTable
 		}
 		for i, info := range d.MultipleTableInfos {
@@ -315,7 +323,7 @@ func (d *DDLEvent) GetEvents() []*DDLEvent {
 				StartTs:          d.StartTs,
 				FinishedTs:       d.FinishedTs,
 			}
-			if model.ActionType(d.Type) == model.ActionRenameTables {
+			if t == model.ActionRenameTable {
 				event.ExtraSchemaName = d.TableNameChange.DropName[i].SchemaName
 				event.ExtraTableName = d.TableNameChange.DropName[i].TableName
 				targetExtraSchemaName, targetExtraTableName := extractRenameTargetExtraFromQuery(queries[i])

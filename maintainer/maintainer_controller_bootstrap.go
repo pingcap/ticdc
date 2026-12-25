@@ -30,6 +30,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/common"
 	appcontext "github.com/pingcap/ticdc/pkg/common/context"
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
+	"github.com/pingcap/ticdc/pkg/config"
 	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/filter"
 	"github.com/pingcap/ticdc/pkg/node"
@@ -71,7 +72,7 @@ import (
 //
 // Parameters:
 //   - allNodesResp: Bootstrap responses from all nodes containing their current state
-//   - isMysqlCompatible: Flag indicating if using MySQL-compatible backend
+//   - sinkScheme: URI scheme used to select replicated tables and transaction ordering
 //
 // Returns:
 //   - *MaintainerPostBootstrapRequest: Configuration for post-bootstrap setup
@@ -79,7 +80,7 @@ import (
 func (c *Controller) FinishBootstrap(
 	ctx context.Context,
 	allNodesResp map[node.ID]*heartbeatpb.MaintainerBootstrapResponse,
-	isMysqlCompatibleBackend bool,
+	sinkScheme string,
 ) (*heartbeatpb.MaintainerPostBootstrapRequest, error) {
 	if c.bootstrapped {
 		log.Info("maintainer already bootstrapped, may a new node join the cluster",
@@ -103,10 +104,8 @@ func (c *Controller) FinishBootstrap(
 	// Step 2: Load tables from schema store
 	// Share the filter and schema store across snapshot and DDL history queries in both modes.
 	// Use an empty timezone because table filtering does not need it.
-	var txnOrderTables []string
-	if isMysqlCompatibleBackend {
-		txnOrderTables = c.replicaConfig.Sink.GetTxnOrderTables("mysql")
-	}
+	isMysqlCompatibleBackend := config.IsMySQLCompatibleScheme(sinkScheme)
+	txnOrderTables := c.replicaConfig.Sink.GetTxnOrderTables(sinkScheme)
 	txnOrderMatcher, err := ordering.NewTxnOrderMatcher(txnOrderTables, util.GetOrZero(c.replicaConfig.CaseSensitive))
 	if err != nil {
 		return nil, err
@@ -117,6 +116,9 @@ func (c *Controller) FinishBootstrap(
 			zap.String("changefeed", c.changefeedID.Name()),
 			zap.Error(err))
 		return nil, err
+	}
+	if !config.IsKafkaScheme(sinkScheme) {
+		f = filter.ExcludeMaterializedViews(f)
 	}
 	schemaStore := appcontext.GetService[schemastore.SchemaStore](appcontext.SchemaStore)
 	tables, err := c.loadTables(ctx, startTs, schemaStore, f, txnOrderMatcher)

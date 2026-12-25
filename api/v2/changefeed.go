@@ -453,8 +453,15 @@ func (h *OpenAPIV2) GetAllTables(c *gin.Context) {
 		_ = c.Error(err)
 		return
 	}
+	// Without a sink URI this endpoint lists tables for all sink types.
+	sinkURI, err := url.Parse(cfg.SinkURI)
+	if err != nil {
+		_ = c.Error(genSinkURIInvalidError(cfg.SinkURI, err))
+		return
+	}
+	includeMV := cfg.SinkURI == "" || config.IsKafkaScheme(config.GetScheme(sinkURI))
 	_, ineligibleTables, eligibleTables, allTables, err := schemastore.
-		VerifyTables(f, kvStorage, cfg.StartTs)
+		VerifyTables(f, kvStorage, cfg.StartTs, includeMV)
 	if err != nil {
 		_ = c.Error(err)
 		return
@@ -1834,7 +1841,8 @@ func getVerifiedTables(
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	tableInfos, ineligibleTables, eligibleTables, allTables, err := schemastore.VerifyTables(f, storage, startTs)
+	tableInfos, ineligibleTables, eligibleTables, allTables, err := schemastore.VerifyTables(
+		f, storage, startTs, config.IsKafkaScheme(scheme))
 	if err != nil {
 		return nil, nil, nil, err
 	}

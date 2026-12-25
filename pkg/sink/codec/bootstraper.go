@@ -22,8 +22,10 @@ import (
 	"github.com/pingcap/log"
 	commonType "github.com/pingcap/ticdc/pkg/common"
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
+	"github.com/pingcap/ticdc/pkg/config"
 	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/sink/codec/common"
+	"github.com/pingcap/ticdc/pkg/util"
 	"go.uber.org/zap"
 )
 
@@ -34,18 +36,16 @@ const (
 	defaultMaxInactiveDuration = 30 * time.Minute
 )
 
-// bootstrapWorker is used to send bootstrap message to the MQ sink worker.
-// It will be only used in simple protocol.
+// bootstrapWorker queues Simple schemas on demand and optionally resends them periodically.
 type bootstrapWorker struct {
 	changefeedID                commonType.ChangeFeedID
 	activeTables                sync.Map
 	rowEventEncoder             common.EventEncoder
+	periodic                    bool
 	sendBootstrapInterval       time.Duration
 	sendBootstrapInMsgCount     int32
 	sendBootstrapToAllPartition bool
-	// maxInactiveDuration is the max duration that a table can be inactive
-	maxInactiveDuration time.Duration
-	outCh               chan<- *future
+	outCh                       chan<- *future
 }
 
 // newBootstrapWorker creates a new bootstrapWorker instance
@@ -53,44 +53,50 @@ func newBootstrapWorker(
 	changefeedID commonType.ChangeFeedID,
 	outCh chan<- *future,
 	rowEventEncoder common.EventEncoder,
-	sendBootstrapInterval int64,
-	sendBootstrapInMsgCount int32,
-	sendBootstrapToAllPartition bool,
-	maxInactiveDuration time.Duration,
+	cfg *config.SinkConfig,
 ) *bootstrapWorker {
-	log.Info("Sending bootstrap event is enabled for simple protocol. "+
-		"Both send-bootstrap-interval-in-sec and send-bootstrap-in-msg-count are > 0.",
-		zap.Stringer("changefeed", changefeedID),
-		zap.Int64("sendBootstrapIntervalInSec", sendBootstrapInterval),
-		zap.Int32("sendBootstrapInMsgCount", sendBootstrapInMsgCount))
+	periodic := cfg.ShouldSendBootstrapMsg()
+	interval := util.GetOrZero(cfg.SendBootstrapIntervalInSec)
+	count := util.GetOrZero(cfg.SendBootstrapInMsgCount)
+	if periodic {
+		log.Info("periodic bootstrap enabled for Simple protocol",
+			zap.Stringer("changefeed", changefeedID),
+			zap.Int64("sendBootstrapIntervalInSec", interval),
+			zap.Int32("sendBootstrapInMsgCount", count))
+	}
 	return &bootstrapWorker{
 		changefeedID:                changefeedID,
 		outCh:                       outCh,
 		rowEventEncoder:             rowEventEncoder,
 		activeTables:                sync.Map{},
-		sendBootstrapInterval:       time.Duration(sendBootstrapInterval) * time.Second,
-		sendBootstrapInMsgCount:     sendBootstrapInMsgCount,
-		sendBootstrapToAllPartition: sendBootstrapToAllPartition,
-		maxInactiveDuration:         maxInactiveDuration,
+		periodic:                    periodic,
+		sendBootstrapInterval:       time.Duration(interval) * time.Second,
+		sendBootstrapInMsgCount:     count,
+		sendBootstrapToAllPartition: util.GetOrZero(cfg.SendBootstrapToAllPartition),
 	}
 }
 
 func (b *bootstrapWorker) run(ctx context.Context) error {
-	sendTicker := time.NewTicker(bootstrapWorkerTickerInterval)
+	var sendTick <-chan time.Time
+	if b.periodic {
+		ticker := time.NewTicker(bootstrapWorkerTickerInterval)
+		defer ticker.Stop()
+		sendTick = ticker.C
+	}
 	gcTicker := time.NewTicker(bootstrapWorkerGCInterval)
-	defer func() {
-		gcTicker.Stop()
-		sendTicker.Stop()
-	}()
+	defer gcTicker.Stop()
 
 	var err error
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-sendTicker.C:
+		case <-sendTick:
 			b.activeTables.Range(func(_, value interface{}) bool {
 				table := value.(*tableStatistic)
+				if !table.shouldSendBootstrapMsg(b.sendBootstrapInterval, b.sendBootstrapInMsgCount) {
+					return true
+				}
 				err = b.sendBootstrapMsg(ctx, table)
 				return err == nil
 			})
@@ -108,32 +114,31 @@ func (b *bootstrapWorker) addEvent(
 	key commonEvent.TopicPartitionKey,
 	row *commonEvent.RowEvent,
 ) error {
-	table, ok := b.activeTables.Load(row.TableInfo.TableName.TableID)
-	if !ok {
-		tb := newTableStatistic(key, row)
-		b.activeTables.Store(tb.id, tb)
-		// Send bootstrap message immediately when a new table is added
-		err := b.sendBootstrapMsg(ctx, tb)
-		if err != nil {
-			return errors.Trace(err)
-		}
-	} else {
-		// If the table is already in the activeTables, update its status.
-		table.(*tableStatistic).update(row, key.TotalPartition)
+	// An out-of-place MV refresh changes the schema version without emitting
+	// a DDL. Simple consumers need that version before the first row uses it.
+	isMV := row.TableInfo.IsMaterializedView()
+	if !b.periodic && !isMV {
+		return nil
 	}
+	if value, ok := b.activeTables.Load(row.TableInfo.TableName.TableID); ok {
+		table := value.(*tableStatistic)
+		if !isMV || table.version.Load() == row.TableInfo.GetUpdateTS() {
+			table.update(row, key.TotalPartition)
+			return nil
+		}
+	}
+
+	table := newTableStatistic(key, row)
+	if err := b.sendBootstrapMsg(ctx, table); err != nil {
+		return err
+	}
+	// Publish the table to the periodic sender only after its schema is queued.
+	b.activeTables.Store(table.id, table)
 	return nil
 }
 
-// sendBootstrapMsg sends a bootstrap message if the table meets the condition
-// 1. The time since last bootstrap message sent is larger than sendBootstrapInterval
-// 2. The received row event count since last bootstrap message sent is larger than sendBootstrapInMsgCount
-// Note: It is a blocking method, it will block if the outCh is full.
+// sendBootstrapMsg queues the schema on the configured partitions.
 func (b *bootstrapWorker) sendBootstrapMsg(ctx context.Context, table *tableStatistic) error {
-	if !table.shouldSendBootstrapMsg(
-		b.sendBootstrapInterval,
-		b.sendBootstrapInMsgCount) {
-		return nil
-	}
 	table.reset()
 	tableInfo := table.tableInfo.Load().(*commonType.TableInfo)
 	events, err := b.generateEvents(table.topic, table.totalPartition.Load(), tableInfo)
@@ -191,7 +196,7 @@ func (b *bootstrapWorker) generateEvents(
 func (b *bootstrapWorker) gcInactiveTables() {
 	b.activeTables.Range(func(key, value interface{}) bool {
 		table := value.(*tableStatistic)
-		if table.isInactive(b.maxInactiveDuration) {
+		if table.isInactive(defaultMaxInactiveDuration) {
 			log.Info("A table is removed from the bootstrap worker",
 				zap.Int64("tableID", table.id),
 				zap.String("topic", table.topic),

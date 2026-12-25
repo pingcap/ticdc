@@ -38,6 +38,9 @@ type tableTask struct {
 // reduce the complexity of VerifyTables while retaining the worker-pool optimization.
 type tableVerifier struct {
 	filter filter.Filter
+	// If true, check materialized views for a primary key or a non-null unique key.
+	// If false, skip materialized views during validation.
+	includeMaterializedViews bool
 
 	tasks chan tableTask
 	done  chan struct{}
@@ -101,7 +104,7 @@ func (v *tableVerifier) sendTask(task tableTask) bool {
 func (v *tableVerifier) appendResults(
 	tableInfos []*common.TableInfo, ineligibleTables, eligibleTables, allTables []common.TableName,
 ) {
-	if len(tableInfos) == 0 {
+	if len(allTables) == 0 {
 		return
 	}
 	v.appendMu.Lock()
@@ -149,6 +152,17 @@ func (v *tableVerifier) worker() {
 			if tbInfo.Sequence != nil {
 				continue
 			}
+			// Materialized view logs and shadows are internal tables maintained by
+			// TiDB. Their DDL and row events are not replicated, so they must not
+			// participate in changefeed eligibility checks either.
+			if isMaterializedViewInternalTable(tbInfo) {
+				continue
+			}
+			// Excluded MVs must not produce missing-key warnings or participate
+			// in sink-specific routing and column checks.
+			if mv := tbInfo.MaterializedView; mv != nil && (!v.includeMaterializedViews || !mv.InitBuildState.IsReady()) {
+				continue
+			}
 
 			localInfos = append(localInfos, tableInfo)
 			if !tableInfo.IsEligible(false /* forceReplicate */) {
@@ -164,7 +178,7 @@ func (v *tableVerifier) worker() {
 
 // VerifyTables catalog tables specified by ReplicaConfig into
 // eligible (has an unique index or primary key) and ineligible tables.
-func VerifyTables(f filter.Filter, storage tidbkv.Storage, startTs uint64) (
+func VerifyTables(f filter.Filter, storage tidbkv.Storage, startTs uint64, includeMaterializedViews bool) (
 	[]*common.TableInfo, []common.TableName, []common.TableName, []common.TableName, error,
 ) {
 	const (
@@ -181,6 +195,7 @@ func VerifyTables(f filter.Filter, storage tidbkv.Storage, startTs uint64) (
 	}
 
 	verifier := newTableVerifier(f, tableWorkers)
+	verifier.includeMaterializedViews = includeMaterializedViews
 	verifier.start(tableWorkers)
 
 dbLoop:
