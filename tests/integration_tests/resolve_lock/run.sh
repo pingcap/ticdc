@@ -42,6 +42,8 @@ prepare $*
 cd "$(dirname "$0")"
 set -o pipefail
 GO111MODULE=on go run main.go -config ./config.toml 2>&1 | tee $WORK_DIR/tester.log
+# Wait for replication before sync_diff_inspector can resolve the expired Put upstream.
+timeout 120s ensure 10 "run_sql 'select a from test.t_shared where a = 20000;' ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT} && check_contains 'a: 20000'"
 check_table_exists test.t2 ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT}
 check_cdc_server_guard --workdir "$WORK_DIR"
 check_sync_diff $WORK_DIR $CUR/diff_config.toml

@@ -424,5 +424,5 @@ require (
 // copy from TiDB
 replace github.com/go-ldap/ldap/v3 v3.4.4 => github.com/yangkeao/ldap/v3 v3.4.5-0.20230421065457-369a3bab1117
 
-// TiDB's global sort requires SortMG from this fork.
+// TiDB's global sort uses SortMG from this fork.
 replace github.com/jfcg/sorty/v2 => github.com/D3Hunter/sorty/v2 v2.1.4-0.20261214052534-fd8350814444

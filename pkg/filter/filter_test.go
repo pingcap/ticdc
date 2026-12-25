@@ -610,6 +610,178 @@ func TestShouldIgnoreDMLByUpdateOnlyColumns(t *testing.T) {
 	}
 }
 
+func TestUpdateOnlyColumnsVirtualColumnOffsets(t *testing.T) {
+	t.Parallel()
+
+	id := newColumnInfo(1, "id", mysql.TypeLong, mysql.PriKeyFlag|mysql.NotNullFlag)
+	v := newColumnInfo(2, "v", mysql.TypeLong, 0)
+	v.GeneratedExprString = "id + 1"
+	amount := newColumnInfo(3, "amount", mysql.TypeLong, 0)
+	version := newColumnInfo(4, "version", mysql.TypeLong, 0)
+	name := newColumnInfo(5, "name", mysql.TypeVarchar, 0)
+	v2 := newColumnInfo(6, "v2", mysql.TypeLong, 0)
+	v2.GeneratedExprString = "v + 1"
+	newTable := func(cols ...*model.ColumnInfo) *common.TableInfo {
+		// Each layout assigns different offsets to the same columns.
+		for i, col := range cols {
+			cols[i] = col.Clone()
+		}
+		return mustNewCommonTableInfo("test", "t", cols, nil)
+	}
+
+	for _, tc := range []struct {
+		name         string
+		table        *common.TableInfo
+		before       []any
+		after        []any
+		shouldIgnore bool
+	}{
+		{"amount change", newTable(id, v, amount, version), []any{1, nil, 100, 1}, []any{1, nil, 9999, 1}, false},
+		{"version after varchar", newTable(id, v, name, version), []any{1, nil, "alice", 1}, []any{1, nil, "alice", 2}, true},
+		{"leading virtual", newTable(v, id, amount, version), []any{nil, 1, 100, 1}, []any{nil, 1, 200, 1}, false},
+		{"trailing virtual", newTable(id, amount, version, v), []any{1, 100, 1, nil}, []any{1, 100, 2, nil}, true},
+		{"consecutive virtuals", newTable(id, v, v2, amount, version), []any{1, nil, nil, nil, 1}, []any{1, nil, nil, 100, 1}, false},
+		{"version before virtual", newTable(id, version, v, name), []any{1, 1, nil, "alice"}, []any{1, 2, nil, "alice"}, true},
+		{"null before virtual", newTable(id, amount, v, version), []any{1, 100, nil, 1}, []any{1, nil, nil, 2}, false},
+		{"null after virtual", newTable(id, v, version, amount), []any{1, nil, 1, 100}, []any{1, nil, 2, nil}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// In #7158 the chunk holds the INSERT followed by both images of the UPDATE.
+			rows := chunk.NewChunkWithCapacity(tc.table.GetFieldSlice(), 3)
+			for _, values := range [][]any{tc.before, tc.before, tc.after} {
+				for i, d := range types.MakeDatums(values...) {
+					rows.AppendDatum(i, &d)
+				}
+			}
+			rule := updateOnlyColumnsRule{
+				configured: []string{"version"},
+				tables:     make(map[int64]resolvedUpdateOnlyColumns),
+			}
+			ignore, err := rule.shouldSkipUpdate(rows.GetRow(1), rows.GetRow(2), tc.table)
+			require.NoError(t, err)
+			require.Equal(t, tc.shouldIgnore, ignore)
+		})
+	}
+}
+
+func TestUpdateOnlyColumnsVirtualIndexDDL(t *testing.T) {
+	t.Parallel()
+
+	lower := newColumnInfo(4, "lower_email", mysql.TypeVarchar, 0)
+	lower.GeneratedExprString = "lower(Email)"
+	lower.Dependences = map[string]struct{}{"email": {}}
+	trimmed := newColumnInfo(5, "trimmed_email", mysql.TypeVarchar, 0)
+	trimmed.GeneratedExprString = "trim(lower_email)"
+	trimmed.Dependences = map[string]struct{}{"lower_email": {}}
+	hidden := newColumnInfo(6, "_V$_email_idx_1", mysql.TypeVarchar, 0)
+	hidden.Hidden = true
+	hidden.GeneratedExprString = "reverse(trimmed_email)"
+	hidden.Dependences = map[string]struct{}{"trimmed_email": {}}
+	email := newColumnInfo(2, "Email", mysql.TypeVarchar, 0)
+	tenant := newColumnInfo(3, "tenant", mysql.TypeLong, 0)
+	table := mustNewModelTableInfo("t", []*model.ColumnInfo{
+		newColumnInfo(1, "id", mysql.TypeLong, mysql.PriKeyFlag|mysql.NotNullFlag),
+		email, tenant, lower, trimmed, hidden,
+	}, []*model.IndexInfo{
+		newIndexInfo("email_idx", []*model.IndexColumn{
+			{Name: tenant.Name, Offset: 2}, {Name: hidden.Name, Offset: 5},
+		}, false, false),
+	})
+	rule := updateOnlyColumnsRule{
+		configured: []string{"email", "tenant", lower.Name.O, hidden.Name.O},
+		tables:     make(map[int64]resolvedUpdateOnlyColumns),
+	}
+	before := common.WrapTableInfo("test", table)
+	resolved := rule.resolveColumns(before)
+	require.Equal(t, map[int64]struct{}{email.ID: {}, tenant.ID: {}}, resolved.ignoredColID)
+
+	preRow := datumsToChunkRow(types.MakeDatums(1, "a@example.com", 1, nil, nil, nil), before)
+	checkUpdate := func(info *common.TableInfo, addr string, tenantID int64, shouldIgnore bool) {
+		t.Helper()
+		row := datumsToChunkRow(types.MakeDatums(1, addr, tenantID, nil, nil, nil), info)
+		ignore, err := rule.shouldSkipUpdate(preRow, row, info)
+		require.NoError(t, err)
+		require.Equal(t, shouldIgnore, ignore)
+	}
+	checkUpdate(before, "b@example.com", 1, true)
+	checkUpdate(before, "a@example.com", 2, true)
+
+	// Replacing the index with a unique one must invalidate the cached key columns.
+	table = table.Clone()
+	table.UpdateTS++
+	table.Indices[0].Unique = true
+	after := common.WrapTableInfo("test", table)
+	checkUpdate(after, "b@example.com", 1, false)
+	checkUpdate(after, "a@example.com", 2, false)
+	// A case-only change must be kept even though LOWER(email) stays the same.
+	checkUpdate(after, "A@example.com", 1, false)
+}
+
+func TestUpdateOnlyColumnsPartialIndex(t *testing.T) {
+	t.Parallel()
+
+	x := newColumnInfo(1, "x", mysql.TypeLong, 0)
+	active := newColumnInfo(2, "is_active", mysql.TypeLong, 0)
+	version := newColumnInfo(3, "version", mysql.TypeLong, 0)
+	uk := newIndexInfo("uk", []*model.IndexColumn{{Name: x.Name, Offset: 0}}, false, true)
+	uk.ConditionExprString = "is_active = 1"
+	uk.AffectColumn = []*model.IndexColumn{{Name: active.Name, Offset: 1}}
+	idx := newIndexInfo("idx", []*model.IndexColumn{{Name: x.Name, Offset: 0}}, false, false)
+	idx.ConditionExprString = "version > 0"
+	idx.AffectColumn = []*model.IndexColumn{{Name: version.Name, Offset: 2}}
+	info := mustNewCommonTableInfo("test", "t", []*model.ColumnInfo{x, active, version}, []*model.IndexInfo{uk, idx})
+
+	keys := makeKeyColumnIDSet(info)
+	require.Contains(t, keys, active.ID)
+	require.NotContains(t, keys, version.ID)
+}
+
+func TestShouldIgnoreDMLByUpdateOnlyColumnsWithJSON(t *testing.T) {
+	t.Parallel()
+
+	virtual := newColumnInfo(4, "payload_type", mysql.TypeVarchar, 0)
+	virtual.GeneratedExprString = "json_type(payload)"
+	virtual.Dependences = map[string]struct{}{"payload": {}}
+	tableInfo := mustNewCommonTableInfo("test", "t", []*model.ColumnInfo{
+		newColumnInfo(1, "id", mysql.TypeLong, mysql.PriKeyFlag|mysql.NotNullFlag),
+		newColumnInfo(2, "payload", mysql.TypeJSON, 0),
+		newColumnInfo(3, "version", mysql.TypeLong, 0),
+		virtual,
+	}, []*model.IndexInfo{
+		newIndexInfo("uk_payload_type", []*model.IndexColumn{{Name: virtual.Name, Offset: 3}}, false, true),
+	})
+	newRow := func(payload any, version int64) chunk.Row {
+		return datumsToChunkRow(types.MakeDatums(int64(1), types.CreateBinaryJSON(payload), version, nil), tableInfo)
+	}
+	preRow := newRow(int64(1), 1)
+	for _, tc := range []struct {
+		name         string
+		columns      []string
+		row          chunk.Row
+		shouldIgnore bool
+	}{
+		{"JSON type changed", []string{"version"}, newRow(1.0, 2), false},
+		{"ignored virtual key dependency changed", []string{"version", "payload"}, newRow(1.0, 2), false},
+		{"only version changed", []string{"version"}, newRow(int64(1), 2), true},
+		{"ignored virtual key dependency unchanged", []string{"version", "payload"}, newRow(int64(1), 2), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, err := NewFilter(&config.FilterConfig{
+				Rules: []string{"test.*"},
+				EventFilters: []*config.EventFilterRule{{
+					Matcher:                 []string{"test.t"},
+					IgnoreUpdateOnlyColumns: tc.columns,
+				}},
+			}, "UTC", false, false)
+			require.NoError(t, err)
+			ignore, err := f.ShouldIgnoreDML(common.RowTypeUpdate, preRow, tc.row, tableInfo, 0,
+				DMLFilterContext{EnableIgnoreUpdateOnlyColumns: true})
+			require.NoError(t, err)
+			require.Equal(t, tc.shouldIgnore, ignore)
+		})
+	}
+}
+
 func TestColumnValueEqual(t *testing.T) {
 	t.Parallel()
 
@@ -683,6 +855,41 @@ func TestColumnValueEqual(t *testing.T) {
 			tp:    mysql.TypeVarchar,
 			pre:   nil,
 			row:   "alice",
+			equal: false,
+		},
+		{
+			name:  "SET empty set and empty member",
+			tp:    mysql.TypeSet,
+			pre:   types.Set{},
+			row:   types.Set{Name: "", Value: 1},
+			equal: false,
+		},
+		{
+			name:  "ENUM zero value and empty member",
+			tp:    mysql.TypeEnum,
+			pre:   types.Enum{},
+			row:   types.Enum{Name: "", Value: 1},
+			equal: false,
+		},
+		{
+			name:  "VECTOR signed zero changed",
+			tp:    mysql.TypeTiDBVectorFloat32,
+			pre:   util.Must(types.ParseVectorFloat32("[0]")),
+			row:   util.Must(types.ParseVectorFloat32("[-0]")),
+			equal: false,
+		},
+		{
+			name:  "JSON type changed with identical value bytes",
+			tp:    mysql.TypeJSON,
+			pre:   types.CreateBinaryJSON(int64(0)),
+			row:   types.CreateBinaryJSON(0.0),
+			equal: false,
+		},
+		{
+			name:  "nested JSON type changed",
+			tp:    mysql.TypeJSON,
+			pre:   types.CreateBinaryJSON([]any{int64(1)}),
+			row:   types.CreateBinaryJSON([]any{1.0}),
 			equal: false,
 		},
 		{
