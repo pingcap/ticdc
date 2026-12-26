@@ -44,6 +44,7 @@ type mockSchemaStore struct {
 	registerTableHook   func()
 	unregisterTableHook func()
 	getTableInfoError   error
+	ddlStateError       error
 	registerTableError  error
 
 	onGetTableDDLEventState func()
@@ -136,7 +137,7 @@ func (m *mockSchemaStore) GetTableDDLEventState(_ common.KeyspaceMeta, _ int64, 
 	return schemastore.DDLEventState{
 		ResolvedTs:       m.resolvedTs,
 		MaxEventCommitTs: m.maxDDLCommitTs,
-	}, nil
+	}, m.ddlStateError
 }
 
 func (m *mockSchemaStore) RegisterTable(

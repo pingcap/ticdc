@@ -16,6 +16,7 @@ package schemastore
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -55,7 +56,7 @@ type SchemaStore interface {
 	// info cache.
 	GetTableInfo(ctx context.Context, keyspaceMeta common.KeyspaceMeta, tableID int64, ts uint64) (*common.TableInfo, error)
 
-	// The DDL span returns the shared frontier. Physical spans check failures through targetTs (zero means unbounded).
+	// Both the shared frontier and physical spans report failures through targetTs (zero means unbounded).
 	GetTableDDLEventState(keyspaceMeta common.KeyspaceMeta, tableID int64, targetTs uint64) (DDLEventState, error)
 
 	// FetchTableDDLEvents returns the next ddl events which finishedTs are within the range (start, end]
@@ -77,6 +78,11 @@ type SchemaStore interface {
 type DDLEventState struct {
 	ResolvedTs       uint64
 	MaxEventCommitTs uint64
+}
+
+type schemaStoreError struct {
+	ts  uint64
+	err error
 }
 
 type keyspaceSchemaStore struct {
@@ -117,9 +123,9 @@ type keyspaceSchemaStore struct {
 	// max schemaVersion of all applied ddl events
 	schemaVersion int64
 
-	ingestionStopped atomic.Bool
-	schemaErrorMu    sync.RWMutex
-	schemaErrors     []schemaStoreError
+	// A failed refresh can hide a move from any schema. Keep a single
+	// terminal boundary for this keyspace, published before resolvedTs.
+	failure atomic.Pointer[schemaStoreError]
 }
 
 func (s *keyspaceSchemaStore) acquire() bool {
@@ -173,8 +179,8 @@ func isPermanentSchemaError(err error) bool {
 		errors.Is(err, errors.ErrSchemaStorageTableMiss) || drivererror.ErrTxnAbortedByGC.Equal(errors.Cause(err)) || isGCLifeTimeError(err)
 }
 
-func (s *keyspaceSchemaStore) stopIngestion(resolvedTs, failedTs uint64) uint64 {
-	s.ingestionStopped.Store(true)
+func (s *keyspaceSchemaStore) stopIngestion(resolvedTs, failedTs uint64, err error) uint64 {
+	s.failure.Store(&schemaStoreError{ts: failedTs, err: errors.WrapChangefeedUnretryableErr(err)})
 	// Keep the store readable for bounded feeds, but let the PD barrier expire.
 	if s.stopGCRenewal != nil {
 		s.stopGCRenewal()
@@ -197,7 +203,7 @@ func (s *keyspaceSchemaStore) tryUpdateResolvedTs() {
 		schemaStoreResolvedTsLagGauge.Set(resolvedLag)
 	}()
 
-	if s.ingestionStopped.Load() || pendingTs <= resolvedTs {
+	if s.failure.Load() != nil || pendingTs <= resolvedTs {
 		return
 	}
 	resolvedEvents := s.unsortedCache.fetchSortedDDLEventBeforeTS(pendingTs)
@@ -213,20 +219,6 @@ func (s *keyspaceSchemaStore) tryUpdateResolvedTs() {
 				zap.Uint64("storeFinishedDDLTS", s.finishedDDLTs))
 			continue
 		}
-		if event.Err == nil {
-			// A failed refresh fences its database. Skip jobs wholly inside
-			// that scope, but stop before a cross-scope job can apply stale
-			// metadata to a healthy database.
-			skip, dependencyErr := s.failedDependency(event.Job)
-			if dependencyErr != nil {
-				s.recordSchemaError(event.CommitTs, 0, dependencyErr)
-				pendingTs = s.stopIngestion(resolvedTs, event.CommitTs)
-				break
-			}
-			if skip {
-				continue
-			}
-		}
 		log.Info("handle a ddl job",
 			zap.Int64("schemaID", event.Job.SchemaID),
 			zap.String("schemaName", event.Job.SchemaName),
@@ -240,41 +232,17 @@ func (s *keyspaceSchemaStore) tryUpdateResolvedTs() {
 			zap.Uint64("storeFinishedDDLTS", s.finishedDDLTs))
 
 		err := event.Err
-		refreshMeta := event.Job.Type == model.ActionRefreshMeta || (err == nil && s.dataStorage.isRestoreUnlock(event.Job))
-		if err == nil && refreshMeta {
-			var refresh *catalogRefresh
-			refresh, err = s.dataStorage.prepareCatalog(s.ctx, event.CommitTs, event.Job)
-			if err == nil {
-				// A scoped refresh may discover other owners during reconciliation.
-				// Check both sides before publishing any part of the exchange.
-				if dependencyErr := s.failedCatalogDependency(refresh.event); dependencyErr != nil {
-					s.recordSchemaError(event.CommitTs, 0, dependencyErr)
-					pendingTs = s.stopIngestion(resolvedTs, event.CommitTs)
-					break
-				}
-				err = s.dataStorage.applyCatalog(refresh)
-			}
+		if err == nil && (event.Job.Type == model.ActionRefreshMeta || s.dataStorage.isRestoreUnlock(event.Job)) {
+			_, err = s.dataStorage.refreshCatalog(s.ctx, event.CommitTs, event.Job)
 		} else if err == nil {
 			err = s.dataStorage.handleDDLJob(event.Job)
 		}
 		if err != nil {
 			if event.Err != nil || isPermanentSchemaError(err) {
-				// Only a scoped refresh can be isolated before any mutation.
-				// Publish the fence before advancing the shared watermark.
-				var schemaID int64
-				if refreshMeta && event.Job.SchemaID > 0 {
-					// A restore can rename the table. Its old name cannot rule
-					// out a filter that selects the restored name.
-					schemaID = event.Job.SchemaID
-				}
-				failure := s.recordSchemaError(event.CommitTs, schemaID, err)
 				log.Error("schema ingestion failed permanently", zap.Uint64("commitTs", event.CommitTs),
-					zap.Int64("schemaID", failure.SchemaID),
+					zap.Int64("schemaID", event.Job.SchemaID),
 					zap.String("errorCode", string(errors.ErrorCode(err))))
-				if failure.SchemaID > 0 {
-					continue
-				}
-				pendingTs = s.stopIngestion(resolvedTs, event.CommitTs)
+				pendingTs = s.stopIngestion(resolvedTs, event.CommitTs, err)
 				break
 			}
 			// Keep failed and later events for retry. They are removed from cache when fetched.
@@ -325,7 +293,7 @@ func (s *keyspaceSchemaStore) tryUpdateResolvedTs() {
 
 // TODO tenfyzhong 2025-09-13 13:40:26 use a chan to decoupling
 func (s *keyspaceSchemaStore) writeDDLEvent(ddlEvent DDLJobWithCommitTs) {
-	if s.ingestionStopped.Load() {
+	if s.failure.Load() != nil {
 		return
 	}
 	log.Debug("write ddl event",
@@ -344,9 +312,21 @@ func (s *keyspaceSchemaStore) writeDDLEvent(ddlEvent DDLJobWithCommitTs) {
 		}
 	}
 
-	if ddlEvent.Err != nil || !filter.IsSysSchema(ddlEvent.Job.SchemaName) {
-		s.unsortedCache.addDDLEvent(ddlEvent)
+	job := ddlEvent.Job
+	if ddlEvent.Err == nil && filter.IsSysSchema(job.SchemaName) {
+		// TiDB takes SchemaName from the last pair. A sequence that we
+		// discard must not hide a preceding rename in a user database.
+		last := job.BinlogInfo.TableInfo
+		if job.Type != model.ActionRenameTables || last == nil || !last.IsSequence() {
+			return
+		}
+		if !slices.ContainsFunc(job.InvolvingSchemaInfo, func(ref model.InvolvingSchemaInfo) bool {
+			return !filter.IsSysSchema(ref.Database)
+		}) {
+			return
+		}
 	}
+	s.unsortedCache.addDDLEvent(ddlEvent)
 }
 
 // TODO tenfyzhong 2025-09-13 13:40:26 use a chan to decoupling
@@ -371,7 +351,7 @@ func (s *keyspaceSchemaStore) advancePendingResolvedTs(resolvedTs uint64) {
 // TODO: use notify instead of sleep
 // waitResolvedTs will wait until the schemaStore resolved ts is greater than or equal to ts.
 func (s *keyspaceSchemaStore) waitResolvedTs(
-	ctx context.Context, tableID int64, ts uint64, logInterval time.Duration, tableFilter filter.Filter,
+	ctx context.Context, tableID int64, ts uint64, logInterval time.Duration,
 ) error {
 	start := time.Now()
 	lastLogTime := time.Now()
@@ -386,14 +366,8 @@ func (s *keyspaceSchemaStore) waitResolvedTs(
 	}()
 	for {
 		resolved := s.resolvedTs.Load()
-		var failure *schemaStoreError
-		if tableID == common.DDLSpanTableID {
-			failure = s.schemaErrorForFilter(tableFilter)
-		} else {
-			failure = s.schemaErrorForTable(tableID, ts)
-		}
-		if failure != nil && failure.Ts <= ts {
-			return failure.Err
+		if failure := s.failure.Load(); failure != nil && failure.ts <= ts {
+			return failure.err
 		}
 		if resolved >= ts {
 			return nil
@@ -549,7 +523,7 @@ func (s *schemaStore) GetAllPhysicalTables(ctx context.Context, keyspaceMeta com
 	}
 	defer store.release()
 
-	if err := store.waitResolvedTs(ctx, 0, snapTs, 10*time.Second, filter); err != nil {
+	if err := store.waitResolvedTs(ctx, 0, snapTs, 10*time.Second); err != nil {
 		return nil, err
 	}
 	return store.dataStorage.getAllPhysicalTables(snapTs, filter, txnOrderMatcher)
@@ -562,7 +536,7 @@ func (s *schemaStore) RegisterTable(ctx context.Context, keyspaceMeta common.Key
 	}
 	defer store.release()
 
-	if err := store.waitResolvedTs(ctx, tableID, startTs, 5*time.Second, nil); err != nil {
+	if err := store.waitResolvedTs(ctx, tableID, startTs, 5*time.Second); err != nil {
 		return err
 	}
 	if store.dataStorage.isCatalogRefreshAt(tableID, startTs) {
@@ -618,7 +592,7 @@ func (s *schemaStore) GetTableInfo(ctx context.Context, keyspaceMeta common.Keys
 	defer func() {
 		schemaStoreGetTableInfoLagHist.Observe(time.Since(start).Seconds())
 	}()
-	if err := store.waitResolvedTs(ctx, tableID, ts, 2*time.Second, nil); err != nil {
+	if err := store.waitResolvedTs(ctx, tableID, ts, 2*time.Second); err != nil {
 		return nil, err
 	}
 	return store.dataStorage.getTableInfo(tableID, ts)
@@ -632,28 +606,19 @@ func (s *schemaStore) GetTableDDLEventState(keyspaceMeta common.KeyspaceMeta, ta
 	defer store.release()
 
 	resolvedTs := store.resolvedTs.Load()
-	// The broker polls the keyspace frontier to wake parked dispatchers.
-	// Each physical scan checks its own fence after waking.
-	if tableID == common.DDLSpanTableID {
-		return DDLEventState{ResolvedTs: resolvedTs}, nil
-	}
 	if targetTs != 0 {
 		resolvedTs = min(resolvedTs, targetTs)
 	}
 	// A terminal failure can sit *above* the last reachable frontier.
 	// Check the feed's inclusive target independently of that frontier.
-	through := targetTs
-	if through == 0 {
-		through = ^uint64(0)
+	if failure := store.failure.Load(); failure != nil && (targetTs == 0 || failure.ts <= targetTs) {
+		return DDLEventState{ResolvedTs: resolvedTs}, failure.err
 	}
-	if failure := store.schemaErrorForTable(tableID, through); failure != nil {
-		return DDLEventState{}, failure.Err
+	state := DDLEventState{ResolvedTs: resolvedTs}
+	if tableID != common.DDLSpanTableID {
+		state.MaxEventCommitTs = store.dataStorage.getMaxEventCommitTs(tableID, resolvedTs)
 	}
-	maxEventCommitTs := store.dataStorage.getMaxEventCommitTs(tableID, resolvedTs)
-	return DDLEventState{
-		ResolvedTs:       resolvedTs,
-		MaxEventCommitTs: maxEventCommitTs,
-	}, nil
+	return state, nil
 }
 
 // FetchTableDDLEvents returns the ddl events which finishedTs are within the range (start, end]
@@ -667,8 +632,8 @@ func (s *schemaStore) FetchTableDDLEvents(
 	defer store.release()
 
 	currentResolvedTs := store.resolvedTs.Load()
-	if failure := store.schemaErrorForTable(tableID, end); failure != nil {
-		return nil, failure.Err
+	if failure := store.failure.Load(); failure != nil && failure.ts <= end {
+		return nil, failure.err
 	}
 	if end > currentResolvedTs {
 		log.Warn("end should not be greater than current resolved ts",
@@ -701,11 +666,11 @@ func (s *schemaStore) FetchTableTriggerDDLEvents(
 	if end != 0 {
 		currentResolvedTs = min(currentResolvedTs, end)
 	}
-	if failure := store.schemaErrorForFilter(tableFilter); failure != nil && (end == 0 || failure.Ts <= end) {
+	if failure := store.failure.Load(); failure != nil && (end == 0 || failure.ts <= end) {
 		// Error delivery must not publish a resolved timestamp across the failed
 		// metadata event.
 		return []commonEvent.DDLEvent{{
-			Version: commonEvent.DDLEventVersion1, FinishedTs: max(start, failure.Ts), Err: failure.Err.Error(),
+			Version: commonEvent.DDLEventVersion1, FinishedTs: max(start, failure.ts), Err: failure.err.Error(),
 		}}, start, nil
 	}
 

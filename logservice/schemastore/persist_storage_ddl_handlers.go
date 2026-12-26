@@ -944,9 +944,21 @@ func buildPersistedDDLEventForTruncateTable(args buildPersistedDDLEventFuncArgs)
 	return event, nil
 }
 
+func (args buildPersistedDDLEventFuncArgs) renameSchemaName(schemaID int64) (string, error) {
+	db := args.databaseMap[schemaID]
+	if db == nil {
+		return "", cerror.ErrSnapshotSchemaNotFound.GenWithStackByArgs(schemaID)
+	}
+	return db.Name, nil
+}
+
 func buildPersistedDDLEventForRenameTable(args buildPersistedDDLEventFuncArgs) (PersistedDDLEvent, error) {
 	event := buildPersistedDDLEventCommon(args)
-	event.SchemaName = getSchemaName(args.databaseMap, event.SchemaID)
+	var err error
+	event.SchemaName, err = args.renameSchemaName(event.SchemaID)
+	if err != nil {
+		return PersistedDDLEvent{}, err
+	}
 	event.TableName = event.TableInfo.Name.O
 
 	// Why the old table identity must be recovered instead of being read directly from tableMap:
@@ -1021,13 +1033,16 @@ func buildPersistedDDLEventForRenameTable(args buildPersistedDDLEventFuncArgs) (
 		if queryInfo.oldSchemaName != "" {
 			queryOldSchemaID, _ := findSchemaIDByName(args.databaseMap, queryInfo.oldSchemaName)
 			if oldSchemaID != 0 && oldSchemaID != queryOldSchemaID && !filter.IsSysSchema(queryInfo.oldSchemaName) {
+				oldSchemaName, err = args.renameSchemaName(oldSchemaID)
+				if err != nil {
+					return PersistedDDLEvent{}, err
+				}
 				log.Warn("rename table old schema is inconsistent between job args and query",
 					zap.Int64("jobID", args.job.ID),
 					zap.Int64("argsOldSchemaID", oldSchemaID),
 					zap.Int64("queryOldSchemaID", queryOldSchemaID),
 					zap.String("queryOldSchemaName", queryInfo.oldSchemaName),
 					zap.String("query", event.Query))
-				oldSchemaName = getSchemaName(args.databaseMap, oldSchemaID)
 			} else {
 				// System schemas are absent from databaseMap. Keep their ID from job args.
 				if queryOldSchemaID != 0 {
@@ -1047,7 +1062,10 @@ func buildPersistedDDLEventForRenameTable(args buildPersistedDDLEventFuncArgs) (
 		if oldSchemaID != 0 {
 			// SQL does not provide the old schema spelling. Use databaseMap to replace
 			// the lower-case InvolvingSchemaInfo name with its original capitalization.
-			oldSchemaName = getSchemaName(args.databaseMap, oldSchemaID)
+			oldSchemaName, err = args.renameSchemaName(oldSchemaID)
+			if err != nil {
+				return PersistedDDLEvent{}, err
+			}
 		}
 	}
 
@@ -1062,7 +1080,10 @@ func buildPersistedDDLEventForRenameTable(args buildPersistedDDLEventFuncArgs) (
 			return PersistedDDLEvent{}, cerror.ErrSchemaStorageTableMiss.GenWithStackByArgs(event.TableID)
 		}
 		oldSchemaID = getSchemaID(args.tableMap, event.TableID)
-		oldSchemaName = getSchemaName(args.databaseMap, oldSchemaID)
+		oldSchemaName, err = args.renameSchemaName(oldSchemaID)
+		if err != nil {
+			return PersistedDDLEvent{}, err
+		}
 		oldTableName = getTableName(args.tableMap, event.TableID)
 		oldSchemaSource = "table_map_fallback"
 	}
@@ -1276,10 +1297,18 @@ func buildPersistedDDLEventForRenameTables(args buildPersistedDDLEventFuncArgs) 
 
 	var querys []string
 	for i, info := range renameTableInfos {
+		// Keep the original index for matching SQL and args, but omit the
+		// whole sequence pair from the persisted SQL and parallel slices.
+		if multipleTableInfos[i].IsSequence() {
+			continue
+		}
 		oldSchemaID := info.OldSchemaID
 		oldSchemaName := info.OldSchemaName.O
 		oldTableName := info.OldTableName.O
-		newSchemaName := getSchemaName(args.databaseMap, info.NewSchemaID)
+		newSchemaName, err := args.renameSchemaName(info.NewSchemaID)
+		if err != nil {
+			return PersistedDDLEvent{}, err
+		}
 		newTableName := info.NewTableName.O
 		if queryParsed {
 			queryInfo := queryInfos[i]
@@ -1297,6 +1326,10 @@ func buildPersistedDDLEventForRenameTables(args buildPersistedDDLEventFuncArgs) 
 			}
 		}
 
+		if !filter.IsSysSchema(oldSchemaName) && args.databaseMap[oldSchemaID] == nil {
+			return PersistedDDLEvent{}, cerror.ErrSnapshotSchemaNotFound.GenWithStackByArgs(oldSchemaID)
+		}
+		event.MultipleTableInfos = append(event.MultipleTableInfos, multipleTableInfos[i])
 		event.ExtraSchemaIDs = append(event.ExtraSchemaIDs, oldSchemaID)
 		event.ExtraSchemaNames = append(event.ExtraSchemaNames, oldSchemaName)
 		event.ExtraTableNames = append(event.ExtraTableNames, oldTableName)
@@ -1308,7 +1341,12 @@ func buildPersistedDDLEventForRenameTables(args buildPersistedDDLEventFuncArgs) 
 	}
 
 	event.Query = strings.Join(querys, "")
-	event.MultipleTableInfos = multipleTableInfos
+	if n := len(event.MultipleTableInfos); n > 0 && n < len(multipleTableInfos) {
+		// Match TiDB's first table ID and last target schema and definition.
+		event.TableID = event.MultipleTableInfos[0].ID
+		event.TableInfo = event.MultipleTableInfos[n-1]
+		event.SchemaID = event.SchemaIDs[n-1]
+	}
 	// we have to reverse MultipleTableInfos to get correct schema name
 	// see https://github.com/pingcap/tidb/issues/63710
 	//

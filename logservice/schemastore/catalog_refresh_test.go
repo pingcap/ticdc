@@ -34,14 +34,10 @@ import (
 )
 
 func (p *persistentStorage) reloadCatalog(ctx context.Context, ts uint64, version, schemaID, tableID int64) (*PersistedDDLEvent, error) {
-	refresh, err := p.prepareCatalog(ctx, ts, &model.Job{
+	return p.refreshCatalog(ctx, ts, &model.Job{
 		Type: model.ActionRefreshMeta, SchemaID: schemaID, TableID: tableID,
 		BinlogInfo: &model.HistoryInfo{SchemaVersion: version, FinishedTS: ts},
 	})
-	if err != nil || refresh == nil {
-		return nil, err
-	}
-	return refresh.event, p.applyCatalog(refresh)
 }
 
 func TestPitrCatalogHistoricalScopeAndRetry(t *testing.T) {
@@ -137,10 +133,9 @@ func TestDDLRejectsMissingLocalMetadata(t *testing.T) {
 			local.pendingResolvedTs.Store(ts + 1)
 			local.tryUpdateResolvedTs()
 
-			require.True(t, local.ingestionStopped.Load())
+			require.NotNil(t, local.failure.Load())
 			require.Equal(t, ts-1, local.resolvedTs.Load())
-			require.Len(t, local.schemaErrors, 1)
-			require.ErrorIs(t, local.schemaErrors[0].Err, tc.wantErr)
+			require.ErrorIs(t, local.failure.Load().err, tc.wantErr)
 			require.Empty(t, p.tableTriggerDDLHistory)
 			require.Empty(t, p.tablesDDLHistory[info.ID])
 		})
@@ -218,13 +213,10 @@ func TestPitrRegisterChecksUpstreamGC(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, uint64(1000), end)
 	require.Empty(t, events)
-	require.Empty(t, local.schemaErrors)
-	require.NoError(t, local.waitResolvedTs(ctx, 0, 500, 0, affected))
+	require.Nil(t, local.failure.Load())
+	require.NoError(t, local.waitResolvedTs(ctx, 0, 500, 0))
 	require.NoError(t, store.RegisterTable(ctx, common.DefaultKeyspace, 20, 500))
 	require.NoError(t, p.unregisterTable(20))
-	unrelated, err := filter.NewFilter(&config.FilterConfig{Rules: []string{"unrelated.*"}}, "", false, false)
-	require.NoError(t, err)
-	require.Nil(t, local.schemaErrorForFilter(unrelated))
 	pdClient.UpdateGCSafePointFunc = func(context.Context, uint64) (uint64, error) {
 		return 99, errors.ErrPDEtcdAPIError.GenWithStackByArgs()
 	}

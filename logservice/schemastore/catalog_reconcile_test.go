@@ -21,9 +21,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/common"
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/config"
-	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/filter"
-	"github.com/pingcap/ticdc/pkg/pdutil"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
@@ -375,30 +373,5 @@ func TestPitrScopedExchangePartition(t *testing.T) {
 			owners[table.TableID] = table.TableName
 		}
 		require.Equal(t, map[int64]string{21: "p", 22: "t", 30: "p", 31: "unrelated"}, owners)
-	})
-
-	t.Run("failed exchange peer", func(t *testing.T) {
-		p := newPersistentStorageForTest(t.TempDir(), initial)
-		defer p.close()
-		p.kvStorage = source
-		s := &keyspaceSchemaStore{ctx: ctx, pdClock: pdutil.NewClock4Test(), dataStorage: p, unsortedCache: newDDLCache()}
-		s.recordSchemaError(95, a.ID, errors.ErrSnapshotLostByGC.GenWithStackByArgs(95, 96))
-		s.resolvedTs.Store(96)
-		s.pendingResolvedTs.Store(v.Ver)
-		s.unsortedCache.addDDLEvent(DDLJobWithCommitTs{CommitTs: v.Ver, Job: &model.Job{
-			Type: model.ActionRefreshMeta, SchemaID: b.ID, TableID: 22, BinlogInfo: &model.HistoryInfo{FinishedTS: v.Ver, SchemaVersion: 2},
-		}})
-		s.tryUpdateResolvedTs()
-		require.True(t, s.ingestionStopped.Load())
-		require.Equal(t, v.Ver-1, s.resolvedTs.Load())
-		require.NotNil(t, s.schemaErrorForTable(22, 96))
-		require.Nil(t, s.schemaErrorForTable(30, 96))
-		require.NotNil(t, s.schemaErrorForTable(30, v.Ver))
-		require.Contains(t, p.partitionMap[20], int64(22))
-		snap := p.db.NewSnapshot()
-		defer snap.Close()
-		raw, err := lookupPersistedDDLEvent(snap, v.Ver, nil, 0)
-		require.NoError(t, err)
-		require.Nil(t, raw)
 	})
 }

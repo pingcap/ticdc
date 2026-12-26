@@ -362,7 +362,7 @@ func TestPitrFirstWriteAfterPartialUnlock(t *testing.T) {
 						Catalog: []SchemaCatalog{{SchemaID: 10, SchemaName: "shop", Tables: []*model.TableInfo{info}}},
 					}
 					require.NoError(t, p.captureCatalogBefore(raw, 10, 20))
-					require.NoError(t, p.applyCatalog(&catalogRefresh{event: raw}))
+					require.NoError(t, p.applyCatalog(raw))
 				}
 				if start != "existing" {
 					break
@@ -534,7 +534,7 @@ func TestPitrMembershipAfterIndexDDL(t *testing.T) {
 		counter.decryptCalls = 0
 		require.NoError(t, p.captureCatalogBefore(raw, create.SchemaID, create.TableID))
 		require.Zero(t, counter.decryptCalls, "membership must not load the old schema")
-		require.NoError(t, p.applyCatalog(&catalogRefresh{event: raw}))
+		require.NoError(t, p.applyCatalog(raw))
 		p.upperBound.FinishedDDLTs = at
 		p.initializeFromDisk()
 		for _, f := range []filter.Filter{normal, forced} {

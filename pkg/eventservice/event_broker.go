@@ -1363,13 +1363,16 @@ func (c *eventBroker) scanSchemaBlockedDispatchers(lastSchemaResolvedTs map[comm
 		}
 
 		ddlState, err := c.schemaStore.GetTableDDLEventState(keyspaceMeta, common.DDLSpanTableID, 0)
-		if err != nil {
+		// A terminal error at resolvedTs+1 cannot advance the frontier.
+		// Wake parked scans so each can recheck its own inclusive target.
+		terminal := errors.ShouldFailChangefeed(err)
+		if err != nil && !terminal {
 			bucket.dirty.Store(true)
 			return true
 		}
 		dirty := bucket.dirty.Swap(false)
 		lastResolvedTs := lastSchemaResolvedTs[keyspaceMeta]
-		if !dirty && ddlState.ResolvedTs <= lastResolvedTs {
+		if !terminal && !dirty && ddlState.ResolvedTs <= lastResolvedTs {
 			return true
 		}
 		if ddlState.ResolvedTs > lastResolvedTs {
@@ -1384,7 +1387,7 @@ func (c *eventBroker) scanSchemaBlockedDispatchers(lastSchemaResolvedTs map[comm
 				bucket.dispatchers.Delete(d)
 				return true
 			}
-			if ddlState.ResolvedTs <= d.schemaBlockedUntilTs {
+			if !terminal && ddlState.ResolvedTs <= d.schemaBlockedUntilTs {
 				return true
 			}
 			c.enqueueScanLocked(d)

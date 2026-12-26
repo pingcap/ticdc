@@ -277,10 +277,16 @@ func (c *Controller) buildWorkingTaskMap(
 			if spanController.IsDDLDispatcher(dispatcherID) {
 				continue
 			}
-			if _, added := c.bootstrapAddedTables[mode][spanInfo.Span.TableID]; added &&
-				(spanInfo.ComponentStatus == heartbeatpb.ComponentState_Stopped || spanInfo.ComponentStatus == heartbeatpb.ComponentState_Removed) {
-				// A completed dispatcher is not live coverage. Remove restoration can
-				// still use the raw snapshot; otherwise repair its range from the add DDL.
+			if spanInfo.ComponentStatus == heartbeatpb.ComponentState_Stopped ||
+				spanInfo.ComponentStatus == heartbeatpb.ComponentState_Removed {
+				if _, added := c.bootstrapAddedTables[mode][spanInfo.Span.TableID]; added {
+					continue
+				}
+			}
+			if c.retiredBootstrapSpan(spanInfo) {
+				// As in a normal drop, only the removal survives. The new
+				// owner must participate in DB barriers and cap the checkpoint.
+				c.getOperatorController(mode).RemoveDispatcher(c.createSpanReplication(spanInfo, node, false))
 				continue
 			}
 			splitEnabled := spanController.ShouldEnableSplit(tableSplitMap[spanInfo.Span.TableID])
@@ -289,6 +295,16 @@ func (c *Controller) buildWorkingTaskMap(
 		}
 	}
 	return workingTaskMap
+}
+
+// An older dispatcher can survive in both the runtime snapshot and an
+// unfinished scheduling journal after the trigger has readmitted this ID.
+func (c *Controller) retiredBootstrapSpan(info *heartbeatpb.BootstrapTableSpan) bool {
+	if info == nil || info.Span == nil {
+		return false
+	}
+	added, ok := c.bootstrapAddedTables[info.Mode][info.Span.TableID]
+	return ok && info.CheckpointTs < added.startTs
 }
 
 func validBootstrapSpanInfo(
@@ -1041,12 +1057,12 @@ func (c *Controller) repairBootstrapTableCoverage(removedReplicaSet *replica.Spa
 		EndKey:     totalSpan.EndKey,
 		KeyspaceID: removedReplicaSet.Span.KeyspaceID,
 	})
-	startTs := c.startTs
+	schemaID, startTs := removedReplicaSet.GetSchemaID(), c.startTs
 	if added, ok := c.bootstrapAddedTables[removedReplicaSet.GetMode()][removedReplicaSet.Span.TableID]; ok {
-		startTs = added.startTs
+		schemaID, startTs = added.table.SchemaID, added.startTs
 	}
 	spanController.AddNewSpans(
-		removedReplicaSet.GetSchemaID(),
+		schemaID,
 		holes,
 		startTs,
 		removedReplicaSet.IsSplitEnabled(),
@@ -1258,8 +1274,10 @@ func (c *Controller) restoreCurrentWorkingOperatorForRequest(
 	if !ok {
 		return nil
 	}
-
 	spanInfo := spanInfoByID[dispatcherID]
+	if c.retiredBootstrapSpan(spanInfo) {
+		return nil
+	}
 	span, schemaID, ok := normalizeBootstrapOperatorSpanAndSchemaID(nodeID, resp, req, dispatcherID, spanInfo)
 	if !ok {
 		return nil
@@ -1582,6 +1600,10 @@ func (c *Controller) restoreCurrentMergeOperators(
 				continue
 			}
 
+			mergedSpanInfo := spanInfoByID[mergedDispatcherID]
+			if c.retiredBootstrapSpan(mergedSpanInfo) {
+				continue
+			}
 			sourceReplicaSets := make([]*replica.SpanReplication, 0, len(mergeReq.DispatcherIDs))
 			createdSourceReplicaSets := make([]*replica.SpanReplication, 0, len(mergeReq.DispatcherIDs))
 			cleanupCreatedSourceReplicaSets := func() {
@@ -1610,6 +1632,10 @@ func (c *Controller) restoreCurrentMergeOperators(
 				replicaSet := spanController.GetTaskByID(dispatcherID)
 				if replicaSet == nil {
 					spanInfo := spanInfoByID[dispatcherID]
+					if c.retiredBootstrapSpan(spanInfo) {
+						skipMerge = true
+						break
+					}
 					if spanInfo == nil || spanInfo.Span == nil {
 						sourceComplete = false
 						break
@@ -1649,7 +1675,6 @@ func (c *Controller) restoreCurrentMergeOperators(
 				continue
 			}
 
-			mergedSpanInfo := spanInfoByID[mergedDispatcherID]
 			mergedReplicaSet := spanController.GetTaskByID(mergedDispatcherID)
 			if mergedSpanInfo != nil {
 				if mergedSpanInfo.Span == nil {

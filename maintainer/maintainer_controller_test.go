@@ -1770,6 +1770,77 @@ func TestFinishBootstrapReplacesTerminalSpanOfAddedTable(t *testing.T) {
 	}
 }
 
+func TestFinishBootstrapRetiresPreviousOwner(t *testing.T) {
+	const noRequest heartbeatpb.OperatorType = -1
+	for _, op := range []heartbeatpb.OperatorType{
+		noRequest, heartbeatpb.OperatorType_O_Remove,
+		heartbeatpb.OperatorType_O_Move, heartbeatpb.OperatorType_O_Split, heartbeatpb.OperatorType_O_Merge,
+	} {
+		t.Run(op.String(), func(t *testing.T) {
+			env := newMergeBootstrapTestEnv(t)
+			c := env.controller
+			c.startTs, c.splitter = 90, nil
+			store := eventservice.NewMockSchemaStore()
+			store.SetResolvedTs(150)
+			store.SetTables([]commonEvent.Table{{
+				TableID: 1, SchemaID: 2, RestoreTs: 120,
+				SchemaTableName: &commonEvent.SchemaTableName{SchemaName: "dst", TableName: "t"},
+			}})
+			appcontext.SetService(appcontext.SchemaStore, store)
+
+			// The trigger reached the new admission, but the old dispatcher
+			// still reports the removal barrier in the source database.
+			old := env.bootstrapSpan(env.sourceDispatcherID1, env.mergedSpan, heartbeatpb.ComponentState_Working)
+			old.CheckpointTs = 99
+			old.BlockState = &heartbeatpb.State{
+				IsBlocked: true, BlockTs: 100, Stage: heartbeatpb.BlockStage_WAITING,
+				BlockTables:       &heartbeatpb.InfluencedTables{InfluenceType: heartbeatpb.InfluenceType_Normal, TableIDs: []int64{0, 1}},
+				NeedDroppedTables: &heartbeatpb.InfluencedTables{InfluenceType: heartbeatpb.InfluenceType_Normal, TableIDs: []int64{1}},
+			}
+			responses := env.bootstrapResponses(nil, old)
+			resp := responses[env.nodeID]
+			resp.CheckpointTs = 120
+			if op == heartbeatpb.OperatorType_O_Merge {
+				old.Span, old.ComponentStatus = env.sourceSpan1, heartbeatpb.ComponentState_WaitingMerge
+				other := env.bootstrapSpan(env.sourceDispatcherID2, env.sourceSpan2, heartbeatpb.ComponentState_WaitingMerge)
+				target := env.bootstrapSpan(env.mergedDispatcherID, env.mergedSpan, heartbeatpb.ComponentState_Preparing)
+				other.CheckpointTs, target.CheckpointTs = 99, 99
+				resp.Spans = append(resp.Spans, other, target)
+				resp.MergeOperators = []*heartbeatpb.MergeDispatcherRequest{env.mergeRequest()}
+			} else if op != noRequest {
+				req := env.standaloneRemoveRequest(env.sourceDispatcherID1, env.mergedSpan)
+				req.OperatorType = op
+				resp.Operators = []*heartbeatpb.ScheduleDispatcherRequest{req}
+			}
+			_, err := c.FinishBootstrap(t.Context(), responses, true)
+			require.NoError(t, err)
+			require.NotNil(t, c.operatorController.GetOperator(env.sourceDispatcherID1))
+			// Until removal completes, the new owner must already block a
+			// database barrier and cap progress at the admission timestamp.
+			require.Empty(t, c.spanController.GetTasksBySchemaID(1))
+			require.Len(t, c.spanController.GetTasksBySchemaID(2), 1)
+			require.Zero(t, c.barrier.blockedEvents.Len())
+			tasks := c.spanController.GetTasksByTableID(1)
+			require.Len(t, tasks, 1)
+			require.NotEqual(t, env.sourceDispatcherID1, tasks[0].ID)
+			require.EqualValues(t, 120, tasks[0].GetStatus().CheckpointTs)
+			require.EqualValues(t, 2, tasks[0].GetSchemaID())
+			if op == heartbeatpb.OperatorType_O_Move || op == heartbeatpb.OperatorType_O_Merge {
+				c.operatorController.OnNodeRemoved(env.nodeID)
+			} else {
+				c.HandleStatus(env.nodeID, []*heartbeatpb.TableSpanStatus{{
+					ID: old.ID, ComponentStatus: heartbeatpb.ComponentState_Stopped, CheckpointTs: 100, Mode: common.DefaultMode,
+				}})
+			}
+			require.EqualValues(t, 120, c.GetMinCheckpointTs(150))
+			c.operatorController.Execute()
+			require.Nil(t, c.operatorController.GetOperator(env.sourceDispatcherID1))
+			require.Equal(t, tasks, c.spanController.GetTasksByTableID(1))
+			require.EqualValues(t, 120, c.GetMinCheckpointTs(150))
+		})
+	}
+}
+
 func TestFinishBootstrapRestoredSnapshotTable(t *testing.T) {
 	for _, partial := range []bool{false, true} {
 		t.Run(fmt.Sprintf("partial=%t", partial), func(t *testing.T) {

@@ -32,11 +32,6 @@ import (
 	"go.uber.org/zap"
 )
 
-type catalogRefresh struct {
-	event     *PersistedDDLEvent
-	persisted bool
-}
-
 // TiDB publishes the final TableInfo when BR unlocks each table. A late
 // reader of the earlier refresh may have seen incomplete metadata during
 // checkpoint retry. IMPORT INTO also switches to Normal on an existing table.
@@ -55,7 +50,7 @@ func (p *persistentStorage) isRestoreUnlock(job *model.Job) bool {
 // Reuse a persisted refresh on retry so the original before/after transition
 // is preserved. On first delivery, read the TiKV snapshot at the diff commit.
 // Both global and scoped BR markers use this path.
-func (p *persistentStorage) prepareCatalog(ctx context.Context, ts uint64, job *model.Job) (*catalogRefresh, error) {
+func (p *persistentStorage) refreshCatalog(ctx context.Context, ts uint64, job *model.Job) (*PersistedDDLEvent, error) {
 	schemaID, tableID := job.SchemaID, job.TableID
 	snap := p.db.NewSnapshot()
 	persisted, err := lookupPersistedDDLEvent(snap, ts, p.encryptionManager, p.keyspaceID)
@@ -69,7 +64,15 @@ func (p *persistentStorage) prepareCatalog(ctx context.Context, ts uint64, job *
 		if model.ActionType(persisted.Type) != model.ActionRefreshMeta {
 			return nil, errors.ErrChangefeedUnretryable.GenWithStack("catalog refresh collides with DDL at %d", ts)
 		}
-		return &catalogRefresh{event: persisted, persisted: true}, nil
+		// A crash after the Pebble write can leave the record ahead of
+		// the replayed upper bound. Only apply a missing transition.
+		p.mu.RLock()
+		_, applied := slices.BinarySearch(p.tableTriggerDDLHistory, ts)
+		p.mu.RUnlock()
+		if !applied {
+			p.applyPersistedDDL(persisted)
+		}
+		return persisted, nil
 	}
 	var catalogs []SchemaCatalog
 	if job.Type == model.ActionAlterTableMode {
@@ -97,29 +100,18 @@ func (p *persistentStorage) prepareCatalog(ctx context.Context, ts uint64, job *
 	if err := p.captureCatalogBefore(raw, schemaID, tableID); err != nil {
 		return nil, err
 	}
-	return &catalogRefresh{event: raw}, nil
+	return raw, p.applyCatalog(raw)
 }
 
-func (p *persistentStorage) applyCatalog(refresh *catalogRefresh) error {
-	raw := refresh.event
-	ts := raw.FinishedTs
-	if refresh.persisted {
-		// The record may have reached Pebble just before a crash, ahead of
-		// the durable upper bound. Only skip it if replay reached it too.
-		p.mu.RLock()
-		_, applied := slices.BinarySearch(p.tableTriggerDDLHistory, ts)
-		p.mu.RUnlock()
-		if applied {
-			return nil
-		}
-	} else if err := writePersistedDDLEventWithEncryption(p.db, raw, p.encryptionManager, p.keyspaceID); err != nil {
+func (p *persistentStorage) applyCatalog(raw *PersistedDDLEvent) error {
+	if err := writePersistedDDLEventWithEncryption(p.db, raw, p.encryptionManager, p.keyspaceID); err != nil {
 		return errors.WrapError(errors.ErrMarshalFailed, err)
 	}
 	failpoint.Inject("pauseAfterPersistingCatalog", func(v failpoint.Value) {
 		// TestInfra uses return(0) to observe earlier records before crashing
 		// on the database refresh. The integration test uses return(true).
 		if v != 0 {
-			log.Info("catalog refresh paused after persistence", zap.Uint64("commitTs", ts))
+			log.Info("catalog refresh paused after persistence", zap.Uint64("commitTs", raw.FinishedTs))
 			select {} // The crash test kills this process before in-memory application.
 		}
 	})

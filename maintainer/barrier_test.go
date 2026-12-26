@@ -2175,6 +2175,73 @@ func TestPitrReadmissionWaitsForRemoval(t *testing.T) {
 	require.Same(t, spans[0], c.GetTasksByTableID(1)[0])
 }
 
+func TestPitrRetryAfterRemoval(t *testing.T) {
+	b, _, cf, trigger, _, _ := newBarrierRoutePrecheckTestFixture(t, nil)
+	c := b.spanController
+	var reported error
+	c.SetErrorReporter(func(err error) { reported = err })
+	report := func(id common.DispatcherID, state *heartbeatpb.State) {
+		t.Helper()
+		msgs := b.HandleStatus("node1", &heartbeatpb.BlockStatusRequest{
+			ChangefeedID:  cf.ToPB(),
+			BlockStatuses: []*heartbeatpb.TableSpanBlockStatus{{ID: id.ToPB(), State: state}},
+		})
+		statuses := msgs[0].Message[0].(*heartbeatpb.HeartBeatResponse).DispatcherStatuses
+		require.NotEmpty(t, statuses)
+		require.Equal(t, state.BlockTs, statuses[0].GetAck().GetCommitTs())
+	}
+	add := func(ts uint64, id int64) *heartbeatpb.State {
+		return &heartbeatpb.State{
+			BlockTs: ts, NeedAddedTables: []*heartbeatpb.Table{{SchemaID: 2, TableID: id, Restored: true}},
+		}
+	}
+
+	first := add(100, 20)
+	report(trigger, first)
+	tasks := c.GetTasksByTableID(20)
+	require.Len(t, tasks, 1)
+	c.BindSpanToNode("", "node1", tasks[0])
+	c.MarkSpanReplicating(tasks[0])
+	drop := &heartbeatpb.State{
+		IsBlocked: true, BlockTs: 120, Stage: heartbeatpb.BlockStage_WAITING,
+		BlockTables:       &heartbeatpb.InfluencedTables{InfluenceType: heartbeatpb.InfluenceType_Normal, TableIDs: []int64{common.DDLSpanTableID, 20}},
+		NeedDroppedTables: &heartbeatpb.InfluencedTables{InfluenceType: heartbeatpb.InfluenceType_Normal, TableIDs: []int64{20}},
+	}
+	// A table dispatcher can already be waiting at bootstrap. This does not
+	// establish that the trigger has received ACKs for earlier adds.
+	b = NewBarrier(c, b.operatorController, false, map[node.ID]*heartbeatpb.MaintainerBootstrapResponse{
+		"node1": {
+			ChangefeedID: cf.ToPB(),
+			Spans:        []*heartbeatpb.BootstrapTableSpan{{ID: tasks[0].ID.ToPB(), BlockState: drop}},
+		},
+	}, common.DefaultMode, nil)
+	report(trigger, add(115, 22))
+	report(trigger, add(110, 21))
+	require.Len(t, c.GetTasksByTableID(21), 1)
+	require.Len(t, c.GetTasksByTableID(22), 1)
+	report(trigger, drop)
+	report(trigger, &heartbeatpb.State{IsBlocked: true, Stage: heartbeatpb.BlockStage_DONE, BlockTs: 120})
+	b.Resend()
+	require.Empty(t, c.GetTasksByTableID(20))
+	require.Zero(t, b.blockedEvents.Len())
+
+	// A retry queued before the ACK can arrive after removal, on either side
+	// of checkpoint advancement. Neither copy can recreate the retired span.
+	report(trigger, first)
+	require.Empty(t, c.GetTasksByTableID(20))
+	require.Equal(t, uint64(120), c.GetDDLDispatcher().GetBlockState().BlockTs)
+	require.Equal(t, uint64(110), c.GetMinCheckpointTsForNonReplicatingSpans(200))
+	c.AdvanceMaintainerCommittedCheckpointTs(109)
+	report(trigger, first)
+	require.NoError(t, reported)
+	report(trigger, add(130, 20))
+	spans := c.GetTasksByTableID(20)
+	require.Len(t, spans, 1)
+	require.Equal(t, uint64(130), spans[0].GetStatus().CheckpointTs)
+	require.NotEqual(t, tasks[0].ID, spans[0].ID)
+	require.Zero(t, b.pendingEvents.Len())
+}
+
 func TestDeferAllDBBlockEventFromDDLDispatcherWhilePendingSchedule(t *testing.T) {
 	testutil.SetUpTestServices(t)
 	nm := appcontext.GetService[*watcher.NodeManager](watcher.NodeManagerName)

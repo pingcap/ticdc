@@ -21,7 +21,7 @@ TiCDC uses two commit timestamps on the cluster receiving the restore.
 | Timestamp | What TiCDC learns | Scheduling |
 | --- | --- | --- |
 | **R**, the commit of a refresh in `SchemaDiff` | The scope of a metadata change | Drain retiring spans. Admit eligible tables that remain in Normal mode. |
-| **U**, the commit of a table's unlock job | The final schema of that table | Admit its eligible physical IDs from U, even if another table stays locked. |
+| **U**, the commit of a table's unlock job | The table definition at unlock | Admit its eligible physical IDs from U, even if another table stays locked. |
 
 A restore can publish many refreshes and unlock tables one at a time. For
 example, an existing table enters Restore mode at 100 and unlocks at 120.
@@ -86,19 +86,29 @@ in TiKV. A destination refresh can later admit that ID again.
 This is safe only while the table cannot receive business writes. The old
 dispatcher must flush earlier writes at the removal barrier. The replacement
 must start no later than the first point at which the table can accept
-writes. A partial restore uses TiDB's Restore mode to enforce this condition.
-Full restores require write isolation from the operator.
+writes. During a partial restore TiDB protects the table only until U.
+Keep application writes paused until BR finishes successfully, including
+index repair and any retries. Full restores require operator-managed write
+isolation throughout the restore.
 
 BR unlocks tables individually. SchemaStore records a protected table's
 definition for later DDLs but excludes it from live scheduling and bootstrap
 snapshots. An existing span drains at R before removal. A protected CREATE
 or another refresh cannot start a replacement while the table remains locked.
 
-The Done job at U supplies the final definition. This also covers a missing
+The Done job at U supplies the definition at unlock. This also covers a missing
 table after BR rewrote earlier metadata on retry. If BR unlocks one table
 and fails on the next, the first table can already replicate. Returning
 from Import mode on an existing table does not trigger this path. Log-only
 tables that stay in Normal mode rely on R.
+
+For log-only restores, BR can import an old COMMIT without sending its
+PREWRITE to an existing subscription. The puller still matches prewrites
+to release cached values. It skips commits through the subscription start
+and ignores an unmatched COMMIT through the Region's resolved timestamp.
+An unmatched COMMIT above that timestamp still indicates missing data.
+Keep the restore target within the history already covered by the old
+subscriptions. TiKV does not label an imported COMMIT as a BR write.
 
 A single Pebble record holds the previous membership (`CatalogBefore`) and
 the new definitions (`Catalog`). SchemaStore reads the old names, physical
@@ -163,6 +173,9 @@ The same rules apply at R and U. In the example above, a checkpoint of
 1. An addition without a barrier caps the Table Trigger checkpoint at one
    less than the earliest unacknowledged start timestamp. Removals wait for
    the Table Trigger and all retiring Dispatchers at the same barrier.
+   The trigger reports a removal only after earlier scheduling ACKs arrive.
+   The Maintainer can then ACK older add requests still in transit without
+   recreating a removed span.
 2. The [Maintainer](../../maintainer/maintainer.go) accounts for the pending
    span's start timestamp before sending an ACK. Add requests, retransmissions
    and checkpoint publication share a lock so a concurrent calculation cannot
@@ -200,9 +213,14 @@ persists the metadata-only decision for replay. A retry can retain the
 entire batch SQL even when TiDB omits existing tables from the job. For
 a fully marked batch, match the newly created tables by name in their
 original order. Ignore views and sequences in this batch. Neither has physical rows to schedule.
-Protected tables need only their metadata until U. On writable tables a repair can remove and readmit a table when its
-last replication key disappears and returns. The resulting
-events carry `NotSync` so the sink skips the SQL. The existing system
+Protected tables need only their metadata until U. BR can change the table
+to Normal before it drops and rebuilds an index. With force replication
+disabled, dropping the last replication key retires the table. Adding the
+key admits the table again from the ADD commit. A write in between can
+succeed upstream and never reach the downstream, even after restart.
+The repair events carry `NotSync` so the sink skips the SQL.
+
+The existing system
 database filter covers the `__tidb_br_temporary_` prefix.
 
 Outside Restore mode, unmarked jobs follow ordinary changefeed rules. BR versions that do not
@@ -213,27 +231,16 @@ must reserve the marker for BR or use trusted job metadata.
 
 ## Failure Handling and Restart
 
-Changefeeds in the same keyspace share a schema `resolvedTs`. Suppose GC has
-removed the snapshot needed for `shop.late` at 100, and `other.orders` gains
-a column at 120. A failed refresh can hide a rename, so the old table name
-cannot identify every affected changefeed. SchemaStore
-[records the known database and failure timestamp](../../logservice/schemastore/schema_error.go)
-and continues processing the DDL at 120.
-
-When a Table Trigger reads events, SchemaStore matches the failure scope
-against the changefeed's filters. A changefeed that replicates only `other.*`
-can receive the new column definition and advance its checkpoint. Existing
-Dispatchers also check for failures when reading table-level DDL state.
-Partitions use their parent table's ID. Even if the shared schema `resolvedTs`
-has passed 100, the Dispatcher for `shop.late` receives an error before it
-can use the stale schema.
+Changefeeds in the same keyspace share a schema `resolvedTs`. A refresh
+for `dst.moved` may be the first notification that a physical ID formerly
+owned by `src.old` moved to another database. If the snapshot cannot be
+read, the destination name alone cannot identify the affected feeds.
 
 | Failure | Response |
 | --- | --- |
-| An upstream snapshot read fails temporarily | Requeue the failed event and all later events. Keep the schema `resolvedTs` before the failure while retrying. |
-| A refresh fails permanently for a known database | Stop changefeeds that include that database. Changefeeds that exclude it can continue. |
-| The scope is unknown, or a later DDL spans the failed scope and cannot be split | Stop schema processing for the keyspace and report the error without further retries. |
-| GC has removed the history required by a registration request | Return the failure to the requesting Dispatcher. Other changefeeds retain their own progress on the table. |
+| A snapshot read fails temporarily | Retry the failed event and all later events. Keep the schema `resolvedTs` before the failure. |
+| Schema ingestion fails permanently at T | [Stop the keyspace before T](../../logservice/schemastore/schema_store.go). Reads bounded below T can finish. Reads that require T or later receive the error. |
+| GC removed history required by a registration request | Return the failure to the requesting Dispatcher. Other changefeeds retain their own progress. |
 
 On restart, SchemaStore rebuilds the catalog from an upstream KV snapshot at
 the GC safepoint and replays later events in commit order.
@@ -279,8 +286,9 @@ Use a marker-aware BR and TiCDC together for this workflow.
 - [Scheduling and checkpoint tests](../../maintainer/maintainer_test.go)
   introduce a table addition during checkpoint sampling and verify that the
   Maintainer serializes both operations.
-  [Failure isolation tests](../../logservice/schemastore/catalog_scope_test.go)
-  verify that an unrelated database receives DDL after the failure.
+  [Failure boundary tests](../../logservice/schemastore/catalog_scope_test.go)
+  verify that neither side of a move can advance past an unreadable refresh
+  and that reads ending earlier can finish.
 - [Marker tests](../../logservice/schemastore/snapshot_ddl_test.go)
   check action filtering, disk replay, and scheduling with and without
   `force-replicate`.
