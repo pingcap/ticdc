@@ -25,6 +25,7 @@ import (
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/messaging"
 	"github.com/pingcap/ticdc/pkg/node"
+	"github.com/pingcap/ticdc/pkg/progress"
 	"github.com/tikv/client-go/v2/oracle"
 	"go.uber.org/zap"
 )
@@ -343,6 +344,8 @@ type dispatcherSession struct {
 	readyCallback func()
 	// connState tracks which EventService this session is currently talking to.
 	connState dispatcherConnState
+	// progressTracker tracks unfinished registration attempts for this dispatcher.
+	progressTracker *progress.Tracker
 }
 
 func newDispatcherSession(
@@ -351,6 +354,7 @@ func newDispatcherSession(
 	sendMessage func(*messaging.TargetMessage),
 	advanceEpochForReset func(resetTs uint64) uint64,
 	readyCallback func(),
+	progressTracker *progress.Tracker,
 ) *dispatcherSession {
 	return &dispatcherSession{
 		target:               target,
@@ -358,7 +362,61 @@ func newDispatcherSession(
 		sendMessage:          sendMessage,
 		advanceEpochForReset: advanceEpochForReset,
 		readyCallback:        readyCallback,
+		progressTracker:      progressTracker,
 	}
+}
+
+func (s *dispatcherSession) progressFields(extra ...zap.Field) []zap.Field {
+	fields := []zap.Field{
+		zap.Stringer("changefeedID", s.target.GetChangefeedID()),
+		zap.Stringer("dispatcherID", s.target.GetId()),
+		zap.Int64("tableID", s.target.GetTableSpan().GetTableID()),
+		zap.Uint64("startTs", s.target.GetStartTs()),
+		zap.Int64("mode", s.target.GetMode()),
+	}
+	if eventServiceID := s.getEventServiceID(); !eventServiceID.IsEmpty() {
+		fields = append(fields, zap.Stringer("currentEventServiceID", eventServiceID))
+	}
+	return append(fields, extra...)
+}
+
+func (s *dispatcherSession) startRegistrationProgress() {
+	if s.progressTracker == nil {
+		return
+	}
+	cf := s.target.GetChangefeedID()
+	s.progressTracker.Start(s.target.GetId().String(), cf.Keyspace(), cf.Name(), "register_request",
+		s.progressFields()...)
+}
+
+func (s *dispatcherSession) startRegistrationRetryProgress(stage string, extra ...zap.Field) {
+	if s.progressTracker == nil {
+		return
+	}
+	cf := s.target.GetChangefeedID()
+	s.progressTracker.Start(s.target.GetId().String(), cf.Keyspace(), cf.Name(), stage,
+		s.progressFields(extra...)...)
+}
+
+func (s *dispatcherSession) progressStage(stage string, extra ...zap.Field) {
+	if s.progressTracker == nil {
+		return
+	}
+	s.progressTracker.Stage(s.target.GetId().String(), stage, s.progressFields(extra...)...)
+}
+
+func (s *dispatcherSession) progressFinish(result string) {
+	if s.progressTracker == nil {
+		return
+	}
+	s.progressTracker.Finish(s.target.GetId().String(), result, s.progressFields()...)
+}
+
+func (s *dispatcherSession) skipRegistrationProgress(reason string) {
+	if s.progressTracker == nil {
+		return
+	}
+	s.progressTracker.Skip(s.target.GetId().String(), reason, s.progressFields()...)
 }
 
 // Register/reset/remove request entry points.
@@ -369,6 +427,7 @@ func (s *dispatcherSession) startLocalRegistration() {
 	if !s.beginRegister(s.localServerID) {
 		return
 	}
+	s.progressStage("register_local", zap.Stringer("eventServiceID", s.localServerID))
 	s.sendRegisterRequest(s.localServerID)
 }
 
@@ -385,6 +444,7 @@ func (s *dispatcherSession) retryCurrentRegistrationIfRemovedFrom(serverID node.
 	if !s.beginRegister(serverID) {
 		return false
 	}
+	s.startRegistrationRetryProgress("register_retry", zap.Stringer("eventServiceID", serverID))
 	s.sendRegisterRequest(serverID)
 	return true
 }
@@ -509,9 +569,14 @@ func (s *dispatcherSession) handleSignalEvent(event dispatcher.DispatcherEvent) 
 		s.requestMu.Lock()
 		defer s.requestMu.Unlock()
 		nextCandidate, accepted := s.connState.advanceRemoteProbeAfterNotReusable(from)
-		if !accepted || nextCandidate.IsEmpty() {
+		if !accepted {
 			return
 		}
+		if nextCandidate.IsEmpty() {
+			s.progressStage("waiting_local_ready")
+			return
+		}
+		s.progressStage("remote_probe", zap.Stringer("eventServiceID", nextCandidate))
 		s.sendRegisterRequest(nextCandidate)
 	default:
 		log.Panic("should not happen: unknown signal event type", zap.Int("eventType", event.GetType()))
@@ -561,12 +626,15 @@ func (s *dispatcherSession) handleAcceptedLocalReadyLocked(resetTs uint64) {
 		readyCallback := s.readyCallback
 		s.readyCallback = nil
 		readyCallback()
+		s.progressFinish("local_ready")
 		return
 	}
 	log.Info("received ready signal from local event service, prepare to reset the dispatcher",
 		zap.Stringer("changefeedID", s.target.GetChangefeedID()),
 		zap.Stringer("dispatcherID", s.target.GetId()))
+	s.progressStage("reset", zap.Stringer("eventServiceID", s.localServerID))
 	s.doResetLocked(s.localServerID, resetTs)
+	s.progressFinish("local_ready")
 }
 
 func (s *dispatcherSession) handleAcceptedRemoteReadyLocked(serverID node.ID) {
@@ -580,7 +648,9 @@ func (s *dispatcherSession) handleAcceptedRemoteReadyLocked(serverID node.ID) {
 		zap.Stringer("changefeedID", s.target.GetChangefeedID()),
 		zap.Stringer("dispatcherID", s.target.GetId()),
 		zap.Stringer("eventServiceID", serverID))
+	s.progressStage("reset", zap.Stringer("eventServiceID", serverID))
 	s.doResetLocked(serverID, s.target.GetCheckpointTs())
+	s.progressFinish("remote_ready")
 }
 
 // Dispatcher request builders.
@@ -678,6 +748,7 @@ func (s *dispatcherSession) startRemoteProbing(nodes []string) {
 		zap.Stringer("dispatcherID", s.target.GetId()),
 		zap.Int64("tableID", s.target.GetTableSpan().TableID),
 		zap.Strings("nodes", nodes))
+	s.progressStage("remote_probe", zap.Stringer("eventServiceID", candidate), zap.Int("candidateCount", len(nodes)))
 	s.sendRegisterRequest(candidate)
 }
 

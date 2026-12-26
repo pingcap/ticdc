@@ -240,6 +240,7 @@ func abortMerge[T dispatcher.Dispatcher](t *MergeCheckTask, dispatcherMap *Dispa
 			if !eventCollector.HasDispatcher(id) {
 				eventCollector.AddDispatcher(dispatcherItem, memoryQuota)
 			}
+			t.manager.skipCloseProgress(id, "merge_aborted")
 		}
 	}
 	// Publish removal intent before retiring the journal, so duplicate requests
@@ -269,6 +270,11 @@ func doMerge[T dispatcher.Dispatcher](t *MergeCheckTask, dispatcherMap *Dispatch
 		zap.Any("dispatcherID", t.mergedDispatcher.GetId()),
 	)
 	sinkType := getSinkType(t.mergedDispatcher, t.manager)
+	for _, id := range t.dispatcherIDs {
+		if dispatcherItem, ok := dispatcherMap.Get(id); ok && !dispatcherItem.GetTryRemoving() {
+			t.manager.startCloseProgress(dispatcherItem, "merge")
+		}
+	}
 
 	// Step1: close all dispatchers to be merged, calculate the min checkpointTs of the merged dispatcher
 	minCheckpointTs := uint64(math.MaxUint64)
@@ -295,6 +301,7 @@ func doMerge[T dispatcher.Dispatcher](t *MergeCheckTask, dispatcherMap *Dispatch
 
 			watermark, ok := dispatcher.TryClose()
 			if ok {
+				t.manager.finishCloseProgress(id)
 				if watermark.CheckpointTs < minCheckpointTs {
 					minCheckpointTs = watermark.CheckpointTs
 				}
@@ -306,6 +313,9 @@ func doMerge[T dispatcher.Dispatcher](t *MergeCheckTask, dispatcherMap *Dispatch
 				closedCount++
 			} else {
 				log.Info("dispatcher is still not closed", zap.Stringer("dispatcherID", id))
+				if count%50 == 0 {
+					t.manager.updateCloseProgress(dispatcher)
+				}
 			}
 		}
 		time.Sleep(10 * time.Millisecond)
@@ -548,6 +558,7 @@ type RemoveDispatcherTask struct {
 	manager        *DispatcherManager
 	dispatcherItem dispatcher.Dispatcher
 	retryCount     int
+	startTime      time.Time
 }
 
 func (t *RemoveDispatcherTask) Execute() time.Time {
@@ -565,21 +576,20 @@ func (t *RemoveDispatcherTask) Execute() time.Time {
 
 	if ok {
 		// Successfully closed, execute Remove
+		t.manager.finishCloseProgress(t.dispatcherItem.GetId())
 		t.dispatcherItem.Remove()
 		log.Info("dispatcher removed successfully",
 			zap.Stringer("dispatcherID", t.dispatcherItem.GetId()),
-			zap.Int("retryCount", t.retryCount))
+			zap.Int64("tableID", t.dispatcherItem.GetTableSpan().GetTableID()),
+			zap.Int("retryCount", t.retryCount),
+			zap.Duration("duration", time.Since(t.startTime)))
 		return time.Time{} // Task completed
 	}
 
 	// Not successfully closed, retry
 	t.retryCount++
-
-	// Log periodically
 	if t.retryCount%50 == 0 {
-		log.Info("still retrying dispatcher close",
-			zap.Stringer("dispatcherID", t.dispatcherItem.GetId()),
-			zap.Int("retryCount", t.retryCount))
+		t.manager.updateCloseProgress(t.dispatcherItem)
 	}
 
 	// Retry after 10ms, never give up

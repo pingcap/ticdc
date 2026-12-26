@@ -249,6 +249,14 @@ var (
 			Name:      "exec_blocking",
 			Help:      "Total count of blocking ddl.",
 		}, []string{metrics.GetKeyspaceLabel(), "changefeed", "mode"})
+
+	maintainerMissingCaptureHeartbeatCountGauge = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Namespace: "ticdc",
+			Subsystem: "maintainer",
+			Name:      "missing_capture_heartbeat_count",
+			Help:      "The number of nodes with missing capture heartbeat",
+		}, []string{metrics.GetKeyspaceLabel(), "changefeed", "mode"})
 )
 
 // RegisterMetrics registers the metrics owned by this package.
@@ -265,6 +273,7 @@ func RegisterMetrics(registry *prometheus.Registry) {
 	registry.MustRegister(captureLeaseResponseCounter)
 	registry.MustRegister(captureLeaseResponseRejectedCounter)
 	registry.MustRegister(execDDLBlockingGauge)
+	registry.MustRegister(maintainerMissingCaptureHeartbeatCountGauge)
 	registry.MustRegister(scheduleTaskGauge)
 	registry.MustRegister(spanCountGauge)
 	registry.MustRegister(tableCountGauge)

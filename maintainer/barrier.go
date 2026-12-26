@@ -650,11 +650,6 @@ func (b *Barrier) tryScheduleEvent(event *BarrierEvent) bool {
 	if !event.needSchedule {
 		return true
 	}
-	log.Info("event trySchedule",
-		zap.String("changefeed", event.cfID.Name()),
-		zap.String("dispatcherID", event.writerDispatcher.String()),
-		zap.Uint64("EventCommitTs", event.commitTs),
-		zap.Int64("mode", b.mode))
 	// pending queue ensures ddl with the same eventKey only schedules once and in order
 	ready, candidate := b.pendingEvents.popIfHead(event)
 	if !ready {

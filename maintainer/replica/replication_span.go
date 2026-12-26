@@ -65,14 +65,6 @@ func NewSpanReplication(cfID common.ChangeFeedID,
 		CheckpointTs: checkpointTs,
 		Mode:         mode,
 	})
-	log.Info("new span replication created",
-		zap.Stringer("changefeedID", cfID),
-		zap.Stringer("dispatcherID", id),
-		zap.Int64("schemaID", SchemaID),
-		zap.Int64("tableID", span.TableID),
-		zap.String("groupID", replica.GetGroupName(r.groupID)),
-		zap.Uint64("checkpointTs", checkpointTs),
-		zap.String("span", common.FormatTableSpan(span)))
 	return r
 }
 

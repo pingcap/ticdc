@@ -502,35 +502,8 @@ func (e *eventStore) RegisterDispatcher(
 
 	lag := time.Since(oracle.GetTimeFromTS(startTs))
 	eventStoreRegisterDispatcherStartTsLagHist.Observe(lag.Seconds())
-	if lag >= 10*time.Second {
-		log.Warn("register dispatcher with large startTs lag",
-			zap.Stringer("dispatcherID", dispatcherID),
-			zap.Uint64("startTs", startTs),
-			zap.Duration("lag", lag))
-	} else {
-		log.Info("register dispatcher",
-			zap.Stringer("dispatcherID", dispatcherID),
-			zap.Uint64("startTs", startTs))
-	}
 
 	start := time.Now()
-	defer func() {
-		if success {
-			log.Info("register dispatcher success",
-				zap.Stringer("dispatcherID", dispatcherID),
-				zap.Uint64("startTs", startTs),
-				zap.Bool("enableDataSharing", enableDataSharing),
-				zap.Bool("onlyReuse", onlyReuse),
-				zap.Duration("duration", time.Since(start)))
-		} else {
-			log.Info("register dispatcher failed",
-				zap.Stringer("dispatcherID", dispatcherID),
-				zap.Uint64("startTs", startTs),
-				zap.Bool("enableDataSharing", enableDataSharing),
-				zap.Bool("onlyReuse", onlyReuse),
-				zap.Duration("duration", time.Since(start)))
-		}
-	}()
 
 	stat := &dispatcherStat{
 		dispatcherID: dispatcherID,
@@ -719,10 +692,6 @@ func (e *eventStore) RegisterDispatcher(
 		subStat.config.bdrMode,
 		logpuller.ScanPriorityLow,
 	)
-	log.Info("new subscription created",
-		zap.Stringer("dispatcherID", dispatcherID),
-		zap.Uint64("startTs", startTs),
-		zap.Uint64("subscriptionID", uint64(subStat.subID)))
 	e.subscriptionChangeCh.In() <- SubscriptionChange{
 		ChangeType:   SubscriptionChangeTypeAdd,
 		SubID:        uint64(subStat.subID),
@@ -1748,7 +1717,6 @@ func (e *eventStore) uploadStatePeriodically(ctx context.Context) error {
 		case change := <-e.subscriptionChangeCh.Out():
 			switch change.ChangeType {
 			case SubscriptionChangeTypeAdd:
-				log.Info("add subscription for upload state", zap.Uint64("subscriptionID", change.SubID))
 				if tableState, ok := state.TableStates[change.Span.TableID]; ok {
 					tableState.Subscriptions = append(tableState.Subscriptions, &logservicepb.SubscriptionState{
 						SubID:        change.SubID,

@@ -443,9 +443,8 @@ func (c *logCoordinator) getCandidateNodes(req requestAndTarget) []string {
 	span := req.req.GetSpan()
 	startTs := req.req.GetStartTs()
 	type candidateSubscription struct {
-		nodeID         node.ID
-		subscriptionID uint64
-		resolvedTs     uint64
+		nodeID     node.ID
+		resolvedTs uint64
 	}
 	var candidateSubs []candidateSubscription
 	c.eventStoreStates.Lock()
@@ -458,7 +457,7 @@ func (c *logCoordinator) getCandidateNodes(req requestAndTarget) []string {
 			continue
 		}
 		// Find the maximum resolvedTs for the current nodeID
-		var maxResolvedTs, subID uint64
+		var maxResolvedTs uint64
 		found := false
 		for _, subsState := range subStates.GetSubscriptions() {
 			// Only consider subscriptions which meet the following conditions:
@@ -475,7 +474,6 @@ func (c *logCoordinator) getCandidateNodes(req requestAndTarget) []string {
 				subsState.CheckpointTs < subsState.ResolvedTs {
 				if !found || subsState.ResolvedTs > maxResolvedTs {
 					maxResolvedTs = subsState.ResolvedTs
-					subID = subsState.SubID
 					found = true
 				}
 			}
@@ -491,9 +489,8 @@ func (c *logCoordinator) getCandidateNodes(req requestAndTarget) []string {
 		// If a valid subscription with checkpointTs <= startTs was found, add to candidates
 		if found {
 			candidateSubs = append(candidateSubs, candidateSubscription{
-				nodeID:         nodeID,
-				subscriptionID: subID,
-				resolvedTs:     maxResolvedTs,
+				nodeID:     nodeID,
+				resolvedTs: maxResolvedTs,
 			})
 		}
 	}
@@ -503,7 +500,6 @@ func (c *logCoordinator) getCandidateNodes(req requestAndTarget) []string {
 	sort.Slice(candidateSubs, func(i, j int) bool {
 		return candidateSubs[i].resolvedTs > candidateSubs[j].resolvedTs
 	})
-	var subIDs []uint64
 	var candidateNodes []string
 	if len(candidateSubs) > 0 {
 		c.nodes.Lock()
@@ -512,19 +508,10 @@ func (c *logCoordinator) getCandidateNodes(req requestAndTarget) []string {
 			stopped := c.eventBrokerStates.m[candidate.nodeID].report.RegistrationsStopped
 			c.eventBrokerStates.Unlock()
 			if c.nodes.m[candidate.nodeID] != nil && !stopped {
-				subIDs = append(subIDs, candidate.subscriptionID)
 				candidateNodes = append(candidateNodes, string(candidate.nodeID))
 			}
 		}
 		c.nodes.Unlock()
 	}
-	log.Info("log coordinator get candidate nodes",
-		zap.String("requestNodeID", requestNodeID.String()),
-		zap.Stringer("dispatcherID", common.NewDispatcherIDFromPB(req.req.GetID())),
-		zap.Int64("tableID", span.TableID),
-		zap.Uint64("startTs", startTs),
-		zap.Strings("candidateNodes", candidateNodes),
-		zap.Uint64s("subscriptionIDs", subIDs))
-
 	return candidateNodes
 }

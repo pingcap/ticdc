@@ -282,6 +282,20 @@ var (
 		Help:      "The number of different dml events type sent by the event service,  it is potentially inaccurat if some dml events are filter",
 	}, []string{"mode", "dml_type"})
 
+	eventServiceSlowDispatcherCount = prometheus.NewGauge(prometheus.GaugeOpts{
+		Namespace: "ticdc",
+		Subsystem: "event_service",
+		Name:      "slow_dispatcher_count",
+		Help:      "The number of dispatchers whose checkpointTs lag is greater than 60 seconds",
+	})
+
+	eventServiceSlowDispatcherMaxLag = prometheus.NewGauge(prometheus.GaugeOpts{
+		Namespace: "ticdc",
+		Subsystem: "event_service",
+		Name:      "slow_dispatcher_max_lag",
+		Help:      "The maximum checkpointTs lag of slow dispatchers in seconds",
+	})
+
 	// eventStoreOutputEventCount is the metric that counts events output by the sorter.
 	eventStoreOutputEventCount = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Namespace: "ticdc",
@@ -326,5 +340,7 @@ func RegisterMetrics(registry *prometheus.Registry) {
 	registry.MustRegister(eventServiceInterruptScanCount)
 	registry.MustRegister(eventServiceResetDispatcherCount)
 	registry.MustRegister(eventServiceSendDMLTypeCount)
+	registry.MustRegister(eventServiceSlowDispatcherCount)
+	registry.MustRegister(eventServiceSlowDispatcherMaxLag)
 	registry.MustRegister(eventStoreOutputEventCount)
 }

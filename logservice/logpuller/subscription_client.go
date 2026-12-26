@@ -283,8 +283,6 @@ func (s *subscriptionClient) Subscribe(
 	case <-s.ctx.Done():
 		log.Warn("subscribes span failed, the subscription client has closed")
 	case s.subscriptionCh <- sub:
-		log.Info("subscribes span done", zap.Uint64("subscriptionID", uint64(subID)),
-			zap.Int64("tableID", span.TableID), zap.Uint64("startTs", startTs))
 	}
 }
 

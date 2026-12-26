@@ -53,7 +53,6 @@ func (c *server) prepare(ctx context.Context) (err error) {
 	if err != nil {
 		return errors.Trace(err)
 	}
-	log.Info("create pd client", zap.Strings("endpoints", c.pdEndpoints))
 	c.pdClient, err = pd.NewClientWithContext(
 		ctx, "cdc-server", c.pdEndpoints, conf.Security.PDSecurityOption(),
 		// the default `timeout` is 3s, maybe too small if the pd is busy,

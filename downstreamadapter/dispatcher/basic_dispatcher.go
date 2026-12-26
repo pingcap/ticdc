@@ -28,6 +28,7 @@ import (
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/config"
 	"github.com/pingcap/ticdc/pkg/errors"
+	"github.com/pingcap/ticdc/pkg/progress"
 	"github.com/pingcap/ticdc/pkg/routing"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	tidbTypes "github.com/pingcap/tidb/pkg/types"
@@ -64,6 +65,16 @@ type DispatcherService interface {
 // Dispatcher defines the interface for event dispatchers that are responsible for receiving events
 // from EventCollector and dispatching them to Sink components. It extends DispatcherService with
 // additional lifecycle management and capabilities for handling block events (DDL/SyncPoint)
+// CloseBlockerInfo describes why a dispatcher cannot be closed yet.
+type CloseBlockerInfo struct {
+	SinkIsNormal                 bool
+	TableProgressEmpty           bool
+	DuringHandleEvents           bool
+	AddTableCheckpointBlockerLen int
+	TableProgressLen             int
+	TableProgressMaxCommitTs     uint64
+}
+
 type Dispatcher interface {
 	DispatcherService
 	GetSchemaID() int64
@@ -80,6 +91,7 @@ type Dispatcher interface {
 	GetHeartBeatInfo(h *HeartBeatInfo)
 	GetComponentStatus() heartbeatpb.ComponentState
 	GetBlockEventStatus() *heartbeatpb.State
+	GetCloseBlockerInfo() CloseBlockerInfo
 	GetEventSizePerSecond() float32
 	IsTableTriggerDispatcher() bool
 	DealWithBlockEvent(event commonEvent.BlockEvent)
@@ -227,8 +239,7 @@ type BasicDispatcher struct {
 	// This field prevents a race condition where TryClose is called while events are being processed.
 	// In this corner case, `tableProgress` might be empty, which could lead to the dispatcher being removed prematurely.
 	duringHandleEvents atomic.Bool
-
-	mode int64
+	mode               int64
 
 	BootstrapState bootstrapState
 
@@ -354,6 +365,82 @@ func (d *BasicDispatcher) InitializeTableSchemaStore(schemaInfo []*heartbeatpb.S
 	return true, nil
 }
 
+func (d *BasicDispatcher) ddlProgressTracker() *progress.Tracker {
+	if d.sharedInfo == nil {
+		return nil
+	}
+	return d.sharedInfo.ddlProgressTracker
+}
+
+func (d *BasicDispatcher) ddlProgressEventID(event commonEvent.BlockEvent) (string, []zap.Field, bool) {
+	ddl, ok := event.(*commonEvent.DDLEvent)
+	if !ok {
+		return "", nil, false
+	}
+	return fmt.Sprintf("%s:%d:%d", d.id.String(), ddl.GetCommitTs(), ddl.GetSeq()), []zap.Field{
+		zap.Stringer("dispatcherID", d.id),
+		zap.Int64("tableID", d.GetTableSpan().GetTableID()),
+		zap.Uint64("commitTs", ddl.GetCommitTs()),
+		zap.Uint64("seq", ddl.GetSeq()),
+		zap.Uint8("ddlType", ddl.Type),
+		zap.String("schema", ddl.SchemaName),
+		zap.String("table", ddl.TableName),
+		zap.String("query", ddl.Query),
+	}, true
+}
+
+func (d *BasicDispatcher) startDDLProgress(event commonEvent.BlockEvent) {
+	tracker := d.ddlProgressTracker()
+	if tracker == nil {
+		return
+	}
+	id, fields, ok := d.ddlProgressEventID(event)
+	if !ok {
+		return
+	}
+	tracker.Start(id, d.GetChangefeedID().Keyspace(), d.GetChangefeedID().Name(), "received", fields...)
+}
+
+func (d *BasicDispatcher) stageDDLProgress(event commonEvent.BlockEvent, stage string) {
+	tracker := d.ddlProgressTracker()
+	if tracker == nil {
+		return
+	}
+	id, _, ok := d.ddlProgressEventID(event)
+	if !ok {
+		return
+	}
+	tracker.Stage(id, stage)
+}
+
+func (d *BasicDispatcher) finishDDLProgress(event commonEvent.BlockEvent, result string, fields ...zap.Field) {
+	tracker := d.ddlProgressTracker()
+	if tracker == nil {
+		return
+	}
+	id, _, ok := d.ddlProgressEventID(event)
+	if !ok {
+		return
+	}
+	tracker.Finish(id, result, fields...)
+}
+
+func (d *BasicDispatcher) failDDLProgress(event commonEvent.BlockEvent, reason string, err error) {
+	tracker := d.ddlProgressTracker()
+	if tracker == nil {
+		return
+	}
+	id, _, ok := d.ddlProgressEventID(event)
+	if !ok {
+		return
+	}
+	if err != nil {
+		tracker.Fail(id, reason, zap.Error(err))
+		return
+	}
+	tracker.Fail(id, reason)
+}
+
 // AddBlockEventToSink writes a block event to downstream.
 // Must make sure the previous events have been flushed to downstream before calling this function
 func (d *BasicDispatcher) AddBlockEventToSink(event commonEvent.BlockEvent) error {
@@ -365,12 +452,20 @@ func (d *BasicDispatcher) AddBlockEventToSink(event commonEvent.BlockEvent) erro
 		// So we just call PassBlockEventToSink to update the table progress and call the postFlush func.
 		if ddl.NotSync {
 			log.Info("ignore DDL by NotSync", zap.Stringer("dispatcherID", d.id), zap.String("ddl", ddl.GetDDLQuery()))
+			d.stageDDLProgress(event, "pass_ddl")
 			d.PassBlockEventToSink(event)
 			return nil
 		}
 	}
 	d.tableProgress.Add(event)
-	return d.sink.WriteBlockEvent(event)
+	d.stageDDLProgress(event, "write_ddl")
+	err := d.sink.WriteBlockEvent(event)
+	if err != nil {
+		d.failDDLProgress(event, "write_ddl_failed", err)
+		return err
+	}
+	d.stageDDLProgress(event, "waiting_flush")
+	return nil
 }
 
 // PassBlockEventToSink advances local progress for a block event without writing it downstream.
@@ -669,12 +764,14 @@ func (d *BasicDispatcher) handleEvents(dispatcherEvents []DispatcherEvent, wakeC
 			failpoint.Inject("BlockOrWaitBeforeDealWithDDL", nil)
 			block = true
 			ddl := event.(*commonEvent.DDLEvent)
+			d.startDDLProgress(ddl)
 
 			// Some DDL have some problem to sync to downstream, such as rename table with inappropriate filter
 			// such as https://docs.pingcap.com/zh/tidb/stable/ticdc-ddl#rename-table-%E7%B1%BB%E5%9E%8B%E7%9A%84-ddl-%E6%B3%A8%E6%84%8F%E4%BA%8B%E9%A1%B9
 			// so we need report the error to maintainer.
 			err := ddl.GetError()
 			if err != nil {
+				d.failDDLProgress(ddl, "invalid_ddl", err)
 				d.HandleError(err)
 				return block
 			}
@@ -683,17 +780,13 @@ func (d *BasicDispatcher) handleEvents(dispatcherEvents []DispatcherEvent, wakeC
 			// if it breaks, we need to report the error to the maintainer.
 			if !d.isCompleteTable {
 				if !commonEvent.IsSplitable(ddl.TableInfo) && d.sharedInfo.enableSplittableCheck {
-					d.HandleError(errors.ErrTableAfterDDLNotSplitable.GenWithStackByArgs("unexpected ddl event; This ddl event will break splitable of this table. Only table with pk and no uk can be split."))
+					err := errors.ErrTableAfterDDLNotSplitable.GenWithStackByArgs("unexpected ddl event; This ddl event will break splitable of this table. Only table with pk and no uk can be split.")
+					d.failDDLProgress(ddl, "not_splittable", err)
+					d.HandleError(err)
 					return block
 				}
 			}
 
-			log.Info("dispatcher receive ddl event",
-				zap.Stringer("dispatcherID", d.id),
-				zap.String("query", ddl.Query),
-				zap.Int64("table", ddl.GetTableID()),
-				zap.Uint64("commitTs", event.GetCommitTs()),
-				zap.Uint64("seq", event.GetSeq()))
 			now := time.Now()
 			ddl.AddPostFlushFunc(func() {
 				if d.tableSchemaStore != nil {
@@ -702,6 +795,7 @@ func (d *BasicDispatcher) handleEvents(dispatcherEvents []DispatcherEvent, wakeC
 				wakeCallback()
 				cost := time.Since(now)
 				d.sharedInfo.metricHandleDDLHis.Observe(cost.Seconds())
+				d.finishDDLProgress(ddl, "flushed")
 			})
 			d.DealWithBlockEvent(ddl)
 		case commonEvent.TypeSyncPointEvent:
@@ -816,6 +910,7 @@ func (d *BasicDispatcher) HandleDispatcherStatus(dispatcherStatus *heartbeatpb.D
 			d.blockEventStatus.updateBlockStage(heartbeatpb.BlockStage_WRITING)
 			switch action.Action {
 			case heartbeatpb.Action_Write:
+				d.stageDDLProgress(pendingEvent, "waiting_write_worker")
 				pendingEvent.PushFrontFlushFunc(func() {
 					// clear blockEventStatus should be before wake ds.
 					// otherwise, there may happen:
@@ -829,6 +924,7 @@ func (d *BasicDispatcher) HandleDispatcherStatus(dispatcherStatus *heartbeatpb.D
 				})
 				return true
 			case heartbeatpb.Action_Pass:
+				d.stageDDLProgress(pendingEvent, "passing_ddl")
 				pendingEvent.PushFrontFlushFunc(func() {
 					// clear blockEventStatus should be before wake ds.
 					// otherwise, there may happen:
@@ -874,6 +970,7 @@ func (d *BasicDispatcher) HandleDispatcherStatus(dispatcherStatus *heartbeatpb.D
 // easier for tests and failpoints to control interleavings around block events.
 func (d *BasicDispatcher) ExecuteBlockEventDDL(pendingEvent commonEvent.BlockEvent, actionCommitTs uint64, actionIsSyncPoint bool) {
 	failpoint.Inject("BlockOrWaitBeforeWrite", nil)
+	d.stageDDLProgress(pendingEvent, "write_ddl")
 	err := d.AddBlockEventToSink(pendingEvent)
 	if err != nil {
 		d.HandleError(err)
@@ -1055,6 +1152,7 @@ func (d *BasicDispatcher) DealWithBlockEvent(event commonEvent.BlockEvent) {
 	shouldBlock := d.shouldBlock(event)
 	shouldHoldBlocked := d.shouldHoldBlockEvent(event)
 	if shouldBlock && shouldHoldBlocked {
+		d.stageDDLProgress(event, "held")
 		d.holdBlockEvent(event)
 		return
 	}
@@ -1099,10 +1197,16 @@ func (d *BasicDispatcher) DealWithBlockEvent(event commonEvent.BlockEvent) {
 	}
 	// Writing a block event may involve downstream IO (e.g. executing DDL), so it must not block
 	// the dynamic stream goroutine.
+	if shouldBlock {
+		d.stageDDLProgress(event, "waiting_block_worker")
+	} else {
+		d.stageDDLProgress(event, "waiting_ddl_worker")
+	}
 	d.sharedInfo.GetBlockEventExecutor().Submit(d, func() {
 		if shouldBlock {
 			failpoint.Inject("BlockOrWaitBeforeFlush", nil)
 		}
+		d.stageDDLProgress(event, "flush_dml")
 		// Keep block-event write/pass order with prior DML.
 		// For storage sink this waits all previous enqueued DML events flushed.
 		// For non-storage sinks it is usually a no-op.
@@ -1113,11 +1217,13 @@ func (d *BasicDispatcher) DealWithBlockEvent(event commonEvent.BlockEvent) {
 			if needsMaintainerACK {
 				d.pendingACKCount.Add(-1)
 			}
+			d.failDDLProgress(event, "flush_dml_failed", err)
 			d.HandleError(err)
 			return
 		}
 		if shouldBlock {
 			failpoint.Inject("BlockAfterFlush", nil)
+			d.stageDDLProgress(event, "waiting_maintainer_action")
 			d.reportBlockedEventToMaintainer(event)
 			return
 		}
@@ -1283,13 +1389,17 @@ func (d *BasicDispatcher) reportBlockedEventToMaintainer(event commonEvent.Block
 }
 
 func (d *BasicDispatcher) flushBlockedEventAndReportToMaintainer(event commonEvent.BlockEvent) {
+	d.stageDDLProgress(event, "waiting_block_worker")
 	d.sharedInfo.GetBlockEventExecutor().Submit(d, func() {
 		failpoint.Inject("BlockOrWaitBeforeFlush", nil)
+		d.stageDDLProgress(event, "flush_dml")
 		if err := d.sink.FlushDMLBeforeBlock(event); err != nil {
+			d.failDDLProgress(event, "flush_dml_failed", err)
 			d.HandleError(err)
 			return
 		}
 		failpoint.Inject("BlockAfterFlush", nil)
+		d.stageDDLProgress(event, "waiting_maintainer_action")
 		d.reportBlockedEventToMaintainer(event)
 	})
 }
@@ -1354,37 +1464,29 @@ func (d *BasicDispatcher) TryClose() (w heartbeatpb.Watermark, ok bool) {
 		if d.IsTableTriggerDispatcher() && d.tableSchemaStore != nil {
 			d.tableSchemaStore.Clear()
 		}
-		log.Info("dispatcher component has stopped and is ready for cleanup",
-			zap.Stringer("changefeedID", d.sharedInfo.changefeedID),
-			zap.Stringer("dispatcherID", d.id),
-			zap.Int64("mode", d.mode),
-			zap.Uint64("checkpointTs", d.GetCheckpointTs()),
-			zap.Uint64("resolvedTs", d.GetResolvedTs()),
-		)
 		return w, true
 	}
+	return w, false
+}
+
+// GetCloseBlockerInfo returns the current close blockers for progress reporting.
+func (d *BasicDispatcher) GetCloseBlockerInfo() CloseBlockerInfo {
 	addTableCheckpointBlockerLen := 0
 	if d.addTableCheckpointBlocker != nil {
 		addTableCheckpointBlockerLen = d.addTableCheckpointBlocker.len()
 	}
-	log.Info("dispatcher is not ready to close",
-		zap.Stringer("changefeedID", d.sharedInfo.changefeedID),
-		zap.Stringer("dispatcherID", d.id),
-		zap.Int64("mode", d.mode),
-		zap.Bool("sinkIsNormal", d.sink.IsNormal()),
-		zap.Bool("tableProgressEmpty", d.tableProgress.Empty()),
-		zap.Int("addTableCheckpointBlockerLen", addTableCheckpointBlockerLen),
-		zap.Int("tableProgressLen", d.tableProgress.Len()),
-		zap.Uint64("tableProgressMaxCommitTs", d.tableProgress.MaxCommitTs())) // check whether continue receive new events.
-	return w, false
+	return CloseBlockerInfo{
+		SinkIsNormal:                 d.sink.IsNormal(),
+		TableProgressEmpty:           d.tableProgress.Empty(),
+		DuringHandleEvents:           d.duringHandleEvents.Load(),
+		AddTableCheckpointBlockerLen: addTableCheckpointBlockerLen,
+		TableProgressLen:             d.tableProgress.Len(),
+		TableProgressMaxCommitTs:     d.tableProgress.MaxCommitTs(),
+	}
 }
 
 // It removes the dispatcher from status dynamic stream to stop receiving status info from maintainer.
 func (d *BasicDispatcher) removeDispatcher() {
-	log.Info("remove dispatcher",
-		zap.Stringer("changefeedID", d.sharedInfo.changefeedID),
-		zap.Stringer("dispatcherID", d.id),
-		zap.Int64("mode", d.mode))
 	dispatcherStatusDS := GetDispatcherStatusDynamicStream()
 	err := dispatcherStatusDS.RemovePath(d.id)
 	if err != nil {
@@ -1400,8 +1502,5 @@ func (d *BasicDispatcher) removeDispatcher() {
 	identifiers := d.resendTaskMap.Keys()
 	for _, identifier := range identifiers {
 		d.cancelResendTask(identifier)
-		log.Info("cancel resend task before remove dispatcher",
-			zap.Any("identifier", identifier),
-			zap.Stringer("dispatcherID", d.id))
 	}
 }

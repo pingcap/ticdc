@@ -330,7 +330,7 @@ func (c *server) setPreServices(ctx context.Context) error {
 		}
 	}
 
-	log.Info("pre services all set", zap.Any("preServicesNum", len(c.preServices)))
+	log.Info("pre services all set", zap.Int("preServicesNum", len(c.preServices)))
 	return nil
 }
 
@@ -353,8 +353,6 @@ func (c *server) Run(ctx context.Context) error {
 	for _, sub := range c.networkModules {
 		func(m common.SubModule) {
 			eg.Go(func() error {
-				log.Info("starting sub base module", zap.String("module", m.Name()))
-				defer log.Info("sub base module exited", zap.String("module", m.Name()))
 				return m.Run(egctx)
 			})
 		}(sub)
@@ -367,8 +365,6 @@ func (c *server) Run(ctx context.Context) error {
 	for _, sub := range c.nodeModules {
 		func(m common.SubModule) {
 			g.Go(func() error {
-				log.Info("starting sub common module", zap.String("module", m.Name()))
-				defer log.Info("sub common module exited", zap.String("module", m.Name()))
 				return m.Run(gctx)
 			})
 		}(sub)
@@ -384,8 +380,6 @@ func (c *server) Run(ctx context.Context) error {
 	for _, sub := range c.subModules {
 		func(m common.SubModule) {
 			g.Go(func() error {
-				log.Info("starting sub module", zap.String("module", m.Name()))
-				defer log.Info("sub module exited", zap.String("module", m.Name()))
 				return m.Run(gctx)
 			})
 		}(sub)

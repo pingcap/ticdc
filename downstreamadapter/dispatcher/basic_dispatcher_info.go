@@ -23,6 +23,7 @@ import (
 	"github.com/pingcap/ticdc/heartbeatpb"
 	"github.com/pingcap/ticdc/pkg/common"
 	"github.com/pingcap/ticdc/pkg/config"
+	"github.com/pingcap/ticdc/pkg/progress"
 	"github.com/pingcap/ticdc/pkg/routing"
 	"github.com/prometheus/client_golang/prometheus"
 )
@@ -82,6 +83,8 @@ type SharedInfo struct {
 	// metricHandleDDLHis records each DDL handling time duration,
 	// which includes the time of executing the DDL and waiting for the DDL to be resolved.
 	metricHandleDDLHis prometheus.Observer
+
+	ddlProgressTracker *progress.Tracker
 }
 
 // NewSharedInfo creates a new SharedInfo with the given parameters
@@ -123,6 +126,11 @@ func NewSharedInfo(
 		blockExecutor:            newBlockEventExecutor(),
 		errCh:                    errCh,
 		metricHandleDDLHis:       handleDDLHistogram.WithLabelValues(changefeedID.Keyspace(), changefeedID.Name()),
+		ddlProgressTracker: progress.NewTracker(progress.Config{
+			Chain:        "ddl_forward",
+			Threshold:    30 * time.Second,
+			WarnInterval: 30 * time.Second,
+		}),
 	}
 
 	if txnAtomicity != nil {
@@ -351,7 +359,22 @@ func (s *SharedInfo) GetRouter() routing.Router {
 	return s.router
 }
 
+func (s *SharedInfo) CheckProgress(now time.Time) {
+	if s.ddlProgressTracker != nil {
+		s.ddlProgressTracker.Check(now)
+	}
+}
+
+func (s *SharedInfo) ClearProgress(reason string) {
+	if s.ddlProgressTracker != nil {
+		s.ddlProgressTracker.Clear(reason)
+	}
+}
+
 func (s *SharedInfo) Close() {
+	if s.ddlProgressTracker != nil {
+		s.ddlProgressTracker.Clear("dispatcher_manager_closed")
+	}
 	if s.blockExecutor != nil {
 		s.blockExecutor.Close()
 	}

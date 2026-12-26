@@ -108,10 +108,6 @@ func (g *replicationGroup[T, R]) AddReplicatingReplica(replica R) {
 // MarkReplicaReplicating move the replica to the replicating map
 func (g *replicationGroup[T, R]) MarkReplicaReplicating(replica R) {
 	g.mustVerifyGroupID(replica.GetGroupID())
-	log.Info("scheduler: marking replica replicating",
-		zap.String("schedulerID", g.id),
-		zap.String("group", g.groupName),
-		zap.Stringer("replicaID", replica.GetID()))
 
 	g.absent.Delete(replica.GetID())
 	g.scheduling.Delete(replica.GetID())
@@ -134,12 +130,6 @@ func (g *replicationGroup[T, R]) AddSchedulingReplica(replica R, targetNodeID no
 
 func (g *replicationGroup[T, R]) BindReplicaToNode(old, new node.ID, replica R) {
 	g.mustVerifyGroupID(replica.GetGroupID())
-	log.Info("scheduler: bind replica to node",
-		zap.String("schedulerID", g.id),
-		zap.String("group", g.groupName),
-		zap.Stringer("replicaID", replica.GetID()),
-		zap.String("oldNode", old.String()),
-		zap.String("node", new.String()))
 
 	replica.SetNodeID(new)
 	g.absent.Delete(replica.GetID())

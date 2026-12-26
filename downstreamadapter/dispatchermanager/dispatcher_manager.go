@@ -35,6 +35,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/node"
 	"github.com/pingcap/ticdc/pkg/pdutil"
+	"github.com/pingcap/ticdc/pkg/progress"
 	"github.com/pingcap/ticdc/pkg/routing"
 	"github.com/pingcap/ticdc/pkg/util"
 	"github.com/pingcap/ticdc/pkg/writelease"
@@ -187,6 +188,8 @@ type DispatcherManager struct {
 	// map[common.DispatcherID]*threadpool.TaskHandle
 	removeTaskHandles sync.Map
 
+	closeProgressTracker *progress.Tracker
+
 	sinkQuota uint64
 	redoQuota uint64
 
@@ -251,6 +254,11 @@ func NewDispatcherManager(
 		schemaIDToDispatchers: dispatcher.NewSchemaIDToDispatchers(),
 		sinkQuota:             cfConfig.MemoryQuota,
 		redoEnabled:           isRedoConfigEnabled(cfConfig),
+		closeProgressTracker: progress.NewTracker(progress.Config{
+			Chain:        "dispatcher_close",
+			Threshold:    5 * time.Second,
+			WarnInterval: 30 * time.Second,
+		}),
 
 		metricTableTriggerEventDispatcherCount: tableTriggerEventDispatcherGauge.WithLabelValues(changefeedID.Keyspace(), changefeedID.Name(), "eventDispatcher"),
 		metricEventDispatcherCount:             eventDispatcherGauge.WithLabelValues(changefeedID.Keyspace(), changefeedID.Name(), "eventDispatcher"),
@@ -421,6 +429,26 @@ func NewDispatcherManager(
 	go func() {
 		defer manager.wg.Done()
 		manager.collectBlockStatusRequest(ctx)
+	}()
+
+	manager.wg.Add(1)
+	go func() {
+		defer manager.wg.Done()
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case now := <-ticker.C:
+				if manager.closeProgressTracker != nil {
+					manager.closeProgressTracker.Check(now)
+				}
+				if manager.sharedInfo != nil {
+					manager.sharedInfo.CheckProgress(now)
+				}
+			case <-ctx.Done():
+				return
+			}
+		}
 	}()
 
 	log.Info("dispatcher manager initialized",
@@ -693,13 +721,6 @@ func (e *DispatcherManager) newEventDispatchers(infos map[common.DispatcherID]di
 		} else {
 			e.metricEventDispatcherCount.Inc()
 		}
-
-		log.Info("new dispatcher created",
-			zap.Stringer("changefeedID", e.changefeedID),
-			zap.Stringer("dispatcherID", id),
-			zap.Int64("tableID", tableSpans[idx].TableID),
-			zap.Int64("startTs", newStartTsList[idx]),
-			zap.Bool("skipDMLAsStartTs", skipDMLAsStartTs))
 	}
 	e.metricCreateDispatcherDuration.Observe(time.Since(start).Seconds() / float64(len(dispatcherIds)))
 	log.Info("batch create new dispatchers",
@@ -939,6 +960,7 @@ func (e *DispatcherManager) aggregateDispatcherHeartbeats(needCompleteStatus boo
 	if !e.closing.Load() {
 		for _, m := range toCleanMap {
 			dispatcherCount--
+			e.finishCloseProgress(m.id)
 			// Cancel the corresponding remove task if exists
 			if handle, ok := e.removeTaskHandles.LoadAndDelete(m.id); ok {
 				handle.(*threadpool.TaskHandle).Cancel()
@@ -1177,6 +1199,12 @@ func (e *DispatcherManager) finishClose() {
 		return true
 	})
 
+	if e.closeProgressTracker != nil {
+		e.closeProgressTracker.Clear("dispatcher_manager_closed")
+	}
+	if e.sharedInfo != nil {
+		e.sharedInfo.ClearProgress("dispatcher_manager_closed")
+	}
 	e.cleanMetrics()
 
 	e.tryScheduleRemoveChangefeedCleanup()
@@ -1231,6 +1259,60 @@ func (e *DispatcherManager) runRemoveChangefeedCleanup() error {
 	return nil
 }
 
+func (e *DispatcherManager) closeProgressFields(dispatcherItem dispatcher.Dispatcher) []zap.Field {
+	info := dispatcherItem.GetCloseBlockerInfo()
+	return []zap.Field{
+		zap.Stringer("dispatcherID", dispatcherItem.GetId()),
+		zap.Int64("tableID", dispatcherItem.GetTableSpan().GetTableID()),
+		zap.Int64("mode", dispatcherItem.GetMode()),
+		zap.Bool("sinkIsNormal", info.SinkIsNormal),
+		zap.Bool("tableProgressEmpty", info.TableProgressEmpty),
+		zap.Bool("duringHandleEvents", info.DuringHandleEvents),
+		zap.Int("addTableCheckpointBlockerLen", info.AddTableCheckpointBlockerLen),
+		zap.Int("tableProgressLen", info.TableProgressLen),
+		zap.Uint64("tableProgressMaxCommitTs", info.TableProgressMaxCommitTs),
+	}
+}
+
+func (e *DispatcherManager) startCloseProgress(dispatcherItem dispatcher.Dispatcher, reason string) {
+	if e.closeProgressTracker == nil {
+		return
+	}
+	fields := append(e.closeProgressFields(dispatcherItem), zap.String("reason", reason))
+	e.closeProgressTracker.Start(
+		dispatcherItem.GetId().String(),
+		e.changefeedID.Keyspace(),
+		e.changefeedID.Name(),
+		"waiting_close",
+		fields...,
+	)
+}
+
+func (e *DispatcherManager) updateCloseProgress(dispatcherItem dispatcher.Dispatcher) {
+	if e.closeProgressTracker == nil {
+		return
+	}
+	e.closeProgressTracker.Stage(
+		dispatcherItem.GetId().String(),
+		"waiting_close",
+		e.closeProgressFields(dispatcherItem)...,
+	)
+}
+
+func (e *DispatcherManager) finishCloseProgress(id common.DispatcherID) {
+	if e.closeProgressTracker == nil {
+		return
+	}
+	e.closeProgressTracker.Finish(id.String(), "closed")
+}
+
+func (e *DispatcherManager) skipCloseProgress(id common.DispatcherID, reason string) {
+	if e.closeProgressTracker == nil {
+		return
+	}
+	e.closeProgressTracker.Skip(id.String(), reason)
+}
+
 // cleanEventDispatcher is called when the event dispatcher is removed successfully.
 func (e *DispatcherManager) cleanEventDispatcher(id common.DispatcherID, schemaID int64) {
 	e.writePathMu.Lock()
@@ -1245,10 +1327,6 @@ func (e *DispatcherManager) cleanEventDispatcher(id common.DispatcherID, schemaI
 	} else {
 		e.metricEventDispatcherCount.Dec()
 	}
-	log.Info("event dispatcher completely stopped, and delete it from event dispatcher manager",
-		zap.Stringer("changefeedID", e.changefeedID),
-		zap.Stringer("dispatcherID", id),
-	)
 }
 
 func (e *DispatcherManager) cleanMetrics() {
