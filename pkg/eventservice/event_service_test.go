@@ -35,6 +35,7 @@ import (
 	appcontext "github.com/pingcap/ticdc/pkg/common/context"
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/config"
+	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/filter"
 	"github.com/pingcap/ticdc/pkg/integrity"
 	"github.com/pingcap/ticdc/pkg/liveness"
@@ -1142,4 +1143,26 @@ func TestMockEventIterator(t *testing.T) {
 	row, isNewTxn = iter.Next()
 	require.False(t, isNewTxn)
 	require.NotNil(t, row)
+}
+
+func TestRegisterGCFailureRepliesToCollector(t *testing.T) {
+	broker, _, ss, replies := newEventBrokerForTest()
+	broker.close()
+	info := newMockDispatcherInfoForTest(t)
+	service := &eventService{brokers: map[uint64]*eventBroker{info.GetClusterID(): broker}}
+	ss.registerTableError = errors.ErrSnapshotLostByGC.GenWithStackByArgs(100, 101)
+	service.registerDispatcher(t.Context(), info)
+	require.Len(t, replies, 1)
+	msg := <-replies
+	require.Equal(t, node.ID(info.GetServerID()), msg.To)
+	require.Equal(t, messaging.EventCollectorTopic, msg.Topic)
+	failure := msg.Message[0].(*commonEvent.DDLEvent)
+	require.Equal(t, info.GetID(), failure.DispatcherID)
+	require.Equal(t, info.GetStartTs(), failure.FinishedTs)
+	require.True(t, errors.ShouldFailChangefeed(failure.GetError()))
+	info.onlyReuse = true
+	service.registerDispatcher(t.Context(), info)
+	require.Len(t, replies, 1)
+	require.IsType(t, &commonEvent.NotReusableEvent{}, (<-replies).Message[0])
+	require.Zero(t, service.GetDispatcherCount())
 }

@@ -16,6 +16,7 @@ package dispatcher
 import (
 	"fmt"
 	"math/rand"
+	"slices"
 	"sync"
 	"time"
 
@@ -29,6 +30,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/config"
 	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/routing"
+	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	tidbTypes "github.com/pingcap/tidb/pkg/types"
 	"go.uber.org/atomic"
@@ -202,15 +204,7 @@ type BasicDispatcher struct {
 	// It tracks the number of events reported to the maintainer by the table trigger dispatcher that are awaiting an ACK.
 	pendingACKCount atomic.Int64
 
-	// holdingBlockEvent is only used by the table trigger dispatcher.
-	//
-	// It is a single-slot in-memory buffer for holding a non-normal (DB/All) block event
-	// when pendingACKCount > 0 (typically from non-blocking DDLs that add/drop tables).
-	//
-	// This avoids a race where maintainer creates a DB/All range checker based on an incomplete
-	// spanController task snapshot, allowing the DB/All event (e.g. syncpoint, drop database)
-	// to advance before the new dispatchers are created, which can lead to incorrect startTs
-	// selection during downstream crash recovery.
+	// The trigger can hold one barrier while earlier scheduling ACKs are pending.
 	holdingBlockEventMu sync.Mutex
 	holdingBlockEvent   commonEvent.BlockEvent
 
@@ -357,14 +351,10 @@ func (d *BasicDispatcher) InitializeTableSchemaStore(schemaInfo []*heartbeatpb.S
 // AddBlockEventToSink writes a block event to downstream.
 // Must make sure the previous events have been flushed to downstream before calling this function
 func (d *BasicDispatcher) AddBlockEventToSink(event commonEvent.BlockEvent) error {
-	// For ddl event, we need to check whether it should be sent to downstream.
-	// It may be marked as not sync by filter when building the event.
-	if event.GetType() == commonEvent.TypeDDLEvent {
-		ddl := event.(*commonEvent.DDLEvent)
-		// If NotSync is true, it means the DDL should not be sent to downstream.
-		// So we just call PassBlockEventToSink to update the table progress and call the postFlush func.
-		if ddl.NotSync {
-			log.Info("ignore DDL by NotSync", zap.Stringer("dispatcherID", d.id), zap.String("ddl", ddl.GetDDLQuery()))
+	if ddl, ok := event.(*commonEvent.DDLEvent); ok && ddl.NotSync {
+		// Only MySQL needs a durable record of the tables admitted by this
+		// refresh. A new filter at restart cannot reconstruct the old decision.
+		if ddl.GetDDLType() != model.ActionRefreshMeta || len(ddl.NeedAddedTables) == 0 || d.sink.SinkType() != common.MysqlSinkType {
 			d.PassBlockEventToSink(event)
 			return nil
 		}
@@ -678,11 +668,14 @@ func (d *BasicDispatcher) handleEvents(dispatcherEvents []DispatcherEvent, wakeC
 				d.HandleError(err)
 				return block
 			}
-			// if the dispatcher is not for a complete table,
-			// we need to check whether the ddl event will break the splittability of this table
-			// if it breaks, we need to report the error to the maintainer.
-			if !d.isCompleteTable {
-				if !commonEvent.IsSplitable(ddl.TableInfo) && d.sharedInfo.enableSplittableCheck {
+			if !d.isCompleteTable && d.sharedInfo.enableSplittableCheck && !commonEvent.IsSplitable(ddl.TableInfo) {
+				// Retiring spans drain the old definition. Only a surviving span
+				// needs to support the schema published by the refresh.
+				retiring := false
+				if ddl.GetDDLType() == model.ActionRefreshMeta && ddl.NeedDroppedTables != nil {
+					_, retiring = slices.BinarySearch(ddl.NeedDroppedTables.TableIDs, d.tableSpan.TableID)
+				}
+				if !retiring {
 					d.HandleError(errors.ErrTableAfterDDLNotSplitable.GenWithStackByArgs("unexpected ddl event; This ddl event will break splitable of this table. Only table with pk and no uk can be split."))
 					return block
 				}
@@ -796,12 +789,14 @@ func (d *BasicDispatcher) HandleDispatcherStatus(dispatcherStatus *heartbeatpb.D
 	if action != nil {
 		pendingEvent := d.blockEventStatus.getEvent()
 		if pendingEvent == nil && action.CommitTs > d.GetResolvedTs() {
-			// we have not received the block event, and the action is for the future event, so just ignore
-			log.Debug("pending event is nil, and the action's commit is larger than dispatchers resolvedTs",
-				zap.Uint64("resolvedTs", d.GetResolvedTs()),
-				zap.Uint64("actionCommitTs", action.CommitTs),
-				zap.Stringer("dispatcherID", d.id))
-			// we have not received the block event, and the action is for the future event, so just ignore
+			// A held barrier prevents further resolved events. Its predecessors
+			// have already flushed, so resend a lost DONE for those actions.
+			d.holdingBlockEventMu.Lock()
+			held := d.holdingBlockEvent
+			d.holdingBlockEventMu.Unlock()
+			if held != nil && action.CommitTs < held.GetCommitTs() {
+				d.offerDoneBlockStatus(action.CommitTs, action.IsSyncPoint)
+			}
 			return false
 		}
 		if d.blockEventStatus.actionMatchs(action) {
@@ -1004,19 +999,15 @@ func (d *BasicDispatcher) shouldBlock(event commonEvent.BlockEvent) bool {
 	return false
 }
 
-// Hold DB/All block events on the table trigger dispatcher until there are no pending
-// resend tasks(by pendingACKCount, because some ddl's resend task set is after write downstream).
-// This ensures maintainer observes all schedule-related DDLs (e.g. create table)
-// and updates spanController tasks before it builds a DB/All range checker for this event.
-//
-// Note: We only hold InfluenceType_DB/All. InfluenceType_Normal does not require a global
-// task snapshot to build its range checker.
+// DB/All barriers need a complete span snapshot. A removal must also wait
+// for earlier admissions so the maintainer can ACK late retries without
+// recreating a retired span.
 func (d *BasicDispatcher) shouldHoldBlockEvent(event commonEvent.BlockEvent) bool {
 	blockedTables := event.GetBlockedTables()
 	return d.IsTableTriggerDispatcher() &&
 		d.pendingACKCount.Load() > 0 &&
 		blockedTables != nil &&
-		blockedTables.InfluenceType != commonEvent.InfluenceTypeNormal
+		(blockedTables.InfluenceType != commonEvent.InfluenceTypeNormal || event.GetNeedDroppedTables() != nil)
 }
 
 func hasTableScheduleChanges(
@@ -1040,7 +1031,7 @@ func hasTableScheduleChanges(
 // The event goes through one of three paths:
 //
 //  1. Held blocking path.
-//     Some DB/All blocking events on the table-trigger dispatcher are held first
+//     Global and table removal barriers on the table-trigger dispatcher are held first
 //     and will be released later by tryDealWithHeldBlockEvent.
 //
 //  2. Non-blocking path.
@@ -1087,7 +1078,7 @@ func (d *BasicDispatcher) DealWithBlockEvent(event commonEvent.BlockEvent) {
 	}
 	if needsMaintainerACK {
 		// Register maintainer-visible DDLs before submitting downstream IO so
-		// following DB/All DDLs cannot pass this pending schedule update.
+		// following barriers cannot pass this pending schedule update.
 		d.pendingACKCount.Add(1)
 	}
 	if needsAddTableCheckpointBlocker {
@@ -1153,15 +1144,8 @@ func (d *BasicDispatcher) DealWithBlockEvent(event commonEvent.BlockEvent) {
 		d.offerBlockStatus(status)
 	})
 
-	// dealing with events which update schema ids
-	// Only rename table and rename tables may update schema ids(rename db1.table1 to db2.table2)
-	// Here we directly update schema id of dispatcher when we begin to handle the ddl event,
-	// but not waiting maintainer response for ready to write/pass the ddl event.
-	// Because the schemaID of each dispatcher is only use to dealing with the db-level ddl event(like drop db) or drop table.
-	// Both the rename table/rename tables, drop table and db-level ddl event will be send to the table trigger event dispatcher in order.
-	// So there won't be a related db-level ddl event is in dealing when we get update schema id events.
-	// Thus, whether to update schema id before or after current ddl event is not important.
-	// To make it easier, we choose to directly update schema id here.
+	// Renames and catalog refreshes can move individual spans. The table
+	// trigger orders them before any subsequent database-wide barrier.
 	if event.GetUpdatedSchemas() != nil && !d.IsTableTriggerDispatcher() {
 		for _, schemaIDChange := range event.GetUpdatedSchemas() {
 			if schemaIDChange.TableID == d.tableSpan.TableID {
@@ -1173,7 +1157,7 @@ func (d *BasicDispatcher) DealWithBlockEvent(event commonEvent.BlockEvent) {
 					return
 				} else {
 					d.schemaID = schemaIDChange.NewSchemaID
-					d.schemaIDToDispatchers.Update(schemaIDChange.OldSchemaID, schemaIDChange.NewSchemaID)
+					d.schemaIDToDispatchers.Update(schemaIDChange.OldSchemaID, schemaIDChange.NewSchemaID, d.id)
 					return
 				}
 			}
@@ -1204,11 +1188,6 @@ func (d *BasicDispatcher) cancelResendTask(identifier BlockEventIdentifier) {
 }
 
 func (d *BasicDispatcher) tryDealWithHeldBlockEvent() {
-	// If there is a held DB/All block event, report it as soon as all resend tasks are ACKed.
-	// For schedule-related non-blocking DDLs, the maintainer only ACKs after scheduling is done.
-	// For schedule-related blocking DDLs, the maintainer will only begin dealing with them after there are
-	// no pending scheduling tasks.
-	// Thus, we ensure DB/All block events can generate correct range checkers.
 	if d.pendingACKCount.Load() == 0 {
 		if holding := d.popHoldingBlockEvent(); holding != nil {
 			d.flushBlockedEventAndReportToMaintainer(holding)
@@ -1225,7 +1204,7 @@ func (d *BasicDispatcher) holdBlockEvent(event commonEvent.BlockEvent) {
 	// The event stream is blocked by this block event, so at most one such event can be pending here.
 	if d.holdingBlockEvent != nil {
 		d.HandleError(errors.ErrDispatcherFailed.GenWithStackByArgs(
-			"hold non-normal block event failed: holdingBlockEvent is already occupied",
+			"holdingBlockEvent is already occupied",
 		))
 		d.holdingBlockEventMu.Unlock()
 		return

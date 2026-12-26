@@ -78,7 +78,7 @@ func TestHandleEventEntryEventOutOfOrder(t *testing.T) {
 	subSpan := &subscribedSpan{
 		subID:             subID,
 		span:              span,
-		startTs:           1000, // not used
+		startTs:           1,
 		consumeKVEvents:   consumeKVEvents,
 		advanceResolvedTs: advanceResolvedTs,
 		advanceInterval:   0,
@@ -208,6 +208,70 @@ func TestHandleEventEntryEventOutOfOrder(t *testing.T) {
 			require.True(t, false, "must get an event")
 		}
 	}
+}
+
+func TestHandleEventEntriesSubscriptionBoundary(t *testing.T) {
+	span := &subscribedSpan{startTs: 100}
+	state := newRegionFeedState(regionInfo{
+		rpcCtx:           &tikv.RPCContext{},
+		subscribedSpan:   span,
+		lockedRangeState: &regionlock.LockedRangeState{},
+	}, 1, nil, nil, nil)
+	t.Cleanup(state.matcher.clear)
+	state.updateResolvedTs(span.startTs)
+	handle := func(rows ...*cdcpb.Event_Row) {
+		handleEventEntries(span, state, &cdcpb.Event_Entries_{Entries: &cdcpb.Event_Entries{Entries: rows}})
+	}
+	prewrite := func(startTs uint64) *cdcpb.Event_Row {
+		return &cdcpb.Event_Row{Type: cdcpb.Event_PREWRITE, StartTs: startTs, Key: []byte("k"), Value: []byte("v")}
+	}
+	commit := func(startTs, commitTs uint64) *cdcpb.Event_Row {
+		return &cdcpb.Event_Row{Type: cdcpb.Event_COMMIT, OpType: cdcpb.Event_Row_PUT, StartTs: startTs, CommitTs: commitTs, Key: []byte("k")}
+	}
+
+	// During the scan, historical commits can precede their prewrite or
+	// have no prewrite at all. Neither should be emitted on initialization.
+	handle(prewrite(10), commit(10, 20), commit(30, 40), commit(50, 100), prewrite(50),
+		&cdcpb.Event_Row{Type: cdcpb.Event_COMMITTED, CommitTs: 99},
+		&cdcpb.Event_Row{Type: cdcpb.Event_INITIALIZED})
+	require.Empty(t, span.kvEventsCache)
+	require.Empty(t, state.matcher.cachedCommit)
+	require.Empty(t, state.matcher.unmatchedValue)
+
+	// A restore can also send historical commits after initialization.
+	handle(commit(10, 20), prewrite(50), commit(50, 100),
+		&cdcpb.Event_Row{Type: cdcpb.Event_COMMITTED, CommitTs: 100})
+	require.Empty(t, span.kvEventsCache)
+	require.Empty(t, state.matcher.unmatchedValue)
+
+	// A transaction that started before the boundary can commit after it.
+	handle(prewrite(99), commit(99, 101),
+		&cdcpb.Event_Row{Type: cdcpb.Event_COMMITTED, OpType: cdcpb.Event_Row_PUT, CommitTs: 102})
+	require.Len(t, span.kvEventsCache, 2)
+	require.Equal(t, uint64(101), span.kvEventsCache[0].CRTs)
+	require.Equal(t, []byte("v"), span.kvEventsCache[0].Value)
+	require.Equal(t, uint64(102), span.kvEventsCache[1].CRTs)
+
+	// Keep enforcing both invariants for commits in the subscription.
+	core, _ := observer.New(zapcore.PanicLevel)
+	t.Cleanup(log.ReplaceGlobals(zap.New(core, zap.WithFatalHook(zapcore.WriteThenPanic)), nil))
+	require.PanicsWithValue(t, "prewrite not match", func() {
+		handle(commit(103, 104))
+	})
+	state.updateResolvedTs(104)
+	// A later log-only restore may import history generated after the
+	// subscription started, but already covered by the region's frontier.
+	handle(commit(101, 103), commit(102, 104))
+	require.Len(t, span.kvEventsCache, 2)
+	require.PanicsWithValue(t, "prewrite not match", func() {
+		handle(commit(104, 105))
+	})
+	require.PanicsWithValue(t, "commit ts must be greater than resolved ts", func() {
+		handle(prewrite(103), commit(103, 104))
+	})
+	require.PanicsWithValue(t, "commit ts must be greater than resolved ts", func() {
+		handle(&cdcpb.Event_Row{Type: cdcpb.Event_COMMITTED, OpType: cdcpb.Event_Row_PUT, CommitTs: 104})
+	})
 }
 
 func TestHandleResolvedTs(t *testing.T) {

@@ -54,6 +54,10 @@ type Barrier struct {
 	// actions. A nil value keeps Barrier on the normal non-route path.
 	routeAdmin *routing.Admin
 
+	// The table trigger waits for earlier scheduling ACKs before reporting a
+	// removal. An older add arriving afterwards can only be an in-flight retry.
+	addsAckedBefore uint64
+
 	// lastSyncPointTs is the commitTs of the latest syncpoint whose writer dispatcher
 	// reported it done, i.e. it has been written to the downstream. It is read by the
 	// maintainer's checkpoint goroutine for metrics, so it must be atomic.
@@ -242,11 +246,21 @@ func (b *Barrier) handleBootstrapResponse(bootstrapRespMap map[node.ID]*heartbea
 				continue
 			}
 
+			id := common.NewDispatcherIDFromPB(span.ID)
+			if b.spanController.GetTaskByID(id) == nil {
+				// As in HandleStatus, ignore retired dispatchers. A PASS for
+				// their barrier would target the new owner of the table ID.
+				continue
+			}
 			blockState := span.BlockState
+			b.observeRemoval(id, blockState)
 			key := getEventKey(blockState.BlockTs, blockState.IsSyncPoint)
 			event, ok := b.blockedEvents.Get(key)
 			if !ok {
-				event = NewBlockEvent(common.NewChangefeedIDFromPB(resp.ChangefeedID), common.NewDispatcherIDFromPB(span.ID), b.spanController, b.operatorController, blockState, b.splitTableEnabled, b.mode)
+				event = NewBlockEvent(
+					common.NewChangefeedIDFromPB(resp.ChangefeedID), id,
+					b.spanController, b.operatorController, blockState, b.splitTableEnabled, b.mode,
+				)
 				b.blockedEvents.Set(key, event)
 			}
 			switch blockState.Stage {
@@ -256,14 +270,14 @@ func (b *Barrier) handleBootstrapResponse(bootstrapRespMap map[node.ID]*heartbea
 				// it's in writing stage, must be the writer dispatcher
 				// it's the maintainer's responsibility to resend the write action
 				event.selected.Store(true)
-				event.writerDispatcher = common.NewDispatcherIDFromPB(span.ID)
+				event.writerDispatcher = id
 			case heartbeatpb.BlockStage_DONE:
 				// it's the maintainer's responsibility to resend the pass action
 				event.selected.Store(true)
 				event.writerDispatcherAdvanced = true
-				doneDispatchers[key] = append(doneDispatchers[key], common.NewDispatcherIDFromPB(span.ID))
+				doneDispatchers[key] = append(doneDispatchers[key], id)
 			}
-			event.markDispatcherEventDone(common.NewDispatcherIDFromPB(span.ID))
+			event.markDispatcherEventDone(id)
 		}
 	}
 	// Here we iter the block event, to check each whether each blockTable each the target state.
@@ -392,12 +406,27 @@ func (b *Barrier) GetMinBlockedCheckpointTsForNewTables(minCheckpointTs uint64) 
 	return minCheckpointTs
 }
 
+func (b *Barrier) observeRemoval(id common.DispatcherID, state *heartbeatpb.State) {
+	// A table dispatcher may reach the removal while the trigger still has
+	// earlier adds in flight. Only the trigger's own report proves receipt.
+	if state.IsBlocked && state.NeedDroppedTables != nil && b.spanController.IsDDLDispatcher(id) {
+		b.addsAckedBefore = max(b.addsAckedBefore, state.BlockTs)
+	}
+}
+
 func (b *Barrier) handleOneStatus(changefeedID *heartbeatpb.ChangefeedID, status *heartbeatpb.TableSpanBlockStatus) (*BarrierEvent, *heartbeatpb.DispatcherStatus, node.ID, bool) {
 	if changefeedID == nil || status == nil || status.ID == nil || status.State == nil || status.State.BlockTs == 0 {
 		return nil, nil, "", false
 	}
 	cfID := common.NewChangefeedIDFromPB(changefeedID)
 	dispatcherID := common.NewDispatcherIDFromPB(status.ID)
+	state := status.State
+	if !state.IsBlocked && len(state.NeedAddedTables) > 0 && state.BlockTs < b.addsAckedBefore &&
+		b.spanController.IsDDLDispatcher(dispatcherID) {
+		// ACK without overwriting the trigger's current block state or scheduling again.
+		return &BarrierEvent{commitTs: state.BlockTs, isSyncPoint: state.IsSyncPoint}, nil, "", true
+	}
+	b.observeRemoval(dispatcherID, state)
 
 	// when a span send a block event, its checkpint must reached status.State.BlockTs - 1,
 	// so here we forward the span's checkpoint ts to status.State.BlockTs - 1

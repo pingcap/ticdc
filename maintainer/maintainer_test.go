@@ -1134,3 +1134,67 @@ func TestMaintainerGetDispatcherCountAndTablesWithNilRedoController(t *testing.T
 	require.Equal(t, 0, mNil.GetDispatcherCount(common.RedoMode))
 	require.Nil(t, mNil.GetTables(common.RedoMode))
 }
+
+func TestPitrCheckpointSamplingSerializedWithAdmission(t *testing.T) {
+	m, self := newMaintainerForCheckpointCalculationTest(t)
+	m.initialized.Store(true)
+	m.mc = messaging.NewMockMessageCenter()
+	m.checkpointTsByCapture.Set(self, heartbeatpb.Watermark{CheckpointTs: 90, ResolvedTs: 90})
+	m.controller.spanController.AdvanceMaintainerCommittedCheckpointTs(90)
+	m.checkpointUpdateCh = make(chan struct{}, 1)
+	sampled := make(chan bool, 1)
+	release := make(chan struct{})
+	var once, releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	defer unblock()
+	const hook = "github.com/pingcap/ticdc/maintainer/afterCheckpointSchedulerConstraint"
+	require.NoError(t, failpoint.EnableCall(hook, func(current *Maintainer) {
+		if current != m {
+			return
+		}
+		once.Do(func() {
+			protected := !m.checkpointAdmissionMu.TryLock()
+			if !protected {
+				m.checkpointAdmissionMu.Unlock()
+			}
+			sampled <- protected
+			<-release
+		})
+	}))
+	defer func() { require.NoError(t, failpoint.Disable(hook)) }()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); m.calCheckpointTs(ctx) }()
+	defer func() { unblock(); cancel(); <-done }()
+	select {
+	case protected := <-sampled:
+		require.True(t, protected, "admission must not run between constraint sampling and checkpoint publication")
+	case <-time.After(5 * time.Second):
+		t.Fatal("checkpoint hook was not reached")
+	}
+	admitted := make(chan struct{})
+	go func() {
+		defer close(admitted)
+		m.onBlockStateRequest(&messaging.TargetMessage{From: self, Message: []messaging.IOTypeT{&heartbeatpb.BlockStatusRequest{
+			ChangefeedID: m.changefeedID.ToPB(), Mode: common.DefaultMode,
+			BlockStatuses: []*heartbeatpb.TableSpanBlockStatus{{ID: m.ddlSpan.ID.ToPB(), State: &heartbeatpb.State{
+				BlockTs: 100, NeedAddedTables: []*heartbeatpb.Table{{SchemaID: 1, TableID: 20, Restored: true}},
+			}}},
+		}}})
+	}()
+	unblock()
+	select {
+	case <-admitted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("restored admission did not finish")
+	}
+	require.True(t, m.controller.spanController.IsTableExists(20))
+	m.checkpointTsByCapture.Set(self, heartbeatpb.Watermark{CheckpointTs: 200, ResolvedTs: 200})
+	m.checkpointUpdateCh <- struct{}{}
+	require.Eventually(t, func() bool { return m.getWatermark().CheckpointTs == 100 }, 5*time.Second, time.Millisecond)
+	require.Equal(t, uint64(100), m.controller.spanController.GetMaintainerCommittedCheckpointTs())
+	tasks := m.controller.spanController.GetTasksByTableID(20)
+	require.Len(t, tasks, 1)
+	message := tasks[0].NewAddDispatcherMessage(self, heartbeatpb.OperatorType_O_Add, 1)
+	require.Equal(t, uint64(100), message.Message[0].(*heartbeatpb.ScheduleDispatcherRequest).Config.StartTs)
+}

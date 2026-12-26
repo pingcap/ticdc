@@ -19,6 +19,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"io"
+	"iter"
 	"math"
 	"strings"
 	"time"
@@ -297,18 +298,6 @@ func loadTablesInKVSnapWithEncryption(
 	encMgr encryption.EncryptionManager,
 	keyspaceID uint32,
 ) (map[int64]*BasicTableInfo, map[int64]BasicPartitionInfo, error) {
-	return loadTablesInKVSnapWithEncryptionAndCallback(
-		snap, gcTs, databaseMap, encMgr, keyspaceID, nil)
-}
-
-func loadTablesInKVSnapWithEncryptionAndCallback(
-	snap *pebble.Snapshot,
-	gcTs uint64,
-	databaseMap map[int64]*BasicDatabaseInfo,
-	encMgr encryption.EncryptionManager,
-	keyspaceID uint32,
-	onTable func(schemaName string, tableInfo *model.TableInfo),
-) (map[int64]*BasicTableInfo, map[int64]BasicPartitionInfo, error) {
 	tablesInKVSnap := make(map[int64]*BasicTableInfo)
 	partitionsInKVSnap := make(map[int64]BasicPartitionInfo)
 
@@ -344,6 +333,9 @@ func loadTablesInKVSnapWithEncryptionAndCallback(
 		if err := json.Unmarshal(table_info_entry.TableInfoValue, &tableInfo); err != nil {
 			log.Fatal("unmarshal table info failed", zap.Error(err))
 		}
+		if tableInfo.IsSequence() {
+			continue
+		}
 		databaseInfo, ok := databaseMap[table_info_entry.SchemaID]
 		if !ok {
 			log.Panic("database not found",
@@ -353,13 +345,8 @@ func loadTablesInKVSnapWithEncryptionAndCallback(
 		}
 		// TODO: add a unit test for this case
 		databaseInfo.Tables[tableInfo.ID] = true
-		tablesInKVSnap[tableInfo.ID] = &BasicTableInfo{
-			SchemaID: table_info_entry.SchemaID,
-			Name:     tableInfo.Name.O,
-		}
-		if onTable != nil {
-			onTable(table_info_entry.SchemaName, &tableInfo)
-		}
+		table := basicTableInfo(table_info_entry.SchemaID, &tableInfo)
+		tablesInKVSnap[tableInfo.ID] = &table
 		if tableInfo.Partition != nil {
 			partitionInfo := make(BasicPartitionInfo)
 			for _, partition := range tableInfo.Partition.Definitions {
@@ -371,49 +358,50 @@ func loadTablesInKVSnapWithEncryptionAndCallback(
 	return tablesInKVSnap, partitionsInKVSnap, nil
 }
 
-type physicalTableTraits struct {
-	// isView indicates whether the table is a view without physical KV data.
-	isView bool
-	// eligible indicates whether the table can be replicated by the changefeed.
-	eligible bool
-	// splitable indicates whether the table can be split across dispatchers.
-	splitable bool
-}
-
-func physicalTableTraitsFromTiDBTableInfo(
-	tableInfo *model.TableInfo,
-	tableFilter filter.Filter,
-) physicalTableTraits {
-	eligible := true
-	if tableFilter != nil {
-		// IsEligible only needs these structural fields. Avoid WrapTableInfo here,
-		// which would build and retain a full column schema for every table.
-		compactTableInfo := &common.TableInfo{
-			HasPKOrNotNullUK: common.OriginalHasPKOrNotNullUK(tableInfo),
-			View:             tableInfo.View,
-			Sequence:         tableInfo.Sequence,
+// Both recovery and changefeed bootstrap consume the same ordered DDL records
+// in (gcTs, maxFinishedDDLTs]. Only recovery needs per-table history.
+func readDDLHistory(
+	snap *pebble.Snapshot, gcTs, maxFinishedDDLTs uint64,
+	encMgr encryption.EncryptionManager, keyspaceID uint32,
+) iter.Seq2[*PersistedDDLEvent, error] {
+	return func(yield func(*PersistedDDLEvent, error) bool) {
+		startKey, err := ddlJobKey(gcTs + 1)
+		if err != nil {
+			log.Fatal("generate lower bound failed", zap.Error(err))
 		}
-		eligible = tableFilter.IsEligibleTable(compactTableInfo)
-	}
-	return physicalTableTraits{
-		isView:    tableInfo.View != nil,
-		eligible:  eligible,
-		splitable: isSplitable(tableInfo),
-	}
-}
-
-func physicalTableTraitsFromCommonTableInfo(
-	tableInfo *common.TableInfo,
-	tableFilter filter.Filter,
-) physicalTableTraits {
-	eligible := true
-	if tableFilter != nil {
-		eligible = tableFilter.IsEligibleTable(tableInfo)
-	}
-	return physicalTableTraits{
-		isView:    tableInfo.IsView(),
-		eligible:  eligible,
-		splitable: commonEvent.IsSplitable(tableInfo),
+		// FinishedDDLTs is inclusive. Pebble's upper bound excludes the key
+		// and every version with its encryption mask suffix.
+		upper := maxFinishedDDLTs
+		if upper < math.MaxUint64 {
+			upper++
+		}
+		endKey, err := ddlJobKey(upper)
+		if err != nil {
+			log.Fatal("generate upper bound failed", zap.Error(err))
+		}
+		snapIter, err := snap.NewIter(&pebble.IterOptions{
+			LowerBound: startKey,
+			UpperBound: endKey,
+		})
+		if err != nil {
+			log.Fatal("new iterator failed", zap.Error(err))
+		}
+		defer func() { _ = snapIter.Close() }()
+		for snapIter.First(); snapIter.Valid(); snapIter.Next() {
+			ddlValue := snapIter.Value()
+			ddlValue, err = decryptValueIfNeeded(snapIter.Key(), ddlValue, encMgr, keyspaceID)
+			if err != nil {
+				yield(nil, errors.WrapError(errors.ErrDecryptionFailed, err, "DDL history"))
+				return
+			}
+			ddlEvent := unmarshalPersistedDDLEvent(ddlValue)
+			if !yield(&ddlEvent, nil) {
+				return
+			}
+		}
+		if err := snapIter.Error(); err != nil {
+			yield(nil, errors.WrapError(errors.ErrUnexpected, err, "read DDL history"))
+		}
 	}
 }
 
@@ -431,42 +419,13 @@ func loadAndApplyDDLHistory(
 	tablesDDLHistory := make(map[int64][]uint64)
 	tableTriggerDDLHistory := make([]uint64, 0)
 
-	// apply ddl jobs
-	startKey, err := ddlJobKey(gcTs + 1)
-	if err != nil {
-		log.Fatal("generate lower bound failed", zap.Error(err))
-	}
-	endKey, err := ddlJobKey(maxFinishedDDLTs)
-	if err != nil {
-		log.Fatal("generate upper bound failed", zap.Error(err))
-	}
-	snapIter, err := snap.NewIter(&pebble.IterOptions{
-		LowerBound: startKey,
-		UpperBound: endKey,
-	})
-	if err != nil {
-		log.Fatal("new iterator failed", zap.Error(err))
-	}
-	defer snapIter.Close()
-	for snapIter.First(); snapIter.Valid(); snapIter.Next() {
-		ddlValue := snapIter.Value()
-		ddlValue, err = decryptValueIfNeeded(snapIter.Key(), ddlValue, encMgr, keyspaceID)
+	for ddlEvent, err := range readDDLHistory(snap, gcTs, maxFinishedDDLTs, encMgr, keyspaceID) {
 		if err != nil {
-			log.Fatal("decrypt ddl job failed when loading ddl history",
-				zap.Uint32("keyspaceID", keyspaceID),
-				zap.Binary("ddlKey", append([]byte(nil), snapIter.Key()...)),
-				zap.Error(err))
+			return nil, nil, err
 		}
-		ddlEvent := unmarshalPersistedDDLEvent(ddlValue)
-		// Note: no need to skip ddl here
-		// 1. for create table and create tables, we always store the ddl with smaller commit ts, so the ddl won't conflict with the tables in the gc snapshot.
-		// 2. for other ddls to be ignored, they are already filtered before write to disk.
-		handler, ok := allDDLHandlers[model.ActionType(ddlEvent.Type)]
-		if !ok {
-			log.Panic("unknown ddl type", zap.Any("ddlType", ddlEvent.Type), zap.String("query", ddlEvent.Query))
-		}
+		handler := getDDLHandler(ddlEvent)
 		tableTriggerDDLHistory = handler.updateDDLHistoryFunc(updateDDLHistoryFuncArgs{
-			ddlEvent:               &ddlEvent,
+			ddlEvent:               ddlEvent,
 			databaseMap:            databaseMap,
 			tableMap:               tableMap,
 			partitionMap:           partitionMap,
@@ -474,7 +433,7 @@ func loadAndApplyDDLHistory(
 			tableTriggerDDLHistory: tableTriggerDDLHistory,
 		})
 		handler.updateSchemaMetadataFunc(updateSchemaMetadataFuncArgs{
-			event:        &ddlEvent,
+			event:        ddlEvent,
 			databaseMap:  databaseMap,
 			tableMap:     tableMap,
 			partitionMap: partitionMap,
@@ -591,6 +550,18 @@ func unmarshalPersistedDDLEvent(value []byte) PersistedDDLEvent {
 		}
 	}
 	ddlEvent.MultipleTableInfosValue = nil
+	if len(ddlEvent.CatalogValue) > 0 {
+		if err := json.Unmarshal(ddlEvent.CatalogValue, &ddlEvent.Catalog); err != nil {
+			log.Fatal("unmarshal catalog failed", zap.Error(err))
+		}
+		ddlEvent.CatalogValue = nil
+	}
+	if len(ddlEvent.CatalogBeforeValue) > 0 {
+		if err := json.Unmarshal(ddlEvent.CatalogBeforeValue, &ddlEvent.CatalogBefore); err != nil {
+			log.Fatal("unmarshal previous table membership failed", zap.Error(err))
+		}
+		ddlEvent.CatalogBeforeValue = nil
+	}
 	return ddlEvent
 }
 
@@ -601,27 +572,39 @@ func readPersistedDDLEvent(snap *pebble.Snapshot, version uint64) PersistedDDLEv
 // readPersistedDDLEventWithEncryption reads a DDL event and decrypts it when
 // its persisted key says the value passed through the encryption layer.
 func readPersistedDDLEventWithEncryption(snap *pebble.Snapshot, version uint64, encMgr encryption.EncryptionManager, keyspaceID uint32) PersistedDDLEvent {
+	raw, err := lookupPersistedDDLEvent(snap, version, encMgr, keyspaceID)
+	if err != nil {
+		log.Fatal("read persisted ddl event failed", zap.Uint64("version", version),
+			zap.Uint32("keyspaceID", keyspaceID), zap.String("errorCode", string(errors.ErrorCode(err))))
+	}
+	if raw == nil {
+		log.Fatal("missing persisted ddl event", zap.Uint64("version", version), zap.Uint32("keyspaceID", keyspaceID))
+	}
+	return *raw
+}
+
+// lookupPersistedDDLEvent returns nil when a refresh has not been recorded yet.
+func lookupPersistedDDLEvent(
+	snap *pebble.Snapshot, version uint64, encMgr encryption.EncryptionManager, keyspaceID uint32,
+) (*PersistedDDLEvent, error) {
 	plainKey, err := ddlJobKey(version)
 	if err != nil {
-		log.Fatal("generate ddl job key failed", zap.Error(err))
+		return nil, errors.WrapError(errors.ErrMarshalFailed, err)
 	}
-	ddlValue, closer, ddlKey, err := getValueWithMaskKey(snap, plainKey)
+	value, closer, key, err := getValueWithMaskKey(snap, plainKey)
+	if errors.Is(err, pebble.ErrNotFound) {
+		return nil, nil
+	}
 	if err != nil {
-		log.Fatal("get ddl job failed",
-			zap.Uint64("version", version),
-			zap.Error(err))
+		return nil, errors.WrapError(errors.ErrMetaOpFailed, err)
 	}
 	defer closer.Close()
-
-	ddlValue, err = decryptValueIfNeeded(ddlKey, ddlValue, encMgr, keyspaceID)
+	value, err = decryptValueIfNeeded(key, value, encMgr, keyspaceID)
 	if err != nil {
-		log.Fatal("decrypt ddl event failed",
-			zap.Uint64("version", version),
-			zap.Uint32("keyspaceID", keyspaceID),
-			zap.Error(err))
+		return nil, errors.WrapError(errors.ErrDecryptionFailed, err, "persisted DDL")
 	}
-
-	return unmarshalPersistedDDLEvent(ddlValue)
+	raw := unmarshalPersistedDDLEvent(value)
+	return &raw, nil
 }
 
 func writePersistedDDLEvent(db *pebble.DB, ddlEvent *PersistedDDLEvent) error {
@@ -654,7 +637,20 @@ func writePersistedDDLEventWithEncryption(db *pebble.DB, ddlEvent *PersistedDDLE
 			}
 		}
 	}
+	if len(ddlEvent.Catalog) > 0 {
+		ddlEvent.CatalogValue, err = json.Marshal(ddlEvent.Catalog)
+		if err != nil {
+			return errors.WrapError(errors.ErrMarshalFailed, err)
+		}
+	}
+	if len(ddlEvent.CatalogBefore) > 0 {
+		ddlEvent.CatalogBeforeValue, err = json.Marshal(ddlEvent.CatalogBefore)
+		if err != nil {
+			return errors.WrapError(errors.ErrMarshalFailed, err)
+		}
+	}
 	ddlValue, err := ddlEvent.MarshalMsg(nil)
+	ddlEvent.CatalogValue, ddlEvent.CatalogBeforeValue = nil, nil
 	if err != nil {
 		return err
 	}
@@ -672,7 +668,10 @@ func writePersistedDDLEventWithEncryption(db *pebble.DB, ddlEvent *PersistedDDLE
 
 	ddlKey = keyWithMask(ddlKey, keyMask)
 	batch.Set(ddlKey, ddlValue, pebble.NoSync)
-	return batch.Commit(pebble.NoSync)
+	if err := batch.Commit(pebble.NoSync); err != nil {
+		return errors.WrapError(errors.ErrMetaOpFailed, err)
+	}
+	return nil
 }
 
 const mTablePrefix = "Table"
@@ -853,7 +852,11 @@ func persistSchemaSnapshotWithEncryption(
 						callbackErr = err
 						return err
 					}
-					tableID, tableName, partitionIDs, marshalBuf, err := addTableInfoToBatchWithEncryption(
+					// Sequence DDLs are ignored by the incremental schema history.
+					if tableInfo.IsSequence() {
+						return nil
+					}
+					tableID, _, partitionIDs, marshalBuf, err := addTableInfoToBatchWithEncryption(
 						ctx, batch, snapTs, dbInfo, tableInfo, encMgr, keyspaceID,
 						tableInfoEntryMarshalBuf)
 					tableInfoEntryMarshalBuf = marshalBuf
@@ -862,10 +865,8 @@ func persistSchemaSnapshotWithEncryption(
 						return callbackErr
 					}
 					if collectMetaInfo {
-						tableMap[tableID] = &BasicTableInfo{
-							SchemaID: dbInfo.ID,
-							Name:     tableName,
-						}
+						table := basicTableInfo(dbInfo.ID, tableInfo)
+						tableMap[tableID] = &table
 						tablesInDB[tableID] = true
 						if len(partitionIDs) > 0 {
 							partitionMap[tableID] = make(BasicPartitionInfo)
@@ -997,37 +998,6 @@ func cleanObsoleteData(db *pebble.DB, oldGcTs uint64, gcTs uint64) {
 	}
 }
 
-// loadPhysicalTableTraitsAtTs rebuilds the traits of one table at snapVersion.
-// physicalTableID can be a normal table ID or a physical partition ID. In the
-// latter case, addTableInfoFromKVSnap resolves the partition ID to the logical
-// table metadata, while the versioned store keeps the physical ID so that the
-// DDL extractors can match the per-partition DDL history correctly.
-func loadPhysicalTableTraitsAtTs(
-	storageSnap *pebble.Snapshot,
-	gcTs uint64,
-	snapVersion uint64,
-	physicalTableID int64,
-	ddlHistory []uint64,
-	tableFilter filter.Filter,
-	encMgr encryption.EncryptionManager,
-	keyspaceID uint32,
-) (physicalTableTraits, error) {
-	store := newEmptyVersionedTableInfoStore(physicalTableID)
-	if err := addTableInfoFromKVSnap(store, gcTs, storageSnap, encMgr, keyspaceID); err != nil {
-		return physicalTableTraits{}, err
-	}
-	for _, version := range ddlHistory {
-		ddlEvent := readPersistedDDLEventWithEncryption(storageSnap, version, encMgr, keyspaceID)
-		store.applyDDLFromPersistStorage(&ddlEvent)
-	}
-	store.setTableInfoInitialized()
-	tableInfo, err := store.getTableInfo(snapVersion)
-	if err != nil {
-		return physicalTableTraits{}, err
-	}
-	return physicalTableTraitsFromCommonTableInfo(tableInfo, tableFilter), nil
-}
-
 func loadAllPhysicalTablesAtTs(
 	storageSnap *pebble.Snapshot,
 	gcTs uint64,
@@ -1044,74 +1014,42 @@ func loadAllPhysicalTablesAtTs(
 		return nil, err
 	}
 
-	tableTraits := make(map[int64]physicalTableTraits)
-	tableMap, partitionMap, err := loadTablesInKVSnapWithEncryptionAndCallback(
-		storageSnap, gcTs, databaseMap, encMgr, keyspaceID,
-		func(_ string, tableInfo *model.TableInfo) {
-			tableTraits[tableInfo.ID] = physicalTableTraitsFromTiDBTableInfo(tableInfo, tableFilter)
-		})
+	tableMap, partitionMap, err := loadTablesInKVSnapWithEncryption(storageSnap, gcTs, databaseMap, encMgr, keyspaceID)
 	if err != nil {
 		return nil, err
 	}
-	log.Info("after load tables in kv snap",
-		zap.Int("tableTraitsLen", len(tableTraits)),
-		zap.Int("tableMapLen", len(tableMap)),
-		zap.Int("partitionMapLen", len(partitionMap)))
-
-	// apply ddl jobs in range (gcTs, snapVersion]
-	startKey, err := ddlJobKey(gcTs + 1)
-	if err != nil {
-		log.Fatal("generate lower bound failed", zap.Error(err))
-	}
-	endKey, err := ddlJobKey(snapVersion + 1)
-	if err != nil {
-		log.Fatal("generate upper bound failed", zap.Error(err))
-	}
-	snapIter, err := storageSnap.NewIter(&pebble.IterOptions{
-		LowerBound: startKey,
-		UpperBound: endKey,
-	})
-	if err != nil {
-		log.Fatal("new iterator failed", zap.Error(err))
-	}
-	defer snapIter.Close()
-	tablesDDLHistory := make(map[int64][]uint64)
-	tableTriggerDDLHistory := make([]uint64, 0)
-	for snapIter.First(); snapIter.Valid(); snapIter.Next() {
-		ddlValue := snapIter.Value()
-		ddlValue, err = decryptValueIfNeeded(snapIter.Key(), ddlValue, encMgr, keyspaceID)
+	// The ordinary DDL handlers keep the table traits current. No second
+	// per-table replay is needed to decide eligibility or splitting.
+	restoreTs := make(map[int64]uint64)
+	for ddlEvent, err := range readDDLHistory(storageSnap, gcTs, snapVersion, encMgr, keyspaceID) {
 		if err != nil {
-			log.Fatal("decrypt ddl job failed when loading all physical tables",
-				zap.Uint32("keyspaceID", keyspaceID),
-				zap.Binary("ddlKey", append([]byte(nil), snapIter.Key()...)),
-				zap.Error(err))
+			return nil, err
 		}
-		ddlEvent := unmarshalPersistedDDLEvent(ddlValue)
-		handler, ok := allDDLHandlers[model.ActionType(ddlEvent.Type)]
-		if !ok {
-			log.Panic("unknown ddl type", zap.Any("ddlType", ddlEvent.Type), zap.String("query", ddlEvent.Query))
+		// Recover snapshot boundaries even when downstream DDL timestamps
+		// are unavailable. Do not revalidate ordinary DDLs with today's filter.
+		if model.ActionType(ddlEvent.Type) == model.ActionRefreshMeta || ddlEvent.BRMetadataOnly {
+			ddl, ok, err := buildDDLEvent(ddlEvent, tableFilter, nil, common.DDLSpanTableID)
+			if err != nil {
+				return nil, err
+			}
+			if ok {
+				for _, table := range ddl.NeedAddedTables {
+					restoreTs[table.TableID] = ddlEvent.FinishedTs
+				}
+			}
 		}
-		tableTriggerDDLHistory = handler.updateDDLHistoryFunc(updateDDLHistoryFuncArgs{
-			ddlEvent:               &ddlEvent,
-			databaseMap:            databaseMap,
-			tableMap:               tableMap,
-			partitionMap:           partitionMap,
-			tablesDDLHistory:       tablesDDLHistory,
-			tableTriggerDDLHistory: tableTriggerDDLHistory,
-		})
-		handler.updateSchemaMetadataFunc(updateSchemaMetadataFuncArgs{
-			event:        &ddlEvent,
+		getDDLHandler(ddlEvent).updateSchemaMetadataFunc(updateSchemaMetadataFuncArgs{
+			event:        ddlEvent,
 			databaseMap:  databaseMap,
 			tableMap:     tableMap,
 			partitionMap: partitionMap,
 		})
 	}
-	log.Info("after load tables from ddl",
-		zap.Int("tableTraitsLen", len(tableTraits)),
-		zap.Int("tableMapLen", len(tableMap)),
-		zap.Int("partitionMapLen", len(partitionMap)))
 	tables := make([]commonEvent.Table, 0)
 	for tableID, tableInfo := range tableMap {
+		if tableInfo.Restoring || tableInfo.NonPhysical {
+			continue
+		}
 		if _, ok := databaseMap[tableInfo.SchemaID]; !ok {
 			log.Panic("database not found",
 				zap.Int64("schemaID", tableInfo.SchemaID),
@@ -1120,43 +1058,16 @@ func loadAllPhysicalTablesAtTs(
 				zap.Any("databaseMapLen", len(databaseMap)))
 		}
 		schemaName := databaseMap[tableInfo.SchemaID].Name
-		physicalTableID := tableID
-		if partitionInfo, ok := partitionMap[tableID]; ok {
-			// tableMap is keyed by logical table ID, but DDL history for a
-			// partition table is keyed by physical partition ID. All partitions
-			// share the same table traits, so any current partition can be used
-			// to select the history needed to rebuild those traits.
-			for partitionID := range partitionInfo {
-				physicalTableID = partitionID
-				break
-			}
-		}
-		traits, ok := tableTraits[tableID]
-		ddlHistory := tablesDDLHistory[physicalTableID]
-		if !ok || len(ddlHistory) > 0 {
-			traits, err = loadPhysicalTableTraitsAtTs(
-				storageSnap, gcTs, snapVersion, physicalTableID, ddlHistory,
-				tableFilter, encMgr, keyspaceID)
-			if err != nil {
-				return nil, err
-			}
-		}
-		// Views have no physical KV events. Their DDLs are replicated by the
-		// table-trigger dispatcher, so creating a table dispatcher for a view can
-		// only leave an orphan after the view is dropped.
-		if traits.isView {
-			continue
-		}
 		if tableFilter != nil && tableFilter.ShouldIgnoreTable(schemaName, tableInfo.Name) {
 			continue
 		}
-		if !traits.eligible {
+		if !tableInfo.eligible(tableFilter) {
 			log.Info("table is not eligible, should ignore this table",
 				zap.String("schema", schemaName), zap.String("table", tableInfo.Name))
 			continue
 		}
 
-		splitable := traits.splitable
+		splitable := tableInfo.Splitable
 		if txnOrderMatcher.Match(schemaName, tableInfo.Name) {
 			_, isPartition := partitionMap[tableID]
 			if err := verifyTxnOrderTable(txnOrderMatcher, &common.TableInfo{TableName: common.TableName{
@@ -1171,6 +1082,7 @@ func loadAllPhysicalTablesAtTs(
 				tables = append(tables, commonEvent.Table{
 					SchemaID:  tableInfo.SchemaID,
 					TableID:   partitionID,
+					RestoreTs: restoreTs[partitionID],
 					Splitable: splitable,
 					SchemaTableName: &commonEvent.SchemaTableName{
 						SchemaName: schemaName,
@@ -1182,6 +1094,7 @@ func loadAllPhysicalTablesAtTs(
 			tables = append(tables, commonEvent.Table{
 				SchemaID:  tableInfo.SchemaID,
 				TableID:   tableID,
+				RestoreTs: restoreTs[tableID],
 				Splitable: splitable,
 				SchemaTableName: &commonEvent.SchemaTableName{
 					SchemaName: schemaName,

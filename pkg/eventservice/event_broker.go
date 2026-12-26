@@ -550,7 +550,14 @@ func (c *eventBroker) getScanTaskRequestResult(task scanTask) scanTaskRequestRes
 	}
 
 	// 2. Constrain the data range by the ddl state of the table.
-	ddlState, err := c.schemaStore.GetTableDDLEventState(keyspaceMeta, task.info.GetTableSpan().TableID)
+	ddlState, err := c.schemaStore.GetTableDDLEventState(keyspaceMeta, task.info.GetTableSpan().TableID, targetTs)
+	if errors.ShouldFailChangefeed(err) {
+		// The table trigger may run on a different capture.
+		c.sendDDL(c.ctx, node.ID(task.info.GetServerID()), &event.DDLEvent{
+			Version: event.DDLEventVersion1, FinishedTs: task.sentResolvedTs.Load(), Err: err.Error(),
+		}, task)
+		return scanTaskRequestResult{}
+	}
 	if err != nil {
 		log.Error("GetTableDDLEventState failed", zap.Uint32("keyspaceID", task.info.GetTableSpan().KeyspaceID), zap.Int64("tableID", task.info.GetTableSpan().TableID), zap.Error(err))
 		return scanTaskRequestResult{}
@@ -1355,14 +1362,17 @@ func (c *eventBroker) scanSchemaBlockedDispatchers(lastSchemaResolvedTs map[comm
 			return true
 		}
 
-		ddlState, err := c.schemaStore.GetTableDDLEventState(keyspaceMeta, d.info.GetTableSpan().TableID)
-		if err != nil {
+		ddlState, err := c.schemaStore.GetTableDDLEventState(keyspaceMeta, common.DDLSpanTableID, 0)
+		// A terminal error at resolvedTs+1 cannot advance the frontier.
+		// Wake parked scans so each can recheck its own inclusive target.
+		terminal := errors.ShouldFailChangefeed(err)
+		if err != nil && !terminal {
 			bucket.dirty.Store(true)
 			return true
 		}
 		dirty := bucket.dirty.Swap(false)
 		lastResolvedTs := lastSchemaResolvedTs[keyspaceMeta]
-		if !dirty && ddlState.ResolvedTs <= lastResolvedTs {
+		if !terminal && !dirty && ddlState.ResolvedTs <= lastResolvedTs {
 			return true
 		}
 		if ddlState.ResolvedTs > lastResolvedTs {
@@ -1377,7 +1387,7 @@ func (c *eventBroker) scanSchemaBlockedDispatchers(lastSchemaResolvedTs map[comm
 				bucket.dispatchers.Delete(d)
 				return true
 			}
-			if ddlState.ResolvedTs <= d.schemaBlockedUntilTs {
+			if !terminal && ddlState.ResolvedTs <= d.schemaBlockedUntilTs {
 				return true
 			}
 			c.enqueueScanLocked(d)
@@ -1443,6 +1453,9 @@ func (c *eventBroker) addDispatcher(info DispatcherInfo) error {
 	dispatcher := newDispatcherStat(info, uint64(len(c.scanTaskQueues)), uint64(len(c.messageCh)), nil, status)
 	dispatcherPtr := &atomic.Pointer[dispatcherStat]{}
 	dispatcherPtr.Store(dispatcher)
+	if !span.Equal(common.KeyspaceDDLSpan(span.KeyspaceID)) {
+		dispatcher.scanState = dispatcherScanRegistering
+	}
 	status.addDispatcher(id, dispatcherPtr)
 	if span.Equal(common.KeyspaceDDLSpan(span.KeyspaceID)) {
 		if _, loaded := c.tableTriggerDispatchers.Swap(id, dispatcherPtr); !loaded {
@@ -1517,6 +1530,14 @@ func (c *eventBroker) addDispatcher(info DispatcherInfo) error {
 	if _, loaded := c.dispatchers.Swap(id, dispatcherPtr); !loaded {
 		c.dispatcherCount.Inc()
 		c.metricsCollector.metricDispatcherCount.Inc()
+	}
+	// Publish READY only after SchemaStore has accepted the start timestamp.
+	// Replay a notification that arrived during registration.
+	dispatcher.scanMu.Lock()
+	dispatcher.scanState = dispatcherScanIdle
+	dispatcher.scanMu.Unlock()
+	if dispatcher.receivedResolvedTs.Load() > info.GetStartTs() {
+		c.requestScanFromNotify(dispatcher)
 	}
 	log.Info("register dispatcher",
 		zap.Uint64("clusterID", c.tidbClusterID),

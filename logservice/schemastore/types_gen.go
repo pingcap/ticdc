@@ -340,6 +340,43 @@ func (z *PersistedDDLEvent) DecodeMsg(dc *msgp.Reader) (err error) {
 				err = msgp.WrapError(err, "TableLostReplicationKey")
 				return
 			}
+		case "catalog":
+			z.CatalogValue, err = dc.ReadBytes(z.CatalogValue)
+			if err != nil {
+				err = msgp.WrapError(err, "CatalogValue")
+				return
+			}
+		case "catalog_before":
+			z.CatalogBeforeValue, err = dc.ReadBytes(z.CatalogBeforeValue)
+			if err != nil {
+				err = msgp.WrapError(err, "CatalogBeforeValue")
+				return
+			}
+		case "catalog_dropped_schemas":
+			var zb0012 uint32
+			zb0012, err = dc.ReadArrayHeader()
+			if err != nil {
+				err = msgp.WrapError(err, "CatalogDroppedSchemas")
+				return
+			}
+			if cap(z.CatalogDroppedSchemas) >= int(zb0012) {
+				z.CatalogDroppedSchemas = (z.CatalogDroppedSchemas)[:zb0012]
+			} else {
+				z.CatalogDroppedSchemas = make([]int64, zb0012)
+			}
+			for za0011 := range z.CatalogDroppedSchemas {
+				z.CatalogDroppedSchemas[za0011], err = dc.ReadInt64()
+				if err != nil {
+					err = msgp.WrapError(err, "CatalogDroppedSchemas", za0011)
+					return
+				}
+			}
+		case "restore_snapshot_ddl":
+			z.BRMetadataOnly, err = dc.ReadBool()
+			if err != nil {
+				err = msgp.WrapError(err, "BRMetadataOnly")
+				return
+			}
 		default:
 			err = dc.Skip()
 			if err != nil {
@@ -353,9 +390,9 @@ func (z *PersistedDDLEvent) DecodeMsg(dc *msgp.Reader) (err error) {
 
 // EncodeMsg implements msgp.Encodable
 func (z *PersistedDDLEvent) EncodeMsg(en *msgp.Writer) (err error) {
-	// map header, size 31
+	// map header, size 35
 	// write "id"
-	err = en.Append(0xde, 0x0, 0x1f, 0xa2, 0x69, 0x64)
+	err = en.Append(0xde, 0x0, 0x23, 0xa2, 0x69, 0x64)
 	if err != nil {
 		return
 	}
@@ -734,15 +771,62 @@ func (z *PersistedDDLEvent) EncodeMsg(en *msgp.Writer) (err error) {
 		err = msgp.WrapError(err, "TableLostReplicationKey")
 		return
 	}
+	// write "catalog"
+	err = en.Append(0xa7, 0x63, 0x61, 0x74, 0x61, 0x6c, 0x6f, 0x67)
+	if err != nil {
+		return
+	}
+	err = en.WriteBytes(z.CatalogValue)
+	if err != nil {
+		err = msgp.WrapError(err, "CatalogValue")
+		return
+	}
+	// write "catalog_before"
+	err = en.Append(0xae, 0x63, 0x61, 0x74, 0x61, 0x6c, 0x6f, 0x67, 0x5f, 0x62, 0x65, 0x66, 0x6f, 0x72, 0x65)
+	if err != nil {
+		return
+	}
+	err = en.WriteBytes(z.CatalogBeforeValue)
+	if err != nil {
+		err = msgp.WrapError(err, "CatalogBeforeValue")
+		return
+	}
+	// write "catalog_dropped_schemas"
+	err = en.Append(0xb7, 0x63, 0x61, 0x74, 0x61, 0x6c, 0x6f, 0x67, 0x5f, 0x64, 0x72, 0x6f, 0x70, 0x70, 0x65, 0x64, 0x5f, 0x73, 0x63, 0x68, 0x65, 0x6d, 0x61, 0x73)
+	if err != nil {
+		return
+	}
+	err = en.WriteArrayHeader(uint32(len(z.CatalogDroppedSchemas)))
+	if err != nil {
+		err = msgp.WrapError(err, "CatalogDroppedSchemas")
+		return
+	}
+	for za0011 := range z.CatalogDroppedSchemas {
+		err = en.WriteInt64(z.CatalogDroppedSchemas[za0011])
+		if err != nil {
+			err = msgp.WrapError(err, "CatalogDroppedSchemas", za0011)
+			return
+		}
+	}
+	// write "restore_snapshot_ddl"
+	err = en.Append(0xb4, 0x72, 0x65, 0x73, 0x74, 0x6f, 0x72, 0x65, 0x5f, 0x73, 0x6e, 0x61, 0x70, 0x73, 0x68, 0x6f, 0x74, 0x5f, 0x64, 0x64, 0x6c)
+	if err != nil {
+		return
+	}
+	err = en.WriteBool(z.BRMetadataOnly)
+	if err != nil {
+		err = msgp.WrapError(err, "BRMetadataOnly")
+		return
+	}
 	return
 }
 
 // MarshalMsg implements msgp.Marshaler
 func (z *PersistedDDLEvent) MarshalMsg(b []byte) (o []byte, err error) {
 	o = msgp.Require(b, z.Msgsize())
-	// map header, size 31
+	// map header, size 35
 	// string "id"
-	o = append(o, 0xde, 0x0, 0x1f, 0xa2, 0x69, 0x64)
+	o = append(o, 0xde, 0x0, 0x23, 0xa2, 0x69, 0x64)
 	o = msgp.AppendInt64(o, z.ID)
 	// string "type"
 	o = append(o, 0xa4, 0x74, 0x79, 0x70, 0x65)
@@ -864,6 +948,21 @@ func (z *PersistedDDLEvent) MarshalMsg(b []byte) (o []byte, err error) {
 	// string "table_lost_replication_key"
 	o = append(o, 0xba, 0x74, 0x61, 0x62, 0x6c, 0x65, 0x5f, 0x6c, 0x6f, 0x73, 0x74, 0x5f, 0x72, 0x65, 0x70, 0x6c, 0x69, 0x63, 0x61, 0x74, 0x69, 0x6f, 0x6e, 0x5f, 0x6b, 0x65, 0x79)
 	o = msgp.AppendBool(o, z.TableLostReplicationKey)
+	// string "catalog"
+	o = append(o, 0xa7, 0x63, 0x61, 0x74, 0x61, 0x6c, 0x6f, 0x67)
+	o = msgp.AppendBytes(o, z.CatalogValue)
+	// string "catalog_before"
+	o = append(o, 0xae, 0x63, 0x61, 0x74, 0x61, 0x6c, 0x6f, 0x67, 0x5f, 0x62, 0x65, 0x66, 0x6f, 0x72, 0x65)
+	o = msgp.AppendBytes(o, z.CatalogBeforeValue)
+	// string "catalog_dropped_schemas"
+	o = append(o, 0xb7, 0x63, 0x61, 0x74, 0x61, 0x6c, 0x6f, 0x67, 0x5f, 0x64, 0x72, 0x6f, 0x70, 0x70, 0x65, 0x64, 0x5f, 0x73, 0x63, 0x68, 0x65, 0x6d, 0x61, 0x73)
+	o = msgp.AppendArrayHeader(o, uint32(len(z.CatalogDroppedSchemas)))
+	for za0011 := range z.CatalogDroppedSchemas {
+		o = msgp.AppendInt64(o, z.CatalogDroppedSchemas[za0011])
+	}
+	// string "restore_snapshot_ddl"
+	o = append(o, 0xb4, 0x72, 0x65, 0x73, 0x74, 0x6f, 0x72, 0x65, 0x5f, 0x73, 0x6e, 0x61, 0x70, 0x73, 0x68, 0x6f, 0x74, 0x5f, 0x64, 0x64, 0x6c)
+	o = msgp.AppendBool(o, z.BRMetadataOnly)
 	return
 }
 
@@ -1201,6 +1300,43 @@ func (z *PersistedDDLEvent) UnmarshalMsg(bts []byte) (o []byte, err error) {
 				err = msgp.WrapError(err, "TableLostReplicationKey")
 				return
 			}
+		case "catalog":
+			z.CatalogValue, bts, err = msgp.ReadBytesBytes(bts, z.CatalogValue)
+			if err != nil {
+				err = msgp.WrapError(err, "CatalogValue")
+				return
+			}
+		case "catalog_before":
+			z.CatalogBeforeValue, bts, err = msgp.ReadBytesBytes(bts, z.CatalogBeforeValue)
+			if err != nil {
+				err = msgp.WrapError(err, "CatalogBeforeValue")
+				return
+			}
+		case "catalog_dropped_schemas":
+			var zb0012 uint32
+			zb0012, bts, err = msgp.ReadArrayHeaderBytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "CatalogDroppedSchemas")
+				return
+			}
+			if cap(z.CatalogDroppedSchemas) >= int(zb0012) {
+				z.CatalogDroppedSchemas = (z.CatalogDroppedSchemas)[:zb0012]
+			} else {
+				z.CatalogDroppedSchemas = make([]int64, zb0012)
+			}
+			for za0011 := range z.CatalogDroppedSchemas {
+				z.CatalogDroppedSchemas[za0011], bts, err = msgp.ReadInt64Bytes(bts)
+				if err != nil {
+					err = msgp.WrapError(err, "CatalogDroppedSchemas", za0011)
+					return
+				}
+			}
+		case "restore_snapshot_ddl":
+			z.BRMetadataOnly, bts, err = msgp.ReadBoolBytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "BRMetadataOnly")
+				return
+			}
 		default:
 			bts, err = msgp.Skip(bts)
 			if err != nil {
@@ -1235,7 +1371,7 @@ func (z *PersistedDDLEvent) Msgsize() (s int) {
 	for za0009 := range z.MultipleTableInfosValue {
 		s += msgp.BytesPrefixSize + len(z.MultipleTableInfosValue[za0009])
 	}
-	s += 9 + msgp.StringPrefixSize + len(z.BDRRole) + 17 + msgp.Uint64Size + 10 + msgp.ArrayHeaderSize + (len(z.IndexIDs) * (msgp.Int64Size)) + 22 + msgp.BoolSize + 27 + msgp.BoolSize
+	s += 9 + msgp.StringPrefixSize + len(z.BDRRole) + 17 + msgp.Uint64Size + 10 + msgp.ArrayHeaderSize + (len(z.IndexIDs) * (msgp.Int64Size)) + 22 + msgp.BoolSize + 27 + msgp.BoolSize + 8 + msgp.BytesPrefixSize + len(z.CatalogValue) + 15 + msgp.BytesPrefixSize + len(z.CatalogBeforeValue) + 24 + msgp.ArrayHeaderSize + (len(z.CatalogDroppedSchemas) * (msgp.Int64Size)) + 21 + msgp.BoolSize
 	return
 }
 

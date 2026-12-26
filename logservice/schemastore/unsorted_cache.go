@@ -23,14 +23,16 @@ import (
 
 type ddlCache struct {
 	mutex sync.Mutex
-	// ordered by FinishedTs
+	// Ordered by KV commit TS, then schema version.
 	ddlEvents *btree.BTreeG[DDLJobWithCommitTs]
 }
 
 func ddlEventLess(a, b DDLJobWithCommitTs) bool {
-	// TODO: commitTs or finishedTs
-	return a.CommitTs < b.CommitTs ||
-		(a.CommitTs == b.CommitTs && a.Job.BinlogInfo.SchemaVersion < b.Job.BinlogInfo.SchemaVersion)
+	// The subscription resolved TS bounds KV commits, including schema diffs.
+	if a.CommitTs != b.CommitTs {
+		return a.CommitTs < b.CommitTs
+	}
+	return a.Job.BinlogInfo.SchemaVersion < b.Job.BinlogInfo.SchemaVersion
 }
 
 func newDDLCache() *ddlCache {

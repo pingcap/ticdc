@@ -213,8 +213,7 @@ func TestMysqlSinkBatchConfig(t *testing.T) {
 	require.Equal(t, 4096, sink.BatchBytes())
 }
 
-func expectCreateTableDDLFlow(mock sqlmock.Sqlmock) {
-	// Step 1: FlushDDLTsPre - Create ddl_ts table and insert pre-record (finished=0)
+func expectCreateDDLTsTable(mock sqlmock.Sqlmock) {
 	mock.ExpectBegin()
 	mock.ExpectExec("CREATE DATABASE IF NOT EXISTS tidb_cdc").WillReturnResult(sqlmock.NewResult(1, 1))
 	mock.ExpectExec("USE tidb_cdc").WillReturnResult(sqlmock.NewResult(1, 1))
@@ -230,7 +229,10 @@ func expectCreateTableDDLFlow(mock sqlmock.Sqlmock) {
 			PRIMARY KEY (ticdc_cluster_id, changefeed, table_id)
 		);`).WillReturnResult(sqlmock.NewResult(1, 1))
 	mock.ExpectCommit()
+}
 
+func expectCreateTableDDLFlow(mock sqlmock.Sqlmock) {
+	expectCreateDDLTsTable(mock)
 	mock.ExpectBegin()
 	mock.ExpectExec("INSERT INTO tidb_cdc.ddl_ts_v1 (ticdc_cluster_id, changefeed, ddl_ts, table_id, finished, is_syncpoint) VALUES ('default', 'test/test', '1', 0, 0, 0), ('default', 'test/test', '1', 1, 0, 0) ON DUPLICATE KEY UPDATE finished=VALUES(finished), ddl_ts=VALUES(ddl_ts), is_syncpoint=VALUES(is_syncpoint);").WillReturnResult(sqlmock.NewResult(1, 1))
 	mock.ExpectCommit()
@@ -788,6 +790,40 @@ func TestMySQLSinkAddCheckpointTsAsyncFlush(t *testing.T) {
 	cancel()
 	<-done
 
+	mock.ExpectClose()
+	sink.Close()
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestPitrRestoreAfterFilterChange(t *testing.T) {
+	_, sink, mock := getMysqlSinkWithDDLTs()
+	// db.a was filtered out at CREATE (95). The refresh renames it to
+	// db.b, admitting ID 20. ID 21 only participates in the barrier.
+	ddl := &commonEvent.DDLEvent{
+		Type: byte(timodel.ActionRefreshMeta), NotSync: true, FinishedTs: 100,
+		BlockedTables:   &commonEvent.InfluencedTables{InfluenceType: commonEvent.InfluenceTypeNormal, TableIDs: []int64{0, 21}},
+		NeedAddedTables: []commonEvent.Table{{TableID: 20, Restored: true}},
+	}
+	flushed := false
+	ddl.AddPostFlushFunc(func() { flushed = true })
+	expectCreateDDLTsTable(mock)
+	mock.ExpectBegin()
+	mock.ExpectExec("INSERT INTO tidb_cdc.ddl_ts_v1 (ticdc_cluster_id, changefeed, ddl_ts, table_id, finished, is_syncpoint) " +
+		"VALUES ('default', 'test/test', '100', 0, 1, 0), ('default', 'test/test', '100', 20, 1, 0) " +
+		"ON DUPLICATE KEY UPDATE finished=VALUES(finished), ddl_ts=VALUES(ddl_ts), is_syncpoint=VALUES(is_syncpoint);").WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectCommit()
+	require.NoError(t, sink.WriteBlockEvent(ddl))
+	require.True(t, flushed)
+
+	// After widening to db.*, snapshot replay sees both names as eligible.
+	// The maintainer requests checkpoint 90 for both missing spans.
+	mock.ExpectQuery("SELECT table_id, ddl_ts, finished, is_syncpoint FROM tidb_cdc.ddl_ts_v1 WHERE (ticdc_cluster_id, changefeed, table_id) " +
+		"IN (('default', 'test/test', 20), ('default', 'test/test', 21), ('default', 'test/test', -1))").
+		WillReturnRows(sqlmock.NewRows([]string{"table_id", "ddl_ts", "finished", "is_syncpoint"}).AddRow(20, 100, true, false))
+	starts, _, skipDML, err := sink.GetTableRecoveryInfo([]int64{20, 21}, []int64{90, 90}, false)
+	require.NoError(t, err)
+	require.Equal(t, []int64{100, 90}, starts)
+	require.Equal(t, []bool{false, false}, skipDML)
 	mock.ExpectClose()
 	sink.Close()
 	require.NoError(t, mock.ExpectationsWereMet())

@@ -33,6 +33,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/node"
 	"github.com/pingcap/ticdc/pkg/routing"
 	"github.com/pingcap/ticdc/utils/threadpool"
+	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/stretchr/testify/require"
 )
 
@@ -1480,37 +1481,42 @@ func TestHoldBlockEventUntilNoResendTasks(t *testing.T) {
 }
 
 func TestAddTableCheckpointBlockerWaitsForMaintainerACK(t *testing.T) {
-	keyspaceID := getTestingKeyspaceID()
-	ddlTableSpan := common.KeyspaceDDLSpan(keyspaceID)
-	mockSink := newDispatcherTestSink(t, common.MysqlSinkType)
-	dispatcher := newDispatcherForTest(mockSink.Sink(), ddlTableSpan)
+	for _, notSync := range []bool{false, true} {
+		t.Run(fmt.Sprint("metadataOnly=", notSync), func(t *testing.T) {
+			keyspaceID := getTestingKeyspaceID()
+			ddlTableSpan := common.KeyspaceDDLSpan(keyspaceID)
+			mockSink := newDispatcherTestSink(t, common.MysqlSinkType)
+			dispatcher := newDispatcherForTest(mockSink.Sink(), ddlTableSpan)
 
-	nodeID := node.NewID()
-	var flushCount atomic.Int32
-	addTableDDL := newAddTableDDL(100, 101)
-	block := dispatcher.HandleEvents([]DispatcherEvent{NewDispatcherEvent(&nodeID, addTableDDL)}, func() {
-		flushCount.Add(1)
-	})
-	require.True(t, block)
+			nodeID := node.NewID()
+			var flushCount atomic.Int32
+			addTableDDL := newAddTableDDL(100, 101)
+			addTableDDL.NotSync = notSync
+			block := dispatcher.HandleEvents([]DispatcherEvent{NewDispatcherEvent(&nodeID, addTableDDL)}, func() {
+				flushCount.Add(1)
+			})
+			require.True(t, block)
 
-	msg, ok := takeBlockStatusWithTimeout(t, dispatcher, time.Second)
-	require.True(t, ok, "expected add-table block status")
-	require.False(t, msg.State.IsBlocked)
-	require.Equal(t, uint64(100), msg.State.BlockTs)
-	require.Equal(t, int32(1), flushCount.Load())
-	require.Equal(t, 1, dispatcher.resendTaskMap.Len())
-	require.Equal(t, 1, dispatcher.addTableCheckpointBlocker.len())
+			msg, ok := takeBlockStatusWithTimeout(t, dispatcher, time.Second)
+			require.True(t, ok, "expected add-table block status")
+			require.False(t, msg.State.IsBlocked)
+			require.Equal(t, uint64(100), msg.State.BlockTs)
+			require.Equal(t, int32(1), flushCount.Load())
+			require.Equal(t, 1, dispatcher.resendTaskMap.Len())
+			require.Equal(t, 1, dispatcher.addTableCheckpointBlocker.len())
 
-	resolvedEvent := commonEvent.NewResolvedEvent(200, dispatcher.GetId(), 0)
-	block = dispatcher.HandleEvents([]DispatcherEvent{NewDispatcherEvent(&nodeID, resolvedEvent)}, func() {})
-	require.False(t, block)
-	require.Equal(t, uint64(200), dispatcher.GetResolvedTs())
-	require.Equal(t, uint64(99), dispatcher.GetCheckpointTs())
+			resolvedEvent := commonEvent.NewResolvedEvent(200, dispatcher.GetId(), 0)
+			block = dispatcher.HandleEvents([]DispatcherEvent{NewDispatcherEvent(&nodeID, resolvedEvent)}, func() {})
+			require.False(t, block)
+			require.Equal(t, uint64(200), dispatcher.GetResolvedTs())
+			require.Equal(t, uint64(99), dispatcher.GetCheckpointTs())
 
-	ackBlockEvent(dispatcher, 100)
-	require.Equal(t, 0, dispatcher.resendTaskMap.Len())
-	require.Equal(t, 0, dispatcher.addTableCheckpointBlocker.len())
-	require.Equal(t, uint64(200), dispatcher.GetCheckpointTs())
+			ackBlockEvent(dispatcher, 100)
+			require.Equal(t, 0, dispatcher.resendTaskMap.Len())
+			require.Equal(t, 0, dispatcher.addTableCheckpointBlocker.len())
+			require.Equal(t, uint64(200), dispatcher.GetCheckpointTs())
+		})
+	}
 }
 
 func TestAddTableCheckpointBlockerInstalledBeforeAsyncWrite(t *testing.T) {
@@ -1703,4 +1709,161 @@ func TestAddTableCheckpointBlockerControlsTryClose(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, uint64(99), watermark.CheckpointTs)
 	require.Equal(t, uint64(200), watermark.ResolvedTs)
+}
+
+func TestExchangePartitionDispatcherMembership(t *testing.T) {
+	for _, order := range [][]int64{{22, 30}, {30, 22}} {
+		index := NewSchemaIDToDispatchers()
+		dispatchers := make(map[int64]*EventDispatcher)
+		for _, id := range []int64{21, 22, 30, 31} {
+			d := newDispatcherForTest(newDispatcherTestSink(t, common.MysqlSinkType).Sink(), &heartbeatpb.TableSpan{TableID: id})
+			d.schemaIDToDispatchers = index
+			d.schemaID = 10
+			if id >= 30 {
+				d.schemaID = 11
+			}
+			index.Set(d.schemaID, d.id)
+			dispatchers[id] = d
+		}
+		for _, id := range order {
+			d := dispatchers[id]
+			d.DealWithBlockEvent(&commonEvent.DDLEvent{
+				FinishedTs: 100, NotSync: true,
+				BlockedTables: &commonEvent.InfluencedTables{InfluenceType: commonEvent.InfluenceTypeNormal, TableIDs: []int64{0, 22, 30}},
+				UpdatedSchemas: []commonEvent.SchemaIDChange{
+					{TableID: 22, OldSchemaID: 10, NewSchemaID: 11},
+					{TableID: 30, OldSchemaID: 11, NewSchemaID: 10},
+				},
+			})
+			status, ok := takeBlockStatusWithTimeout(t, d, time.Second)
+			require.True(t, ok)
+			require.Equal(t, heartbeatpb.BlockStage_WAITING, status.State.Stage)
+		}
+		require.ElementsMatch(t, []common.DispatcherID{dispatchers[21].id, dispatchers[30].id}, index.GetDispatcherIDs(10))
+		require.ElementsMatch(t, []common.DispatcherID{dispatchers[22].id, dispatchers[31].id}, index.GetDispatcherIDs(11))
+	}
+}
+
+func TestPitrRestoreAfterFilterChange(t *testing.T) {
+	for _, kind := range []common.SinkType{common.MysqlSinkType, common.KafkaSinkType} {
+		sink := newDispatcherTestSink(t, kind)
+		d := newDispatcherForTest(sink.Sink(), common.KeyspaceDDLSpan(getTestingKeyspaceID()))
+		var writes []uint64
+		sink.SetWriteBlockEventHook(func(event commonEvent.BlockEvent) error {
+			writes = append(writes, event.GetCommitTs())
+			event.PostFlush()
+			return nil
+		})
+		for _, ddl := range []*commonEvent.DDLEvent{
+			{
+				Type: byte(model.ActionRefreshMeta), FinishedTs: 100, NotSync: true,
+				NeedAddedTables: []commonEvent.Table{{TableID: 20, Restored: true}},
+			},
+			{Type: byte(model.ActionRefreshMeta), FinishedTs: 110, NotSync: true},
+			{
+				Type: byte(model.ActionCreateTable), FinishedTs: 120, NotSync: true,
+				NeedAddedTables: []commonEvent.Table{{TableID: 21}},
+			},
+		} {
+			require.NoError(t, d.AddBlockEventToSink(ddl))
+		}
+		if kind == common.MysqlSinkType {
+			require.Equal(t, []uint64{100}, writes)
+		} else {
+			require.Empty(t, writes)
+		}
+	}
+}
+
+func TestPitrRemovalWaitsForAddACKs(t *testing.T) {
+	for _, acks := range [][]uint64{{100, 110}, {110, 100}} {
+		d := newDispatcherForTest(newDispatcherTestSink(t, common.MysqlSinkType).Sink(), common.KeyspaceDDLSpan(getTestingKeyspaceID()))
+		for i, ts := range []uint64{100, 110} {
+			add := newAddTableDDL(ts, int64(20+i))
+			add.Type = byte(model.ActionRefreshMeta)
+			add.NotSync = true
+			add.NeedAddedTables[0].Restored = true
+			d.DealWithBlockEvent(add)
+			status, ok := takeBlockStatusWithTimeout(t, d, time.Second)
+			require.True(t, ok)
+			require.Equal(t, ts, status.State.BlockTs)
+		}
+		drop := &commonEvent.DDLEvent{
+			Type: byte(model.ActionRefreshMeta), FinishedTs: 120, NotSync: true,
+			BlockedTables:     &commonEvent.InfluencedTables{InfluenceType: commonEvent.InfluenceTypeNormal, TableIDs: []int64{0, 20}},
+			NeedDroppedTables: &commonEvent.InfluencedTables{InfluenceType: commonEvent.InfluenceTypeNormal, TableIDs: []int64{20}},
+		}
+		d.DealWithBlockEvent(drop)
+		require.Same(t, drop, d.holdingBlockEvent)
+		// A lost DONE for an earlier DDL can hold up both ACKs. No new
+		// resolved event can arrive until this removal is released.
+		require.Less(t, d.GetResolvedTs(), uint64(90))
+		for _, ts := range []uint64{130, 120, 90} {
+			d.HandleDispatcherStatus(&heartbeatpb.DispatcherStatus{
+				Action: &heartbeatpb.DispatcherAction{Action: heartbeatpb.Action_Write, CommitTs: ts},
+			})
+		}
+		done, ok := takeBlockStatusWithTimeout(t, d, time.Second)
+		require.True(t, ok)
+		require.EqualValues(t, 90, done.State.BlockTs)
+		require.Equal(t, heartbeatpb.BlockStage_DONE, done.State.Stage)
+		ackBlockEvent(d, acks[0])
+		require.Same(t, drop, d.holdingBlockEvent)
+		ackBlockEvent(d, acks[1])
+		status, ok := takeBlockStatusWithTimeout(t, d, time.Second)
+		require.True(t, ok)
+		require.EqualValues(t, 120, status.State.BlockTs)
+		require.Equal(t, heartbeatpb.BlockStage_WAITING, status.State.Stage)
+		ackBlockEvent(d, 120)
+	}
+}
+
+func TestPitrSplitSpanRetirement(t *testing.T) {
+	helper := commonEvent.NewEventTestHelper(t)
+	defer helper.Close()
+	helper.Tk().MustExec("use test")
+	helper.DDL2Job("create table t(id int primary key clustered, v int not null)")
+	dml := helper.DML2Event("test", "t", "insert into t values(1, 1)")
+	dml.CommitTs = 90
+	job := helper.DDL2Job("alter table t add unique key uk(v)")
+	info := common.WrapTableInfo("test", helper.GetModelTableInfo(job))
+	require.False(t, commonEvent.IsSplitable(info))
+	nodeID := node.NewID()
+	for _, retiring := range []bool{false, true} {
+		sink := newDispatcherTestSink(t, common.MysqlSinkType)
+		d := newDispatcherForTest(sink.Sink(), getUncompleteTableSpan())
+		d.sharedInfo.enableSplittableCheck = true
+		require.False(t, d.isCompleteTable)
+		dropID := int64(2)
+		if retiring {
+			dropID = d.GetTableSpan().TableID
+			var flushed atomic.Bool
+			require.True(t, d.HandleEvents([]DispatcherEvent{NewDispatcherEvent(&nodeID, dml)}, func() { flushed.Store(true) }))
+			require.Len(t, sink.GetDMLs(), 1)
+			require.Less(t, d.GetCheckpointTs(), uint64(90))
+			require.False(t, flushed.Load())
+			sink.FlushDMLs()
+			require.True(t, flushed.Load())
+		}
+		ddl := &commonEvent.DDLEvent{
+			Type: byte(model.ActionRefreshMeta), FinishedTs: 100, NotSync: true, TableInfo: info,
+			BlockedTables:     &commonEvent.InfluencedTables{InfluenceType: commonEvent.InfluenceTypeNormal, TableIDs: []int64{0, 1, 2}},
+			NeedDroppedTables: &commonEvent.InfluencedTables{InfluenceType: commonEvent.InfluenceTypeNormal, TableIDs: []int64{dropID}},
+		}
+		require.True(t, d.HandleEvents([]DispatcherEvent{NewDispatcherEvent(&nodeID, ddl)}, func() {}))
+		if !retiring {
+			select {
+			case err := <-d.sharedInfo.errCh:
+				require.ErrorIs(t, err, errors.ErrTableAfterDDLNotSplitable)
+			default:
+				t.Fatal("surviving span accepted an unsplittable schema")
+			}
+			continue
+		}
+		status, ok := takeBlockStatusWithTimeout(t, d, time.Second)
+		require.True(t, ok)
+		require.Equal(t, heartbeatpb.BlockStage_WAITING, status.State.Stage)
+		require.Equal(t, []int64{1}, status.State.NeedDroppedTables.TableIDs)
+		ackBlockEvent(d, 100)
+	}
 }

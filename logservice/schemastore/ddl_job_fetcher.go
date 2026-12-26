@@ -16,6 +16,7 @@ package schemastore
 import (
 	"context"
 	"math"
+	"slices"
 	"sync"
 
 	"github.com/pingcap/log"
@@ -86,13 +87,18 @@ func (p *ddlJobFetcher) run(startTs uint64) error {
 	if err != nil {
 		return err
 	}
-	for _, span := range spans {
+	subIDs := make([]logpuller.SubscriptionID, len(spans))
+	for i := range spans {
 		subID := p.subClient.AllocSubscriptionID()
+		subIDs[i] = subID
 		item := &resolvedTsItem{
 			resolvedTs: 0,
 		}
 		p.resolvedTsTracker.resolvedTsItemMap[subID] = item
 		p.resolvedTsTracker.resolvedTsHeap.AddOrUpdate(item)
+	}
+	for i, span := range spans {
+		subID := subIDs[i]
 		advanceSubSpanResolvedTs := func(ts uint64) {
 			p.tryAdvanceResolvedTs(subID, ts)
 		}
@@ -150,12 +156,17 @@ func (p *ddlJobFetcher) tryAdvanceResolvedTs(subID logpuller.SubscriptionID, new
 
 func (p *ddlJobFetcher) input(kvs []common.RawKVEntry, _ func()) bool {
 	for _, entry := range kvs {
+		if p.schemaRefreshEntry(&entry) {
+			continue
+		}
 		job, err := p.unmarshalDDL(&entry)
 		if err != nil {
 			log.Fatal("unmarshal ddl failed", zap.Any("entry", entry), zap.Error(err))
 		}
 
-		if job == nil {
+		// Skip no-op jobs before caching. RefreshMeta is handled at the
+		// SchemaDiff commit above, which can precede the Done job.
+		if job == nil || job.BinlogInfo.SchemaVersion == 0 || job.Type == model.ActionRefreshMeta {
 			continue
 		}
 
@@ -265,19 +276,29 @@ func findColumnByName(cols []*model.ColumnInfo, name string) (*model.ColumnInfo,
 }
 
 func getAllDDLSpan(keyspaceID uint32) ([]heartbeatpb.TableSpan, error) {
-	// TiDB v8.3+ emits create-table jobs through tidb_ddl_job again, so the
-	// schema store only needs to subscribe to the job table.
 	start, end, err := common.GetKeyspaceTableRange(keyspaceID, common.JobTableID)
 	if err != nil {
 		return nil, err
 	}
 
-	return []heartbeatpb.TableSpan{{
-		TableID:    common.JobTableID,
-		StartKey:   common.ToComparableKey(start),
-		EndKey:     common.ToComparableKey(end),
-		KeyspaceID: keyspaceID,
-	}}, nil
+	// BR can publish a schema diff without a DDL job. Watch both ranges in
+	// the same keyspace so the slower subscription bounds the resolved TS.
+	// Classic keys have no prefix. NextGen keys include the API V2 prefix.
+	prefix := start[:len(start)-len(event.RemoveKeyspacePrefix(start))]
+	return []heartbeatpb.TableSpan{
+		{
+			TableID:    common.JobTableID,
+			KeyspaceID: keyspaceID,
+			StartKey:   common.ToComparableKey(start),
+			EndKey:     common.ToComparableKey(end),
+		},
+		{
+			TableID:    common.JobTableID,
+			KeyspaceID: keyspaceID,
+			StartKey:   common.ToComparableKey(slices.Concat(prefix, schemaDiffStart)),
+			EndKey:     common.ToComparableKey(slices.Concat(prefix, schemaDiffEnd)),
+		},
+	}, nil
 }
 
 type resolvedTsItem struct {

@@ -476,6 +476,8 @@ func TestRenameTableFromSystemSchema(t *testing.T) {
 				job = buildRenameTablesJobForTest(
 					[]int64{1, 100}, []int64{100, 100}, []int64{101, 102},
 					[]string{"mysql", "test"}, []string{"a", "b"}, []string{"a", "c"}, 1010)
+				// Real jobs can name a system table filtered from our catalog.
+				job.SchemaID, job.TableID = 100, 101
 			}
 			physicalIDs := []int64{101}
 			if tc.partitioned {
@@ -501,7 +503,7 @@ func TestRenameTableFromSystemSchema(t *testing.T) {
 			store.advancePendingResolvedTs(1010)
 			store.tryUpdateResolvedTs()
 			require.Equal(t, uint64(1010), store.resolvedTs.Load())
-			require.Equal(t, &BasicTableInfo{SchemaID: 100, Name: "a"}, pstorage.tableMap[101])
+			require.Equal(t, &BasicTableInfo{SchemaID: 100, Name: "a", HasPKOrNotNullUK: true, Splitable: true}, pstorage.tableMap[101])
 			require.True(t, pstorage.databaseMap[100].Tables[101])
 			require.NotContains(t, pstorage.databaseMap, int64(1))
 			if tc.multiple {

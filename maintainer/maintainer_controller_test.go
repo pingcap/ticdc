@@ -1427,6 +1427,7 @@ func TestFinishBootstrap(t *testing.T) {
 	totalSpan := common.TableIDToComparableSpan(common.DefaultKeyspaceID, 1)
 	span := &heartbeatpb.TableSpan{TableID: int64(1), StartKey: totalSpan.StartKey, EndKey: totalSpan.EndKey}
 	schemaStore := eventservice.NewMockSchemaStore()
+	schemaStore.SetResolvedTs(10)
 	schemaStore.SetTables(
 		[]commonEvent.Table{
 			{
@@ -1747,7 +1748,7 @@ func TestFinishBootstrapReplacesTerminalSpanOfAddedTable(t *testing.T) {
 			schemaStore := eventservice.NewMockSchemaStore()
 			schemaStore.SetResolvedTs(200)
 			schemaStore.AppendDDLEvent(common.DDLSpanTableID, commonEvent.DDLEvent{
-				FinishedTs: 20, NeedAddedTables: []commonEvent.Table{{TableID: 1, SchemaID: 1, Splitable: true}},
+				FinishedTs: 20, NeedAddedTables: []commonEvent.Table{{TableID: 1, SchemaID: 1, Splitable: true, Restored: true}},
 			})
 			appcontext.SetService(appcontext.SchemaStore, schemaStore)
 			live := env.bootstrapSpan(env.sourceDispatcherID1, env.sourceSpan1, heartbeatpb.ComponentState_Working)
@@ -1765,6 +1766,134 @@ func TestFinishBootstrapReplacesTerminalSpanOfAddedTable(t *testing.T) {
 					require.Equal(t, uint64(20), task.GetStatus().CheckpointTs)
 				}
 			}
+		})
+	}
+}
+
+func TestFinishBootstrapRetiresPreviousOwner(t *testing.T) {
+	const noRequest heartbeatpb.OperatorType = -1
+	for _, op := range []heartbeatpb.OperatorType{
+		noRequest, heartbeatpb.OperatorType_O_Remove,
+		heartbeatpb.OperatorType_O_Move, heartbeatpb.OperatorType_O_Split, heartbeatpb.OperatorType_O_Merge,
+	} {
+		t.Run(op.String(), func(t *testing.T) {
+			env := newMergeBootstrapTestEnv(t)
+			c := env.controller
+			c.startTs, c.splitter = 90, nil
+			store := eventservice.NewMockSchemaStore()
+			store.SetResolvedTs(150)
+			store.SetTables([]commonEvent.Table{{
+				TableID: 1, SchemaID: 2, RestoreTs: 120,
+				SchemaTableName: &commonEvent.SchemaTableName{SchemaName: "dst", TableName: "t"},
+			}})
+			appcontext.SetService(appcontext.SchemaStore, store)
+
+			// The trigger reached the new admission, but the old dispatcher
+			// still reports the removal barrier in the source database.
+			old := env.bootstrapSpan(env.sourceDispatcherID1, env.mergedSpan, heartbeatpb.ComponentState_Working)
+			old.CheckpointTs = 99
+			old.BlockState = &heartbeatpb.State{
+				IsBlocked: true, BlockTs: 100, Stage: heartbeatpb.BlockStage_WAITING,
+				BlockTables:       &heartbeatpb.InfluencedTables{InfluenceType: heartbeatpb.InfluenceType_Normal, TableIDs: []int64{0, 1}},
+				NeedDroppedTables: &heartbeatpb.InfluencedTables{InfluenceType: heartbeatpb.InfluenceType_Normal, TableIDs: []int64{1}},
+			}
+			responses := env.bootstrapResponses(nil, old)
+			resp := responses[env.nodeID]
+			resp.CheckpointTs = 120
+			if op == heartbeatpb.OperatorType_O_Merge {
+				old.Span, old.ComponentStatus = env.sourceSpan1, heartbeatpb.ComponentState_WaitingMerge
+				other := env.bootstrapSpan(env.sourceDispatcherID2, env.sourceSpan2, heartbeatpb.ComponentState_WaitingMerge)
+				target := env.bootstrapSpan(env.mergedDispatcherID, env.mergedSpan, heartbeatpb.ComponentState_Preparing)
+				other.CheckpointTs, target.CheckpointTs = 99, 99
+				resp.Spans = append(resp.Spans, other, target)
+				resp.MergeOperators = []*heartbeatpb.MergeDispatcherRequest{env.mergeRequest()}
+			} else if op != noRequest {
+				req := env.standaloneRemoveRequest(env.sourceDispatcherID1, env.mergedSpan)
+				req.OperatorType = op
+				resp.Operators = []*heartbeatpb.ScheduleDispatcherRequest{req}
+			}
+			_, err := c.FinishBootstrap(t.Context(), responses, true)
+			require.NoError(t, err)
+			require.NotNil(t, c.operatorController.GetOperator(env.sourceDispatcherID1))
+			// Until removal completes, the new owner must already block a
+			// database barrier and cap progress at the admission timestamp.
+			require.Empty(t, c.spanController.GetTasksBySchemaID(1))
+			require.Len(t, c.spanController.GetTasksBySchemaID(2), 1)
+			require.Zero(t, c.barrier.blockedEvents.Len())
+			tasks := c.spanController.GetTasksByTableID(1)
+			require.Len(t, tasks, 1)
+			require.NotEqual(t, env.sourceDispatcherID1, tasks[0].ID)
+			require.EqualValues(t, 120, tasks[0].GetStatus().CheckpointTs)
+			require.EqualValues(t, 2, tasks[0].GetSchemaID())
+			if op == heartbeatpb.OperatorType_O_Move || op == heartbeatpb.OperatorType_O_Merge {
+				c.operatorController.OnNodeRemoved(env.nodeID)
+			} else {
+				c.HandleStatus(env.nodeID, []*heartbeatpb.TableSpanStatus{{
+					ID: old.ID, ComponentStatus: heartbeatpb.ComponentState_Stopped, CheckpointTs: 100, Mode: common.DefaultMode,
+				}})
+			}
+			require.EqualValues(t, 120, c.GetMinCheckpointTs(150))
+			c.operatorController.Execute()
+			require.Nil(t, c.operatorController.GetOperator(env.sourceDispatcherID1))
+			require.Equal(t, tasks, c.spanController.GetTasksByTableID(1))
+			require.EqualValues(t, 120, c.GetMinCheckpointTs(150))
+		})
+	}
+}
+
+func TestFinishBootstrapRestoredSnapshotTable(t *testing.T) {
+	for _, partial := range []bool{false, true} {
+		t.Run(fmt.Sprintf("partial=%t", partial), func(t *testing.T) {
+			env := newMergeBootstrapTestEnv(t)
+			c := env.controller
+			c.startTs = 90
+			c.splitter = nil
+			store := eventservice.NewMockSchemaStore()
+			store.SetResolvedTs(150)
+			// The table trigger has a downstream DDL-ts at 120, but the restored
+			// table has none. Its snapshot includes the change of schema at 110.
+			store.SetTables([]commonEvent.Table{
+				{TableID: 1, SchemaID: 2, RestoreTs: 100, SchemaTableName: &commonEvent.SchemaTableName{SchemaName: "db", TableName: "t1"}},
+				{TableID: 2, SchemaID: 2, SchemaTableName: &commonEvent.SchemaTableName{SchemaName: "db", TableName: "existing"}},
+			})
+			store.AppendDDLEvent(common.DDLSpanTableID,
+				commonEvent.DDLEvent{FinishedTs: 100, NotSync: true, NeedAddedTables: []commonEvent.Table{{TableID: 1, SchemaID: 1, Restored: true}}},
+				// A new filter excludes the old name of an already applied RENAME.
+				commonEvent.DDLEvent{FinishedTs: 105, Err: cerrors.ErrSyncRenameTableFailed.GenWithStackByArgs(2, "RENAME TABLE db.a TO db.existing").Error()},
+				commonEvent.DDLEvent{FinishedTs: 110, NotSync: true, UpdatedSchemas: []commonEvent.SchemaIDChange{{TableID: 1, OldSchemaID: 1, NewSchemaID: 2}}},
+				commonEvent.DDLEvent{FinishedTs: 120},
+			)
+			appcontext.SetService(appcontext.SchemaStore, store)
+			responses := env.bootstrapResponses(nil)
+			responses[env.nodeID].CheckpointTs = 120
+			if partial {
+				live := env.bootstrapSpan(env.sourceDispatcherID1, env.sourceSpan1, heartbeatpb.ComponentState_Working)
+				live.SchemaID, live.CheckpointTs = 2, 115
+				responses[env.nodeID].Spans = []*heartbeatpb.BootstrapTableSpan{live}
+			}
+			post, err := c.FinishBootstrap(t.Context(), responses, true)
+			require.NoError(t, err)
+			require.Len(t, post.Schemas, 1)
+			require.Len(t, post.Schemas[0].Tables, 2)
+			tasks := c.spanController.GetTasksByTableID(1)
+			if partial {
+				require.Len(t, tasks, 2)
+			} else {
+				require.Len(t, tasks, 1)
+			}
+			for _, task := range tasks {
+				require.Equal(t, int64(2), task.GetSchemaID())
+				if task.ID == env.sourceDispatcherID1 {
+					require.Equal(t, uint64(115), task.GetStatus().CheckpointTs)
+					continue
+				}
+				msg := task.NewAddDispatcherMessage(env.nodeID, heartbeatpb.OperatorType_O_Add, 1)
+				req := msg.Message[0].(*heartbeatpb.ScheduleDispatcherRequest)
+				require.Equal(t, uint64(100), req.Config.StartTs)
+			}
+			existing := c.spanController.GetTasksByTableID(2)
+			require.Len(t, existing, 1)
+			require.Equal(t, uint64(90), existing[0].GetStatus().CheckpointTs)
 		})
 	}
 }
@@ -2460,6 +2589,7 @@ func newMergeBootstrapTestEnv(t *testing.T) *mergeBootstrapTestEnv {
 	controller := NewController(cfID, 1, &mockThreadPool{}, cfg, ddlSpan, nil, 1000, 0, refresher, common.DefaultKeyspace, false, testBalanceMoveBatchSize, 0)
 
 	schemaStore := eventservice.NewMockSchemaStore()
+	schemaStore.SetResolvedTs(10)
 	schemaStore.SetTables([]commonEvent.Table{
 		{
 			TableID:         1,
@@ -2737,6 +2867,7 @@ func TestSplitTableWhenBootstrapFinished(t *testing.T) {
 	s := NewController(cfID, 1, nil, defaultConfig, ddlSpan, nil, 1000, 0, refresher, common.DefaultKeyspace, false, testBalanceMoveBatchSize, 0)
 	s.taskPool = &mockThreadPool{}
 	schemaStore := eventservice.NewMockSchemaStore()
+	schemaStore.SetResolvedTs(10)
 	schemaStore.SetTables(
 		[]commonEvent.Table{
 			{TableID: 1, SchemaID: 1, SchemaTableName: &commonEvent.SchemaTableName{SchemaName: "test", TableName: "t"}},

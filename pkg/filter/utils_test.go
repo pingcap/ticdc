@@ -30,6 +30,9 @@ func TestIsSchema(t *testing.T) {
 	}{
 		{"", false},
 		{"test", false},
+		{"__TiDB_BR_Temporary_Snapshot_Restore_Checkpoint_1", true},
+		{"__tidb_br_temporary_mysql", true},
+		{"business_br_temporary_records", false},
 		{"SYS", true},
 		{"MYSQL", true},
 		{metadef.InformationSchemaName.O, true},

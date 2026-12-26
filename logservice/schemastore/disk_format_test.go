@@ -450,7 +450,7 @@ func TestGetAllPhysicalTablesSkipsViews(t *testing.T) {
 	}, tables)
 }
 
-func TestPhysicalTableTraitsFromTiDBTableInfo(t *testing.T) {
+func TestBasicTableEligibility(t *testing.T) {
 	noKeyTable := &model.TableInfo{
 		ID:   201,
 		Name: ast.NewCIStr("t_no_key"),
@@ -470,47 +470,14 @@ func TestPhysicalTableTraitsFromTiDBTableInfo(t *testing.T) {
 		name           string
 		tableInfo      *model.TableInfo
 		forceReplicate bool
-		want           physicalTableTraits
+		eligible       bool
+		splitable      bool
 	}{
-		{
-			name:      "table with primary key",
-			tableInfo: newEligibleTableInfoForTest(200, "t1"),
-			want: physicalTableTraits{
-				eligible:  true,
-				splitable: true,
-			},
-		},
-		{
-			name:      "table without key",
-			tableInfo: noKeyTable,
-			want: physicalTableTraits{
-				eligible: false,
-			},
-		},
-		{
-			name:           "table without key with force replicate",
-			tableInfo:      noKeyTable,
-			forceReplicate: true,
-			want: physicalTableTraits{
-				eligible: true,
-			},
-		},
-		{
-			name:      "view",
-			tableInfo: view,
-			want: physicalTableTraits{
-				isView:   true,
-				eligible: true,
-			},
-		},
-		{
-			name:           "sequence with force replicate",
-			tableInfo:      sequence,
-			forceReplicate: true,
-			want: physicalTableTraits{
-				eligible: false,
-			},
-		},
+		{"primary key", newEligibleTableInfoForTest(200, "t1"), false, true, true},
+		{"no key", noKeyTable, false, false, false},
+		{"forced", noKeyTable, true, true, false},
+		{"view", view, false, false, false},
+		{"sequence", sequence, true, false, false},
 	}
 
 	for _, testCase := range testCases {
@@ -519,8 +486,9 @@ func TestPhysicalTableTraitsFromTiDBTableInfo(t *testing.T) {
 				config.NewDefaultFilterConfig(), "", false, testCase.forceReplicate)
 			require.NoError(t, err)
 
-			traits := physicalTableTraitsFromTiDBTableInfo(testCase.tableInfo, tableFilter)
-			require.Equal(t, testCase.want, traits)
+			table := basicTableInfo(1, testCase.tableInfo)
+			require.Equal(t, testCase.eligible, table.eligible(tableFilter))
+			require.Equal(t, testCase.splitable, table.Splitable)
 		})
 	}
 }
