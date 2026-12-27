@@ -3110,7 +3110,8 @@ func TestModifyBaseColumnUpdatesMaterializedViews(t *testing.T) {
 	for _, id := range []int64{baseID, mvID, childID} {
 		ddl := fetch(id, all)
 		require.Equal(t, []int64{baseID, mvID, childID}, ddl.BlockedTables.TableIDs)
-		output := ddl.GetEvents()
+		output, err := ddl.GetEvents()
+		require.NoError(t, err)
 		require.Len(t, output, 3)
 		for i, want := range []int64{baseID, mvID, childID} {
 			require.Equal(t, want, output[i].GetTableID())
@@ -3136,7 +3137,8 @@ func TestModifyBaseColumnUpdatesMaterializedViews(t *testing.T) {
 	ddl := fetch(mvID, ignoreMV)
 	require.Equal(t, []int64{baseID, mvID}, ddl.BlockedTables.TableIDs)
 	require.False(t, ddl.NotSync)
-	output := ddl.GetEvents()
+	output, err := ddl.GetEvents()
+	require.NoError(t, err)
 	require.Len(t, output, 1)
 	require.Equal(t, baseID, output[0].GetTableID())
 }

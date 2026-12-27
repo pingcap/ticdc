@@ -19,12 +19,11 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/pingcap/log"
 	"github.com/pingcap/ticdc/pkg/common"
+	cerror "github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
-	"go.uber.org/zap"
 )
 
 const (
@@ -284,25 +283,26 @@ func (d *DDLEvent) GetTableID() int64 {
 }
 
 // GetEvents splits a multi-table DDL into single-table events.
-func (d *DDLEvent) GetEvents() []*DDLEvent {
+// It returns no events if any statement cannot be matched to its table.
+func (d *DDLEvent) GetEvents() ([]*DDLEvent, error) {
 	switch t := d.GetDDLType(); t {
 	case model.ActionModifyColumn, model.ActionMultiSchemaChange:
 		// A single-table ALTER decoded from Simple may also carry two
 		// TableInfos, one for each version of the same table.
 		if len(d.BlockedTableNames) < 2 || len(d.MultipleTableInfos) == 0 {
-			return []*DDLEvent{d}
+			return []*DDLEvent{d}, nil
 		}
 		// Even a single remaining statement may target a different table
 		// from the dispatcher that writes the DDL.
 		fallthrough
 	case model.ActionCreateTables, model.ActionRenameTables:
-		events := make([]*DDLEvent, 0, len(d.MultipleTableInfos))
 		queries, err := SplitQueries(d.Query)
 		if err != nil {
-			log.Panic("split queries failed", zap.Error(err))
+			return nil, err
 		}
 		if len(queries) != len(d.MultipleTableInfos) {
-			log.Panic("queries length should be equal to multipleTableInfos length", zap.String("query", d.Query), zap.Any("multipleTableInfos", d.MultipleTableInfos))
+			return nil, cerror.ErrDDLEventError.GenWithStack(
+				"cannot split %s with %d statements for %d tables", t, len(queries), len(d.MultipleTableInfos))
 		}
 
 		if t == model.ActionCreateTables {
@@ -310,7 +310,11 @@ func (d *DDLEvent) GetEvents() []*DDLEvent {
 		} else if t == model.ActionRenameTables {
 			t = model.ActionRenameTable
 		}
+		events := make([]*DDLEvent, 0, len(queries))
 		for i, info := range d.MultipleTableInfos {
+			if info == nil {
+				return nil, cerror.ErrDDLEventError.GenWithStack("missing table info for %s statement %d", t, i+1)
+			}
 			event := &DDLEvent{
 				Version:          d.Version,
 				Type:             byte(t),
@@ -324,31 +328,35 @@ func (d *DDLEvent) GetEvents() []*DDLEvent {
 				FinishedTs:       d.FinishedTs,
 			}
 			if t == model.ActionRenameTable {
+				if d.TableNameChange == nil || i >= len(d.TableNameChange.DropName) {
+					return nil, cerror.ErrDDLEventError.GenWithStack("missing source table for RENAME TABLE statement %d", i+1)
+				}
 				event.ExtraSchemaName = d.TableNameChange.DropName[i].SchemaName
 				event.ExtraTableName = d.TableNameChange.DropName[i].TableName
-				targetExtraSchemaName, targetExtraTableName := extractRenameTargetExtraFromQuery(queries[i])
-				event.targetExtraSchemaName = targetExtraSchemaName
-				event.targetExtraTableName = targetExtraTableName
+				event.targetExtraSchemaName, event.targetExtraTableName, err = extractRenameTargetExtraFromQuery(queries[i])
+				if err != nil {
+					return nil, err
+				}
 			}
 			events = append(events, event)
 		}
-		return events
+		return events, nil
 	default:
 	}
-	return []*DDLEvent{d}
+	return []*DDLEvent{d}, nil
 }
 
-func extractRenameTargetExtraFromQuery(query string) (string, string) {
+func extractRenameTargetExtraFromQuery(query string) (string, string, error) {
 	stmt, err := parser.New().ParseOneStmt(query, "", "")
 	if err != nil {
-		log.Panic("parse split rename query failed", zap.String("query", query), zap.Error(err))
+		return "", "", cerror.WrapError(cerror.ErrTiDBUnexpectedJobMeta, err)
 	}
 	renameStmt, ok := stmt.(*ast.RenameTableStmt)
 	if !ok || len(renameStmt.TableToTables) == 0 {
-		log.Panic("unexpected split rename query", zap.String("query", query), zap.Any("stmt", stmt))
+		return "", "", cerror.ErrDDLEventError.GenWithStack("expected RENAME TABLE in split DDL event")
 	}
 	oldTable := renameStmt.TableToTables[0].OldTable
-	return oldTable.Schema.O, oldTable.Name.O
+	return oldTable.Schema.O, oldTable.Name.O, nil
 }
 
 func (d *DDLEvent) GetSeq() uint64 {

@@ -285,7 +285,11 @@ func (s *sink) writeDDLEvent(event *commonEvent.DDLEvent) error {
 		}
 	}
 	if event.GetDDLType() != model.ActionExchangeTablePartition {
-		for _, e := range event.GetEvents() {
+		events, err := event.GetEvents()
+		if err != nil {
+			return err
+		}
+		for _, e := range events {
 			var schemaFile cloudstorage.SchemaFile
 			schemaFile.Build(e, s.cfg.OutputColumnID)
 			if err := s.writeFile(e, schemaFile); err != nil {

@@ -411,9 +411,30 @@ func TestGetEventsForSingleTableAlter(t *testing.T) {
 		BlockedTables:      &InfluencedTables{TableIDs: []int64{1}},
 		MultipleTableInfos: []*common.TableInfo{info, nil},
 	}
-	events := ddl.GetEvents()
+	events, err := ddl.GetEvents()
+	require.NoError(t, err)
 	require.Len(t, events, 1)
 	require.Same(t, ddl, events[0])
+}
+
+func TestGetEventsRejectsInvalidMultiTableDDL(t *testing.T) {
+	ddl := &DDLEvent{
+		Type:               byte(model.ActionModifyColumn),
+		Query:              "ALTER TABLE src MODIFY g BIGINT",
+		BlockedTableNames:  []SchemaTableName{{TableName: "src"}, {TableName: "mv"}},
+		MultipleTableInfos: []*common.TableInfo{{}, {}},
+	}
+	events, err := ddl.GetEvents()
+	require.ErrorIs(t, err, errors.ErrDDLEventError)
+	require.Nil(t, events)
+
+	// An invalid second statement must not leave the first available for dispatch.
+	ddl.Type = byte(model.ActionRenameTables)
+	ddl.Query = "RENAME TABLE src TO dst; ALTER TABLE mv MODIFY g BIGINT"
+	ddl.TableNameChange = &TableNameChange{DropName: ddl.BlockedTableNames}
+	events, err = ddl.GetEvents()
+	require.ErrorIs(t, err, errors.ErrDDLEventError)
+	require.Nil(t, events)
 }
 
 // TestSplitQueries tests the SplitQueries function
