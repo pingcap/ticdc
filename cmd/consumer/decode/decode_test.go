@@ -22,6 +22,7 @@ import (
 
 	"github.com/pingcap/ticdc/cmd/consumer/source"
 	"github.com/pingcap/ticdc/downstreamadapter/sink/columnselector"
+	"github.com/pingcap/ticdc/pkg/cloudstorage"
 	commonType "github.com/pingcap/ticdc/pkg/common"
 	"github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/config"
@@ -82,6 +83,37 @@ func TestDecodeGroupPreservesOrder(t *testing.T) {
 		dml.PostFlush()
 		require.Equal(t, uint64(100+i), dml.CommitTs)
 	}
+}
+
+func TestStorageCanalJSONTableIDsAcrossWorkers(t *testing.T) {
+	cfg := common.NewConfig(config.ProtocolCanalJSON)
+	cfg.EnableTiDBExtension = true
+	cfg.Terminator = "\n"
+	group := &Group{codecConfig: cfg, schemas: common.NewTableInfoProvider()}
+	decode := func(state *storageDecodeState, name string, physicalID int64) int64 {
+		t.Helper()
+		f := &Future{Payload: &source.Payload{
+			Kind: source.PayloadStorageDML,
+			File: &source.File{
+				Schema:  &cloudstorage.SchemaFile{Schema: "test", Table: name, TableVersion: 100},
+				TableID: physicalID,
+			},
+			Value: fmt.Appendf(nil, `{"database":"test","table":%q,"pkNames":["id"],"type":"INSERT","mysqlType":{"id":"int"},"data":[{"id":"1"}],"_tidb":{"commitTs":101}}`, name),
+		}}
+		require.NoError(t, group.decodeStorage(t.Context(), state, f))
+		require.Len(t, f.Events, 1)
+		dml := f.Events[0].(*event.DMLEvent)
+		defer common.ReleaseDMLEventRows(dml)
+		require.Equal(t, physicalID, dml.PhysicalTableID)
+		return dml.TableInfo.TableName.TableID
+	}
+
+	// Workers can encounter tables in different orders across files.
+	var first, second storageDecodeState
+	otherID := decode(&first, "other", 1)
+	id := decode(&first, "t", 2)
+	require.NotEqual(t, otherID, id)
+	require.Equal(t, id, decode(&second, "t", 3))
 }
 
 func TestDecodeGroupOpenSkipAndDDLSchemaChange(t *testing.T) {

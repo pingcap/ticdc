@@ -37,6 +37,10 @@ type inFlightTable struct {
 	count  int
 }
 
+func logicalTableName(info *common.TableInfo) event.SchemaTableName {
+	return event.SchemaTableName{SchemaName: info.GetSchemaName(), TableName: info.GetTableName()}
+}
+
 func (w *Writer) registerInFlight(dml *event.DMLEvent, partition int32, bytes int64) {
 	item := inFlightDML{
 		tableID:   dml.PhysicalTableID,
@@ -52,21 +56,22 @@ func (w *Writer) registerInFlight(dml *event.DMLEvent, partition int32, bytes in
 	w.inFlight[id] = item
 	w.inFlightBytes += item.bytes
 
-	table := w.inFlightTables[item.tableID]
+	name := logicalTableName(dml.TableInfo)
+	table := w.inFlightTables[name]
 	if table == nil {
 		table = &inFlightTable{schema: dml.TableInfo}
-		w.inFlightTables[item.tableID] = table
+		w.inFlightTables[name] = table
 	}
 	table.count++
 	w.mu.Unlock()
 
 	dml.AddPostFlushFunc(func() {
-		w.completeInFlight(id, rows)
+		w.completeInFlight(id, rows, table)
 		codecCommon.ReleaseDMLEventRows(dml)
 	})
 }
 
-func (w *Writer) completeInFlight(id uint64, rows int64) {
+func (w *Writer) completeInFlight(id uint64, rows int64, table *inFlightTable) {
 	w.writtenRows.Add(rows)
 
 	w.mu.Lock()
@@ -74,10 +79,9 @@ func (w *Writer) completeInFlight(id uint64, rows int64) {
 		delete(w.inFlight, id)
 		w.inFlightBytes -= item.bytes
 
-		table := w.inFlightTables[item.tableID]
 		table.count--
 		if table.count == 0 {
-			delete(w.inFlightTables, item.tableID)
+			delete(w.inFlightTables, logicalTableName(table.schema))
 		}
 	}
 	w.mu.Unlock()

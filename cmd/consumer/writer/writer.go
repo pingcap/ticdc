@@ -89,8 +89,9 @@ type Writer struct {
 	nextInFlightID uint64
 	// inFlight tracks active DML submissions awaiting sink PostFlush completion.
 	inFlight map[uint64]inFlightDML
-	// inFlightTables tracks per-table active submission count and schema for schema-change serialization.
-	inFlightTables map[int64]*inFlightTable
+	// inFlightTables groups all partitions by name so a table ID or schema
+	// change waits for earlier writes even when the DDL was filtered out.
+	inFlightTables map[event.SchemaTableName]*inFlightTable
 	// inFlightBytes sums encoded bytes across active in-flight DML submissions.
 	inFlightBytes int64
 	// waitCh wakes waitUntil when an in-flight batch completes.
@@ -122,7 +123,7 @@ func NewWithSink(target sink.Sink) *Writer {
 		target:         target,
 		mutations:      newMutationStore(),
 		inFlight:       make(map[uint64]inFlightDML),
-		inFlightTables: make(map[int64]*inFlightTable),
+		inFlightTables: make(map[event.SchemaTableName]*inFlightTable),
 		waitCh:         make(chan struct{}, 1),
 		doneCh:         make(chan struct{}, 1),
 	}
@@ -345,8 +346,9 @@ func (w *Writer) submitDML(ctx context.Context, item pendingDML) error {
 	dml := item.dml
 	partition := item.partition
 	incomingBytes := dmlBytes(dml)
+	name := logicalTableName(dml.TableInfo)
 	if err := w.waitUntil(ctx, func() bool {
-		table := w.inFlightTables[dml.PhysicalTableID]
+		table := w.inFlightTables[name]
 		schemaReady := table == nil || sameTableSchema(table.schema, dml.TableInfo)
 		// Allow one event when empty so a large transaction never deadlocks.
 		capacityReady := len(w.inFlight) == 0 || w.inFlightBytes+incomingBytes <= defaultMaxInFlightBytes

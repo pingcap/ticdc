@@ -15,10 +15,8 @@
 package writer
 
 import (
-	"sync"
-	"sync/atomic"
 	"testing"
-	"time"
+	"testing/synctest"
 
 	"github.com/golang/mock/gomock"
 	"github.com/pingcap/ticdc/downstreamadapter/sink/mock"
@@ -266,108 +264,88 @@ func TestWriterAsyncCheckpointTracksMinInFlight(t *testing.T) {
 }
 
 func TestWriterAsyncBarriers(t *testing.T) {
-	t1V1Info := newTestTableInfo(1, "t1", "id", "v")
-	t2Info := newTestTableInfo(2, "t2", "id", "v")
-	t1V2Info := newTestTableInfo(1, "t1", "id", "v", "c")
-	t1V1 := newInsertDML(t1V1Info, 100, 1, 10)
-	t2A := newInsertDML(t2Info, 100, 1, 10)
-	t1V2 := newInsertDML(t1V2Info, 200, 2, 20, 30)
-	ddlEvent := &event.DDLEvent{
-		FinishedTs: 250,
-		Type:       byte(model.ActionAddColumn),
-		SchemaName: t1V2Info.GetSchemaName(),
-		TableName:  t1V2Info.GetTableName(),
-		Query:      "alter table test.t1 add column c int",
-		TableInfo:  t1V2Info,
-	}
+	synctest.Test(t, func(t *testing.T) {
+		partitioned := newTestTableInfo(100, "t1", "id", "v")
+		p1 := newUpdateDML(partitioned, 100, []int64{1, 10}, []int64{1, 20})
+		p1.PhysicalTableID = 201
+		p2 := newInsertDML(partitioned, 100, 2, 10)
+		p2.PhysicalTableID = 202
+		other := newInsertDML(newTestTableInfo(2, "t2", "id", "v"), 100, 1, 10)
 
-	var (
-		t1V1Flushed           atomic.Bool
-		t2AFlushed            atomic.Bool
-		t1V2Flushed           atomic.Bool
-		t1V2SawOldFlushed     atomic.Bool
-		t1V2SawT2StillActive  atomic.Bool
-		flushObservedAfterDML atomic.Bool
-		writeObservedAfterDML atomic.Bool
-	)
-	t1V1.AddPostFlushFunc(func() { t1V1Flushed.Store(true) })
-	t2A.AddPostFlushFunc(func() { t2AFlushed.Store(true) })
-	t1V2.AddPostFlushFunc(func() { t1V2Flushed.Store(true) })
-
-	ctrl := gomock.NewController(t)
-	target := mock.NewMockSink(ctrl)
-	var (
-		mu        sync.Mutex
-		submitted []*event.DMLEvent
-	)
-	target.EXPECT().AddDMLEvent(gomock.Any()).Do(func(dml *event.DMLEvent) {
-		mu.Lock()
-		submitted = append(submitted, dml)
-		idx := len(submitted)
-		mu.Unlock()
-		if idx == 3 {
-			// t1(v2) must wait for t1(v1), while t2 may remain in-flight concurrently.
-			t1V2SawOldFlushed.Store(t1V1Flushed.Load())
-			t1V2SawT2StillActive.Store(!t2AFlushed.Load())
+		// Model a filtered REMOVE PARTITIONING. Keep even the schema version
+		// identical so only the logical table ID distinguishes the two writes.
+		replacement := newTestTableInfo(300, "t1", "id", "v")
+		update := newUpdateDML(replacement, 200, []int64{1, 20}, []int64{1, 30})
+		altered := newTestTableInfo(300, "t1", "id", "v", "c")
+		insert := newInsertDML(altered, 300, 3, 30, 40)
+		ddl := &event.DDLEvent{
+			FinishedTs: 350,
+			Type:       byte(model.ActionAddColumn),
+			SchemaName: altered.GetSchemaName(),
+			TableName:  altered.GetTableName(),
+			Query:      "alter table test.t1 add column d int",
+			TableInfo:  newTestTableInfo(300, "t1", "id", "v", "c", "d"),
 		}
-	}).Times(3)
-	gomock.InOrder(
-		target.EXPECT().FlushDMLBeforeBlock(ddlEvent).DoAndReturn(func(*event.DDLEvent) error {
-			flushObservedAfterDML.Store(t2AFlushed.Load() && t1V2Flushed.Load())
-			return nil
-		}).Times(1),
-		target.EXPECT().WriteBlockEvent(ddlEvent).DoAndReturn(func(*event.DDLEvent) error {
-			writeObservedAfterDML.Store(t2AFlushed.Load() && t1V2Flushed.Load())
-			return nil
-		}).Times(1),
-	)
 
-	w := NewWithSink(target)
-	w.AddDML(t1V1, 0)
-	w.AddDML(t2A, 0)
-	require.NoError(t, w.Flush(t.Context()))
-	inFlightEvents, _ := w.InFlight()
-	require.Equal(t, 2, inFlightEvents)
+		target := mock.NewMockSink(gomock.NewController(t))
+		var submitted []*event.DMLEvent
+		target.EXPECT().AddDMLEvent(gomock.Any()).Do(func(dml *event.DMLEvent) {
+			submitted = append(submitted, dml)
+		}).Times(5)
+		var ddlStarted bool
+		gomock.InOrder(
+			target.EXPECT().FlushDMLBeforeBlock(ddl).Do(func(event.BlockEvent) {
+				ddlStarted = true
+			}).Return(nil),
+			target.EXPECT().WriteBlockEvent(ddl).Return(nil),
+		)
 
-	// Same-table schema change blocks on in-flight t1(v1) while t2 stays in-flight.
-	w.AddDML(t1V2, 0)
-	flushDone := make(chan error, 1)
-	go func() {
-		flushDone <- w.Flush(t.Context())
-	}()
-	select {
-	case err := <-flushDone:
-		t.Fatalf("expected t1 schema change to block on prior in-flight schema, got %v", err)
-	case <-time.After(20 * time.Millisecond):
-	}
+		w := NewWithSink(target)
+		w.AddDML(p1, 0)
+		w.AddDML(p2, 1)
+		w.AddDML(other, 0)
+		w.AddDML(update, 0)
+		done := make(chan error, 1)
+		go func() { done <- w.Flush(t.Context()) }()
+		synctest.Wait()
 
-	mu.Lock()
-	firstT1, firstT2 := submitted[0], submitted[1]
-	mu.Unlock()
-	firstT1.PostFlush()
-	require.NoError(t, <-flushDone)
-	require.True(t, t1V2SawOldFlushed.Load())
-	require.True(t, t1V2SawT2StillActive.Load())
+		// Both partitions and t2 can be in flight. The replacement must
+		// wait for both old partitions, even within a single Flush.
+		require.Equal(t, []*event.DMLEvent{p1, p2, other}, submitted)
+		p1.PostFlush()
+		synctest.Wait()
+		require.Len(t, submitted, 3)
+		require.Empty(t, done)
+		p2.PostFlush()
+		synctest.Wait()
+		require.Len(t, submitted, 4)
+		require.Same(t, update, submitted[3])
+		require.NoError(t, <-done)
 
-	mu.Lock()
-	secondT1 := submitted[2]
-	mu.Unlock()
+		// A schema change with the same ID still waits only for t1.
+		w.AddDML(insert, 0)
+		go func() { done <- w.Flush(t.Context()) }()
+		synctest.Wait()
+		require.Len(t, submitted, 4)
+		require.Empty(t, done)
+		update.PostFlush()
+		synctest.Wait()
+		require.Len(t, submitted, 5)
+		require.NoError(t, <-done)
+		require.Same(t, insert, submitted[4])
 
-	// WriteDDL blocks until remaining in-flight DMLs (t2A, t1V2) finish flushing.
-	ddlDone := make(chan error, 1)
-	go func() {
-		ddlDone <- w.WriteDDL(t.Context(), ddlEvent)
-	}()
-	select {
-	case err := <-ddlDone:
-		t.Fatalf("expected WriteDDL to block on in-flight DMLs, got %v", err)
-	case <-time.After(20 * time.Millisecond):
-	}
-	firstT2.PostFlush()
-	secondT1.PostFlush()
-	require.NoError(t, <-ddlDone)
-	require.True(t, flushObservedAfterDML.Load())
-	require.True(t, writeObservedAfterDML.Load())
+		// A real DDL must drain both tables before touching the sink.
+		go func() { done <- w.WriteDDL(t.Context(), ddl) }()
+		synctest.Wait()
+		require.False(t, ddlStarted)
+		insert.PostFlush()
+		synctest.Wait()
+		require.False(t, ddlStarted)
+		other.PostFlush()
+		require.NoError(t, <-done)
+		require.True(t, ddlStarted)
+		require.Empty(t, w.inFlightTables)
+	})
 }
 
 func TestWriterPerTableMutationPruning(t *testing.T) {

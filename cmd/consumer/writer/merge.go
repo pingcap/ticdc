@@ -96,7 +96,10 @@ func sameTableSchema(a, b *common.TableInfo) bool {
 	if a == b {
 		return true
 	}
-	return a.GetUpdateTS() == b.GetUpdateTS() &&
+	// Physical partitions share a logical table ID. A replacement table can
+	// have the same name and columns but a different logical ID.
+	return a.TableName.TableID == b.TableName.TableID &&
+		a.GetUpdateTS() == b.GetUpdateTS() &&
 		a.GetSchemaName() == b.GetSchemaName() &&
 		a.GetTableName() == b.GetTableName() &&
 		reflect.DeepEqual(a.GetColumns(), b.GetColumns()) &&
