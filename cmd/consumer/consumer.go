@@ -106,7 +106,7 @@ func newConsumer(ctx context.Context, options *options) *consumer {
 		zap.Int64("pausePendingBytes", pauseBytes),
 		zap.Int64("resumePendingBytes", pauseBytes/2))
 
-	w := writer.New(ctx, options.downstreamURI, replicaConfig)
+	w := writer.New(ctx, options.downstreamURI, replicaConfig, codecConfig.Protocol)
 	decoder.SetDurableCheckpoint(w.Checkpoint)
 
 	c := &consumer{

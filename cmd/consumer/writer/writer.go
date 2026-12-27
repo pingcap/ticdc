@@ -67,6 +67,8 @@ type pendingDML struct {
 type Writer struct {
 	// target is the downstream sink receiving DMLs, DDLs, and checkpoints.
 	target sink.Sink
+	// protocol identifies Simple rows whose cached schema may belong to another table ID.
+	protocol config.Protocol
 	// pendingDML buffers queued DML events awaiting the next Flush or WriteDDL.
 	pendingDML []pendingDML
 	// mutations holds active per-table row dedup state for replay filtering.
@@ -104,7 +106,7 @@ type Writer struct {
 }
 
 // New creates a writer targeting the configured downstream sink.
-func New(ctx context.Context, downstreamURI string, replicaConfig *config.ReplicaConfig) *Writer {
+func New(ctx context.Context, downstreamURI string, replicaConfig *config.ReplicaConfig, protocol config.Protocol) *Writer {
 	changefeedID := common.NewChangeFeedIDWithName("consumer", common.DefaultKeyspaceName)
 	target, err := sink.New(ctx, &config.ChangefeedConfig{
 		ChangefeedID:           changefeedID,
@@ -117,13 +119,14 @@ func New(ctx context.Context, downstreamURI string, replicaConfig *config.Replic
 		log.Panic("consumer downstream sink initialization failed", zap.Error(err))
 	}
 
-	return NewWithSink(target)
+	return NewWithSink(target, protocol)
 }
 
 // NewWithSink creates a writer backed by target.
-func NewWithSink(target sink.Sink) *Writer {
+func NewWithSink(target sink.Sink, protocol config.Protocol) *Writer {
 	return &Writer{
 		target:                 target,
+		protocol:               protocol,
 		mutations:              newMutationStore(),
 		inFlight:               make(map[uint64]inFlightDML),
 		inFlightTables:         make(map[event.SchemaTableName]*inFlightTable),
@@ -350,6 +353,10 @@ func (w *Writer) submitDML(ctx context.Context, item pendingDML) error {
 	dml := item.dml
 	partition := item.partition
 	incomingBytes := dmlBytes(dml)
+	var keys map[uint64]struct{}
+	if w.protocol == config.ProtocolSimple && dml.PhysicalTableID != dml.TableInfo.TableName.TableID {
+		keys = partitionConflictKeys(dml)
+	}
 	if err := w.waitUntil(ctx, func() bool {
 		// A filtered rename can preserve both physical ID and UpdateTS.
 		// MySQL batches by those fields and uses the first event's table name.
@@ -359,10 +366,9 @@ func (w *Writer) submitDML(ctx context.Context, item pendingDML) error {
 		if table == nil {
 			table = w.inFlightTables[logicalTableName(dml.TableInfo)]
 		}
-		schemaReady := table == nil || sameTableSchema(table.schema, dml.TableInfo)
 		// Allow one event when empty so a large transaction never deadlocks.
 		capacityReady := len(w.inFlight) == 0 || w.inFlightBytes+incomingBytes <= defaultMaxInFlightBytes
-		return schemaReady && capacityReady
+		return capacityReady && table.canSubmit(dml, keys)
 	}); err != nil {
 		return err
 	}
@@ -378,8 +384,12 @@ func (w *Writer) submitDML(ctx context.Context, item pendingDML) error {
 	inFlightBytes := incomingBytes
 	if filtered != dml {
 		inFlightBytes = dmlBytes(filtered)
+		if keys != nil {
+			// Dropped replays must not hold keys for the lifetime of this batch.
+			keys = partitionConflictKeys(filtered)
+		}
 	}
-	w.registerInFlight(filtered, partition, inFlightBytes)
+	w.registerInFlight(filtered, partition, inFlightBytes, keys)
 	w.target.AddDMLEvent(filtered)
 	return nil
 }

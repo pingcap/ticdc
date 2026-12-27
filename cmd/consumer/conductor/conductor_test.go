@@ -21,6 +21,7 @@ import (
 	"net/url"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 
 	"github.com/golang/mock/gomock"
 	"github.com/pingcap/ticdc/cmd/consumer/decode"
@@ -153,7 +154,7 @@ func newRecordingWriter(t *testing.T) (*writer.Writer, *eventRecorder) {
 		return nil
 	}).AnyTimes()
 	target.EXPECT().AddCheckpointTs(gomock.Any()).AnyTimes()
-	return writer.NewWithSink(target), rec
+	return writer.NewWithSink(target, config.ProtocolSimple), rec
 }
 
 type eventRecorder struct {
@@ -500,6 +501,79 @@ func TestConductorSimpleWaitingWatermarkAndWakeup(t *testing.T) {
 	require.Zero(t, c.bufferedBytes)
 }
 
+func TestConductorSimpleFilteredTruncate(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		cachedID int64
+	}{
+		{"old bootstrap", 100},
+		{"replacement bootstrap", 200},
+		{"later bootstrap after another truncate", 300},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newSimpleTestConductor(t, 1)
+			old := newTestTableInfo(100, "t", 50, "id")
+			next := newTestTableInfo(200, "t", 50, "id")
+			decodeBootstrap := func(info *common.TableInfo) *decode.Future {
+				boot, err := h.enc.EncodeDDLEvent(codec.NewBootstrapDDLEvent(info))
+				require.NoError(t, err)
+				require.NoError(t, h.group.Add(t.Context(), []*source.Payload{{Value: boot.Value}}))
+				f := <-h.group.Output()
+				require.NoError(t, f.Ready(t.Context()))
+				return f
+			}
+			h.c.accept(decodeBootstrap(old))
+
+			// A decoder can populate the shared cache ahead of earlier DMLs.
+			// Hold back the futures so Conductor still sees source order.
+			var replacement, later *decode.Future
+			if tc.cachedID != 100 {
+				replacement = decodeBootstrap(next)
+			}
+			if tc.cachedID == 300 {
+				later = decodeBootstrap(newTestTableInfo(300, "t", 50, "id"))
+			}
+
+			del := newInsertDML(old, 110, 1)
+			del.RowTypes[0] = common.RowTypeDelete
+			h.acceptPayloads(t, &source.Payload{Value: encodeSimpleRow(t, h.enc, del, 110)})
+			if replacement != nil {
+				h.c.accept(replacement)
+			}
+			h.acceptPayloads(t, &source.Payload{Value: encodeSimpleRow(t, h.enc, newInsertDML(next, 210, 1), 210)})
+			if later != nil {
+				h.c.accept(later)
+			}
+			require.Contains(t, h.c.pendingDML, int64(100))
+			require.Contains(t, h.c.pendingDML, int64(200))
+			first := h.c.pendingDML[100].entries[0].event
+			second := h.c.pendingDML[200].entries[0].event
+			require.Same(t, first.TableInfo, second.TableInfo)
+			require.Equal(t, tc.cachedID, first.TableInfo.TableName.TableID)
+
+			synctest.Test(t, func(t *testing.T) {
+				target := sinkmock.NewMockSink(gomock.NewController(t))
+				var submitted []*event.DMLEvent
+				target.EXPECT().AddDMLEvent(gomock.Any()).Do(func(dml *event.DMLEvent) {
+					submitted = append(submitted, dml)
+				}).Times(2)
+				w := writer.NewWithSink(target, config.ProtocolSimple)
+				done := make(chan error, 1)
+				go func() { done <- h.c.flush(t.Context(), w) }()
+				synctest.Wait()
+				require.Equal(t, []*event.DMLEvent{first}, submitted)
+				require.Empty(t, done)
+				first.PostFlush()
+				synctest.Wait()
+				require.Len(t, submitted, 2)
+				require.Same(t, second, submitted[1])
+				require.NoError(t, <-done)
+				second.PostFlush()
+			})
+		})
+	}
+}
+
 func TestConductorFastFlushPerTablePruneAndGatedTables(t *testing.T) {
 	c := New(stubReader(2), nil, 0, nil)
 	c.gateTable(2)
@@ -625,7 +699,7 @@ func TestConductorRunAdvancesCheckpointWhenIdle(t *testing.T) {
 	resolvedMsg, err := h.enc.EncodeCheckpointEvent(100)
 	require.NoError(t, err)
 
-	w := writer.New(t.Context(), "blackhole://", config.GetDefaultReplicaConfig())
+	w := writer.New(t.Context(), "blackhole://", config.GetDefaultReplicaConfig(), config.ProtocolSimple)
 	writerCtx, writerCancel := context.WithCancel(t.Context())
 	writerDone := make(chan error, 1)
 	go func() {

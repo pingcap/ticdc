@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/pingcap/log"
+	"github.com/pingcap/ticdc/downstreamadapter/sink/mysql/causality"
 	"github.com/pingcap/ticdc/pkg/common"
 	"github.com/pingcap/ticdc/pkg/common/event"
 	codecCommon "github.com/pingcap/ticdc/pkg/sink/codec/common"
@@ -35,6 +36,14 @@ type inFlightDML struct {
 type inFlightTable struct {
 	schema *common.TableInfo
 	count  int
+	// keys is populated only for Simple rows whose physical ID differs
+	// from the logical ID in the cached schema.
+	keys map[uint64]inFlightKey
+}
+
+type inFlightKey struct {
+	physicalID int64
+	count      int
 }
 
 type inFlightPhysicalTable struct {
@@ -46,7 +55,41 @@ func logicalTableName(info *common.TableInfo) event.SchemaTableName {
 	return event.SchemaTableName{SchemaName: info.GetSchemaName(), TableName: info.GetTableName()}
 }
 
-func (w *Writer) registerInFlight(dml *event.DMLEvent, partition int32, bytes int64) {
+// Simple does not list a table's partitions. When TRUNCATE preserves UpdateTS,
+// multiple generations can share one cached schema and look like partitions.
+// Use the same dispatcher for key comparison across physical IDs, without
+// changing the event or its cursor before handing it to the sink.
+func partitionConflictKeys(dml *event.DMLEvent) map[uint64]struct{} {
+	return causality.ConflictKeys(&event.DMLEvent{
+		TableInfo:           dml.TableInfo,
+		Rows:                dml.Rows,
+		RowTypes:            dml.RowTypes,
+		Length:              dml.Length,
+		PreviousTotalOffset: dml.PreviousTotalOffset,
+	}, nil)
+}
+
+func (t *inFlightTable) canSubmit(dml *event.DMLEvent, keys map[uint64]struct{}) bool {
+	if t == nil {
+		return true
+	}
+	if !sameTableSchema(t.schema, dml.TableInfo) {
+		return false
+	}
+	// A table ID and a partition ID cannot both be physical IDs of the
+	// same table. If both look like partitions, only wait on shared keys.
+	if (t.keys == nil) != (keys == nil) {
+		return false
+	}
+	for key := range keys {
+		if owner, ok := t.keys[key]; ok && owner.physicalID != dml.PhysicalTableID {
+			return false
+		}
+	}
+	return true
+}
+
+func (w *Writer) registerInFlight(dml *event.DMLEvent, partition int32, bytes int64, keys map[uint64]struct{}) {
 	item := inFlightDML{
 		tableID:   dml.PhysicalTableID,
 		partition: partition,
@@ -67,8 +110,17 @@ func (w *Writer) registerInFlight(dml *event.DMLEvent, partition int32, bytes in
 		physical.table = w.inFlightTables[name]
 		if physical.table == nil {
 			physical.table = &inFlightTable{schema: dml.TableInfo}
+			if keys != nil {
+				physical.table.keys = make(map[uint64]inFlightKey, len(keys))
+			}
 			w.inFlightTables[name] = physical.table
 		}
+	}
+	for key := range keys {
+		owner := physical.table.keys[key]
+		owner.physicalID = item.tableID
+		owner.count++
+		physical.table.keys[key] = owner
 	}
 	physical.table.count++
 	physical.count++
@@ -76,12 +128,12 @@ func (w *Writer) registerInFlight(dml *event.DMLEvent, partition int32, bytes in
 	w.mu.Unlock()
 
 	dml.AddPostFlushFunc(func() {
-		w.completeInFlight(id, rows)
+		w.completeInFlight(id, rows, keys)
 		codecCommon.ReleaseDMLEventRows(dml)
 	})
 }
 
-func (w *Writer) completeInFlight(id uint64, rows int64) {
+func (w *Writer) completeInFlight(id uint64, rows int64, keys map[uint64]struct{}) {
 	w.writtenRows.Add(rows)
 
 	w.mu.Lock()
@@ -98,6 +150,15 @@ func (w *Writer) completeInFlight(id uint64, rows int64) {
 		}
 
 		table := physical.table
+		for key := range keys {
+			owner := table.keys[key]
+			owner.count--
+			if owner.count == 0 {
+				delete(table.keys, key)
+			} else {
+				table.keys[key] = owner
+			}
+		}
 		table.count--
 		if table.count == 0 {
 			delete(w.inFlightTables, logicalTableName(table.schema))

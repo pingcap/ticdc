@@ -22,6 +22,7 @@ import (
 	"github.com/pingcap/ticdc/downstreamadapter/sink/mock"
 	"github.com/pingcap/ticdc/pkg/common"
 	"github.com/pingcap/ticdc/pkg/common/event"
+	"github.com/pingcap/ticdc/pkg/config"
 	"github.com/pingcap/ticdc/pkg/integrity"
 	codecCommon "github.com/pingcap/ticdc/pkg/sink/codec/common"
 	"github.com/pingcap/tidb/pkg/meta/model"
@@ -131,7 +132,7 @@ func TestWriterReplayDedupAndPartialFilter(t *testing.T) {
 		target.EXPECT().AddCheckpointTs(uint64(200)).Times(1),
 	)
 
-	w := NewWithSink(target)
+	w := NewWithSink(target, config.ProtocolSimple)
 
 	w.Advance(100, 0)
 	w.AddDML(dml200, 0)
@@ -186,7 +187,7 @@ func TestWriterAddDMLMerge(t *testing.T) {
 	}).Times(2)
 	target.EXPECT().AddCheckpointTs(uint64(300)).Times(1)
 
-	w := NewWithSink(target)
+	w := NewWithSink(target, config.ProtocolSimple)
 	w.Advance(300, 0)
 
 	// Consecutive rows of the same table, partition, and CommitTs merge while separate tables stay isolated.
@@ -234,7 +235,7 @@ func TestWriterAsyncCheckpointTracksMinInFlight(t *testing.T) {
 		target.EXPECT().AddCheckpointTs(uint64(250)).Times(1),
 	)
 
-	w := NewWithSink(target)
+	w := NewWithSink(target, config.ProtocolSimple)
 	doneCh := w.Done()
 
 	w.Advance(250, 0)
@@ -300,7 +301,7 @@ func TestWriterAsyncBarriers(t *testing.T) {
 			target.EXPECT().WriteBlockEvent(ddl).Return(nil),
 		)
 
-		w := NewWithSink(target)
+		w := NewWithSink(target, config.ProtocolSimple)
 		w.AddDML(p1, 0)
 		w.AddDML(p2, 1)
 		w.AddDML(other, 0)
@@ -349,6 +350,49 @@ func TestWriterAsyncBarriers(t *testing.T) {
 	})
 }
 
+func TestWriterSimplePartitionConflicts(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		info := newTestTableInfo(100, "t", "id", "v")
+		first := newInsertDML(info, 100, 1, 10)
+		update := newUpdateDML(info, 110, []int64{1, 10}, []int64{3, 20})
+		first.PhysicalTableID, update.PhysicalTableID = 201, 201
+		independent := newInsertDML(info, 120, 2, 10)
+		conflict := newInsertDML(info, 130, 1, 30)
+		independent.PhysicalTableID, conflict.PhysicalTableID = 202, 202
+
+		target := mock.NewMockSink(gomock.NewController(t))
+		var submitted []*event.DMLEvent
+		target.EXPECT().AddDMLEvent(gomock.Any()).Do(func(dml *event.DMLEvent) {
+			submitted = append(submitted, dml)
+		}).Times(4)
+
+		w := NewWithSink(target, config.ProtocolSimple)
+		w.AddDML(first, 0)
+		w.AddDML(update, 0)
+		w.AddDML(independent, 1)
+		w.AddDML(conflict, 1)
+		done := make(chan error, 1)
+		go func() { done <- w.Flush(t.Context()) }()
+		synctest.Wait()
+		require.Equal(t, []*event.DMLEvent{first, update, independent}, submitted)
+
+		// The update's before image still owns key 1 after the insert finishes.
+		first.PostFlush()
+		synctest.Wait()
+		require.Len(t, submitted, 3)
+		require.Empty(t, done)
+		update.PostFlush()
+		synctest.Wait()
+		require.Len(t, submitted, 4)
+		require.Same(t, conflict, submitted[3])
+		require.NoError(t, <-done)
+		independent.PostFlush()
+		conflict.PostFlush()
+		require.Empty(t, w.inFlightTables)
+		require.Empty(t, w.inFlightPhysicalTables)
+	})
+}
+
 func TestWriterFilteredRename(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		// RENAME TABLE a TO b can leave both the ID and UpdateTS unchanged.
@@ -364,7 +408,7 @@ func TestWriterFilteredRename(t *testing.T) {
 			submitted = append(submitted, dml)
 		}).Times(3)
 
-		w := NewWithSink(target)
+		w := NewWithSink(target, config.ProtocolSimple)
 		w.AddDML(first, 0)
 		w.AddDML(second, 0)
 		w.AddDML(renamed, 0)
@@ -405,7 +449,7 @@ func TestWriterPerTableMutationPruning(t *testing.T) {
 	}).AnyTimes()
 	target.EXPECT().AddCheckpointTs(gomock.Any()).AnyTimes()
 
-	w := NewWithSink(target)
+	w := NewWithSink(target, config.ProtocolSimple)
 	w.Advance(100, 0)
 
 	w.AddDML(newInsertDML(t1, 150, 1, 10), 0)
