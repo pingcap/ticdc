@@ -16,6 +16,7 @@ package conductor
 
 import (
 	"github.com/pingcap/ticdc/cmd/consumer/decode"
+	"github.com/pingcap/ticdc/cmd/consumer/writer"
 	"github.com/pingcap/ticdc/pkg/common"
 	"github.com/pingcap/ticdc/pkg/common/event"
 )
@@ -39,7 +40,8 @@ type waitingDML struct {
 // waitingBuffer parks Simple DMLs whose schema version has not arrived yet.
 // Owned exclusively by Conductor's run goroutine.
 type waitingBuffer struct {
-	// items parks raw Simple DMLs keyed by (schema, table, TableVersion).
+	// items uses the exact schema and table names so a bootstrap cannot
+	// decode a row for a different spelling of the same downstream table.
 	items map[waitingSchemaKey][]waitingDML
 	// tables maintains reference counts of parked rows per logical table.
 	tables map[event.SchemaTableName]int
@@ -71,7 +73,7 @@ func (w *waitingBuffer) park(pending decode.PendingRow, partition int32, offset 
 		offset:    offset,
 		bytes:     itemBytes,
 	})
-	tk := event.SchemaTableName{SchemaName: pending.Schema, TableName: pending.Table}
+	tk := writer.TableOrderKey(common.TableName{Schema: pending.Schema, Table: pending.Table})
 	prevTableWaiting = w.tables[tk]
 	w.tables[tk] = prevTableWaiting + 1
 	w.count++
@@ -96,7 +98,7 @@ func (w *waitingBuffer) wake(info *common.TableInfo) ([]waitingDML, int64) {
 	}
 
 	delete(w.items, key)
-	tk := event.SchemaTableName{SchemaName: info.TableName.Schema, TableName: info.TableName.Table}
+	tk := writer.TableOrderKey(info.TableName)
 	remaining := w.tables[tk] - len(items)
 	w.tables[tk] = remaining
 	if remaining == 0 {
@@ -126,7 +128,7 @@ func (w *waitingBuffer) hasTable(info *common.TableInfo) bool {
 	if w.count == 0 {
 		return false
 	}
-	return w.tables[event.SchemaTableName{SchemaName: info.GetSchemaName(), TableName: info.GetTableName()}] > 0
+	return w.tables[writer.TableOrderKey(info.TableName)] > 0
 }
 
 func (w *waitingBuffer) recomputeBounds() {

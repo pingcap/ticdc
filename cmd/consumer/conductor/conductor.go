@@ -386,8 +386,7 @@ func (c *Conductor) acceptPending(items []decode.PendingRow, partition int32, of
 		if len(c.readyHeap) != 0 && prevWaiting == 0 {
 			var parked []*tableQueue
 			for _, q := range c.readyHeap {
-				if info := q.entries[0].event.TableInfo; info.GetSchemaName() == pending.Schema &&
-					info.GetTableName() == pending.Table {
+				if c.waiting.hasTable(q.entries[0].event.TableInfo) {
 					parked = append(parked, q)
 				}
 			}
@@ -412,9 +411,9 @@ func (c *Conductor) wakeWaiting(info *common.TableInfo) {
 		c.recordTableSource(dml, item.partition)
 		c.queueDML(dml, item.partition)
 	}
+	name := writer.TableOrderKey(info.TableName)
 	for _, q := range c.parkedDML {
-		if headInfo := q.entries[0].event.TableInfo; headInfo.GetSchemaName() == info.GetSchemaName() &&
-			headInfo.GetTableName() == info.GetTableName() {
+		if writer.TableOrderKey(q.entries[0].event.TableInfo.TableName) == name {
 			c.syncTable(q)
 		}
 	}
@@ -506,6 +505,14 @@ func (c *Conductor) deleteSchemaTableSources(schema string) {
 	})
 }
 
+func (c *Conductor) rowBlocked(tableID int64, entry queuedDML) bool {
+	if c.rowBlockedByDDL(tableID, entry) {
+		return true
+	}
+	info := entry.event.TableInfo
+	return c.canFastFlushTable(tableID, info, entry.partition) && c.waiting.hasTable(info)
+}
+
 func (c *Conductor) parkQueue(q *tableQueue) {
 	if q.heapIndex >= 0 {
 		heap.Remove(c.queueHeap(q), q.heapIndex)
@@ -514,23 +521,16 @@ func (c *Conductor) parkQueue(q *tableQueue) {
 }
 
 func (c *Conductor) syncTable(q *tableQueue) {
-	head := q.entries[0]
-	gated := !c.canFastFlushTable(q.tableID, head.event.TableInfo, head.partition)
-	if c.rowBlockedByDDL(q.tableID, head) || (!gated && c.waiting.hasTable(head.event.TableInfo)) {
+	if c.rowBlocked(q.tableID, q.entries[0]) {
 		c.parkQueue(q)
 		return
 	}
-	// A filtered rename can keep the physical ID but change the routing
-	// rule. An earlier row arriving on another partition may replace the head.
 	if q.heapIndex >= 0 {
-		if q.gated == gated {
-			heap.Fix(c.queueHeap(q), q.heapIndex)
-			return
-		}
-		heap.Remove(c.queueHeap(q), q.heapIndex)
+		heap.Fix(c.queueHeap(q), q.heapIndex)
+		return
 	}
 	delete(c.parkedDML, q.tableID)
-	q.gated = gated
+	q.gated = !c.canFastFlushTable(q.tableID, q.entries[0].event.TableInfo, q.entries[0].partition)
 	heap.Push(c.queueHeap(q), q)
 }
 

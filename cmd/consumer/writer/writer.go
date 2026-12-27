@@ -364,7 +364,7 @@ func (w *Writer) submitDML(ctx context.Context, item pendingDML) error {
 		// checks the name, so only a new ID needs a separate lookup by name.
 		table := w.inFlightPhysicalTables[dml.PhysicalTableID].table
 		if table == nil {
-			table = w.inFlightTables[logicalTableName(dml.TableInfo)]
+			table = w.inFlightTables[TableOrderKey(dml.TableInfo.TableName)]
 		}
 		// Allow one event when empty so a large transaction never deadlocks.
 		capacityReady := len(w.inFlight) == 0 || w.inFlightBytes+incomingBytes <= defaultMaxInFlightBytes

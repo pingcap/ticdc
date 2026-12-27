@@ -16,6 +16,7 @@ package writer
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"github.com/pingcap/log"
@@ -51,8 +52,13 @@ type inFlightPhysicalTable struct {
 	count int
 }
 
-func logicalTableName(info *common.TableInfo) event.SchemaTableName {
-	return event.SchemaTableName{SchemaName: info.GetSchemaName(), TableName: info.GetTableName()}
+// TableOrderKey groups pending and in-flight writes using TiDB's case-insensitive
+// identifiers. Keep the original spelling for schema lookup and SQL generation.
+func TableOrderKey(name common.TableName) event.SchemaTableName {
+	return event.SchemaTableName{
+		SchemaName: strings.ToLower(name.Schema),
+		TableName:  strings.ToLower(name.Table),
+	}
 }
 
 // Simple does not list a table's partitions. When TRUNCATE preserves UpdateTS,
@@ -106,7 +112,7 @@ func (w *Writer) registerInFlight(dml *event.DMLEvent, partition int32, bytes in
 
 	physical := w.inFlightPhysicalTables[item.tableID]
 	if physical.table == nil {
-		name := logicalTableName(dml.TableInfo)
+		name := TableOrderKey(dml.TableInfo.TableName)
 		physical.table = w.inFlightTables[name]
 		if physical.table == nil {
 			physical.table = &inFlightTable{schema: dml.TableInfo}
@@ -161,7 +167,7 @@ func (w *Writer) completeInFlight(id uint64, rows int64, keys map[uint64]struct{
 		}
 		table.count--
 		if table.count == 0 {
-			delete(w.inFlightTables, logicalTableName(table.schema))
+			delete(w.inFlightTables, TableOrderKey(table.schema.TableName))
 		}
 	}
 	w.mu.Unlock()

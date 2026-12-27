@@ -510,6 +510,92 @@ func TestConductorSimpleWaitingWatermarkAndWakeup(t *testing.T) {
 	require.Zero(t, c.bufferedBytes)
 }
 
+func TestConductorSimpleCaseInsensitiveWaiting(t *testing.T) {
+	h := newSimpleTestConductor(t, 1, codecCommon.EncodingFormatJSON)
+	c := h.c
+	old := newTestTableInfo(100, "t", 50, "id", "v")
+	next := newTestSchemaTableInfo("TEST", 200, "T", 50, "id", "v")
+	bootstrap := func(info *common.TableInfo) {
+		msg, err := h.enc.EncodeDDLEvent(codec.NewBootstrapDDLEvent(info))
+		require.NoError(t, err)
+		h.acceptPayloads(t, &source.Payload{Value: msg.Value})
+	}
+
+	// Exercise both a queue already on the ready heap and a row that
+	// arrives after the DELETE is parked.
+	earlier := newTestTableInfo(90, "T", 20, "id", "v")
+	c.acceptEvent(newInsertDML(earlier, 40, 2, 20), 0)
+	del := newInsertDML(old, 100, 1, 10)
+	del.RowTypes[0] = common.RowTypeDelete
+	h.acceptPayloads(t, &source.Payload{Value: encodeSimpleRow(t, h.enc, del, 100)})
+
+	// The replacement bootstrap must not supply the missing schema for the
+	// old DELETE, even when both versions happen to match.
+	bootstrap(next)
+	require.Equal(t, 1, c.waiting.count)
+
+	// Both spellings target the same downstream table. Only unrelated
+	// writes can pass while the earlier DELETE is waiting for its schema.
+	ins := newInsertDML(next, 200, 1, 30)
+	h.acceptPayloads(t, &source.Payload{Value: encodeSimpleRow(t, h.enc, ins, 200)})
+	c.acceptEvent(newInsertDML(newTestTableInfo(300, "other", 50, "id"), 210, 1), 0)
+	w, rec := newRecordingWriter(t)
+	require.NoError(t, c.flush(t.Context(), w))
+	require.Equal(t, []string{"other:dml@210#1"}, rec.snapshot())
+
+	bootstrap(old)
+	require.Empty(t, c.waiting.tables)
+	require.Empty(t, c.parkedDML)
+	require.NoError(t, c.flush(t.Context(), w))
+	require.Equal(t, []string{"other:dml@210#1", "T:dml@40#1", "t:dml@100#1", "T:dml@200#1"}, rec.snapshot())
+}
+
+func TestConductorSimpleCaseChangeAcrossPartitions(t *testing.T) {
+	cfg := config.GetDefaultReplicaConfig()
+	router, err := eventrouter.NewEventRouter(cfg.Sink, true, "topic", false, false)
+	require.NoError(t, err)
+	reader := routedReader{stubReader: 16, router: router}
+	policy := NewFastFlushPolicy(source.KindKafka, reader, config.ProtocolSimple, cfg)
+	c := New(reader, nil, 0, policy)
+	w, rec := newRecordingWriter(t)
+	partitionFor := func(info *common.TableInfo) int32 {
+		gen := router.GetPartitionGenerator(info.GetSchemaName(), info.GetTableName())
+		id, _, err := gen.GeneratePartitionIndexAndKey(nil, reader.Partitions(), info, 0)
+		require.NoError(t, err)
+		return id
+	}
+
+	// Filter DROP t and CREATE T. The default router hashes the original
+	// spelling, so the new INSERT can arrive before the old DELETE.
+	old := newTestTableInfo(100, "t", 50, "id", "v")
+	next := newTestTableInfo(200, "T", 150, "id", "v")
+	slow, fast := partitionFor(old), partitionFor(next)
+	require.NotEqual(t, slow, fast)
+	c.acceptEvent(newInsertDML(next, 200, 1, 30), fast)
+	for i := range reader.Partitions() {
+		if i != slow {
+			c.advanceWatermark(200, i)
+		}
+	}
+	require.NoError(t, c.flush(t.Context(), w))
+	require.Empty(t, rec.snapshot())
+
+	del := newInsertDML(old, 100, 1, 10)
+	del.RowTypes[0] = common.RowTypeDelete
+	c.acceptEvent(del, slow)
+	c.advanceWatermark(100, slow)
+	require.NoError(t, c.flush(t.Context(), w))
+	require.Equal(t, []string{"t:dml@100#1"}, rec.snapshot())
+	c.advanceWatermark(200, slow)
+	require.NoError(t, c.flush(t.Context(), w))
+	require.Equal(t, []string{"t:dml@100#1", "T:dml@200#1"}, rec.snapshot())
+	require.Equal(t, uint64(200), w.Checkpoint())
+
+	require.True(t, policy.AllowDDL())
+	require.True(t, NewFastFlushPolicy(source.KindKafka, stubReader(1), config.ProtocolSimple, cfg).AllowTable(next, 0))
+	require.True(t, NewFastFlushPolicy(source.KindKafka, reader, config.ProtocolOpen, cfg).AllowTable(next, fast))
+}
+
 func TestConductorSimpleFilteredTruncate(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -667,7 +753,10 @@ func TestConductorSimpleIndexRoutingOrder(t *testing.T) {
 	}
 	info := common.NewTableInfo4Decoder("test", schema)
 	info.UnknownIndexPrefixes = true
-	accept := func(dml *event.DMLEvent) int32 {
+	insert := func(info *common.TableInfo, physicalID int64, ts uint64, val string) int32 {
+		dml := newInsertDML(info, ts)
+		dml.Rows.AppendString(0, val)
+		dml.PhysicalTableID = physicalID
 		row, ok := dml.GetNextRow()
 		require.True(t, ok)
 		dml.Rewind()
@@ -677,12 +766,6 @@ func TestConductorSimpleIndexRoutingOrder(t *testing.T) {
 		c.acceptEvent(dml, part)
 		return part
 	}
-	insert := func(info *common.TableInfo, physicalID int64, ts uint64, val string) int32 {
-		dml := newInsertDML(info, ts)
-		dml.Rows.AppendString(0, val)
-		dml.PhysicalTableID = physicalID
-		return accept(dml)
-	}
 	advanceAll := func(ts uint64) {
 		for i := range reader.Partitions() {
 			c.advanceWatermark(ts, i)
@@ -690,27 +773,29 @@ func TestConductorSimpleIndexRoutingOrder(t *testing.T) {
 	}
 	fast := insert(info, 301, 200, "ab")
 	c.advanceWatermark(200, fast)
-	accept(newInsertDML(newTestTableInfo(400, "other", 50, "id"), 210, 1))
 	require.NoError(t, c.flush(t.Context(), w))
-	require.Equal(t, []string{"other:dml@210#1"}, rec.snapshot())
+	require.Empty(t, rec.snapshot())
 	slow := insert(info, 201, 100, "aa")
 	require.NotEqual(t, fast, slow)
 	advanceAll(220)
 	require.NoError(t, c.flush(t.Context(), w))
-	require.Equal(t, []string{"other:dml@210#1", "t:dml@100#1", "t:dml@200#1"}, rec.snapshot())
+	require.Equal(t, []string{"t:dml@100#1", "t:dml@200#1"}, rec.snapshot())
 
 	// A filtered rename can change a split stream to a table-routed one.
-	// Reclassify the queue when the late pre-rename row becomes its head.
+	// The renamed row must wait even before the pre-rename row arrives.
 	rec.reset()
 	next := schema.Clone()
 	next.Name = ast.NewCIStr("renamed")
 	renamed := common.NewTableInfo4Decoder("test", next)
 	renamed.UnknownIndexPrefixes = true
 	insert(renamed, 301, 350, "cd")
-	insert(info, 301, 300, "bc")
 	require.NoError(t, c.flush(t.Context(), w))
 	require.Empty(t, rec.snapshot())
+	insert(info, 301, 300, "bc")
 	advanceAll(310)
+	require.NoError(t, c.flush(t.Context(), w))
+	require.Equal(t, []string{"t:dml@300#1"}, rec.snapshot())
+	advanceAll(350)
 	require.NoError(t, c.flush(t.Context(), w))
 	require.Equal(t, []string{"t:dml@300#1", "renamed:dml@350#1"}, rec.snapshot())
 

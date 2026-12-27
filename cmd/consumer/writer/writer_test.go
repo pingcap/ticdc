@@ -401,17 +401,24 @@ func TestWriterFilteredRename(t *testing.T) {
 		first := newInsertDML(a, 100, 1)
 		second := newInsertDML(a, 110, 2)
 		renamed := newInsertDML(b, 200, 3)
+		// A different table ID can take over the name with different casing.
+		next := newTestTableInfo(2, "B", "id")
+		next.TableName.Schema = "TEST"
+		replacement := newInsertDML(next, 300, 3)
+		caseOnly := newInsertDML(newTestTableInfo(2, "b", "id"), 400, 4)
 
 		target := mock.NewMockSink(gomock.NewController(t))
 		var submitted []*event.DMLEvent
 		target.EXPECT().AddDMLEvent(gomock.Any()).Do(func(dml *event.DMLEvent) {
 			submitted = append(submitted, dml)
-		}).Times(3)
+		}).Times(5)
 
 		w := NewWithSink(target, config.ProtocolSimple)
 		w.AddDML(first, 0)
 		w.AddDML(second, 0)
 		w.AddDML(renamed, 0)
+		w.AddDML(replacement, 0)
+		w.AddDML(caseOnly, 0)
 		done := make(chan error, 1)
 		go func() { done <- w.Flush(t.Context()) }()
 		synctest.Wait()
@@ -426,8 +433,22 @@ func TestWriterFilteredRename(t *testing.T) {
 		synctest.Wait()
 		require.Len(t, submitted, 3)
 		require.Same(t, renamed, submitted[2])
-		require.NoError(t, <-done)
+		require.Empty(t, done)
 		renamed.PostFlush()
+		synctest.Wait()
+		require.Len(t, submitted, 4)
+		require.Same(t, replacement, submitted[3])
+		require.Equal(t, "TEST", replacement.TableInfo.GetSchemaName())
+		require.Equal(t, "B", replacement.TableInfo.GetTableName())
+		require.Empty(t, done)
+
+		// Even a case-only rename on the same ID must start a new batch.
+		replacement.PostFlush()
+		synctest.Wait()
+		require.Len(t, submitted, 5)
+		require.Same(t, caseOnly, submitted[4])
+		require.NoError(t, <-done)
+		caseOnly.PostFlush()
 		require.Empty(t, w.inFlightTables)
 		require.Empty(t, w.inFlightPhysicalTables)
 	})

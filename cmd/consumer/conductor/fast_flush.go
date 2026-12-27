@@ -36,18 +36,18 @@ type cachedFastFlush struct {
 // DML streams may flush ahead of effectiveWatermark.
 // All methods are single-goroutine owned by Conductor.
 type FastFlushPolicy struct {
-	allowDDL       bool
-	partitionZero  bool
-	allowHandleKey bool
-	router         *eventrouter.EventRouter
-	cache          map[int64]cachedFastFlush
+	allowDDL             bool
+	gateDML              bool
+	partitionZero        bool
+	outputRawChangeEvent bool
+	router               *eventrouter.EventRouter
+	cache                map[int64]cachedFastFlush
 }
 
 // NewFastFlushPolicy constructs the runtime fast-flush policy from source topology
 // and routing rules. A nil policy allows fast flush unconditionally unless a table
-// is dynamically gated at runtime. When DDLs are dispatched only to partition zero,
-// independent CREATE DDLs and non-splitting tables landing on partition zero remain
-// fast-flush eligible.
+// is dynamically gated at runtime. Independent CREATE DDLs can still flush
+// ahead of the watermark when Kafka DMLs require cross-partition ordering.
 func NewFastFlushPolicy(
 	sourceType source.Kind,
 	reader source.Reader,
@@ -60,6 +60,12 @@ func NewFastFlushPolicy(
 	case source.KindKafka:
 		if reader.Partitions() == 1 {
 			return nil
+		}
+		if protocol == config.ProtocolSimple {
+			// Even table routing hashes the original spelling. After a filtered
+			// DDL, a write to T can arrive before an older write to t on another
+			// partition. A bootstrap carries no ordering boundary between them.
+			return &FastFlushPolicy{allowDDL: true, gateDML: true}
 		}
 	default:
 		// Pulsar sends DDLs unkeyed round-robin to an arbitrary partition.
@@ -81,15 +87,12 @@ func NewFastFlushPolicy(
 	router := reader.(interface {
 		EventRouter() *eventrouter.EventRouter
 	}).EventRouter()
-	// Index-value routing hashes raw values. Simple omits index prefixes,
-	// and a filtered DDL can change which columns were used for older rows.
-	// Only table routing guarantees one ordered stream across those changes.
 	return &FastFlushPolicy{
-		allowDDL:       true,
-		partitionZero:  partitionZero,
-		allowHandleKey: protocol != config.ProtocolSimple && !partitionZero && !replicaConfig.Sink.KafkaConfig.GetOutputRawChangeEvent(),
-		router:         router,
-		cache:          make(map[int64]cachedFastFlush),
+		allowDDL:             true,
+		partitionZero:        partitionZero,
+		outputRawChangeEvent: replicaConfig.Sink.KafkaConfig.GetOutputRawChangeEvent(),
+		router:               router,
+		cache:                make(map[int64]cachedFastFlush),
 	}
 }
 
@@ -104,7 +107,7 @@ func (p *FastFlushPolicy) AllowTable(info *common.TableInfo, partitionID int32) 
 	if p == nil {
 		return true
 	}
-	if !p.allowDDL || (p.partitionZero && partitionID != 0) {
+	if !p.allowDDL || p.gateDML || (p.partitionZero && partitionID != 0) {
 		return false
 	}
 	if p.router == nil {
@@ -123,7 +126,7 @@ func (p *FastFlushPolicy) AllowTable(info *common.TableInfo, partitionID int32) 
 	case *partition.TablePartitionGenerator:
 		allowed = true
 	case *partition.IndexValuePartitionGenerator:
-		allowed = p.allowHandleKey && g.IndexName == "" && !hasSecondaryUniqueKey(info)
+		allowed = !p.partitionZero && !p.outputRawChangeEvent && g.IndexName == "" && !hasSecondaryUniqueKey(info)
 	default:
 		allowed = false
 	}
