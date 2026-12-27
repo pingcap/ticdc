@@ -97,6 +97,9 @@ type TableInfo struct {
 	// HasPKOrNotNullUK indicates whether the table has a primary key or a not-null unique key.
 	// If you want to check whether the table is eligible, please use the IsEligible method.
 	HasPKOrNotNullUK bool `json:"has-pk-or-not-null-uk"`
+	// UnknownIndexPrefixes marks decoded schemas that cannot distinguish a
+	// full string index from a prefix index. It is local to the consumer.
+	UnknownIndexPrefixes bool `json:"-"`
 
 	View *model.ViewInfo `json:"view"`
 
@@ -188,6 +191,7 @@ func (ti *TableInfo) CloneWithRouting(targetSchema, targetTable string) *TableIn
 		ActiveActiveTable: ti.ActiveActiveTable,
 		SoftDeleteTable:   ti.SoftDeleteTable,
 	}
+	cloned.UnknownIndexPrefixes = ti.UnknownIndexPrefixes
 	cloned.TableName.TargetSchema = targetSchema
 	cloned.TableName.TargetTable = targetTable
 

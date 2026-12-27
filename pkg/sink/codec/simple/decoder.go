@@ -442,7 +442,10 @@ func newTableInfo(m *TableSchema) *commonType.TableInfo {
 		}
 		commonType.SetHandleKeyFlags(tidbTableInfo)
 	}
-	return commonType.NewTableInfo4Decoder(schema, tidbTableInfo)
+	info := commonType.NewTableInfo4Decoder(schema, tidbTableInfo)
+	// Both JSON and Avro carry the index column names but omit prefix lengths.
+	info.UnknownIndexPrefixes = true
+	return info
 }
 
 func (d *Decoder) buildDDLEvent(msg *message) *commonEvent.DDLEvent {

@@ -16,12 +16,14 @@ package causality
 import (
 	"encoding/binary"
 	"hash/fnv"
+	"unicode/utf8"
 
 	"github.com/pingcap/log"
 	"github.com/pingcap/ticdc/pkg/common"
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/ordering"
 	"github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/parser/charset"
 	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/chunk"
@@ -144,17 +146,27 @@ func genKeyList(
 
 		if types.IsString(info.GetType()) {
 			collator, ok := conflictCollators[info.GetCollate()]
+			unknownPrefix := tableInfo.UnknownIndexPrefixes && indexColumn.Length == 0
+			if unknownPrefix && (!ok || !collate.IsBinCollation(info.GetCollate())) {
+				// A collation can equate different character sequences. Use a
+				// constant for this column and retain the other index parts.
+				key = append(key, 0)
+				continue
+			}
 			if !ok {
 				return indexKey
 			}
 			// Match TiDB's index encoding: truncate by characters (or bytes
 			// for binary/ASCII columns), then apply the collation's weights.
 			datum := row.GetDatum(offsetIdx, &info.FieldType)
-			// Consumer and redo schemas leave Length at zero when omitted.
 			if indexColumn.Length > 0 {
 				tablecodec.TruncateIndexValue(&datum, indexColumn, info)
 			}
-			key = append(key, collator.ImmutableKey(datum.GetString())...)
+			str := datum.GetString()
+			if unknownPrefix {
+				str = shortestIndexPrefix(str, info)
+			}
+			key = append(key, collator.ImmutableKey(str)...)
 		} else {
 			key = append(key, common.ColumnValueString(value)...)
 		}
@@ -165,4 +177,17 @@ func genKeyList(
 	}
 	key = append(key, indexKey...)
 	return key
+}
+
+// With a binary collation, equal index entries agree on at least the first
+// character (byte for binary strings), subject to the same space padding.
+func shortestIndexPrefix(s string, col *model.ColumnInfo) string {
+	if s == "" {
+		return ""
+	}
+	if col.GetCharset() == charset.CharsetBin || col.GetCharset() == charset.CharsetASCII {
+		return s[:1]
+	}
+	_, size := utf8.DecodeRuneInString(s)
+	return s[:size]
 }

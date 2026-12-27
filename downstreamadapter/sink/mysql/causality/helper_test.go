@@ -241,12 +241,15 @@ func TestConflictKeysSecondaryUniqueIndexes(t *testing.T) {
 		{name: "accent", collation: "utf8mb4_general_ci", values: [2]string{"e", "é"}, wantConflict: true},
 		{name: "case insensitive", collation: "utf8mb4_general_ci", values: [2]string{"A", "a"}, wantConflict: true},
 		{name: "pad space", collation: "utf8mb4_bin", values: [2]string{"key", "key "}, wantConflict: true},
+		{name: "padded prefix", collation: "utf8mb4_bin", values: [2]string{"", " x"}, prefix: 1, wantConflict: true},
 		{name: "case sensitive", collation: "utf8mb4_bin", values: [2]string{"A", "a"}},
 		{name: "no pad", collation: "utf8mb4_0900_bin", values: [2]string{"key", "key "}},
 		{name: "prefix", collation: "utf8mb4_bin", values: [2]string{"same-a", "same-b"}, prefix: 4, wantConflict: true},
 		{name: "unicode prefix", collation: "utf8mb4_bin", values: [2]string{"你好-a", "你好-b"}, prefix: 2, wantConflict: true},
 		{name: "different unicode prefixes", collation: "utf8mb4_bin", values: [2]string{"你-a", "好-b"}, prefix: 1},
 		{name: "prefix and accent", collation: "utf8mb4_general_ci", values: [2]string{"e-a", "é-b"}, prefix: 1, wantConflict: true},
+		{name: "prefix with expanding character", collation: "utf8mb4_unicode_ci", values: [2]string{"ß", "ss-x"}, prefix: 2, wantConflict: true},
+		{name: "prefix and distinct suffixes", collation: "utf8mb4_general_ci", values: [2]string{"e-a", "é-b"}, prefix: 1, composite: true, suffixes: [2]int64{1, 2}},
 		{name: "composite prefix", collation: "utf8mb4_bin", values: [2]string{"same-a", "same-b"}, prefix: 4, composite: true, wantConflict: true},
 		{name: "different composite suffixes", collation: "utf8mb4_bin", values: [2]string{"same-a", "same-b"}, prefix: 4, composite: true, suffixes: [2]int64{1, 2}},
 		{name: "binary prefix", collation: "binary", values: [2]string{"\xc3\xa9-a", "\xc3\xaa-b"}, prefix: 1, wantConflict: true},
@@ -384,6 +387,20 @@ func TestConflictKeysSecondaryUniqueIndexes(t *testing.T) {
 				return false
 			}
 			require.Equal(t, tc.wantConflict, hasConflict(ConflictKeys(events[1], nil), ConflictKeys(events[3], nil)))
+			if tc.prefix > 0 {
+				// Reconstruct the same index without the prefix length, as
+				// Simple does. Events within a physical table rely on the
+				// sink's own conflict detector even without a table ID change.
+				decoded := info.Clone()
+				decoded.Indices[1].Columns[0].Length = 0
+				schema := common.NewTableInfo4Decoder("test", decoded)
+				schema.UnknownIndexPrefixes = true
+				deleteRow := makeEvent(common.RowTypeDelete, 1, tc.values[0], tc.suffixes[0])
+				insertRow := makeEvent(common.RowTypeInsert, 2, tc.values[1], tc.suffixes[1])
+				deleteRow.TableInfo, insertRow.TableInfo = schema, schema
+				require.Equal(t, tc.wantConflict, hasConflict(ConflictKeys(deleteRow, nil), ConflictKeys(insertRow, nil)))
+				require.Zero(t, schema.GetIndex("uk").Columns[0].Length)
+			}
 			redoKeys := func(event *commonEvent.DMLEvent) map[uint64]struct{} {
 				row, ok := event.GetNextRow()
 				require.True(t, ok)

@@ -506,14 +506,6 @@ func (c *Conductor) deleteSchemaTableSources(schema string) {
 	})
 }
 
-func (c *Conductor) rowBlocked(tableID int64, entry queuedDML) bool {
-	if c.rowBlockedByDDL(tableID, entry) {
-		return true
-	}
-	info := entry.event.TableInfo
-	return c.canFastFlushTable(tableID, info, entry.partition) && c.waiting.hasTable(info)
-}
-
 func (c *Conductor) parkQueue(q *tableQueue) {
 	if q.heapIndex >= 0 {
 		heap.Remove(c.queueHeap(q), q.heapIndex)
@@ -522,16 +514,23 @@ func (c *Conductor) parkQueue(q *tableQueue) {
 }
 
 func (c *Conductor) syncTable(q *tableQueue) {
-	if c.rowBlocked(q.tableID, q.entries[0]) {
+	head := q.entries[0]
+	gated := !c.canFastFlushTable(q.tableID, head.event.TableInfo, head.partition)
+	if c.rowBlockedByDDL(q.tableID, head) || (!gated && c.waiting.hasTable(head.event.TableInfo)) {
 		c.parkQueue(q)
 		return
 	}
+	// A filtered rename can keep the physical ID but change the routing
+	// rule. An earlier row arriving on another partition may replace the head.
 	if q.heapIndex >= 0 {
-		heap.Fix(c.queueHeap(q), q.heapIndex)
-		return
+		if q.gated == gated {
+			heap.Fix(c.queueHeap(q), q.heapIndex)
+			return
+		}
+		heap.Remove(c.queueHeap(q), q.heapIndex)
 	}
 	delete(c.parkedDML, q.tableID)
-	q.gated = !c.canFastFlushTable(q.tableID, q.entries[0].event.TableInfo, q.entries[0].partition)
+	q.gated = gated
 	heap.Push(c.queueHeap(q), q)
 }
 

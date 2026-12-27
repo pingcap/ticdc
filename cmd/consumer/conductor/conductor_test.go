@@ -28,6 +28,7 @@ import (
 	"github.com/pingcap/ticdc/cmd/consumer/source"
 	"github.com/pingcap/ticdc/cmd/consumer/writer"
 	"github.com/pingcap/ticdc/downstreamadapter/sink/columnselector"
+	"github.com/pingcap/ticdc/downstreamadapter/sink/eventrouter"
 	sinkmock "github.com/pingcap/ticdc/downstreamadapter/sink/mock"
 	"github.com/pingcap/ticdc/pkg/cloudstorage"
 	"github.com/pingcap/ticdc/pkg/common"
@@ -49,6 +50,13 @@ type stubReader int32
 func (r stubReader) Read(context.Context) ([]*source.Payload, error) { return nil, nil }
 func (r stubReader) Partitions() int32                               { return int32(r) }
 func (r stubReader) Close()                                          {}
+
+type routedReader struct {
+	stubReader
+	router *eventrouter.EventRouter
+}
+
+func (r routedReader) EventRouter() *eventrouter.EventRouter { return r.router }
 
 type stubPauserReader struct {
 	stubReader
@@ -181,9 +189,10 @@ type simpleTestHarness struct {
 	enc   codecCommon.EventEncoder
 }
 
-func newSimpleTestConductor(t *testing.T, partitions int32) *simpleTestHarness {
+func newSimpleTestConductor(t *testing.T, partitions int32, format codecCommon.EncodingFormatType) *simpleTestHarness {
 	t.Helper()
 	cfg := codecCommon.NewConfig(config.ProtocolSimple)
+	cfg.EncodingFormat = format
 	enc, err := simple.NewEncoder(cfg, nil)
 	require.NoError(t, err)
 	group := startDecodeGroup(t, "kafka://127.0.0.1:9092/topic", cfg)
@@ -449,7 +458,7 @@ func TestConductorSimpleWaitingWatermarkAndWakeup(t *testing.T) {
 	t1V1 := newTestTableInfo(1, "t1", 50, "id", "v")
 	t1V2 := newTestTableInfo(1, "t1", 350, "id", "v", "c")
 
-	h := newSimpleTestConductor(t, 2)
+	h := newSimpleTestConductor(t, 2, codecCommon.EncodingFormatJSON)
 	c, enc := h.c, h.enc
 	bootMsg, err := enc.EncodeDDLEvent(codec.NewBootstrapDDLEvent(t1V1))
 	require.NoError(t, err)
@@ -511,7 +520,7 @@ func TestConductorSimpleFilteredTruncate(t *testing.T) {
 		{"later bootstrap after another truncate", 300},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			h := newSimpleTestConductor(t, 1)
+			h := newSimpleTestConductor(t, 1, codecCommon.EncodingFormatJSON)
 			old := newTestTableInfo(100, "t", 50, "id")
 			next := newTestTableInfo(200, "t", 50, "id")
 			decodeBootstrap := func(info *common.TableInfo) *decode.Future {
@@ -551,27 +560,164 @@ func TestConductorSimpleFilteredTruncate(t *testing.T) {
 			require.Same(t, first.TableInfo, second.TableInfo)
 			require.Equal(t, tc.cachedID, first.TableInfo.TableName.TableID)
 
-			synctest.Test(t, func(t *testing.T) {
-				target := sinkmock.NewMockSink(gomock.NewController(t))
-				var submitted []*event.DMLEvent
-				target.EXPECT().AddDMLEvent(gomock.Any()).Do(func(dml *event.DMLEvent) {
-					submitted = append(submitted, dml)
-				}).Times(2)
-				w := writer.NewWithSink(target, config.ProtocolSimple)
-				done := make(chan error, 1)
-				go func() { done <- h.c.flush(t.Context(), w) }()
-				synctest.Wait()
-				require.Equal(t, []*event.DMLEvent{first}, submitted)
-				require.Empty(t, done)
-				first.PostFlush()
-				synctest.Wait()
-				require.Len(t, submitted, 2)
-				require.Same(t, second, submitted[1])
-				require.NoError(t, <-done)
-				second.PostFlush()
-			})
+			requireSimpleWriteOrder(t, h.c, first, second)
 		})
 	}
+}
+
+func requireSimpleWriteOrder(t *testing.T, c *Conductor, first, second *event.DMLEvent, independent ...*event.DMLEvent) {
+	t.Helper()
+	synctest.Test(t, func(t *testing.T) {
+		target := sinkmock.NewMockSink(gomock.NewController(t))
+		var submitted []*event.DMLEvent
+		target.EXPECT().AddDMLEvent(gomock.Any()).Do(func(dml *event.DMLEvent) {
+			submitted = append(submitted, dml)
+		}).Times(2 + len(independent))
+		w := writer.NewWithSink(target, config.ProtocolSimple)
+		done := make(chan error, 1)
+		go func() { done <- c.flush(t.Context(), w) }()
+		synctest.Wait()
+		require.Equal(t, append([]*event.DMLEvent{first}, independent...), submitted)
+		require.Empty(t, done)
+		first.PostFlush()
+		synctest.Wait()
+		require.Len(t, submitted, 2+len(independent))
+		require.Same(t, second, submitted[len(submitted)-1])
+		require.NoError(t, <-done)
+		for _, dml := range submitted[1:] {
+			dml.PostFlush()
+		}
+	})
+}
+
+func TestConductorSimpleFilteredTruncatePartition(t *testing.T) {
+	// PRIMARY KEY (p, id), UNIQUE KEY uk (p, v(1)), PARTITION BY HASH(p).
+	intType := types.NewFieldType(mysql.TypeLong)
+	intType.AddFlag(mysql.PriKeyFlag | mysql.NotNullFlag)
+	strType := types.NewFieldType(mysql.TypeVarchar)
+	strType.SetFlen(8)
+	strType.SetCharset("utf8mb4")
+	strType.SetCollate("utf8mb4_bin")
+	info := common.WrapTableInfo("test", &model.TableInfo{
+		ID: 100, Name: ast.NewCIStr("t"), UpdateTS: 50, IsCommonHandle: true,
+		Columns: []*model.ColumnInfo{
+			{ID: 1, Offset: 0, Name: ast.NewCIStr("p"), State: model.StatePublic, FieldType: *intType},
+			{ID: 2, Offset: 1, Name: ast.NewCIStr("id"), State: model.StatePublic, FieldType: *intType},
+			{ID: 3, Offset: 2, Name: ast.NewCIStr("v"), State: model.StatePublic, FieldType: *strType},
+		},
+		Indices: []*model.IndexInfo{
+			{ID: 1, Name: ast.NewCIStr("PRIMARY"), Primary: true, Unique: true, State: model.StatePublic, Columns: []*model.IndexColumn{
+				{Name: ast.NewCIStr("p"), Offset: 0, Length: types.UnspecifiedLength},
+				{Name: ast.NewCIStr("id"), Offset: 1, Length: types.UnspecifiedLength},
+			}},
+			{ID: 2, Name: ast.NewCIStr("uk"), Unique: true, State: model.StatePublic, Columns: []*model.IndexColumn{
+				{Name: ast.NewCIStr("p"), Offset: 0, Length: types.UnspecifiedLength},
+				{Name: ast.NewCIStr("v"), Offset: 2, Length: 1},
+			}},
+		},
+	})
+	for _, format := range []codecCommon.EncodingFormatType{codecCommon.EncodingFormatJSON, codecCommon.EncodingFormatAvro} {
+		t.Run(string(format), func(t *testing.T) {
+			h := newSimpleTestConductor(t, 1, format)
+			boot, err := h.enc.EncodeDDLEvent(codec.NewBootstrapDDLEvent(info))
+			require.NoError(t, err)
+			h.acceptPayloads(t, &source.Payload{Value: boot.Value})
+			insert := func(physicalID int64, ts uint64, p, id int64, v string) *event.DMLEvent {
+				dml := newInsertDML(info, ts, p, id)
+				dml.Rows.AppendString(2, v)
+				dml.PhysicalTableID = physicalID
+				h.acceptPayloads(t, &source.Payload{Value: encodeSimpleRow(t, h.enc, dml, ts)})
+				require.Contains(t, h.c.pendingDML, physicalID)
+				return h.c.pendingDML[physicalID].entries[0].event
+			}
+			first := insert(201, 100, 1, 10, "aa")
+			other := insert(202, 110, 2, 10, "aa")
+			// TRUNCATE PARTITION p1 changes only the physical ID. The new
+			// primary key is different but the unique key is still (1, 'a').
+			second := insert(301, 200, 1, 20, "ab")
+			require.Zero(t, first.TableInfo.GetIndex("uk").Columns[1].Length)
+			requireSimpleWriteOrder(t, h.c, first, second, other)
+		})
+	}
+}
+
+func TestConductorSimpleIndexRoutingOrder(t *testing.T) {
+	cfg := config.GetDefaultReplicaConfig()
+	cfg.Sink.DispatchRules = []*config.DispatchRule{{Matcher: []string{"test.t"}, PartitionRule: "index-value"}}
+	router, err := eventrouter.NewEventRouter(cfg.Sink, true, "topic", false, false)
+	require.NoError(t, err)
+	reader := routedReader{stubReader: 16, router: router}
+	policy := NewFastFlushPolicy(source.KindKafka, reader, config.ProtocolSimple, cfg)
+	c := New(reader, nil, 0, policy)
+	w, rec := newRecordingWriter(t)
+
+	// The handle values have the same indexed prefix but Kafka hashes the
+	// complete values. Deliver the replacement row on the fast stream first.
+	ft := types.NewFieldType(mysql.TypeVarchar)
+	ft.SetCharset("utf8mb4")
+	ft.SetCollate("utf8mb4_bin")
+	ft.AddFlag(mysql.PriKeyFlag | mysql.NotNullFlag)
+	schema := &model.TableInfo{
+		ID: 301, Name: ast.NewCIStr("t"), UpdateTS: 50, IsCommonHandle: true,
+		Columns: []*model.ColumnInfo{{ID: 1, Name: ast.NewCIStr("v"), State: model.StatePublic, FieldType: *ft}},
+		Indices: []*model.IndexInfo{{
+			ID: 1, Name: ast.NewCIStr("PRIMARY"), Primary: true, Unique: true, State: model.StatePublic,
+			Columns: []*model.IndexColumn{{Name: ast.NewCIStr("v"), Offset: 0}},
+		}},
+	}
+	info := common.NewTableInfo4Decoder("test", schema)
+	info.UnknownIndexPrefixes = true
+	accept := func(dml *event.DMLEvent) int32 {
+		row, ok := dml.GetNextRow()
+		require.True(t, ok)
+		dml.Rewind()
+		generator := router.GetPartitionGenerator("test", dml.TableInfo.GetTableName())
+		part, _, err := generator.GeneratePartitionIndexAndKey(&row, reader.Partitions(), dml.TableInfo, dml.CommitTs)
+		require.NoError(t, err)
+		c.acceptEvent(dml, part)
+		return part
+	}
+	insert := func(info *common.TableInfo, physicalID int64, ts uint64, val string) int32 {
+		dml := newInsertDML(info, ts)
+		dml.Rows.AppendString(0, val)
+		dml.PhysicalTableID = physicalID
+		return accept(dml)
+	}
+	advanceAll := func(ts uint64) {
+		for i := range reader.Partitions() {
+			c.advanceWatermark(ts, i)
+		}
+	}
+	fast := insert(info, 301, 200, "ab")
+	c.advanceWatermark(200, fast)
+	accept(newInsertDML(newTestTableInfo(400, "other", 50, "id"), 210, 1))
+	require.NoError(t, c.flush(t.Context(), w))
+	require.Equal(t, []string{"other:dml@210#1"}, rec.snapshot())
+	slow := insert(info, 201, 100, "aa")
+	require.NotEqual(t, fast, slow)
+	advanceAll(220)
+	require.NoError(t, c.flush(t.Context(), w))
+	require.Equal(t, []string{"other:dml@210#1", "t:dml@100#1", "t:dml@200#1"}, rec.snapshot())
+
+	// A filtered rename can change a split stream to a table-routed one.
+	// Reclassify the queue when the late pre-rename row becomes its head.
+	rec.reset()
+	next := schema.Clone()
+	next.Name = ast.NewCIStr("renamed")
+	renamed := common.NewTableInfo4Decoder("test", next)
+	renamed.UnknownIndexPrefixes = true
+	insert(renamed, 301, 350, "cd")
+	insert(info, 301, 300, "bc")
+	require.NoError(t, c.flush(t.Context(), w))
+	require.Empty(t, rec.snapshot())
+	advanceAll(310)
+	require.NoError(t, c.flush(t.Context(), w))
+	require.Equal(t, []string{"t:dml@300#1", "renamed:dml@350#1"}, rec.snapshot())
+
+	// A new integer handle cannot establish how earlier rows were routed.
+	require.False(t, policy.AllowTable(newTestTableInfo(500, "t", 400, "id"), 0))
+	require.True(t, NewFastFlushPolicy(source.KindKafka, stubReader(1), config.ProtocolSimple, cfg).AllowTable(info, 0))
+	require.True(t, NewFastFlushPolicy(source.KindKafka, reader, config.ProtocolOpen, cfg).AllowTable(info, 0))
 }
 
 func TestConductorFastFlushPerTablePruneAndGatedTables(t *testing.T) {
@@ -692,7 +838,7 @@ func TestConductorRunAdvancesCheckpointWhenIdle(t *testing.T) {
 	t1Info := newTestTableInfo(1, "t1", 100, "id", "v")
 	dml1 := newInsertDML(t1Info, 100, 1, 10)
 
-	h := newSimpleTestConductor(t, 1)
+	h := newSimpleTestConductor(t, 1, codecCommon.EncodingFormatJSON)
 	bootMsg, err := h.enc.EncodeDDLEvent(codec.NewBootstrapDDLEvent(t1Info))
 	require.NoError(t, err)
 	dmlVal := encodeSimpleRow(t, h.enc, dml1, 100)
