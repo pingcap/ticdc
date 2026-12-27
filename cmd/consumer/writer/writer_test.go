@@ -345,6 +345,47 @@ func TestWriterAsyncBarriers(t *testing.T) {
 		require.NoError(t, <-done)
 		require.True(t, ddlStarted)
 		require.Empty(t, w.inFlightTables)
+		require.Empty(t, w.inFlightPhysicalTables)
+	})
+}
+
+func TestWriterFilteredRename(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// RENAME TABLE a TO b can leave both the ID and UpdateTS unchanged.
+		a := newTestTableInfo(1, "a", "id")
+		b := newTestTableInfo(1, "b", "id")
+		first := newInsertDML(a, 100, 1)
+		second := newInsertDML(a, 110, 2)
+		renamed := newInsertDML(b, 200, 3)
+
+		target := mock.NewMockSink(gomock.NewController(t))
+		var submitted []*event.DMLEvent
+		target.EXPECT().AddDMLEvent(gomock.Any()).Do(func(dml *event.DMLEvent) {
+			submitted = append(submitted, dml)
+		}).Times(3)
+
+		w := NewWithSink(target)
+		w.AddDML(first, 0)
+		w.AddDML(second, 0)
+		w.AddDML(renamed, 0)
+		done := make(chan error, 1)
+		go func() { done <- w.Flush(t.Context()) }()
+		synctest.Wait()
+		require.Equal(t, []*event.DMLEvent{first, second}, submitted)
+
+		// The sink must never have writes for both names in the same batch.
+		second.PostFlush()
+		synctest.Wait()
+		require.Len(t, submitted, 2)
+		require.Empty(t, done)
+		first.PostFlush()
+		synctest.Wait()
+		require.Len(t, submitted, 3)
+		require.Same(t, renamed, submitted[2])
+		require.NoError(t, <-done)
+		renamed.PostFlush()
+		require.Empty(t, w.inFlightTables)
+		require.Empty(t, w.inFlightPhysicalTables)
 	})
 }
 

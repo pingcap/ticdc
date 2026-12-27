@@ -92,6 +92,9 @@ type Writer struct {
 	// inFlightTables groups all partitions by name so a table ID or schema
 	// change waits for earlier writes even when the DDL was filtered out.
 	inFlightTables map[event.SchemaTableName]*inFlightTable
+	// inFlightPhysicalTables keeps each physical ID bound to its current
+	// table name until all writes for that ID have finished.
+	inFlightPhysicalTables map[int64]inFlightPhysicalTable
 	// inFlightBytes sums encoded bytes across active in-flight DML submissions.
 	inFlightBytes int64
 	// waitCh wakes waitUntil when an in-flight batch completes.
@@ -120,12 +123,13 @@ func New(ctx context.Context, downstreamURI string, replicaConfig *config.Replic
 // NewWithSink creates a writer backed by target.
 func NewWithSink(target sink.Sink) *Writer {
 	return &Writer{
-		target:         target,
-		mutations:      newMutationStore(),
-		inFlight:       make(map[uint64]inFlightDML),
-		inFlightTables: make(map[event.SchemaTableName]*inFlightTable),
-		waitCh:         make(chan struct{}, 1),
-		doneCh:         make(chan struct{}, 1),
+		target:                 target,
+		mutations:              newMutationStore(),
+		inFlight:               make(map[uint64]inFlightDML),
+		inFlightTables:         make(map[event.SchemaTableName]*inFlightTable),
+		inFlightPhysicalTables: make(map[int64]inFlightPhysicalTable),
+		waitCh:                 make(chan struct{}, 1),
+		doneCh:                 make(chan struct{}, 1),
 	}
 }
 
@@ -346,9 +350,15 @@ func (w *Writer) submitDML(ctx context.Context, item pendingDML) error {
 	dml := item.dml
 	partition := item.partition
 	incomingBytes := dmlBytes(dml)
-	name := logicalTableName(dml.TableInfo)
 	if err := w.waitUntil(ctx, func() bool {
-		table := w.inFlightTables[name]
+		// A filtered rename can preserve both physical ID and UpdateTS.
+		// MySQL batches by those fields and uses the first event's table name.
+		// An active ID points to its entry in inFlightTables and sameTableSchema
+		// checks the name, so only a new ID needs a separate lookup by name.
+		table := w.inFlightPhysicalTables[dml.PhysicalTableID].table
+		if table == nil {
+			table = w.inFlightTables[logicalTableName(dml.TableInfo)]
+		}
 		schemaReady := table == nil || sameTableSchema(table.schema, dml.TableInfo)
 		// Allow one event when empty so a large transaction never deadlocks.
 		capacityReady := len(w.inFlight) == 0 || w.inFlightBytes+incomingBytes <= defaultMaxInFlightBytes
