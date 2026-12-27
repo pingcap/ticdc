@@ -14,11 +14,13 @@
 package filter
 
 import (
+	"strconv"
 	"strings"
 
 	bf "github.com/pingcap/ticdc/pkg/binlog-filter"
 	"github.com/pingcap/ticdc/pkg/config"
 	"github.com/pingcap/ticdc/pkg/errors"
+	"github.com/pingcap/tidb/pkg/meta/metadef"
 	timodel "github.com/pingcap/tidb/pkg/meta/model"
 	tifilter "github.com/pingcap/tidb/pkg/util/filter"
 	tfilter "github.com/pingcap/tidb/pkg/util/table-filter"
@@ -32,10 +34,20 @@ func IsSysSchema(db string) bool {
 	// string only in this PR: https://github.com/pingcap/tidb/pull/62657 .
 	// So we should convert the db parameter to lowercase here
 	db = strings.ToLower(db)
-	// BR reserves this namespace for temporary system/restore checkpoints.
-	// These are control data, including when the changefeed uses *.*.
-	if strings.HasPrefix(db, brTemporarySchemaPrefix) {
-		return true
+	if name, ok := strings.CutPrefix(db, brTemporarySchemaPrefix); ok {
+		if metadef.IsSystemRelatedDB(name) {
+			return true
+		}
+		// BR appends a numeric restore ID to its checkpoint schemas.
+		if i := strings.LastIndexByte(name, '_'); i >= 0 {
+			if _, err := strconv.ParseUint(name[i+1:], 10, 64); err == nil {
+				name = name[:i]
+			}
+		}
+		switch name {
+		case "log_restore_checkpoint", "snapshot_restore_checkpoint", "custom_sst_restore_checkpoint":
+			return true
+		}
 	}
 
 	switch db {

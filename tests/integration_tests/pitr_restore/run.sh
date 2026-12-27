@@ -40,8 +40,8 @@ function backup_ready() {
 	br log status --pd "$DOWN_PD_HOST:$DOWN_PD_PORT" --task-name "$TASK" --json \
 		--log-file "$WORK_DIR/log-status-detail.log" >"$WORK_DIR/log-status.json"
 	local checkpoint
-	checkpoint=$(jq -r '.[0].checkpoint // 0' "$WORK_DIR/log-status.json")
-	[ "$checkpoint" -ge "$RESTORE_TS" ]
+	checkpoint=$(sed -nE 's/.*"checkpoint"[[:space:]]*:[[:space:]]*([0-9]+).*/\1/p' "$WORK_DIR/log-status.json")
+	[ "$checkpoint" -ge "$LOG_END_TS" ]
 }
 
 function paused_after_persistence() {
@@ -57,6 +57,35 @@ function feed_caught_up() {
 	curl --fail --silent --max-time 5 "http://$CDC_ADDR/api/v2/changefeeds/pitr-gate" >"$WORK_DIR/feed.json"
 	[ "$(jq -r '.state' "$WORK_DIR/feed.json")" = "normal" ] &&
 		[ "$(feed_checkpoint "$WORK_DIR/feed.json")" -ge "$FINISH_TS" ]
+}
+
+function feed_stopped() {
+	curl --fail --silent --max-time 5 "http://$CDC_ADDR/api/v2/changefeeds/pitr-gate" >"$WORK_DIR/feed.json" &&
+		[ "$(jq -r '.state' "$WORK_DIR/feed.json")" = "stopped" ]
+}
+
+function test_old_table_backlog() {
+	# The original subscription already covers the historical log interval.
+	cdc_cli_changefeed pause --server "$CDC_ADDR" -c pitr-gate
+	wait_for 30 feed_stopped
+	[ "$(feed_checkpoint "$WORK_DIR/feed.json")" -ge "$LOG_END_TS" ]
+	query "$UP_TIDB_PORT" 'INSERT INTO pitr_gate.backlog VALUES(2,20)'
+	[ "$(query "$DOWN_TIDB_PORT" 'SELECT COUNT(*) FROM pitr_gate.backlog WHERE id=2')" = "0" ]
+
+	br restore point --pd "$UP_PD_HOST_1:$UP_PD_PORT_1" --filter 'pitr_gate.backlog' \
+		--start-ts "$RESTORE_TS" --restored-ts "$LOG_END_TS" -s "local://$WORK_DIR/log-backup" \
+		--concurrency 2 --log-file "$WORK_DIR/log-only-detail.log" >"$WORK_DIR/log-only.log" 2>&1
+	# The first new write requires the restored schema. Neither INSERT can mask the other.
+	query "$UP_TIDB_PORT" 'INSERT INTO pitr_gate.backlog VALUES(3,30,33)'
+	FINISH_TS=$(query "$UP_TIDB_PORT" 'BEGIN; SELECT @@tidb_current_ts; COMMIT')
+	kill -KILL "$(get_cdc_pid 127.0.0.1 18300)"
+	run_cdc_server --workdir "$WORK_DIR" --binary "$CDC_BINARY" --addr "$CDC_ADDR" \
+		--logsuffix -backlog --data-dir "$WORK_DIR/cdc_data" --failpoint ''
+	wait_for 30 feed_stopped
+	cdc_cli_changefeed resume --server "$CDC_ADDR" -c pitr-gate
+	wait_for 60 feed_caught_up
+	[ "$(query "$DOWN_TIDB_PORT" 'SELECT GROUP_CONCAT(CONCAT(id,":",v,":",extra) ORDER BY id)
+		FROM pitr_gate.backlog')" = "1:10:7,2:20:7,3:30:33" ]
 }
 
 function normal_arrived() {
@@ -117,6 +146,8 @@ function main() {
 	# The downstream doubles as the tiny backup source. It already contains
 	# exactly the restored baseline, so a third TiDB cluster is unnecessary.
 	query "$DOWN_TIDB_PORT" 'CREATE DATABASE pitr_gate;
+		CREATE TABLE pitr_gate.backlog(id INT PRIMARY KEY, v INT);
+		INSERT INTO pitr_gate.backlog VALUES(1,10);
 		CREATE TABLE pitr_gate.parent(id INT PRIMARY KEY, v INT);
 		INSERT INTO pitr_gate.parent VALUES(1,10),(2,20),(3,30);'
 	br log start --pd "$DOWN_PD_HOST:$DOWN_PD_PORT" --task-name "$TASK" \
@@ -135,6 +166,9 @@ function main() {
 		CREATE TABLE pitr_gate.original(id INT PRIMARY KEY, obsolete INT, v INT);
 		INSERT INTO pitr_gate.original VALUES(1,100,10);'
 	RESTORE_TS=$(query "$DOWN_TIDB_PORT" 'BEGIN; SELECT @@tidb_current_ts; COMMIT')
+	# Reserve one schema change for a second, log-only restore into an existing table.
+	query "$DOWN_TIDB_PORT" 'ALTER TABLE pitr_gate.backlog ADD COLUMN extra INT NOT NULL DEFAULT 7'
+	LOG_END_TS=$(query "$DOWN_TIDB_PORT" 'BEGIN; SELECT @@tidb_current_ts; COMMIT')
 	wait_for 60 backup_ready
 	br log stop --pd "$DOWN_PD_HOST:$DOWN_PD_PORT" --task-name "$TASK" \
 		--log-file "$WORK_DIR/log-stop-detail.log" >"$WORK_DIR/log-stop.log" 2>&1
@@ -188,6 +222,7 @@ function main() {
 	wait_for 60 feed_caught_up
 	wait_for 15 normal_arrived
 	test_restored_table_lifecycle
+	test_old_table_backlog
 
 	sed -e "s/port = 3306/port = ${DOWN_TIDB_PORT}/" \
 		-e "s/port = 4000/port = ${UP_TIDB_PORT}/" \

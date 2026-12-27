@@ -539,19 +539,10 @@ func (s *schemaStore) RegisterTable(ctx context.Context, keyspaceMeta common.Key
 	if err := store.waitResolvedTs(ctx, tableID, startTs, 5*time.Second); err != nil {
 		return err
 	}
-	if store.dataStorage.isCatalogRefreshAt(tableID, startTs) {
-		var safePoint uint64
-		if kerneltype.IsClassic() {
-			// A service safepoint can be ahead of actual GC. Read PD's
-			// monotonic GC safepoint without advancing it.
-			safePoint, err = s.pdCli.UpdateGCSafePoint(ctx, 0) //nolint:staticcheck // Required for TiDB 8.5 compatibility.
-		} else {
-			state, gcErr := s.pdCli.GetGCStatesClient(keyspaceMeta.ID).GetGCState(ctx)
-			err = gcErr
-			safePoint = state.TxnSafePoint
-		}
+	if store.dataStorage.isRestoreDDLAt(tableID, startTs) {
+		safePoint, err := store.dataStorage.restoreSafePoint(ctx)
 		if err != nil {
-			return errors.WrapError(errors.ErrPDEtcdAPIError, err)
+			return err
 		}
 		if startTs < safePoint {
 			// GC loss belongs to this registration, not to shared schema ingestion.

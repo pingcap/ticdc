@@ -200,7 +200,11 @@ func TestBRRepairKeepsSchedulingOnReplay(t *testing.T) {
 			require.Equal(t, []int64{create.TableID}, events[0].NeedDroppedTables.TableIDs)
 			require.True(t, events[1].NotSync)
 			require.Len(t, events[1].NeedAddedTables, 1)
-			require.Equal(t, create.TableID, events[1].NeedAddedTables[0].TableID)
+			add := events[1].NeedAddedTables[0]
+			require.Equal(t, create.TableID, add.TableID)
+			require.True(t, add.Restored)
+			require.True(t, p.isRestoreDDLAt(add.TableID, events[1].FinishedTs))
+			require.False(t, p.isRestoreDDLAt(add.TableID, end))
 		}
 		snapshot, err := p.getAllPhysicalTables(end, f, nil)
 		require.NoError(t, err)

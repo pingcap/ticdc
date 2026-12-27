@@ -32,6 +32,7 @@ import (
 	appcontext "github.com/pingcap/ticdc/pkg/common/context"
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/config"
+	"github.com/pingcap/ticdc/pkg/config/kerneltype"
 	"github.com/pingcap/ticdc/pkg/encryption"
 	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/filter"
@@ -182,6 +183,26 @@ func newPersistentStorage(
 
 func (p *persistentStorage) getGcSafePoint(ctx context.Context) (uint64, error) {
 	return gc.UnifyGetServiceGCSafepoint(ctx, p.pdCli, p.keyspaceID, defaultSchemaStoreGcServiceID)
+}
+
+// A service safepoint may be ahead of actual GC. On legacy PD a zero
+// update reads the monotonic GC safepoint without advancing it.
+func (p *persistentStorage) restoreSafePoint(ctx context.Context) (uint64, error) {
+	client := p.pdCli
+	if kerneltype.IsNextGen() {
+		if !config.GetGlobalServerConfig().EnableLegacySafePoint {
+			state, err := client.GetGCStatesClient(p.keyspaceID).GetGCState(ctx)
+			return state.TxnSafePoint, errors.WrapError(errors.ErrPDEtcdAPIError, err)
+		}
+		// Only the TiKV store's PD client is bound to the target keyspace.
+		store, ok := p.kvStorage.(kv.StorageWithPD)
+		if !ok {
+			return 0, errors.ErrAPIGetPDClientFailed.GenWithStackByArgs()
+		}
+		client = store.GetPDClient()
+	}
+	ts, err := client.UpdateGCSafePoint(ctx, 0) //nolint:staticcheck // TiDB 8.5 and legacy keyspace GC.
+	return ts, errors.WrapError(errors.ErrPDEtcdAPIError, err)
 }
 
 func (p *persistentStorage) initialize(ctx context.Context, gcSafePoint uint64) error {
@@ -1139,6 +1160,10 @@ func buildDDLEvent(rawEvent *PersistedDDLEvent, tableFilter filter.Filter, txnOr
 	ddl, ok, err := getDDLHandler(rawEvent).buildDDLEventFunc(rawEvent, tableFilter, tableID)
 	if rawEvent.BRMetadataOnly {
 		ddl.NotSync = true
+		// Rebuilding the last replication key can re-admit a retired table.
+		for i := range ddl.NeedAddedTables {
+			ddl.NeedAddedTables[i].Restored = true
+		}
 	}
 	if err == nil && ok && txnOrderMatcher != nil {
 		// A continuing dispatcher only changes its own schema. The trigger

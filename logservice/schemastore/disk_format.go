@@ -1027,7 +1027,7 @@ func loadAllPhysicalTablesAtTs(
 		}
 		// Recover snapshot boundaries even when downstream DDL timestamps
 		// are unavailable. Do not revalidate ordinary DDLs with today's filter.
-		if model.ActionType(ddlEvent.Type) == model.ActionRefreshMeta || ddlEvent.BRMetadataOnly {
+		if ddlEvent.isRestoreDDL() {
 			ddl, ok, err := buildDDLEvent(ddlEvent, tableFilter, nil, common.DDLSpanTableID)
 			if err != nil {
 				return nil, err

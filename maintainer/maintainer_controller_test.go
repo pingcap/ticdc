@@ -1771,7 +1771,17 @@ func TestFinishBootstrapReplacesTerminalSpanOfAddedTable(t *testing.T) {
 }
 
 func TestFinishBootstrapRetiresPreviousOwner(t *testing.T) {
+	for _, checkpoint := range []uint64{90, 120, 130} {
+		t.Run(fmt.Sprintf("checkpoint=%d", checkpoint), func(t *testing.T) {
+			testRetirePreviousOwner(t, checkpoint, 120)
+		})
+	}
+	t.Run("after GC", func(t *testing.T) { testRetirePreviousOwner(t, 130, 0) })
+}
+
+func testRetirePreviousOwner(t *testing.T, checkpoint, restoreTs uint64) {
 	const noRequest heartbeatpb.OperatorType = -1
+	wantStart := max(checkpoint, 120)
 	for _, op := range []heartbeatpb.OperatorType{
 		noRequest, heartbeatpb.OperatorType_O_Remove,
 		heartbeatpb.OperatorType_O_Move, heartbeatpb.OperatorType_O_Split, heartbeatpb.OperatorType_O_Merge,
@@ -1779,11 +1789,11 @@ func TestFinishBootstrapRetiresPreviousOwner(t *testing.T) {
 		t.Run(op.String(), func(t *testing.T) {
 			env := newMergeBootstrapTestEnv(t)
 			c := env.controller
-			c.startTs, c.splitter = 90, nil
+			c.startTs, c.splitter = checkpoint, nil
 			store := eventservice.NewMockSchemaStore()
 			store.SetResolvedTs(150)
 			store.SetTables([]commonEvent.Table{{
-				TableID: 1, SchemaID: 2, RestoreTs: 120,
+				TableID: 1, SchemaID: 2, RestoreTs: restoreTs,
 				SchemaTableName: &commonEvent.SchemaTableName{SchemaName: "dst", TableName: "t"},
 			}})
 			appcontext.SetService(appcontext.SchemaStore, store)
@@ -1799,7 +1809,11 @@ func TestFinishBootstrapRetiresPreviousOwner(t *testing.T) {
 			}
 			responses := env.bootstrapResponses(nil, old)
 			resp := responses[env.nodeID]
-			resp.CheckpointTs = 120
+			resp.CheckpointTs = wantStart
+			if restoreTs != 0 && checkpoint > restoreTs {
+				// The admission timestamp alone must also identify the old owner.
+				old.BlockState = nil
+			}
 			if op == heartbeatpb.OperatorType_O_Merge {
 				old.Span, old.ComponentStatus = env.sourceSpan1, heartbeatpb.ComponentState_WaitingMerge
 				other := env.bootstrapSpan(env.sourceDispatcherID2, env.sourceSpan2, heartbeatpb.ComponentState_WaitingMerge)
@@ -1816,14 +1830,14 @@ func TestFinishBootstrapRetiresPreviousOwner(t *testing.T) {
 			require.NoError(t, err)
 			require.NotNil(t, c.operatorController.GetOperator(env.sourceDispatcherID1))
 			// Until removal completes, the new owner must already block a
-			// database barrier and cap progress at the admission timestamp.
+			// database barrier and cap progress at the safe restart point.
 			require.Empty(t, c.spanController.GetTasksBySchemaID(1))
 			require.Len(t, c.spanController.GetTasksBySchemaID(2), 1)
 			require.Zero(t, c.barrier.blockedEvents.Len())
 			tasks := c.spanController.GetTasksByTableID(1)
 			require.Len(t, tasks, 1)
 			require.NotEqual(t, env.sourceDispatcherID1, tasks[0].ID)
-			require.EqualValues(t, 120, tasks[0].GetStatus().CheckpointTs)
+			require.EqualValues(t, wantStart, tasks[0].GetStatus().CheckpointTs)
 			require.EqualValues(t, 2, tasks[0].GetSchemaID())
 			if op == heartbeatpb.OperatorType_O_Move || op == heartbeatpb.OperatorType_O_Merge {
 				c.operatorController.OnNodeRemoved(env.nodeID)
@@ -1832,21 +1846,25 @@ func TestFinishBootstrapRetiresPreviousOwner(t *testing.T) {
 					ID: old.ID, ComponentStatus: heartbeatpb.ComponentState_Stopped, CheckpointTs: 100, Mode: common.DefaultMode,
 				}})
 			}
-			require.EqualValues(t, 120, c.GetMinCheckpointTs(150))
+			require.EqualValues(t, wantStart, c.GetMinCheckpointTs(150))
 			c.operatorController.Execute()
 			require.Nil(t, c.operatorController.GetOperator(env.sourceDispatcherID1))
 			require.Equal(t, tasks, c.spanController.GetTasksByTableID(1))
-			require.EqualValues(t, 120, c.GetMinCheckpointTs(150))
+			require.EqualValues(t, wantStart, c.GetMinCheckpointTs(150))
 		})
 	}
 }
 
 func TestFinishBootstrapRestoredSnapshotTable(t *testing.T) {
-	for _, partial := range []bool{false, true} {
-		t.Run(fmt.Sprintf("partial=%t", partial), func(t *testing.T) {
+	for _, tc := range []struct {
+		checkpoint uint64
+		partial    bool
+		stale      bool
+	}{{90, false, false}, {90, true, false}, {120, true, false}, {120, true, true}} {
+		t.Run(fmt.Sprintf("checkpoint=%d/partial=%t/stale=%t", tc.checkpoint, tc.partial, tc.stale), func(t *testing.T) {
 			env := newMergeBootstrapTestEnv(t)
 			c := env.controller
-			c.startTs = 90
+			c.startTs = tc.checkpoint
 			c.splitter = nil
 			store := eventservice.NewMockSchemaStore()
 			store.SetResolvedTs(150)
@@ -1866,17 +1884,26 @@ func TestFinishBootstrapRestoredSnapshotTable(t *testing.T) {
 			appcontext.SetService(appcontext.SchemaStore, store)
 			responses := env.bootstrapResponses(nil)
 			responses[env.nodeID].CheckpointTs = 120
-			if partial {
+			if tc.partial {
 				live := env.bootstrapSpan(env.sourceDispatcherID1, env.sourceSpan1, heartbeatpb.ComponentState_Working)
 				live.SchemaID, live.CheckpointTs = 2, 115
 				responses[env.nodeID].Spans = []*heartbeatpb.BootstrapTableSpan{live}
+			}
+			if tc.stale {
+				// Both spans lag the feed, but only this half predates admission.
+				old := env.bootstrapSpan(env.sourceDispatcherID2, env.sourceSpan2, heartbeatpb.ComponentState_Working)
+				old.CheckpointTs = 99
+				resp := responses[env.nodeID]
+				resp.Spans = append(resp.Spans, old)
 			}
 			post, err := c.FinishBootstrap(t.Context(), responses, true)
 			require.NoError(t, err)
 			require.Len(t, post.Schemas, 1)
 			require.Len(t, post.Schemas[0].Tables, 2)
 			tasks := c.spanController.GetTasksByTableID(1)
-			if partial {
+			if tc.partial {
+				require.NotNil(t, c.spanController.GetTaskByID(env.sourceDispatcherID1))
+				require.Nil(t, c.spanController.GetTaskByID(env.sourceDispatcherID2))
 				require.Len(t, tasks, 2)
 			} else {
 				require.Len(t, tasks, 1)
@@ -1889,11 +1916,11 @@ func TestFinishBootstrapRestoredSnapshotTable(t *testing.T) {
 				}
 				msg := task.NewAddDispatcherMessage(env.nodeID, heartbeatpb.OperatorType_O_Add, 1)
 				req := msg.Message[0].(*heartbeatpb.ScheduleDispatcherRequest)
-				require.Equal(t, uint64(100), req.Config.StartTs)
+				require.Equal(t, max(uint64(100), tc.checkpoint), req.Config.StartTs)
 			}
 			existing := c.spanController.GetTasksByTableID(2)
 			require.Len(t, existing, 1)
-			require.Equal(t, uint64(90), existing[0].GetStatus().CheckpointTs)
+			require.Equal(t, tc.checkpoint, existing[0].GetStatus().CheckpointTs)
 		})
 	}
 }

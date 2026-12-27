@@ -31,6 +31,8 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/stretchr/testify/require"
+	pd "github.com/tikv/pd/client"
+	pdgc "github.com/tikv/pd/client/clients/gc"
 )
 
 func (p *persistentStorage) reloadCatalog(ctx context.Context, ts uint64, version, schemaID, tableID int64) (*PersistedDDLEvent, error) {
@@ -185,11 +187,30 @@ func TestPitrExistingTableReceivesCatalogRefresh(t *testing.T) {
 	require.NoError(t, err)
 }
 
+type restoreTestStorage struct {
+	kv.Storage
+	kv.StorageWithPD
+	client pd.Client
+}
+
+func (s restoreTestStorage) GetPDClient() pd.Client { return s.client }
+
 func TestPitrRegisterChecksUpstreamGC(t *testing.T) {
-	if !kerneltype.IsClassic() {
-		t.Skip("classic PD GC API; keyspace state uses the v2 GC client")
+	if kerneltype.IsClassic() {
+		testRestoreRegistration(t, false)
+		return
 	}
-	ctx := context.Background()
+	t.Run("gc-state", func(t *testing.T) { testRestoreRegistration(t, false) })
+	t.Run("legacy", func(t *testing.T) { testRestoreRegistration(t, true) })
+}
+
+func testRestoreRegistration(t *testing.T, legacy bool) {
+	ctx := t.Context()
+	original := config.GetGlobalServerConfig()
+	cfg := original.Clone()
+	cfg.EnableLegacySafePoint = legacy
+	config.StoreGlobalServerConfig(cfg)
+	defer config.StoreGlobalServerConfig(original)
 	p := newPersistentStorageForTest(t.TempDir(), nil)
 	defer p.close()
 	raw := &PersistedDDLEvent{
@@ -201,9 +222,29 @@ func TestPitrRegisterChecksUpstreamGC(t *testing.T) {
 	updateSchemaMetadataForCatalog(updateSchemaMetadataFuncArgs{event: raw, databaseMap: p.databaseMap, tableMap: p.tableMap, partitionMap: p.partitionMap})
 	local := &keyspaceSchemaStore{ctx: ctx, dataStorage: p}
 	local.resolvedTs.Store(1000)
-	pdClient := &gc.MockPDClient{}
-	store := &schemaStore{pdCli: pdClient, keyspaceSchemaStoreMap: map[uint32]*keyspaceSchemaStore{0: local}}
-	pdClient.UpdateGCSafePointFunc = func(_ context.Context, point uint64) (uint64, error) { require.Zero(t, point); return 101, nil }
+	store := &schemaStore{keyspaceSchemaStoreMap: map[uint32]*keyspaceSchemaStore{0: local}}
+	pdClient, state := newMockGCServiceClientForSchemaStoreGC(t)
+	state.txnSafePoint = 101
+	p.pdCli = pdClient
+	var readErr error
+	getPoint := func(_ context.Context, point uint64) (uint64, error) {
+		require.Zero(t, point)
+		return state.txnSafePoint, readErr
+	}
+	switch {
+	case kerneltype.IsClassic():
+		pdClient.UpdateGCSafePointFunc = getPoint
+	case legacy:
+		// The multi-tenant client must never be used for a legacy GC read.
+		p.pdCli = nil
+		p.kvStorage = restoreTestStorage{client: &gc.MockPDClient{UpdateGCSafePointFunc: getPoint}}
+	default:
+		p.keyspaceID = 42
+		pdClient.GetGCStatesClientFunc = func(id uint32) pdgc.GCStatesClient {
+			require.Equal(t, p.keyspaceID, id)
+			return &mockSchemaStoreGCStatesClient{state: state}
+		}
+	}
 	err := store.RegisterTable(ctx, common.DefaultKeyspace, 20, 100)
 	require.True(t, errors.ErrSnapshotLostByGC.Equal(errors.Cause(err)))
 	require.Empty(t, p.tableRegisteredCount)
@@ -217,14 +258,17 @@ func TestPitrRegisterChecksUpstreamGC(t *testing.T) {
 	require.NoError(t, local.waitResolvedTs(ctx, 0, 500, 0))
 	require.NoError(t, store.RegisterTable(ctx, common.DefaultKeyspace, 20, 500))
 	require.NoError(t, p.unregisterTable(20))
-	pdClient.UpdateGCSafePointFunc = func(context.Context, uint64) (uint64, error) {
-		return 99, errors.ErrPDEtcdAPIError.GenWithStackByArgs()
+	if legacy || kerneltype.IsClassic() {
+		readErr = context.DeadlineExceeded
+		require.ErrorIs(t, store.RegisterTable(ctx, common.DefaultKeyspace, 20, 100), errors.ErrPDEtcdAPIError)
+		require.Zero(t, p.tableRegisteredCount[20])
+		readErr = nil
 	}
-	require.Error(t, store.RegisterTable(ctx, common.DefaultKeyspace, 20, 100))
-	require.Zero(t, p.tableRegisteredCount[20])
-	pdClient.UpdateGCSafePointFunc = func(context.Context, uint64) (uint64, error) { return 100, nil }
-	require.NoError(t, store.RegisterTable(ctx, common.DefaultKeyspace, 20, 100))
-	require.NoError(t, p.unregisterTable(20))
+	for _, point := range []uint64{99, 100} {
+		state.txnSafePoint = point
+		require.NoError(t, store.RegisterTable(ctx, common.DefaultKeyspace, 20, 100))
+		require.NoError(t, p.unregisterTable(20))
+	}
 }
 
 func TestPitrCatalogRefreshRejectsTableOnlyDDLCollision(t *testing.T) {

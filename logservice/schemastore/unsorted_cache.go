@@ -28,11 +28,8 @@ type ddlCache struct {
 }
 
 func ddlEventLess(a, b DDLJobWithCommitTs) bool {
-	// The subscription resolved TS bounds KV commits, including schema diffs.
-	if a.CommitTs != b.CommitTs {
-		return a.CommitTs < b.CommitTs
-	}
-	return a.Job.BinlogInfo.SchemaVersion < b.Job.BinlogInfo.SchemaVersion
+	return a.CommitTs < b.CommitTs ||
+		(a.CommitTs == b.CommitTs && a.Job.BinlogInfo.SchemaVersion < b.Job.BinlogInfo.SchemaVersion)
 }
 
 func newDDLCache() *ddlCache {

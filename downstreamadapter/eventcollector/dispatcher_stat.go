@@ -417,15 +417,7 @@ func (d *dispatcherStat) handleSingleDataEvents(events []dispatcher.DispatcherEv
 	// An unsuccessful local REGISTER has no stream yet. Only accept its
 	// unsequenced failure while the matching registration is still pending.
 	if ddl, ok := events[0].Event.(*commonEvent.DDLEvent); ok && ddl.Err != "" && ddl.Seq == 0 && ddl.Epoch == 0 {
-		conn := &d.session.connState
-		conn.RLock()
-		pending := !conn.removed && conn.localReadyPending && *from == d.session.localServerID && ddl.FinishedTs == d.target.GetStartTs()
-		conn.RUnlock()
-		if pending {
-			if target, ok := d.target.(interface{ HandleError(error) }); ok {
-				target.HandleError(ddl.GetError())
-			}
-		}
+		d.session.handleRegistrationFailure(*from, ddl)
 		return false
 	}
 	state := d.loadCurrentEpochState()

@@ -189,7 +189,11 @@ Refreshes carry `NotSync` so the sink skips SQL. When MySQL DDL timestamps
 are enabled, the writer records the Table Trigger and newly added physical
 IDs together in `ddl_ts_v1`. This preserves the original admission even if a
 later filter matches both sides of a rename. Snapshot replay also derives
-start timestamps for missing spans. Live spans retain their own progress.
+start timestamps for missing spans. A dispatcher behind its table's admission
+belongs to the previous owner even if the feed checkpoint has already passed
+that admission. A committed removal barrier naming the same physical ID
+provides evidence after GC. Missing spans start at the later of the checkpoint
+and admission. Live spans retain their own progress.
 
 ## Handling BR Repair DDL
 
@@ -216,12 +220,13 @@ original order. Ignore views and sequences in this batch. Neither has physical r
 Protected tables need only their metadata until U. BR can change the table
 to Normal before it drops and rebuilds an index. With force replication
 disabled, dropping the last replication key retires the table. Adding the
-key admits the table again from the ADD commit. A write in between can
+key admits the table again from the ADD commit with the same checkpoint
+and upstream GC checks as a refresh. A write in between can
 succeed upstream and never reach the downstream, even after restart.
 The repair events carry `NotSync` so the sink skips the SQL.
 
-The existing system
-database filter covers the `__tidb_br_temporary_` prefix.
+TiCDC excludes BR's temporary system schemas and restore checkpoint
+schemas. Other schemas sharing the same prefix follow the changefeed rules.
 
 Outside Restore mode, unmarked jobs follow ordinary changefeed rules. BR versions that do not
 emit the repair marker cannot request this behavior. The marker is a
@@ -299,4 +304,7 @@ Use a marker-aware BR and TiCDC together for this workflow.
   results. It then kills and restarts TiCDC and checks the restored data, indexes, foreign keys, and
   replication progress on unaffected tables.
   It also checks that a marked repair preserves the downstream index ID
-  and ordinary index changes still replicate.
+  and ordinary index changes still replicate. A second log-only restore
+  changes the schema of an existing table while the feed is paused. After
+  another restart, the test checks separate rows written before and after
+  that restore.

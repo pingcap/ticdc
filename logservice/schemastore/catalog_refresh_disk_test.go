@@ -148,7 +148,7 @@ func TestPitrCatalogIdleEviction(t *testing.T) {
 	p.catalogIndexes.Store(uint64(100), index)
 	expired := time.Now().Add(-2 * catalogIndexIdleTTL).UnixNano()
 	index.lastUsed.Store(expired)
-	require.True(t, p.isCatalogRefreshAt(20, 100))
+	require.True(t, p.isRestoreDDLAt(20, 100))
 	p.evictIdleCatalogIndexes(time.Now())
 	_, ok := p.catalogIndexes.Load(uint64(100))
 	require.True(t, ok)
@@ -163,7 +163,7 @@ func TestPitrCatalogIdleEviction(t *testing.T) {
 	var wg sync.WaitGroup
 	for range 8 {
 		wg.Go(func() {
-			if !p.isCatalogRefreshAt(20, 100) {
+			if !p.isRestoreDDLAt(20, 100) {
 				t.Error("missing refresh boundary")
 			}
 		})

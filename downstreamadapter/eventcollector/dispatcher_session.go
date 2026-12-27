@@ -15,6 +15,7 @@ package eventcollector
 
 import (
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -23,6 +24,7 @@ import (
 	"github.com/pingcap/ticdc/downstreamadapter/syncpoint"
 	"github.com/pingcap/ticdc/eventpb"
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
+	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/messaging"
 	"github.com/pingcap/ticdc/pkg/node"
 	"github.com/tikv/client-go/v2/oracle"
@@ -67,6 +69,9 @@ type dispatcherConnState struct {
 	// ready has not been accepted. It may be true while a remote service is
 	// already current; local ready wins once the catch-up gate is satisfied.
 	localReadyPending bool
+	// localRegisterTs identifies the pending local REGISTER. Its epoch is always
+	// zero, and the dispatcher checkpoint can advance before the reply arrives.
+	localRegisterTs uint64
 	// pendingRemoteEventServiceID is the remote EventService currently being
 	// probed for reuse. It waits for either ready or not reusable, and only one
 	// remote probe is active at a time.
@@ -79,26 +84,20 @@ type dispatcherConnState struct {
 	remoteReadyResolvedTs uint64
 }
 
-// Registration state transitions.
-func (d *dispatcherConnState) beginRegisterToLocal() bool {
+// beginRegister tracks local registration independently of a remote reuse
+// probe because both can be waiting for READY at the same time.
+func (d *dispatcherConnState) beginRegister(serverID, localServerID node.ID, startTs uint64) bool {
 	d.Lock()
 	defer d.Unlock()
 	if d.removed {
 		return false
 	}
-	d.localReadyPending = true
-	return true
-}
-
-// beginRegisterToRemote records that the dispatcher is attempting to register to
-// a specific remote EventService.
-func (d *dispatcherConnState) beginRegisterToRemote(serverID node.ID) bool {
-	d.Lock()
-	defer d.Unlock()
-	if d.removed {
-		return false
+	if serverID == localServerID {
+		d.localReadyPending = true
+		d.localRegisterTs = startTs
+	} else {
+		d.pendingRemoteEventServiceID = serverID
 	}
-	d.pendingRemoteEventServiceID = serverID
 	return true
 }
 
@@ -262,6 +261,12 @@ func (d *dispatcherConnState) hasRegistration(serverID, localServerID node.ID) b
 		d.pendingRemoteEventServiceID == serverID || (d.localReadyPending && serverID == localServerID))
 }
 
+func (d *dispatcherConnState) matchesPendingLocalRegistration(startTs uint64) bool {
+	d.RLock()
+	defer d.RUnlock()
+	return !d.removed && d.localReadyPending && d.localRegisterTs == startTs
+}
+
 func (d *dispatcherConnState) pendingRegistrations(localServerID node.ID) []node.ID {
 	d.RLock()
 	defer d.RUnlock()
@@ -366,10 +371,7 @@ func newDispatcherSession(
 func (s *dispatcherSession) startLocalRegistration() {
 	s.requestMu.Lock()
 	defer s.requestMu.Unlock()
-	if !s.beginRegister(s.localServerID) {
-		return
-	}
-	s.sendRegisterRequest(s.localServerID)
+	s.registerLocked(s.localServerID, s.target.GetStartTs())
 }
 
 func (s *dispatcherSession) retryCurrentRegistrationIfRemovedFrom(serverID node.ID) bool {
@@ -382,14 +384,29 @@ func (s *dispatcherSession) retryCurrentRegistrationIfRemovedFrom(serverID node.
 		zap.Stringer("changefeedID", s.target.GetChangefeedID()),
 		zap.Stringer("dispatcherID", s.target.GetId()),
 		zap.Stringer("eventServiceID", serverID))
-	if !s.beginRegister(serverID) {
+	return s.registerLocked(serverID, s.registrationRetryTs())
+}
+
+// REGISTER validates the snapshot before READY. Once a stream is active,
+// its original start may have been GC'd even though RESET can still replay
+// from the dispatcher checkpoint.
+func (s *dispatcherSession) registrationRetryTs() uint64 {
+	startTs := s.target.GetStartTs()
+	if s.connState.isReceivingDataEvent() {
+		return max(startTs, s.target.GetCheckpointTs())
+	}
+	return startTs
+}
+
+func (s *dispatcherSession) registerLocked(serverID node.ID, startTs uint64) bool {
+	if !s.connState.beginRegister(serverID, s.localServerID, startTs) {
 		return false
 	}
-	s.sendRegisterRequest(serverID)
+	s.sendRegisterRequest(serverID, startTs)
 	return true
 }
 
-func (s *dispatcherSession) sendRegisterRequest(serverID node.ID) {
+func (s *dispatcherSession) sendRegisterRequest(serverID node.ID, startTs uint64) {
 	// For local registration, OnlyReuse is set to false which means the target may initialize a new
 	// source if needed.
 	// For remote probing, OnlyReuse is set to true which means the target should
@@ -398,20 +415,31 @@ func (s *dispatcherSession) sendRegisterRequest(serverID node.ID) {
 	msg := messaging.NewSingleTargetMessage(
 		serverID,
 		messaging.EventServiceTopic,
-		s.newDispatcherRegisterRequest(s.localServerID.String(), onlyReuse),
+		s.newDispatcherRegisterRequest(s.localServerID.String(), onlyReuse, startTs),
 	)
 	s.sendMessage(msg)
 }
 
-// beginRegister records the in-flight registrations before the register request
-// is sent. Local and remote registration are tracked independently because a
-// dispatcher may wait for local ready and a remote reusable candidate at the
-// same time.
-func (s *dispatcherSession) beginRegister(serverID node.ID) bool {
-	if serverID == s.localServerID {
-		return s.connState.beginRegisterToLocal()
+func (s *dispatcherSession) handleRegistrationFailure(from node.ID, ddl *commonEvent.DDLEvent) {
+	if from != s.localServerID {
+		return
 	}
-	return s.connState.beginRegisterToRemote(serverID)
+	s.requestMu.Lock()
+	defer s.requestMu.Unlock()
+	if !s.connState.matchesPendingLocalRegistration(ddl.FinishedTs) {
+		return
+	}
+	// The wire carries only error text. Match the top-level code because a
+	// permanent schema ingestion failure may wrap a separate snapshot loss.
+	if strings.HasPrefix(ddl.Err, "["+string(errors.ErrSnapshotLostByGC.RFCCode())+"]") {
+		if retryTs := s.registrationRetryTs(); retryTs > ddl.FinishedTs {
+			s.registerLocked(from, retryTs)
+			return
+		}
+	}
+	if target, ok := s.target.(interface{ HandleError(error) }); ok {
+		target.HandleError(ddl.GetError())
+	}
 }
 
 // commitLocalRegistration commits the accepted local registration by sending
@@ -512,7 +540,7 @@ func (s *dispatcherSession) handleSignalEvent(event dispatcher.DispatcherEvent) 
 		if !accepted || nextCandidate.IsEmpty() {
 			return
 		}
-		s.sendRegisterRequest(nextCandidate)
+		s.sendRegisterRequest(nextCandidate, s.target.GetStartTs())
 	default:
 		log.Panic("should not happen: unknown signal event type", zap.Int("eventType", event.GetType()))
 	}
@@ -584,8 +612,7 @@ func (s *dispatcherSession) handleAcceptedRemoteReadyLocked(serverID node.ID) {
 }
 
 // Dispatcher request builders.
-func (s *dispatcherSession) newDispatcherRegisterRequest(serverID string, onlyReuse bool) *messaging.DispatcherRequest {
-	startTs := s.target.GetStartTs()
+func (s *dispatcherSession) newDispatcherRegisterRequest(serverID string, onlyReuse bool, startTs uint64) *messaging.DispatcherRequest {
 	syncPointInterval := s.target.GetSyncPointInterval()
 	return &messaging.DispatcherRequest{
 		DispatcherRequest: &eventpb.DispatcherRequest{
@@ -600,7 +627,7 @@ func (s *dispatcherSession) newDispatcherRegisterRequest(serverID string, onlyRe
 			FilterConfig:                  s.target.GetFilterConfig(),
 			EnableSyncPoint:               s.target.EnableSyncPoint(),
 			SyncPointInterval:             uint64(syncPointInterval.Seconds()),
-			SyncPointTs:                   syncpoint.CalculateStartSyncPointTs(startTs, syncPointInterval, s.target.GetSkipSyncpointAtStartTs()),
+			SyncPointTs:                   syncpoint.CalculateStartSyncPointTs(startTs, syncPointInterval, s.skipSyncpointAt(startTs)),
 			OnlyReuse:                     onlyReuse,
 			BdrMode:                       s.target.GetBDRMode(),
 			Mode:                          s.target.GetMode(),
@@ -614,16 +641,14 @@ func (s *dispatcherSession) newDispatcherRegisterRequest(serverID string, onlyRe
 	}
 }
 
+// During replay the collector filters redundant syncpoints. Only the original
+// start timestamp can require skipping a syncpoint on REGISTER or RESET.
+func (s *dispatcherSession) skipSyncpointAt(ts uint64) bool {
+	return ts == s.target.GetStartTs() && s.target.GetSkipSyncpointAtStartTs()
+}
+
 func (s *dispatcherSession) newDispatcherResetRequest(serverID string, resetTs uint64, epoch uint64) *messaging.DispatcherRequest {
 	syncPointInterval := s.target.GetSyncPointInterval()
-
-	// After reset during normal runtime, redundant syncpoints can be filtered at
-	// the event collector side, so only the case that resetTs equals startTs
-	// needs special handling.
-	skipSyncpointSameAsResetTs := false
-	if resetTs == s.target.GetStartTs() {
-		skipSyncpointSameAsResetTs = s.target.GetSkipSyncpointAtStartTs()
-	}
 	return &messaging.DispatcherRequest{
 		DispatcherRequest: &eventpb.DispatcherRequest{
 			ChangefeedId: s.target.GetChangefeedID().ToPB(),
@@ -637,7 +662,7 @@ func (s *dispatcherSession) newDispatcherResetRequest(serverID string, resetTs u
 			FilterConfig:      s.target.GetFilterConfig(),
 			EnableSyncPoint:   s.target.EnableSyncPoint(),
 			SyncPointInterval: uint64(syncPointInterval.Seconds()),
-			SyncPointTs:       syncpoint.CalculateStartSyncPointTs(resetTs, syncPointInterval, skipSyncpointSameAsResetTs),
+			SyncPointTs:       syncpoint.CalculateStartSyncPointTs(resetTs, syncPointInterval, s.skipSyncpointAt(resetTs)),
 			// OnlyReuse:         false,
 			BdrMode:                       s.target.GetBDRMode(),
 			Mode:                          s.target.GetMode(),
@@ -678,7 +703,7 @@ func (s *dispatcherSession) startRemoteProbing(nodes []string) {
 		zap.Stringer("dispatcherID", s.target.GetId()),
 		zap.Int64("tableID", s.target.GetTableSpan().TableID),
 		zap.Strings("nodes", nodes))
-	s.sendRegisterRequest(candidate)
+	s.sendRegisterRequest(candidate, s.target.GetStartTs())
 }
 
 // Read-only session queries.

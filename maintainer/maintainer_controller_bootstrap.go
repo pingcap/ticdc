@@ -16,6 +16,7 @@ package maintainer
 import (
 	"bytes"
 	"context"
+	"slices"
 	"sort"
 	"strconv"
 	"time"
@@ -470,7 +471,7 @@ func (c *Controller) buildTaskInfo(
 	// Only snapshot tables contribute schema and routing metadata. Additions
 	// after the snapshot are adopted here for runtime coverage only.
 	for _, added := range addedTables {
-		c.processTableSpans(added.table, workingTaskMap, mode, added.startTs)
+		c.processTableSpans(added.table, workingTaskMap, mode, max(c.startTs, added.startTs))
 	}
 	return workingTaskMap, schemaInfos, nil
 }
@@ -506,8 +507,8 @@ func (c *Controller) handleRemainingWorkingTasks(
 	}
 }
 
-// bootstrapAddedTable records the DDL boundary for missing ranges of a table
-// that joined replication after the changefeed checkpoint.
+// The DDL boundary identifies retired dispatchers even after the changefeed
+// passes it. Only missing ranges start at the later of it and the checkpoint.
 type bootstrapAddedTable struct {
 	table   commonEvent.Table
 	startTs uint64
@@ -525,9 +526,10 @@ func (c *Controller) loadBootstrapAddedTables(
 	f filter.Filter,
 	txnOrderMatcher *ordering.TxnOrderMatcher,
 ) (map[int64]bootstrapAddedTable, error) {
-	snapshot := buildTableSplitMap(tables)
+	snapshot := make(map[int64]*commonEvent.Table, len(tables))
 	addedTables := make(map[int64]bootstrapAddedTable)
-	for _, table := range tables {
+	for i, table := range tables {
+		snapshot[table.TableID] = &tables[i]
 		if table.RestoreTs > c.startTs {
 			addedTables[table.TableID] = bootstrapAddedTable{table: table, startTs: table.RestoreTs}
 		}
@@ -546,8 +548,28 @@ func (c *Controller) loadBootstrapAddedTables(
 	}
 	for _, resp := range allNodesResp {
 		for _, spanInfo := range resp.Spans {
-			if spanInfo != nil && spanInfo.Mode == mode {
-				recordCandidate(spanInfo.Span, spanInfo.CheckpointTs)
+			if spanInfo == nil || spanInfo.Mode != mode || spanInfo.Span == nil {
+				continue
+			}
+			recordCandidate(spanInfo.Span, spanInfo.CheckpointTs)
+			// A delayed REMOVE can outlive the admission, even its GC history.
+			// Keep older boundaries only when stale coverage is actually reported.
+			if spanInfo.CheckpointTs >= c.startTs {
+				continue
+			}
+			table := snapshot[spanInfo.Span.TableID]
+			if table == nil {
+				continue
+			}
+			boundary := table.RestoreTs
+			if state := spanInfo.BlockState; boundary == 0 && state.GetIsBlocked() && state.BlockTs <= c.startTs {
+				drop := state.NeedDroppedTables
+				if drop != nil && drop.InfluenceType == heartbeatpb.InfluenceType_Normal && slices.Contains(drop.TableIDs, table.TableID) {
+					boundary = state.BlockTs
+				}
+			}
+			if boundary > spanInfo.CheckpointTs && boundary > addedTables[table.TableID].startTs {
+				addedTables[table.TableID] = bootstrapAddedTable{table: *table, startTs: boundary}
 			}
 		}
 		for _, req := range resp.Operators {
@@ -1059,7 +1081,7 @@ func (c *Controller) repairBootstrapTableCoverage(removedReplicaSet *replica.Spa
 	})
 	schemaID, startTs := removedReplicaSet.GetSchemaID(), c.startTs
 	if added, ok := c.bootstrapAddedTables[removedReplicaSet.GetMode()][removedReplicaSet.Span.TableID]; ok {
-		schemaID, startTs = added.table.SchemaID, added.startTs
+		schemaID, startTs = added.table.SchemaID, max(c.startTs, added.startTs)
 	}
 	spanController.AddNewSpans(
 		schemaID,

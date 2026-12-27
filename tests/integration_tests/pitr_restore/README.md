@@ -16,8 +16,9 @@ No BR compilation is required by the shared integration-test build targets.
 
 The normal integration harness starts the upstream and downstream. To avoid a
 third cluster, the downstream also supplies the tiny full/log backup fixture;
-it already contains the exact restored baseline. The full backup contains only
-`parent`; `late` and `original` are created in the log backup. CDC starts
+it holds the prepared rows and schema for each restore. The full backup
+contains `parent` and `backlog`. The log backup adds `late` and `original`,
+then changes the schema of `backlog` after the first restore target. CDC starts
 before upstream PiTR. Native BR checkpoint remains enabled. Use the paired BR build to mark
 repairs during the native restore.
 `late` uses a nonclustered primary key, an ordinary index and a foreign key,
@@ -46,8 +47,17 @@ columns and row, then drop the table upstream. Wait for checkpoint advancement
 and verify both names are absent downstream before running RECOVER TABLE.
 Check that the recovered row and a new insert both arrive downstream.
 
-The case has three restored tables and one normal table, seven baseline rows
-and five retained rows across `late` and `renamed`. TiKV block caches are capped
+### Log-only restore with pending writes
+
+After the feed catches up, pause it and insert row 2 into the already
+replicated `backlog` table. Verify that the downstream has not received this
+row. Restore only the subsequent log interval, which adds a column with a
+default value of 7. Immediately insert row 3 with an explicit value of 33,
+kill TiCDC, restart it and resume the feed. Wait for the checkpoint to pass
+both writes, then verify all three rows including the original row. Separate
+keys keep a later write from hiding the loss of the earlier one.
+
+TiKV block caches are capped
 at 128 MB per store, BR concurrency at two, and checksum concurrency at one.
 Like the other integration cases, it uses the shared startup/cleanup helpers
 and bounded
@@ -55,7 +65,7 @@ readiness checks. The measured whole-case runtime, including startup and
 cleanup, should stay below eight minutes.
 Building binaries is the suite's separate preparation stage.
 
-The restart exercises today's production startup, which rebuilds schema storage
+Each restart exercises today's production startup, which rebuilds schema storage
 from upstream KV. Direct disk replay is covered by schemastore unit tests; this
 case does not claim that production startup reuses the Pebble directory. It also
 does not replace BR cancellation/resume, checkpoint-overrun or large-scale

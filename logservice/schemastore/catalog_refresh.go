@@ -267,9 +267,14 @@ func buildDDLEventForCatalog(raw *PersistedDDLEvent, f filter.Filter, tableID in
 	return ddl, true, nil
 }
 
-// isCatalogRefreshAt identifies the restored start boundary without adding a
+// Both a refresh and a marked BR DDL can make a table eligible again.
+func (e *PersistedDDLEvent) isRestoreDDL() bool {
+	return model.ActionType(e.Type) == model.ActionRefreshMeta || e.BRMetadataOnly
+}
+
+// isRestoreDDLAt identifies the restored start boundary without adding a
 // PD round trip to ordinary table registration or relying on latest metadata.
-func (p *persistentStorage) isCatalogRefreshAt(tableID int64, ts uint64) bool {
+func (p *persistentStorage) isRestoreDDLAt(tableID int64, ts uint64) bool {
 	p.mu.RLock()
 	if _, found := slices.BinarySearch(p.tablesDDLHistory[tableID], ts); !found {
 		p.mu.RUnlock()
@@ -283,7 +288,7 @@ func (p *persistentStorage) isCatalogRefreshAt(tableID int64, ts uint64) bool {
 	p.mu.RUnlock()
 	defer func() { _ = snap.Close() }()
 	raw := p.readTableDDL(snap, ts)
-	return model.ActionType(raw.Type) == model.ActionRefreshMeta
+	return raw.isRestoreDDL()
 }
 
 // Single-table refreshes are already cheap to decode. Only share a
