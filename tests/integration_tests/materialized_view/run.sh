@@ -187,24 +187,26 @@ run_consumer "$WORK_DIR" "$simple_uri" "$WORK_DIR/simple.toml"
 upstream "CREATE DATABASE mv_simple; USE mv_simple;
 	CREATE TABLE src(id INT PRIMARY KEY, g INT NOT NULL, v INT NOT NULL);
 	CREATE MATERIALIZED VIEW LOG ON src(g,v);
-	CREATE MATERIALIZED VIEW totals(g,s,n) REFRESH FAST AS
+	CREATE MATERIALIZED VIEW totals(g,s,n) COMMENT = 'initial totals' REFRESH FAST AS
 		SELECT g,SUM(v),COUNT(*) FROM src GROUP BY g;
-	ALTER MATERIALIZED VIEW totals COMMENT = 'owner''s totals';
 	INSERT INTO src VALUES (1,1,10);
 	REFRESH MATERIALIZED VIEW totals FAST;"
 wait_for_simple_rows "1:10:1"
-[[ "$(downstream "SELECT TABLE_COMMENT FROM information_schema.tables
-	WHERE table_schema='mv_simple' AND table_name='totals'")" == "owner's totals" ]]
+comment_sql="SELECT TABLE_COMMENT FROM information_schema.tables
+	WHERE table_schema='mv_simple' AND table_name='totals'"
+[[ "$(downstream "$comment_sql")" == "initial totals" ]]
 
 # Only totals is selected. Widening the base column must also widen its group key.
 key_type_sql="SELECT DATA_TYPE FROM information_schema.columns
 	WHERE table_schema='mv_simple' AND table_name='totals' AND column_name='g'"
 [[ "$(downstream "$key_type_sql")" == int ]]
 upstream "USE mv_simple;
+	ALTER MATERIALIZED VIEW totals COMMENT = 'owner''s totals';
 	ALTER TABLE src MODIFY COLUMN g BIGINT NOT NULL;
 	INSERT INTO src VALUES (4,4294967296,40);
 	REFRESH MATERIALIZED VIEW totals FAST;"
 wait_for_simple_rows "1:10:1,4294967296:40:1"
+[[ "$(downstream "$comment_sql")" == "owner's totals" ]]
 [[ "$(downstream "$key_type_sql")" == bigint ]]
 
 # Keep existing groups across the switch, skip shadow-only group 2 and decode group 3.

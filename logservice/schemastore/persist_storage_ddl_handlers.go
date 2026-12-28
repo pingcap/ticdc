@@ -3029,7 +3029,11 @@ func buildCreateTableQueryForMaterializedView(rawEvent *PersistedDDLEvent) strin
 		definitions = append(definitions, fmt.Sprintf("UNIQUE KEY %s (%s)",
 			common.QuoteName(index.Name.O), strings.Join(indexColumns, ", ")))
 	}
-	return fmt.Sprintf("CREATE TABLE %s (%s)", tableName, strings.Join(definitions, ", "))
+	query := fmt.Sprintf("CREATE TABLE %s (%s)", tableName, strings.Join(definitions, ", "))
+	if comment := rawEvent.TableInfo.Comment; comment != "" {
+		query += sqlescape.MustEscapeSQL(" COMMENT = %?", comment)
+	}
+	return query
 }
 
 func materializedViewColumnDefinition(col *model.ColumnInfo) string {

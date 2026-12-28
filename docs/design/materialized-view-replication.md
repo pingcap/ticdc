@@ -56,8 +56,8 @@ subsequent DDL. All changefeeds exclude MLogs and shadow tables.
 The schema store reads the MV ID and result schema from the create job
 arguments because the job's binlog metadata can describe a base table.
 TiCDC generates `CREATE TABLE` from the visible result columns, preserving
-type attributes, character sets, collations, primary and unique keys, and
-index prefix lengths.
+type attributes, character sets, collations, primary and unique keys,
+index prefix lengths, and the MV's table comment.
 
 An ordinary table created with `CREATE TABLE t LIKE mv` can be selected
 independently of the MV. TiCDC builds a standalone `CREATE TABLE` from

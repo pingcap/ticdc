@@ -3236,6 +3236,20 @@ func TestBuildCreateTableQueryForMaterializedViewPrimaryKey(t *testing.T) {
 	require.Equal(t, []string{"`a`"}, getPrimaryKeyColumnNames(handle))
 }
 
+func TestBuildCreateTableQueryForMaterializedViewComment(t *testing.T) {
+	info := newEligibleMaterializedViewTableInfoForTest(200, "mv", []int64{150}, "SELECT a, COUNT(*) FROM t GROUP BY a")
+	info.Comment = `owner's \notes\`
+	query := buildCreateTableQueryForMaterializedView(&PersistedDDLEvent{
+		SchemaName: "test", TableName: "mv", TableInfo: info,
+	})
+	stmt, err := parser.New().ParseOneStmt(query, "", "")
+	require.NoError(t, err)
+	create := stmt.(*ast.CreateTableStmt)
+	require.Len(t, create.Options, 1)
+	require.Equal(t, ast.TableOptionComment, create.Options[0].Tp)
+	require.Equal(t, info.Comment, create.Options[0].StrValue)
+}
+
 func TestBuildCreateTableQueryForMaterializedViewColumnTypes(t *testing.T) {
 	newColumn := func(name string, tp byte, configure func(*types.FieldType)) *model.ColumnInfo {
 		fieldType := types.NewFieldType(tp)
