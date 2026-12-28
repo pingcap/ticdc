@@ -220,6 +220,31 @@ func TestTableSchemaStoreWhenNonMysqlSink(t *testing.T) {
 	require.Equal(t, 4, len(tableNames))
 }
 
+func TestTableSchemaStoreCyclicRename(t *testing.T) {
+	a := SchemaTableName{SchemaName: "test", TableName: "a"}
+	b := SchemaTableName{SchemaName: "test", TableName: "b"}
+	tmp := SchemaTableName{SchemaName: "test", TableName: "tmp"}
+	store := NewTableSchemaStore([]*heartbeatpb.SchemaInfo{{
+		SchemaName: "test",
+		Tables: []*heartbeatpb.TableInfo{
+			{TableID: 1, TableName: "a"},
+			{TableID: 2, TableName: "b"},
+		},
+	}}, common.KafkaSinkType, false)
+
+	// RENAME TABLE a TO tmp, b TO a, tmp TO b
+	store.AddEvent(&DDLEvent{
+		FinishedTs: 10,
+		TableNameChange: &TableNameChange{
+			DropName: []SchemaTableName{a, b, tmp},
+			AddName:  []SchemaTableName{a, b},
+		},
+	})
+
+	require.ElementsMatch(t, []*SchemaTableName{&a, &b, &tmp}, store.GetAllTableNames(10, true))
+	require.ElementsMatch(t, []*SchemaTableName{&a, &b}, store.GetAllTableNames(11, true))
+}
+
 func TestTableSchemaStoreNonMysqlTableIDsBootstrapOnly(t *testing.T) {
 	schemaInfos := []*heartbeatpb.SchemaInfo{
 		{

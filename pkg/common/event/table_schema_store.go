@@ -14,6 +14,7 @@
 package event
 
 import (
+	"slices"
 	"sync"
 
 	"github.com/pingcap/log"
@@ -287,12 +288,8 @@ func (s *TableNameStore) GetAllTableNames(ts uint64, needDroppedTableName bool) 
 					}
 					delete(s.existingTables, tableNameChange.DropDatabaseName)
 				} else {
-					for _, addName := range tableNameChange.AddName {
-						if s.existingTables[addName.SchemaName] == nil {
-							s.existingTables[addName.SchemaName] = make(map[string]*SchemaTableName, 0)
-						}
-						s.existingTables[addName.SchemaName][addName.TableName] = &addName
-					}
+					// A multi-table RENAME can reuse a source name for another
+					// table. Remove all source names before adding the final names.
 					for _, dropName := range tableNameChange.DropName {
 						if needDroppedTableName {
 							tableNames = append(tableNames, &dropName)
@@ -302,6 +299,9 @@ func (s *TableNameStore) GetAllTableNames(ts uint64, needDroppedTableName bool) 
 							delete(s.existingTables, dropName.SchemaName)
 						}
 					}
+					for _, addName := range tableNameChange.AddName {
+						s.Add(addName.SchemaName, addName.TableName)
+					}
 				}
 				delete(s.latestTableNameChanges.m, commitTs)
 			}
@@ -309,6 +309,10 @@ func (s *TableNameStore) GetAllTableNames(ts uint64, needDroppedTableName bool) 
 	}
 	s.latestTableNameChanges.mutex.Unlock()
 
+	// Reused names already receive this checkpoint as active tables.
+	tableNames = slices.DeleteFunc(tableNames, func(name *SchemaTableName) bool {
+		return s.existingTables[name.SchemaName][name.TableName] != nil
+	})
 	for _, tables := range s.existingTables {
 		for _, tableName := range tables {
 			tableNames = append(tableNames, tableName)

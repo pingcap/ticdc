@@ -3857,32 +3857,79 @@ func TestBuildPersistedDDLEventForRenameTablesCyclicRename(t *testing.T) {
 		[]int64{100, 100, 100},
 		[]int64{100, 100, 100},
 		[]int64{200, 201, 200},
-		[]string{"test", "test", "test"},
+		[]string{"Sales", "Sales", "Sales"},
 		[]string{"", "", ""},
-		[]string{"C", "a", "b"},
+		[]string{"C", "A", "B"},
 		1010,
 	)
-	job.Query = "RENAME TABLE test.a TO test.C, test.b TO test.a, test.c TO test.b"
+	job.Query = "RENAME TABLE Sales.a TO Sales.C, Sales.b TO Sales.A, Sales.c TO Sales.B"
 	// Both entries for table 200 carry its final name.
-	job.BinlogInfo.MultipleTableInfos[0].Name = ast.NewCIStr("b")
+	job.BinlogInfo.MultipleTableInfos[0].Name = ast.NewCIStr("B")
 
-	ddl, _ := buildPersistedDDLEventForRenameTables(buildPersistedDDLEventFuncArgs{
+	raw, err := buildPersistedDDLEventForRenameTables(buildPersistedDDLEventFuncArgs{
 		job: job,
 		databaseMap: map[int64]*BasicDatabaseInfo{
-			100: {Name: "test", Tables: map[int64]bool{200: true, 201: true}},
+			100: {Name: "Sales", Tables: map[int64]bool{200: true, 201: true}},
 		},
 		tableMap: map[int64]*BasicTableInfo{
-			200: {SchemaID: 100, Name: "a"},
-			201: {SchemaID: 100, Name: "b"},
+			200: {SchemaID: 100, Name: "A"},
+			201: {SchemaID: 100, Name: "B"},
 		},
 	})
+	require.NoError(t, err)
+	require.Equal(t,
+		"RENAME TABLE `Sales`.`A` TO `Sales`.`C`;"+
+			"RENAME TABLE `Sales`.`B` TO `Sales`.`A`;"+
+			"RENAME TABLE `Sales`.`C` TO `Sales`.`B`;",
+		raw.Query)
 
-	assert.Equal(t,
-		"RENAME TABLE `test`.`a` TO `test`.`C`;"+
-			"RENAME TABLE `test`.`b` TO `test`.`a`;"+
-			"RENAME TABLE `test`.`C` TO `test`.`b`;",
-		ddl.Query)
-	assert.Equal(t, []string{"a", "b", "C"}, ddl.ExtraTableNames)
+	ddl, ok, err := buildDDLEventForRenameTables(&raw, nil, common.DDLSpanTableID)
+	require.NoError(t, err)
+	require.True(t, ok)
+	events := ddl.GetEvents()
+	require.Len(t, events, 3)
+	for i, source := range []string{"A", "B", "C"} {
+		require.Equal(t, source, events[i].ExtraTableName)
+	}
+
+	names := commonEvent.NewTableSchemaStore(nil, common.KafkaSinkType, false)
+	names.AddEvent(&ddl)
+	require.ElementsMatch(t, []*commonEvent.SchemaTableName{
+		{SchemaName: "Sales", TableName: "A"},
+		{SchemaName: "Sales", TableName: "B"},
+	}, names.GetAllTableNames(ddl.FinishedTs, false))
+}
+
+func TestRenameTablesWithPostRenameSnapshot(t *testing.T) {
+	job := buildRenameTablesJobForTest(
+		[]int64{100, 101}, []int64{101, 100}, []int64{200, 200},
+		[]string{"Sales", "Archive"}, []string{"a", "tmp"}, []string{"Tmp", "A"}, 1010)
+	job.Query = "RENAME TABLE Sales.a TO Archive.Tmp, Archive.tmp TO Sales.A"
+	for i := range job.BinlogInfo.MultipleTableInfos {
+		job.BinlogInfo.MultipleTableInfos[i] = newEligiblePartitionTableInfoForTest(
+			200, "A", []model.PartitionDefinition{{ID: 201}, {ID: 202}})
+	}
+
+	raw, err := buildPersistedDDLEventForRenameTables(buildPersistedDDLEventFuncArgs{
+		job: job,
+		databaseMap: map[int64]*BasicDatabaseInfo{
+			100: {Name: "Sales"},
+			101: {Name: "Archive"},
+		},
+		// The snapshot already contains Sales.A, but the first step renames Sales.a.
+		tableMap: map[int64]*BasicTableInfo{200: {SchemaID: 100, Name: "A"}},
+	})
+	require.NoError(t, err)
+	require.Equal(t, []string{"a", "Tmp"}, raw.ExtraTableNames)
+	require.Equal(t, "RENAME TABLE `Sales`.`a` TO `Archive`.`Tmp`;"+
+		"RENAME TABLE `Archive`.`Tmp` TO `Sales`.`A`;", raw.Query)
+
+	ddl, ok, err := buildDDLEventForRenameTables(&raw, nil, common.DDLSpanTableID)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, []commonEvent.SchemaTableName{
+		{SchemaName: "Sales", TableName: "A"},
+	}, ddl.TableNameChange.AddName)
 }
 
 func TestBuildPersistedDDLEventForRenameTablesPreferQueryNames(t *testing.T) {
