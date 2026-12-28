@@ -43,6 +43,9 @@ func TestRegisterRoutesConfig(t *testing.T) {
 		WithAWSConfig(&meteringconfig.MeteringAWSConfig{
 			AccessKey: "metering-access", SecretAccessKey: "metering-secret", SessionToken: "metering-token",
 		})
+	testConfig.Metering.TOS = &meteringconfig.MeteringTOSConfig{
+		AccessKey: "tos-access", SecretAccessKey: "tos-secret", SessionToken: "tos-token",
+	}
 	testConfig.Encryption.KMS.AWS.AccessKey = "aws-access-secret"
 	testConfig.Encryption.KMS.AWS.SecretAccessKey = "aws-private-secret"
 	testConfig.Encryption.KMS.AWS.SessionToken = "aws-session-secret"
@@ -83,6 +86,7 @@ func TestRegisterRoutesConfig(t *testing.T) {
 			require.Equal(t, "xxxxx", meteringAWS["session-token"])
 			for _, secret := range []string{
 				"metering-access", "metering-secret", "metering-token",
+				"tos-access", "tos-secret", "tos-token",
 				"metering-endpoint-password", "metering-endpoint-token",
 				"aws-access-secret", "aws-private-secret", "aws-session-secret",
 				"aws-endpoint-password", "aws-endpoint-token", "aws-authorization-secret",

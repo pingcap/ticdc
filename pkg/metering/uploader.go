@@ -93,6 +93,11 @@ func newErrorReplacer(c *config.MeteringConfig) *strings.Replacer {
 		add(c.COS.SecretAccessKey, "xxxxx")
 		add(c.COS.SessionToken, "xxxxx")
 	}
+	if c.TOS != nil {
+		add(c.TOS.AccessKey, "xxxxx")
+		add(c.TOS.SecretAccessKey, "xxxxx")
+		add(c.TOS.SessionToken, "xxxxx")
+	}
 	if c.Azure != nil {
 		add(c.Azure.AccountKey, "xxxxx")
 		add(c.Azure.SASToken, "xxxxx")

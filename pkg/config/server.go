@@ -239,6 +239,13 @@ func (c *ServerConfig) MaskedForDisplay() *ServerConfig {
 			cos.SessionToken = maskConfiguredSecret(cos.SessionToken)
 			m.COS = &cos
 		}
+		if c.Metering.TOS != nil {
+			tos := *c.Metering.TOS
+			tos.AccessKey = maskConfiguredSecret(tos.AccessKey)
+			tos.SecretAccessKey = maskConfiguredSecret(tos.SecretAccessKey)
+			tos.SessionToken = maskConfiguredSecret(tos.SessionToken)
+			m.TOS = &tos
+		}
 		if c.Metering.Azure != nil {
 			azure := *c.Metering.Azure
 			azure.AccountKey = maskConfiguredSecret(azure.AccountKey)

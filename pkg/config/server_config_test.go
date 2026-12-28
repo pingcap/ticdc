@@ -62,6 +62,11 @@ session-token = "test-token"
 	clone.Metering.AWS.SecretAccessKey = "changed"
 	require.Equal(t, "test-secret", cfg.Metering.AWS.SecretAccessKey)
 	cfg.Metering.Endpoint = "https://user:endpoint-secret@s3.us-west-2.amazonaws.com?token=url-secret&region=west"
+	cfg.Metering.TOS = &config.MeteringTOSConfig{
+		AccessKey:       "tos-access-secret",
+		SecretAccessKey: "tos-secret-key",
+		SessionToken:    "tos-session-secret",
+	}
 	cfg.Metering.Azure = &config.MeteringAzureConfig{
 		AccountName: "azure-acct",
 		AccountKey:  "azure-key-secret",
@@ -70,6 +75,7 @@ session-token = "test-token"
 	logged := cfg.String()
 	for _, secret := range []string{
 		"test-access", "test-secret", "test-token",
+		"tos-access-secret", "tos-secret-key", "tos-session-secret",
 		"endpoint-secret", "url-secret", "azure-key-secret", "azure-sas-secret",
 	} {
 		require.NotContains(t, logged, secret)
@@ -83,6 +89,7 @@ session-token = "test-token"
 		require.Contains(t, logged, visible)
 	}
 	require.Equal(t, "test-secret", cfg.Metering.AWS.SecretAccessKey)
+	require.Equal(t, "tos-secret-key", cfg.Metering.TOS.SecretAccessKey)
 
 	cosCfg := cfg.Clone()
 	cosCfg.Metering = config.NewMeteringConfig().
