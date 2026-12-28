@@ -556,7 +556,6 @@ func getSchemaID(tableMap map[int64]*BasicTableInfo, tableID int64) int64 {
 // TiDB lets a DDL statement refer to Sales.Orders as sales.orders. Use
 // strings.ToLower on both names, as TiDB does when building CIStr.L, so we
 // can find the same table regardless of how the DDL spells its name.
-// Case-sensitive filters must match the original spelling in the catalog.
 func findSchemaIDByName(databaseMap map[int64]*BasicDatabaseInfo, schemaName string) (int64, bool) {
 	lowerName := strings.ToLower(schemaName)
 	for id, info := range databaseMap {
