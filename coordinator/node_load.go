@@ -16,7 +16,6 @@ package coordinator
 import (
 	"maps"
 	"math"
-	"slices"
 	"time"
 
 	"github.com/pingcap/ticdc/heartbeatpb"
@@ -139,7 +138,7 @@ func (c *captureWriteLeaseController) nodeLoadSnapshot() ([]*heartbeatpb.NodeLoa
 		return nil, heartbeatpb.NodeLoadStatus_LOAD_UNSUPPORTED
 	}
 	incomplete := false
-	for _, id := range c.activeNodes {
+	for id := range c.activeNodes {
 		if capable, known := c.p2pCapableNodes[id]; known && !capable {
 			return nil, heartbeatpb.NodeLoadStatus_LOAD_UNSUPPORTED
 		}
@@ -155,12 +154,9 @@ func (c *captureWriteLeaseController) nodeLoadSnapshot() ([]*heartbeatpb.NodeLoa
 		return nil, heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE
 	}
 	now := c.now()
-	ids := slices.Clone(c.activeNodes)
-	slices.Sort(ids)
-	loads := make([]*heartbeatpb.NodeLoad, 0, len(ids))
 	var commonResources resource.Load
 	var expiresAt time.Time
-	for _, id := range ids {
+	for id := range c.activeNodes {
 		load := &c.nodes[id].load
 		if !load.available || now.Sub(load.updatedAt) > nodeLoadStaleThreshold {
 			return nil, heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE
@@ -183,7 +179,8 @@ func (c *captureWriteLeaseController) nodeLoadSnapshot() ([]*heartbeatpb.NodeLoa
 	}
 	// Only compare a resource when every active node reports it. Missing
 	// metrics during an upgrade must not make old captures appear idle.
-	for _, id := range ids {
+	loads := make([]*heartbeatpb.NodeLoad, 0, len(c.activeNodes))
+	for id := range c.activeNodes {
 		rates := make(resource.Load, len(commonResources))
 		latest := make(resource.Load, len(commonResources))
 		for kind := range commonResources {

@@ -16,6 +16,7 @@ package coordinator
 import (
 	"bytes"
 	"crypto/rand"
+	"maps"
 	"slices"
 	"time"
 
@@ -54,7 +55,7 @@ type captureWriteLeaseController struct {
 	nonce              func([]byte) (int, error)
 
 	nodes            map[node.ID]*captureLeaseNodeState
-	activeNodes      []node.ID
+	activeNodes      map[node.ID]struct{}
 	p2pCapableNodes  map[node.ID]bool // Absent means capability has not been reported.
 	p2pLeaseEnabled  bool
 	pendingWitness   *pendingWitnessChallenge
@@ -86,19 +87,16 @@ func (c *captureWriteLeaseController) observeNodeCapability(id node.ID, version 
 // updateClusterMode enables P2P only when every active capture has reported
 // support for the current protocol. Missing or incompatible capabilities disable P2P.
 func (c *captureWriteLeaseController) updateClusterMode(activeNodes []node.ID) {
-	ids := slices.Clone(activeNodes)
-	slices.Sort(ids)
-	if !slices.Equal(c.activeNodes, ids) {
+	ids := make(map[node.ID]struct{}, len(activeNodes))
+	p2pEnabled := len(activeNodes) > 0
+	for _, id := range activeNodes {
+		ids[id] = struct{}{}
+		p2pEnabled = p2pEnabled && c.p2pCapableNodes[id]
+	}
+	if !maps.Equal(c.activeNodes, ids) {
 		c.cachedNodeLoads = nil
 	}
 	c.activeNodes = ids
-	p2pEnabled := len(activeNodes) > 0
-	for _, id := range activeNodes {
-		if !c.p2pCapableNodes[id] {
-			p2pEnabled = false
-			break
-		}
-	}
 	if c.p2pLeaseEnabled && !p2pEnabled {
 		c.pendingWitness = nil
 	}
@@ -283,7 +281,7 @@ func (c *captureWriteLeaseController) newGrant(
 func (c *captureWriteLeaseController) removeNode(id node.ID) {
 	c.cachedNodeLoads = nil
 	delete(c.nodes, id)
-	c.activeNodes = slices.DeleteFunc(c.activeNodes, func(active node.ID) bool { return active == id })
+	delete(c.activeNodes, id)
 	delete(c.p2pCapableNodes, id)
 	if c.pendingWitness != nil &&
 		(c.pendingWitness.witnessNodeID == id || id == c.selfNodeID) {
