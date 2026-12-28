@@ -454,25 +454,28 @@ func (c *resumeNormalCoordinator) GetPersistedChangefeedInfo(ctx context.Context
 func TestChangefeedTargetTsValidation(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	for _, tc := range []struct {
-		name      string
-		resume    bool
-		target    uint64
-		overwrite uint64
-		refused   bool
+		name          string
+		resume        bool
+		initialTarget uint64
+		body          string
+		wantTarget    uint64
+		refused       bool
 	}{
-		{name: "update before checkpoint", target: 99, refused: true},
-		{name: "update at checkpoint", target: 100},
-		{name: "update after checkpoint", target: 101},
-		{name: "resume before checkpoint", resume: true, target: 99, refused: true},
-		{name: "resume overwrite beyond target", resume: true, target: 100, overwrite: 101, refused: true},
+		{name: "update before checkpoint", body: `{"target_ts":99}`, refused: true},
+		{name: "update at checkpoint", body: `{"target_ts":100}`, wantTarget: 100},
+		{name: "update after checkpoint", body: `{"target_ts":101}`, wantTarget: 101},
+		{name: "omitted target preserves limit", initialTarget: 100, body: `{}`, wantTarget: 100},
+		{name: "zero target preserves limit", initialTarget: 100, body: `{"target_ts":0}`, wantTarget: 100},
+		{name: "clear target", initialTarget: 100, body: `{"clear_target_ts":true}`, wantTarget: 0},
+		{name: "clear target with zero", initialTarget: 100, body: `{"clear_target_ts":true,"target_ts":0}`, wantTarget: 0},
+		{name: "clear and set target", initialTarget: 100, body: `{"clear_target_ts":true,"target_ts":101}`, refused: true},
+		{name: "resume before checkpoint", resume: true, initialTarget: 99, body: `{}`, refused: true},
+		{name: "resume overwrite beyond target", resume: true, initialTarget: 100, body: `{"overwrite_checkpoint_ts":101}`, refused: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			info := &config.ChangeFeedInfo{
-				ChangefeedID: common.NewChangefeedID4Test("default", "test"), StartTs: 80,
+				ChangefeedID: common.NewChangefeedID4Test("default", "test"), StartTs: 80, TargetTs: tc.initialTarget,
 				State: config.StateStopped, SinkURI: "blackhole://", Config: config.GetDefaultReplicaConfig(),
-			}
-			if tc.resume {
-				info.TargetTs = tc.target
 			}
 			co := &resumeNormalCoordinator{info: info, persistedInfo: info, status: &config.ChangeFeedStatus{CheckpointTs: 100}}
 			srv := mock.NewMockServer(gomock.NewController(t))
@@ -481,14 +484,8 @@ func TestChangefeedTargetTsValidation(t *testing.T) {
 				srv.EXPECT().GetPdClient().Return(&gc.MockPDClient{ClusterID: 1}).AnyTimes()
 			}
 			h := &OpenAPIV2{server: srv}
-			body := map[string]uint64{"target_ts": tc.target}
-			if tc.resume {
-				body = map[string]uint64{"overwrite_checkpoint_ts": tc.overwrite}
-			}
-			data, err := json.Marshal(body)
-			require.NoError(t, err)
 			c, _ := gin.CreateTestContext(httptest.NewRecorder())
-			c.Request = httptest.NewRequest(http.MethodPost, "/changefeeds/test", strings.NewReader(string(data)))
+			c.Request = httptest.NewRequest(http.MethodPost, "/changefeeds/test", strings.NewReader(tc.body))
 			c.Params = gin.Params{{Key: api.APIOpVarChangefeedID, Value: "test"}}
 			c.Set("ctx-keyspace", &keyspacepb.KeyspaceMeta{State: keyspacepb.KeyspaceState_ENABLED})
 			if tc.resume {
@@ -507,7 +504,10 @@ func TestChangefeedTargetTsValidation(t *testing.T) {
 				}
 			} else {
 				require.Empty(t, c.Errors)
-				require.Equal(t, tc.target, co.updated.TargetTs)
+				require.NotNil(t, co.updated)
+				require.Equal(t, tc.wantTarget, co.updated.TargetTs)
+				require.Equal(t, config.StateStopped, co.updated.State)
+				require.Equal(t, uint64(100), co.status.CheckpointTs)
 			}
 		})
 	}

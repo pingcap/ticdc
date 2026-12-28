@@ -1061,7 +1061,15 @@ func (h *OpenAPIV2) UpdateChangefeed(c *gin.Context) {
 	}
 
 	var configUpdated, sinkURIUpdated, targetTsUpdated bool
-	if updateCfConfig.TargetTs != 0 {
+	if updateCfConfig.ClearTargetTs {
+		if updateCfConfig.TargetTs != 0 {
+			_ = c.Error(errors.ErrChangefeedUpdateRefused.GenWithStackByArgs(
+				"clear_target_ts cannot be combined with a nonzero target_ts"))
+			return
+		}
+		oldCfInfo.TargetTs = 0
+		targetTsUpdated = true
+	} else if updateCfConfig.TargetTs != 0 {
 		if updateCfConfig.TargetTs <= oldCfInfo.StartTs {
 			_ = c.Error(errors.ErrChangefeedUpdateRefused.GenWithStack(
 				"can not update target_ts:%d less than start_ts:%d",

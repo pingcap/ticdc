@@ -128,6 +128,8 @@ func TestChangefeedUpdateCli(t *testing.T) {
 		Return(&v2.Tables{}, nil)
 	f.changefeeds.EXPECT().Update(gomock.Any(), gomock.Any(), "ks", "abc").
 		DoAndReturn(func(_ context.Context, cfg *v2.ChangefeedConfig, _, _ string) (*v2.ChangeFeedInfo, error) {
+			require.Equal(t, uint64(10), cfg.TargetTs)
+			require.False(t, cfg.ClearTargetTs)
 			require.Contains(t, cfg.SinkURI, "update-password-sentinel")
 			require.Equal(t, "stored-password-sentinel", *cfg.ReplicaConfig.Sink.KafkaConfig.SASLPassword)
 			return &v2.ChangeFeedInfo{
@@ -191,6 +193,45 @@ func TestChangefeedUpdateCli(t *testing.T) {
 	o.changefeedID = "abcd"
 	o.keyspace = "ks"
 	require.NotNil(t, o.run(cmd))
+}
+
+func TestChangefeedUpdateClearTargetTs(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		serverTarget uint64
+	}{
+		{name: "target cleared"},
+		{name: "server ignored clear request", serverTarget: 100},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newMockFactory(gomock.NewController(t))
+			oldInfo := &v2.ChangeFeedInfo{
+				ID: "abc", TargetTs: 100, Config: v2.ToAPIReplicaConfig(config.GetDefaultReplicaConfig()),
+			}
+			f.changefeeds.EXPECT().Get(gomock.Any(), "default", "abc").Return(oldInfo, nil)
+			f.changefeeds.EXPECT().GetAllTables(gomock.Any(), gomock.Any(), "default").Return(&v2.Tables{}, nil)
+			f.changefeeds.EXPECT().Update(gomock.Any(), gomock.Any(), "default", "abc").
+				DoAndReturn(func(_ context.Context, cfg *v2.ChangefeedConfig, _, _ string) (*v2.ChangeFeedInfo, error) {
+					require.True(t, cfg.ClearTargetTs)
+					require.Zero(t, cfg.TargetTs)
+					return &v2.ChangeFeedInfo{ID: "abc", TargetTs: tc.serverTarget, Config: cfg.ReplicaConfig}, nil
+				})
+
+			o := newUpdateChangefeedOptions(newChangefeedCommonOptions())
+			require.NoError(t, o.complete(f))
+			cmd := NewCmdCli()
+			o.addFlags(cmd)
+			cmd.SetContext(t.Context())
+			cmd.SetOut(new(bytes.Buffer))
+			require.NoError(t, cmd.ParseFlags([]string{"-c", "abc", "--no-confirm", "--target-ts=0"}))
+			err := o.run(cmd)
+			if tc.serverTarget != 0 {
+				require.True(t, errors.ErrChangefeedUpdateRefused.Equal(err))
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
 }
 
 func TestTxnOrderUpdateConfigs(t *testing.T) {
@@ -408,6 +449,7 @@ func TestChangefeedUpdateExplicitSinkURI(t *testing.T) {
 			f.changefeeds.EXPECT().Update(gomock.Any(), gomock.Any(), "default", "abc").
 				DoAndReturn(func(_ context.Context, cfg *v2.ChangefeedConfig, _, _ string) (*v2.ChangeFeedInfo, error) {
 					require.Equal(t, sinkURI, cfg.SinkURI)
+					require.False(t, cfg.ClearTargetTs)
 					if tc.updateErr != nil {
 						return nil, tc.updateErr
 					}

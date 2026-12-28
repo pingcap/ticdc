@@ -141,7 +141,7 @@ func (c ChangefeedCommonInfo) MarshalJSON() ([]byte, error) {
 	})
 }
 
-// ChangefeedConfig use by create changefeed api
+// ChangefeedConfig is the request body for creating or updating a changefeed.
 type ChangefeedConfig struct {
 	// Pause creates the changefeed in the stopped state. It defaults to false.
 	Pause         *bool          `json:"pause,omitempty"`
@@ -151,6 +151,9 @@ type ChangefeedConfig struct {
 	TargetTs      uint64         `json:"target_ts"`
 	SinkURI       string         `json:"sink_uri"`
 	ReplicaConfig *ReplicaConfig `json:"replica_config"`
+	// ClearTargetTs explicitly removes the target on update. Older clients
+	// send target_ts=0 even when updating unrelated settings.
+	ClearTargetTs bool `json:"clear_target_ts,omitempty"`
 	PDConfig
 }
 
