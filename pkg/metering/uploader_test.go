@@ -292,3 +292,31 @@ func TestUploaderCancellationAndValidation(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, entries)
 }
+
+func TestUploaderSanitizesSDKErrors(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+	cfg := config.NewMeteringConfig().
+		WithS3("us-west-2", "metering-bucket").
+		WithEndpoint("https://user:metering-endpoint-password@s3.example.com?token=metering-endpoint-token&region=west").
+		WithAWSConfig(&config.MeteringAWSConfig{
+			AccessKey:       "metering-access",
+			SecretAccessKey: "metering-secret",
+			SessionToken:    "metering-token",
+		})
+	u, err := metering.NewUploader(cfg, "default", 1)
+	require.NoError(t, err)
+	defer u.Close()
+
+	err = u.Upload(t.Context(), time.Now().Truncate(time.Minute).Unix(), []metering.Record{
+		{ChangefeedID: common.NewChangeFeedIDWithName("payments", "tenant-a"), EffectiveBytes: 10},
+	})
+	require.ErrorIs(t, err, errors.ErrExternalStorageAPI)
+	require.Contains(t, err.Error(), "region=west")
+	for _, secret := range []string{
+		"metering-endpoint-password", "metering-endpoint-token",
+		"metering-access", "metering-secret", "metering-token",
+	} {
+		require.NotContains(t, err.Error(), secret)
+	}
+}

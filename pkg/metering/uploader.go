@@ -50,9 +50,72 @@ type Uploader struct {
 	mu         sync.Mutex
 	writer     *metering.MeteringWriter
 	tracker    *uploadTracker
+	replacer   *strings.Replacer
 	selfID     string
 	uploadedTS int64
 	closed     bool
+}
+
+type sanitizedError struct {
+	err     error
+	message string
+}
+
+func (e *sanitizedError) Error() string { return e.message }
+
+func (e *sanitizedError) Unwrap() error { return e.err }
+
+func newErrorReplacer(c *config.MeteringConfig) *strings.Replacer {
+	if c == nil {
+		return nil
+	}
+	var pairs []string
+	add := func(val, replacement string) {
+		if val != "" && val != replacement {
+			pairs = append(pairs, val, replacement)
+		}
+	}
+	if endpoint := strings.TrimRight(strings.TrimSpace(c.Endpoint), "/"); endpoint != "" {
+		add(endpoint, util.MaskSensitiveDataInEndpoint(endpoint))
+	}
+	if c.AWS != nil {
+		add(c.AWS.AccessKey, "xxxxx")
+		add(c.AWS.SecretAccessKey, "xxxxx")
+		add(c.AWS.SessionToken, "xxxxx")
+	}
+	if c.OSS != nil {
+		add(c.OSS.AccessKey, "xxxxx")
+		add(c.OSS.SecretAccessKey, "xxxxx")
+		add(c.OSS.SessionToken, "xxxxx")
+	}
+	if c.COS != nil {
+		add(c.COS.AccessKey, "xxxxx")
+		add(c.COS.SecretAccessKey, "xxxxx")
+		add(c.COS.SessionToken, "xxxxx")
+	}
+	if c.Azure != nil {
+		add(c.Azure.AccountKey, "xxxxx")
+		add(c.Azure.SASToken, "xxxxx")
+	}
+	if len(pairs) == 0 {
+		return nil
+	}
+	return strings.NewReplacer(pairs...)
+}
+
+func sanitizeStorageError(err error, replacer *strings.Replacer) error {
+	if err == nil {
+		return nil
+	}
+	err = util.MaskSensitiveDataInURLError(err)
+	if replacer == nil {
+		return err
+	}
+	msg := replacer.Replace(err.Error())
+	if msg == err.Error() {
+		return err
+	}
+	return &sanitizedError{err: err, message: msg}
 }
 
 // uploadTracker records whether the active write attempt invoked storage Upload so a
@@ -80,15 +143,17 @@ func NewUploader(c *config.MeteringConfig, clusterID string, coordinatorVersion 
 	if coordinatorVersion < 0 {
 		return nil, errors.ErrInvalidServerOption.GenWithStack("metering: coordinator version must be non-negative")
 	}
+	replacer := newErrorReplacer(c)
 	provider, err := storage.NewObjectStorageProvider(c.ToProviderConfig())
 	if err != nil {
-		return nil, errors.WrapError(errors.ErrExternalStorageAPI, util.MaskSensitiveDataInURLError(err))
+		return nil, errors.WrapError(errors.ErrExternalStorageAPI, sanitizeStorageError(err, replacer))
 	}
 	tracker := &uploadTracker{ObjectStorageProvider: provider}
 	return &Uploader{
-		writer:  metering.NewMeteringWriterFromConfig(tracker, config.DefaultConfig().WithOverwriteExisting(false), c),
-		tracker: tracker,
-		selfID:  fmt.Sprintf("%s_%d", normalizedClusterID, coordinatorVersion),
+		writer:   metering.NewMeteringWriterFromConfig(tracker, config.DefaultConfig().WithOverwriteExisting(false), c),
+		tracker:  tracker,
+		replacer: replacer,
+		selfID:   fmt.Sprintf("%s_%d", normalizedClusterID, coordinatorVersion),
 	}, nil
 }
 
@@ -152,7 +217,7 @@ func (u *Uploader) write(ctx context.Context, data *meteringCommon.MeteringData)
 	if err != nil && u.tracker.uploaded {
 		u.uploadedTS = data.Timestamp
 	}
-	return errors.WrapError(errors.ErrExternalStorageAPI, util.MaskSensitiveDataInURLError(err))
+	return errors.WrapError(errors.ErrExternalStorageAPI, sanitizeStorageError(err, u.replacer))
 }
 
 // httpStatusCoder matches errors exposing an HTTP status code (such as AWS S3
@@ -185,6 +250,6 @@ func (u *Uploader) Close() {
 	u.closed = true
 	if err := u.writer.Close(); err != nil {
 		log.Warn("close traffic metering writer failed",
-			zap.Error(errors.WrapError(errors.ErrExternalStorageAPI, util.MaskSensitiveDataInURLError(err))))
+			zap.Error(errors.WrapError(errors.ErrExternalStorageAPI, sanitizeStorageError(err, u.replacer))))
 	}
 }

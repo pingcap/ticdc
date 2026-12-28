@@ -217,7 +217,7 @@ func (c *ServerConfig) MaskedForDisplay() *ServerConfig {
 	masked := *c
 	if c.Metering != nil {
 		m := *c.Metering
-		m.Endpoint = util.MaskSensitiveDataInURIForError(m.Endpoint)
+		m.Endpoint = util.MaskSensitiveDataInEndpoint(m.Endpoint)
 		if c.Metering.AWS != nil {
 			aws := *c.Metering.AWS
 			aws.AccessKey = maskConfiguredSecret(aws.AccessKey)

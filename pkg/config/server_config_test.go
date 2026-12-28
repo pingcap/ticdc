@@ -84,6 +84,19 @@ session-token = "test-token"
 	}
 	require.Equal(t, "test-secret", cfg.Metering.AWS.SecretAccessKey)
 
+	cosCfg := cfg.Clone()
+	cosCfg.Metering = config.NewMeteringConfig().
+		WithCOS("ap-beijing", "metering-bucket").
+		WithEndpoint("alice:cos-endpoint-password@cos.example.com?token=cos-endpoint-token&region=ap-beijing")
+	cosLogged := cosCfg.String()
+	require.NotContains(t, cosLogged, "cos-endpoint-password")
+	require.NotContains(t, cosLogged, "cos-endpoint-token")
+	require.Contains(t, cosLogged, "alice:xxxxx@cos.example.com")
+	require.Contains(t, cosLogged, "token=xxxxx")
+	require.Equal(t,
+		"alice:cos-endpoint-password@cos.example.com?token=cos-endpoint-token&region=ap-beijing",
+		cosCfg.Metering.Endpoint)
+
 	for _, tc := range []struct {
 		m       *config.MeteringConfig
 		wantErr string
