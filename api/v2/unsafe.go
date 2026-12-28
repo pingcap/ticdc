@@ -63,11 +63,7 @@ func (h *OpenAPIV2) ResolveLock(c *gin.Context) {
 	keyspaceMeta := middleware.GetKeyspaceFromContext(c)
 
 	txnResolver := txnutil.NewLockerResolver()
-<<<<<<< HEAD
-	if err := txnResolver.Resolve(schemaCxt, keyspaceMeta.Id, resolveLockReq.RegionID, resolveLockReq.Ts); err != nil {
-=======
-	if err := txnResolver.Resolve(c.Request.Context(), keyspaceMeta.GetId(), resolveLockReq.RegionID, resolveLockReq.Ts); err != nil {
->>>>>>> e1f7e819f (txnutil: scan past shared readers during progress repair (#6971))
+	if err := txnResolver.Resolve(c.Request.Context(), keyspaceMeta.Id, resolveLockReq.RegionID, resolveLockReq.Ts); err != nil {
 		log.Error(
 			"resolve lock failed",
 			zap.Uint32("keyspaceID", keyspaceMeta.Id),

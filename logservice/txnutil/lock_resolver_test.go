@@ -448,15 +448,29 @@ func TestResolveFoldableTxnRPCs(t *testing.T) {
 				return
 			}
 
-			require.Len(t, rpc.resolveReqs, 1)
-			req := rpc.resolveReqs[0]
-			require.Equal(t, ts, req.StartVersion)
-			require.Equal(t, regionID, req.Context.RegionId)
+			for _, req := range rpc.resolveReqs {
+				require.Equal(t, ts, req.StartVersion)
+				require.Equal(t, regionID, req.Context.RegionId)
+			}
 			// MockTiKV ignores Keys, so check the actual cleanup request.
 			if tc.size < 512 {
-				require.ElementsMatch(t, keys, req.Keys)
+				// In lite mode this client-go resolves the primary during
+				// CheckTxnStatus and sends one request per secondary.
+				require.Len(t, rpc.resolveReqs, tc.size-1)
+				var secondaries [][]byte
+				for _, req := range rpc.resolveReqs {
+					require.Len(t, req.Keys, 1)
+					secondaries = append(secondaries, req.Keys[0])
+				}
+				if tc.primaryLast {
+					keys = keys[:len(keys)-1]
+				} else {
+					keys = keys[1:]
+				}
+				require.ElementsMatch(t, keys, secondaries)
 			} else {
-				require.Empty(t, req.Keys)
+				require.Len(t, rpc.resolveReqs, 1)
+				require.Empty(t, rpc.resolveReqs[0].Keys)
 			}
 			require.Equal(t, float64(tc.size), resolved)
 			require.Empty(t, scanAllMockLocks(t, s, regionID, ts))

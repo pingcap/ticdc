@@ -98,7 +98,7 @@ type resolvedLockGroups struct {
 	// foldable groups ordinary non-pessimistic, non-shared-member prewrite
 	// locks with TTL > 0 and !IsTxnFile by (TxnID, Primary). Probing one
 	// representative avoids O(N) CheckTxnStatus RPCs for live transactions
-	// while still batch-resolving expired ones via client-go's resolved cache.
+	// while client-go caches the status of expired transactions.
 	foldable map[lockGroupKey][]*txnkv.Lock
 	// unfolded keeps shared lock members, pessimistic locks, TTL == 0 locks,
 	// and txn-file locks grouped by TxnID so client-go sees every lock with
@@ -106,13 +106,9 @@ type resolvedLockGroups struct {
 	unfolded map[uint64][]*txnkv.Lock
 }
 
-func isFoldableLock(lock *txnkv.Lock, sharedMember bool) bool {
-	return !sharedMember && !lock.IsPessimistic() && lock.TTL > 0 && !lock.IsTxnFile
-}
-
 // ResolveLocks returns a single TTL for its entire batch. Keep each
 // transaction's locks together so a live transaction cannot mask the outcome
-// for another one, and client-go can still batch its secondary-key rollbacks.
+// for another one, and client-go can deduplicate region scans.
 func locksToResolve(infos []*kvrpcpb.LockInfo, dataOnly bool) resolvedLockGroups {
 	groups := resolvedLockGroups{
 		foldable: make(map[lockGroupKey][]*txnkv.Lock),
@@ -120,7 +116,7 @@ func locksToResolve(infos []*kvrpcpb.LockInfo, dataOnly bool) resolvedLockGroups
 	}
 	add := func(info *kvrpcpb.LockInfo, sharedMember bool) {
 		lock := txnkv.NewLock(info)
-		if isFoldableLock(lock, sharedMember) {
+		if !sharedMember && !lock.IsPessimistic() && lock.TTL > 0 && !info.GetIsTxnFile() {
 			key := lockGroupKey{txnID: lock.TxnID, primary: string(lock.Primary)}
 			groups.foldable[key] = append(groups.foldable[key], lock)
 			return

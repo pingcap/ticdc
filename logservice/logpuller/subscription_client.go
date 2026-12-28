@@ -29,12 +29,8 @@ import (
 	"github.com/pingcap/ticdc/pkg/metrics"
 	"github.com/pingcap/ticdc/pkg/pdutil"
 	"github.com/pingcap/ticdc/pkg/security"
-<<<<<<< HEAD
 	"github.com/pingcap/ticdc/pkg/util"
-=======
 	"github.com/pingcap/ticdc/utils/deque"
-	"github.com/pingcap/ticdc/utils/dynstream"
->>>>>>> e1f7e819f (txnutil: scan past shared readers during progress repair (#6971))
 	"github.com/tikv/client-go/v2/tikv"
 	pd "github.com/tikv/pd/client"
 	"go.uber.org/zap"
