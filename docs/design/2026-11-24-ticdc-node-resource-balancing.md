@@ -50,8 +50,8 @@ returned node view with all local Maintainers.
 
 | Message | Sender → receiver | Scheduling content |
 | --- | --- | --- |
-| `NodeHeartbeat` | Capture's Maintainer Manager → Coordinator | Cached node resource rates and sample sequence. |
-| `NodeHeartbeatResponse` | Coordinator → each capture's Maintainer Manager | Smoothed and latest rates for each node, with the availability status of the view. |
+| `NodeHeartbeat` | Capture's Maintainer Manager → Coordinator | New window rates and sample sequence, or an explicit empty baseline. Omitted between samples. |
+| `NodeHeartbeatResponse` | Coordinator → each capture's Maintainer Manager | Smoothed and latest rates for every node when a complete snapshot is due. |
 | `HeartBeatRequest` | DispatcherManager through HeartbeatCollector → the owning Maintainer | Per-dispatcher placement, status, and recent sink traffic. |
 | `ScheduleDispatcherRequest` | Maintainer's operator controller → source or target DispatcherManager through HeartbeatCollector | Remove the source dispatcher, then create it at the target using the existing operator lifecycle. |
 
@@ -85,8 +85,8 @@ vector for every member of `E`. Being in `E` does not mean that a node has
 passed the per-move load constraints. Regular balancing also pauses during an
 active drain and its existing cooldown before these decisions run.
 
-Local exclusion does not remove a capture from `P`. The Coordinator reports
-`LOAD_INCOMPLETE` until every member has a fresh, valid sample with the same
+Local exclusion does not remove a capture from `P`. The Coordinator omits
+the snapshot until every member has a fresh, valid sample with the same
 resource dimensions. This includes captures waiting for their first window.
 
 Node observations are asynchronously collected. A published cluster view is not
@@ -94,11 +94,16 @@ an atomic measurement of all nodes at one instant. Local projections are not
 reservations and are not published back to the Coordinator. Other Maintainers
 continue using observations until the next accepted sample.
 
-Write-lease grants reuse an immutable published vector while observations are
-unchanged. A new accepted sample, membership change, or capability change
-invalidates it. Its deadline is the earliest sample expiry in the vector;
-cached heartbeats cannot extend that deadline. Rebuilding a vector never
-mutates one already attached to an earlier response.
+Each capture can receive a complete snapshot on its first eligible grant
+and then at most once every two seconds. The Coordinator checks this interval
+before validating the view. A grant without a snapshot leaves the local view
+and its original deadline unchanged, whether the interval has yet to elapse
+or a complete snapshot is unavailable.
+
+Grants can share one immutable snapshot until a new sample or membership
+change invalidates it. The earliest sample expiry determines its deadline
+at the Coordinator. A capture that changes Coordinator clears its local view
+immediately.
 
 ## 3. Resource model and measurement
 
@@ -167,8 +172,11 @@ interval to produce rates. The first collection, an invalidated cache, or an
 interval over five seconds establishes a new baseline without a valid rate.
 
 Other calls reuse the cached rates and construct independent protobuf objects.
-A valid new rate sample increments `sample_seq`. Repeated sends retain the
-same sequence. A baseline has a zero sequence and an empty resource vector.
+A valid new rate sample increments `sample_seq`. After a successful send the
+manager omits that sample on subsequent heartbeats to the same Coordinator.
+A failed send can retry the sample. A new Coordinator can receive the cached
+sample immediately. A baseline carries a zero sequence and an empty resource
+vector to invalidate the previous observation.
 Heartbeat requests drive aggregation. Registering an already known resource
 or retiring a component does not force a full collection. Adding a previously unknown
 resource dimension invalidates the cache so that the next snapshot includes a
@@ -207,7 +215,7 @@ The existing dispatcher contract distinguishes:
 ### Wire representation
 
 `NodeLoad` carries a vector of resource rates. Captures send raw window rates
-and a sample sequence. Coordinator responses include both the smoothed rates
+and a sample sequence. Complete snapshots include both the smoothed rates
 and the latest unsmoothed window for each node.
 
 | Field | Capture report | Coordinator response |
@@ -217,7 +225,7 @@ and the latest unsmoothed window for each node.
 | `NodeLoad.resources[].bytes_per_second` | Raw rate: interval byte delta divided by local elapsed seconds. | EWMA-smoothed rate in bytes/s. |
 | `NodeLoad.latest_resources[]` | Unset. | Latest unsmoothed rates, using the same resource dimensions as `resources`. |
 | `NodeLoad.sample_seq` | A positive ID identifies one cached sample. Zero means the sampling window is incomplete. | Unset. |
-| `NodeHeartbeatResponse.node_load_status` | Not applicable. | `LOAD_INCOMPLETE` by default, or `LOAD_AVAILABLE` for a complete view. |
+| `NodeHeartbeatResponse.node_loads` | Not applicable. | A complete snapshot replaces the local view. An empty list leaves it untouched. |
 
 The report carries no window duration or absolute sample timestamp. Nodes use
 their local elapsed time to calculate rates; the Coordinator uses receipt
@@ -255,18 +263,20 @@ Repeated or reordered `sample_seq` values neither update EWMA nor refresh
 sample freshness. A sequence gap alone does not reset EWMA or reconstruct
 missing historical windows.
 
-A receipt gap over five seconds, an invalid or missing sample, a resource-set
+A receipt gap over five seconds, an invalid sample, a resource-set
 change, or a new baseline breaks smoothing continuity. The next valid rate
 initializes the smoother. The Coordinator keeps the last sequence across
-baselines to reject replays. Node removal discards the observation state.
+baselines to reject replays. An omitted report leaves the observation and
+its receipt time unchanged. Node removal discards the observation state.
 
 | Timing | Current value | Role |
 | --- | --- | --- |
 | Capture heartbeat cadence | 500 ms | Existing heartbeat throttle; execution and transport can delay actual arrival. |
-| Full local component aggregation | At least 1 s between collections | Heartbeat-driven refresh; extra sends reuse cached rates and sample ID. |
+| Full local component aggregation | At least 1 s between collections | Heartbeats omit previously sent valid samples. |
+| Full snapshot per recipient | 2 s | Only grants carrying a complete snapshot advance the interval. |
 | Maximum local rate window | 5 s | Longer sampling gaps establish a new baseline. |
 | Coordinator node-sample freshness | 5 s | A stale node makes the published view incomplete. |
-| Local node-view freshness | 5 s | A Maintainer stops resource-aware balancing when responses stop arriving. |
+| Local node-view freshness | 5 s | A Maintainer stops resource-aware balancing when complete snapshots stop arriving. |
 | Complete dispatcher traffic period | 10 s | Shared dispatcher reporting timescale. |
 | Dispatcher traffic freshness | 20 s | Allows the next complete heartbeat to refresh a live dispatcher. |
 | Configured balance interval `T` | 15 s by default | Existing `check-balance-interval`. |
@@ -276,9 +286,18 @@ baselines to reject replays. Node removal discards the observation state.
 | Post-traffic-plan observation | `max(T, 30 s)` | Starts after every operation in the shared batch finishes. |
 
 The Coordinator requires matching resource dimensions across `P`.
-Each response includes both smoothed and latest rates. The local tracker
+Each complete snapshot includes both smoothed and latest rates. The local tracker
 rejects malformed rates, duplicate nodes/resources, missing eligible nodes,
 inconsistent vectors, and stale views.
+
+The two five-second deadlines use different receipt times. When the Coordinator
+receives an explicit baseline, it stops publishing the old sample. A Maintainer
+can still use its last complete snapshot for up to five seconds from receipt.
+If a capture silently stops reporting, the Coordinator can publish its last
+sample for up to five seconds after receiving it. A snapshot sent at that
+boundary can remain usable locally for another five seconds. This gives up
+to ten seconds from the Coordinator's last sample receipt, excluding transport
+and queueing delays. A snapshot at exactly the local deadline remains usable.
 
 ### Burst response
 
@@ -332,8 +351,8 @@ group budget. Migration selection then requires at least two eligible nodes.
 
 | Shared-view status | Default-group balancing behavior |
 | --- | --- |
-| `LOAD_AVAILABLE` | Fill count deficits with resource-checked batches; otherwise try one bounded traffic plan. |
-| `LOAD_INCOMPLETE` | Wait for a complete, fresh view; do not infer that unobserved nodes are idle. |
+| Complete, fresh local view | Fill count deficits with resource-checked batches; otherwise try one bounded traffic plan. |
+| Missing, incomplete, or expired local view | Wait for a complete, fresh view; do not infer that unobserved nodes are idle. |
 | Traffic scheduling disabled locally | Use count balancing without a node load tracker. |
 
 When neither sink traffic nor dispatcher counts are imbalanced, the default
@@ -572,8 +591,9 @@ that opportunity indefinitely.
 | --- | --- |
 | Component shard counters | Atomic increments and loads; iterator accumulation stays in its scan goroutine. |
 | `NodeStats` registry, collection baselines, totals, and cache | Protected by a node mutex; wire snapshots own their protobuf objects. Retirement requires writers to have stopped first. |
-| Coordinator samples and smoothed rates | Owned by its single event-handling goroutine. |
-| Local node resource view | `Replace` constructs fresh maps and publishes them with status/timestamp under `RWMutex`; returned snapshots are immutable by contract. |
+| Last reported sample sequence | Owned by the Maintainer Manager event loop, including forced heartbeats and Coordinator changes. |
+| Coordinator samples, smoothed rates, and per-recipient send times | Owned by its single event-handling goroutine. |
+| Local node resource view | `Replace` constructs fresh maps and publishes them with the receipt time under `RWMutex`. Returned snapshots are immutable by contract. |
 | Migration projection | Clones both the node map and each resource map before updates. |
 | Dispatcher node binding and retained traffic | Protected by `nodeIDMutex`; status pointers are published atomically. |
 | `TrafficBalanceState`, per-source hysteresis, and scheduler random generator | Confined to the schedule controller's single checker goroutine. |
@@ -630,9 +650,9 @@ closing counter's `S` shards. This work does not scale with the number of
 dispatcher or iterator objects. Recorder assignment and byte updates are
 constant-time operations, but concurrent writers can still share a shard.
 
-The Coordinator stores `O(N * R)` state for `N` nodes and `R` resources. Each
-reply carries that node view, giving approximately `O(N^2 * R)` aggregate
-distribution volume across all nodes per reporting round. Local checks copy
+The Coordinator stores `O(N * R)` state for `N` nodes and `R` resources. Full
+snapshots cost `O(N^2 * R)` across all recipients per distribution round.
+Intervening grants omit the node view. Local checks copy
 `O(N * R)` resource state, while dispatcher scans remain local to a changefeed.
 This avoids central dispatcher-level planning but does not remove the cost of
 broadcasting a cluster-wide view or scanning an imbalanced large changefeed.

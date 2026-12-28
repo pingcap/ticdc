@@ -46,7 +46,7 @@ func TestScheduleControllerSharesTrafficMoveLimit(t *testing.T) {
 			source := resource.Load{resource.Sink: 400}
 			target := resource.Load{resource.Sink: 0}
 			loads := []*heartbeatpb.NodeLoad{source.ToNodeLoad(self.String(), source), target.ToNodeLoad("target", target)}
-			tracker.Replace(loads, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE)
+			tracker.Replace(loads)
 			controllers := []*span.Controller{c.spanController, c.redoSpanController}
 			operators := []*operator.Controller{c.operatorController, c.redoOperatorController}
 			for i, sc := range controllers {
@@ -67,7 +67,7 @@ func TestScheduleControllerSharesTrafficMoveLimit(t *testing.T) {
 			// Drive the real qualification period at this cross-package boundary.
 			// Scheduler-local timing tests use explicit timestamps instead.
 			require.Eventually(t, func() bool {
-				tracker.Replace(loads, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE)
+				tracker.Replace(loads)
 				for _, controller := range controllers {
 					for _, r := range controller.GetReplicatingByGroup(pkgreplica.DefaultGroupID) {
 						rate := float32(100)

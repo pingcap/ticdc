@@ -319,7 +319,8 @@ func (m *Manager) onCoordinatorBootstrapRequest(msg *messaging.TargetMessage) {
 	if m.coordinatorID != msg.From || m.coordinatorVersion != req.Version {
 		m.writeGate.InvalidateP2P()
 		m.node.resetWriteLeaseRequests()
-		m.nodeLoads.Replace(nil, heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE)
+		m.node.lastReportedSampleSeq = 0
+		m.nodeLoads.Reset()
 	}
 	m.writeGate.SetP2PRequired(
 		req.GetWriteLeaseProtocolVersion() == heartbeatpb.CurrentWriteLeaseProtocolVersion,

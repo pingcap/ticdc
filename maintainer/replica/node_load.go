@@ -34,71 +34,76 @@ type NodeLoadTracker struct {
 	mu        sync.RWMutex
 	rates     map[node.ID]resource.Load
 	latest    map[node.ID]resource.Load
-	status    heartbeatpb.NodeLoadStatus
 	updatedAt time.Time
 }
 
 func NewNodeLoadTracker() *NodeLoadTracker {
-	return &NodeLoadTracker{status: heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE}
+	return &NodeLoadTracker{}
 }
 
-func (t *NodeLoadTracker) Replace(loads []*heartbeatpb.NodeLoad, status heartbeatpb.NodeLoadStatus) {
+// Reset discards the current view on coordinator change or malformed input.
+func (t *NodeLoadTracker) Reset() {
 	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.rates, t.latest, t.updatedAt = nil, nil, time.Time{}
+}
+
+// Replace ignores empty grants without refreshing the last complete snapshot.
+func (t *NodeLoadTracker) Replace(loads []*heartbeatpb.NodeLoad) {
+	if t == nil || len(loads) == 0 {
 		return
 	}
 	rates := make(map[node.ID]resource.Load, len(loads))
 	latest := make(map[node.ID]resource.Load, len(loads))
-	if status == heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE {
-		for _, load := range loads {
-			if load == nil || load.NodeId == "" {
-				status = heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE
-				break
-			}
-			id := node.ID(load.NodeId)
-			if _, exists := rates[id]; exists {
-				status = heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE
-				break
-			}
-			values, valid := resource.Rates(load.Resources)
-			if !valid {
-				status = heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE
-				break
-			}
-			current, valid := resource.Rates(load.LatestResources)
-			if !valid || !current.SameResources(values) {
-				status = heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE
-				break
-			}
-			rates[id] = values
-			latest[id] = current
+	for _, load := range loads {
+		if load == nil || load.NodeId == "" {
+			t.Reset()
+			return
 		}
-	} else {
-		status = heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE
+		id := node.ID(load.NodeId)
+		if _, exists := rates[id]; exists {
+			t.Reset()
+			return
+		}
+		values, valid := resource.Rates(load.Resources)
+		if !valid {
+			t.Reset()
+			return
+		}
+		current, valid := resource.Rates(load.LatestResources)
+		if !valid || !current.SameResources(values) {
+			t.Reset()
+			return
+		}
+		rates[id] = values
+		latest[id] = current
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.rates, t.status, t.updatedAt = rates, status, time.Now()
-	t.latest = latest
+	t.rates, t.latest, t.updatedAt = rates, latest, time.Now()
 }
 
 // Snapshot returns immutable rates. Callers must copy them before projecting
 // local moves; those projections must not influence other maintainers.
-func (t *NodeLoadTracker) Snapshot(nodes map[node.ID]*node.Info, now time.Time) (map[node.ID]resource.Load, map[node.ID]resource.Load, heartbeatpb.NodeLoadStatus) {
+func (t *NodeLoadTracker) Snapshot(nodes map[node.ID]*node.Info, now time.Time) (map[node.ID]resource.Load, map[node.ID]resource.Load, bool) {
 	if t == nil {
-		return nil, nil, heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE
+		return nil, nil, false
 	}
 	t.mu.RLock()
 	defer t.mu.RUnlock()
-	if t.status != heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE || now.Sub(t.updatedAt) > NodeLoadStaleThreshold {
-		return nil, nil, heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE
+	if t.rates == nil || now.Sub(t.updatedAt) > NodeLoadStaleThreshold {
+		return nil, nil, false
 	}
 	var expected resource.Load
 	for id := range nodes {
 		rates := t.rates[id]
 		if rates == nil || (expected != nil && !expected.SameResources(rates)) {
-			return nil, nil, heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE
+			return nil, nil, false
 		}
 		expected = rates
 	}
-	return t.rates, t.latest, t.status
+	return t.rates, t.latest, true
 }

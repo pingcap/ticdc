@@ -33,9 +33,10 @@ const (
 )
 
 type captureLeaseNodeState struct {
-	nodeEpoch      uint64
-	lastRequestSeq uint64
-	load           nodeLoadState
+	nodeEpoch          uint64
+	lastRequestSeq     uint64
+	load               nodeLoadState
+	lastLoadSnapshotAt time.Time
 }
 
 type pendingWitnessChallenge struct {
@@ -262,10 +263,6 @@ func (c *captureWriteLeaseController) newGrant(
 	if c.p2pLeaseEnabled {
 		leaseDurationMs = uint64(writelease.P2PLeaseDuration.Milliseconds())
 	}
-	loads, loadStatus := c.cachedNodeLoads, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE
-	if loads == nil || now.After(c.nodeLoadsExpireAt) {
-		loads, loadStatus = c.nodeLoadSnapshot(now)
-	}
 	return messaging.NewSingleTargetMessage(
 		target,
 		messaging.MaintainerManagerTopic,
@@ -274,8 +271,7 @@ func (c *captureWriteLeaseController) newGrant(
 			TargetNodeEpoch:    targetNodeEpoch,
 			RequestSeq:         requestSeq,
 			LeaseDurationMs:    leaseDurationMs,
-			NodeLoads:          loads,
-			NodeLoadStatus:     loadStatus,
+			NodeLoads:          c.nodeLoadSnapshot(target, now),
 		},
 	)
 }
@@ -291,36 +287,49 @@ func (c *captureWriteLeaseController) removeNode(id node.ID) {
 	}
 }
 
-// nodeLoadSnapshot rebuilds the immutable view reused by write-lease grants.
-// It only distributes observations. Maintainers independently
-// decide which of their dispatchers to move, without coordinator approval.
-func (c *captureWriteLeaseController) nodeLoadSnapshot(now time.Time) ([]*heartbeatpb.NodeLoad, heartbeatpb.NodeLoadStatus) {
-	c.cachedNodeLoads = nil
-	if len(c.activeNodes) == 0 {
-		return nil, heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE
+// nodeLoadSnapshot only attaches a complete, fresh view when the recipient is due.
+// An omitted snapshot leaves the recipient's original expiry unchanged.
+func (c *captureWriteLeaseController) nodeLoadSnapshot(target node.ID, now time.Time) []*heartbeatpb.NodeLoad {
+	state := c.nodes[target]
+	if state == nil || now.Sub(state.lastLoadSnapshotAt) < nodeLoadSnapshotInterval {
+		return nil
 	}
+	if c.cachedNodeLoads == nil {
+		c.nodeLoadsExpireAt = c.nodeLoadDeadline()
+	}
+	if c.nodeLoadsExpireAt.IsZero() || now.After(c.nodeLoadsExpireAt) {
+		return nil
+	}
+	if c.cachedNodeLoads == nil {
+		loads := make([]*heartbeatpb.NodeLoad, 0, len(c.activeNodes))
+		for id := range c.activeNodes {
+			load := &c.nodes[id].load
+			loads = append(loads, load.rates.ToNodeLoad(id.String(), load.latest))
+		}
+		c.cachedNodeLoads = loads
+	}
+	state.lastLoadSnapshotAt = now
+	return c.cachedNodeLoads
+}
+
+// nodeLoadDeadline returns the earliest expiry, or zero for an incomplete view.
+func (c *captureWriteLeaseController) nodeLoadDeadline() time.Time {
 	var resources resource.Load
 	var expiresAt time.Time
 	for id := range c.activeNodes {
 		state := c.nodes[id]
-		if state == nil || state.load.rates == nil || now.Sub(state.load.updatedAt) > nodeLoadStaleThreshold {
-			return nil, heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE
+		if state == nil || state.load.rates == nil {
+			return time.Time{}
 		}
 		if resources == nil {
 			resources = state.load.rates
 		} else if !resources.SameResources(state.load.rates) {
-			return nil, heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE
+			return time.Time{}
 		}
 		deadline := state.load.updatedAt.Add(nodeLoadStaleThreshold)
 		if expiresAt.IsZero() || deadline.Before(expiresAt) {
 			expiresAt = deadline
 		}
 	}
-	loads := make([]*heartbeatpb.NodeLoad, 0, len(c.activeNodes))
-	for id := range c.activeNodes {
-		load := &c.nodes[id].load
-		loads = append(loads, load.rates.ToNodeLoad(id.String(), load.latest))
-	}
-	c.cachedNodeLoads, c.nodeLoadsExpireAt = loads, expiresAt
-	return loads, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE
+	return expiresAt
 }

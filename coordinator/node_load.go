@@ -22,7 +22,10 @@ import (
 	"github.com/pingcap/ticdc/pkg/scheduler/resource"
 )
 
-const nodeLoadStaleThreshold = resource.SampleStaleThreshold
+const (
+	nodeLoadStaleThreshold   = resource.SampleStaleThreshold
+	nodeLoadSnapshotInterval = 2 * time.Second
+)
 
 type nodeLoadState struct {
 	rates     resource.Load
@@ -33,7 +36,10 @@ type nodeLoadState struct {
 
 // observe reports whether the cached cluster snapshot must be invalidated.
 func (s *nodeLoadState) observe(load *heartbeatpb.NodeLoad, now time.Time) bool {
-	if load == nil || load.SampleSeq == 0 {
+	if load == nil {
+		return false
+	}
+	if load.SampleSeq == 0 {
 		// A new baseline invalidates the last window. Keep the sequence so
 		// a replay cannot restore it before the next sample arrives.
 		changed := s.rates != nil

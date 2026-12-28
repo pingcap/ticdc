@@ -50,7 +50,6 @@ func TestNodeHeartbeatResponseRemoteRoundTrip(t *testing.T) {
 		RequestSeq:         12,
 		LeaseDurationMs:    5000,
 		NodeLoads:          []*heartbeatpb.NodeLoad{rates.ToNodeLoad("capture", rates)},
-		NodeLoadStatus:     heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE,
 	}
 	require.NoError(t, sender.SendCommand(
 		NewSingleTargetMessage(receiver.id, MaintainerManagerTopic, response),
@@ -75,7 +74,6 @@ func TestNodeHeartbeatResponseIOTypeRoundTrip(t *testing.T) {
 		RequestSeq:         12,
 		LeaseDurationMs:    5000,
 		NodeLoads:          []*heartbeatpb.NodeLoad{rates.ToNodeLoad("capture", rates)},
-		NodeLoadStatus:     heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE,
 		WitnessChallenge: &heartbeatpb.WriteLeaseWitnessChallenge{
 			CoordinatorVersion:   10,
 			CoordinatorNodeEpoch: 11,
@@ -104,11 +102,15 @@ func TestNodeHeartbeatResponseIOTypeRoundTrip(t *testing.T) {
 			},
 		},
 	}
-	data, err = heartbeat.Marshal()
-	require.NoError(t, err)
-	decoded, err = decodeIOType(TypeNodeHeartbeatRequest, data)
-	require.NoError(t, err)
-	require.Equal(t, heartbeat, decoded)
+	// An omitted sample preserves the previous window. An empty message resets it.
+	for _, load := range []*heartbeatpb.NodeLoad{heartbeat.NodeLoad, nil, {}} {
+		heartbeat.NodeLoad = load
+		data, err = heartbeat.Marshal()
+		require.NoError(t, err)
+		decoded, err = decodeIOType(TypeNodeHeartbeatRequest, data)
+		require.NoError(t, err)
+		require.Equal(t, heartbeat, decoded)
+	}
 }
 
 func TestEventBrokerDispatcherCountIOTypeRoundTrip(t *testing.T) {

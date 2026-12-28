@@ -82,7 +82,7 @@ func TestTrafficBalanceEvacuatesSmallTables(t *testing.T) {
 				for id, load := range loads {
 					reports = append(reports, steadyNodeLoad(id.String(), load))
 				}
-				tracker.Replace(reports, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE)
+				tracker.Replace(reports)
 				s.trafficBalance.pending = nil
 				s.trafficBalance.notBefore = time.Time{}
 				s.nextBalanceCheck = time.Time{}
@@ -172,7 +172,7 @@ func TestTrafficBalanceRefinesResidualImbalance(t *testing.T) {
 	for id, load := range loads {
 		reports = append(reports, steadyNodeLoad(id.String(), load))
 	}
-	tracker.Replace(reports, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE)
+	tracker.Replace(reports)
 	sc.SetNodeLoadTracker(tracker)
 	s := NewBalanceScheduler(cfID, nil, oc, sc, 15*time.Second, common.DefaultMode, ds, 1024, nil)
 	s.trafficSources[self] = trafficSourceState{since: time.Now().Add(-time.Minute)}
@@ -250,7 +250,7 @@ func TestCountBalanceKeepsDominantDispatcher(t *testing.T) {
 		hot.UpdateStatus(&heartbeatpb.TableSpanStatus{CheckpointTs: 1, ComponentStatus: heartbeatpb.ComponentState_Working, EventSizePerSecond: 64 << 20})
 		cold.UpdateStatus(&heartbeatpb.TableSpanStatus{CheckpointTs: 1, ComponentStatus: heartbeatpb.ComponentState_Working, EventSizePerSecond: .16 * (1 << 20)})
 		tracker := replica.NewNodeLoadTracker()
-		tracker.Replace([]*heartbeatpb.NodeLoad{sinkNodeLoad(self.String(), 80<<20), sinkNodeLoad("target", 8<<20)}, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE)
+		tracker.Replace([]*heartbeatpb.NodeLoad{sinkNodeLoad(self.String(), 80<<20), sinkNodeLoad("target", 8<<20)})
 		sc.SetNodeLoadTracker(tracker)
 		s := NewBalanceScheduler(cfID, nil, oc, sc, time.Second, common.DefaultMode, ds, 1024, nil)
 		s.random = rand.New(rand.NewSource(seed))
@@ -337,10 +337,10 @@ func TestTrafficBalanceRequalifiesAfterIncompleteView(t *testing.T) {
 	sc.SetNodeLoadTracker(tracker)
 	s := NewBalanceScheduler(cfID, nil, oc, sc, time.Second, common.DefaultMode, ds, 1024, nil)
 	qualifyTrafficSources(s)
-	tracker.Replace(nil, heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE)
+	tracker.Replace([]*heartbeatpb.NodeLoad{sinkNodeLoad(self.String(), 100)})
 	require.Zero(t, s.schedulerDefaultGroup(16, ds.snapshot(), time.Now()))
 	require.Empty(t, s.trafficSources)
-	tracker.Replace([]*heartbeatpb.NodeLoad{sinkNodeLoad(self.String(), 100), sinkNodeLoad("target", 0)}, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE)
+	tracker.Replace([]*heartbeatpb.NodeLoad{sinkNodeLoad(self.String(), 100), sinkNodeLoad("target", 0)})
 	require.Zero(t, s.schedulerDefaultGroup(16, ds.snapshot(), time.Now()), "a recovered view must not inherit an old qualification period")
 	require.Zero(t, oc.OperatorSize())
 }

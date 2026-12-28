@@ -344,15 +344,14 @@ func TestNodeHeartbeatResponseRenewsP2PWriteLease(t *testing.T) {
 			RequestSeq:         heartbeat.WriteLeaseRequestSeq,
 			LeaseDurationMs:    uint64(writelease.P2PLeaseDuration.Milliseconds()),
 			NodeLoads:          []*heartbeatpb.NodeLoad{load.ToNodeLoad("n1", load)},
-			NodeLoadStatus:     heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE,
 		},
 	)
 	responseMessage.From = m.coordinatorID
 	m.onNodeHeartbeatResponse(responseMessage)
 
 	require.True(t, gate.IsWritable())
-	rates, _, status := m.nodeLoads.Snapshot(map[node.ID]*node.Info{"n1": {ID: "n1"}}, time.Now())
-	require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE, status)
+	rates, _, ok := m.nodeLoads.Snapshot(map[node.ID]*node.Info{"n1": {ID: "n1"}}, time.Now())
+	require.True(t, ok)
 	require.Equal(t, float64(1234), rates["n1"][resource.Sink])
 
 	// An old coordinator response cannot renew a new request.
@@ -370,6 +369,30 @@ func TestNodeHeartbeatResponseRenewsP2PWriteLease(t *testing.T) {
 	require.False(t, gate.IsWritable())
 	rates, _, _ = m.nodeLoads.Snapshot(map[node.ID]*node.Info{"n1": {ID: "n1"}}, time.Now())
 	require.Equal(t, float64(1234), rates["n1"][resource.Sink], "replayed response cannot replace node load")
+
+	// A lease-only grant must renew write access without clearing the snapshot.
+	m.sendNodeHeartbeat(true)
+	next := (<-mc.GetMessageChannel()).Message[0].(*heartbeatpb.NodeHeartbeat)
+	grant := responseMessage.Message[0].(*heartbeatpb.NodeHeartbeatResponse)
+	skipped := *grant
+	skipped.RequestSeq = next.WriteLeaseRequestSeq
+	skipped.NodeLoads = nil
+	leaseOnly := messaging.NewSingleTargetMessage(m.nodeInfo.ID, messaging.MaintainerManagerTopic, &skipped)
+	leaseOnly.From = m.coordinatorID
+	m.onNodeHeartbeatResponse(leaseOnly)
+	require.True(t, gate.IsWritable())
+	rates, _, ok = m.nodeLoads.Snapshot(map[node.ID]*node.Info{"n1": {ID: "n1"}}, time.Now())
+	require.True(t, ok)
+	require.Equal(t, float64(1234), rates["n1"][resource.Sink])
+
+	// Failover must discard the old view even while it is still fresh.
+	m.verifyCoordinator = func(context.Context, node.ID, int64) error { return nil }
+	bootstrap := messaging.NewSingleTargetMessage(m.nodeInfo.ID, messaging.MaintainerManagerTopic,
+		&heartbeatpb.CoordinatorBootstrapRequest{Version: 11})
+	bootstrap.From = "new-coordinator"
+	m.onCoordinatorBootstrapRequest(bootstrap)
+	_, _, ok = m.nodeLoads.Snapshot(map[node.ID]*node.Info{"n1": {ID: "n1"}}, time.Now())
+	require.False(t, ok)
 }
 
 func TestNodeHeartbeatResponseUpdatesClusterP2PMode(t *testing.T) {
@@ -430,6 +453,11 @@ func TestNodeHeartbeatResponseEchoesWitnessChallenge(t *testing.T) {
 	m := NewMaintainerManager(&node.Info{ID: node.ID("n1")}, &config.SchedulerConfig{}, &nodeLiveness)
 	m.coordinatorID = node.ID("coordinator")
 	m.coordinatorVersion = 10
+	m.nodeStats = resource.NewNodeStats()
+	m.nodeStats.Snapshot(time.Now().Add(-resource.SampleInterval))
+	m.sendNodeHeartbeat(true)
+	first := (<-mc.GetMessageChannel()).Message[0].(*heartbeatpb.NodeHeartbeat)
+	require.NotZero(t, first.GetNodeLoad().GetSampleSeq())
 
 	challenge := &heartbeatpb.WriteLeaseWitnessChallenge{
 		CoordinatorVersion:   10,
@@ -452,6 +480,8 @@ func TestNodeHeartbeatResponseEchoesWitnessChallenge(t *testing.T) {
 
 	heartbeatMessage := <-mc.GetMessageChannel()
 	heartbeat := heartbeatMessage.Message[0].(*heartbeatpb.NodeHeartbeat)
+	require.Greater(t, heartbeat.WriteLeaseRequestSeq, first.WriteLeaseRequestSeq)
+	require.Nil(t, heartbeat.NodeLoad, "a forced witness ack must not resend the last completed sample")
 	ack := heartbeat.GetWriteLeaseWitnessAck()
 	require.NotNil(t, ack)
 	require.Equal(t, challenge.CoordinatorVersion, ack.CoordinatorVersion)

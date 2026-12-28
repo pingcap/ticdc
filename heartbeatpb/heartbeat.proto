@@ -210,6 +210,7 @@ message NodeHeartbeat {
     uint64 write_lease_request_seq = 5;
     uint32 write_lease_protocol_version = 6;
     WriteLeaseWitnessAck write_lease_witness_ack = 7;
+    // Omitted between samples. An explicit empty load invalidates the last window.
     NodeLoad node_load = 8;
 }
 
@@ -235,8 +236,9 @@ message NodeHeartbeatResponse {
     uint64 request_seq = 3;
     uint64 lease_duration_ms = 4;
     WriteLeaseWitnessChallenge witness_challenge = 5;
+    // Omitted when no complete snapshot is due. Receivers keep the original expiry.
     repeated NodeLoad node_loads = 6;
-    NodeLoadStatus node_load_status = 7;
+    reserved 7;
 }
 
 // SetNodeLivenessRequest asks a node to transition its local liveness.
@@ -573,15 +575,9 @@ message NodeLoad {
     reserved 2, 3;
     // Raw window rates in requests, smoothed rates in responses.
     repeated ResourceUsage resources = 4;
-    // Requests reuse the same sequence for a cached sample. Zero means
-    // the capture has not completed a valid sampling window.
+    // Positive sequences identify completed sampling windows in requests.
+    // Zero signals a new baseline without a valid window.
     uint64 sample_seq = 5;
     // Responses include the latest unsmoothed rates for the same resources.
     repeated ResourceUsage latest_resources = 6;
-}
-
-enum NodeLoadStatus {
-    LOAD_INCOMPLETE = 0;
-    reserved 1;
-    LOAD_AVAILABLE = 2;
 }

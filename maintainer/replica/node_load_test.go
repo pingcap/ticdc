@@ -29,43 +29,45 @@ func TestNodeLoadTracker(t *testing.T) {
 	now := time.Now()
 	nodes := map[node.ID]*node.Info{"a": {ID: "a"}, "b": {ID: "b"}}
 	tracker := NewNodeLoadTracker()
-	_, _, status := tracker.Snapshot(nodes, now)
-	require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE, status)
+	_, _, ok := tracker.Snapshot(nodes, now)
+	require.False(t, ok)
 	report := func(id string, rates resource.Load) *heartbeatpb.NodeLoad {
 		return rates.ToNodeLoad(id, rates)
 	}
 	loads := []*heartbeatpb.NodeLoad{report("a", resource.Load{resource.Sink: 100}), report("b", resource.Load{resource.Sink: 0})}
-	tracker.Replace(loads, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE)
-	rates, _, status := tracker.Snapshot(nodes, now)
-	require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE, status)
+	tracker.Replace(loads)
+	rates, _, ok := tracker.Snapshot(nodes, now)
+	require.True(t, ok)
 	require.Equal(t, float64(100), rates["a"][resource.Sink])
 	// Mutating a protobuf or replacing the tracker never mutates old snapshots.
 	loads[0].Resources[0].BytesPerSecond = 200
-	tracker.Replace(loads, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE)
+	tracker.Replace(loads)
 	require.Equal(t, float64(100), rates["a"][resource.Sink])
 	sampledAt := tracker.updatedAt
-	_, _, status = tracker.Snapshot(nodes, sampledAt.Add(NodeLoadStaleThreshold))
-	require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE, status)
-	_, _, status = tracker.Snapshot(nodes, sampledAt.Add(NodeLoadStaleThreshold+time.Nanosecond))
-	require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE, status)
+	tracker.Replace(nil)
+	require.Equal(t, sampledAt, tracker.updatedAt, "lease-only grants must not extend snapshot freshness")
+	_, _, ok = tracker.Snapshot(nodes, sampledAt.Add(NodeLoadStaleThreshold))
+	require.True(t, ok)
+	_, _, ok = tracker.Snapshot(nodes, sampledAt.Add(NodeLoadStaleThreshold+time.Nanosecond))
+	require.False(t, ok)
 	nodes["new"] = &node.Info{ID: "new"}
-	_, _, status = tracker.Snapshot(nodes, now)
-	require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE, status)
+	_, _, ok = tracker.Snapshot(nodes, now)
+	require.False(t, ok)
 	delete(nodes, "new")
 	// Resource vectors must be complete and must not alias incoming protobufs.
 	loads = []*heartbeatpb.NodeLoad{
 		report("a", resource.Load{resource.Sink: 100, resource.EventStoreRead: 200}),
 		report("b", resource.Load{resource.Sink: 0, resource.EventStoreRead: 300}),
 	}
-	tracker.Replace(loads, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE)
-	rates, _, status = tracker.Snapshot(nodes, now)
-	require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE, status)
+	tracker.Replace(loads)
+	rates, _, ok = tracker.Snapshot(nodes, now)
+	require.True(t, ok)
 	loads[0].Resources[1].BytesPerSecond = 999
 	require.Equal(t, float64(200), rates["a"][resource.EventStoreRead])
 	loads[1] = report("b", resource.Load{resource.Sink: 0})
-	tracker.Replace(loads, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE)
-	_, _, status = tracker.Snapshot(nodes, now)
-	require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE, status)
+	tracker.Replace(loads)
+	_, _, ok = tracker.Snapshot(nodes, now)
+	require.False(t, ok)
 	for _, invalid := range [][]*heartbeatpb.NodeLoad{
 		{nil},
 		{{NodeId: ""}},
@@ -74,9 +76,9 @@ func TestNodeLoadTracker(t *testing.T) {
 		{report("a", resource.Load{resource.Sink: math.Inf(1)})},
 		{loads[0], loads[0]},
 	} {
-		tracker.Replace(invalid, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE)
-		_, _, status = tracker.Snapshot(nodes, now)
-		require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE, status)
+		tracker.Replace(invalid)
+		_, _, ok = tracker.Snapshot(nodes, now)
+		require.False(t, ok)
 	}
 }
 
@@ -84,9 +86,9 @@ func TestNodeLoadTrackerLatestWindow(t *testing.T) {
 	nodes := map[node.ID]*node.Info{"a": {ID: "a"}}
 	tracker := NewNodeLoadTracker()
 	load := resource.Load{resource.Sink: 100}.ToNodeLoad("a", resource.Load{resource.Sink: 20})
-	tracker.Replace([]*heartbeatpb.NodeLoad{load}, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE)
-	rates, latest, status := tracker.Snapshot(nodes, time.Now())
-	require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE, status)
+	tracker.Replace([]*heartbeatpb.NodeLoad{load})
+	rates, latest, ok := tracker.Snapshot(nodes, time.Now())
+	require.True(t, ok)
 	require.Equal(t, float64(100), rates["a"][resource.Sink])
 	require.Equal(t, float64(20), latest["a"][resource.Sink])
 	load.LatestResources[0].BytesPerSecond = 999
@@ -100,9 +102,9 @@ func TestNodeLoadTrackerLatestWindow(t *testing.T) {
 		{nil},
 	} {
 		load.LatestResources = current
-		tracker.Replace([]*heartbeatpb.NodeLoad{load}, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE)
-		_, _, status = tracker.Snapshot(nodes, time.Now())
-		require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE, status)
+		tracker.Replace([]*heartbeatpb.NodeLoad{load})
+		_, _, ok = tracker.Snapshot(nodes, time.Now())
+		require.False(t, ok)
 	}
 }
 
@@ -111,7 +113,7 @@ func TestNodeLoadTrackerPublishesBothViewsAtomically(t *testing.T) {
 	tracker := NewNodeLoadTracker()
 	replace := func(rate float64) {
 		load := resource.Load{resource.Sink: 2 * rate}.ToNodeLoad("a", resource.Load{resource.Sink: rate})
-		tracker.Replace([]*heartbeatpb.NodeLoad{load}, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE)
+		tracker.Replace([]*heartbeatpb.NodeLoad{load})
 	}
 	replace(1)
 	done := make(chan struct{})
@@ -122,8 +124,8 @@ func TestNodeLoadTrackerPublishesBothViewsAtomically(t *testing.T) {
 		}
 	}()
 	for range 100 {
-		rates, latest, status := tracker.Snapshot(nodes, time.Now())
-		require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE, status)
+		rates, latest, ok := tracker.Snapshot(nodes, time.Now())
+		require.True(t, ok)
 		require.Equal(t, rates["a"][resource.Sink], 2*latest["a"][resource.Sink])
 	}
 	<-done

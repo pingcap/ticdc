@@ -19,7 +19,6 @@ import (
 	"time"
 
 	"github.com/pingcap/failpoint"
-	"github.com/pingcap/ticdc/heartbeatpb"
 	"github.com/pingcap/ticdc/maintainer/operator"
 	"github.com/pingcap/ticdc/maintainer/replica"
 	"github.com/pingcap/ticdc/maintainer/span"
@@ -165,8 +164,8 @@ func (s *balanceScheduler) schedulerDefaultGroup(
 	group := pkgreplica.DefaultGroupID
 	var loadView *resourceLoadView
 	if tracker := s.spanController.NodeLoadTracker(); tracker != nil {
-		loads, latest, status := tracker.Snapshot(nodes, now)
-		if status != heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE {
+		loads, latest, ok := tracker.Snapshot(nodes, now)
+		if !ok {
 			clear(s.trafficSources)
 			s.noProgressReasons = 0
 			return 0
