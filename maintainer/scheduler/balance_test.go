@@ -734,14 +734,14 @@ func TestTrafficBalanceIgnoresUnrelatedOperators(t *testing.T) {
 	sc.SetNodeLoadTracker(tracker)
 	s := NewBalanceScheduler(cfID, nil, oc, sc, time.Second, common.DefaultMode, ds, 5, nil)
 	qualifyTrafficSources(s)
-	require.Equal(t, 1, s.schedulerDefaultGroup(5, ds.snapshot()))
+	now := time.Now()
+	require.Equal(t, 1, s.schedulerDefaultGroup(5, ds.snapshot(), now))
 	move := oc.GetAllOperators()[0]
 	for _, r := range replicas {
 		if r.ID != move.ID() {
 			require.True(t, oc.AddOperator(oc.NewMoveOperator(r, self, "target")))
 		}
 	}
-	now := time.Now()
 	require.False(t, s.trafficBalance.ready(now))
 	move.Check(move.Schedule().To, &heartbeatpb.TableSpanStatus{CheckpointTs: 1, ComponentStatus: heartbeatpb.ComponentState_Stopped})
 	move.Check(move.Schedule().To, &heartbeatpb.TableSpanStatus{CheckpointTs: 1, ComponentStatus: heartbeatpb.ComponentState_Working})

@@ -117,7 +117,10 @@ func (s *balanceScheduler) Execute() time.Time {
 	}
 	// 1. check whether we have spans in defaultGroupID need to be splitted.
 	//    we only consider the not splitted span here.
-	checkResults := s.spanController.CheckByGroup(pkgReplica.DefaultGroupID, s.batchSize)
+	var checkResults []replica.DefaultSpanSplitCheckResult
+	if results := s.spanController.CheckByGroup(pkgReplica.DefaultGroupID, s.batchSize); results != nil {
+		checkResults = results.([]replica.DefaultSpanSplitCheckResult)
+	}
 	count := s.doSplit(checkResults)
 
 	// to many split operators, do move operator later
@@ -128,7 +131,11 @@ func (s *balanceScheduler) Execute() time.Time {
 	moveBudget := s.batchSize - count
 
 	// 2. do balance for the spans in defaultGroupID
-	s.schedulerDefaultGroup(moveBudget, state)
+	if len(checkResults) > 0 {
+		// Splitting can block on region lookups. Check sample freshness after that work.
+		now = time.Now()
+	}
+	s.schedulerDefaultGroup(moveBudget, state, now)
 
 	return nextCheckTime
 }
@@ -143,8 +150,8 @@ func (s *balanceScheduler) Name() string {
 func (s *balanceScheduler) schedulerDefaultGroup(
 	maxSize int,
 	state drainStateSnapshot,
+	now time.Time,
 ) int {
-	now := time.Now()
 	if maxSize <= 0 || !s.trafficBalance.ready(now) {
 		return 0
 	}
@@ -225,11 +232,7 @@ func (s *balanceScheduler) schedulerDefaultGroup(
 	return 0
 }
 
-func (s *balanceScheduler) doSplit(results pkgReplica.GroupCheckResult) int {
-	if results == nil {
-		return 0
-	}
-	checkResults := results.([]replica.DefaultSpanSplitCheckResult)
+func (s *balanceScheduler) doSplit(checkResults []replica.DefaultSpanSplitCheckResult) int {
 	splitCount := 0
 	for _, result := range checkResults {
 		spansNum := max(result.SpanNum, len(s.nodeManager.GetAliveNodes())*2)

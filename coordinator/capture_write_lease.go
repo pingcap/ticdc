@@ -23,6 +23,7 @@ import (
 	"github.com/pingcap/ticdc/heartbeatpb"
 	"github.com/pingcap/ticdc/pkg/messaging"
 	"github.com/pingcap/ticdc/pkg/node"
+	"github.com/pingcap/ticdc/pkg/scheduler/resource"
 	"github.com/pingcap/ticdc/pkg/writelease"
 )
 
@@ -125,21 +126,24 @@ func (c *captureWriteLeaseController) handleHeartbeat(
 		return nil
 	}
 	state.lastRequestSeq = heartbeat.GetWriteLeaseRequestSeq()
-	if state.load.observe(heartbeat.GetNodeLoad(), c.now()) {
+	// Both grants from a witness ack must evaluate load freshness at the same instant.
+	now := c.now()
+	if state.load.observe(heartbeat.GetNodeLoad(), now) {
 		c.cachedNodeLoads = nil
 	}
 
-	messages := c.handleWitnessAck(from, heartbeat)
+	messages := c.handleWitnessAck(from, heartbeat, now)
 	if from != c.selfNodeID {
-		return append(messages, c.newGrant(from, heartbeat.GetNodeEpoch(), heartbeat.GetWriteLeaseRequestSeq()))
+		return append(messages, c.newGrant(from, heartbeat.GetNodeEpoch(), heartbeat.GetWriteLeaseRequestSeq(), now))
 	}
 
-	return append(messages, c.handleSelfHeartbeat(heartbeat, initializedNodes)...)
+	return append(messages, c.handleSelfHeartbeat(heartbeat, initializedNodes, now)...)
 }
 
 func (c *captureWriteLeaseController) handleWitnessAck(
 	from node.ID,
 	heartbeat *heartbeatpb.NodeHeartbeat,
+	now time.Time,
 ) []*messaging.TargetMessage {
 	ack := heartbeat.GetWriteLeaseWitnessAck()
 	pending := c.pendingWitness
@@ -167,18 +171,19 @@ func (c *captureWriteLeaseController) handleWitnessAck(
 	}
 	c.pendingWitness = nil
 	return []*messaging.TargetMessage{
-		c.newGrant(c.selfNodeID, pending.selfNodeEpoch, pending.selfRequestSeq),
+		c.newGrant(c.selfNodeID, pending.selfNodeEpoch, pending.selfRequestSeq, now),
 	}
 }
 
 func (c *captureWriteLeaseController) handleSelfHeartbeat(
 	heartbeat *heartbeatpb.NodeHeartbeat,
 	initializedNodes []node.ID,
+	now time.Time,
 ) []*messaging.TargetMessage {
 	if !c.p2pLeaseEnabled {
 		captureP2PWitnessAvailable.Set(0)
 		return []*messaging.TargetMessage{
-			c.newGrant(c.selfNodeID, heartbeat.GetNodeEpoch(), heartbeat.GetWriteLeaseRequestSeq()),
+			c.newGrant(c.selfNodeID, heartbeat.GetNodeEpoch(), heartbeat.GetWriteLeaseRequestSeq(), now),
 		}
 	}
 
@@ -196,7 +201,7 @@ func (c *captureWriteLeaseController) handleSelfHeartbeat(
 	if !remoteExists {
 		captureP2PWitnessAvailable.Set(0)
 		return []*messaging.TargetMessage{
-			c.newGrant(c.selfNodeID, heartbeat.GetNodeEpoch(), heartbeat.GetWriteLeaseRequestSeq()),
+			c.newGrant(c.selfNodeID, heartbeat.GetNodeEpoch(), heartbeat.GetWriteLeaseRequestSeq(), now),
 		}
 	}
 	if len(witnesses) == 0 {
@@ -249,6 +254,7 @@ func (c *captureWriteLeaseController) newGrant(
 	target node.ID,
 	targetNodeEpoch uint64,
 	requestSeq uint64,
+	now time.Time,
 ) *messaging.TargetMessage {
 	// A zero duration is an authenticated, sequence-checked signal that the
 	// cluster is in mixed-version mode and P2P enforcement must stay disabled.
@@ -257,8 +263,8 @@ func (c *captureWriteLeaseController) newGrant(
 		leaseDurationMs = uint64(writelease.P2PLeaseDuration.Milliseconds())
 	}
 	loads, loadStatus := c.cachedNodeLoads, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE
-	if loads == nil || c.now().After(c.nodeLoadsExpireAt) {
-		loads, loadStatus = c.nodeLoadSnapshot()
+	if loads == nil || now.After(c.nodeLoadsExpireAt) {
+		loads, loadStatus = c.nodeLoadSnapshot(now)
 	}
 	return messaging.NewSingleTargetMessage(
 		target,
@@ -283,4 +289,38 @@ func (c *captureWriteLeaseController) removeNode(id node.ID) {
 		(c.pendingWitness.witnessNodeID == id || id == c.selfNodeID) {
 		c.pendingWitness = nil
 	}
+}
+
+// nodeLoadSnapshot rebuilds the immutable view reused by write-lease grants.
+// It only distributes observations. Maintainers independently
+// decide which of their dispatchers to move, without coordinator approval.
+func (c *captureWriteLeaseController) nodeLoadSnapshot(now time.Time) ([]*heartbeatpb.NodeLoad, heartbeatpb.NodeLoadStatus) {
+	c.cachedNodeLoads = nil
+	if len(c.activeNodes) == 0 {
+		return nil, heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE
+	}
+	var resources resource.Load
+	var expiresAt time.Time
+	for id := range c.activeNodes {
+		state := c.nodes[id]
+		if state == nil || state.load.rates == nil || now.Sub(state.load.updatedAt) > nodeLoadStaleThreshold {
+			return nil, heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE
+		}
+		if resources == nil {
+			resources = state.load.rates
+		} else if !resources.SameResources(state.load.rates) {
+			return nil, heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE
+		}
+		deadline := state.load.updatedAt.Add(nodeLoadStaleThreshold)
+		if expiresAt.IsZero() || deadline.Before(expiresAt) {
+			expiresAt = deadline
+		}
+	}
+	loads := make([]*heartbeatpb.NodeLoad, 0, len(c.activeNodes))
+	for id := range c.activeNodes {
+		load := &c.nodes[id].load
+		loads = append(loads, load.rates.ToNodeLoad(id.String(), load.latest))
+	}
+	c.cachedNodeLoads, c.nodeLoadsExpireAt = loads, expiresAt
+	return loads, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE
 }

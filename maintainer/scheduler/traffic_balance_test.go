@@ -338,9 +338,9 @@ func TestTrafficBalanceRequalifiesAfterIncompleteView(t *testing.T) {
 	s := NewBalanceScheduler(cfID, nil, oc, sc, time.Second, common.DefaultMode, ds, 1024, nil)
 	qualifyTrafficSources(s)
 	tracker.Replace(nil, heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE)
-	require.Zero(t, s.schedulerDefaultGroup(16, ds.snapshot()))
+	require.Zero(t, s.schedulerDefaultGroup(16, ds.snapshot(), time.Now()))
 	require.Empty(t, s.trafficSources)
 	tracker.Replace([]*heartbeatpb.NodeLoad{sinkNodeLoad(self.String(), 100), sinkNodeLoad("target", 0)}, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE)
-	require.Zero(t, s.schedulerDefaultGroup(16, ds.snapshot()), "a recovered view must not inherit an old qualification period")
+	require.Zero(t, s.schedulerDefaultGroup(16, ds.snapshot(), time.Now()), "a recovered view must not inherit an old qualification period")
 	require.Zero(t, oc.OperatorSize())
 }

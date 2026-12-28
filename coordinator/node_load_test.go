@@ -46,29 +46,41 @@ func TestNodeLoadGrantReusesSnapshot(t *testing.T) {
 		hb.NodeLoad = rateNodeLoad(1, 100, 200, 300)
 		c.handleHeartbeat(id, hb, nil)
 	}
-	first := requireWriteLeaseResponse(t, c.newGrant("a", 1, 1))
+	first := requireWriteLeaseResponse(t, c.newGrant("a", 1, 1, now))
 	firstLoad := requireNodeLoad(t, first.NodeLoads, "a")
 	c.updateClusterMode([]node.ID{"b", "a"})
-	second := requireWriteLeaseResponse(t, c.newGrant("b", 1, 1))
+	second := requireWriteLeaseResponse(t, c.newGrant("b", 1, 1, now))
 	require.Same(t, firstLoad, requireNodeLoad(t, second.NodeLoads, "a"), "unchanged observations must reuse the immutable vector")
 	now = now.Add(500 * time.Millisecond)
 	hb := newWriteLeaseHeartbeat(1, 2)
 	hb.NodeLoad = rateNodeLoad(1, 999, 999, 999) // Same cached sample.
 	c.handleHeartbeat("a", hb, nil)
-	second = requireWriteLeaseResponse(t, c.newGrant("b", 1, 2))
+	second = requireWriteLeaseResponse(t, c.newGrant("b", 1, 2, now))
 	require.Same(t, firstLoad, requireNodeLoad(t, second.NodeLoads, "a"))
 	now = now.Add(500 * time.Millisecond)
 	hb = newWriteLeaseHeartbeat(1, 3)
 	hb.NodeLoad = rateNodeLoad(2, 300, 200, 300)
 	c.handleHeartbeat("a", hb, nil)
-	second = requireWriteLeaseResponse(t, c.newGrant("b", 1, 3))
+	second = requireWriteLeaseResponse(t, c.newGrant("b", 1, 3, now))
 	require.NotSame(t, firstLoad, requireNodeLoad(t, second.NodeLoads, "a"))
 	require.Equal(t, float64(100), firstLoad.Resources[0].BytesPerSecond, "old responses stay immutable")
+	// The heartbeat arrives exactly at b's expiry boundary. Processing it
+	// takes time, but its grant must use the same timestamp as the sample.
 	now = time.Unix(100, 0).Add(nodeLoadStaleThreshold)
-	second = requireWriteLeaseResponse(t, c.newGrant("a", 1, 4))
+	c.now = func() time.Time {
+		at := now
+		now = now.Add(time.Nanosecond)
+		return at
+	}
+	hb.WriteLeaseRequestSeq = 4
+	messages := c.handleHeartbeat("a", hb, nil)
+	require.Len(t, messages, 1)
+	second = requireWriteLeaseResponse(t, messages[0])
 	require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE, second.NodeLoadStatus)
-	now = now.Add(time.Nanosecond)
-	second = requireWriteLeaseResponse(t, c.newGrant("a", 1, 4))
+	hb.WriteLeaseRequestSeq++
+	messages = c.handleHeartbeat("a", hb, nil)
+	require.Len(t, messages, 1)
+	second = requireWriteLeaseResponse(t, messages[0])
 	require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE, second.NodeLoadStatus, "cached vectors must expire at their oldest sample")
 }
 
@@ -80,16 +92,16 @@ func TestNodeLoadGrantInvalidatesMembershipAndMissingSamples(t *testing.T) {
 	hb := newWriteLeaseHeartbeat(1, 1)
 	hb.NodeLoad = rateNodeLoad(1, 100, 200, 300)
 	c.handleHeartbeat("a", hb, nil)
-	first := requireWriteLeaseResponse(t, c.newGrant("a", 1, 1))
+	first := requireWriteLeaseResponse(t, c.newGrant("a", 1, 1, now))
 	c.updateClusterMode([]node.ID{"a", "b"})
-	response := requireWriteLeaseResponse(t, c.newGrant("a", 1, 2))
+	response := requireWriteLeaseResponse(t, c.newGrant("a", 1, 2, now))
 	require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE, response.NodeLoadStatus)
 	c.removeNode("b")
-	response = requireWriteLeaseResponse(t, c.newGrant("a", 1, 3))
+	response = requireWriteLeaseResponse(t, c.newGrant("a", 1, 3, now))
 	require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE, response.NodeLoadStatus)
 	require.Len(t, first.NodeLoads, 1)
 	c.handleHeartbeat("a", newWriteLeaseHeartbeat(1, 2), nil)
-	response = requireWriteLeaseResponse(t, c.newGrant("a", 1, 4))
+	response = requireWriteLeaseResponse(t, c.newGrant("a", 1, 4, now))
 	require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE, response.NodeLoadStatus)
 }
 
@@ -98,7 +110,6 @@ func BenchmarkNodeLoadGrant(b *testing.B) {
 		b.Run(fmt.Sprintf("captures=%d", count), func(b *testing.B) {
 			now := time.Unix(100, 0)
 			c := newCaptureWriteLeaseController(10, "coordinator")
-			c.now = func() time.Time { return now }
 			ids := make([]node.ID, count)
 			for i := range count {
 				ids[i] = node.ID(fmt.Sprint(i))
@@ -107,11 +118,11 @@ func BenchmarkNodeLoadGrant(b *testing.B) {
 				c.nodes[ids[i]] = state
 			}
 			c.updateClusterMode(ids)
-			c.newGrant(ids[0], 1, 1)
+			c.newGrant(ids[0], 1, 1, now)
 			b.ReportAllocs()
 			b.ResetTimer()
 			for range b.N {
-				c.newGrant(ids[0], 1, 1)
+				c.newGrant(ids[0], 1, 1, now)
 			}
 		})
 	}
@@ -160,22 +171,22 @@ func TestNodeLoadJoiningNodeWaitsForFirstReport(t *testing.T) {
 	hb.NodeLoad = rateNodeLoad(1, 100, 200, 300)
 	c.handleHeartbeat("existing", hb, nil)
 	c.updateClusterMode([]node.ID{"existing", "joining"})
-	_, status := c.nodeLoadSnapshot()
+	_, status := c.nodeLoadSnapshot(now)
 	require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE, status, "an unknown node must not enable unguarded count balancing")
 
 	c.observeNodeCapability("joining", heartbeatpb.CurrentWriteLeaseProtocolVersion)
-	_, status = c.nodeLoadSnapshot()
+	_, status = c.nodeLoadSnapshot(now)
 	require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE, status, "bootstrap capability does not provide a load sample")
 	hb = newWriteLeaseHeartbeat(1, 1)
 	hb.NodeLoad = &heartbeatpb.NodeLoad{}
 	c.handleHeartbeat("joining", hb, nil)
-	_, status = c.nodeLoadSnapshot()
+	_, status = c.nodeLoadSnapshot(now)
 	require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE, status)
 	now = now.Add(time.Second)
 	hb = newWriteLeaseHeartbeat(1, 2)
 	hb.NodeLoad = rateNodeLoad(1, 0, 0, 0)
 	c.handleHeartbeat("joining", hb, nil)
-	_, status = c.nodeLoadSnapshot()
+	_, status = c.nodeLoadSnapshot(now)
 	require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE, status)
 }
 
@@ -192,7 +203,7 @@ func TestNodeLoadSnapshotRequiresMatchingResources(t *testing.T) {
 		}
 		c.handleHeartbeat(id, hb, nil)
 	}
-	response := requireWriteLeaseResponse(t, c.newGrant("a", 1, 2))
+	response := requireWriteLeaseResponse(t, c.newGrant("a", 1, 2, now))
 	require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE, response.NodeLoadStatus,
 		"publishing only the common dimensions would hide EventStore read load from scheduling")
 	require.Empty(t, response.NodeLoads)
@@ -200,7 +211,7 @@ func TestNodeLoadSnapshotRequiresMatchingResources(t *testing.T) {
 	hb := newWriteLeaseHeartbeat(1, 2)
 	hb.NodeLoad = rateNodeLoad(2, 400, 500, 600)
 	c.handleHeartbeat("b", hb, nil)
-	loads, status := c.nodeLoadSnapshot()
+	loads, status := c.nodeLoadSnapshot(now)
 	require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE, status)
 	a := resource.Load{resource.Sink: 100, resource.EventStoreWrite: 200, resource.EventStoreRead: 300}
 	b := resource.Load{resource.Sink: 400, resource.EventStoreWrite: 500, resource.EventStoreRead: 600}
@@ -281,8 +292,7 @@ func TestNodeLoadReportedRates(t *testing.T) {
 	c := newCaptureWriteLeaseController(10, "coordinator")
 	c.updateClusterMode([]node.ID{"node"})
 	c.nodes["node"] = &captureLeaseNodeState{load: state}
-	c.now = func() time.Time { return now.Add(10 * time.Second) }
-	_, status := c.nodeLoadSnapshot()
+	_, status := c.nodeLoadSnapshot(now.Add(10 * time.Second))
 	require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE, status)
 
 	recovered := rateNodeLoad(6, 100, 200, 0)
@@ -350,7 +360,7 @@ func TestNodeLoadPublishesLatestWindowAfterBurst(t *testing.T) {
 			now = now.Add(time.Second)
 		}
 	}
-	response := requireWriteLeaseResponse(t, c.newGrant("a", 1, 12))
+	response := requireWriteLeaseResponse(t, c.newGrant("a", 1, 12, now))
 	require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE, response.NodeLoadStatus)
 	load := requireNodeLoad(t, response.NodeLoads, "a")
 	require.InDelta(t, (20+80/math.E)*(1<<20), load.Resources[0].BytesPerSecond, 1e-6)

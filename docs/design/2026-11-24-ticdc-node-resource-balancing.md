@@ -27,7 +27,7 @@ that the corresponding EventStore work immediately moves with it.
 - Include other changefeeds' work when evaluating node load.
 - Keep dispatcher ownership and migration decisions local to each Maintainer.
 - Reuse one sampling and publication path for additional traffic resources.
-- Reduce oscillation while retaining count balancing and mixed-version progress.
+- Reduce oscillation while retaining count balancing.
 
 ### Scope
 
@@ -50,8 +50,8 @@ returned node view with all local Maintainers.
 
 | Message | Sender → receiver | Scheduling content |
 | --- | --- | --- |
-| `NodeHeartbeat` | Capture's Maintainer Manager → Coordinator | Cached node resource rates and sample sequence; cumulative counters remain for compatibility. |
-| `NodeHeartbeatResponse` | Coordinator → each capture's Maintainer Manager | Smoothed rates for all published nodes and the view's availability status. |
+| `NodeHeartbeat` | Capture's Maintainer Manager → Coordinator | Cached node resource rates and sample sequence. |
+| `NodeHeartbeatResponse` | Coordinator → each capture's Maintainer Manager | Smoothed and latest rates for each node, with the availability status of the view. |
 | `HeartBeatRequest` | DispatcherManager through HeartbeatCollector → the owning Maintainer | Per-dispatcher placement, status, and recent sink traffic. |
 | `ScheduleDispatcherRequest` | Maintainer's operator controller → source or target DispatcherManager through HeartbeatCollector | Remove the source dispatcher, then create it at the target using the existing operator lifecycle. |
 
@@ -65,7 +65,7 @@ Coordinator approval token.
 | Resource producers | Component-owned cumulative counters; writers select a shard once and update it at the measurement boundary. |
 | `NodeStats` | One capture-owned registry, integer aggregation baselines, node totals, and cached window rates; retains retired components' contributions. |
 | Maintainer Manager | Reports cached node rates even when no changefeed Maintainer is hosted locally; validates Coordinator responses. |
-| Coordinator | Smooths reported rates by capture and publishes the shared view; retains counter differencing for legacy reports. |
+| Coordinator | Smooths reported rates by capture and publishes the shared view. |
 | `NodeLoadTracker` | Shares one immutable view among local Maintainers and their normal/redo span controllers. |
 | Maintainer | Owns its changefeed's dispatcher details and temporary migration projections. |
 | Operator controller | Admits and executes moves using the existing operator lifecycle. |
@@ -75,8 +75,8 @@ Coordinator approval token.
 The Coordinator's publication set `P` is its bootstrapper's `GetAllNodeIDs()`:
 the captures currently tracked by membership. It can include a capture still
 bootstrapping or being drained; membership does not mean that a capture is a
-valid migration destination. The common resource set and Coordinator-side
-completeness/freshness checks cover all of `P` until a member is removed.
+valid migration destination. The Coordinator checks the freshness and resource
+dimensions of all samples in `P` until a member is removed.
 
 Each Maintainer constructs its local eligible set `E` from the node watcher's
 `GetAliveNodes()`, with the active dispatcher-drain target removed. Resource
@@ -85,14 +85,9 @@ vector for every member of `E`. Being in `E` does not mean that a node has
 passed the per-move load constraints. Regular balancing also pauses during an
 active drain and its existing cooldown before these decisions run.
 
-Local exclusion does not remove a capture from `P`. A member without supported
-load reporting can therefore downgrade the published view even if it would
-not be a local target. Without a confirmed unsupported peer, an unobserved
-member selects `LOAD_INCOMPLETE` until its first report arrives.
-`LOAD_UNSUPPORTED` requires a confirmed legacy protocol capability or an
-accepted heartbeat without node-load reporting.
-Once all members report support, an unusable or stale sample also selects
-`LOAD_INCOMPLETE`.
+Local exclusion does not remove a capture from `P`. The Coordinator reports
+`LOAD_INCOMPLETE` until every member has a fresh, valid sample with the same
+resource dimensions. This includes captures waiting for their first window.
 
 Node observations are asynchronously collected. A published cluster view is not
 an atomic measurement of all nodes at one instant. Local projections are not
@@ -172,11 +167,10 @@ interval to produce rates. The first collection, an invalidated cache, or an
 interval over five seconds establishes a new baseline without a valid rate.
 
 Other calls reuse the cached rates and construct independent protobuf objects.
-A valid new rate sample increments `sample_seq`; repeated sends retain the
-same sequence. A baseline uses zero on the wire. There is no separate sampling
-goroutine or promise of refresh at each wall-clock second: aggregation is
-driven by heartbeat requests. Registering an already known resource or retiring
-a component does not force a full collection. Adding a previously unknown
+A valid new rate sample increments `sample_seq`. Repeated sends retain the
+same sequence. A baseline has a zero sequence and an empty resource vector.
+Heartbeat requests drive aggregation. Registering an already known resource
+or retiring a component does not force a full collection. Adding a previously unknown
 resource dimension invalidates the cache so that the next snapshot includes a
 complete vector.
 
@@ -212,23 +206,18 @@ The existing dispatcher contract distinguishes:
 
 ### Wire representation
 
-`NodeLoad` contains a repeated `ResourceUsage` vector. Requests carry raw
-window rates; responses carry both Coordinator-smoothed rates and the latest
-unsmoothed window. `sample_seq` distinguishes cached rate samples from legacy
-counter reports; `latest_resources` preserves the current window alongside
-the smoothed resource vector.
+`NodeLoad` carries a vector of resource rates. Captures send raw window rates
+and a sample sequence. Coordinator responses include both the smoothed rates
+and the latest unsmoothed window for each node.
 
 | Field | Capture report | Coordinator response |
 | --- | --- | --- |
 | `NodeLoad.node_id` | Sender identity comes from the message envelope. | Capture identified by this entry. |
-| `NodeLoad.resources[].resource` | `RESOURCE_SINK = 1`, `RESOURCE_EVENT_STORE_WRITE = 2`, `RESOURCE_EVENT_STORE_READ = 3`. | Resource dimensions supported by every published capture. |
+| `NodeLoad.resources[].resource` | `RESOURCE_SINK = 1`, `RESOURCE_EVENT_STORE_WRITE = 2`, `RESOURCE_EVENT_STORE_READ = 3`. | The same resource dimensions for every capture. |
 | `NodeLoad.resources[].bytes_per_second` | Raw rate: interval byte delta divided by local elapsed seconds. | EWMA-smoothed rate in bytes/s. |
 | `NodeLoad.latest_resources[]` | Unset. | Latest unsmoothed rates, using the same resource dimensions as `resources`. |
-| `NodeLoad.resources[].total_bytes` | Cumulative bytes for legacy Coordinators. | Unset. |
-| `NodeLoad.flushed_event_bytes` | Legacy scalar, equal to cumulative sink bytes. | Unset. |
-| `NodeLoad.bytes_per_second` | Raw sink rate, matching the sink vector entry. | Smoothed sink rate for scalar readers. |
-| `NodeLoad.sample_seq` | Nonzero sample ID; unchanged for repeated cached sends. Zero selects cumulative reporting or an initial baseline. | Unset. |
-| `NodeHeartbeatResponse.node_load_status` | Not applicable. | Distinguishes unsupported, incomplete, and usable views. |
+| `NodeLoad.sample_seq` | A positive ID identifies one cached sample. Zero means the sampling window is incomplete. | Unset. |
+| `NodeHeartbeatResponse.node_load_status` | Not applicable. | `LOAD_INCOMPLETE` by default, or `LOAD_AVAILABLE` for a complete view. |
 
 The report carries no window duration or absolute sample timestamp. Nodes use
 their local elapsed time to calculate rates; the Coordinator uses receipt
@@ -266,12 +255,10 @@ Repeated or reordered `sample_seq` values neither update EWMA nor refresh
 sample freshness. A sequence gap alone does not reset EWMA or reconstruct
 missing historical windows.
 
-A receipt gap over five seconds, an invalid sample, a resource-set change, or
-a switch between rate and cumulative reporting breaks smoothing continuity.
-The next valid rate initializes the smoother. Legacy reports with
-`sample_seq = 0` retain Coordinator-side counter differencing and require a
-fresh cumulative baseline after a reset or reporting-mode change. Node removal
-discards that node's observation state.
+A receipt gap over five seconds, an invalid or missing sample, a resource-set
+change, or a new baseline breaks smoothing continuity. The next valid rate
+initializes the smoother. The Coordinator keeps the last sequence across
+baselines to reject replays. Node removal discards the observation state.
 
 | Timing | Current value | Role |
 | --- | --- | --- |
@@ -288,8 +275,8 @@ discards that node's observation state.
 | Fine refinement qualification and spacing | `max(60 s, 4*T)` | Persistent 5%–20% imbalance; successful rounds share spacing across modes. |
 | Post-traffic-plan observation | `max(T, 30 s)` | Starts after every operation in the shared batch finishes. |
 
-The Coordinator publishes only dimensions supported by every member of `P`.
-Missing metrics are unsupported, not observed zeros. The local tracker also
+The Coordinator requires matching resource dimensions across `P`.
+Each response includes both smoothed and latest rates. The local tracker
 rejects malformed rates, duplicate nodes/resources, missing eligible nodes,
 inconsistent vectors, and stale views.
 
@@ -347,7 +334,7 @@ group budget. Migration selection then requires at least two eligible nodes.
 | --- | --- |
 | `LOAD_AVAILABLE` | Fill count deficits with resource-checked batches; otherwise try one bounded traffic plan. |
 | `LOAD_INCOMPLETE` | Wait for a complete, fresh view; do not infer that unobserved nodes are idle. |
-| `LOAD_UNSUPPORTED` | Retain legacy count balancing without resource guards. |
+| Traffic scheduling disabled locally | Use count balancing without a node load tracker. |
 
 When neither sink traffic nor dispatcher counts are imbalanced, the default
 group move path returns before retrieving and scanning every dispatcher. Other
@@ -489,7 +476,7 @@ Count moves do not require a source above `1.2 * A[sink]` or a target below
 `A[sink]`. The improvement tiers apply only to traffic-initiated moves;
 count moves retain the original pairwise improvement guard. Resource-aware
 count moves still require a count deficit at the target and a surplus at the
-source; legacy unsupported-view count moves retain their existing behavior.
+source.
 
 For example, A has 1,024 dispatchers at 1 MiB/s each and B is empty. With a
 batch budget of at least 512 and fresh matching resource reports, count
@@ -585,7 +572,7 @@ that opportunity indefinitely.
 | --- | --- |
 | Component shard counters | Atomic increments and loads; iterator accumulation stays in its scan goroutine. |
 | `NodeStats` registry, collection baselines, totals, and cache | Protected by a node mutex; wire snapshots own their protobuf objects. Retirement requires writers to have stopped first. |
-| Coordinator samples, legacy baselines, and smoothed rates | Owned by its single event-handling goroutine. |
+| Coordinator samples and smoothed rates | Owned by its single event-handling goroutine. |
 | Local node resource view | `Replace` constructs fresh maps and publishes them with status/timestamp under `RWMutex`; returned snapshots are immutable by contract. |
 | Migration projection | Clones both the node map and each resource map before updates. |
 | Dispatcher node binding and retained traffic | Protected by `nodeIDMutex`; status pointers are published atomically. |
@@ -609,47 +596,28 @@ this effect without eliminating it. The next samples provide correction;
 there is no cluster-wide reservation or guarantee that each intermediate
 placement improves total load.
 
-## 7. Compatibility and extension
+## 7. Resource extensions
 
-Resource information is advisory and does not change the existing write-lease
-protocol version. Keep legacy scalar fields and existing protobuf field
-numbers. A new capture reports window rates with nonzero `sample_seq` while
-also populating cumulative compatibility counters. An old Coordinator ignores
-`sample_seq` and derives rates from those counters.
+Resource reporting uses the existing write-lease transport. The Coordinator
+validates rate values, resource uniqueness, and the required sink dimension.
+A vector can carry additional positive resource types. All captures must
+report the same dimensions, including zero rates for idle resources.
 
-| Peer combination | Behavior |
-| --- | --- |
-| New peers | Exchange window-rate samples, deduplicate by `sample_seq`, and use all common dimensions. |
-| Cumulative-vector capture with a new Coordinator | Derive rates from cumulative counters when `sample_seq = 0`. |
-| Sink-only capture with a new Coordinator | Accept its scalar counter and distribute the common sink dimension. |
-| Coordinator without `latest_resources` | Use its existing smoothed view for compatibility; latest-window agreement requires the new Coordinator. |
-| Newly discovered capture before its first report | Select `LOAD_INCOMPLETE` and wait; unknown capability does not enable unguarded count balancing. |
-| Confirmed legacy capture or accepted heartbeat without node-load reporting | The cluster resource view is unsupported; count balancing remains available. |
-| New capture with a sink-only Coordinator | Read scalar sink rates; EventStore dimensions remain unsupported. |
-| Coordinator without load response fields | Protobuf defaults select `LOAD_UNSUPPORTED`; retain count balancing. |
-| Coordinator without the supported heartbeat/write-lease protocol | Bootstrap explicitly selects the unsupported resource path instead of waiting forever for responses. |
-| Malformed or stale supported data | Select `LOAD_INCOMPLETE` and wait for a usable view. |
-
-Unknown positive resource types can be carried by the vector. A current reader
-still validates rate values, uniqueness, and the required sink dimension. A
-resource participates only when every member of `P` supports it; older readers
-can ignore the new vector while retaining the scalar sink fields.
-
-To add another cumulative traffic resource:
+Adding another traffic resource requires the following steps.
 
 1. Append a stable `ResourceType` value and regenerate the protobuf code.
 2. Declare its support in `NodeStats` initialization when idle captures must
-   advertise a zero value; create component counters with `NewCounter`.
+   advertise a zero value. Create component counters with `NewCounter`.
 3. Instrument a defined measurement boundary, checking buffer ownership and
    failure semantics before choosing when to increment a recorder. Retire the
    component counter only after its writers stop.
 4. Reuse node window-rate calculation, Coordinator smoothing, and
-   common-dimension publication.
-5. Verify destination screening, resets, stale data, mixed peers, and resource
-   ownership with focused tests.
+   complete resource publication.
+5. Verify destination screening, resets, stale data, mismatched vectors, and
+   resource ownership with focused tests.
 
-The current sampling contract describes byte deltas converted to rates,
-with cumulative bytes retained for compatibility.
+Only the capture keeps cumulative byte counts. It converts deltas to rates
+before sending a heartbeat.
 CPU, memory, capacities, or gauges need an explicit sampling/normalization
 contract before being added. A resource that should actively initiate moves
 also needs a cost model for the work being moved; registering a new counter
@@ -681,7 +649,7 @@ The validation contracts follow the ownership boundaries described above:
 | --- | --- |
 | Node collection | Capture isolation, one-second caching, actual sampling intervals, stale-window baselines, retirement, precision, and concurrent updates. |
 | Rate reporting | Serialization, valid and invalid rate vectors, sample deduplication, sequence gaps, idle decay, and smoothing reset. |
-| Mixed versions | Legacy cumulative vectors and scalar counters, modern rates, common-dimension publication, and reporting-mode transitions. |
+| Snapshot completeness | Missing samples, baseline resets, mismatched resources, stale windows, and recovery. |
 | Migration decisions | Whole-table hotspots, other changefeeds' node load, busy EventStore targets, alternative count-balancing candidates, and accepted-move projection. |
 | Pacing and concurrency | Shared normal/redo state, observation after operation completion, immutable snapshots, and dispatcher binding changes. |
 
@@ -695,9 +663,8 @@ live convergence time or establish the sampling inputs of archived migrations.
 
 The earlier whole-table real-chain workload predates the current collection
 and wire-rate implementation. It demonstrates the original hotspot scenario,
-but does not validate this implementation under live mixed-version upgrades,
-node churn, or arbitrary concurrent load. Those remain separate acceptance
-scenarios, not guarantees of the algorithm.
+but does not validate this implementation under node churn or arbitrary
+concurrent load. These scenarios require separate validation.
 
 ## 9. Source navigation
 
