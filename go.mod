@@ -68,9 +68,9 @@ require (
 	github.com/pingcap/kvproto v0.0.0-20261029034354-9192d38c8b67
 	github.com/pingcap/log v1.1.1-0.20261007233122-0034994d1a22
 	github.com/pingcap/sysutil v1.0.1-0.20240311050922-ae81ee01f3a5
-	github.com/pingcap/tidb v1.1.0-beta.0.20261222084757-320b63e6599c
+	github.com/pingcap/tidb v1.1.0-beta.0.20261228115829-32b934d24b5a
 	github.com/pingcap/tidb-dashboard v0.0.0-20260316045729-aa6178a60657
-	github.com/pingcap/tidb/pkg/parser v0.0.0-20261222084757-320b63e6599c
+	github.com/pingcap/tidb/pkg/parser v0.0.0-20261228115829-32b934d24b5a
 	github.com/pingcap/tiflow v0.0.0-20261228064327-94b397671fbd
 	github.com/prometheus/client_golang v1.23.2
 	github.com/prometheus/client_model v0.6.2
@@ -372,7 +372,6 @@ require (
 	github.com/zeebo/xxh3 v1.1.0 // indirect
 	github.com/zyedidia/generic v1.2.1 // indirect
 	go.etcd.io/bbolt v1.4.4 // indirect
-	go.etcd.io/etcd/server/v3/mvcc v0.0.0 // indirect
 	go.etcd.io/etcd/tests/v3 v3.6.18 // indirect
 	go.opencensus.io v0.24.0 // indirect
 	go.opentelemetry.io/auto/sdk v1.2.1 // indirect
@@ -419,10 +418,6 @@ require (
 	sourcegraph.com/sourcegraph/appdash v0.0.0-20190731080439-ebfcffb1b5c0 // indirect
 	sourcegraph.com/sourcegraph/appdash-data v0.0.0-20151005221446-73f23eafcf67 // indirect
 )
-
-// Remove this bridge once TiDB's stream helper tests import
-// go.etcd.io/etcd/server/v3/storage/mvcc.
-replace go.etcd.io/etcd/server/v3/mvcc => ./compat/etcd-mvcc
 
 // copy from TiDB
 replace github.com/go-ldap/ldap/v3 v3.4.4 => github.com/yangkeao/ldap/v3 v3.4.5-0.20230421065457-369a3bab1117
