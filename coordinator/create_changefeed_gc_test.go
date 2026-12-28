@@ -23,7 +23,6 @@ import (
 	"github.com/pingcap/ticdc/heartbeatpb"
 	"github.com/pingcap/ticdc/pkg/common"
 	"github.com/pingcap/ticdc/pkg/config"
-	"github.com/pingcap/ticdc/pkg/config/kerneltype"
 	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/stretchr/testify/require"
 )
@@ -31,34 +30,17 @@ import (
 func TestCreateChangefeedDoesNotUpdateGCSafepoint(t *testing.T) {
 	for _, state := range []config.FeedState{config.StateNormal, config.StateStopped} {
 		t.Run(string(state), func(t *testing.T) {
-			co, changefeedDB, backend, gcManager := newGCTestCoordinator(t)
-
-			cfID := common.NewChangeFeedIDWithName("test", common.DefaultKeyspaceName)
-			info := &config.ChangeFeedInfo{
-				ChangefeedID: cfID,
-				StartTs:      100,
-				State:        state,
-				Config:       config.GetDefaultReplicaConfig(),
-				SinkURI:      "kafka://127.0.0.1:9092",
-				KeyspaceID:   1,
-			}
-
+			// The strict GC mock has no expectations until the periodic tick.
+			co, changefeedDB, backend, _ := newGCTestCoordinator(t)
+			meta := common.KeyspaceMeta{ID: 1, Name: common.DefaultKeyspaceName}
+			info := newGCFeedInfo(meta, "test", state, 100)
+			cfID := info.ChangefeedID
 			backend.EXPECT().CreateChangefeed(gomock.Any(), gomock.Any()).DoAndReturn(
 				func(_ context.Context, saved *config.ChangeFeedInfo) error {
 					require.Equal(t, state, saved.State)
 					require.Equal(t, uint64(100), saved.StartTs)
 					return nil
 				}).Times(1)
-
-			if kerneltype.IsClassic() {
-				gcManager.EXPECT().
-					TryUpdateServiceGCSafepoint(gomock.Any(), gomock.Any()).
-					Times(0)
-			} else {
-				gcManager.EXPECT().
-					TryUpdateKeyspaceGCBarrier(gomock.Any(), gomock.Any(), gomock.Any()).
-					Times(0)
-			}
 
 			require.NoError(t, co.CreateChangefeed(context.Background(), info, "test-create"))
 			if state == config.StateStopped {
@@ -71,7 +53,7 @@ func TestCreateChangefeedDoesNotUpdateGCSafepoint(t *testing.T) {
 			require.Equal(t, state, changefeedDB.GetByID(cfID).GetInfo().State)
 			require.Equal(t, info.StartTs, changefeedDB.GetByID(cfID).GetStatus().CheckpointTs)
 			require.Equal(t, info.StartTs, changefeedDB.CalculateGlobalGCSafepoint())
-			require.Equal(t, info.StartTs, changefeedDB.CalculateKeyspaceGCBarrier()[common.KeyspaceMeta{ID: 1, Name: cfID.Keyspace()}])
+			require.Equal(t, info.StartTs, changefeedDB.CalculateKeyspaceGCBarrier()[meta])
 			require.Equal(t, 1, co.gcCleaner.PendingLen())
 			if state == config.StateStopped {
 				cf := changefeedDB.GetByID(cfID)

@@ -92,10 +92,7 @@ func TestCreateWaitingForRemovalDoesNotBlockHeartbeats(t *testing.T) {
 		co, db, backend, _ := newGCTestCoordinator(t)
 		c := co.controller
 		newInfo := func(name string) *config.ChangeFeedInfo {
-			return &config.ChangeFeedInfo{
-				ChangefeedID: common.NewChangeFeedIDWithName(name, "ks"), State: config.StateNormal,
-				Config: config.GetDefaultReplicaConfig(), SinkURI: "blackhole://", Epoch: 1, StartTs: 100,
-			}
+			return newGCFeedInfo(common.KeyspaceMeta{Name: "ks"}, name, config.StateNormal, 100)
 		}
 		active, old, replacement := newInfo("active"), newInfo("old"), newInfo("old")
 		nodeID := c.selfNode.ID
@@ -103,11 +100,9 @@ func TestCreateWaitingForRemovalDoesNotBlockHeartbeats(t *testing.T) {
 		db.AddReplicatingMaintainer(cf, nodeID)
 		db.AddReplicatingMaintainer(changefeed.NewChangefeed(old.ChangefeedID, old, 100, false), nodeID)
 		op := c.operatorController.StopChangefeed(t.Context(), old.ChangefeedID, true)
-		ctx, cancel := context.WithCancel(t.Context())
-		defer cancel()
 		backend.EXPECT().CreateChangefeed(gomock.Any(), replacement).Return(nil)
 		created := make(chan error, 1)
-		go func() { created <- c.CreateChangefeed(ctx, replacement) }()
+		go func() { created <- c.CreateChangefeed(t.Context(), replacement) }()
 		synctest.Wait()
 		require.True(t, c.apiLock.TryLock(), "create held apiLock while waiting for the old owner")
 		// Ordinary heartbeats must also progress during unrelated API writes.
@@ -205,11 +200,8 @@ func TestQueuedHeartbeatIgnoredAfterResume(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			co, db, backend, _ := newGCTestCoordinator(t)
-			id := common.NewChangeFeedIDWithName("feed", "ks")
-			info := &config.ChangeFeedInfo{
-				ChangefeedID: id, KeyspaceID: 1, Epoch: 1, State: config.StateNormal,
-				Config: config.GetDefaultReplicaConfig(), SinkURI: "blackhole://",
-			}
+			info := newGCFeedInfo(common.KeyspaceMeta{ID: 1, Name: "ks"}, "feed", config.StateNormal, 0)
+			id := info.ChangefeedID
 			checkpointTs := uint64(100)
 			status := &heartbeatpb.MaintainerStatus{CheckpointTs: 200, MaintainerEpoch: tc.reportedEpoch}
 			switch tc.queuedState {

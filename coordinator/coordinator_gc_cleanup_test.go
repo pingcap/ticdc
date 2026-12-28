@@ -103,16 +103,19 @@ func newGCTestCoordinator(t *testing.T) (*coordinator, *changefeed.ChangefeedDB,
 	return co, db, backend, manager
 }
 
-func newGCFeed(meta common.KeyspaceMeta, name string, state config.FeedState, checkpoint uint64) *changefeed.Changefeed {
-	id := common.NewChangeFeedIDWithName(name, meta.Name)
-	info := &config.ChangeFeedInfo{
-		ChangefeedID: id, KeyspaceID: meta.ID, State: state, Epoch: 1,
-		Config: config.GetDefaultReplicaConfig(), SinkURI: "mysql://127.0.0.1:3306",
+func newGCFeedInfo(meta common.KeyspaceMeta, name string, state config.FeedState, startTs uint64) *config.ChangeFeedInfo {
+	return &config.ChangeFeedInfo{
+		ChangefeedID: common.NewChangeFeedIDWithName(name, meta.Name), KeyspaceID: meta.ID,
+		Epoch: 1, State: state, StartTs: startTs, Config: config.GetDefaultReplicaConfig(), SinkURI: "mysql://127.0.0.1:3306",
 	}
+}
+
+func newGCFeed(meta common.KeyspaceMeta, name string, state config.FeedState, checkpoint uint64) *changefeed.Changefeed {
+	info := newGCFeedInfo(meta, name, state, 0)
 	if state == config.StateFailed {
 		info.Error = &config.RunningError{Code: string(errors.ErrTableRouteConflict.ID())}
 	}
-	return changefeed.NewChangefeed(id, info, checkpoint, false)
+	return changefeed.NewChangefeed(info.ChangefeedID, info, checkpoint, false)
 }
 
 func addGCFeed(db *changefeed.ChangefeedDB, meta common.KeyspaceMeta, name string, state config.FeedState, checkpoint uint64) *changefeed.Changefeed {
@@ -128,13 +131,9 @@ func addGCFeed(db *changefeed.ChangefeedDB, meta common.KeyspaceMeta, name strin
 // Call inside synctest so the coordinator stops before the test leaves the bubble.
 func runTestCoordinator(t *testing.T, co *coordinator) {
 	t.Helper()
-	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
-	go func() { done <- co.run(ctx) }()
-	t.Cleanup(func() {
-		cancel()
-		require.ErrorIs(t, <-done, context.Canceled)
-	})
+	go func() { done <- co.run(t.Context()) }()
+	t.Cleanup(func() { require.ErrorIs(t, <-done, context.Canceled) })
 	synctest.Wait()
 }
 
@@ -176,9 +175,9 @@ func TestGCDeletionDoesNotBlockCreateOrCheckpoint(t *testing.T) {
 		co, db, backend, manager := newGCTestCoordinator(t)
 		co.changefeedChangeCh = make(chan []*changefeedChange, 1)
 		meta := common.KeyspaceMeta{ID: 1, Name: "ks"}
-		started := make(chan struct{})
+		started := false
 		block := func(ctx context.Context) error {
-			close(started)
+			started = true
 			<-ctx.Done()
 			return ctx.Err()
 		}
@@ -191,19 +190,12 @@ func TestGCDeletionDoesNotBlockCreateOrCheckpoint(t *testing.T) {
 		}
 		runTestCoordinator(t, co)
 		synctest.Sleep(co.gcTickInterval)
-		select {
-		case <-started:
-		default:
-			t.Fatal("deletion did not start")
-		}
+		require.True(t, started, "deletion did not start")
 		require.True(t, co.controller.apiLock.TryLock(), "PD deletion held the global API lock")
 		co.controller.apiLock.Unlock()
 		start := time.Now()
-		id := common.NewChangeFeedIDWithName("new", meta.Name)
-		info := &config.ChangeFeedInfo{
-			ChangefeedID: id, KeyspaceID: meta.ID, State: config.StateNormal, StartTs: 100,
-			Config: config.GetDefaultReplicaConfig(), SinkURI: "mysql://127.0.0.1:3306",
-		}
+		info := newGCFeedInfo(meta, "new", config.StateNormal, 100)
+		id := info.ChangefeedID
 		backend.EXPECT().CreateChangefeed(gomock.Any(), info).Return(nil)
 		require.NoError(t, co.CreateChangefeed(t.Context(), info, "new-protection"))
 		cf := db.GetByID(id)
@@ -224,15 +216,8 @@ func TestUpdateGCSafepointDeletesServiceSafepointWhenNoChangefeed(t *testing.T) 
 
 	co, _, _, gcManager := newGCTestCoordinator(t)
 
-	gcManager.EXPECT().
-		TryDeleteServiceGCSafepoint(gomock.Any()).
-		Return(nil).
-		Times(1)
-	gcManager.EXPECT().
-		TryUpdateServiceGCSafepoint(gomock.Any(), gomock.Any()).
-		Times(0)
-
-	require.NoError(t, co.updateGCSafepoint(context.Background()))
+	gcManager.EXPECT().TryDeleteServiceGCSafepoint(gomock.Any()).Return(nil)
+	require.NoError(t, co.updateGCSafepoint(t.Context()))
 }
 
 func TestGCUpdateWaitsForBootstrap(t *testing.T) {
@@ -579,9 +564,7 @@ func TestNextGenGCWorkerMergesUndrainedRefreshes(t *testing.T) {
 		}
 		ticks := make(chan time.Time)
 		refreshed := make(chan map[uint32]keyspaceGCRefresh, 1)
-		ctx, cancel := context.WithCancel(t.Context())
-		defer cancel()
-		go co.runGC(ctx, ticks, refreshed)
+		go co.runGC(t.Context(), ticks, refreshed)
 		for _, pair := range [][2]common.KeyspaceMeta{{a, b}, {b, a}} {
 			manager.EXPECT().TryUpdateKeyspaceGCBarrier(gomock.Any(), pair[0], uint64(99)).Return(true, nil)
 			manager.EXPECT().TryUpdateKeyspaceGCBarrier(gomock.Any(), pair[1], uint64(99)).Return(false, context.DeadlineExceeded)
@@ -670,23 +653,17 @@ func TestNextGenCoordinatorGCManagerHandoff(t *testing.T) {
 				// The cleaner must create its wakeup channel inside the synctest bubble.
 				synctest.Test(t, func(t *testing.T) {
 					co.gcCleaner = gccleaner.New(pd)
-					id := common.NewChangeFeedIDWithName("feed", "ks")
-					info := &config.ChangeFeedInfo{
-						ChangefeedID: id, KeyspaceID: ks, StartTs: 100,
-						State: config.StateStopped, Config: config.GetDefaultReplicaConfig(), SinkURI: "blackhole://",
-					}
+					info := newGCFeedInfo(common.KeyspaceMeta{ID: ks, Name: "ks"}, "feed", config.StateStopped, 100)
 					backend.EXPECT().CreateChangefeed(gomock.Any(), info).Return(nil)
 					require.NoError(t, gc.EnsureChangefeedStartTsSafety(t.Context(), pd, "creating", ks, 3600, 100))
 					require.NoError(t, co.CreateChangefeed(t.Context(), info, "creating"))
 					require.Equal(t, map[string]uint64{"creating": 99}, barriers())
 					require.NoError(t, co.updateGCSafepoint(t.Context()))
-					ctx, cancel := context.WithCancel(t.Context())
-					defer cancel()
-					go func() { _ = co.gcCleaner.Run(ctx) }()
+					go func() { _ = co.gcCleaner.Run(t.Context()) }()
 					synctest.Wait()
 					// An empty final state alone could also mean the shared barrier was never installed.
 					require.Equal(t, map[string]uint64{"shared": 99}, barriers())
-					db.StopByChangefeedID(id, true)
+					db.StopByChangefeedID(info.ChangefeedID, true)
 					require.NoError(t, co.updateGCSafepoint(t.Context()))
 					require.Equal(t, 1, lookups)
 					if scope == "unified" {
@@ -707,17 +684,14 @@ func TestNextGenTerminalChangefeedReleasesKeyspaceGCBarrier(t *testing.T) {
 	for _, state := range []config.FeedState{config.StateFinished, config.StateFailed} {
 		t.Run(string(state), func(t *testing.T) {
 			co, db, _, manager := newGCTestCoordinator(t)
-			id := common.NewChangeFeedIDWithName("feed", common.DefaultKeyspaceName)
-			keyspace := common.KeyspaceMeta{ID: 1, Name: id.Keyspace()}
-			info := &config.ChangeFeedInfo{
-				ChangefeedID: id, KeyspaceID: keyspace.ID, State: state, Config: config.GetDefaultReplicaConfig(),
-			}
+			keyspace := common.KeyspaceMeta{ID: 1, Name: common.DefaultKeyspaceName}
+			info := newGCFeedInfo(keyspace, "feed", state, 0)
 			if state == config.StateFailed {
 				info.Error = &config.RunningError{Code: string(errors.ErrGCTTLExceeded.ID())}
 			}
 			// The first tick sees a terminal feed loaded after a restart.
 			// A second keyspace finishes after its first successful refresh.
-			db.AddStoppedChangefeed(changefeed.NewChangefeed(id, info, 100, false))
+			db.AddStoppedChangefeed(changefeed.NewChangefeed(info.ChangefeedID, info, 100, false))
 			manager.EXPECT().DeleteKeyspaceGCBarrier(gomock.Any(), keyspace).Return(nil)
 			other := common.KeyspaceMeta{ID: 2, Name: "other"}
 			active := addGCFeed(db, other, "active", config.StateNormal, 100)
@@ -776,10 +750,7 @@ func TestConcurrentChangefeedReplaceKeepsSafepoint(t *testing.T) {
 		synctest.Wait()
 		require.NotNil(t, co.controller.operatorController.GetOperator(old.ID))
 
-		info := &config.ChangeFeedInfo{
-			ChangefeedID: common.NewChangeFeedIDWithName("new", meta.Name), KeyspaceID: meta.ID,
-			StartTs: 205, State: config.StateNormal, Config: config.GetDefaultReplicaConfig(), SinkURI: "kafka://127.0.0.1:9092",
-		}
+		info := newGCFeedInfo(meta, "new", config.StateNormal, 205)
 		backend.EXPECT().CreateChangefeed(gomock.Any(), info).Return(nil)
 		require.NoError(t, co.CreateChangefeed(t.Context(), info, "test-create"))
 		finishStopOperator(t, co.controller, old.ID)
