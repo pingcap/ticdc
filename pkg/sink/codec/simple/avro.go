@@ -39,12 +39,8 @@ func newTableSchemaMap(tableInfo *commonType.TableInfo) interface{} {
 			"nullable": false,
 		}
 		columns := make([]string, 0, len(idx.Columns))
-		hasPrefixLength := false
 		for _, col := range idx.Columns {
 			columns = append(columns, col.Name.O)
-			if col.Length > 0 {
-				hasPrefixLength = true
-			}
 			colInfo := colInfos[col.Offset]
 			// An index is not null when all columns of are not null
 			if !mysql.HasNotNullFlag(colInfo.GetFlag()) {
@@ -52,15 +48,6 @@ func newTableSchemaMap(tableInfo *commonType.TableInfo) interface{} {
 			}
 		}
 		index["columns"] = columns
-		if hasPrefixLength {
-			columnLengths := make([]int32, len(idx.Columns))
-			for i, col := range idx.Columns {
-				columnLengths[i] = int32(col.Length)
-			}
-			index["columnLengths"] = map[string]interface{}{
-				"array": columnLengths,
-			}
-		}
 		if idx.Primary {
 			pkInIndexes = true
 		}
@@ -471,21 +458,12 @@ func newTableSchemaFromAvroNative(native map[string]interface{}) *TableSchema {
 		for _, rawColumn := range rawColumns {
 			keyColumns = append(keyColumns, rawColumn.(string))
 		}
-		var columnLengths []int
-		if raw["columnLengths"] != nil {
-			rawLengths := raw["columnLengths"].(map[string]interface{})["array"].([]interface{})
-			columnLengths = make([]int, 0, len(rawLengths))
-			for _, rawLen := range rawLengths {
-				columnLengths = append(columnLengths, int(rawLen.(int32)))
-			}
-		}
 		index := &IndexSchema{
-			Name:          raw["name"].(string),
-			Unique:        raw["unique"].(bool),
-			Primary:       raw["primary"].(bool),
-			Nullable:      raw["nullable"].(bool),
-			Columns:       keyColumns,
-			ColumnLengths: columnLengths,
+			Name:     raw["name"].(string),
+			Unique:   raw["unique"].(bool),
+			Primary:  raw["primary"].(bool),
+			Nullable: raw["nullable"].(bool),
+			Columns:  keyColumns,
 		}
 		indexes = append(indexes, index)
 	}

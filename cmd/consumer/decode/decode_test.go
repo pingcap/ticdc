@@ -188,37 +188,42 @@ func TestStorageCanalJSONTableIDsAcrossWorkers(t *testing.T) {
 		Schema:       "test",
 		TableVersion: 100,
 	}
-	val1 := []byte(`{"id":0,"database":"test","table":"t1","pkNames":["id"],"isDdl":false,"type":"INSERT","es":1,"ts":1,"sql":"","sqlType":{"id":4},"mysqlType":{"id":"int"},"data":[{"id":"1"}],"old":null,"_tidb":{"commitTs":101}}`)
-	val2 := []byte(`{"id":0,"database":"test","table":"t1","pkNames":["id"],"isDdl":false,"type":"INSERT","es":2,"ts":2,"sql":"","sqlType":{"id":4},"mysqlType":{"id":"int"},"data":[{"id":"2"}],"old":null,"_tidb":{"commitTs":102}}`)
-
 	// Use distinct storage file table IDs so payloads land on different decode workers.
-	require.NoError(t, group.Add(t.Context(), []*source.Payload{
-		{
+	cases := []struct {
+		tableID int64
+		rowID   int
+		ts      int
+	}{
+		{tableID: 10, rowID: 1, ts: 101},
+		{tableID: 20, rowID: 2, ts: 102},
+	}
+	payloads := make([]*source.Payload, len(cases))
+	for i, tc := range cases {
+		val := fmt.Sprintf(
+			`{"id":0,"database":"test","table":"t1","pkNames":["id"],"isDdl":false,"type":"INSERT","es":%d,"ts":%d,"sql":"","sqlType":{"id":4},"mysqlType":{"id":"int"},"data":[{"id":"%d"}],"old":null,"_tidb":{"commitTs":%d}}`,
+			tc.rowID, tc.rowID, tc.rowID, tc.ts,
+		)
+		payloads[i] = &source.Payload{
 			Kind:   source.PayloadStorageDML,
-			File:   &source.File{Schema: schema, TableID: 10},
-			Value:  val1,
-			AckPos: source.AckPosition{Partition: 0, Offset: 1},
-		},
-		{
-			Kind:   source.PayloadStorageDML,
-			File:   &source.File{Schema: schema, TableID: 20},
-			Value:  val2,
-			AckPos: source.AckPosition{Partition: 0, Offset: 2},
-		},
-	}))
+			File:   &source.File{Schema: schema, TableID: tc.tableID},
+			Value:  []byte(val),
+			AckPos: source.AckPosition{Partition: 0, Offset: int64(i + 1)},
+		}
+	}
+	require.NoError(t, group.Add(t.Context(), payloads))
 
-	f1 := <-group.Output()
-	require.NoError(t, f1.Ready(t.Context()))
-	require.Len(t, f1.Events, 1)
-	dml1 := f1.Events[0].(*event.DMLEvent)
-	t1ID := dml1.TableInfo.TableName.TableID
-	require.NotZero(t, t1ID)
-	dml1.PostFlush()
-
-	f2 := <-group.Output()
-	require.NoError(t, f2.Ready(t.Context()))
-	require.Len(t, f2.Events, 1)
-	dml2 := f2.Events[0].(*event.DMLEvent)
-	require.Equal(t, t1ID, dml2.TableInfo.TableName.TableID)
-	dml2.PostFlush()
+	var t1ID int64
+	for range cases {
+		f := <-group.Output()
+		require.NoError(t, f.Ready(t.Context()))
+		require.Len(t, f.Events, 1)
+		dml := f.Events[0].(*event.DMLEvent)
+		if t1ID == 0 {
+			t1ID = dml.TableInfo.TableName.TableID
+			require.NotZero(t, t1ID)
+		} else {
+			require.Equal(t, t1ID, dml.TableInfo.TableName.TableID)
+		}
+		dml.PostFlush()
+	}
 }

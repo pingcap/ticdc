@@ -14,7 +14,6 @@
 package simple
 
 import (
-	"context"
 	"encoding/binary"
 	"hash/crc32"
 	"testing"
@@ -24,7 +23,6 @@ import (
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/config"
 	"github.com/pingcap/ticdc/pkg/sink/codec/common"
-	"github.com/pingcap/tidb/pkg/types"
 	"github.com/stretchr/testify/require"
 )
 
@@ -210,67 +208,5 @@ func TestDecodedTableInfoLocatesRowByPrimaryKey(t *testing.T) {
 	for _, index := range tableInfo.GetIndices() {
 		require.NotContains(t, indexIDs, index.ID)
 		indexIDs[index.ID] = struct{}{}
-	}
-}
-
-func TestPrefixIndexColumnLengthsRoundTrip(t *testing.T) {
-	helper := commonEvent.NewEventTestHelper(t)
-	defer helper.Close()
-
-	ddl := helper.DDL2Event(`CREATE TABLE test.prefix_uk (
-		id INT PRIMARY KEY,
-		a INT NOT NULL,
-		v VARCHAR(32) NOT NULL,
-		UNIQUE KEY uk_v (v(4)),
-		UNIQUE KEY uk_av (a, v(6))
-	)`)
-
-	schema := newTableSchema(ddl.TableInfo)
-	gotSchemaLengths := make(map[string][]int, len(schema.Indexes))
-	for _, idx := range schema.Indexes {
-		gotSchemaLengths[idx.Name] = idx.ColumnLengths
-	}
-	require.Nil(t, gotSchemaLengths["primary"])
-	require.Equal(t, []int{4}, gotSchemaLengths["uk_v"])
-	require.Equal(t, []int{types.UnspecifiedLength, 6}, gotSchemaLengths["uk_av"])
-
-	for _, format := range []common.EncodingFormatType{
-		common.EncodingFormatJSON,
-		common.EncodingFormatAvro,
-	} {
-		t.Run(string(format), func(t *testing.T) {
-			cfg := common.NewConfig(config.ProtocolSimple)
-			cfg.EncodingFormat = format
-			enc, err := NewEncoder(cfg, nil)
-			require.NoError(t, err)
-			dec, err := NewDecoder(context.Background(), cfg, nil, nil)
-			require.NoError(t, err)
-
-			for _, isBootstrap := range []bool{false, true} {
-				event := *ddl
-				event.IsBootstrap = isBootstrap
-				msg, err := enc.EncodeDDLEvent(&event)
-				require.NoError(t, err)
-
-				dec.AddKeyValue(msg.Key, msg.Value)
-				msgType, hasNext := dec.HasNext()
-				require.True(t, hasNext)
-				require.Equal(t, common.MessageTypeDDL, msgType)
-
-				decoded := dec.NextDDLEvent()
-				require.NotNil(t, decoded)
-				gotLengths := make(map[string][]int, len(decoded.TableInfo.GetIndices()))
-				for _, idx := range decoded.TableInfo.GetIndices() {
-					lengths := make([]int, len(idx.Columns))
-					for i, col := range idx.Columns {
-						lengths[i] = col.Length
-					}
-					gotLengths[idx.Name.L] = lengths
-				}
-				require.Equal(t, []int{types.UnspecifiedLength}, gotLengths["primary"])
-				require.Equal(t, []int{4}, gotLengths["uk_v"])
-				require.Equal(t, []int{types.UnspecifiedLength, 6}, gotLengths["uk_av"])
-			}
-		})
 	}
 }

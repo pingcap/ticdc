@@ -158,7 +158,6 @@ func (d *Decoder) NextDMLEvent() *commonEvent.DMLEvent {
 		return nil
 	}
 
-	d.memo.AddBlockTableID(msg.Schema, msg.Table, tableInfo.TableName.TableID)
 	return d.assembleDMLEvent(msg, tableInfo)
 }
 
@@ -272,12 +271,6 @@ func (d *Decoder) NextDDLEvent() *commonEvent.DDLEvent {
 	ddl := d.buildDDLEvent(d.msg)
 	d.msg = nil
 
-	if ddl.SchemaName != "" && ddl.TableName != "" {
-		d.memo.AddBlockTableID(ddl.SchemaName, ddl.TableName, ddl.TableInfo.TableName.TableID)
-	}
-	if ddl.ExtraSchemaName != "" && ddl.ExtraTableName != "" && ddl.MultipleTableInfos[1] != nil {
-		d.memo.AddBlockTableID(ddl.ExtraSchemaName, ddl.ExtraTableName, ddl.MultipleTableInfos[1].TableName.TableID)
-	}
 	if ddl.Query != "" {
 		ddl.BlockedTables = common.GetBlockedTables(d.memo, ddl)
 	}
@@ -324,7 +317,6 @@ func (d *Decoder) TakePendingDML() *PendingMessage {
 
 // DecodeDMLWithInfo assembles a pending DML message directly from tableInfo.
 func (d *Decoder) DecodeDMLWithInfo(pending *PendingMessage, tableInfo *commonType.TableInfo) *commonEvent.DMLEvent {
-	d.memo.AddBlockTableID(pending.msg.Schema, pending.msg.Table, tableInfo.TableName.TableID)
 	return d.assembleDMLEvent(pending.msg, tableInfo)
 }
 
@@ -411,14 +403,9 @@ func newTiIndexInfo(indexSchema *IndexSchema, columns []*timodel.ColumnInfo) *ti
 				break
 			}
 		}
-		length := types.UnspecifiedLength
-		if i < len(indexSchema.ColumnLengths) {
-			length = indexSchema.ColumnLengths[i]
-		}
 		indexColumns[i] = &timodel.IndexColumn{
 			Name:   ast.NewCIStr(col),
 			Offset: offset,
-			Length: length,
 		}
 	}
 	return &timodel.IndexInfo{
@@ -437,6 +424,7 @@ func (d *Decoder) newTableInfo(m *TableSchema) *commonType.TableInfo {
 		schema = m.Schema
 		if m.Schema != "" && m.Table != "" && d.memo != nil {
 			tidbTableInfo.ID = d.memo.AllocateTableID(m.Schema, m.Table)
+			d.memo.AddBlockTableID(m.Schema, m.Table, tidbTableInfo.ID)
 		}
 		tidbTableInfo.Name = ast.NewCIStr(m.Table)
 		tidbTableInfo.UpdateTS = m.Version

@@ -113,17 +113,6 @@
             "type": "array",
             "items": "string"
           }
-        },
-        {
-          "name": "columnLengths",
-          "type": [
-            "null",
-            {
-              "type": "array",
-              "items": "int"
-            }
-          ],
-          "default": null
         }
       ]
     },

@@ -19,7 +19,6 @@ import (
 	"context"
 	"fmt"
 	"net/url"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -713,24 +712,17 @@ func TestConductorSimpleFilteredRemovePartitioningOrder(t *testing.T) {
 	row1 := encodeSimpleRow(t, h.enc, newInsertDML(t1V1, 100, 1, 20), 100)
 	row2 := encodeSimpleRow(t, h.enc, newInsertDML(t1V2, 250, 1, 30, 0), 250)
 
-	var (
-		mu             sync.Mutex
-		submitted      []*event.DMLEvent
-		firstSubmitted = make(chan struct{}, 1)
-		secondStarted  = make(chan struct{}, 1)
-	)
+	var count atomic.Int32
+	firstDML := make(chan *event.DMLEvent, 1)
+	secondDML := make(chan *event.DMLEvent, 1)
 	ctrl := gomock.NewController(t)
 	target := sinkmock.NewMockSink(ctrl)
 	target.EXPECT().AddDMLEvent(gomock.Any()).Do(func(dml *event.DMLEvent) {
-		mu.Lock()
-		submitted = append(submitted, dml)
-		n := len(submitted)
-		mu.Unlock()
-		if n == 1 {
-			firstSubmitted <- struct{}{}
+		if count.Add(1) == 1 {
+			firstDML <- dml
 			return
 		}
-		secondStarted <- struct{}{}
+		secondDML <- dml
 		dml.PostFlush()
 	}).AnyTimes()
 	target.EXPECT().AddCheckpointTs(gomock.Any()).AnyTimes()
@@ -742,7 +734,7 @@ func TestConductorSimpleFilteredRemovePartitioningOrder(t *testing.T) {
 		&source.Payload{AckPos: source.AckPosition{Partition: 0, Offset: 2}, Value: row1},
 	)
 	require.NoError(t, h.c.flush(t.Context(), w))
-	<-firstSubmitted
+	first := <-firstDML
 
 	// Filtered REMOVE PARTITIONING exposes new table ID 200 via BOOTSTRAP and a second update.
 	h.acceptPayloads(t,
@@ -756,24 +748,18 @@ func TestConductorSimpleFilteredRemovePartitioningOrder(t *testing.T) {
 	}()
 
 	select {
-	case <-secondStarted:
+	case <-secondDML:
 		t.Fatal("second update submitted before first update finished")
 	case <-time.After(50 * time.Millisecond):
 	}
 
-	mu.Lock()
-	first := submitted[0]
-	mu.Unlock()
 	first.PostFlush()
 
 	require.NoError(t, <-flushDone)
-	<-secondStarted
+	second := <-secondDML
 
-	mu.Lock()
-	require.Len(t, submitted, 2)
-	require.Equal(t, submitted[0].PhysicalTableID, submitted[1].PhysicalTableID)
-	require.Equal(t, submitted[0].DispatcherID, submitted[1].DispatcherID)
-	require.Equal(t, uint64(100), submitted[0].CommitTs)
-	require.Equal(t, uint64(250), submitted[1].CommitTs)
-	mu.Unlock()
+	require.Equal(t, first.PhysicalTableID, second.PhysicalTableID)
+	require.Equal(t, first.DispatcherID, second.DispatcherID)
+	require.Equal(t, uint64(100), first.CommitTs)
+	require.Equal(t, uint64(250), second.CommitTs)
 }
