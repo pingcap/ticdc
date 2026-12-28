@@ -84,8 +84,10 @@ func TestVerifyGCSafepointRun(t *testing.T) {
 	}{
 		{name: "native transaction safepoint", txnTS: 123, wantTS: 123},
 		{name: "legacy minimum service safepoint", legacy: true, txnTS: 123, wantTS: 456},
-		{name: "snapshot error", txnTS: 123, wantTS: 123,
-			readErr: errors.WrapError(errors.ErrMetaListDatabases, context.Canceled), wantErr: "meta store list databases"},
+		{
+			name: "snapshot error", txnTS: 123, wantTS: 123,
+			readErr: errors.WrapError(errors.ErrMetaListDatabases, context.Canceled), wantErr: "meta store list databases",
+		},
 		{name: "zero safepoint", wantErr: "safepoint is zero"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
