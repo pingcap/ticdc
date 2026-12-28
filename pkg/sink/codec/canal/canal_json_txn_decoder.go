@@ -48,6 +48,11 @@ func NewTxnDecoder(
 	}
 }
 
+// ShareTableInfo lets file decoders allocate consistent table IDs across workers.
+func (d *TxnDecoder) ShareTableInfo(cache *common.TableInfoProvider) {
+	d.cache = cache
+}
+
 // SetTableVersion binds subsequent decoded TableInfo instances to version and
 // invalidates cached layout metadata when version changes.
 func (d *TxnDecoder) SetTableVersion(version uint64) {

@@ -167,15 +167,16 @@ func TestCachedDMLReturnsMessage(t *testing.T) {
 
 	tableInfo := decoder.memo.Read(pending.Schema, pending.Table, pending.SchemaVersion)
 	require.NotNil(t, tableInfo)
+	expectedTableID := decoder.memo.AllocateTableID(schema, table)
 	dmlEvent := decoder.DecodeDMLWithInfo(pending, tableInfo)
-	require.Equal(t, physicalTableID, dmlEvent.PhysicalTableID)
+	require.Equal(t, expectedTableID, dmlEvent.PhysicalTableID)
 	require.Equal(t, schema, dmlEvent.TableInfo.GetSchemaName())
 	require.Equal(t, table, dmlEvent.TableInfo.GetTableName())
 	require.Equal(t, commitTs, dmlEvent.CommitTs)
 	require.Equal(t, []commonType.RowType{commonType.RowTypeInsert}, dmlEvent.RowTypes)
-	require.ElementsMatch(t, []int64{logicalTableID, physicalTableID}, decoder.memo.GetBlockedTables(schema, table))
+	require.Equal(t, []int64{expectedTableID}, decoder.memo.GetBlockedTables(schema, table))
 
-	require.Equal(t, physicalTableID, dmlEvent.GetTableID())
+	require.Equal(t, expectedTableID, dmlEvent.GetTableID())
 	require.Equal(t, schema, dmlEvent.TableInfo.GetSchemaName())
 	require.Equal(t, table, dmlEvent.TableInfo.GetTableName())
 }
@@ -200,7 +201,7 @@ func TestDecodedTableInfoLocatesRowByPrimaryKey(t *testing.T) {
 		},
 	}
 
-	tableInfo := newTableInfo(schema)
+	tableInfo := (&Decoder{}).newTableInfo(schema)
 	common.RequireRowLocatorByPrimaryKey(t, tableInfo, "a", "b")
 	require.Len(t, tableInfo.GetIndices(), 3)
 	indexIDs := make(map[int64]struct{})
