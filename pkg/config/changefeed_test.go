@@ -327,7 +327,7 @@ func TestChangefeedConfigStringMasksNestedRedoStorageCredential(t *testing.T) {
 			name:        "S3 plain endpoint",
 			storage:     "s3://bucket/prefix?region=us-east-1&endpoint=https%3A%2F%2Fstorage.example",
 			wantOuter:   "region=us-east-1",
-			wantDisplay: "endpoint=https%3A%2F%2Fstorage.example",
+			wantDisplay: "endpoint=xxxxxx",
 		},
 	}
 	for _, tt := range tests {
