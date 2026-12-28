@@ -718,6 +718,11 @@ func buildPersistedDDLEventForRecoverSchema(args buildPersistedDDLEventFuncArgs)
 	return event, nil
 }
 
+// viewName first reads the original view name from the DDL job's TableInfo.
+// If the name is missing, it looks up the view by ID in tableMap.
+// If the view is also missing from tableMap, it falls back to Job.TableName.
+// TiDB stores this field in lowercase, so a case-sensitive rule for OpenOrders
+// would miss the DDL when the event reports the view as "openorders".
 func viewName(args buildPersistedDDLEventFuncArgs) string {
 	if info := args.job.BinlogInfo.TableInfo; info != nil && info.Name.O != "" {
 		return info.Name.O
@@ -725,9 +730,6 @@ func viewName(args buildPersistedDDLEventFuncArgs) string {
 	if info := args.tableMap[args.job.TableID]; info != nil {
 		return info.Name
 	}
-	// Use Job.TableName only as a fallback. For a view named OpenOrders,
-	// it may contain "openorders", which a case-sensitive rule for OpenOrders
-	// would not match.
 	return args.job.TableName
 }
 
