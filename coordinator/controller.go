@@ -94,6 +94,8 @@ type Controller struct {
 	changefeedChangeCh chan []*changefeedChange
 	apiLock            sync.RWMutex
 
+	beforeAdvanceMoveOriginCheckpoint func() // Test hook while apiLock is held.
+
 	drainController *drain.Controller
 	writeLease      *captureWriteLeaseController
 
@@ -785,9 +787,9 @@ func (c *Controller) advanceMoveOriginCheckpoint(
 		!c.validateMaintainerNode(cf, from, cf.ID) {
 		return false
 	}
-	failpoint.Inject("beforeAdvanceMoveOriginCheckpoint", func() {
-		failpoint.Call("github.com/pingcap/ticdc/coordinator/beforeAdvanceMoveOriginCheckpoint")
-	})
+	if c.beforeAdvanceMoveOriginCheckpoint != nil {
+		c.beforeAdvanceMoveOriginCheckpoint()
+	}
 	return cf.AdvanceCheckpointTs(status.CheckpointTs)
 }
 

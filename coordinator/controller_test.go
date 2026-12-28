@@ -21,7 +21,6 @@ import (
 	"time"
 
 	"github.com/golang/mock/gomock"
-	"github.com/pingcap/failpoint"
 	"github.com/pingcap/ticdc/coordinator/changefeed"
 	mock_changefeed "github.com/pingcap/ticdc/coordinator/changefeed/mock"
 	"github.com/pingcap/ticdc/coordinator/drain"
@@ -433,9 +432,9 @@ func TestMaintainerHeartbeatAdmissionDropsStaleMaintainerEpoch(t *testing.T) {
 
 func newMaintainerMoveWithFinalStatus(t *testing.T) (*Controller, *operator.MoveMaintainerOperator, *heartbeatpb.MaintainerStatus) {
 	t.Helper()
-	appcontext.SetService(appcontext.MessageCenter, messaging.NewMockMessageCenter())
+	setTestService[messaging.MessageCenter](t, appcontext.MessageCenter, messaging.NewMockMessageCenter())
 	nodeManager := watcher.NewNodeManager(nil, nil)
-	appcontext.SetService(watcher.NodeManagerName, nodeManager)
+	setTestService(t, watcher.NodeManagerName, nodeManager)
 
 	db := changefeed.NewChangefeedDB(1)
 	cfID := common.NewChangeFeedIDWithName("cf", common.DefaultKeyspaceName)
@@ -508,10 +507,7 @@ func TestMaintainerMoveOriginCheckpointSerializedWithResume(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	paused := make(chan error, 1)
-	observed := false
-	const point = "github.com/pingcap/ticdc/coordinator/beforeAdvanceMoveOriginCheckpoint"
-	require.NoError(t, failpoint.EnableCall(point, func() {
-		observed = true
+	controller.beforeAdvanceMoveOriginCheckpoint = func() {
 		// Once pause starts, a failed TryRLock could also mean the writer already owns the lock.
 		if controller.apiLock.TryLock() {
 			controller.apiLock.Unlock()
@@ -532,13 +528,9 @@ func TestMaintainerMoveOriginCheckpointSerializedWithResume(t *testing.T) {
 			return false
 		}, time.Second, time.Millisecond)
 		require.NoError(t, ctx.Err(), "pause reached the backend before the checkpoint update")
-	}))
-	t.Cleanup(func() { require.NoError(t, failpoint.Disable(point)) })
+	}
 	change := controller.handleSingleMaintainerStatus(moveOp.OriginNode(), finalStatus, cf.ID)
 	require.NotNil(t, change)
-	if !observed {
-		t.Skip("requires failpoint instrumentation")
-	}
 	select {
 	case err := <-paused:
 		// The terminal heartbeat can also finish the stop operator.

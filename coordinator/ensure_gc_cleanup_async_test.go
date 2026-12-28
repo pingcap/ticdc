@@ -61,9 +61,9 @@ func TestTryClearEnsureGCSafepointDoesNotBlockChangefeedChanges(t *testing.T) {
 		if kerneltype.IsClassic() {
 			manager.EXPECT().TryDeleteServiceGCSafepoint(gomock.Any()).Return(nil)
 		}
-		started := false
+		started := make(chan struct{})
 		runTestGCCleaner(t, co, func(ctx context.Context, _ string) error {
-			started = true
+			close(started)
 			<-ctx.Done()
 			return ctx.Err()
 		})
@@ -71,7 +71,11 @@ func TestTryClearEnsureGCSafepointDoesNotBlockChangefeedChanges(t *testing.T) {
 		co.gcCleaner.Add(id, 1, "creating")
 		runTestCoordinator(t, co)
 		synctest.Sleep(co.gcTickInterval)
-		require.True(t, started)
+		select {
+		case <-started:
+		default:
+			t.Fatal("cleanup never reached PD")
+		}
 		select {
 		case co.changefeedChangeCh <- nil:
 		default:
@@ -81,37 +85,50 @@ func TestTryClearEnsureGCSafepointDoesNotBlockChangefeedChanges(t *testing.T) {
 }
 
 func TestTemporaryGCProtectionWaitsForCoveredCheckpoint(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		co, db, backend, _ := newGCTestCoordinator(t)
-		var deleted []string
-		runTestGCCleaner(t, co, func(_ context.Context, id string) error {
-			deleted = append(deleted, id)
-			return nil
+	for _, tc := range []struct {
+		name    string
+		busy    bool
+		barrier uint64
+	}{
+		{"API write in progress", true, 99},
+		{"snapshot not covered", false, 100},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				co, db, backend, _ := newGCTestCoordinator(t)
+				var deleted []string
+				runTestGCCleaner(t, co, func(_ context.Context, id string) error {
+					deleted = append(deleted, id)
+					return nil
+				})
+				// A rewind to 100 needs the snapshot at 99.
+				feed := addGCFeed(db, common.KeyspaceMeta{ID: 1, Name: common.DefaultKeyspaceName}, "rewind", config.StateStopped, 200)
+				expectResumeChangefeed(t, backend, feed.ID, feed, 100)
+				require.NoError(t, co.ResumeChangefeed(t.Context(), feed.ID, 100, true, "current-resume"))
+				tick := func(barrier uint64) {
+					co.gcCleaner.BeginGCTick()
+					co.finishGCTick(func(uint32) (uint64, bool) { return barrier, true })
+				}
+				removed := common.NewChangeFeedIDWithName("removed", common.DefaultKeyspaceName)
+				co.gcCleaner.Add(removed, 1, "already-removed")
+				if tc.busy {
+					co.controller.apiLock.Lock()
+				}
+				tick(tc.barrier)
+				if tc.busy {
+					co.controller.apiLock.Unlock()
+				}
+				synctest.Wait()
+				if tc.busy {
+					require.Empty(t, deleted)
+				} else {
+					require.Equal(t, []string{"already-removed"}, deleted)
+				}
+				tick(99)
+				synctest.Sleep(time.Second)
+				require.ElementsMatch(t, []string{"already-removed", "current-resume"}, deleted)
+				require.Zero(t, co.gcCleaner.PendingLen())
+			})
 		})
-		// A rewind needs the snapshot at 99 even if PD still protects timestamp 100.
-		feed := addGCFeed(db, common.KeyspaceMeta{ID: 1, Name: common.DefaultKeyspaceName}, "rewind", config.StateStopped, 200)
-		expectResumeChangefeed(t, backend, feed.ID, feed, 100)
-		require.NoError(t, co.ResumeChangefeed(t.Context(), feed.ID, 100, true, "current-resume"))
-		removed := common.NewChangeFeedIDWithName("removed", common.DefaultKeyspaceName)
-		co.gcCleaner.Add(removed, 1, "already-removed")
-
-		tick := func(barrier uint64) {
-			co.gcCleaner.BeginGCTick()
-			co.finishGCTick(func(uint32) (uint64, bool) { return barrier, true })
-		}
-		co.controller.apiLock.Lock()
-		tick(99)
-		co.controller.apiLock.Unlock()
-		synctest.Wait()
-		require.Empty(t, deleted)
-		require.Equal(t, 2, co.gcCleaner.PendingLen())
-
-		tick(100)
-		synctest.Wait()
-		require.Equal(t, []string{"already-removed"}, deleted)
-		tick(99)
-		synctest.Sleep(time.Second)
-		require.Equal(t, []string{"already-removed", "current-resume"}, deleted)
-		require.Zero(t, co.gcCleaner.PendingLen())
-	})
+	}
 }

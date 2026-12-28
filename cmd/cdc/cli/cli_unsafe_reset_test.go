@@ -43,6 +43,12 @@ type resetPDClient struct {
 
 func (c *resetPDClient) Close() { c.MockManager.Close() }
 
+type failedResetGCClient struct{ pdgc.GCStatesClient }
+
+func (failedResetGCClient) DeleteGCBarrier(context.Context, string) (*pdgc.GCBarrierInfo, error) {
+	return nil, context.DeadlineExceeded
+}
+
 func TestUnsafeResetKeyspaceGC(t *testing.T) {
 	if kerneltype.IsClassic() {
 		t.Skip("keyspace GC only applies to Next-Gen")
@@ -53,7 +59,8 @@ func TestUnsafeResetKeyspaceGC(t *testing.T) {
 	}{
 		{name: "native"},
 		{name: "legacy", legacy: true},
-		{name: "partial failure", legacy: true, partialFailure: true},
+		{name: "native partial failure", partialFailure: true},
+		{name: "legacy partial failure", legacy: true, partialFailure: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -104,6 +111,9 @@ func TestUnsafeResetKeyspaceGC(t *testing.T) {
 			var deleted []uint32
 			pd.GetGCStatesClientFunc = func(id uint32) pdgc.GCStatesClient {
 				require.False(t, tc.legacy)
+				if id == 43 {
+					return failedResetGCClient{}
+				}
 				require.Equal(t, uint32(42), id)
 				return native
 			}
@@ -122,13 +132,16 @@ func TestUnsafeResetKeyspaceGC(t *testing.T) {
 				require.ErrorIs(t, err, errors.ErrDeleteServiceSafepointFailed)
 				require.ErrorContains(t, err, "blocked (delete), unknown (lookup)")
 				require.Empty(t, output.String())
-				require.ElementsMatch(t, []uint32{42, 43}, deleted)
-				return
+			} else {
+				require.NoError(t, err)
+				require.Contains(t, output.String(), "reset and all metadata truncated")
 			}
-			require.NoError(t, err)
-			require.Contains(t, output.String(), "reset and all metadata truncated")
 			if tc.legacy {
-				require.Equal(t, []uint32{42}, deleted)
+				want := []uint32{42}
+				if tc.partialFailure {
+					want = append(want, 43)
+				}
+				require.ElementsMatch(t, want, deleted)
 			} else {
 				barrier, err := native.DeleteGCBarrier(ctx, serviceID)
 				require.NoError(t, err)

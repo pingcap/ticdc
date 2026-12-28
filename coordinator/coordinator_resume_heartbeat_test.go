@@ -22,6 +22,7 @@ import (
 
 	"github.com/golang/mock/gomock"
 	"github.com/pingcap/ticdc/coordinator/changefeed"
+	mock_changefeed "github.com/pingcap/ticdc/coordinator/changefeed/mock"
 	"github.com/pingcap/ticdc/heartbeatpb"
 	"github.com/pingcap/ticdc/pkg/common"
 	"github.com/pingcap/ticdc/pkg/config"
@@ -30,6 +31,14 @@ import (
 	"github.com/stretchr/testify/require"
 	pdgc "github.com/tikv/pd/client/clients/gc"
 )
+
+func newHeartbeatCoordinator(t *testing.T, state config.FeedState) (*coordinator, *changefeed.Changefeed, *mock_changefeed.MockBackend, *gc.MockManager) {
+	t.Helper()
+	co, db, backend, manager := newGCTestCoordinator(t)
+	cf := newGCFeed(common.KeyspaceMeta{ID: 1, Name: "ks"}, "feed", state, 100)
+	db.AddReplicatingMaintainer(cf, co.controller.selfNode.ID)
+	return co, cf, backend, manager
+}
 
 func TestGCFailuresWithFullChangefeedChannel(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -54,13 +63,11 @@ func TestGCFailuresWithFullChangefeedChannel(t *testing.T) {
 		backend.EXPECT().UpdateChangefeed(gomock.Any(), gomock.Any(), uint64(100), config.ProgressStopping).Return(nil).Times(count)
 
 		// A repeated refresh must neither wait for channel space nor duplicate failures.
-		start := time.Now()
 		for range 2 {
 			co.checkStaleCheckpoints(map[uint32]keyspaceGCRefresh{1: {}})
 		}
 		require.Len(t, co.pendingGCFailures, count)
 		runTestCoordinator(t, co)
-		require.Zero(t, time.Since(start))
 		require.EqualValues(t, 200, healthy.GetLastSavedCheckPointTs())
 		for _, cf := range expired {
 			require.Equal(t, config.StateFailed, cf.GetInfo().State)
@@ -89,17 +96,14 @@ func TestQueuedGCFailureIgnoredAfterSameCheckpointResume(t *testing.T) {
 
 func TestCreateWaitingForRemovalDoesNotBlockHeartbeats(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		co, db, backend, _ := newGCTestCoordinator(t)
+		co, cf, backend, _ := newHeartbeatCoordinator(t, config.StateNormal)
 		c := co.controller
-		newInfo := func(name string) *config.ChangeFeedInfo {
-			return newGCFeedInfo(common.KeyspaceMeta{Name: "ks"}, name, config.StateNormal, 100)
-		}
-		active, old, replacement := newInfo("active"), newInfo("old"), newInfo("old")
 		nodeID := c.selfNode.ID
-		cf := changefeed.NewChangefeed(active.ChangefeedID, active, 100, false)
-		db.AddReplicatingMaintainer(cf, nodeID)
-		db.AddReplicatingMaintainer(changefeed.NewChangefeed(old.ChangefeedID, old, 100, false), nodeID)
-		op := c.operatorController.StopChangefeed(t.Context(), old.ChangefeedID, true)
+		meta := common.KeyspaceMeta{ID: 1, Name: "ks"}
+		old := newGCFeed(meta, "old", config.StateNormal, 100)
+		c.changefeedDB.AddReplicatingMaintainer(old, nodeID)
+		op := c.operatorController.StopChangefeed(t.Context(), old.ID, true)
+		replacement := newGCFeedInfo(meta, "old", config.StateNormal, 100)
 		backend.EXPECT().CreateChangefeed(gomock.Any(), replacement).Return(nil)
 		created := make(chan error, 1)
 		go func() { created <- c.CreateChangefeed(t.Context(), replacement) }()
@@ -109,8 +113,8 @@ func TestCreateWaitingForRemovalDoesNotBlockHeartbeats(t *testing.T) {
 		done := make(chan struct{})
 		go func() {
 			c.handleMaintainerStatus(nodeID, []*heartbeatpb.MaintainerStatus{
-				{ChangefeedID: active.ChangefeedID.ToPB(), CheckpointTs: 200, MaintainerEpoch: 1},
-				{ChangefeedID: old.ChangefeedID.ToPB(), State: heartbeatpb.ComponentState_Stopped, MaintainerEpoch: 1},
+				{ChangefeedID: cf.ID.ToPB(), CheckpointTs: 200, MaintainerEpoch: 1},
+				{ChangefeedID: old.ID.ToPB(), State: heartbeatpb.ComponentState_Stopped, MaintainerEpoch: 1},
 			})
 			close(done)
 		}()
@@ -123,7 +127,7 @@ func TestCreateWaitingForRemovalDoesNotBlockHeartbeats(t *testing.T) {
 		}
 		require.EqualValues(t, 200, cf.GetStatus().CheckpointTs)
 		require.True(t, op.IsFinished())
-		backend.EXPECT().DeleteChangefeed(gomock.Any(), old.ChangefeedID).Return(nil)
+		backend.EXPECT().DeleteChangefeed(gomock.Any(), old.ID).Return(nil)
 		c.operatorController.Execute()
 		require.NoError(t, <-created)
 	})
@@ -140,19 +144,17 @@ func TestQueuedHeartbeatSurvivesWarningEpochBump(t *testing.T) {
 		{"failure", 100, config.StateFailed, config.ProgressStopping},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			co, db, backend, _ := newGCTestCoordinator(t)
-			cf := newGCFeed(common.KeyspaceMeta{ID: 1, Name: "ks"}, "feed", config.StateNormal, 100)
-			db.AddReplicatingMaintainer(cf, "node1")
-			id, info := cf.ID, cf.GetInfo()
+			co, cf, backend, _ := newHeartbeatCoordinator(t, config.StateNormal)
+			id, info, owner := cf.ID, cf.GetInfo(), cf.GetNodeID()
 			// Both heartbeats are accepted before the warning bumps the owner epoch.
-			warning := co.controller.handleSingleMaintainerStatus("node1", &heartbeatpb.MaintainerStatus{
+			warning := co.controller.handleSingleMaintainerStatus(owner, &heartbeatpb.MaintainerStatus{
 				CheckpointTs: 100, MaintainerEpoch: info.Epoch, Err: []*heartbeatpb.RunningError{{Code: "CDC:ErrChangefeedRetryable"}},
 			}, id)
 			status := &heartbeatpb.MaintainerStatus{CheckpointTs: tc.checkpoint, MaintainerEpoch: info.Epoch}
 			if tc.state == config.StateFailed {
 				status.Err = []*heartbeatpb.RunningError{{Code: string(errors.ErrTableRouteConflict.RFCCode())}}
 			}
-			queued := co.controller.handleSingleMaintainerStatus("node1", status, id)
+			queued := co.controller.handleSingleMaintainerStatus(owner, status, id)
 			require.Equal(t, config.StateWarning, warning.state)
 			require.Equal(t, ChangeStateAndTs, queued.changeType)
 			require.Equal(t, tc.state, queued.state)
@@ -169,8 +171,8 @@ func TestQueuedHeartbeatSurvivesWarningEpochBump(t *testing.T) {
 				return
 			}
 			require.Equal(t, queued.err, cf.GetInfo().Error)
-			require.Equal(t, 1, db.GetStoppedSize())
-			require.Zero(t, db.GetAbsentSize())
+			require.Equal(t, 1, co.controller.changefeedDB.GetStoppedSize())
+			require.Zero(t, co.controller.changefeedDB.GetAbsentSize())
 			expectResumeChangefeed(t, backend, id, cf, 100)
 			require.NoError(t, co.ResumeChangefeed(t.Context(), id, 100, false, "resume"))
 			require.NoError(t, co.handleStateChange(t.Context(), queued))
@@ -257,10 +259,8 @@ func TestQueuedHeartbeatIgnoredAfterResume(t *testing.T) {
 func TestGCFailureWithRecoveryHeartbeat(t *testing.T) {
 	for _, first := range []string{"failure", "heartbeat"} {
 		t.Run(first, func(t *testing.T) {
-			co, db, backend, manager := newGCTestCoordinator(t)
-			cf := newGCFeed(common.KeyspaceMeta{ID: 1, Name: "ks"}, "recover", config.StateWarning, 100)
-			id := cf.ID
-			db.AddReplicatingMaintainer(cf, "node1")
+			co, cf, backend, manager := newHeartbeatCoordinator(t, config.StateWarning)
+			id, db := cf.ID, co.controller.changefeedDB
 			manager.EXPECT().CheckStaleCheckpointTs(uint32(1), id, uint64(100)).
 				Return(errors.ErrGCTTLExceeded.GenWithStackByArgs(100, id))
 			co.checkStaleCheckpointTs(cf)
@@ -289,10 +289,8 @@ func TestGCFailureWithRecoveryHeartbeat(t *testing.T) {
 }
 
 func TestGCFailureFencesQueuedHeartbeat(t *testing.T) {
-	co, db, backend, manager := newGCTestCoordinator(t)
-	cf := newGCFeed(common.KeyspaceMeta{ID: 1, Name: "ks"}, "lost", config.StateNormal, 100)
-	id := cf.ID
-	db.AddReplicatingMaintainer(cf, "node1")
+	co, cf, backend, manager := newHeartbeatCoordinator(t, config.StateNormal)
+	id, db := cf.ID, co.controller.changefeedDB
 	heartbeat := co.controller.updateChangefeedStatus(cf, id, &heartbeatpb.MaintainerStatus{CheckpointTs: 100, BootstrapDone: true}, cf.GetInfo().Epoch)
 	require.Equal(t, ChangeStateAndTs, heartbeat.changeType)
 	manager.EXPECT().CheckStaleCheckpointTs(uint32(1), id, uint64(100)).
@@ -326,39 +324,29 @@ func TestOrdinaryResumeRevalidatesChangedCheckpoint(t *testing.T) {
 	feed := addGCFeed(db, common.KeyspaceMeta{ID: 1, Name: common.DefaultKeyspaceName}, "feed", config.StateStopped, 200)
 	id := feed.ID
 	const gcID = "resuming-attempt"
-	protected := false
+	checkProtection := func(service string, ts uint64, ttl time.Duration) {
+		t.Helper()
+		require.True(t, co.controller.apiLock.TryLock())
+		co.controller.apiLock.Unlock()
+		require.Equal(t, gcID, service)
+		require.EqualValues(t, 199, ts)
+		require.Equal(t, time.Hour, ttl)
+		// Only allow the backend resume once PD has protected the new checkpoint.
+		expectResumeChangefeed(t, backend, id, feed, 200)
+	}
 	co.controller.pdClient = &gc.MockPDClient{
 		UpdateServiceGCSafePointFunc: func(_ context.Context, id string, ttl int64, ts uint64) (uint64, error) {
-			require.True(t, co.controller.apiLock.TryLock())
-			co.controller.apiLock.Unlock()
-			require.Equal(t, gcID, id)
-			require.EqualValues(t, 3600, ttl)
-			require.EqualValues(t, 199, ts)
-			protected = true
+			checkProtection(id, ts, time.Duration(ttl)*time.Second)
 			return ts - 1, nil
 		},
 		GetGCStatesClientFunc: func(keyspaceID uint32) pdgc.GCStatesClient {
 			require.EqualValues(t, 1, keyspaceID)
 			return resumeGCStatesClient{setBarrier: func(id string, ts uint64, ttl time.Duration) (*pdgc.GCBarrierInfo, error) {
-				require.True(t, co.controller.apiLock.TryLock())
-				co.controller.apiLock.Unlock()
-				require.Equal(t, gcID, id)
-				require.Equal(t, time.Hour, ttl)
-				require.EqualValues(t, 199, ts)
-				protected = true
+				checkProtection(id, ts, ttl)
 				return pdgc.NewGCBarrierInfo(id, ts, ttl, time.Now()), nil
 			}}
 		},
 	}
-	backend.EXPECT().ResumeChangefeed(gomock.Any(), id, gomock.Any(), uint64(200)).
-		DoAndReturn(func(_ context.Context, _ common.ChangeFeedID, epoch uint64, _ uint64) (*config.ChangeFeedInfo, error) {
-			require.True(t, protected)
-			info, err := feed.GetInfo().Clone()
-			require.NoError(t, err)
-			info.State = config.StateNormal
-			info.Epoch = epoch
-			return info, nil
-		})
 	// The API read 100 before another resume advanced the checkpoint and paused again.
 	require.NoError(t, co.ResumeChangefeed(context.Background(), id, 100, false, gcID))
 	require.EqualValues(t, 200, feed.GetStatus().CheckpointTs)

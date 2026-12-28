@@ -64,19 +64,25 @@ func (c *countingGCStatesClient) DeleteGCBarrier(ctx context.Context, barrierID 
 func TestCleanerGating(t *testing.T) {
 	client := &countingPdClient{}
 	cleaner := New(client)
+	id := common.NewChangeFeedIDWithName("feed", common.DefaultKeyspaceName)
+	check := func(stage string, pending int, want ...string) {
+		cleaner.tryClearEnsureGCSafepoint(t.Context())
+		t.Run(stage, func(t *testing.T) {
+			require.Equal(t, want, client.calls)
+			require.Equal(t, pending, cleaner.PendingLen())
+		})
+	}
 
-	cleaner.Add(common.ChangeFeedID{}, 1, "test-creating")
-
-	cleaner.tryClearEnsureGCSafepoint(t.Context())
-	require.Empty(t, client.calls)
-
+	cleaner.Add(id, 1, "before")
+	check("before tick", 1)
 	cleaner.BeginGCTick()
-	cleaner.tryClearEnsureGCSafepoint(t.Context())
-	require.Empty(t, client.calls)
-
+	check("tick in progress", 1)
+	cleaner.Add(id, 1, "during")
 	cleaner.OnGCTickFinished(allowCleanup)
-	cleaner.tryClearEnsureGCSafepoint(t.Context())
-	require.Equal(t, []string{"test-creating"}, client.calls)
+	check("only earlier protection released", 1, "before")
+	cleaner.BeginGCTick()
+	cleaner.OnGCTickFinished(allowCleanup)
+	check("next tick releases protection added during refresh", 0, "before", "during")
 }
 
 func TestKeyspaceGCTickAllowsCleanupAfterPartialSuccess(t *testing.T) {
@@ -95,25 +101,6 @@ func TestKeyspaceGCTickAllowsCleanupAfterPartialSuccess(t *testing.T) {
 	cleaner.OnGCTickFinished(allowCleanup)
 	cleaner.tryClearEnsureGCSafepoint(t.Context())
 	require.Equal(t, []string{"healthy-resuming", "unavailable-resuming"}, client.calls)
-}
-
-func TestTryClearDoesNotUndoTaskAddedInSameTick(t *testing.T) {
-	client := &countingPdClient{}
-	cleaner := New(client)
-
-	cleaner.BeginGCTick()
-	cleaner.Add(common.ChangeFeedID{}, 1, "test-creating")
-	cleaner.OnGCTickFinished(allowCleanup)
-
-	cleaner.tryClearEnsureGCSafepoint(t.Context())
-	require.Empty(t, client.calls)
-	require.Equal(t, 1, cleaner.PendingLen())
-
-	cleaner.BeginGCTick()
-	cleaner.OnGCTickFinished(allowCleanup)
-	cleaner.tryClearEnsureGCSafepoint(t.Context())
-	require.Equal(t, []string{"test-creating"}, client.calls)
-	require.Zero(t, cleaner.PendingLen())
 }
 
 func TestCleanerDrainsReadyBatchesAfterOneGCTick(t *testing.T) {
@@ -153,21 +140,27 @@ func TestCleanerDropsExpiredAttemptsWithoutDeletingUncoveredProtection(t *testin
 		cleaner := New(client)
 		removed := common.NewChangeFeedIDWithName("removed", common.DefaultKeyspaceName)
 		id := common.NewChangeFeedIDWithName("feed", common.DefaultKeyspaceName)
+		// A failed delete can expire in the retry queue before the next tick.
+		client.onDelete = func(context.Context, string) error { return context.DeadlineExceeded }
+		cleaner.Add(removed, 1, "expired-retry")
+		cleaner.OnChangefeedRemoved(removed)
+		cleaner.tryClearEnsureGCSafepoint(t.Context())
+		require.Equal(t, 1, cleaner.PendingLen())
+		client.onDelete = nil
 		cleaner.Add(removed, 1, "expired-ready")
 		cleaner.OnChangefeedRemoved(removed)
 		cleaner.Add(id, 1, "expired-waiting")
 		time.Sleep(time.Hour - time.Second)
 		cleaner.Add(id, 1, "recent")
-		cleaner.BeginGCTick()
-		require.Equal(t, 3, cleaner.PendingLen())
+		require.Equal(t, 4, cleaner.PendingLen())
 		time.Sleep(time.Second)
 		cleaner.BeginGCTick()
 		cleaner.tryClearEnsureGCSafepoint(t.Context())
-		require.Empty(t, client.calls)
+		require.Equal(t, []string{"expired-retry"}, client.calls)
 		require.Equal(t, 1, cleaner.PendingLen())
 		cleaner.OnGCTickFinished(allowCleanup)
 		cleaner.tryClearEnsureGCSafepoint(t.Context())
-		require.Equal(t, []string{"recent"}, client.calls)
+		require.Equal(t, []string{"expired-retry", "recent"}, client.calls)
 	})
 }
 
@@ -230,42 +223,38 @@ func TestFailedRemovedProtectionDoesNotBlockOtherKeyspaces(t *testing.T) {
 }
 
 func TestInFlightCleanupKeepsNextAttempt(t *testing.T) {
-	for _, operation := range []string{"creating", "resuming"} {
-		t.Run(operation, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				oldFeed := common.NewChangeFeedIDWithName("feed", common.DefaultKeyspaceName)
-				newFeed := oldFeed
-				if operation == "creating" {
-					newFeed = common.NewChangeFeedIDWithName(oldFeed.Name(), oldFeed.Keyspace())
-				}
-				oldID := "ticdc-" + operation + "-default_feed-old"
-				newID := "ticdc-" + operation + "-default_feed-new"
-				release := make(chan struct{})
-				client := &countingPdClient{onDelete: func(_ context.Context, _ string) error {
-					<-release
-					return nil
-				}}
-				cleaner := New(client)
-				cleaner.Add(oldFeed, 1, oldID)
-				cleaner.BeginGCTick()
-				cleaner.OnGCTickFinished(allowCleanup)
-				go cleaner.tryClearEnsureGCSafepoint(t.Context())
-				synctest.Wait()
-				require.Equal(t, []string{oldID}, client.calls)
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		client := &countingPdClient{onDelete: func(context.Context, string) error {
+			<-release
+			return nil
+		}}
+		cleaner := New(client)
+		feed := common.NewChangeFeedIDWithName("feed", common.DefaultKeyspaceName)
+		cleaner.Add(feed, 1, "old-create")
+		cleaner.BeginGCTick()
+		cleaner.OnGCTickFinished(allowCleanup)
+		go cleaner.tryClearEnsureGCSafepoint(t.Context())
+		synctest.Wait()
+		require.Equal(t, []string{"old-create"}, client.calls)
 
-				cleaner.Add(newFeed, 1, newID)
-				close(release)
-				synctest.Wait()
-				cleaner.tryClearEnsureGCSafepoint(t.Context())
-				require.Equal(t, []string{oldID}, client.calls)
+		// Both a resume of the same instance and a replacement need fresh protection.
+		for serviceID, id := range map[string]common.ChangeFeedID{
+			"resume":     feed,
+			"new-create": common.NewChangeFeedIDWithName(feed.Name(), feed.Keyspace()),
+		} {
+			cleaner.Add(id, 1, serviceID)
+		}
+		close(release)
+		synctest.Wait()
+		cleaner.tryClearEnsureGCSafepoint(t.Context())
+		require.Equal(t, []string{"old-create"}, client.calls)
 
-				cleaner.BeginGCTick()
-				cleaner.OnGCTickFinished(allowCleanup)
-				cleaner.tryClearEnsureGCSafepoint(t.Context())
-				require.Equal(t, []string{oldID, newID}, client.calls)
-			})
-		})
-	}
+		cleaner.BeginGCTick()
+		cleaner.OnGCTickFinished(allowCleanup)
+		cleaner.tryClearEnsureGCSafepoint(t.Context())
+		require.ElementsMatch(t, []string{"resume", "new-create"}, client.calls[1:])
+	})
 }
 
 func allowCleanup(common.ChangeFeedID, uint32) bool { return true }
