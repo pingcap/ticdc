@@ -3516,7 +3516,8 @@ func TestDDLCatalogNamesOnReplay(t *testing.T) {
 		}, current)
 	}
 
-	// Matching only the spelling in the SQL must not add a source dispatcher.
+	// The case-sensitive rule sales.orders does not match Sales.Orders.
+	// Only the DDL dispatcher should participate in the barrier.
 	f, err := filter.NewFilter(&config.FilterConfig{Rules: []string{"Sales.Copy", "sales.orders"}}, "UTC", true, false)
 	require.NoError(t, err)
 	events, err := storage.fetchTableTriggerDDLEvents(f, nil, 10, 20, 1)
@@ -3526,8 +3527,7 @@ func TestDDLCatalogNamesOnReplay(t *testing.T) {
 }
 
 func TestRenameTable(t *testing.T) {
-	// Case: query specifies both old and new schema; use query for old schema/table.
-	// use t;
+	// The SQL omits the source schema. InvolvingSchemaInfo identifies it as t.
 	job := buildRenameTableJobForTest(100, 101, "t1", 101, &model.InvolvingSchemaInfo{
 		Database: "t",
 		Table:    "t3",
@@ -4492,7 +4492,7 @@ func TestBuildDDLEventForNewTableDDL_CreateTableLikeBlockedTableNames(t *testing
 }
 
 func TestCatalogIdentifierMatching(t *testing.T) {
-	// Unicode simple folding equates long s (U+017F) and s. TiDB keeps them distinct.
+	// TiDB treats "ſ" (U+017F, long s) and "s" as distinct identifiers.
 	dbs := map[int64]*BasicDatabaseInfo{1: {Name: "ſ"}}
 	tables := map[int64]*BasicTableInfo{10: {SchemaID: 1, Name: "ſ"}}
 	_, ok := findSchemaIDByName(dbs, "s")

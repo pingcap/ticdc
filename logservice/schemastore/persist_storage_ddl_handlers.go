@@ -553,7 +553,7 @@ func getSchemaID(tableMap map[int64]*BasicTableInfo, tableID int64) int64 {
 	return tableInfo.SchemaID
 }
 
-// Match TiDB's CIStr.L keys. Unicode case folding can equate distinct identifiers.
+// TiDB uses strings.ToLower to compare schema and table names.
 func findSchemaIDByName(databaseMap map[int64]*BasicDatabaseInfo, schemaName string) (int64, bool) {
 	lowerName := strings.ToLower(schemaName)
 	for id, info := range databaseMap {
@@ -802,8 +802,9 @@ func setReferTableForCreateTableLike(event *PersistedDDLEvent, args buildPersist
 		return
 	}
 
-	// Replay reads the LIKE source from Query for filtering and barriers.
-	// Keep the catalog spelling there, leaving OriginalQuery for ignore-sql.
+	// Use the source table's catalog name in Query. During replay, TiCDC
+	// parses Query to decide whether the source table participates in the
+	// DDL barrier. The ignore-sql rule matches OriginalQuery.
 	schemaName := getSchemaName(args.databaseMap, schemaID)
 	tableName := ref.Name.O
 	if refID, found := findTableIDByName(args.tableMap, schemaID, tableName); found {
@@ -994,7 +995,8 @@ func buildPersistedDDLEventForRenameTable(args buildPersistedDDLEventFuncArgs) (
 		}
 	}
 
-	// Complete a missing old schema ID or name through databaseMap.
+	// Use the schema name from the catalog even when the SQL explicitly
+	// names the schema. The SQL may use different capitalization.
 	if oldSchemaID == 0 && oldSchemaName != "" {
 		oldSchemaID, _ = findSchemaIDByName(args.databaseMap, oldSchemaName)
 	}
@@ -1189,9 +1191,8 @@ func buildPersistedDDLEventForRenameTables(args buildPersistedDDLEventFuncArgs) 
 			zap.String("query", args.job.Query))
 	}
 
-	// SQL preserves the source spelling when the old name is missing or
-	// lowercased in RenameTableInfos and the catalog has already changed.
-	// See https://github.com/pingcap/ticdc/pull/2218 for background.
+	// If the snapshot already contains the new name, the SQL may be the
+	// only record of how the user spelled the old name.
 	queryInfos, queryParsed := parseRenameTablesQueryInfos(event.Query)
 	if queryParsed && len(queryInfos) != len(renameTableInfos) {
 		log.Panic("rename tables query info length is inconsistent with args",
@@ -1203,7 +1204,6 @@ func buildPersistedDDLEventForRenameTables(args buildPersistedDDLEventFuncArgs) 
 	// TiDB <= v8.1 may emit empty old table names for RENAME TABLES args.
 	// See https://github.com/pingcap/tidb/pull/64421 for the upstream fix.
 	if !queryParsed && renameTableInfos[0].OldTableName.O == "" {
-		// TODO: return error instead of falling back to args once builder supports error propagation.
 		log.Warn("rename tables args miss old table name and query is unavailable, keep args as-is",
 			zap.Int("tableCount", len(renameTableInfos)),
 			zap.String("query", args.job.Query))
@@ -1707,7 +1707,8 @@ func updateSchemaMetadataForCreateView(args updateSchemaMetadataFuncArgs) {
 		args.removeTableFromDB(args.event.ExtraTableID, args.event.SchemaID)
 		delete(args.tableMap, args.event.ExtraTableID)
 	}
-	// A later RENAME can refer to the view with different casing.
+	// Keep the original view name so a later RENAME can match case-sensitive
+	// filters even when the statement uses different capitalization.
 	if args.event.TableInfo != nil {
 		updateSchemaMetadataForNewTableDDL(args)
 	}
@@ -1733,7 +1734,7 @@ func updateSchemaMetadataForTruncateTable(args updateSchemaMetadataFuncArgs) {
 }
 
 func updateSchemaMetadataForRenameTable(args updateSchemaMetadataFuncArgs) {
-	// Older CREATE VIEW events may lack TableInfo.
+	// A CREATE VIEW event without TableInfo leaves no catalog entry to update.
 	if args.event.TableInfo != nil && args.event.TableInfo.IsView() && args.tableMap[args.event.TableID] == nil {
 		return
 	}

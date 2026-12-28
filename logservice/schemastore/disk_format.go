@@ -1110,7 +1110,8 @@ func loadAllPhysicalTablesAtTs(
 		zap.Int("partitionMapLen", len(partitionMap)))
 	tables := make([]commonEvent.Table, 0)
 	for tableID, tableInfo := range tableMap {
-		// Incremental views have no physical schema history to load.
+		// Skip views before loading physical table traits. A view created
+		// after the snapshot has no physical table history to replay.
 		if tableInfo.IsView {
 			continue
 		}

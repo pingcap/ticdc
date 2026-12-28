@@ -146,7 +146,7 @@ type BasicDatabaseInfo struct {
 type BasicTableInfo struct {
 	SchemaID int64
 	Name     string
-	// Views need catalog names for DDLs but have no physical table history.
+	// Views are tracked by name for DDLs and have no physical dispatcher.
 	IsView bool
 }
 
