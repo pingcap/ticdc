@@ -88,8 +88,8 @@ type coordinator struct {
 	gcTickInterval time.Duration
 	gcCleaner      *gccleaner.Cleaner
 
-	// Classic may also delete the global safepoint on last-feed removal.
-	gcMu sync.Mutex
+	// Serialize Classic safepoint refresh and deletion.
+	gcLock chan struct{}
 	// The GC worker owns this set of active keyspaces and pending retries.
 	trackedKeyspaces map[common.KeyspaceMeta]struct{}
 	gcCleanupCh      chan struct{}
@@ -128,6 +128,7 @@ func New(node *node.Info,
 		gcManager:      gc.NewManager(gcServiceID, pdClient),
 		gcCleaner:      gccleaner.New(pdClient),
 		gcTickInterval: time.Minute,
+		gcLock:         make(chan struct{}, 1),
 		gcCleanupCh:    make(chan struct{}, 1),
 		lastTickTime:   time.Now(),
 
@@ -582,18 +583,23 @@ func (c *coordinator) sendMessages(msgs []*messaging.TargetMessage) {
 }
 
 func (c *coordinator) deleteGlobalGCSafepointIfUnused(ctx context.Context) {
-	if !c.gcMu.TryLock() {
+	select {
+	case c.gcLock <- struct{}{}:
+	default:
 		// Only the last removal needs to wait for an in-flight refresh,
 		// which could otherwise restore the safepoint after deletion.
 		if c.controller.calculateGlobalGCSafepoint() != math.MaxUint64 {
 			return
 		}
-		failpoint.Call("github.com/pingcap/ticdc/coordinator/beforeWaitForGCRefresh")
-		c.gcMu.Lock()
+		select {
+		case c.gcLock <- struct{}{}:
+		case <-ctx.Done():
+			return
+		}
 	}
-	defer c.gcMu.Unlock()
+	defer func() { <-c.gcLock }()
 	// A changefeed may have been created or resumed while waiting.
-	if c.controller.calculateGlobalGCSafepoint() == math.MaxUint64 {
+	if ctx.Err() == nil && c.controller.calculateGlobalGCSafepoint() == math.MaxUint64 {
 		c.deleteGlobalGCSafepoint(ctx)
 	}
 }
@@ -606,8 +612,12 @@ func (c *coordinator) deleteGlobalGCSafepoint(ctx context.Context) {
 }
 
 func (c *coordinator) updateGlobalGcSafepoint(ctx context.Context) (uint64, error) {
-	c.gcMu.Lock()
-	defer c.gcMu.Unlock()
+	select {
+	case c.gcLock <- struct{}{}:
+	case <-ctx.Done():
+		return math.MaxUint64, ctx.Err()
+	}
+	defer func() { <-c.gcLock }()
 	minCheckpointTs := c.controller.calculateGlobalGCSafepoint()
 	if minCheckpointTs == math.MaxUint64 {
 		c.deleteGlobalGCSafepoint(ctx)

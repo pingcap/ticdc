@@ -221,28 +221,6 @@ func TestEnsureChangefeedStartTsSafetyPDTimeout(t *testing.T) {
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 }
 
-func TestLegacyTemporaryProtectionSurvivesCoordinatorRemoval(t *testing.T) {
-	setEnableLegacySafePointForTest(t, true)
-	const keyspaceID = 1
-	const startTs = 100
-	points := map[string]uint64{"coordinator": 90}
-	client := &MockPDClient{
-		SetServiceSafePointV2Func: func(_ context.Context, _ uint32, id string, _ int64, ts uint64) (uint64, error) {
-			points[id] = ts
-			return min(points["coordinator"], ts), nil
-		},
-		DeleteServiceSafePointV2Func: func(_ context.Context, _ uint32, id string) (uint64, error) {
-			delete(points, id)
-			return points["creating"], nil
-		},
-	}
-	// The previous feed disappears after validation but before the new feed
-	// becomes visible to the coordinator.
-	require.NoError(t, EnsureChangefeedStartTsSafety(t.Context(), client, "creating", keyspaceID, ChangefeedTemporaryGCTTL, startTs))
-	require.NoError(t, UnifyDeleteGcSafepoint(t.Context(), client, keyspaceID, "coordinator"))
-	require.Equal(t, map[string]uint64{"creating": startTs - 1}, points)
-}
-
 func TestTryUpdateKeyspaceGCBarrierDoesNotUseServiceSafePointV2WhenDisabled(t *testing.T) {
 	setEnableLegacySafePointForTest(t, false)
 	appcontext.SetService(appcontext.DefaultPDClock, pdutil.NewClock4Test())
@@ -278,10 +256,14 @@ func TestTryUpdateKeyspaceGCBarrierDoesNotUseServiceSafePointV2WhenDisabled(t *t
 }
 
 func TestSkipDeletingMissingOrSharedGCBarrier(t *testing.T) {
+	setEnableLegacySafePointForTest(t, false)
 	keyspace := common.KeyspaceMeta{ID: 42, Name: "test"}
 	var metas []*keyspacepb.KeyspaceMeta
 	var lookupErr error
+	// A unified barrier may still be protecting another active keyspace.
+	pdState := &mockPdClientForServiceGCSafePoint{gcBarriers: map[string]uint64{"shared": 99}}
 	client := &MockPDClient{
+		GetGCStatesClientFunc: pdState.GetGCStatesClient,
 		GetAllKeyspacesFunc: func(_ context.Context, startID, limit uint32) ([]*keyspacepb.KeyspaceMeta, error) {
 			require.Equal(t, keyspace.ID, startID)
 			require.Equal(t, uint32(1), limit)
@@ -295,6 +277,7 @@ func TestSkipDeletingMissingOrSharedGCBarrier(t *testing.T) {
 		require.ErrorIs(t, manager.DeleteKeyspaceGCBarrier(ctx, keyspace), expected)
 		_, cached := manager.keyspaceGCBarrierInfoMap.Load(keyspace.ID)
 		require.False(t, cached)
+		require.EqualValues(t, 99, pdState.gcBarriers["shared"], "cleanup removed a barrier it did not own")
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()

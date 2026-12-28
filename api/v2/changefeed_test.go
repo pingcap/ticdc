@@ -51,9 +51,11 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/store/mockstore"
+	"github.com/pingcap/tidb/pkg/store/mockstore/unistore/tikv"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/stretchr/testify/require"
 	pd "github.com/tikv/pd/client"
+	pdgc "github.com/tikv/pd/client/clients/gc"
 	"github.com/twmb/franz-go/pkg/kfake"
 	clientv3 "go.etcd.io/etcd/client/v3"
 )
@@ -73,33 +75,79 @@ func TestTemporaryGCProtectionHandoff(t *testing.T) {
 	manager.EXPECT().GetStorage(gomock.Any(), common.DefaultKeyspaceName).Return(store, nil).AnyTimes()
 	appcontext.SetService[keyspace.Manager](appcontext.KeyspaceManager, manager)
 	appcontext.SetService[schemastore.SchemaStore](appcontext.SchemaStore, eventservice.NewMockSchemaStore())
-	original := config.GetGlobalServerConfig()
-	cfg := original.Clone()
-	cfg.EnableLegacySafePoint = true
-	config.StoreGlobalServerConfig(cfg)
-	t.Cleanup(func() { config.StoreGlobalServerConfig(original) })
+	if kerneltype.IsClassic() {
+		testTemporaryGCProtectionHandoff(t, false)
+		return
+	}
+	t.Run("native", func(t *testing.T) { testTemporaryGCProtectionHandoff(t, false) })
+	t.Run("legacy", func(t *testing.T) { testTemporaryGCProtectionHandoff(t, true) })
+}
 
-	var installed, deleted []string
-	record := func(ctx context.Context, service string, ttl int64, ts uint64) (uint64, error) {
+func newTemporaryGCClient(t *testing.T, legacy bool) (*gc.MockPDClient, func(string, bool)) {
+	t.Helper()
+	client := &gc.MockPDClient{}
+	protected := make(map[string]bool)
+	calls := 0
+	checkProtection := func(id string, want bool) {
+		require.Equal(t, want, protected[id])
+	}
+	record := func(ctx context.Context, id string, ttl int64, ts uint64) (uint64, error) {
+		calls++
 		if ttl == 0 {
 			deadline, ok := ctx.Deadline()
 			require.True(t, ok)
 			require.Greater(t, time.Until(deadline), time.Second)
-			deleted = append(deleted, service)
+			require.Contains(t, protected, id)
+			delete(protected, id)
 		} else {
-			installed = append(installed, service)
+			protected[id] = true
 		}
 		return ts, nil
 	}
-	client := &gc.MockPDClient{
-		UpdateServiceGCSafePointFunc: record,
-		SetServiceSafePointV2Func: func(ctx context.Context, _ uint32, id string, ttl int64, ts uint64) (uint64, error) {
+	switch {
+	case kerneltype.IsClassic():
+		client.UpdateServiceGCSafePointFunc = record
+	case legacy:
+		client.SetServiceSafePointV2Func = func(ctx context.Context, _ uint32, id string, ttl int64, ts uint64) (uint64, error) {
 			return record(ctx, id, ttl, ts)
-		},
-		DeleteServiceSafePointV2Func: func(ctx context.Context, _ uint32, id string) (uint64, error) {
+		}
+		client.DeleteServiceSafePointV2Func = func(ctx context.Context, _ uint32, id string) (uint64, error) {
 			return record(ctx, id, 0, 0)
-		},
+		}
+	default:
+		native := tikv.NewMockPD(nil).GetGCStatesClient(0)
+		client.GetGCStatesClientFunc = func(id uint32) pdgc.GCStatesClient {
+			calls++
+			require.Zero(t, id)
+			return native
+		}
+		checkProtection = func(id string, want bool) {
+			state, err := native.GetGCState(t.Context(), pdgc.ExcludeGCBarriers(false))
+			require.NoError(t, err)
+			barriers, err := state.GetGCBarriers()
+			require.NoError(t, err)
+			found := false
+			for _, barrier := range barriers {
+				found = found || barrier.BarrierID == id
+			}
+			require.Equal(t, want, found)
+		}
 	}
+	// Each operation registers twice and rolls back once. A zero checkpoint does neither.
+	t.Cleanup(func() { require.Equal(t, 6, calls) })
+	return client, checkProtection
+}
+
+func testTemporaryGCProtectionHandoff(t *testing.T, legacy bool) {
+	ctrl := gomock.NewController(t)
+	if kerneltype.IsNextGen() {
+		original := config.GetGlobalServerConfig()
+		cfg := original.Clone()
+		cfg.EnableLegacySafePoint = legacy
+		config.StoreGlobalServerConfig(cfg)
+		t.Cleanup(func() { config.StoreGlobalServerConfig(original) })
+	}
+	client, checkProtection := newTemporaryGCClient(t, legacy)
 	kv := etcd.NewMockClient(ctrl)
 	kv.EXPECT().Get(gomock.Any(), registerImportTaskPrefix, gomock.Any()).Return(&clientv3.GetResponse{}, nil).Times(2)
 	meta := etcd.NewMockCDCEtcdClient(ctrl)
@@ -118,9 +166,14 @@ func TestTemporaryGCProtectionHandoff(t *testing.T) {
 	srv.EXPECT().GetEtcdClient().Return(meta).AnyTimes()
 	h := &OpenAPIV2{server: srv}
 	for _, resume := range []bool{false, true} {
-		installed, deleted = nil, nil
+		var previousID string
 		for _, failure := range []error{context.Canceled, nil} {
-			co.handoffErr = failure
+			var serviceID string
+			co.handoff = func(id string) error {
+				checkProtection(id, true)
+				serviceID = id
+				return failure
+			}
 			c, _ := gin.CreateTestContext(httptest.NewRecorder())
 			c.Set("ctx-keyspace", &keyspacepb.KeyspaceMeta{State: keyspacepb.KeyspaceState_ENABLED})
 			if resume {
@@ -139,21 +192,21 @@ func TestTemporaryGCProtectionHandoff(t *testing.T) {
 			} else {
 				require.Empty(t, c.Errors)
 			}
-			require.NotEmpty(t, installed)
-			require.Equal(t, installed[len(installed)-1], co.gcServiceID)
-			require.Greater(t, len(co.gcServiceID), 36)
-			_, err := uuid.Parse(co.gcServiceID[len(co.gcServiceID)-36:])
+			require.Greater(t, len(serviceID), 36)
+			_, err := uuid.Parse(serviceID[len(serviceID)-36:])
 			require.NoError(t, err)
+			require.NotEqual(t, previousID, serviceID)
+			previousID = serviceID
+			checkProtection(serviceID, failure == nil)
 		}
-		require.Len(t, installed, 2)
-		require.NotEqual(t, installed[0], installed[1])
-		require.Equal(t, installed[:1], deleted)
 	}
 
 	// A zero checkpoint skips registration and therefore has nothing to undo.
-	installed, deleted = nil, nil
 	co.status = &config.ChangeFeedStatus{}
-	co.handoffErr = context.Canceled
+	co.handoff = func(id string) error {
+		require.Empty(t, id)
+		return context.Canceled
+	}
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Set("ctx-keyspace", &keyspacepb.KeyspaceMeta{State: keyspacepb.KeyspaceState_ENABLED})
 	c.Params = gin.Params{{Key: api.APIOpVarChangefeedID, Value: "test"}}
@@ -161,9 +214,6 @@ func TestTemporaryGCProtectionHandoff(t *testing.T) {
 	h.ResumeChangefeed(c)
 	require.Len(t, c.Errors, 1)
 	require.ErrorIs(t, c.Errors.Last().Err, context.Canceled)
-	require.Empty(t, co.gcServiceID)
-	require.Empty(t, installed)
-	require.Empty(t, deleted)
 }
 
 func TestCreateChangefeedRejectsRunningImport(t *testing.T) {
@@ -521,8 +571,7 @@ func (s *resumeNormalServer) GetEtcdClient() etcd.CDCEtcdClient {
 func (s *resumeNormalServer) GetMaintainerManager() *maintainer.Manager { return nil }
 
 type resumeNormalCoordinator struct {
-	gcServiceID   string
-	handoffErr    error
+	handoff       func(string) error
 	resumeCalled  bool
 	info          *config.ChangeFeedInfo
 	status        *config.ChangeFeedStatus
@@ -627,8 +676,10 @@ func TestChangefeedTargetTsValidation(t *testing.T) {
 }
 
 func (c *resumeNormalCoordinator) CreateChangefeed(ctx context.Context, info *config.ChangeFeedInfo, gcServiceID string) error {
-	c.gcServiceID = gcServiceID
-	return c.handoffErr
+	if c.handoff != nil {
+		return c.handoff(gcServiceID)
+	}
+	return nil
 }
 
 func (c *resumeNormalCoordinator) RemoveChangefeed(ctx context.Context, id common.ChangeFeedID) (uint64, error) {
@@ -641,8 +692,10 @@ func (c *resumeNormalCoordinator) PauseChangefeed(ctx context.Context, id common
 
 func (c *resumeNormalCoordinator) ResumeChangefeed(ctx context.Context, id common.ChangeFeedID, newCheckpointTs uint64, overwriteCheckpointTs bool, gcServiceID string) error {
 	c.resumeCalled = true
-	c.gcServiceID = gcServiceID
-	return c.handoffErr
+	if c.handoff != nil {
+		return c.handoff(gcServiceID)
+	}
+	return nil
 }
 
 func (c *resumeNormalCoordinator) UpdateChangefeed(ctx context.Context, change *config.ChangeFeedInfo) error {

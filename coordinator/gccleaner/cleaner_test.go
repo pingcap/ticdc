@@ -115,25 +115,24 @@ func TestCleanerGating(t *testing.T) {
 }
 
 func TestKeyspaceGCTickAllowsCleanupAfterPartialSuccess(t *testing.T) {
-	client := &countingPdClient{}
-	cleaner := New(client)
-	first := protection{keyspaceID: 1, serviceID: "first-resuming"}
-	second := protection{keyspaceID: 2, serviceID: "second-resuming"}
-	cleaner.Add(common.ChangeFeedID{}, first.keyspaceID, first.serviceID)
-	cleaner.Add(common.ChangeFeedID{}, second.keyspaceID, second.serviceID)
+	var deleted []string
+	cleaner := New(&countingPdClient{onDelete: func(_ context.Context, id string) error {
+		deleted = append(deleted, id)
+		return nil
+	}})
+	// The same feed name in two keyspaces must follow each keyspace's refresh result.
+	cleaner.Add(common.NewChangeFeedIDWithName("feed", "healthy"), 1, "healthy-resuming")
+	cleaner.Add(common.NewChangeFeedIDWithName("feed", "unavailable"), 2, "unavailable-resuming")
 
 	cleaner.BeginGCTick()
-	cleaner.OnGCTickFinished(func(_ common.ChangeFeedID, keyspaceID uint32) bool { return keyspaceID != 2 })
-	cleaner.tryClearEnsureGCSafepoint(context.Background())
-	require.Equal(t, int32(1), client.callCount.Load())
-	require.Equal(t, 1, cleaner.PendingLen())
-	require.Equal(t, second.serviceID, cleaner.waiting[common.ChangeFeedID{}][0].serviceID)
+	cleaner.OnGCTickFinished(func(_ common.ChangeFeedID, keyspaceID uint32) bool { return keyspaceID == 1 })
+	cleaner.tryClearEnsureGCSafepoint(t.Context())
+	require.Equal(t, []string{"healthy-resuming"}, deleted)
 
 	cleaner.BeginGCTick()
 	cleaner.OnGCTickFinished(allowCleanup)
-	cleaner.tryClearEnsureGCSafepoint(context.Background())
-	require.Equal(t, int32(2), client.callCount.Load())
-	require.Zero(t, cleaner.PendingLen())
+	cleaner.tryClearEnsureGCSafepoint(t.Context())
+	require.Equal(t, []string{"healthy-resuming", "unavailable-resuming"}, deleted)
 }
 
 func TestTryClearDoesNotUndoTaskAddedInSameTick(t *testing.T) {
@@ -219,33 +218,31 @@ func TestCleanerDropsExpiredAttemptsWithoutDeletingUncoveredProtection(t *testin
 }
 
 func TestRemovedChangefeedReleasesOnlyItsOwnProtections(t *testing.T) {
-	client := &countingPdClient{}
-	cleaner := New(client)
-	oldFeed := common.NewChangeFeedIDWithName("feed", common.DefaultKeyspaceName)
-	recreated := common.NewChangeFeedIDWithName(oldFeed.Name(), oldFeed.Keyspace())
-	for i := 0; i <= maxTasksPerBatch; i++ {
-		cleaner.Add(oldFeed, 1, "old-attempt-"+strconv.Itoa(i))
-	}
-	other := protection{keyspaceID: 1, serviceID: "recreated"}
-	cleaner.Add(recreated, other.keyspaceID, other.serviceID)
+	synctest.Test(t, func(t *testing.T) {
+		var deleted []string
+		cleaner := New(&countingPdClient{onDelete: func(_ context.Context, id string) error {
+			deleted = append(deleted, id)
+			return nil
+		}})
+		old := common.NewChangeFeedIDWithName("feed", common.DefaultKeyspaceName)
+		recreated := common.NewChangeFeedIDWithName(old.Name(), old.Keyspace())
+		cleaner.Add(old, 1, "old-create")
+		cleaner.Add(old, 1, "old-resume")
+		cleaner.Add(recreated, 1, "new-create")
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go func() { _ = cleaner.Run(ctx) }()
+		cleaner.OnChangefeedRemoved(old)
+		synctest.Wait()
+		require.ElementsMatch(t, []string{"old-create", "old-resume"}, deleted)
 
-	cleaner.OnChangefeedRemoved(oldFeed)
-	select {
-	case <-cleaner.triggerCh:
-	default:
-		t.Fatal("changefeed removal did not wake the cleaner")
-	}
-	cleaner.tryClearEnsureGCSafepoint(context.Background())
-	require.EqualValues(t, maxTasksPerBatch, client.callCount.Load())
-	select {
-	case <-cleaner.triggerCh:
-	default:
-		t.Fatal("the cleaner did not wake for the remaining protection")
-	}
-	cleaner.tryClearEnsureGCSafepoint(context.Background())
-	require.EqualValues(t, maxTasksPerBatch+1, client.callCount.Load())
-	require.Equal(t, 1, cleaner.PendingLen())
-	require.Contains(t, cleaner.waiting, recreated)
+		// Removing the previous incarnation must leave the new attempt intact.
+		cleaner.BeginGCTick()
+		cleaner.OnGCTickFinished(allowCleanup)
+		synctest.Sleep(cleanupBatchInterval)
+		require.Len(t, deleted, 3)
+		require.Equal(t, "new-create", deleted[2])
+	})
 }
 
 func TestFailedRemovedProtectionDoesNotBlockOtherKeyspaces(t *testing.T) {

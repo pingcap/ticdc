@@ -17,6 +17,7 @@ import (
 	"context"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/golang/mock/gomock"
@@ -507,13 +508,19 @@ func TestMaintainerMoveOriginCheckpointSerializedWithResume(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	paused := make(chan error, 1)
-	backend.EXPECT().PauseChangefeed(gomock.Any(), cf.ID).Do(func(context.Context, common.ChangeFeedID) {
-		// Cancel after persisting the pause, before the stop operator finishes.
-		cancel()
-	}).Return(nil)
-
+	observed := false
 	const point = "github.com/pingcap/ticdc/coordinator/beforeAdvanceMoveOriginCheckpoint"
 	require.NoError(t, failpoint.EnableCall(point, func() {
+		observed = true
+		// Once pause starts, a failed TryRLock could also mean the writer already owns the lock.
+		if controller.apiLock.TryLock() {
+			controller.apiLock.Unlock()
+			t.Fatal("move checkpoint update is not protected from pause")
+		}
+		backend.EXPECT().PauseChangefeed(gomock.Any(), cf.ID).Do(func(context.Context, common.ChangeFeedID) {
+			// Cancel after persisting the pause, before the stop operator finishes.
+			cancel()
+		}).Return(nil)
 		go func() { paused <- controller.PauseChangefeed(ctx, cf.ID) }()
 		// A queued writer blocks new readers. Wait for actual contention
 		// while the heartbeat still owns its read lock.
@@ -529,6 +536,9 @@ func TestMaintainerMoveOriginCheckpointSerializedWithResume(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, failpoint.Disable(point)) })
 	change := controller.handleSingleMaintainerStatus(moveOp.OriginNode(), finalStatus, cf.ID)
 	require.NotNil(t, change)
+	if !observed {
+		t.Skip("requires failpoint instrumentation")
+	}
 	select {
 	case err := <-paused:
 		// The terminal heartbeat can also finish the stop operator.
@@ -988,60 +998,35 @@ func expectResumeChangefeed(
 		}).Times(1)
 }
 
+func finishStopOperator(t *testing.T, controller *Controller, id common.ChangeFeedID) {
+	t.Helper()
+	synctest.Wait()
+	op := controller.operatorController.GetOperator(id)
+	require.NotNil(t, op)
+	op.OnTaskRemoved()
+	synctest.Sleep(stopChangefeedWaitInterval)
+}
+
 func TestPauseChangefeed(t *testing.T) {
-	// The operator finishes in milliseconds, do not wait a second for it.
-	defer func(original time.Duration) {
-		stopChangefeedWaitInterval = original
-	}(stopChangefeedWaitInterval)
-	stopChangefeedWaitInterval = 10 * time.Millisecond
-	ctrl := gomock.NewController(t)
-	backend := mock_changefeed.NewMockBackend(ctrl)
-	changefeedDB := changefeed.NewChangefeedDB(1216)
+	synctest.Test(t, func(t *testing.T) {
+		co, db, backend, _ := newGCTestCoordinator(t)
+		cf := newGCFeed(common.KeyspaceMeta{Name: common.DefaultKeyspaceName}, "test", config.StateNormal, 1)
+		db.AddReplicatingMaintainer(cf, "node1")
+		missing := common.NewChangeFeedIDWithName("missing", common.DefaultKeyspaceName)
+		require.Error(t, co.controller.PauseChangefeed(t.Context(), missing))
 
-	self := node.NewInfo("localhost:8300", "")
-	nodeManager := watcher.NewNodeManager(nil, nil)
-	nodeManager.GetAliveNodes()[self.ID] = self
+		backend.EXPECT().PauseChangefeed(gomock.Any(), cf.ID).Return(context.DeadlineExceeded)
+		require.ErrorIs(t, co.controller.PauseChangefeed(t.Context(), cf.ID), context.DeadlineExceeded)
+		require.Equal(t, config.StateNormal, cf.GetInfo().State)
 
-	mc := messaging.NewMockMessageCenter()
-	appcontext.SetService(appcontext.MessageCenter, mc)
-	appcontext.SetService(watcher.NodeManagerName, nodeManager)
-
-	controller := &Controller{
-		backend:      backend,
-		changefeedDB: changefeedDB,
-		operatorController: operator.NewOperatorController(node.NewInfo("node1", ""),
-			changefeedDB, backend, nil, 10),
-	}
-	cfID := common.NewChangeFeedIDWithName("test", common.DefaultKeyspaceName)
-	cf := changefeed.NewChangefeed(cfID, &config.ChangeFeedInfo{
-		ChangefeedID: cfID,
-		Config:       config.GetDefaultReplicaConfig(),
-		State:        config.StateNormal,
-		SinkURI:      "mysql://127.0.0.1:3306",
-	}, 1, true)
-	changefeedDB.AddReplicatingMaintainer(cf, "node1")
-
-	// no changefeed
-	require.NotNil(t, controller.PauseChangefeed(context.Background(), common.NewChangeFeedIDWithName("test2", common.DefaultKeyspaceName)))
-
-	go func() {
-		for {
-			op := controller.operatorController.GetOperator(cfID)
-			if op != nil {
-				op.OnTaskRemoved()
-			}
-			// Finish the operator as soon as it shows up instead of once a second.
-			time.Sleep(10 * time.Millisecond)
-		}
-	}()
-	backend.EXPECT().PauseChangefeed(gomock.Any(), gomock.Any()).Return(errors.New("failed")).Times(1)
-	require.NotNil(t, controller.PauseChangefeed(context.Background(), cfID))
-	require.Equal(t, config.StateNormal, changefeedDB.GetByID(cfID).GetInfo().State)
-
-	backend.EXPECT().PauseChangefeed(gomock.Any(), gomock.Any()).Return(nil).Times(1)
-	require.Nil(t, controller.PauseChangefeed(context.Background(), cfID))
-	require.Equal(t, config.StateStopped, changefeedDB.GetByID(cfID).GetInfo().State)
-	require.Equal(t, 1, changefeedDB.GetStoppedSize())
+		backend.EXPECT().PauseChangefeed(gomock.Any(), cf.ID).Return(nil)
+		done := make(chan error, 1)
+		go func() { done <- co.controller.PauseChangefeed(t.Context(), cf.ID) }()
+		finishStopOperator(t, co.controller, cf.ID)
+		require.NoError(t, <-done)
+		require.Equal(t, config.StateStopped, cf.GetInfo().State)
+		require.Equal(t, 1, db.GetStoppedSize())
+	})
 }
 
 func TestUpdateChangefeed(t *testing.T) {
@@ -1171,59 +1156,30 @@ func TestGetChangefeedReturnedInfoMutationDoesNotRaceWithStoredInfo(t *testing.T
 }
 
 func TestRemoveChangefeed(t *testing.T) {
-	// The operator finishes in milliseconds, do not wait a second for it.
-	defer func(original time.Duration) {
-		stopChangefeedWaitInterval = original
-	}(stopChangefeedWaitInterval)
-	stopChangefeedWaitInterval = 10 * time.Millisecond
-	ctrl := gomock.NewController(t)
-	backend := mock_changefeed.NewMockBackend(ctrl)
-	changefeedDB := changefeed.NewChangefeedDB(1216)
-	self := node.NewInfo("localhost:8300", "")
-	nodeManager := watcher.NewNodeManager(nil, nil)
-	nodeManager.GetAliveNodes()[self.ID] = self
+	synctest.Test(t, func(t *testing.T) {
+		co, db, backend, _ := newGCTestCoordinator(t)
+		cf := newGCFeed(common.KeyspaceMeta{Name: common.DefaultKeyspaceName}, "test", config.StateNormal, 1)
+		db.AddReplicatingMaintainer(cf, "node1")
+		missing := common.NewChangeFeedIDWithName("missing", common.DefaultKeyspaceName)
+		_, err := co.controller.RemoveChangefeed(t.Context(), missing)
+		require.Error(t, err)
 
-	mc := messaging.NewMockMessageCenter()
-	appcontext.SetService(appcontext.MessageCenter, mc)
-	appcontext.SetService(watcher.NodeManagerName, nodeManager)
+		backend.EXPECT().SetChangefeedProgress(gomock.Any(), cf.ID, config.ProgressRemoving).Return(context.DeadlineExceeded)
+		_, err = co.controller.RemoveChangefeed(t.Context(), cf.ID)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
 
-	controller := &Controller{
-		backend:      backend,
-		changefeedDB: changefeedDB,
-		operatorController: operator.NewOperatorController(node.NewInfo("node1", ""),
-			changefeedDB, backend, nil, 10),
-	}
-	cfID := common.NewChangeFeedIDWithName("test", common.DefaultKeyspaceName)
-	cf := changefeed.NewChangefeed(cfID, &config.ChangeFeedInfo{
-		ChangefeedID: cfID,
-		Config:       config.GetDefaultReplicaConfig(),
-		State:        config.StateNormal,
-		SinkURI:      "mysql://127.0.0.1:3306",
-	},
-		1, true)
-	go func() {
-		for {
-			op := controller.operatorController.GetOperator(cfID)
-			if op != nil {
-				op.OnTaskRemoved()
-			}
-			// Finish the operator as soon as it shows up instead of once a second.
-			time.Sleep(10 * time.Millisecond)
-		}
-	}()
-	changefeedDB.AddReplicatingMaintainer(cf, "node1")
-	// no changefeed
-	_, err := controller.RemoveChangefeed(context.Background(), common.NewChangeFeedIDWithName("test2", common.DefaultKeyspaceName))
-	require.NotNil(t, err)
-
-	backend.EXPECT().SetChangefeedProgress(gomock.Any(), cfID, config.ProgressRemoving).Return(errors.New("failed")).Times(1)
-	_, err = controller.RemoveChangefeed(context.Background(), cfID)
-	require.NotNil(t, err)
-
-	backend.EXPECT().SetChangefeedProgress(gomock.Any(), cfID, config.ProgressRemoving).Return(nil).Times(1)
-	cp, err := controller.RemoveChangefeed(context.Background(), cfID)
-	require.Nil(t, err)
-	require.Equal(t, uint64(1), cp)
+		backend.EXPECT().SetChangefeedProgress(gomock.Any(), cf.ID, config.ProgressRemoving).Return(nil)
+		done := make(chan error, 1)
+		var checkpoint uint64
+		go func() {
+			var err error
+			checkpoint, err = co.controller.RemoveChangefeed(t.Context(), cf.ID)
+			done <- err
+		}()
+		finishStopOperator(t, co.controller, cf.ID)
+		require.NoError(t, <-done)
+		require.EqualValues(t, 1, checkpoint)
+	})
 }
 
 func TestUpdateChangefeedCheckpointTsSkipsStoppedAndRemovedChangefeeds(t *testing.T) {

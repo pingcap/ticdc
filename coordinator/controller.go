@@ -54,11 +54,8 @@ const (
 	nodeChangeHandlerID           = "coordinator-controller"
 	createChangefeedMaxRetry      = 10
 	createChangefeedRetryInterval = 5 * time.Second
+	stopChangefeedWaitInterval    = time.Second
 )
-
-// stopChangefeedWaitInterval is how often the API waits for a stop changefeed
-// operator to finish. Tests shorten it to keep the waits short.
-var stopChangefeedWaitInterval = time.Second
 
 // Controller schedules and balance changefeeds, there are 3 main components:
 //  1. scheduler: generate operators for handling different scheduling tasks.
@@ -788,7 +785,9 @@ func (c *Controller) advanceMoveOriginCheckpoint(
 		!c.validateMaintainerNode(cf, from, cf.ID) {
 		return false
 	}
-	failpoint.Call("github.com/pingcap/ticdc/coordinator/beforeAdvanceMoveOriginCheckpoint")
+	failpoint.Inject("beforeAdvanceMoveOriginCheckpoint", func() {
+		failpoint.Call("github.com/pingcap/ticdc/coordinator/beforeAdvanceMoveOriginCheckpoint")
+	})
 	return cf.AdvanceCheckpointTs(status.CheckpointTs)
 }
 

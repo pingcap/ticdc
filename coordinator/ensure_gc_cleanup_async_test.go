@@ -161,6 +161,7 @@ func TestTryClearEnsureGCSafepointDoesNotBlockChangefeedChanges(t *testing.T) {
 			changefeedDB: changefeed.NewChangefeedDB(1),
 		},
 		gcManager:          noopGCManager{},
+		gcLock:             make(chan struct{}, 1),
 		pdClient:           pdClient,
 		pdClock:            pdutil.NewClock4Test(),
 		changefeedChangeCh: make(chan []*changefeedChange),
@@ -198,17 +199,12 @@ func TestTryClearEnsureGCSafepointDoesNotBlockChangefeedChanges(t *testing.T) {
 
 func TestTemporaryGCProtectionWaitsForCoveredCheckpoint(t *testing.T) {
 	client := &blockingPdClient{undoStarted: make(chan struct{}), releaseUndo: make(chan struct{})}
-	db := changefeed.NewChangefeedDB(1)
-	co := &coordinator{
-		controller: &Controller{changefeedDB: db},
-		gcCleaner:  gccleaner.New(client),
-	}
-	id := common.NewChangeFeedIDWithName("old-checkpoint", common.DefaultKeyspaceName)
-	feed := changefeed.NewChangefeed(id, &config.ChangeFeedInfo{
-		ChangefeedID: id, KeyspaceID: 1, State: config.StateStopped, Config: config.GetDefaultReplicaConfig(),
-	}, 100, false)
-	db.AddStoppedChangefeed(feed)
-	co.gcCleaner.Add(id, 1, "current-resume")
+	co, db, backend, _ := newGCTestCoordinator(t)
+	co.gcCleaner = gccleaner.New(client)
+	// A rewind needs the snapshot at 99 even if PD still protects timestamp 100.
+	feed := addGCFeed(db, common.KeyspaceMeta{ID: 1, Name: common.DefaultKeyspaceName}, "rewind", config.StateStopped, 200)
+	expectResumeChangefeed(t, backend, feed.ID, feed, 100)
+	require.NoError(t, co.ResumeChangefeed(t.Context(), feed.ID, 100, true, "current-resume"))
 	removed := common.NewChangeFeedIDWithName("removed", common.DefaultKeyspaceName)
 	co.gcCleaner.Add(removed, 1, "already-removed")
 
@@ -227,7 +223,7 @@ func TestTemporaryGCProtectionWaitsForCoveredCheckpoint(t *testing.T) {
 	require.Equal(t, 2, co.gcCleaner.PendingLen())
 
 	co.gcCleaner.BeginGCTick()
-	co.finishGCTick(func(uint32) (uint64, bool) { return 199, true })
+	co.finishGCTick(func(uint32) (uint64, bool) { return 100, true })
 	select {
 	case <-client.undoStarted:
 	case <-ctx.Done():
