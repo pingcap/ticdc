@@ -16,11 +16,10 @@ package event
 import (
 	"encoding/binary"
 	"encoding/json"
-	"errors"
 	"fmt"
 
 	"github.com/pingcap/ticdc/pkg/common"
-	cerror "github.com/pingcap/ticdc/pkg/errors"
+	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
@@ -301,19 +300,20 @@ func (d *DDLEvent) GetEvents() ([]*DDLEvent, error) {
 			return nil, err
 		}
 		if len(queries) != len(d.MultipleTableInfos) {
-			return nil, cerror.ErrDDLEventError.GenWithStack(
+			return nil, errors.ErrDDLEventError.GenWithStack(
 				"cannot split %s with %d statements for %d tables", t, len(queries), len(d.MultipleTableInfos))
 		}
 
-		if t == model.ActionCreateTables {
+		switch t {
+		case model.ActionCreateTables:
 			t = model.ActionCreateTable
-		} else if t == model.ActionRenameTables {
+		case model.ActionRenameTables:
 			t = model.ActionRenameTable
 		}
 		events := make([]*DDLEvent, 0, len(queries))
 		for i, info := range d.MultipleTableInfos {
 			if info == nil {
-				return nil, cerror.ErrDDLEventError.GenWithStack("missing table info for %s statement %d", t, i+1)
+				return nil, errors.ErrDDLEventError.GenWithStack("missing table info for %s statement %d", t, i+1)
 			}
 			event := &DDLEvent{
 				Version:          d.Version,
@@ -329,7 +329,7 @@ func (d *DDLEvent) GetEvents() ([]*DDLEvent, error) {
 			}
 			if t == model.ActionRenameTable {
 				if d.TableNameChange == nil || i >= len(d.TableNameChange.DropName) {
-					return nil, cerror.ErrDDLEventError.GenWithStack("missing source table for RENAME TABLE statement %d", i+1)
+					return nil, errors.ErrDDLEventError.GenWithStack("missing source table for RENAME TABLE statement %d", i+1)
 				}
 				event.ExtraSchemaName = d.TableNameChange.DropName[i].SchemaName
 				event.ExtraTableName = d.TableNameChange.DropName[i].TableName
@@ -349,11 +349,11 @@ func (d *DDLEvent) GetEvents() ([]*DDLEvent, error) {
 func extractRenameTargetExtraFromQuery(query string) (string, string, error) {
 	stmt, err := parser.New().ParseOneStmt(query, "", "")
 	if err != nil {
-		return "", "", cerror.WrapError(cerror.ErrTiDBUnexpectedJobMeta, err)
+		return "", "", errors.WrapError(errors.ErrTiDBUnexpectedJobMeta, err)
 	}
 	renameStmt, ok := stmt.(*ast.RenameTableStmt)
 	if !ok || len(renameStmt.TableToTables) == 0 {
-		return "", "", cerror.ErrDDLEventError.GenWithStack("expected RENAME TABLE in split DDL event")
+		return "", "", errors.ErrDDLEventError.GenWithStack("expected RENAME TABLE in split DDL event")
 	}
 	oldTable := renameStmt.TableToTables[0].OldTable
 	return oldTable.Schema.O, oldTable.Name.O, nil
