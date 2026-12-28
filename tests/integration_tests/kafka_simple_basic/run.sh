@@ -63,20 +63,47 @@ function run() {
 	cdc_cli_changefeed create --sink-uri="$SINK_URI" --config="$CUR/conf/changefeed.toml" -c "simple-basic"
 	sleep 5 # wait for changefeed to start
 
-	# Filter REMOVE PARTITIONING and let the consumer learn the new table
-	# ID from a bootstrap. Wait for both updates in Kafka to build a backlog.
-	run_sql_file "$CUR/data/filtered_partition.sql" ${UP_TIDB_HOST} ${UP_TIDB_PORT}
-	kafka_dump --topic "$TOPIC_NAME" --until-table filtered_partition --until-count 3 >/dev/null
+	# Filter table-ID-changing DDLs and let the consumer learn each new physical
+	# ID from a bootstrap. Wait for all 3 DMLs per table in Kafka to build a backlog.
+	run_sql_file "$CUR/data/filtered_table_id_change.sql" ${UP_TIDB_HOST} ${UP_TIDB_PORT}
+	filtered_tables=(
+		filtered_remove_part
+		filtered_add_part
+		filtered_reorg_part
+		filtered_trunc_table
+		filtered_trunc_part
+		filtered_exchange_part
+		filtered_exchange_normal
+	)
+	for tbl in "${filtered_tables[@]}"; do
+		kafka_dump --topic "$TOPIC_NAME" --until-table "$tbl" --until-count 3 >/dev/null
+	done
 
 	run_consumer "$WORK_DIR" "$SINK_URI" "$CUR/conf/changefeed.toml" "" --upstream-tidb-dsn "root@tcp(${UP_TIDB_HOST}:${UP_TIDB_PORT})/?"
 
-	# The rename drains both updates before we check the final value.
-	check_table_exists test.filtered_partition_done ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT} 200
-	run_sql "SELECT v FROM test.filtered_partition_done WHERE id = 1;
-		SELECT COUNT(partition_name) AS retained_partitions FROM information_schema.partitions
-		WHERE table_schema = 'test' AND table_name = 'filtered_partition_done';" ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT}
-	check_contains "v: 30"
-	check_contains "retained_partitions: 4"
+	# Each rename drains its table's DMLs before we check final values and
+	# verify the filtered DDLs did not reach downstream.
+	for spec in \
+		"filtered_remove_part_done:30:4" \
+		"filtered_add_part_done:30:0" \
+		"filtered_reorg_part_done:30:2" \
+		"filtered_trunc_table_done:30:" \
+		"filtered_trunc_part_done:30:2" \
+		"filtered_exchange_part_done:30:2" \
+		"filtered_exchange_normal_done:40:0"; do
+		IFS=: read -r tbl expected_v expected_parts <<<"$spec"
+		check_table_exists "test.$tbl" ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT} 200
+		if [ -n "$expected_parts" ]; then
+			run_sql "SELECT v FROM test.$tbl WHERE id = 1;
+				SELECT COUNT(partition_name) AS retained_partitions FROM information_schema.partitions
+				WHERE table_schema = 'test' AND table_name = '$tbl';" ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT}
+			check_contains "v: $expected_v"
+			check_contains "retained_partitions: $expected_parts"
+		else
+			run_sql "SELECT v FROM test.$tbl WHERE id = 1;" ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT}
+			check_contains "v: $expected_v"
+		fi
+	done
 
 	# pre execute some ddls
 	run_sql_file $CUR/data/pre_ddl.sql ${UP_TIDB_HOST} ${UP_TIDB_PORT}

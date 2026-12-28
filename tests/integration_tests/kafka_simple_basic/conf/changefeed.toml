@@ -1,6 +1,13 @@
 [[filter.event-filters]]
-matcher = ["test.filtered_partition"]
-ignore-sql = ["REMOVE PARTITIONING"]
+matcher = ["test.filtered_*"]
+ignore-event = [
+    "remove table partitioning",
+    "alter table partitioning",
+    "reorganize table partition",
+    "truncate table",
+    "truncate table partition",
+    "exchange table partition",
+]
 
 [integrity]
 integrity-check-level = "correctness"
