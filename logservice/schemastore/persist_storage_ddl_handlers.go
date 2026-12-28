@@ -553,10 +553,10 @@ func getSchemaID(tableMap map[int64]*BasicTableInfo, tableID int64) int64 {
 	return tableInfo.SchemaID
 }
 
-// A DDL statement may use different capitalization from the catalog.
-// For example, it can refer to Sales.Orders as sales.orders. Use
-// strings.ToLower on both names, as TiDB does when building CIStr.L,
-// so both spellings resolve to the same table.
+// A statement such as CREATE TABLE t LIKE sales.orders can refer to a table
+// created as Sales.Orders. To resolve both spellings to the same schema and
+// table IDs, use strings.ToLower on the names in the DDL and the catalog,
+// as TiDB does when building CIStr.L.
 func findSchemaIDByName(databaseMap map[int64]*BasicDatabaseInfo, schemaName string) (int64, bool) {
 	lowerName := strings.ToLower(schemaName)
 	for id, info := range databaseMap {
@@ -724,8 +724,9 @@ func buildPersistedDDLEventForRecoverSchema(args buildPersistedDDLEventFuncArgs)
 //
 // It first reads the name from the job's TableInfo. If the name is missing,
 // it looks up the view by ID in tableMap. If that lookup also fails, it uses
-// Job.TableName, which TiDB stores in lowercase. For example, a case-sensitive
-// rule for OpenOrders would miss an event that names the view "openorders".
+// Job.TableName, which TiDB stores in lowercase. For a view named OpenOrders,
+// this means the event carries "openorders" and no longer matches a
+// case-sensitive rule for OpenOrders.
 func resolveViewName(args buildPersistedDDLEventFuncArgs) string {
 	if info := args.job.BinlogInfo.TableInfo; info != nil && info.Name.O != "" {
 		return info.Name.O
