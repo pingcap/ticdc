@@ -71,7 +71,7 @@ require (
 	github.com/pingcap/tidb v1.1.0-beta.0.20261222084757-320b63e6599c
 	github.com/pingcap/tidb-dashboard v0.0.0-20260316045729-aa6178a60657
 	github.com/pingcap/tidb/pkg/parser v0.0.0-20261222084757-320b63e6599c
-	github.com/pingcap/tiflow v0.0.0-20261124125452-fefa5a2d6e81
+	github.com/pingcap/tiflow v0.0.0-20261228064327-94b397671fbd
 	github.com/prometheus/client_golang v1.23.2
 	github.com/prometheus/client_model v0.6.2
 	github.com/r3labs/diff v1.1.0
@@ -420,8 +420,8 @@ require (
 	sourcegraph.com/sourcegraph/appdash-data v0.0.0-20151005221446-73f23eafcf67 // indirect
 )
 
-// Remove this bridge once TiFlow capture and TiDB stream helper tests
-// have switched to go.etcd.io/etcd/server/v3/storage/mvcc.
+// Remove this bridge once TiDB's stream helper tests import
+// go.etcd.io/etcd/server/v3/storage/mvcc.
 replace go.etcd.io/etcd/server/v3/mvcc => ./compat/etcd-mvcc
 
 // copy from TiDB

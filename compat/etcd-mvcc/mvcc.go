@@ -11,14 +11,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package mvcc forwards the etcd 3.5 imports still used by TiFlow and TiDB
-// to the same storage implementation that TiCDC uses with etcd 3.6.
+// Package mvcc keeps the old import path used by TiDB's stream helper tests.
 package mvcc
 
 import "go.etcd.io/etcd/server/v3/storage/mvcc"
 
-// ErrCompacted preserves the sentinel checked by TiFlow capture elections.
-var ErrCompacted = mvcc.ErrCompacted
-
-// RangeOptions is used by TiDB's stream helper tests.
+// RangeOptions moved to the storage package in etcd 3.6.
 type RangeOptions = mvcc.RangeOptions
