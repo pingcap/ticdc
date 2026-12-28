@@ -3924,6 +3924,56 @@ func TestActionCreateMaterializedViewShadowDDL(t *testing.T) {
 	checkState(t, pStorage)
 }
 
+func TestRecoverMaterializedViewShadow(t *testing.T) {
+	storage := newPersistentStorageForTest(t.TempDir(), nil)
+	t.Cleanup(func() { require.NoError(t, storage.close()) })
+
+	// An expired shadow can be dropped with DROP TABLE and recovered by job ID.
+	// A regular table with the same name prefix must still be replicated.
+	shadow := buildCreateMaterializedViewShadowJobForTest(100, 300, 200, 1010)
+	regular := buildCreateTableJobForTest(100, 400, "__mv_shadow_200_2", 1020)
+	dropShadow := buildDropTableJobForTest(100, 300, 1030)
+	dropShadow.ID = 1
+	dropRegular := buildDropTableJobForTest(100, 400, 1040)
+	dropRegular.ID = 2
+	for _, job := range []*model.Job{
+		buildCreateSchemaJobForTest(100, "test", 1000),
+		shadow, regular, dropShadow, dropRegular,
+	} {
+		require.NoError(t, storage.handleDDLJob(job))
+	}
+
+	recoverTable := func(create, drop *model.Job, ts uint64) {
+		t.Helper()
+		require.NoError(t, storage.handleDDLJob(&model.Job{
+			Type:       model.ActionRecoverTable,
+			SchemaID:   create.SchemaID,
+			TableID:    create.TableID,
+			Query:      fmt.Sprintf("RECOVER TABLE BY JOB %d", drop.ID),
+			BinlogInfo: &model.HistoryInfo{TableInfo: create.BinlogInfo.TableInfo, FinishedTS: ts},
+		}))
+	}
+	recoverTable(shadow, dropShadow, 1050)
+	recoverTable(regular, dropRegular, 1060)
+	require.Equal(t, TableKindMaterializedViewShadow, storage.tableMap[300].Kind)
+	assertPhysicalTableIDs(t, storage, 1060, []int64{400})
+
+	require.NoError(t, storage.handleDDLJob(buildDropTableJobForTest(100, 300, 1070)))
+	require.NotContains(t, storage.tableMap, int64(300))
+	require.Equal(t, []uint64{1010, 1030, 1050, 1070}, storage.tablesDDLHistory[300])
+	require.Equal(t, []uint64{1000, 1020, 1040, 1060}, storage.tableTriggerDDLHistory)
+
+	f := buildTableFilterByNameForTest("test", "*")
+	events, err := storage.fetchTableDDLEvents(common.NewDispatcherID(), 300, f, nil, 1000, 1070)
+	require.NoError(t, err)
+	require.Empty(t, events)
+	events, err = storage.fetchTableTriggerDDLEvents(f, nil, 1040, 0, 10)
+	require.NoError(t, err)
+	require.Len(t, events, 1)
+	require.Equal(t, byte(model.ActionRecoverTable), events[0].Type)
+	require.Equal(t, []commonEvent.Table{{SchemaID: 100, TableID: 400, Splitable: true}}, events[0].NeedAddedTables)
+}
+
 func TestReadWriteMeta(t *testing.T) {
 	dbPath := fmt.Sprintf("/tmp/testdb-%s", t.Name())
 	err := os.RemoveAll(dbPath)

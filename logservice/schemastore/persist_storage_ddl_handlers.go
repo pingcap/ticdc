@@ -201,7 +201,7 @@ var allDDLHandlers = map[model.ActionType]*persistStorageDDLHandler{
 	model.ActionDropTable: {
 		buildPersistedDDLEventFunc:  buildPersistedDDLEventForDropTable,
 		enrichPersistedDDLEventFunc: enrichPersistedDDLEventForDropMaterializedView,
-		updateDDLHistoryFunc:        updateDDLHistoryForDropTable,
+		updateDDLHistoryFunc:        updateDDLHistoryForAddDropTable,
 		updateFullTableInfoFunc:     updateFullTableInfoForDropTable,
 		updateSchemaMetadataFunc:    updateSchemaMetadataForDropTable,
 		iterateEventTablesFunc:      iterateEventTablesForSingleTableDDL,
@@ -211,7 +211,7 @@ var allDDLHandlers = map[model.ActionType]*persistStorageDDLHandler{
 	model.ActionDropMaterializedView: {
 		buildPersistedDDLEventFunc:  buildPersistedDDLEventForDropTable,
 		enrichPersistedDDLEventFunc: enrichPersistedDDLEventForDropMaterializedView,
-		updateDDLHistoryFunc:        updateDDLHistoryForDropTable,
+		updateDDLHistoryFunc:        updateDDLHistoryForAddDropTable,
 		updateFullTableInfoFunc:     updateFullTableInfoForDropTable,
 		updateSchemaMetadataFunc:    updateSchemaMetadataForDropTable,
 		iterateEventTablesFunc:      iterateEventTablesForSingleTableDDL,
@@ -1651,6 +1651,9 @@ func updateDDLHistoryForSchemaDDL(args updateDDLHistoryFuncArgs) []uint64 {
 }
 
 func updateDDLHistoryForAddDropTable(args updateDDLHistoryFuncArgs) []uint64 {
+	if isMaterializedViewInternalTable(args.ddlEvent.TableInfo) {
+		return updateDDLHistoryForNormalDDLOnSingleTable(args)
+	}
 	args.appendTableTriggerDDLHistory(args.ddlEvent.FinishedTs)
 	if args.ddlEvent.TableInfo != nil && args.ddlEvent.TableInfo.IsView() {
 		return args.tableTriggerDDLHistory
@@ -1761,13 +1764,6 @@ func enrichPersistedDDLEventForDropMaterializedView(getTableInfo func(int64, uin
 	}
 	event.TableInfo = previous.ToTiDBTableInfo()
 	return nil
-}
-
-func updateDDLHistoryForDropTable(args updateDDLHistoryFuncArgs) []uint64 {
-	if isMaterializedViewInternalTable(args.ddlEvent.TableInfo) {
-		return updateDDLHistoryForNormalDDLOnSingleTable(args)
-	}
-	return updateDDLHistoryForAddDropTable(args)
 }
 
 func updateDDLHistoryForNormalDDLOnSingleTable(args updateDDLHistoryFuncArgs) []uint64 {
@@ -2881,6 +2877,9 @@ func ignoreParseErrorForActiveActiveSyntax(err error, query string) bool {
 }
 
 func buildDDLEventForNewTableDDL(rawEvent *PersistedDDLEvent, tableFilter filter.Filter, tableID int64) (commonEvent.DDLEvent, bool, error) {
+	if isMaterializedViewInternalTable(rawEvent.TableInfo) {
+		return buildDDLEventIgnore(rawEvent, tableFilter, tableID)
+	}
 	ddlEvent, ok, err := buildDDLEventCommon(rawEvent, tableFilter, WithoutTiDBOnly)
 	if err != nil {
 		return commonEvent.DDLEvent{}, false, err
