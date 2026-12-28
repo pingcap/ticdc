@@ -130,10 +130,6 @@ func (u *uploadTracker) Upload(ctx context.Context, path string, data io.Reader)
 	return u.ObjectStorageProvider.Upload(ctx, path, data)
 }
 
-func IsEnabled(c *config.MeteringConfig) bool {
-	return c != nil && c.Type != ""
-}
-
 func NewUploader(c *config.MeteringConfig, clusterID string, coordinatorVersion int64) (*Uploader, error) {
 	// Replace '-' with '_' because the SDK forbids dashes in self_id path segments.
 	normalizedClusterID := strings.ReplaceAll(strings.TrimSpace(clusterID), "-", "_")
@@ -232,7 +228,8 @@ func isRetryableUploadError(err error) bool {
 	if errors.Is(err, context.Canceled) || errors.Is(err, writer.ErrFileExists) {
 		return false
 	}
-	if coder, ok := errors.AsType[httpStatusCoder](err); ok {
+	var coder httpStatusCoder
+	if errors.As(err, &coder) {
 		switch coder.HTTPStatusCode() {
 		case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound:
 			return false

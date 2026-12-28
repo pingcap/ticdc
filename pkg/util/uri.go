@@ -233,8 +233,7 @@ func MaskSensitiveDataInURIForError(uri string) string {
 // MaskSensitiveDataInEndpoint masks credentials in endpoints that may omit the URI scheme.
 func MaskSensitiveDataInEndpoint(endpoint string) string {
 	trimmed := strings.TrimSpace(endpoint)
-	lower := strings.ToLower(trimmed)
-	if trimmed == "" || strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+	if trimmed == "" || strings.Contains(trimmed, "://") {
 		return MaskSensitiveDataInURIForError(endpoint)
 	}
 	return strings.TrimPrefix(MaskSensitiveDataInURIForError("https://"+trimmed), "https://")

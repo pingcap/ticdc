@@ -102,7 +102,7 @@ func MeasureColumnV1(col *chunk.Column, start, end int, typeCode byte) uint64 {
 		})
 	default:
 		return sumColumnV1(col, start, end, func(r int) uint64 {
-			return uint64(max(0, col.GetRawLength(r)))
+			return uint64(col.GetRawLength(r))
 		})
 	}
 }

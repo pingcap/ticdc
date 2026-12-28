@@ -387,23 +387,21 @@ func validateMeteringConfig(c *config.MeteringConfig) error {
 		return nil
 	}
 	switch c.Type {
-	case storage.ProviderTypeS3:
-		if strings.TrimSpace(c.Bucket) == "" {
-			return cerror.ErrInvalidServerOption.GenWithStack("metering bucket must not be empty for %s", c.Type)
-		}
+	case storage.ProviderTypeLocalFS:
 		return nil
-	case storage.ProviderTypeCOS:
+	case storage.ProviderTypeS3, storage.ProviderTypeCOS, storage.ProviderTypeAzure, storage.ProviderTypeOSS:
 		if strings.TrimSpace(c.Bucket) == "" {
 			return cerror.ErrInvalidServerOption.GenWithStack("metering bucket must not be empty for %s", c.Type)
 		}
+	default:
+		return cerror.ErrInvalidServerOption.GenWithStack("unsupported metering storage type: %s", c.Type)
+	}
+	switch c.Type {
+	case storage.ProviderTypeCOS:
 		if strings.TrimSpace(c.Region) == "" && strings.TrimSpace(c.Endpoint) == "" {
 			return cerror.ErrInvalidServerOption.GenWithStack("metering region or endpoint must not be empty for %s", c.Type)
 		}
-		return nil
 	case storage.ProviderTypeAzure:
-		if strings.TrimSpace(c.Bucket) == "" {
-			return cerror.ErrInvalidServerOption.GenWithStack("metering bucket must not be empty for %s", c.Type)
-		}
 		accountName := ""
 		accountKey := ""
 		if c.Azure != nil {
@@ -416,20 +414,12 @@ func validateMeteringConfig(c *config.MeteringConfig) error {
 		if accountKey != "" && accountName == "" {
 			return cerror.ErrInvalidServerOption.GenWithStack("metering azure.account-name must not be empty when azure.account-key is set")
 		}
-		return nil
 	case storage.ProviderTypeOSS:
-		if strings.TrimSpace(c.Bucket) == "" {
-			return cerror.ErrInvalidServerOption.GenWithStack("metering bucket must not be empty for %s", c.Type)
-		}
 		if strings.TrimSpace(c.Region) == "" {
 			return cerror.ErrInvalidServerOption.GenWithStack("metering region must not be empty for %s", c.Type)
 		}
-		return nil
-	case storage.ProviderTypeLocalFS:
-		return nil
-	default:
-		return cerror.ErrInvalidServerOption.GenWithStack("unsupported metering storage type: %s", c.Type)
 	}
+	return nil
 }
 
 // GetDefaultServerConfig returns the default server config
