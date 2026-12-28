@@ -18,7 +18,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pingcap/errors"
+	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/oracle"
 	pd "github.com/tikv/pd/client"
@@ -142,4 +142,20 @@ func TestNewClockRetryAndClose(t *testing.T) {
 		c.Close()
 	})
 	c.Run(t.Context())
+	require.Nil(t, c.cancel)
+	require.NotPanics(t, c.Close)
+
+	running, err := NewClock(t.Context(), &MockPDClient{})
+	require.NoError(t, err)
+	running.Run(t.Context())
+	running.Run(t.Context())
+	require.NotPanics(t, func() {
+		running.Close()
+		running.Close()
+	})
+	select {
+	case <-running.stopCh:
+	default:
+		t.Fatal("expected stopCh to be closed after Close")
+	}
 }
