@@ -63,7 +63,20 @@ function run() {
 	cdc_cli_changefeed create --sink-uri="$SINK_URI" --config="$CUR/conf/changefeed.toml" -c "simple-basic"
 	sleep 5 # wait for changefeed to start
 
+	# Filter REMOVE PARTITIONING and let the consumer learn the new table
+	# ID from a bootstrap. Wait for both updates in Kafka to build a backlog.
+	run_sql_file "$CUR/data/filtered_partition.sql" ${UP_TIDB_HOST} ${UP_TIDB_PORT}
+	kafka_dump --topic "$TOPIC_NAME" --until-table filtered_partition --until-count 3 >/dev/null
+
 	run_consumer "$WORK_DIR" "$SINK_URI" "$CUR/conf/changefeed.toml" "" --upstream-tidb-dsn "root@tcp(${UP_TIDB_HOST}:${UP_TIDB_PORT})/?"
+
+	# The rename drains both updates before we check the final value.
+	check_table_exists test.filtered_partition_done ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT} 200
+	run_sql "SELECT v FROM test.filtered_partition_done WHERE id = 1;
+		SELECT COUNT(partition_name) AS retained_partitions FROM information_schema.partitions
+		WHERE table_schema = 'test' AND table_name = 'filtered_partition_done';" ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT}
+	check_contains "v: 30"
+	check_contains "retained_partitions: 4"
 
 	# pre execute some ddls
 	run_sql_file $CUR/data/pre_ddl.sql ${UP_TIDB_HOST} ${UP_TIDB_PORT}

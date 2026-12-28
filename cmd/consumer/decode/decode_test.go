@@ -22,6 +22,7 @@ import (
 
 	"github.com/pingcap/ticdc/cmd/consumer/source"
 	"github.com/pingcap/ticdc/downstreamadapter/sink/columnselector"
+	"github.com/pingcap/ticdc/pkg/cloudstorage"
 	commonType "github.com/pingcap/ticdc/pkg/common"
 	"github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/config"
@@ -174,5 +175,50 @@ func TestDecodeGroupOpenSkipAndDDLSchemaChange(t *testing.T) {
 	dml2 := f2.Events[0].(*event.DMLEvent)
 	require.Equal(t, uint64(180), dml2.CommitTs)
 	require.Len(t, dml2.TableInfo.GetColumns(), 2)
+	dml2.PostFlush()
+}
+
+func TestStorageCanalJSONTableIDsAcrossWorkers(t *testing.T) {
+	cfg := common.NewConfig(config.ProtocolCanalJSON)
+	cfg.EnableTiDBExtension = true
+	group := startTestGroup(t, "file:///tmp/storage-test?protocol=canal-json&enable-tidb-extension=true", cfg)
+
+	schema := &cloudstorage.SchemaFile{
+		Table:        "t1",
+		Schema:       "test",
+		TableVersion: 100,
+	}
+	val1 := []byte(`{"id":0,"database":"test","table":"t1","pkNames":["id"],"isDdl":false,"type":"INSERT","es":1,"ts":1,"sql":"","sqlType":{"id":4},"mysqlType":{"id":"int"},"data":[{"id":"1"}],"old":null,"_tidb":{"commitTs":101}}`)
+	val2 := []byte(`{"id":0,"database":"test","table":"t1","pkNames":["id"],"isDdl":false,"type":"INSERT","es":2,"ts":2,"sql":"","sqlType":{"id":4},"mysqlType":{"id":"int"},"data":[{"id":"2"}],"old":null,"_tidb":{"commitTs":102}}`)
+
+	// Use distinct storage file table IDs so payloads land on different decode workers.
+	require.NoError(t, group.Add(t.Context(), []*source.Payload{
+		{
+			Kind:   source.PayloadStorageDML,
+			File:   &source.File{Schema: schema, TableID: 10},
+			Value:  val1,
+			AckPos: source.AckPosition{Partition: 0, Offset: 1},
+		},
+		{
+			Kind:   source.PayloadStorageDML,
+			File:   &source.File{Schema: schema, TableID: 20},
+			Value:  val2,
+			AckPos: source.AckPosition{Partition: 0, Offset: 2},
+		},
+	}))
+
+	f1 := <-group.Output()
+	require.NoError(t, f1.Ready(t.Context()))
+	require.Len(t, f1.Events, 1)
+	dml1 := f1.Events[0].(*event.DMLEvent)
+	t1ID := dml1.TableInfo.TableName.TableID
+	require.NotZero(t, t1ID)
+	dml1.PostFlush()
+
+	f2 := <-group.Output()
+	require.NoError(t, f2.Ready(t.Context()))
+	require.Len(t, f2.Events, 1)
+	dml2 := f2.Events[0].(*event.DMLEvent)
+	require.Equal(t, t1ID, dml2.TableInfo.TableName.TableID)
 	dml2.PostFlush()
 }
