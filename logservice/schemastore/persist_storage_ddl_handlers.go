@@ -718,7 +718,6 @@ func buildPersistedDDLEventForRecoverSchema(args buildPersistedDDLEventFuncArgs)
 	return event, nil
 }
 
-// TiDB preserves the view name in TableInfo but lowercases Job.TableName.
 func viewName(args buildPersistedDDLEventFuncArgs) string {
 	if info := args.job.BinlogInfo.TableInfo; info != nil && info.Name.O != "" {
 		return info.Name.O
@@ -726,6 +725,9 @@ func viewName(args buildPersistedDDLEventFuncArgs) string {
 	if info := args.tableMap[args.job.TableID]; info != nil {
 		return info.Name
 	}
+	// Use Job.TableName only as a fallback. For a view named OpenOrders,
+	// it may contain "openorders", which a case-sensitive rule for OpenOrders
+	// would not match.
 	return args.job.TableName
 }
 
