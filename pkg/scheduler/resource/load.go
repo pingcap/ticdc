@@ -34,41 +34,9 @@ const (
 // not interchangeable and must never be added into one raw traffic score.
 type Load map[Type]float64
 
-// Counters accepts legacy sink-only reports. A missing resource is unsupported,
-// not an observed zero. Invalid vectors cannot be used for scheduling.
-func Counters(load *heartbeatpb.NodeLoad) (map[Type]uint64, bool) {
-	if load == nil {
-		return nil, false
-	}
-	if len(load.Resources) == 0 {
-		return map[Type]uint64{Sink: load.FlushedEventBytes}, true
-	}
-	values := make(map[Type]uint64, len(load.Resources))
-	for _, usage := range load.Resources {
-		if usage == nil || usage.Resource <= heartbeatpb.ResourceType_RESOURCE_UNKNOWN {
-			return nil, false
-		}
-		if _, exists := values[usage.Resource]; exists {
-			return nil, false
-		}
-		values[usage.Resource] = usage.TotalBytes
-	}
-	_, hasSink := values[Sink]
-	return values, hasSink
-}
-
-func Rates(load *heartbeatpb.NodeLoad) (Load, bool) {
-	if load == nil {
-		return nil, false
-	}
-	if len(load.Resources) == 0 {
-		if !validRate(load.BytesPerSecond) {
-			return nil, false
-		}
-		return Load{Sink: load.BytesPerSecond}, true
-	}
-	rates := make(Load, len(load.Resources))
-	for _, usage := range load.Resources {
+func Rates(resources []*heartbeatpb.ResourceUsage) (Load, bool) {
+	rates := make(Load, len(resources))
+	for _, usage := range resources {
 		if usage == nil || usage.Resource <= heartbeatpb.ResourceType_RESOURCE_UNKNOWN || !validRate(usage.BytesPerSecond) {
 			return nil, false
 		}
@@ -81,27 +49,35 @@ func Rates(load *heartbeatpb.NodeLoad) (Load, bool) {
 	return rates, hasSink
 }
 
-// LatestRates accepts the smoothed-only response from older coordinators.
-func LatestRates(load *heartbeatpb.NodeLoad) (Load, bool) {
-	if load == nil || len(load.LatestResources) == 0 {
-		return Rates(load)
+func (l Load) SameResources(other Load) bool {
+	if len(l) != len(other) {
+		return false
 	}
-	return Rates(&heartbeatpb.NodeLoad{Resources: load.LatestResources})
+	for kind := range l {
+		if _, ok := other[kind]; !ok {
+			return false
+		}
+	}
+	return true
 }
 
 func validRate(rate float64) bool {
 	return rate >= 0 && !math.IsNaN(rate) && !math.IsInf(rate, 0)
 }
 
-func (l Load) ToNodeLoad(id string) *heartbeatpb.NodeLoad {
+func (l Load) ToNodeLoad(id string, latest Load) *heartbeatpb.NodeLoad {
+	return &heartbeatpb.NodeLoad{NodeId: id, Resources: l.toResources(), LatestResources: latest.toResources()}
+}
+
+func (l Load) toResources() []*heartbeatpb.ResourceUsage {
 	kinds := make([]Type, 0, len(l))
 	for kind := range l {
 		kinds = append(kinds, kind)
 	}
 	slices.Sort(kinds)
-	load := &heartbeatpb.NodeLoad{NodeId: id, BytesPerSecond: l[Sink]}
+	resources := make([]*heartbeatpb.ResourceUsage, 0, len(kinds))
 	for _, kind := range kinds {
-		load.Resources = append(load.Resources, &heartbeatpb.ResourceUsage{Resource: kind, BytesPerSecond: l[kind]})
+		resources = append(resources, &heartbeatpb.ResourceUsage{Resource: kind, BytesPerSecond: l[kind]})
 	}
-	return load
+	return resources
 }

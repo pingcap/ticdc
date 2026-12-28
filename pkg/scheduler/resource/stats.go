@@ -128,8 +128,7 @@ func (s *NodeStats) collect(c *Counter) {
 	}
 }
 
-// Snapshot returns a cached window's rates. Cumulative fields are
-// retained for old coordinators; the first sample only establishes a baseline.
+// Snapshot returns the cached window rates. A baseline has no completed window.
 func (s *NodeStats) Snapshot(now time.Time) *heartbeatpb.NodeLoad {
 	if s == nil {
 		return nil
@@ -154,21 +153,17 @@ func (s *NodeStats) Snapshot(now time.Time) *heartbeatpb.NodeLoad {
 		}
 		s.sampledAt = now
 	}
+	if len(s.rates) == 0 {
+		return &heartbeatpb.NodeLoad{}
+	}
 	load := &heartbeatpb.NodeLoad{
+		SampleSeq: s.sampleSeq,
 		Resources: make([]*heartbeatpb.ResourceUsage, 0, len(s.kinds)),
 	}
 	for i, kind := range s.kinds {
-		value := s.cached[i]
-		usage := &heartbeatpb.ResourceUsage{Resource: kind, TotalBytes: value}
-		if len(s.rates) > 0 {
-			usage.BytesPerSecond = s.rates[i]
-			load.SampleSeq = s.sampleSeq
-		}
-		load.Resources = append(load.Resources, usage)
-		if kind == Sink {
-			load.FlushedEventBytes = value
-			load.BytesPerSecond = usage.BytesPerSecond
-		}
+		load.Resources = append(load.Resources, &heartbeatpb.ResourceUsage{
+			Resource: kind, BytesPerSecond: s.rates[i],
+		})
 	}
 	return load
 }

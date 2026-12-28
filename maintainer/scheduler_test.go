@@ -28,6 +28,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/node"
 	pkgscheduler "github.com/pingcap/ticdc/pkg/scheduler"
 	pkgreplica "github.com/pingcap/ticdc/pkg/scheduler/replica"
+	"github.com/pingcap/ticdc/pkg/scheduler/resource"
 	"github.com/pingcap/ticdc/server/watcher"
 	"github.com/stretchr/testify/require"
 )
@@ -42,7 +43,10 @@ func TestScheduleControllerSharesTrafficMoveLimit(t *testing.T) {
 			nm.GetAliveNodes()[self] = &node.Info{ID: self}
 			nm.GetAliveNodes()["target"] = &node.Info{ID: "target"}
 			tracker := replica.NewNodeLoadTracker()
-			tracker.Replace([]*heartbeatpb.NodeLoad{{NodeId: self.String(), BytesPerSecond: 400}, {NodeId: "target"}}, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE)
+			source := resource.Load{resource.Sink: 400}
+			target := resource.Load{resource.Sink: 0}
+			loads := []*heartbeatpb.NodeLoad{source.ToNodeLoad(self.String(), source), target.ToNodeLoad("target", target)}
+			tracker.Replace(loads, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE)
 			controllers := []*span.Controller{c.spanController, c.redoSpanController}
 			operators := []*operator.Controller{c.operatorController, c.redoOperatorController}
 			for i, sc := range controllers {
@@ -63,7 +67,7 @@ func TestScheduleControllerSharesTrafficMoveLimit(t *testing.T) {
 			// Drive the real qualification period at this cross-package boundary.
 			// Scheduler-local timing tests use explicit timestamps instead.
 			require.Eventually(t, func() bool {
-				tracker.Replace([]*heartbeatpb.NodeLoad{{NodeId: self.String(), BytesPerSecond: 400}, {NodeId: "target"}}, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE)
+				tracker.Replace(loads, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE)
 				for _, controller := range controllers {
 					for _, r := range controller.GetReplicatingByGroup(pkgreplica.DefaultGroupID) {
 						rate := float32(100)

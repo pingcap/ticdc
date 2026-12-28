@@ -29,57 +29,50 @@ func TestNodeStatsLifecycleAndSampling(t *testing.T) {
 	first, second := counter.Recorder(), counter.Recorder()
 	now := time.Now()
 	baseline := stats.Snapshot(now)
-	require.Zero(t, baseline.FlushedEventBytes)
+	require.Empty(t, baseline.Resources)
 	require.Zero(t, baseline.SampleSeq, "the first snapshot establishes a window baseline")
 	first.Add(100)
 	second.Add(200)
-	require.Zero(t, stats.Snapshot(now.Add(SampleInterval-time.Nanosecond)).FlushedEventBytes)
+	require.Zero(t, stats.Snapshot(now.Add(SampleInterval-time.Nanosecond)).SampleSeq)
 	load := stats.Snapshot(now.Add(SampleInterval))
-	require.Equal(t, uint64(300), load.FlushedEventBytes)
 	require.Equal(t, uint64(1), load.SampleSeq)
-	rates, valid := Rates(load)
+	rates, valid := Rates(load.Resources)
 	require.True(t, valid)
 	require.Equal(t, float64(300), rates[Sink])
-	load.FlushedEventBytes, load.Resources[0].TotalBytes = 999, 999
-	load.SampleSeq, load.BytesPerSecond, load.Resources[0].BytesPerSecond = 999, 999, 999
+	load.SampleSeq, load.Resources[0].BytesPerSecond = 999, 999
 	cached := stats.Snapshot(now.Add(SampleInterval))
-	require.Equal(t, uint64(300), cached.FlushedEventBytes)
 	require.Equal(t, uint64(1), cached.SampleSeq)
-	require.Equal(t, float64(300), cached.BytesPerSecond)
 	require.Equal(t, float64(300), cached.Resources[0].BytesPerSecond)
-	require.Zero(t, other.Snapshot(now).FlushedEventBytes, "captures must be isolated")
+	other.Snapshot(now)
+	require.Zero(t, other.Snapshot(now.Add(SampleInterval)).Resources[0].BytesPerSecond, "captures must be isolated")
 
 	first.Add(50)
 	counter.Close()
 	counter.Close()
 	require.Empty(t, stats.counters)
 	require.Nil(t, counter.Recorder())
-	require.Equal(t, uint64(300), stats.Snapshot(now.Add(SampleInterval)).FlushedEventBytes,
+	require.Equal(t, uint64(1), stats.Snapshot(now.Add(SampleInterval)).SampleSeq,
 		"retirement must not force extra sampling")
 	retired := stats.Snapshot(now.Add(2 * SampleInterval))
-	require.Equal(t, uint64(350), retired.FlushedEventBytes)
 	require.Equal(t, float64(50), retired.Resources[0].BytesPerSecond, "retirement must preserve the last window's bytes")
 	replacement := stats.NewCounter(Sink)
 	replacement.Recorder().Add(25)
 	replaced := stats.Snapshot(now.Add(3 * SampleInterval))
-	require.Equal(t, uint64(375), replaced.FlushedEventBytes)
 	require.Equal(t, float64(25), replaced.Resources[0].BytesPerSecond)
 	replacement.Recorder().Add(50)
 	longer := stats.Snapshot(now.Add(5 * SampleInterval))
-	require.Equal(t, uint64(425), longer.FlushedEventBytes)
 	require.Equal(t, float64(25), longer.Resources[0].BytesPerSecond, "use the actual two-second local window")
 	idle := stats.Snapshot(now.Add(6 * SampleInterval))
 	require.Zero(t, idle.Resources[0].BytesPerSecond, "an idle window reports zero, not the previous window")
 
 	replacement.Recorder().Add(100)
 	stale := stats.Snapshot(now.Add(12 * SampleInterval))
-	require.Equal(t, uint64(525), stale.FlushedEventBytes)
 	require.Zero(t, stale.SampleSeq, "an overlong window restarts the baseline")
-	require.Zero(t, stale.BytesPerSecond)
+	require.Empty(t, stale.Resources)
 	replacement.Recorder().Add(10)
 	recovered := stats.Snapshot(now.Add(13 * SampleInterval))
 	require.Greater(t, recovered.SampleSeq, idle.SampleSeq)
-	require.Equal(t, float64(10), recovered.BytesPerSecond)
+	require.Equal(t, float64(10), recovered.Resources[0].BytesPerSecond)
 }
 
 func TestNodeStatsNewDimensionRestartsWindow(t *testing.T) {
@@ -95,14 +88,12 @@ func TestNodeStatsNewDimensionRestartsWindow(t *testing.T) {
 	sink.Add(5)
 	baseline := stats.Snapshot(now.Add(SampleInterval + time.Millisecond))
 	require.Zero(t, baseline.SampleSeq)
-	for _, usage := range baseline.Resources {
-		require.Zero(t, usage.BytesPerSecond)
-	}
+	require.Empty(t, baseline.Resources)
 
 	sink.Add(7)
 	extra.Add(11)
 	load := stats.Snapshot(now.Add(2*SampleInterval + time.Millisecond))
-	rates, valid := Rates(load)
+	rates, valid := Rates(load.Resources)
 	require.True(t, valid)
 	require.Equal(t, float64(7), rates[Sink])
 	require.Equal(t, float64(11), rates[Type(100)])
@@ -114,10 +105,9 @@ func TestNodeStatsIntegerPrecision(t *testing.T) {
 	recorder := stats.NewCounter(Sink).Recorder()
 	now := time.Now()
 	recorder.Add(1 << 54)
-	require.Equal(t, uint64(1<<54), stats.Snapshot(now).FlushedEventBytes)
+	stats.Snapshot(now)
 	recorder.Add(1)
 	load := stats.Snapshot(now.Add(SampleInterval))
-	require.Equal(t, uint64(1<<54)+1, load.FlushedEventBytes)
 	require.Equal(t, float64(1), load.Resources[0].BytesPerSecond)
 }
 
@@ -145,7 +135,6 @@ func TestNodeStatsConcurrentCollection(t *testing.T) {
 	counter.Close()
 	load := stats.Snapshot(now.Add(101 * SampleInterval))
 	reported += load.Resources[0].BytesPerSecond
-	require.Equal(t, uint64(writers*iterations*7), load.FlushedEventBytes)
 	require.Equal(t, float64(writers*iterations*7), reported, "one-second window rates must account for every concurrent write once")
 }
 

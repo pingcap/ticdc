@@ -1660,9 +1660,7 @@ func TestEventStoreCompressionAndIterDecodeBufferReuse(t *testing.T) {
 
 	beforeMetric := testutil.ToFloat64(eventStoreCompressedRowsCount)
 	sampleTime := time.Now()
-	beforeLoad, valid := resource.Counters(store.nodeStats.Snapshot(sampleTime))
-	require.True(t, valid)
-	beforeWrite := beforeLoad[resource.EventStoreWrite]
+	store.nodeStats.Snapshot(sampleTime)
 	beforeWriteMetric := testutil.ToFloat64(eventStoreWriteBytes)
 
 	encoder, err := zstd.NewWriter(nil)
@@ -1674,7 +1672,7 @@ func TestEventStoreCompressionAndIterDecodeBufferReuse(t *testing.T) {
 	require.NoError(t, err)
 	afterMetric := testutil.ToFloat64(eventStoreCompressedRowsCount)
 	require.InDelta(t, float64(len(expectedValues)), afterMetric-beforeMetric, 1e-9)
-	require.Equal(t, uint64(testutil.ToFloat64(eventStoreWriteBytes)-beforeWriteMetric), eventStoreLoad(t, store.nodeStats, sampleTime.Add(resource.SampleInterval), resource.EventStoreWrite)-beforeWrite)
+	require.Equal(t, uint64(testutil.ToFloat64(eventStoreWriteBytes)-beforeWriteMetric), eventStoreLoad(t, store.nodeStats, sampleTime.Add(resource.SampleInterval), resource.EventStoreWrite))
 
 	innerIter, err := store.dbs[0].NewIter(&pebble.IterOptions{})
 	require.NoError(t, err)
@@ -1683,7 +1681,7 @@ func TestEventStoreCompressionAndIterDecodeBufferReuse(t *testing.T) {
 		encodedBytes += uint64(len(innerIter.Key()) + len(innerIter.Value()))
 	}
 	sampleTime = sampleTime.Add(2 * resource.SampleInterval)
-	beforeRead := eventStoreLoad(t, store.nodeStats, sampleTime, resource.EventStoreRead)
+	store.nodeStats.Snapshot(sampleTime)
 	decoder := store.decoderPool.Get().(*zstd.Decoder)
 	iter := &eventStoreIter{
 		readLoad: store.readLoad.Recorder(),
@@ -1712,7 +1710,7 @@ func TestEventStoreCompressionAndIterDecodeBufferReuse(t *testing.T) {
 		}
 		if len(records) == 0 {
 			require.Equal(t, firstReadBytes,
-				eventStoreLoad(t, store.nodeStats, sampleTime.Add(resource.SampleInterval), resource.EventStoreRead)-beforeRead,
+				eventStoreLoad(t, store.nodeStats, sampleTime.Add(resource.SampleInterval), resource.EventStoreRead),
 				"a returned row must be visible without waiting for iterator close")
 		}
 		for key, rec := range records {
@@ -1728,7 +1726,7 @@ func TestEventStoreCompressionAndIterDecodeBufferReuse(t *testing.T) {
 		}
 	}
 	require.Len(t, records, len(expectedValues))
-	require.Equal(t, encodedBytes, eventStoreLoad(t, store.nodeStats, sampleTime.Add(2*resource.SampleInterval), resource.EventStoreRead)-beforeRead, "read load must use compressed stored bytes")
+	require.Equal(t, encodedBytes-firstReadBytes, eventStoreLoad(t, store.nodeStats, sampleTime.Add(2*resource.SampleInterval), resource.EventStoreRead), "read load must use compressed stored bytes")
 	rowCount, err := iter.Close()
 	require.NoError(t, err)
 	require.Equal(t, int64(len(expectedValues)), rowCount)
@@ -1742,10 +1740,10 @@ func TestEventStoreCompressionAndIterDecodeBufferReuse(t *testing.T) {
 	iter.tableSpan.StartKey, iter.tableSpan.EndKey = []byte{0xFF}, []byte{0xFF, 0xFF}
 	require.True(t, iter.innerIter.First())
 	sampleTime = sampleTime.Add(3 * resource.SampleInterval)
-	beforeRead = eventStoreLoad(t, store.nodeStats, sampleTime, resource.EventStoreRead)
+	store.nodeStats.Snapshot(sampleTime)
 	entry, _ := iter.Next()
 	require.Nil(t, entry)
-	require.Equal(t, encodedBytes, eventStoreLoad(t, store.nodeStats, sampleTime.Add(resource.SampleInterval), resource.EventStoreRead)-beforeRead)
+	require.Equal(t, encodedBytes, eventStoreLoad(t, store.nodeStats, sampleTime.Add(resource.SampleInterval), resource.EventStoreRead))
 	_, err = iter.Close()
 	require.NoError(t, err)
 }
@@ -1755,6 +1753,7 @@ func TestEventStoreReadLoadBatchAndClose(t *testing.T) {
 	counter := stats.NewCounter(resource.EventStoreRead)
 	iter := &eventStoreIter{readLoad: counter.Recorder(), tableSpan: &heartbeatpb.TableSpan{}}
 	now := time.Now()
+	stats.Snapshot(now.Add(-resource.SampleInterval))
 	for range 63 {
 		iter.recordReadLoad(1024)
 	}
@@ -1769,7 +1768,7 @@ func TestEventStoreReadLoadBatchAndClose(t *testing.T) {
 	require.NoError(t, err)
 	counter.Close()
 	now = now.Add(resource.SampleInterval)
-	require.Equal(t, uint64(64<<10)+123, eventStoreLoad(t, stats, now, resource.EventStoreRead))
+	require.Equal(t, uint64(123), eventStoreLoad(t, stats, now, resource.EventStoreRead))
 }
 
 func TestEventStoreFailedWriteDoesNotRecordLoad(t *testing.T) {
@@ -1785,11 +1784,13 @@ func TestEventStoreFailedWriteDoesNotRecordLoad(t *testing.T) {
 	defer encoder.Close()
 	stats := resource.NewNodeStats()
 	store := &eventStore{writeLoad: stats.NewCounter(resource.EventStoreWrite)}
+	now := time.Now()
+	stats.Snapshot(now)
 	err = store.writeEvents(db, []eventWithCallback{{subID: 1, tableID: 1, kvs: []common.RawKVEntry{
 		{OpType: common.OpTypePut, StartTs: 1, CRTs: 2, Key: []byte("key"), Value: []byte("value")},
 	}}}, encoder, nil, nil)
 	require.ErrorIs(t, err, pebble.ErrReadOnly)
-	require.Zero(t, eventStoreLoad(t, stats, time.Now(), resource.EventStoreWrite))
+	require.Zero(t, eventStoreLoad(t, stats, now.Add(resource.SampleInterval), resource.EventStoreWrite))
 }
 
 func TestEventStoreLargeBatchWriteLoad(t *testing.T) {
@@ -1813,10 +1814,12 @@ func TestEventStoreLargeBatchWriteLoad(t *testing.T) {
 	defer encoder.Close()
 	stats := resource.NewNodeStats()
 	store := &eventStore{writeLoad: stats.NewCounter(resource.EventStoreWrite)}
+	now := time.Now()
+	stats.Snapshot(now)
 	require.NoError(t, store.writeEvents(db, []eventWithCallback{{
 		subID: 1, tableID: 1, kvs: []common.RawKVEntry{entry},
 	}}, encoder, nil, nil))
-	require.Equal(t, expectedBytes, eventStoreLoad(t, stats, time.Now(), resource.EventStoreWrite))
+	require.Equal(t, expectedBytes, eventStoreLoad(t, stats, now.Add(resource.SampleInterval), resource.EventStoreWrite))
 }
 
 func TestEventStoreKVEntryCount(t *testing.T) {
@@ -2276,7 +2279,7 @@ func TestEventStoreIter_NextWithFiltering(t *testing.T) {
 
 func eventStoreLoad(t *testing.T, stats *resource.NodeStats, now time.Time, kind resource.Type) uint64 {
 	t.Helper()
-	counters, valid := resource.Counters(stats.Snapshot(now))
+	rates, valid := resource.Rates(stats.Snapshot(now).Resources)
 	require.True(t, valid)
-	return counters[kind]
+	return uint64(rates[kind])
 }

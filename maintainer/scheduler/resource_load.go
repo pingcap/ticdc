@@ -38,9 +38,6 @@ type resourceLoadView struct {
 }
 
 func newResourceLoadView(loads, latest map[node.ID]resource.Load, nodes map[node.ID]*node.Info) *resourceLoadView {
-	if latest == nil {
-		latest = loads
-	}
 	v := &resourceLoadView{loads: make(map[node.ID]resource.Load, len(nodes)), latest: make(map[node.ID]resource.Load, len(nodes)), average: make(resource.Load)}
 	for id := range nodes {
 		v.loads[id] = maps.Clone(loads[id])

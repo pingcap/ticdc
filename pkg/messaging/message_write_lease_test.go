@@ -21,6 +21,7 @@ import (
 	"github.com/pingcap/ticdc/heartbeatpb"
 	"github.com/pingcap/ticdc/logservice/logservicepb"
 	"github.com/pingcap/ticdc/pkg/node"
+	"github.com/pingcap/ticdc/pkg/scheduler/resource"
 	"github.com/stretchr/testify/require"
 )
 
@@ -42,12 +43,13 @@ func TestNodeHeartbeatResponseRemoteRoundTrip(t *testing.T) {
 		return nil
 	})
 
+	rates := resource.Load{resource.Sink: 1234.5}
 	response := &heartbeatpb.NodeHeartbeatResponse{
 		CoordinatorVersion: 10,
 		TargetNodeEpoch:    11,
 		RequestSeq:         12,
 		LeaseDurationMs:    5000,
-		NodeLoads:          []*heartbeatpb.NodeLoad{{NodeId: "capture", BytesPerSecond: 1234.5}},
+		NodeLoads:          []*heartbeatpb.NodeLoad{rates.ToNodeLoad("capture", rates)},
 		NodeLoadStatus:     heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE,
 	}
 	require.NoError(t, sender.SendCommand(
@@ -66,12 +68,13 @@ func TestNodeHeartbeatResponseRemoteRoundTrip(t *testing.T) {
 }
 
 func TestNodeHeartbeatResponseIOTypeRoundTrip(t *testing.T) {
+	rates := resource.Load{resource.Sink: 1234.5}
 	response := &heartbeatpb.NodeHeartbeatResponse{
 		CoordinatorVersion: 10,
 		TargetNodeEpoch:    11,
 		RequestSeq:         12,
 		LeaseDurationMs:    5000,
-		NodeLoads:          []*heartbeatpb.NodeLoad{{NodeId: "capture", BytesPerSecond: 1234.5}},
+		NodeLoads:          []*heartbeatpb.NodeLoad{rates.ToNodeLoad("capture", rates)},
 		NodeLoadStatus:     heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE,
 		WitnessChallenge: &heartbeatpb.WriteLeaseWitnessChallenge{
 			CoordinatorVersion:   10,
@@ -93,13 +96,11 @@ func TestNodeHeartbeatResponseIOTypeRoundTrip(t *testing.T) {
 	heartbeat := &heartbeatpb.NodeHeartbeat{
 		NodeEpoch: 11,
 		NodeLoad: &heartbeatpb.NodeLoad{
-			FlushedEventBytes: 12345,
-			SampleSeq:         7,
-			BytesPerSecond:    100,
+			SampleSeq: 7,
 			Resources: []*heartbeatpb.ResourceUsage{
-				{Resource: heartbeatpb.ResourceType_RESOURCE_SINK, TotalBytes: 12345, BytesPerSecond: 100},
-				{Resource: heartbeatpb.ResourceType_RESOURCE_EVENT_STORE_WRITE, TotalBytes: 23456, BytesPerSecond: 200},
-				{Resource: heartbeatpb.ResourceType_RESOURCE_EVENT_STORE_READ, TotalBytes: 34567, BytesPerSecond: 300},
+				{Resource: heartbeatpb.ResourceType_RESOURCE_SINK, BytesPerSecond: 100},
+				{Resource: heartbeatpb.ResourceType_RESOURCE_EVENT_STORE_WRITE, BytesPerSecond: 200},
+				{Resource: heartbeatpb.ResourceType_RESOURCE_EVENT_STORE_READ, BytesPerSecond: 300},
 			},
 		},
 	}

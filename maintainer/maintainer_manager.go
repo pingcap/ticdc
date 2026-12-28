@@ -324,11 +324,6 @@ func (m *Manager) onCoordinatorBootstrapRequest(msg *messaging.TargetMessage) {
 	m.writeGate.SetP2PRequired(
 		req.GetWriteLeaseProtocolVersion() == heartbeatpb.CurrentWriteLeaseProtocolVersion,
 	)
-	if req.GetWriteLeaseProtocolVersion() != heartbeatpb.CurrentWriteLeaseProtocolVersion {
-		// Older coordinators do not send node heartbeat responses. Retain count
-		// balancing instead of waiting indefinitely for a resource snapshot.
-		m.nodeLoads.Replace(nil, heartbeatpb.NodeLoadStatus_LOAD_UNSUPPORTED)
-	}
 	m.coordinatorID = msg.From
 	m.coordinatorVersion = req.Version
 	if m.maintainers != nil {

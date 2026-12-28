@@ -156,18 +156,20 @@ func (s *balanceScheduler) schedulerDefaultGroup(
 		return 0
 	}
 	group := pkgreplica.DefaultGroupID
-	loads, latest, status := s.spanController.NodeLoadTracker().Snapshot(nodes, now)
-	if status == heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE {
-		clear(s.trafficSources)
-		s.noProgressReasons = 0
-		return 0
+	var loadView *resourceLoadView
+	if tracker := s.spanController.NodeLoadTracker(); tracker != nil {
+		loads, latest, status := tracker.Snapshot(nodes, now)
+		if status != heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE {
+			clear(s.trafficSources)
+			s.noProgressReasons = 0
+			return 0
+		}
+		loadView = newResourceLoadView(loads, latest, nodes)
 	}
 	nodeTaskSizes := s.spanController.GetTaskSizePerNodeByGroup(group)
 	moveSize := pkgScheduler.CheckBalanceStatus(nodeTaskSizes, nodes)
-	var loadView *resourceLoadView
 	trafficReady := false
-	if status == heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE {
-		loadView = newResourceLoadView(loads, latest, nodes)
+	if loadView != nil {
 		s.trafficBalance.observe(loadView)
 		trafficReady = s.updateTrafficSources(loadView, now)
 		if trafficReady {
@@ -191,7 +193,7 @@ func (s *balanceScheduler) schedulerDefaultGroup(
 	if moveSize > 0 {
 		// Fill count deficits in batches before applying single-move traffic pacing.
 		moved := pkgScheduler.Balance(maxSize, s.random, nodes, replicas, true, func(r *replica.SpanReplication, target node.ID) bool {
-			if status == heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE {
+			if loadView != nil {
 				source := r.GetNodeID()
 				rate := r.TrafficRate(now)
 				if rate == 0 {

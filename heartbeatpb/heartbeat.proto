@@ -561,31 +561,27 @@ enum ResourceType {
     RESOURCE_EVENT_STORE_READ = 3;
 }
 
-// Requests carry window byte rates; coordinator responses carry smoothed
-// bytes per second. Cumulative counters remain for legacy coordinators.
+// Captures report local window rates in bytes per second.
 message ResourceUsage {
     ResourceType resource = 1;
-    uint64 total_bytes = 2;
+    reserved 2;
     double bytes_per_second = 3;
 }
 
-// Node totals never include dispatcher placement. Keep the scalar sink fields
-// for captures that do not support the resource vector during rolling upgrades.
 message NodeLoad {
     string node_id = 1;
-    uint64 flushed_event_bytes = 2;
-    double bytes_per_second = 3;
+    reserved 2, 3;
+    // Raw window rates in requests, smoothed rates in responses.
     repeated ResourceUsage resources = 4;
-    // Nonzero identifies a cached rate sample; repeated heartbeats must not
-    // apply the same sample more than once. Zero selects legacy counters.
+    // Requests reuse the same sequence for a cached sample. Zero means
+    // the capture has not completed a valid sampling window.
     uint64 sample_seq = 5;
-    // Coordinator responses also carry the latest unsmoothed window. Absence
-    // selects the legacy smoothed-only view during rolling upgrades.
+    // Responses include the latest unsmoothed rates for the same resources.
     repeated ResourceUsage latest_resources = 6;
 }
 
 enum NodeLoadStatus {
-    LOAD_UNSUPPORTED = 0;
-    LOAD_INCOMPLETE = 1;
+    LOAD_INCOMPLETE = 0;
+    reserved 1;
     LOAD_AVAILABLE = 2;
 }

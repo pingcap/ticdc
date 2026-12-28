@@ -209,10 +209,10 @@ func TestResourceCountersPreserveDispatcherSamples(t *testing.T) {
 	second := &commonEvent.DMLEvent{StartTs: 1, CommitTs: 3, ApproximateSize: 200}
 	a.Add(first)
 	b.Add(second)
-	require.Zero(t, stats.Snapshot(now).FlushedEventBytes)
+	require.Zero(t, stats.Snapshot(now).SampleSeq)
 	first.PostFlush()
 	second.PostFlush()
-	require.Equal(t, uint64(300), stats.Snapshot(now.Add(resource.SampleInterval)).FlushedEventBytes)
+	require.Equal(t, float64(300), stats.Snapshot(now.Add(resource.SampleInterval)).Resources[0].BytesPerSecond)
 	// Node-level reads never consume the per-dispatcher traffic samples.
 	require.Equal(t, int64(100), a.cumulateEventSize)
 	require.Equal(t, int64(200), b.cumulateEventSize)
@@ -220,7 +220,7 @@ func TestResourceCountersPreserveDispatcherSamples(t *testing.T) {
 	b.GetEventSizePerSecond()
 	require.Zero(t, a.cumulateEventSize)
 	require.Zero(t, b.cumulateEventSize)
-	require.Equal(t, uint64(300), stats.Snapshot(now.Add(resource.SampleInterval)).FlushedEventBytes)
+	require.Equal(t, float64(300), stats.Snapshot(now.Add(resource.SampleInterval)).Resources[0].BytesPerSecond)
 }
 
 func TestDispatcherModesShareComponentResourceCounter(t *testing.T) {
@@ -228,6 +228,8 @@ func TestDispatcherModesShareComponentResourceCounter(t *testing.T) {
 	shared := newTestSharedInfo(false, false, nil)
 	defer shared.Close()
 	shared.SinkLoad = stats.NewCounter(resource.Sink)
+	now := time.Now()
+	stats.Snapshot(now)
 	testSink := newDispatcherTestSink(t, common.KafkaSinkType)
 	for _, mode := range []int64{common.DefaultMode, common.RedoMode} {
 		d := NewBasicDispatcher(common.NewDispatcherID(), &heartbeatpb.TableSpan{TableID: 1},
@@ -237,5 +239,5 @@ func TestDispatcherModesShareComponentResourceCounter(t *testing.T) {
 		event.PostFlush()
 	}
 	shared.SinkLoad.Close()
-	require.Equal(t, uint64(200), stats.Snapshot(time.Now()).FlushedEventBytes)
+	require.Equal(t, float64(200), stats.Snapshot(now.Add(resource.SampleInterval)).Resources[0].BytesPerSecond)
 }

@@ -77,11 +77,7 @@ func newCaptureWriteLeaseController(version int64, selfNodeID node.ID) *captureW
 }
 
 func (c *captureWriteLeaseController) observeNodeCapability(id node.ID, version uint32) {
-	capable := version == heartbeatpb.CurrentWriteLeaseProtocolVersion
-	if previous, known := c.p2pCapableNodes[id]; !known || previous != capable {
-		c.cachedNodeLoads = nil
-	}
-	c.p2pCapableNodes[id] = capable
+	c.p2pCapableNodes[id] = version == heartbeatpb.CurrentWriteLeaseProtocolVersion
 }
 
 // updateClusterMode enables P2P only when every active capture has reported

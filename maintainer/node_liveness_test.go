@@ -331,12 +331,10 @@ func TestNodeHeartbeatResponseRenewsP2PWriteLease(t *testing.T) {
 	require.Equal(t, heartbeatpb.CurrentWriteLeaseProtocolVersion, heartbeat.WriteLeaseProtocolVersion)
 	require.NotZero(t, heartbeat.WriteLeaseRequestSeq)
 	require.NotNil(t, heartbeat.NodeLoad)
-	counters, valid := resource.Counters(heartbeat.NodeLoad)
-	require.True(t, valid)
-	require.Contains(t, counters, resource.Sink)
-	require.Contains(t, counters, resource.EventStoreWrite)
-	require.Contains(t, counters, resource.EventStoreRead)
+	require.Zero(t, heartbeat.NodeLoad.SampleSeq)
+	require.Empty(t, heartbeat.NodeLoad.Resources)
 
+	load := resource.Load{resource.Sink: 1234}
 	responseMessage := messaging.NewSingleTargetMessage(
 		m.nodeInfo.ID,
 		messaging.MaintainerManagerTopic,
@@ -345,7 +343,7 @@ func TestNodeHeartbeatResponseRenewsP2PWriteLease(t *testing.T) {
 			TargetNodeEpoch:    m.node.nodeEpoch,
 			RequestSeq:         heartbeat.WriteLeaseRequestSeq,
 			LeaseDurationMs:    uint64(writelease.P2PLeaseDuration.Milliseconds()),
-			NodeLoads:          []*heartbeatpb.NodeLoad{{NodeId: "n1", BytesPerSecond: 1234}},
+			NodeLoads:          []*heartbeatpb.NodeLoad{load.ToNodeLoad("n1", load)},
 			NodeLoadStatus:     heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE,
 		},
 	)
@@ -360,7 +358,7 @@ func TestNodeHeartbeatResponseRenewsP2PWriteLease(t *testing.T) {
 	// An old coordinator response cannot renew a new request.
 	m.writeGate.InvalidateP2P()
 	responseMessage.Message[0].(*heartbeatpb.NodeHeartbeatResponse).CoordinatorVersion = 9
-	responseMessage.Message[0].(*heartbeatpb.NodeHeartbeatResponse).NodeLoads[0].BytesPerSecond = 9999
+	responseMessage.Message[0].(*heartbeatpb.NodeHeartbeatResponse).NodeLoads[0].Resources[0].BytesPerSecond = 9999
 	m.onNodeHeartbeatResponse(responseMessage)
 	require.False(t, gate.IsWritable())
 	rates, _, _ = m.nodeLoads.Snapshot(map[node.ID]*node.Info{"n1": {ID: "n1"}}, time.Now())

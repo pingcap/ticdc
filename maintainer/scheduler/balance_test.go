@@ -26,6 +26,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func steadyNodeLoad(id string, rates resource.Load) *heartbeatpb.NodeLoad {
+	return rates.ToNodeLoad(id, rates)
+}
+
+func sinkNodeLoad(id string, rate float64) *heartbeatpb.NodeLoad {
+	return steadyNodeLoad(id, resource.Load{resource.Sink: rate})
+}
+
 func TestTrafficBalanceRequiresLatestNodeWindow(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
@@ -50,10 +58,9 @@ func TestTrafficBalanceRequiresLatestNodeWindow(t *testing.T) {
 			}
 			r.UpdateStatus(&heartbeatpb.TableSpanStatus{CheckpointTs: 1, ComponentStatus: heartbeatpb.ComponentState_Working, EventSizePerSecond: rate})
 		}
-		source := resource.Load{resource.Sink: tc.smoothedSource * (1 << 20)}.ToNodeLoad(self.String())
-		source.LatestResources = resource.Load{resource.Sink: tc.currentSource * (1 << 20)}.ToNodeLoad("").Resources
-		target := resource.Load{resource.Sink: tc.target * (1 << 20)}.ToNodeLoad("target")
-		target.LatestResources = target.Resources
+		source := resource.Load{resource.Sink: tc.smoothedSource * (1 << 20)}.ToNodeLoad(
+			self.String(), resource.Load{resource.Sink: tc.currentSource * (1 << 20)})
+		target := sinkNodeLoad("target", tc.target*(1<<20))
 		tracker := replica.NewNodeLoadTracker()
 		tracker.Replace([]*heartbeatpb.NodeLoad{source, target}, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE)
 		sc.SetNodeLoadTracker(tracker)
@@ -239,7 +246,7 @@ func TestBalanceSchedulerBalancesWholeTableTraffic(t *testing.T) {
 		}
 		reports := make([]*heartbeatpb.NodeLoad, 0, 3)
 		for _, id := range nodes {
-			reports = append(reports, &heartbeatpb.NodeLoad{NodeId: id.String(), BytesPerSecond: loads[id]})
+			reports = append(reports, sinkNodeLoad(id.String(), loads[id]))
 		}
 		tracker.Replace(reports, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE)
 		// Advance the observation window without sleeping in the unit test.
@@ -302,7 +309,6 @@ func TestBalanceSchedulerRequiresReliableNodeLoad(t *testing.T) {
 		noTracker bool
 	}{
 		{name: "incomplete", status: heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE},
-		{name: "legacy count balance", status: heartbeatpb.NodeLoadStatus_LOAD_UNSUPPORTED, moves: true},
 		{name: "traffic scheduling disabled", moves: true, noTracker: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -314,7 +320,7 @@ func TestBalanceSchedulerRequiresReliableNodeLoad(t *testing.T) {
 			}
 			if !tc.noTracker {
 				tracker := replica.NewNodeLoadTracker()
-				tracker.Replace([]*heartbeatpb.NodeLoad{{NodeId: self.String(), BytesPerSecond: 300}, {NodeId: "dest"}}, tc.status)
+				tracker.Replace(nil, tc.status)
 				sc.SetNodeLoadTracker(tracker)
 			}
 			s := NewBalanceScheduler(cfID, nil, oc, sc, time.Second, common.DefaultMode, ds, 2, nil)
@@ -336,7 +342,7 @@ func TestBalanceSchedulerUsesNodeTotalsAcrossChangefeeds(t *testing.T) {
 		r.UpdateStatus(&heartbeatpb.TableSpanStatus{CheckpointTs: 1, ComponentStatus: heartbeatpb.ComponentState_Working, EventSizePerSecond: 100})
 	}
 	tracker := replica.NewNodeLoadTracker()
-	tracker.Replace([]*heartbeatpb.NodeLoad{{NodeId: self.String(), BytesPerSecond: 1500}, {NodeId: "busy", BytesPerSecond: 2000}, {NodeId: "idle", BytesPerSecond: 100}}, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE)
+	tracker.Replace([]*heartbeatpb.NodeLoad{sinkNodeLoad(self.String(), 1500), sinkNodeLoad("busy", 2000), sinkNodeLoad("idle", 100)}, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE)
 	sc.SetNodeLoadTracker(tracker)
 	s := NewBalanceScheduler(cfID, nil, oc, sc, time.Second, common.DefaultMode, ds, 5, nil)
 	qualifyTrafficSources(s)
@@ -358,7 +364,7 @@ func TestBalanceSchedulerDoesNotMoveAnIndivisibleHotTable(t *testing.T) {
 	r = addReplicatingSpan(t, cfID, sc, 2, "dest")
 	r.UpdateStatus(&heartbeatpb.TableSpanStatus{CheckpointTs: 1, ComponentStatus: heartbeatpb.ComponentState_Working, EventSizePerSecond: 1})
 	tracker := replica.NewNodeLoadTracker()
-	tracker.Replace([]*heartbeatpb.NodeLoad{{NodeId: self.String(), BytesPerSecond: 100}, {NodeId: "dest"}}, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE)
+	tracker.Replace([]*heartbeatpb.NodeLoad{sinkNodeLoad(self.String(), 100), sinkNodeLoad("dest", 0)}, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE)
 	sc.SetNodeLoadTracker(tracker)
 	s := NewBalanceScheduler(cfID, nil, oc, sc, time.Second, common.DefaultMode, ds, 5, nil)
 	s.Execute()
@@ -380,9 +386,9 @@ func TestBalanceSchedulerAvoidsBusyEventStoreTargets(t *testing.T) {
 			}
 			tracker := replica.NewNodeLoadTracker()
 			tracker.Replace([]*heartbeatpb.NodeLoad{
-				resource.Load{resource.Sink: 1000, kind: 100}.ToNodeLoad(self.String()),
-				resource.Load{resource.Sink: 0, kind: 2000}.ToNodeLoad("busy-store"),
-				resource.Load{resource.Sink: 0, kind: 0}.ToNodeLoad("idle"),
+				steadyNodeLoad(self.String(), resource.Load{resource.Sink: 1000, kind: 100}),
+				steadyNodeLoad("busy-store", resource.Load{resource.Sink: 0, kind: 2000}),
+				steadyNodeLoad("idle", resource.Load{resource.Sink: 0, kind: 0}),
 			}, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE)
 			sc.SetNodeLoadTracker(tracker)
 			s := NewBalanceScheduler(cfID, nil, oc, sc, time.Second, common.DefaultMode, ds, 5, nil)
@@ -408,9 +414,9 @@ func TestCountBalanceSkipsRejectedEmptyNode(t *testing.T) {
 	}
 	tracker := replica.NewNodeLoadTracker()
 	tracker.Replace([]*heartbeatpb.NodeLoad{
-		resource.Load{resource.Sink: 0, resource.EventStoreWrite: 0}.ToNodeLoad(self.String()),
-		resource.Load{resource.Sink: 0, resource.EventStoreWrite: 2000}.ToNodeLoad("busy"),
-		resource.Load{resource.Sink: 0, resource.EventStoreWrite: 0}.ToNodeLoad("eligible"),
+		steadyNodeLoad(self.String(), resource.Load{resource.Sink: 0, resource.EventStoreWrite: 0}),
+		steadyNodeLoad("busy", resource.Load{resource.Sink: 0, resource.EventStoreWrite: 2000}),
+		steadyNodeLoad("eligible", resource.Load{resource.Sink: 0, resource.EventStoreWrite: 0}),
 	}, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE)
 	sc.SetNodeLoadTracker(tracker)
 	s := NewBalanceScheduler(cfID, nil, oc, sc, time.Second, common.DefaultMode, ds, 5, nil)
@@ -435,7 +441,7 @@ func TestCountBalanceRejectsDepartedSource(t *testing.T) {
 		r.UpdateStatus(&heartbeatpb.TableSpanStatus{CheckpointTs: 1, ComponentStatus: heartbeatpb.ComponentState_Working, EventSizePerSecond: 1})
 	}
 	tracker := replica.NewNodeLoadTracker()
-	tracker.Replace([]*heartbeatpb.NodeLoad{{NodeId: self.String()}, {NodeId: "target"}}, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE)
+	tracker.Replace([]*heartbeatpb.NodeLoad{sinkNodeLoad(self.String(), 0), sinkNodeLoad("target", 0)}, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE)
 	sc.SetNodeLoadTracker(tracker)
 	s := NewBalanceScheduler(cfID, nil, oc, sc, time.Second, common.DefaultMode, ds, 5, nil)
 	require.NotPanics(t, func() { s.Execute() })
@@ -457,8 +463,8 @@ func TestCountBalanceIgnoresEventStoreNoise(t *testing.T) {
 			}
 			tracker := replica.NewNodeLoadTracker()
 			tracker.Replace([]*heartbeatpb.NodeLoad{
-				resource.Load{resource.Sink: 0, kind: 0}.ToNodeLoad(self.String()),
-				resource.Load{resource.Sink: 0, kind: 1e-7}.ToNodeLoad("target"),
+				steadyNodeLoad(self.String(), resource.Load{resource.Sink: 0, kind: 0}),
+				steadyNodeLoad("target", resource.Load{resource.Sink: 0, kind: 1e-7}),
 			}, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE)
 			sc.SetNodeLoadTracker(tracker)
 			s := NewBalanceScheduler(cfID, nil, oc, sc, time.Second, common.DefaultMode, ds, 5, nil)
@@ -490,9 +496,10 @@ func TestTrafficBalanceSkipsTinyMoves(t *testing.T) {
 				hot.UpdateStatus(&heartbeatpb.TableSpanStatus{CheckpointTs: 1, ComponentStatus: heartbeatpb.ComponentState_Working, EventSizePerSecond: 40_000_000})
 				replicas = append(replicas, hot)
 			}
-			loads := newResourceLoadView(map[node.ID]resource.Load{
+			rates := map[node.ID]resource.Load{
 				self: {resource.Sink: 100_000_000}, "target": {resource.Sink: 0},
-			}, nil, nm.GetAliveNodes())
+			}
+			loads := newResourceLoadView(rates, rates, nm.GetAliveNodes())
 			s := NewBalanceScheduler(cfID, nil, oc, sc, time.Second, common.DefaultMode, ds, 5, nil)
 			s.random = rand.New(rand.NewSource(1))
 			require.Equal(t, withHot, (s.balanceTraffic(1, nm.GetAliveNodes(), replicas, loads, time.Now()) > 0))
@@ -533,10 +540,11 @@ func TestTrafficBalanceSelectsStrictestNonemptyTier(t *testing.T) {
 					r.UpdateStatus(&heartbeatpb.TableSpanStatus{CheckpointTs: 1, ComponentStatus: heartbeatpb.ComponentState_Working, EventSizePerSecond: rate})
 					replicas = append(replicas, r)
 				}
-				loads := newResourceLoadView(map[node.ID]resource.Load{
+				rates := map[node.ID]resource.Load{
 					self:     {resource.Sink: 100_000_000, resource.EventStoreRead: 0},
 					"target": {resource.Sink: 0, resource.EventStoreRead: tc.targetRead},
-				}, nil, nm.GetAliveNodes())
+				}
+				loads := newResourceLoadView(rates, rates, nm.GetAliveNodes())
 				var expected common.DispatcherID
 				if tc.selected >= 0 {
 					expected = replicas[tc.selected].ID
@@ -568,9 +576,10 @@ func TestTrafficBalanceRandomizesWithinTier(t *testing.T) {
 				r.UpdateStatus(&heartbeatpb.TableSpanStatus{CheckpointTs: 1, ComponentStatus: heartbeatpb.ComponentState_Working, EventSizePerSecond: rate})
 				replicas = append(replicas, r)
 			}
-			loads := newResourceLoadView(map[node.ID]resource.Load{
+			rates := map[node.ID]resource.Load{
 				self: {resource.Sink: 100_000_000}, "target": {resource.Sink: 0},
-			}, nil, nm.GetAliveNodes())
+			}
+			loads := newResourceLoadView(rates, rates, nm.GetAliveNodes())
 			s := NewBalanceScheduler(cfID, nil, oc, sc, time.Second, common.DefaultMode, ds, 5, nil)
 			s.random = rand.New(rand.NewSource(seed))
 			require.True(t, (s.balanceTraffic(1, nm.GetAliveNodes(), replicas, loads, time.Now()) > 0))
@@ -599,7 +608,7 @@ func TestTrafficBalanceMovesBelowOnePercent(t *testing.T) {
 	}
 	tracker := replica.NewNodeLoadTracker()
 	tracker.Replace([]*heartbeatpb.NodeLoad{
-		{NodeId: self.String(), BytesPerSecond: 256 * (1 << 20)}, {NodeId: "target"},
+		sinkNodeLoad(self.String(), 256*(1<<20)), sinkNodeLoad("target", 0),
 	}, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE)
 	sc.SetNodeLoadTracker(tracker)
 	s := NewBalanceScheduler(cfID, nil, oc, sc, time.Second, common.DefaultMode, ds, 5, nil)
@@ -629,7 +638,7 @@ func TestCountBalanceUsesResourceCheckedBatchBeforeTraffic(t *testing.T) {
 			}
 			tracker := replica.NewNodeLoadTracker()
 			tracker.Replace([]*heartbeatpb.NodeLoad{
-				{NodeId: self.String(), BytesPerSecond: 1024 * (1 << 20)}, {NodeId: "target", BytesPerSecond: tc.targetRate},
+				sinkNodeLoad(self.String(), 1024*(1<<20)), sinkNodeLoad("target", tc.targetRate),
 			}, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE)
 			sc.SetNodeLoadTracker(tracker)
 			s := NewBalanceScheduler(cfID, nil, oc, sc, time.Second, common.DefaultMode, ds, tc.budget, nil)
@@ -654,7 +663,7 @@ func TestTrafficBalanceRunsWhenCountMovesCannotProgress(t *testing.T) {
 	}
 	tracker := replica.NewNodeLoadTracker()
 	tracker.Replace([]*heartbeatpb.NodeLoad{
-		{NodeId: self.String(), BytesPerSecond: 300}, {NodeId: "count-source"}, {NodeId: "target"},
+		sinkNodeLoad(self.String(), 300), sinkNodeLoad("count-source", 0), sinkNodeLoad("target", 0),
 	}, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE)
 	sc.SetNodeLoadTracker(tracker)
 	s := NewBalanceScheduler(cfID, nil, oc, sc, time.Second, common.DefaultMode, ds, 5, nil)
@@ -687,10 +696,11 @@ func TestTrafficBalanceAbsoluteFallback(t *testing.T) {
 				r.UpdateStatus(&heartbeatpb.TableSpanStatus{CheckpointTs: 1, ComponentStatus: heartbeatpb.ComponentState_Working, EventSizePerSecond: rate})
 				replicas = append(replicas, r)
 			}
-			loads := newResourceLoadView(map[node.ID]resource.Load{
+			rates := map[node.ID]resource.Load{
 				self:     {resource.Sink: 256 * (1 << 20), resource.EventStoreRead: 0},
 				"target": {resource.Sink: 0, resource.EventStoreRead: tc.targetRead},
-			}, nil, nm.GetAliveNodes())
+			}
+			loads := newResourceLoadView(rates, rates, nm.GetAliveNodes())
 			s := NewBalanceScheduler(cfID, nil, oc, sc, time.Second, common.DefaultMode, ds, 5, nil)
 			require.Equal(t, tc.selected >= 0, (s.balanceTraffic(1, nm.GetAliveNodes(), replicas, loads, time.Now()) > 0))
 			if tc.selected >= 0 {
@@ -720,7 +730,7 @@ func TestTrafficBalanceIgnoresUnrelatedOperators(t *testing.T) {
 		r.UpdateStatus(&heartbeatpb.TableSpanStatus{CheckpointTs: 1, ComponentStatus: heartbeatpb.ComponentState_Working, EventSizePerSecond: 1})
 	}
 	tracker := replica.NewNodeLoadTracker()
-	tracker.Replace([]*heartbeatpb.NodeLoad{{NodeId: self.String(), BytesPerSecond: 400}, {NodeId: "target"}}, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE)
+	tracker.Replace([]*heartbeatpb.NodeLoad{sinkNodeLoad(self.String(), 400), sinkNodeLoad("target", 0)}, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE)
 	sc.SetNodeLoadTracker(tracker)
 	s := NewBalanceScheduler(cfID, nil, oc, sc, time.Second, common.DefaultMode, ds, 5, nil)
 	qualifyTrafficSources(s)
@@ -755,7 +765,7 @@ func TestBalanceSchedulerHonorsRandomizedDeadline(t *testing.T) {
 		r.UpdateStatus(&heartbeatpb.TableSpanStatus{CheckpointTs: 1, ComponentStatus: heartbeatpb.ComponentState_Working, EventSizePerSecond: 1})
 	}
 	tracker := replica.NewNodeLoadTracker()
-	tracker.Replace([]*heartbeatpb.NodeLoad{{NodeId: self.String()}, {NodeId: "target"}}, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE)
+	tracker.Replace([]*heartbeatpb.NodeLoad{sinkNodeLoad(self.String(), 0), sinkNodeLoad("target", 0)}, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE)
 	sc.SetNodeLoadTracker(tracker)
 	s := NewBalanceScheduler(cfID, nil, oc, sc, 15*time.Second, common.DefaultMode, ds, 5, nil)
 	s.random = rand.New(rand.NewSource(1))

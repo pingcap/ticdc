@@ -63,7 +63,7 @@ func TestNodeLoadGrantReusesSnapshot(t *testing.T) {
 	c.handleHeartbeat("a", hb, nil)
 	second = requireWriteLeaseResponse(t, c.newGrant("b", 1, 3))
 	require.NotSame(t, firstLoad, requireNodeLoad(t, second.NodeLoads, "a"))
-	require.Equal(t, float64(100), firstLoad.BytesPerSecond, "old responses stay immutable")
+	require.Equal(t, float64(100), firstLoad.Resources[0].BytesPerSecond, "old responses stay immutable")
 	now = time.Unix(100, 0).Add(nodeLoadStaleThreshold)
 	second = requireWriteLeaseResponse(t, c.newGrant("a", 1, 4))
 	require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE, second.NodeLoadStatus)
@@ -72,7 +72,7 @@ func TestNodeLoadGrantReusesSnapshot(t *testing.T) {
 	require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE, second.NodeLoadStatus, "cached vectors must expire at their oldest sample")
 }
 
-func TestNodeLoadGrantInvalidatesMembershipAndSupport(t *testing.T) {
+func TestNodeLoadGrantInvalidatesMembershipAndMissingSamples(t *testing.T) {
 	now := time.Unix(100, 0)
 	c := newCaptureWriteLeaseController(10, "coordinator")
 	c.now = func() time.Time { return now }
@@ -88,15 +88,9 @@ func TestNodeLoadGrantInvalidatesMembershipAndSupport(t *testing.T) {
 	response = requireWriteLeaseResponse(t, c.newGrant("a", 1, 3))
 	require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE, response.NodeLoadStatus)
 	require.Len(t, first.NodeLoads, 1)
-	c.observeNodeCapability("a", heartbeatpb.LegacyWriteLeaseProtocolVersion)
-	response = requireWriteLeaseResponse(t, c.newGrant("a", 1, 4))
-	require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_UNSUPPORTED, response.NodeLoadStatus)
-	c.observeNodeCapability("a", heartbeatpb.CurrentWriteLeaseProtocolVersion)
-	response = requireWriteLeaseResponse(t, c.newGrant("a", 1, 5))
-	require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE, response.NodeLoadStatus)
 	c.handleHeartbeat("a", newWriteLeaseHeartbeat(1, 2), nil)
-	response = requireWriteLeaseResponse(t, c.newGrant("a", 1, 6))
-	require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_UNSUPPORTED, response.NodeLoadStatus)
+	response = requireWriteLeaseResponse(t, c.newGrant("a", 1, 4))
+	require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE, response.NodeLoadStatus)
 }
 
 func BenchmarkNodeLoadGrant(b *testing.B) {
@@ -123,68 +117,38 @@ func BenchmarkNodeLoadGrant(b *testing.B) {
 	}
 }
 
-func TestNodeLoadHeartbeatSnapshot(t *testing.T) {
+func TestNodeLoadBaselineInvalidatesFreshGrantAfterDelayedHeartbeat(t *testing.T) {
 	now := time.Unix(100, 0)
+	stats := resource.NewNodeStats()
+	sink := stats.NewCounter(resource.Sink).Recorder()
 	c := newCaptureWriteLeaseController(10, "coordinator")
 	c.now = func() time.Time { return now }
-	enableP2PForNodes(c, "a", "b")
-	report := func(id node.ID, seq, bytes uint64) *heartbeatpb.NodeHeartbeatResponse {
+	enableP2PForNodes(c, "a")
+	report := func(seq uint64, sample *heartbeatpb.NodeLoad) *heartbeatpb.NodeHeartbeatResponse {
 		hb := newWriteLeaseHeartbeat(1, seq)
-		hb.NodeLoad = &heartbeatpb.NodeLoad{FlushedEventBytes: bytes}
-		messages := c.handleHeartbeat(id, hb, nil)
+		hb.NodeLoad = sample
+		messages := c.handleHeartbeat("a", hb, nil)
 		require.Len(t, messages, 1)
 		return requireWriteLeaseResponse(t, messages[0])
 	}
-	require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE, report("a", 1, 100).NodeLoadStatus)
-	require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE, report("b", 1, 1000).NodeLoadStatus)
-	now = now.Add(time.Second)
-	earlierResponse := report("a", 2, 200)
-	response := report("b", 2, 1200)
-	// Responses reflect observations when they are built, not one broadcast
-	// version: b had no valid rate when a received its earlier response.
-	require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE, earlierResponse.NodeLoadStatus)
+	stats.Snapshot(now)
+	sink.Add(100)
+	sampledAt := now.Add(time.Second)
+	first := stats.Snapshot(sampledAt)
+	// Delivery took two seconds. A six-second gap at the capture is only
+	// four seconds at the coordinator, so the cached grant has not expired.
+	now = sampledAt.Add(2 * time.Second)
+	response := report(1, first)
 	require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE, response.NodeLoadStatus)
-	require.ElementsMatch(t, []*heartbeatpb.NodeLoad{
-		withLatest(resource.Load{resource.Sink: 100}.ToNodeLoad("a")), withLatest(resource.Load{resource.Sink: 200}.ToNodeLoad("b")),
-	}, response.NodeLoads)
-	// The destination does not affect the load view if observations are unchanged.
-	sameSnapshot := requireWriteLeaseResponse(t, c.newGrant("a", 1, 2))
-	require.Equal(t, response.NodeLoadStatus, sameSnapshot.NodeLoadStatus)
-	require.Equal(t, response.NodeLoads, sameSnapshot.NodeLoads)
-
-	// A new a sample does not turn b's unchanged cumulative counter into zero.
-	now = now.Add(2 * time.Second)
-	response = report("a", 3, 400)
-	require.Equal(t, float64(100), requireNodeLoad(t, response.NodeLoads, "a").BytesPerSecond)
-	require.Equal(t, float64(200), requireNodeLoad(t, response.NodeLoads, "b").BytesPerSecond)
-	// Replayed reports cannot replace the sample, even with another counter.
-	hb := newWriteLeaseHeartbeat(1, 3)
-	hb.NodeLoad = &heartbeatpb.NodeLoad{FlushedEventBytes: 9999}
-	require.Empty(t, c.handleHeartbeat("a", hb, nil))
-	require.Equal(t, uint64(400), c.nodes["a"].load.bytes[resource.Sink])
-
-	now = now.Add(nodeLoadStaleThreshold)
-	require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE, report("a", 4, 900).NodeLoadStatus)
-	// A stale sample needs a new baseline before its rate becomes available.
-	report("b", 3, 2000)
+	now = sampledAt.Add(resource.SampleStaleThreshold + time.Second)
+	response = report(2, stats.Snapshot(now))
+	require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE, response.NodeLoadStatus)
+	require.Empty(t, response.NodeLoads)
+	sink.Add(400)
 	now = now.Add(time.Second)
-	require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE, report("b", 4, 2200).NodeLoadStatus)
-	// Counter reset also requires a new baseline.
-	now = now.Add(time.Second)
-	require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE, report("b", 5, 10).NodeLoadStatus)
-	now = now.Add(time.Second)
-	require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE, report("b", 6, 110).NodeLoadStatus)
-
-	c.updateClusterMode([]node.ID{"a", "b", "new"})
-	_, status := c.nodeLoadSnapshot()
-	require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE, status)
-	c.removeNode("new")
-	_, status = c.nodeLoadSnapshot()
-	require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE, status)
-	// A new process with the same ID must not inherit the previous baseline.
-	c.removeNode("b")
-	c.updateClusterMode([]node.ID{"a", "b"})
-	require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE, report("b", 1, 5).NodeLoadStatus)
+	response = report(3, stats.Snapshot(now))
+	require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE, response.NodeLoadStatus)
+	require.Equal(t, float64(400), response.NodeLoads[0].Resources[0].BytesPerSecond)
 }
 
 func TestNodeLoadJoiningNodeWaitsForFirstReport(t *testing.T) {
@@ -215,116 +179,53 @@ func TestNodeLoadJoiningNodeWaitsForFirstReport(t *testing.T) {
 	require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE, status)
 }
 
-func TestNodeLoadConfirmedLegacyStillAllowsCountFallback(t *testing.T) {
-	c := newCaptureWriteLeaseController(10, "coordinator")
-	c.observeNodeCapability("legacy", heartbeatpb.LegacyWriteLeaseProtocolVersion)
-	for _, ids := range [][]node.ID{{"unknown", "legacy"}, {"legacy", "unknown"}} {
-		c.updateClusterMode(ids)
-		_, status := c.nodeLoadSnapshot()
-		require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_UNSUPPORTED, status, "a confirmed legacy peer keeps compatibility fallback")
-	}
-	c.removeNode("legacy")
-	c.updateClusterMode([]node.ID{"legacy"})
-	_, status := c.nodeLoadSnapshot()
-	require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE, status, "rejoining IDs must not inherit legacy capability")
-	c.handleHeartbeat("legacy", newWriteLeaseHeartbeat(1, 1), nil)
-	_, status = c.nodeLoadSnapshot()
-	require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_UNSUPPORTED, status, "an explicit heartbeat without node load confirms lack of support")
-}
-
-func TestNodeLoadKeepsSamplingWindowAcrossForcedHeartbeats(t *testing.T) {
-	now := time.Unix(100, 0)
-	state := nodeLoadState{}
-	state.observe(&heartbeatpb.NodeLoad{FlushedEventBytes: 0}, now)
-	state.observe(&heartbeatpb.NodeLoad{FlushedEventBytes: 100}, now.Add(time.Second))
-	require.Equal(t, float64(100), state.rates[resource.Sink])
-	state.observe(&heartbeatpb.NodeLoad{FlushedEventBytes: 100}, now.Add(time.Second+time.Millisecond))
-	state.observe(&heartbeatpb.NodeLoad{FlushedEventBytes: 150}, now.Add(1500*time.Millisecond))
-	require.Equal(t, float64(100), state.rates[resource.Sink])
-	require.Equal(t, uint64(100), state.bytes[resource.Sink])
-	state.observe(&heartbeatpb.NodeLoad{FlushedEventBytes: 300}, now.Add(3*time.Second))
-	require.Equal(t, float64(100), state.rates[resource.Sink])
-	require.Equal(t, uint64(300), state.bytes[resource.Sink])
-}
-
-func TestNodeLoadResourceSamplingAndMixedVersions(t *testing.T) {
+func TestNodeLoadSnapshotRequiresMatchingResources(t *testing.T) {
 	now := time.Unix(100, 0)
 	c := newCaptureWriteLeaseController(10, "coordinator")
 	c.now = func() time.Time { return now }
-	c.updateClusterMode([]node.ID{"a", "b"})
-	c.nodes["a"] = &captureLeaseNodeState{}
-	c.nodes["b"] = &captureLeaseNodeState{}
-	vector := func(sink, write, read uint64) *heartbeatpb.NodeLoad {
-		return &heartbeatpb.NodeLoad{Resources: []*heartbeatpb.ResourceUsage{
-			{Resource: resource.Sink, TotalBytes: sink},
-			{Resource: resource.EventStoreWrite, TotalBytes: write},
-			{Resource: resource.EventStoreRead, TotalBytes: read},
-		}}
+	enableP2PForNodes(c, "a", "b")
+	for _, id := range []node.ID{"a", "b"} {
+		hb := newWriteLeaseHeartbeat(1, 1)
+		hb.NodeLoad = rateNodeLoad(1, 100, 200, 300)
+		if id == "b" {
+			hb.NodeLoad.Resources = hb.NodeLoad.Resources[:2]
+		}
+		c.handleHeartbeat(id, hb, nil)
 	}
-	c.nodes["a"].load.observe(vector(0, 0, 0), now)
-	c.nodes["b"].load.observe(&heartbeatpb.NodeLoad{}, now) // Old capture reports sink only.
+	response := requireWriteLeaseResponse(t, c.newGrant("a", 1, 2))
+	require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE, response.NodeLoadStatus,
+		"publishing only the common dimensions would hide EventStore read load from scheduling")
+	require.Empty(t, response.NodeLoads)
 	now = now.Add(time.Second)
-	c.nodes["a"].load.observe(vector(100, 200, 300), now)
-	c.nodes["b"].load.observe(&heartbeatpb.NodeLoad{FlushedEventBytes: 400}, now)
+	hb := newWriteLeaseHeartbeat(1, 2)
+	hb.NodeLoad = rateNodeLoad(2, 400, 500, 600)
+	c.handleHeartbeat("b", hb, nil)
 	loads, status := c.nodeLoadSnapshot()
 	require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE, status)
-	require.ElementsMatch(t, []*heartbeatpb.NodeLoad{
-		withLatest(resource.Load{resource.Sink: 100}.ToNodeLoad("a")),
-		withLatest(resource.Load{resource.Sink: 400}.ToNodeLoad("b")),
-	}, loads, "missing EventStore metrics must not be interpreted as idle")
-
-	// A capability change needs a fresh baseline, just like a process restart.
-	c.nodes["b"].load.observe(vector(400, 1000, 2000), now.Add(time.Millisecond))
-	_, status = c.nodeLoadSnapshot()
-	require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE, status)
-	now = now.Add(2 * time.Second)
-	c.nodes["a"].load.observe(vector(300, 600, 900), now)
-	c.nodes["b"].load.observe(vector(1200, 1020, 2040), now)
-	loads, status = c.nodeLoadSnapshot()
-	require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE, status)
-	require.Equal(t, withLatest(resource.Load{resource.Sink: 100, resource.EventStoreWrite: 200, resource.EventStoreRead: 300}.ToNodeLoad("a")), requireNodeLoad(t, loads, "a"))
-	rates, valid := resource.Rates(requireNodeLoad(t, loads, "b"))
-	require.True(t, valid)
-	require.InDelta(t, 10, rates[resource.EventStoreWrite], .01)
-	require.InDelta(t, 20, rates[resource.EventStoreRead], .02)
-
-	// Resetting only one counter invalidates the whole sample; no negative
-	// rate or stale pre-reset rate can escape through another resource.
-	now = now.Add(time.Second)
-	c.nodes["a"].load.observe(vector(400, 1, 1200), now)
-	_, status = c.nodeLoadSnapshot()
-	require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE, status)
-	now = now.Add(time.Second)
-	c.nodes["a"].load.observe(vector(500, 51, 1500), now)
-	loads, status = c.nodeLoadSnapshot()
-	require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE, status)
-	rates, valid = resource.Rates(requireNodeLoad(t, loads, "a"))
-	require.True(t, valid)
-	require.Equal(t, resource.Load{resource.Sink: 100, resource.EventStoreWrite: 50, resource.EventStoreRead: 300}, rates)
+	a := resource.Load{resource.Sink: 100, resource.EventStoreWrite: 200, resource.EventStoreRead: 300}
+	b := resource.Load{resource.Sink: 400, resource.EventStoreWrite: 500, resource.EventStoreRead: 600}
+	require.ElementsMatch(t, []*heartbeatpb.NodeLoad{a.ToNodeLoad("a", a), b.ToNodeLoad("b", b)}, loads)
 }
 
 func TestNodeLoadSmoothsFlushBurstsAndLoadSteps(t *testing.T) {
 	now := time.Unix(100, 0)
 	states := [3]nodeLoadState{}
 	for i := range states {
-		states[i].observe(&heartbeatpb.NodeLoad{}, now)
-		states[i].observe(&heartbeatpb.NodeLoad{FlushedEventBytes: 1000}, now.Add(time.Second))
+		states[i].observe(rateNodeLoad(1, 1000, 0, 0), now.Add(time.Second))
 	}
 	// A resolved-ts flush can deliver several seconds of work in one node's
 	// sample before the other nodes flush. Keep its rate comparable to the
 	// ten-second dispatcher sample instead of interpreting this as 3x load.
-	states[0].observe(&heartbeatpb.NodeLoad{FlushedEventBytes: 4000}, now.Add(2*time.Second))
+	states[0].observe(rateNodeLoad(2, 3000, 0, 0), now.Add(2*time.Second))
 	require.Greater(t, states[0].rates[resource.Sink], float64(1000))
 	require.Less(t, states[0].rates[resource.Sink]-states[1].rates[resource.Sink], float64(1000))
 
 	// Increase all three equally loaded nodes to 3x traffic. Even while one
 	// node's heartbeat arrives first, its temporary lead cannot justify moving
 	// a whole hot dispatcher based on the previous 1000-byte/s detail sample.
-	counters := [3]uint64{4000, 1000, 1000}
 	for second := 3; second < 25; second++ {
 		for i := range states {
-			counters[i] += 3000
-			states[i].observe(&heartbeatpb.NodeLoad{FlushedEventBytes: counters[i]}, now.Add(time.Duration(second)*time.Second))
+			states[i].observe(rateNodeLoad(uint64(second), 3000, 0, 0), now.Add(time.Duration(second)*time.Second))
 			for j := range states {
 				require.Less(t, states[i].rates[resource.Sink]-states[j].rates[resource.Sink], float64(1000))
 			}
@@ -333,23 +234,15 @@ func TestNodeLoadSmoothsFlushBurstsAndLoadSteps(t *testing.T) {
 	for i := range states {
 		require.Greater(t, states[i].rates[resource.Sink], float64(2700))
 	}
-	// A counter reset invalidates the old smoother and starts a fresh baseline.
-	states[0].observe(&heartbeatpb.NodeLoad{}, now.Add(25*time.Second))
-	require.False(t, states[0].available)
-	states[0].observe(&heartbeatpb.NodeLoad{FlushedEventBytes: 500}, now.Add(26*time.Second))
-	require.Equal(t, float64(500), states[0].rates[resource.Sink])
 }
 
 func rateNodeLoad(seq uint64, sink, write, read float64) *heartbeatpb.NodeLoad {
-	// Unchanged legacy totals prove that reported rates do not depend on them.
 	return &heartbeatpb.NodeLoad{
-		SampleSeq:         seq,
-		FlushedEventBytes: 1_000_000,
-		BytesPerSecond:    sink,
+		SampleSeq: seq,
 		Resources: []*heartbeatpb.ResourceUsage{
-			{Resource: resource.Sink, TotalBytes: 1_000_000, BytesPerSecond: sink},
-			{Resource: resource.EventStoreWrite, TotalBytes: 1_000_000, BytesPerSecond: write},
-			{Resource: resource.EventStoreRead, TotalBytes: 1_000_000, BytesPerSecond: read},
+			{Resource: resource.Sink, BytesPerSecond: sink},
+			{Resource: resource.EventStoreWrite, BytesPerSecond: write},
+			{Resource: resource.EventStoreRead, BytesPerSecond: read},
 		},
 	}
 }
@@ -358,7 +251,6 @@ func TestNodeLoadReportedRates(t *testing.T) {
 	now := time.Unix(100, 0)
 	state := nodeLoadState{}
 	state.observe(rateNodeLoad(1, 100, 200, 300), now)
-	require.True(t, state.available)
 	require.Equal(t, resource.Load{resource.Sink: 100, resource.EventStoreWrite: 200, resource.EventStoreRead: 300}, state.rates)
 
 	state.observe(rateNodeLoad(1, 9999, 9999, 9999), now.Add(500*time.Millisecond))
@@ -401,7 +293,7 @@ func TestNodeLoadReportedRates(t *testing.T) {
 	idle := rateNodeLoad(7, 0, 0, 0)
 	idle.Resources = idle.Resources[:2]
 	state.observe(idle, now.Add(12*time.Second))
-	require.True(t, state.available)
+	require.NotEmpty(t, state.rates)
 	require.InDelta(t, 90.48374180359595, state.rates[resource.Sink], 1e-9,
 		"a zero-rate window decays the smoother instead of replaying old traffic")
 }
@@ -425,113 +317,44 @@ func TestNodeLoadReportedRateValidation(t *testing.T) {
 			now := time.Unix(100, 0)
 			state := nodeLoadState{}
 			state.observe(rateNodeLoad(1, 100, 200, 300), now)
-			require.True(t, state.available)
+			require.NotEmpty(t, state.rates)
 			invalid := rateNodeLoad(2, 9999, 9999, 9999)
 			tc.mutate(invalid)
 			state.observe(invalid, now.Add(time.Second))
-			require.False(t, state.available)
 			require.Empty(t, state.rates)
 			state.observe(rateNodeLoad(3, 300, 400, 500), now.Add(2*time.Second))
-			require.True(t, state.available)
 			require.Equal(t, resource.Load{resource.Sink: 300, resource.EventStoreWrite: 400, resource.EventStoreRead: 500}, state.rates)
 		})
 	}
 }
 
-func TestNodeLoadReportedRatesMixedVersions(t *testing.T) {
+func TestNodeLoadPublishesLatestWindowAfterBurst(t *testing.T) {
 	now := time.Unix(100, 0)
-	stats := resource.NewNodeStats()
-	sink := stats.NewCounter(resource.Sink).Recorder()
-	write := stats.NewCounter(resource.EventStoreWrite).Recorder()
-	read := stats.NewCounter(resource.EventStoreRead).Recorder()
 	c := newCaptureWriteLeaseController(10, "coordinator")
 	c.now = func() time.Time { return now }
-	c.updateClusterMode([]node.ID{"modern", "legacy"})
-	c.nodes["modern"], c.nodes["legacy"] = &captureLeaseNodeState{}, &captureLeaseNodeState{}
-
-	// An old coordinator sees only the original fields of a modern report.
-	legacyFields := func(report *heartbeatpb.NodeLoad) *heartbeatpb.NodeLoad {
-		load := &heartbeatpb.NodeLoad{FlushedEventBytes: report.FlushedEventBytes}
-		for _, usage := range report.Resources {
-			load.Resources = append(load.Resources, &heartbeatpb.ResourceUsage{Resource: usage.Resource, TotalBytes: usage.TotalBytes})
-		}
-		return load
-	}
-	oldCoordinator := nodeLoadState{}
-	baseline := stats.Snapshot(now)
-	c.nodes["modern"].load.observe(baseline, now)
-	c.nodes["legacy"].load.observe(&heartbeatpb.NodeLoad{}, now)
-	oldCoordinator.observe(legacyFields(baseline), now)
-	_, status := c.nodeLoadSnapshot()
-	require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE, status)
-
-	now = now.Add(time.Second)
-	sink.Add(100)
-	write.Add(200)
-	read.Add(300)
-	report := stats.Snapshot(now)
-	c.nodes["modern"].load.observe(report, now)
-	c.nodes["legacy"].load.observe(&heartbeatpb.NodeLoad{FlushedEventBytes: 400}, now)
-	oldCoordinator.observe(legacyFields(report), now)
-	require.Equal(t, resource.Load{resource.Sink: 100, resource.EventStoreWrite: 200, resource.EventStoreRead: 300}, c.nodes["modern"].load.rates)
-	require.Equal(t, c.nodes["modern"].load.rates, oldCoordinator.rates)
-	loads, status := c.nodeLoadSnapshot()
-	require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE, status)
-	require.ElementsMatch(t, []*heartbeatpb.NodeLoad{
-		withLatest(resource.Load{resource.Sink: 400}.ToNodeLoad("legacy")),
-		withLatest(resource.Load{resource.Sink: 100}.ToNodeLoad("modern")),
-	}, loads, "mixed-version publication still uses only common resource dimensions")
-
-	// Falling back to cumulative reporting needs a new counter baseline.
-	now = now.Add(time.Second)
-	c.nodes["modern"].load.observe(&heartbeatpb.NodeLoad{FlushedEventBytes: 500}, now)
-	require.False(t, c.nodes["modern"].load.available)
-	now = now.Add(time.Second)
-	c.nodes["modern"].load.observe(&heartbeatpb.NodeLoad{FlushedEventBytes: 600}, now)
-	require.True(t, c.nodes["modern"].load.available)
-	require.Equal(t, resource.Load{resource.Sink: 100}, c.nodes["modern"].load.rates)
-}
-
-func withLatest(load *heartbeatpb.NodeLoad) *heartbeatpb.NodeLoad {
-	load.LatestResources = load.Resources
-	return load
-}
-
-func TestNodeLoadPublishesLatestWindowAfterBurst(t *testing.T) {
-	for _, cumulative := range []bool{false, true} {
-		now := time.Unix(100, 0)
-		c := newCaptureWriteLeaseController(10, "coordinator")
-		c.now = func() time.Time { return now }
-		enableP2PForNodes(c, "a", "b")
-		counters := map[node.ID]uint64{}
-		for second := range 12 {
-			for _, id := range []node.ID{"a", "b"} {
-				rate := float64(25 << 20)
-				if id == "a" {
-					rate = 20 << 20
-					if second < 2 {
-						rate = 100 << 20
-					}
+	enableP2PForNodes(c, "a", "b")
+	for second := range 12 {
+		for _, id := range []node.ID{"a", "b"} {
+			rate := float64(25 << 20)
+			if id == "a" {
+				rate = 20 << 20
+				if second < 2 {
+					rate = 100 << 20
 				}
-				hb := newWriteLeaseHeartbeat(1, uint64(second+1))
-				if cumulative {
-					counters[id] += uint64(rate)
-					hb.NodeLoad = &heartbeatpb.NodeLoad{FlushedEventBytes: counters[id]}
-				} else {
-					hb.NodeLoad = rateNodeLoad(uint64(second+1), rate, 0, 0)
-				}
-				c.handleHeartbeat(id, hb, nil)
 			}
-			if second < 11 {
-				now = now.Add(time.Second)
-			}
+			hb := newWriteLeaseHeartbeat(1, uint64(second+1))
+			hb.NodeLoad = rateNodeLoad(uint64(second+1), rate, 0, 0)
+			c.handleHeartbeat(id, hb, nil)
 		}
-		response := requireWriteLeaseResponse(t, c.newGrant("a", 1, 12))
-		require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE, response.NodeLoadStatus)
-		load := requireNodeLoad(t, response.NodeLoads, "a")
-		require.InDelta(t, (20+80/math.E)*(1<<20), load.BytesPerSecond, 1e-6)
-		latest, valid := resource.LatestRates(load)
-		require.True(t, valid)
-		require.Equal(t, float64(20<<20), latest[resource.Sink])
+		if second < 11 {
+			now = now.Add(time.Second)
+		}
 	}
+	response := requireWriteLeaseResponse(t, c.newGrant("a", 1, 12))
+	require.Equal(t, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE, response.NodeLoadStatus)
+	load := requireNodeLoad(t, response.NodeLoads, "a")
+	require.InDelta(t, (20+80/math.E)*(1<<20), load.Resources[0].BytesPerSecond, 1e-6)
+	latest, valid := resource.Rates(load.LatestResources)
+	require.True(t, valid)
+	require.Equal(t, float64(20<<20), latest[resource.Sink])
 }

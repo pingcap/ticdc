@@ -80,9 +80,7 @@ func TestTrafficBalanceEvacuatesSmallTables(t *testing.T) {
 				}
 				var reports []*heartbeatpb.NodeLoad
 				for id, load := range loads {
-					report := load.ToNodeLoad(id.String())
-					report.LatestResources = report.Resources
-					reports = append(reports, report)
+					reports = append(reports, steadyNodeLoad(id.String(), load))
 				}
 				tracker.Replace(reports, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE)
 				s.trafficBalance.pending = nil
@@ -172,7 +170,7 @@ func TestTrafficBalanceRefinesResidualImbalance(t *testing.T) {
 	tracker := replica.NewNodeLoadTracker()
 	var reports []*heartbeatpb.NodeLoad
 	for id, load := range loads {
-		reports = append(reports, load.ToNodeLoad(id.String()))
+		reports = append(reports, steadyNodeLoad(id.String(), load))
 	}
 	tracker.Replace(reports, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE)
 	sc.SetNodeLoadTracker(tracker)
@@ -252,7 +250,7 @@ func TestCountBalanceKeepsDominantDispatcher(t *testing.T) {
 		hot.UpdateStatus(&heartbeatpb.TableSpanStatus{CheckpointTs: 1, ComponentStatus: heartbeatpb.ComponentState_Working, EventSizePerSecond: 64 << 20})
 		cold.UpdateStatus(&heartbeatpb.TableSpanStatus{CheckpointTs: 1, ComponentStatus: heartbeatpb.ComponentState_Working, EventSizePerSecond: .16 * (1 << 20)})
 		tracker := replica.NewNodeLoadTracker()
-		tracker.Replace([]*heartbeatpb.NodeLoad{{NodeId: self.String(), BytesPerSecond: 80 << 20}, {NodeId: "target", BytesPerSecond: 8 << 20}}, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE)
+		tracker.Replace([]*heartbeatpb.NodeLoad{sinkNodeLoad(self.String(), 80<<20), sinkNodeLoad("target", 8<<20)}, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE)
 		sc.SetNodeLoadTracker(tracker)
 		s := NewBalanceScheduler(cfID, nil, oc, sc, time.Second, common.DefaultMode, ds, 1024, nil)
 		s.random = rand.New(rand.NewSource(seed))
@@ -342,7 +340,7 @@ func TestTrafficBalanceRequalifiesAfterIncompleteView(t *testing.T) {
 	tracker.Replace(nil, heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE)
 	require.Zero(t, s.schedulerDefaultGroup(16, ds.snapshot()))
 	require.Empty(t, s.trafficSources)
-	tracker.Replace([]*heartbeatpb.NodeLoad{{NodeId: self.String(), BytesPerSecond: 100}, {NodeId: "target"}}, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE)
+	tracker.Replace([]*heartbeatpb.NodeLoad{sinkNodeLoad(self.String(), 100), sinkNodeLoad("target", 0)}, heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE)
 	require.Zero(t, s.schedulerDefaultGroup(16, ds.snapshot()), "a recovered view must not inherit an old qualification period")
 	require.Zero(t, oc.OperatorSize())
 }

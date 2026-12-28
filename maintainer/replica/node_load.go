@@ -59,26 +59,20 @@ func (t *NodeLoadTracker) Replace(loads []*heartbeatpb.NodeLoad, status heartbea
 				status = heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE
 				break
 			}
-			values, valid := resource.Rates(load)
+			values, valid := resource.Rates(load.Resources)
 			if !valid {
 				status = heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE
 				break
 			}
-			current, valid := resource.LatestRates(load)
-			if !valid || len(current) != len(values) {
+			current, valid := resource.Rates(load.LatestResources)
+			if !valid || !current.SameResources(values) {
 				status = heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE
 				break
-			}
-			for kind := range values {
-				if _, exists := current[kind]; !exists {
-					status = heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE
-					break
-				}
 			}
 			rates[id] = values
 			latest[id] = current
 		}
-	} else if status != heartbeatpb.NodeLoadStatus_LOAD_UNSUPPORTED {
+	} else {
 		status = heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE
 	}
 	t.mu.Lock()
@@ -91,39 +85,20 @@ func (t *NodeLoadTracker) Replace(loads []*heartbeatpb.NodeLoad, status heartbea
 // local moves; those projections must not influence other maintainers.
 func (t *NodeLoadTracker) Snapshot(nodes map[node.ID]*node.Info, now time.Time) (map[node.ID]resource.Load, map[node.ID]resource.Load, heartbeatpb.NodeLoadStatus) {
 	if t == nil {
-		return nil, nil, heartbeatpb.NodeLoadStatus_LOAD_UNSUPPORTED
+		return nil, nil, heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE
 	}
 	t.mu.RLock()
 	defer t.mu.RUnlock()
-	if t.status == heartbeatpb.NodeLoadStatus_LOAD_UNSUPPORTED {
-		return nil, nil, t.status
-	}
-	if now.Sub(t.updatedAt) > NodeLoadStaleThreshold {
+	if t.status != heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE || now.Sub(t.updatedAt) > NodeLoadStaleThreshold {
 		return nil, nil, heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE
 	}
-	if t.status != heartbeatpb.NodeLoadStatus_LOAD_AVAILABLE {
-		return nil, nil, t.status
-	}
-	for id := range nodes {
-		if _, ok := t.rates[id]; !ok {
-			return nil, nil, heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE
-		}
-	}
-	// Reject partial vectors instead of silently assigning zero to a missing
-	// resource. The coordinator sends the cluster-wide common resource set.
 	var expected resource.Load
 	for id := range nodes {
-		if expected == nil {
-			expected = t.rates[id]
-		}
-		if len(t.rates[id]) != len(expected) {
+		rates := t.rates[id]
+		if rates == nil || (expected != nil && !expected.SameResources(rates)) {
 			return nil, nil, heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE
 		}
-		for kind := range expected {
-			if _, ok := t.rates[id][kind]; !ok {
-				return nil, nil, heartbeatpb.NodeLoadStatus_LOAD_INCOMPLETE
-			}
-		}
+		expected = rates
 	}
 	return t.rates, t.latest, t.status
 }
