@@ -718,12 +718,14 @@ func buildPersistedDDLEventForRecoverSchema(args buildPersistedDDLEventFuncArgs)
 	return event, nil
 }
 
-// viewName first reads the original view name from the DDL job's TableInfo.
-// If the name is missing, it looks up the view by ID in tableMap.
-// If the view is also missing from tableMap, it falls back to Job.TableName.
-// TiDB stores this field in lowercase, so a case-sensitive rule for OpenOrders
-// would miss the DDL when the event reports the view as "openorders".
-func viewName(args buildPersistedDDLEventFuncArgs) string {
+// resolveViewName tries to preserve the view name's original capitalization
+// so case-sensitive filters can match CREATE VIEW and DROP VIEW events.
+//
+// It first reads the name from the job's TableInfo. If the name is missing,
+// it looks up the view by ID in tableMap. If that lookup also fails, it uses
+// Job.TableName, which TiDB stores in lowercase. A case-sensitive rule for
+// OpenOrders would then miss the event because the name is "openorders".
+func resolveViewName(args buildPersistedDDLEventFuncArgs) string {
 	if info := args.job.BinlogInfo.TableInfo; info != nil && info.Name.O != "" {
 		return info.Name.O
 	}
@@ -736,7 +738,7 @@ func viewName(args buildPersistedDDLEventFuncArgs) string {
 func buildPersistedDDLEventForCreateView(args buildPersistedDDLEventFuncArgs) (PersistedDDLEvent, error) {
 	event := buildPersistedDDLEventCommon(args)
 	event.SchemaName = getSchemaName(args.databaseMap, event.SchemaID)
-	event.TableName = viewName(args)
+	event.TableName = resolveViewName(args)
 	// CREATE OR REPLACE VIEW invalidates the previous view ID.
 	if oldID, ok := findTableIDByName(args.tableMap, event.SchemaID, event.TableName); ok {
 		event.ExtraTableID = oldID
@@ -747,7 +749,7 @@ func buildPersistedDDLEventForCreateView(args buildPersistedDDLEventFuncArgs) (P
 func buildPersistedDDLEventForDropView(args buildPersistedDDLEventFuncArgs) (PersistedDDLEvent, error) {
 	event := buildPersistedDDLEventCommon(args)
 	event.SchemaName = getSchemaName(args.databaseMap, event.SchemaID)
-	event.TableName = viewName(args)
+	event.TableName = resolveViewName(args)
 	// The query in job maybe "DROP VIEW test1.view1, test2.view2", we need rebuild it here.
 	event.Query = fmt.Sprintf("DROP VIEW %s", common.QuoteSchema(event.SchemaName, event.TableName))
 	return event, nil
