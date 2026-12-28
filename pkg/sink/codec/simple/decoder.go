@@ -411,9 +411,14 @@ func newTiIndexInfo(indexSchema *IndexSchema, columns []*timodel.ColumnInfo) *ti
 				break
 			}
 		}
+		length := types.UnspecifiedLength
+		if i < len(indexSchema.ColumnLengths) {
+			length = indexSchema.ColumnLengths[i]
+		}
 		indexColumns[i] = &timodel.IndexColumn{
 			Name:   ast.NewCIStr(col),
 			Offset: offset,
+			Length: length,
 		}
 	}
 	return &timodel.IndexInfo{

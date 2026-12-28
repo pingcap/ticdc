@@ -157,11 +157,12 @@ func newColumnSchema(col *timodel.ColumnInfo) *columnSchema {
 
 // IndexSchema is the schema of the index.
 type IndexSchema struct {
-	Name     string   `json:"name"`
-	Unique   bool     `json:"unique"`
-	Primary  bool     `json:"primary"`
-	Nullable bool     `json:"nullable"`
-	Columns  []string `json:"columns"`
+	Name          string   `json:"name"`
+	Unique        bool     `json:"unique"`
+	Primary       bool     `json:"primary"`
+	Nullable      bool     `json:"nullable"`
+	Columns       []string `json:"columns"`
+	ColumnLengths []int    `json:"columnLengths,omitempty"`
 }
 
 // newIndexSchema converts from TiDB IndexInfo to IndexSchema.
@@ -171,12 +172,22 @@ func newIndexSchema(index *timodel.IndexInfo, columns []*timodel.ColumnInfo) *In
 		Unique:  index.Unique,
 		Primary: index.Primary,
 	}
+	hasPrefixLength := false
 	for _, col := range index.Columns {
 		indexSchema.Columns = append(indexSchema.Columns, col.Name.O)
+		if col.Length > 0 {
+			hasPrefixLength = true
+		}
 		colInfo := columns[col.Offset]
 		// An index is not null when all columns of are not null
 		if !mysql.HasNotNullFlag(colInfo.GetFlag()) {
 			indexSchema.Nullable = true
+		}
+	}
+	if hasPrefixLength {
+		indexSchema.ColumnLengths = make([]int, len(index.Columns))
+		for i, col := range index.Columns {
+			indexSchema.ColumnLengths[i] = col.Length
 		}
 	}
 	return indexSchema
