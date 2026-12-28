@@ -146,6 +146,8 @@ type BasicDatabaseInfo struct {
 type BasicTableInfo struct {
 	SchemaID int64
 	Name     string
+	// Views need catalog names for DDLs but have no physical table history.
+	IsView bool
 }
 
 type BasicPartitionInfo map[int64]interface{}

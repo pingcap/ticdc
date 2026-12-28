@@ -356,6 +356,7 @@ func loadTablesInKVSnapWithEncryptionAndCallback(
 		tablesInKVSnap[tableInfo.ID] = &BasicTableInfo{
 			SchemaID: table_info_entry.SchemaID,
 			Name:     tableInfo.Name.O,
+			IsView:   tableInfo.IsView(),
 		}
 		if onTable != nil {
 			onTable(table_info_entry.SchemaName, &tableInfo)
@@ -372,8 +373,6 @@ func loadTablesInKVSnapWithEncryptionAndCallback(
 }
 
 type physicalTableTraits struct {
-	// isView indicates whether the table is a view without physical KV data.
-	isView bool
 	// eligible indicates whether the table can be replicated by the changefeed.
 	eligible bool
 	// splitable indicates whether the table can be split across dispatchers.
@@ -396,7 +395,6 @@ func physicalTableTraitsFromTiDBTableInfo(
 		eligible = tableFilter.IsEligibleTable(compactTableInfo)
 	}
 	return physicalTableTraits{
-		isView:    tableInfo.View != nil,
 		eligible:  eligible,
 		splitable: isSplitable(tableInfo),
 	}
@@ -411,7 +409,6 @@ func physicalTableTraitsFromCommonTableInfo(
 		eligible = tableFilter.IsEligibleTable(tableInfo)
 	}
 	return physicalTableTraits{
-		isView:    tableInfo.IsView(),
 		eligible:  eligible,
 		splitable: commonEvent.IsSplitable(tableInfo),
 	}
@@ -865,6 +862,7 @@ func persistSchemaSnapshotWithEncryption(
 						tableMap[tableID] = &BasicTableInfo{
 							SchemaID: dbInfo.ID,
 							Name:     tableName,
+							IsView:   tableInfo.IsView(),
 						}
 						tablesInDB[tableID] = true
 						if len(partitionIDs) > 0 {
@@ -1112,6 +1110,10 @@ func loadAllPhysicalTablesAtTs(
 		zap.Int("partitionMapLen", len(partitionMap)))
 	tables := make([]commonEvent.Table, 0)
 	for tableID, tableInfo := range tableMap {
+		// Incremental views have no physical schema history to load.
+		if tableInfo.IsView {
+			continue
+		}
 		if _, ok := databaseMap[tableInfo.SchemaID]; !ok {
 			log.Panic("database not found",
 				zap.Int64("schemaID", tableInfo.SchemaID),
@@ -1140,12 +1142,6 @@ func loadAllPhysicalTablesAtTs(
 			if err != nil {
 				return nil, err
 			}
-		}
-		// Views have no physical KV events. Their DDLs are replicated by the
-		// table-trigger dispatcher, so creating a table dispatcher for a view can
-		// only leave an orphan after the view is dropped.
-		if traits.isView {
-			continue
 		}
 		if tableFilter != nil && tableFilter.ShouldIgnoreTable(schemaName, tableInfo.Name) {
 			continue

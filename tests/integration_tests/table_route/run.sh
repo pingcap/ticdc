@@ -451,6 +451,15 @@ function run_mysql() {
 	run_sql_file "$CUR/data/test.sql" "$UP_TIDB_HOST" "$UP_TIDB_PORT"
 
 	verify_table_route_result "$WORK_DIR"
+
+	# The filter excludes mixedview, but both DDLs must match the catalog name MixedView.
+	local view_count_sql="SELECT COUNT(*) AS view_count FROM information_schema.views
+		WHERE table_schema = 'target_db' AND BINARY table_name = 'MixedView_routed';"
+	run_sql "CREATE VIEW source_db.MixedView AS SELECT id FROM source_db.users;" "$UP_TIDB_HOST" "$UP_TIDB_PORT"
+	ensure_downstream_contains "$view_count_sql" "view_count: 1" 10
+	run_sql "DROP VIEW source_db.mixedview;" "$UP_TIDB_HOST" "$UP_TIDB_PORT"
+	ensure_downstream_contains "$view_count_sql" "view_count: 0" 10
+
 	run_sql_file "$CUR/data/exchange_partition.sql" "$UP_TIDB_HOST" "$UP_TIDB_PORT"
 	check_cdc_server_guard --workdir "$WORK_DIR"
 	check_sync_diff "$WORK_DIR" "$CUR/conf/diff_config.toml" 120

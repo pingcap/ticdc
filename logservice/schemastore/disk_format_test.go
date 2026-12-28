@@ -499,7 +499,6 @@ func TestPhysicalTableTraitsFromTiDBTableInfo(t *testing.T) {
 			name:      "view",
 			tableInfo: view,
 			want: physicalTableTraits{
-				isView:   true,
 				eligible: true,
 			},
 		},
