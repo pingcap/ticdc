@@ -51,9 +51,8 @@ type PersistedDDLEvent struct {
 	// - for RenameTable, it is the table name of the old table
 	ExtraTableName string `msg:"extra_table_name"`
 
-	// For RENAME TABLE with multiple pairs, ExtraSchemaIDs tracks the schema
-	// each table belonged to before the statement. The names below describe
-	// each individual pair so filters can match intermediate names.
+	// Each RENAME pair records its source and destination in statement order.
+	// Pairs for the same table share the table ID in MultipleTableInfos.
 	SchemaIDs        []int64  `msg:"schema_ids"`
 	SchemaNames      []string `msg:"schema_names"`
 	ExtraSchemaIDs   []int64  `msg:"extra_schema_ids"`

@@ -437,6 +437,23 @@ function run_flashback_database_case() {
 	cleanup_flashback_route_databases
 }
 
+function verify_rename_out_of_filter() {
+	local changefeed_id=$1
+	run_sql "CREATE DATABASE source_db; CREATE TABLE source_db.rename_source (id INT PRIMARY KEY);" "$UP_TIDB_HOST" "$UP_TIDB_PORT"
+	check_table_exists target_db.rename_source_routed "$DOWN_TIDB_HOST" "$DOWN_TIDB_PORT"
+	query_dispatcher_count "${CDC_HOST}:${CDC_PORT}" "$changefeed_id" 2 60 eq
+
+	# The filter excludes RenameTmp and RenameFinal. The lowercase reference
+	# to renametmp in the second pair still identifies the excluded RenameTmp.
+	run_sql "INSERT INTO source_db.rename_source VALUES (42);
+		RENAME TABLE source_db.rename_source TO source_db.RenameTmp,
+			source_db.renametmp TO source_db.RenameFinal;" "$UP_TIDB_HOST" "$UP_TIDB_PORT"
+	check_table_exists target_db.RenameTmp_routed "$DOWN_TIDB_HOST" "$DOWN_TIDB_PORT"
+	ensure_downstream_contains "SELECT id FROM target_db.RenameTmp_routed;" "id: 42"
+	# Only the DDL dispatcher should remain.
+	query_dispatcher_count "${CDC_HOST}:${CDC_PORT}" "$changefeed_id" 1 60 eq
+}
+
 function run_mysql() {
 	rm -rf "$WORK_DIR" && mkdir -p "$WORK_DIR"
 
@@ -448,6 +465,7 @@ function run_mysql() {
 	local normal_changefeed_id="table-route-mysql"
 	cdc_cli_changefeed create -c "$normal_changefeed_id" --sink-uri="$SINK_URI" --config="$CUR/conf/changefeed.toml"
 
+	verify_rename_out_of_filter "$normal_changefeed_id"
 	run_sql_file "$CUR/data/test.sql" "$UP_TIDB_HOST" "$UP_TIDB_PORT"
 
 	verify_table_route_result "$WORK_DIR"

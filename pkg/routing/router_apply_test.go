@@ -711,6 +711,26 @@ func TestRewriteDDLQueryWithRouting(t *testing.T) {
 	}
 }
 
+func TestRouteRenameTablesWithIgnoredSQL(t *testing.T) {
+	router := newTestRouter(t, true, []*config.DispatchRule{{
+		Matcher:      []string{"Sales.A"},
+		TargetSchema: "target",
+		TargetTable:  "orders",
+	}})
+	for _, query := range []string{"", "RENAME TABLE Sales.C TO Sales.D;"} {
+		ddl := &event.DDLEvent{
+			Type:              byte(model.ActionRenameTables),
+			Query:             query,
+			BlockedTableNames: []event.SchemaTableName{{SchemaName: "Sales", TableName: "A"}},
+			NeedDroppedTables: &event.InfluencedTables{InfluenceType: event.InfluenceTypeNormal, TableIDs: []int64{200}},
+		}
+		routed := mustRouteDDL(t, router, ddl)
+		require.Equal(t, query, routed.Query)
+		require.Equal(t, []event.SchemaTableName{{SchemaName: "target", TableName: "orders"}}, routed.BlockedTableNames)
+		require.Equal(t, ddl.NeedDroppedTables, routed.NeedDroppedTables)
+	}
+}
+
 func TestApplyToDDLEventReturnsOriginalWhenQueryDoesNotRoute(t *testing.T) {
 	router := newTestRouter(t, false, []*config.DispatchRule{{
 		Matcher:      []string{"source_db.*"},
