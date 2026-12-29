@@ -45,11 +45,13 @@ func TestNodeHeartbeatResponseRemoteRoundTrip(t *testing.T) {
 
 	rates := resource.Load{resource.Sink: 1234.5}
 	response := &heartbeatpb.NodeHeartbeatResponse{
-		CoordinatorVersion: 10,
-		TargetNodeEpoch:    11,
-		RequestSeq:         12,
-		LeaseDurationMs:    5000,
-		NodeLoads:          []*heartbeatpb.NodeLoad{rates.ToNodeLoad("capture", rates)},
+		CoordinatorVersion:      10,
+		TargetNodeEpoch:         11,
+		RequestSeq:              12,
+		LeaseDurationMs:         5000,
+		NodeLoads:               []*heartbeatpb.NodeLoad{rates.ToNodeLoad("capture", rates)},
+		NodeLoadProtocolVersion: heartbeatpb.CurrentNodeLoadProtocolVersion,
+		NodeLoadGeneration:      42,
 	}
 	require.NoError(t, sender.SendCommand(
 		NewSingleTargetMessage(receiver.id, MaintainerManagerTopic, response),
@@ -69,11 +71,12 @@ func TestNodeHeartbeatResponseRemoteRoundTrip(t *testing.T) {
 func TestNodeHeartbeatResponseIOTypeRoundTrip(t *testing.T) {
 	rates := resource.Load{resource.Sink: 1234.5}
 	response := &heartbeatpb.NodeHeartbeatResponse{
-		CoordinatorVersion: 10,
-		TargetNodeEpoch:    11,
-		RequestSeq:         12,
-		LeaseDurationMs:    5000,
-		NodeLoads:          []*heartbeatpb.NodeLoad{rates.ToNodeLoad("capture", rates)},
+		CoordinatorVersion:      10,
+		TargetNodeEpoch:         11,
+		RequestSeq:              12,
+		LeaseDurationMs:         5000,
+		NodeLoads:               []*heartbeatpb.NodeLoad{rates.ToNodeLoad("capture", rates)},
+		NodeLoadProtocolVersion: heartbeatpb.CurrentNodeLoadProtocolVersion,
 		WitnessChallenge: &heartbeatpb.WriteLeaseWitnessChallenge{
 			CoordinatorVersion:   10,
 			CoordinatorNodeEpoch: 11,

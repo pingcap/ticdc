@@ -28,6 +28,8 @@ import (
 // TrafficBalanceState limits traffic migrations across one maintainer's normal
 // and redo schedulers. Both run in the schedule controller's checker goroutine.
 type TrafficBalanceState struct {
+	// A positive-cost count batch consumes one snapshot across both modes.
+	countMoveGeneration uint64
 	pending             []operator.Operator[common.DispatcherID, *heartbeatpb.TableSpanStatus]
 	notBefore           time.Time
 	observationInterval time.Duration

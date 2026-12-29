@@ -227,6 +227,7 @@ func TestCoordinatorBootstrapResponseIncludesDispatcherDrainTarget(t *testing.T)
 	require.Equal(t, uint64(7), resp.DispatcherDrainTargetEpoch)
 	require.Equal(t, uint32(2), resp.DrainProtocolVersion)
 	require.Equal(t, heartbeatpb.CurrentWriteLeaseProtocolVersion, resp.WriteLeaseProtocolVersion)
+	require.Equal(t, heartbeatpb.CurrentNodeLoadProtocolVersion, resp.NodeLoadProtocolVersion)
 }
 
 func TestCoordinatorBootstrapNegotiatesP2PWriteLease(t *testing.T) {
@@ -320,6 +321,7 @@ func TestNodeHeartbeatResponseRenewsP2PWriteLease(t *testing.T) {
 	var nodeLiveness liveness.Liveness
 	m := NewMaintainerManager(&node.Info{ID: node.ID("n1")}, &config.SchedulerConfig{}, &nodeLiveness)
 	m.nodeStats = resource.NewNodeStats()
+	require.True(t, m.nodeLoads.CountOnly(), "start with count balancing before the first grant")
 	m.coordinatorID = node.ID("coordinator")
 	m.coordinatorVersion = 10
 	gate.SetP2PRequired(true)
@@ -339,51 +341,55 @@ func TestNodeHeartbeatResponseRenewsP2PWriteLease(t *testing.T) {
 		m.nodeInfo.ID,
 		messaging.MaintainerManagerTopic,
 		&heartbeatpb.NodeHeartbeatResponse{
-			CoordinatorVersion: 10,
-			TargetNodeEpoch:    m.node.nodeEpoch,
-			RequestSeq:         heartbeat.WriteLeaseRequestSeq,
-			LeaseDurationMs:    uint64(writelease.P2PLeaseDuration.Milliseconds()),
-			NodeLoads:          []*heartbeatpb.NodeLoad{load.ToNodeLoad("n1", load)},
+			CoordinatorVersion:      10,
+			TargetNodeEpoch:         m.node.nodeEpoch,
+			RequestSeq:              heartbeat.WriteLeaseRequestSeq,
+			LeaseDurationMs:         uint64(writelease.P2PLeaseDuration.Milliseconds()),
+			NodeLoads:               []*heartbeatpb.NodeLoad{load.ToNodeLoad("n1", load)},
+			NodeLoadProtocolVersion: heartbeatpb.CurrentNodeLoadProtocolVersion,
 		},
 	)
 	responseMessage.From = m.coordinatorID
 	m.onNodeHeartbeatResponse(responseMessage)
 
 	require.True(t, gate.IsWritable())
-	rates, _, ok := m.nodeLoads.Snapshot(map[node.ID]*node.Info{"n1": {ID: "n1"}}, time.Now())
+	snapshot, ok := m.nodeLoads.Snapshot(map[node.ID]*node.Info{"n1": {ID: "n1"}}, time.Now())
 	require.True(t, ok)
-	require.Equal(t, float64(1234), rates["n1"][resource.Sink])
+	require.Equal(t, float64(1234), snapshot.Rates["n1"][resource.Sink])
 
 	// An old coordinator response cannot renew a new request.
 	m.writeGate.InvalidateP2P()
 	responseMessage.Message[0].(*heartbeatpb.NodeHeartbeatResponse).CoordinatorVersion = 9
+	responseMessage.Message[0].(*heartbeatpb.NodeHeartbeatResponse).NodeLoadProtocolVersion = 0
 	responseMessage.Message[0].(*heartbeatpb.NodeHeartbeatResponse).NodeLoads[0].Resources[0].BytesPerSecond = 9999
 	m.onNodeHeartbeatResponse(responseMessage)
 	require.False(t, gate.IsWritable())
-	rates, _, _ = m.nodeLoads.Snapshot(map[node.ID]*node.Info{"n1": {ID: "n1"}}, time.Now())
-	require.Equal(t, float64(1234), rates["n1"][resource.Sink], "stale coordinator cannot replace node load")
+	snapshot, _ = m.nodeLoads.Snapshot(map[node.ID]*node.Info{"n1": {ID: "n1"}}, time.Now())
+	require.Equal(t, float64(1234), snapshot.Rates["n1"][resource.Sink], "stale coordinator cannot replace node load")
 
 	// Replaying an already applied sequence from the current coordinator is also rejected.
 	responseMessage.Message[0].(*heartbeatpb.NodeHeartbeatResponse).CoordinatorVersion = 10
 	m.onNodeHeartbeatResponse(responseMessage)
 	require.False(t, gate.IsWritable())
-	rates, _, _ = m.nodeLoads.Snapshot(map[node.ID]*node.Info{"n1": {ID: "n1"}}, time.Now())
-	require.Equal(t, float64(1234), rates["n1"][resource.Sink], "replayed response cannot replace node load")
+	snapshot, _ = m.nodeLoads.Snapshot(map[node.ID]*node.Info{"n1": {ID: "n1"}}, time.Now())
+	require.Equal(t, float64(1234), snapshot.Rates["n1"][resource.Sink], "replayed response cannot replace node load")
 
 	// A lease-only grant must renew write access without clearing the snapshot.
 	m.sendNodeHeartbeat(true)
 	next := (<-mc.GetMessageChannel()).Message[0].(*heartbeatpb.NodeHeartbeat)
 	grant := responseMessage.Message[0].(*heartbeatpb.NodeHeartbeatResponse)
+	require.False(t, m.nodeLoads.CountOnly(), "a rejected grant cannot change capability")
 	skipped := *grant
+	skipped.NodeLoadProtocolVersion = heartbeatpb.CurrentNodeLoadProtocolVersion
 	skipped.RequestSeq = next.WriteLeaseRequestSeq
 	skipped.NodeLoads = nil
 	leaseOnly := messaging.NewSingleTargetMessage(m.nodeInfo.ID, messaging.MaintainerManagerTopic, &skipped)
 	leaseOnly.From = m.coordinatorID
 	m.onNodeHeartbeatResponse(leaseOnly)
 	require.True(t, gate.IsWritable())
-	rates, _, ok = m.nodeLoads.Snapshot(map[node.ID]*node.Info{"n1": {ID: "n1"}}, time.Now())
+	snapshot, ok = m.nodeLoads.Snapshot(map[node.ID]*node.Info{"n1": {ID: "n1"}}, time.Now())
 	require.True(t, ok)
-	require.Equal(t, float64(1234), rates["n1"][resource.Sink])
+	require.Equal(t, float64(1234), snapshot.Rates["n1"][resource.Sink])
 
 	// Failover must discard the old view even while it is still fresh.
 	m.verifyCoordinator = func(context.Context, node.ID, int64) error { return nil }
@@ -391,8 +397,9 @@ func TestNodeHeartbeatResponseRenewsP2PWriteLease(t *testing.T) {
 		&heartbeatpb.CoordinatorBootstrapRequest{Version: 11})
 	bootstrap.From = "new-coordinator"
 	m.onCoordinatorBootstrapRequest(bootstrap)
-	_, _, ok = m.nodeLoads.Snapshot(map[node.ID]*node.Info{"n1": {ID: "n1"}}, time.Now())
+	_, ok = m.nodeLoads.Snapshot(map[node.ID]*node.Info{"n1": {ID: "n1"}}, time.Now())
 	require.False(t, ok)
+	require.True(t, m.nodeLoads.CountOnly(), "switch to count balancing until the new coordinator confirms support")
 }
 
 func TestNodeHeartbeatResponseUpdatesClusterP2PMode(t *testing.T) {

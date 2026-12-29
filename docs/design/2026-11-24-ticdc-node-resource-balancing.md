@@ -89,6 +89,24 @@ Local exclusion does not remove a capture from `P`. The Coordinator omits
 the snapshot until every member has a fresh, valid sample with the same
 resource dimensions. This includes captures waiting for their first window.
 
+### Rolling upgrades
+
+Maintainers start with count balancing and return to it when the Coordinator
+changes. They can continue balancing even if a legacy Coordinator never
+responds to heartbeats. Captures advertise `node_load_protocol_version` in
+`CoordinatorBootstrapResponse` independently of write leases and the local
+traffic scheduling setting.
+
+The Coordinator selects version 1 only after every capture in `P` advertises
+support. An incompatible capture or a capture awaiting bootstrap selects
+version zero. Each accepted `NodeHeartbeatResponse` grant carries the cluster
+version. Version zero clears the cached view and enables count balancing
+without resource checks. Version 1 enables resource checks immediately, so
+Maintainers wait for a complete snapshot before moving dispatchers. Missing,
+malformed or stale reports alone never trigger count-only mode.
+
+### Snapshot delivery
+
 Node observations are asynchronously collected. A published cluster view is not
 an atomic measurement of all nodes at one instant. Local projections are not
 reservations and are not published back to the Coordinator. Other Maintainers
@@ -96,9 +114,9 @@ continue using observations until the next accepted sample.
 
 Each capture can receive a complete snapshot on its first eligible grant
 and then at most once every two seconds. The Coordinator checks this interval
-before validating the view. A grant without a snapshot leaves the local view
-and its original deadline unchanged, whether the interval has yet to elapse
-or a complete snapshot is unavailable.
+before validating the view. Within the same mode, a grant without a snapshot
+leaves the local view and its original deadline unchanged, whether the interval
+has yet to elapse or a complete snapshot is unavailable.
 
 Grants can share one immutable snapshot until a new sample or membership
 change invalidates it. The earliest sample expiry determines its deadline
@@ -225,7 +243,9 @@ and the latest unsmoothed window for each node.
 | `NodeLoad.resources[].bytes_per_second` | Raw rate: interval byte delta divided by local elapsed seconds. | EWMA-smoothed rate in bytes/s. |
 | `NodeLoad.latest_resources[]` | Unset. | Latest unsmoothed rates, using the same resource dimensions as `resources`. |
 | `NodeLoad.sample_seq` | A positive ID identifies one cached sample. Zero means the sampling window is incomplete. | Unset. |
-| `NodeHeartbeatResponse.node_loads` | Not applicable. | A complete snapshot replaces the local view. An empty list leaves it untouched. |
+| `NodeHeartbeatResponse.node_load_protocol_version` | Not applicable. | Zero selects count balancing. Version 1 requires a fresh and complete view. |
+| `NodeHeartbeatResponse.node_load_generation` | Not applicable. | The Coordinator assigns a generation when it rebuilds a snapshot and reuses it on cached deliveries. |
+| `NodeHeartbeatResponse.node_loads` | Not applicable. | A complete snapshot replaces the local view. Within the same mode an empty list leaves it untouched. |
 
 The report carries no window duration or absolute sample timestamp. Nodes use
 their local elapsed time to calculate rates; the Coordinator uses receipt
@@ -352,7 +372,8 @@ group budget. Migration selection then requires at least two eligible nodes.
 | Shared-view status | Default-group balancing behavior |
 | --- | --- |
 | Complete, fresh local view | Fill count deficits with resource-checked batches; otherwise try one bounded traffic plan. |
-| Missing, incomplete, or expired local view | Wait for a complete, fresh view; do not infer that unobserved nodes are idle. |
+| Reporting confirmed cluster-wide, with a missing, incomplete, or expired local view | Wait for a complete, fresh view. |
+| Cluster support unknown or incompatible | Balance by dispatcher count without requiring node or dispatcher traffic samples. |
 | Traffic scheduling disabled locally | Use count balancing without a node load tracker. |
 
 When neither sink traffic nor dispatcher counts are imbalanced, the default
@@ -545,6 +566,17 @@ A single larger move and a small-task batch both receive an observation
 period, but a batch pays it once for up to sixteen operations. Count balancing
 retains its existing configured batch budget and does not start traffic pacing.
 Basic scheduling, drain, and split groups retain their existing limits.
+
+When a count batch admits a move with positive sink traffic, the shared
+state records the snapshot generation. The batch can continue using its
+projected rates. Both modes then wait for a newer snapshot before balancing
+the default group again. Rejected moves and idle-only batches leave the
+snapshot available. Empty grants and repeated deliveries of a cached snapshot
+do not advance the generation. The tracker keeps a local counter across
+Coordinator changes so that a new Coordinator can restart its own numbering.
+
+A new snapshot allows another check even if the previous count operators
+are still running. Its samples may predate the effects of those moves.
 
 An admitted plan logs its source and destination resource vectors, latest
 vectors, dispatcher sample receipt age, moved traffic, operation count, tier,

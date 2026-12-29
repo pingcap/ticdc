@@ -32,6 +32,11 @@ const (
 	witnessChallengeTimeout = time.Second
 )
 
+type captureCapabilities struct {
+	writeLease bool
+	nodeLoad   bool
+}
+
 type captureLeaseNodeState struct {
 	nodeEpoch          uint64
 	lastRequestSeq     uint64
@@ -56,15 +61,17 @@ type captureWriteLeaseController struct {
 	now                func() time.Time
 	nonce              func([]byte) (int, error)
 
-	nodes            map[node.ID]*captureLeaseNodeState
-	activeNodes      map[node.ID]struct{}
-	p2pCapableNodes  map[node.ID]bool // Absent means capability has not been reported.
-	p2pLeaseEnabled  bool
-	pendingWitness   *pendingWitnessChallenge
-	nextWitnessIndex int
+	nodes                   map[node.ID]*captureLeaseNodeState
+	activeNodes             map[node.ID]struct{}
+	capabilities            map[node.ID]captureCapabilities // Absent until bootstrap completes.
+	nodeLoadProtocolVersion uint32
+	p2pLeaseEnabled         bool
+	pendingWitness          *pendingWitnessChallenge
+	nextWitnessIndex        int
 
-	cachedNodeLoads   []*heartbeatpb.NodeLoad
-	nodeLoadsExpireAt time.Time
+	cachedNodeLoads    []*heartbeatpb.NodeLoad
+	nodeLoadsExpireAt  time.Time
+	nodeLoadGeneration uint64
 }
 
 func newCaptureWriteLeaseController(version int64, selfNodeID node.ID) *captureWriteLeaseController {
@@ -74,27 +81,37 @@ func newCaptureWriteLeaseController(version int64, selfNodeID node.ID) *captureW
 		now:                time.Now,
 		nonce:              rand.Read,
 		nodes:              make(map[node.ID]*captureLeaseNodeState),
-		p2pCapableNodes:    make(map[node.ID]bool),
+		capabilities:       make(map[node.ID]captureCapabilities),
 	}
 }
 
-func (c *captureWriteLeaseController) observeNodeCapability(id node.ID, version uint32) {
-	c.p2pCapableNodes[id] = version == heartbeatpb.CurrentWriteLeaseProtocolVersion
+func (c *captureWriteLeaseController) observeNodeCapability(id node.ID, writeLeaseVersion, nodeLoadVersion uint32) {
+	c.capabilities[id] = captureCapabilities{
+		writeLease: writeLeaseVersion == heartbeatpb.CurrentWriteLeaseProtocolVersion,
+		nodeLoad:   nodeLoadVersion == heartbeatpb.CurrentNodeLoadProtocolVersion,
+	}
 }
 
-// updateClusterMode enables P2P only when every active capture has reported
-// support for the current protocol. Missing or incompatible capabilities disable P2P.
+// Each protocol is enabled independently once all active captures advertise support.
 func (c *captureWriteLeaseController) updateClusterMode(activeNodes []node.ID) {
 	ids := make(map[node.ID]struct{}, len(activeNodes))
 	p2pEnabled := len(activeNodes) > 0
+	loadEnabled := len(activeNodes) > 0
 	for _, id := range activeNodes {
 		ids[id] = struct{}{}
-		p2pEnabled = p2pEnabled && c.p2pCapableNodes[id]
+		capability := c.capabilities[id]
+		p2pEnabled = p2pEnabled && capability.writeLease
+		loadEnabled = loadEnabled && capability.nodeLoad
 	}
-	if !maps.Equal(c.activeNodes, ids) {
+	var loadVersion uint32
+	if loadEnabled {
+		loadVersion = heartbeatpb.CurrentNodeLoadProtocolVersion
+	}
+	if !maps.Equal(c.activeNodes, ids) || c.nodeLoadProtocolVersion != loadVersion {
 		c.cachedNodeLoads = nil
 	}
 	c.activeNodes = ids
+	c.nodeLoadProtocolVersion = loadVersion
 	if c.p2pLeaseEnabled && !p2pEnabled {
 		c.pendingWitness = nil
 	}
@@ -263,15 +280,22 @@ func (c *captureWriteLeaseController) newGrant(
 	if c.p2pLeaseEnabled {
 		leaseDurationMs = uint64(writelease.P2PLeaseDuration.Milliseconds())
 	}
+	loads := c.nodeLoadSnapshot(target, now)
+	var generation uint64
+	if len(loads) > 0 {
+		generation = c.nodeLoadGeneration
+	}
 	return messaging.NewSingleTargetMessage(
 		target,
 		messaging.MaintainerManagerTopic,
 		&heartbeatpb.NodeHeartbeatResponse{
-			CoordinatorVersion: c.coordinatorVersion,
-			TargetNodeEpoch:    targetNodeEpoch,
-			RequestSeq:         requestSeq,
-			LeaseDurationMs:    leaseDurationMs,
-			NodeLoads:          c.nodeLoadSnapshot(target, now),
+			CoordinatorVersion:      c.coordinatorVersion,
+			TargetNodeEpoch:         targetNodeEpoch,
+			RequestSeq:              requestSeq,
+			LeaseDurationMs:         leaseDurationMs,
+			NodeLoads:               loads,
+			NodeLoadGeneration:      generation,
+			NodeLoadProtocolVersion: c.nodeLoadProtocolVersion,
 		},
 	)
 }
@@ -280,7 +304,7 @@ func (c *captureWriteLeaseController) removeNode(id node.ID) {
 	c.cachedNodeLoads = nil
 	delete(c.nodes, id)
 	delete(c.activeNodes, id)
-	delete(c.p2pCapableNodes, id)
+	delete(c.capabilities, id)
 	if c.pendingWitness != nil &&
 		(c.pendingWitness.witnessNodeID == id || id == c.selfNodeID) {
 		c.pendingWitness = nil
@@ -291,7 +315,7 @@ func (c *captureWriteLeaseController) removeNode(id node.ID) {
 // An omitted snapshot leaves the recipient's original expiry unchanged.
 func (c *captureWriteLeaseController) nodeLoadSnapshot(target node.ID, now time.Time) []*heartbeatpb.NodeLoad {
 	state := c.nodes[target]
-	if state == nil || now.Sub(state.lastLoadSnapshotAt) < nodeLoadSnapshotInterval {
+	if c.nodeLoadProtocolVersion == 0 || state == nil || now.Sub(state.lastLoadSnapshotAt) < nodeLoadSnapshotInterval {
 		return nil
 	}
 	if c.cachedNodeLoads == nil {
@@ -307,6 +331,7 @@ func (c *captureWriteLeaseController) nodeLoadSnapshot(target node.ID, now time.
 			loads = append(loads, load.rates.ToNodeLoad(id.String(), load.latest))
 		}
 		c.cachedNodeLoads = loads
+		c.nodeLoadGeneration++
 	}
 	state.lastLoadSnapshotAt = now
 	return c.cachedNodeLoads

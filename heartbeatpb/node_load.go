@@ -15,6 +15,10 @@ package heartbeatpb
 
 import "time"
 
+// CurrentNodeLoadProtocolVersion identifies captures that report node load.
+// A missing bootstrap field (zero) identifies a legacy peer.
+const CurrentNodeLoadProtocolVersion uint32 = 1
+
 // DispatcherTrafficSampleInterval is the complete dispatcher heartbeat period.
 // Node load smoothing and sample expiry must account for this reporting window.
 const DispatcherTrafficSampleInterval = 10 * time.Second

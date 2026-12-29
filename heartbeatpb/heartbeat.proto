@@ -238,6 +238,12 @@ message NodeHeartbeatResponse {
     WriteLeaseWitnessChallenge witness_challenge = 5;
     // Omitted when no complete snapshot is due. Receivers keep the original expiry.
     repeated NodeLoad node_loads = 6;
+    // Zero keeps count balancing until every active capture has advertised
+    // support for the cluster's node load protocol.
+    uint32 node_load_protocol_version = 7;
+    // Identifies one cached snapshot within this coordinator's term.
+    // Zero when the grant carries no snapshot.
+    uint64 node_load_generation = 8;
 }
 
 // SetNodeLivenessRequest asks a node to transition its local liveness.
@@ -280,6 +286,8 @@ message CoordinatorBootstrapResponse {
     string dispatcher_drain_target_node_id = 3;
     uint64 dispatcher_drain_target_epoch = 4;
     uint32 write_lease_protocol_version = 5;
+    // Reporting capability is independent of write leases and local scheduling settings.
+    uint32 node_load_protocol_version = 6;
 }
 
 message AddMaintainerRequest {

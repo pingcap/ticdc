@@ -181,6 +181,7 @@ func (p *managerMaintainerSet) buildBootstrapResponse() *heartbeatpb.Coordinator
 	response := &heartbeatpb.CoordinatorBootstrapResponse{
 		DrainProtocolVersion:      heartbeatpb.CurrentDrainProtocolVersion,
 		WriteLeaseProtocolVersion: heartbeatpb.CurrentWriteLeaseProtocolVersion,
+		NodeLoadProtocolVersion:   heartbeatpb.CurrentNodeLoadProtocolVersion,
 	}
 	p.registry.Range(func(_, value interface{}) bool {
 		maintainer := value.(*Maintainer)

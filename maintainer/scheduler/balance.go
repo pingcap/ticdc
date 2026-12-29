@@ -91,7 +91,7 @@ func NewBalanceScheduler(
 func (s *balanceScheduler) Execute() time.Time {
 	now := time.Now()
 	nextCheckTime := now.Add(s.checkBalanceInterval)
-	if s.spanController.NodeLoadTracker() != nil && s.checkBalanceInterval > 0 {
+	if !s.spanController.NodeLoadTracker().CountOnly() && s.checkBalanceInterval > 0 {
 		if now.Before(s.nextBalanceCheck) {
 			return s.nextBalanceCheck
 		}
@@ -151,7 +151,9 @@ func (s *balanceScheduler) schedulerDefaultGroup(
 	state drainStateSnapshot,
 	now time.Time,
 ) int {
-	if maxSize <= 0 || !s.trafficBalance.ready(now) {
+	tracker := s.spanController.NodeLoadTracker()
+	countOnly := tracker.CountOnly()
+	if maxSize <= 0 || (!countOnly && !s.trafficBalance.ready(now)) {
 		return 0
 	}
 	nodes := s.nodeManager.GetAliveNodes()
@@ -163,14 +165,21 @@ func (s *balanceScheduler) schedulerDefaultGroup(
 	}
 	group := pkgreplica.DefaultGroupID
 	var loadView *resourceLoadView
-	if tracker := s.spanController.NodeLoadTracker(); tracker != nil {
-		loads, latest, ok := tracker.Snapshot(nodes, now)
+	var generation uint64
+	if !countOnly {
+		snapshot, ok := tracker.Snapshot(nodes, now)
 		if !ok {
 			clear(s.trafficSources)
 			s.noProgressReasons = 0
 			return 0
 		}
-		loadView = newResourceLoadView(loads, latest, nodes)
+		generation = snapshot.Generation
+		// Each mode projects its own batch. A later round must not start
+		// again from the unprojected rates after either mode moved traffic.
+		if generation == s.trafficBalance.countMoveGeneration {
+			return 0
+		}
+		loadView = newResourceLoadView(snapshot.Rates, snapshot.Latest, nodes)
 	}
 	nodeTaskSizes := s.spanController.GetTaskSizePerNodeByGroup(group)
 	moveSize := pkgScheduler.CheckBalanceStatus(nodeTaskSizes, nodes)
@@ -198,7 +207,7 @@ func (s *balanceScheduler) schedulerDefaultGroup(
 	replicas := s.spanController.GetReplicatingByGroup(group)
 	if moveSize > 0 {
 		// Fill count deficits in batches before applying single-move traffic pacing.
-		moved := pkgScheduler.Balance(maxSize, s.random, nodes, replicas, true, func(r *replica.SpanReplication, target node.ID) bool {
+		moved := pkgScheduler.Balance(maxSize, s.random, nodes, replicas, !countOnly, func(r *replica.SpanReplication, target node.ID) bool {
 			if loadView != nil {
 				source := r.GetNodeID()
 				rate := r.TrafficRate(now)
@@ -216,6 +225,9 @@ func (s *balanceScheduler) schedulerDefaultGroup(
 				}
 				// Project only this maintainer's accepted moves. Other maintainers
 				// keep using the snapshot until the next node sample arrives.
+				if rate > 0 {
+					s.trafficBalance.countMoveGeneration = generation
+				}
 				loadView.project(source, target, rate)
 				return true
 			}

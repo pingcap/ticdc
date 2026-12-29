@@ -306,8 +306,10 @@ func TestBalanceSchedulerRequiresReliableNodeLoad(t *testing.T) {
 		name      string
 		moves     bool
 		noTracker bool
+		confirmed bool
 	}{
-		{name: "incomplete"},
+		{name: "waiting for capability", moves: true},
+		{name: "incomplete", confirmed: true},
 		{name: "traffic scheduling disabled", moves: true, noTracker: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -318,13 +320,62 @@ func TestBalanceSchedulerRequiresReliableNodeLoad(t *testing.T) {
 				addReplicatingSpan(t, cfID, sc, int64(i), self)
 			}
 			if !tc.noTracker {
-				sc.SetNodeLoadTracker(replica.NewNodeLoadTracker())
+				tracker := replica.NewNodeLoadTracker()
+				if tc.confirmed {
+					tracker.ApplyGrant(&heartbeatpb.NodeHeartbeatResponse{NodeLoadProtocolVersion: heartbeatpb.CurrentNodeLoadProtocolVersion})
+				}
+				sc.SetNodeLoadTracker(tracker)
 			}
 			s := NewBalanceScheduler(cfID, nil, oc, sc, time.Second, common.DefaultMode, ds, 2, nil)
 			s.Execute()
 			require.Equal(t, tc.moves, oc.OperatorSize() > 0)
 		})
 	}
+}
+
+func TestBalanceSchedulerCountOnlyDuringRollingUpgrade(t *testing.T) {
+	cfID, nm, oc, sc, ds, self := newDrainSchedulerTestHarness(t)
+	nm.GetAliveNodes()[self] = &node.Info{ID: self}
+	nm.GetAliveNodes()["legacy"] = &node.Info{ID: "legacy"}
+	for i := range 6 {
+		addReplicatingSpan(t, cfID, sc, int64(i+1), self)
+	}
+	tracker := replica.NewNodeLoadTracker()
+	sc.SetNodeLoadTracker(tracker)
+	s := NewBalanceScheduler(cfID, nil, oc, sc, time.Second, common.DefaultMode, ds, 2, nil)
+	current := &heartbeatpb.NodeHeartbeatResponse{
+		NodeLoadProtocolVersion: heartbeatpb.CurrentNodeLoadProtocolVersion,
+		NodeLoads:               []*heartbeatpb.NodeLoad{sinkNodeLoad(self.String(), 100), sinkNodeLoad("legacy", 0)},
+	}
+	tracker.ApplyGrant(current)
+	s.Execute()
+	require.Zero(t, oc.OperatorSize(), "resource-aware moves require dispatcher samples")
+
+	// The legacy peer has no dispatcher samples or resource reports. Neither
+	// the randomized deadline nor an old traffic cooldown should block counts.
+	s.trafficBalance.notBefore = time.Now().Add(time.Minute)
+	tracker.ApplyGrant(&heartbeatpb.NodeHeartbeatResponse{})
+	s.Execute()
+	require.Equal(t, 2, oc.OperatorSize())
+	require.Empty(t, s.trafficSources)
+	require.Empty(t, s.trafficBalance.pending)
+	for _, op := range oc.GetAllOperators() {
+		require.Equal(t, self, op.Schedule().To)
+		op.Check(self, &heartbeatpb.TableSpanStatus{CheckpointTs: 1, ComponentStatus: heartbeatpb.ComponentState_Stopped})
+		require.Equal(t, node.ID("legacy"), op.Schedule().To)
+		op.Check("legacy", &heartbeatpb.TableSpanStatus{CheckpointTs: 1, ComponentStatus: heartbeatpb.ComponentState_Working})
+		op.PostFinish()
+		oc.RemoveOp(op.ID())
+	}
+
+	s.trafficBalance.notBefore = time.Time{}
+	tracker.ApplyGrant(&heartbeatpb.NodeHeartbeatResponse{NodeLoadProtocolVersion: heartbeatpb.CurrentNodeLoadProtocolVersion})
+	require.False(t, tracker.CountOnly())
+	_, ok := tracker.Snapshot(nm.GetAliveNodes(), time.Now())
+	require.False(t, ok, "a legacy transition discards the previous snapshot")
+	require.Zero(t, s.schedulerDefaultGroup(2, ds.snapshot(), time.Now()), "wait for the upgraded cluster's first snapshot")
+	tracker.ApplyGrant(current)
+	require.Zero(t, s.schedulerDefaultGroup(2, ds.snapshot(), time.Now()), "missing dispatcher samples must block moves again")
 }
 
 func TestBalanceSchedulerUsesNodeTotalsAcrossChangefeeds(t *testing.T) {
@@ -467,6 +518,7 @@ func TestCountBalanceIgnoresEventStoreNoise(t *testing.T) {
 			s := NewBalanceScheduler(cfID, nil, oc, sc, time.Second, common.DefaultMode, ds, 5, nil)
 			s.Execute()
 			require.Equal(t, 1, oc.OperatorSize(), "a decayed burst must not indefinitely block idle count moves")
+			require.Zero(t, s.trafficBalance.countMoveGeneration, "idle count moves leave the snapshot available")
 		})
 	}
 }
@@ -641,6 +693,7 @@ func TestCountBalanceUsesResourceCheckedBatchBeforeTraffic(t *testing.T) {
 			s := NewBalanceScheduler(cfID, nil, oc, sc, time.Second, common.DefaultMode, ds, tc.budget, nil)
 			s.Execute()
 			require.Equal(t, tc.moves, oc.OperatorSize(), "count moves must respect both the batch budget and projected resource load")
+			require.NotZero(t, s.trafficBalance.countMoveGeneration)
 			require.Nil(t, s.trafficBalance.pending, "count moves must not start traffic pacing")
 			require.True(t, s.trafficBalance.notBefore.IsZero())
 		})
@@ -669,6 +722,7 @@ func TestTrafficBalanceRunsWhenCountMovesCannotProgress(t *testing.T) {
 	require.Equal(t, 1, oc.OperatorSize())
 	require.Equal(t, hot.ID, oc.GetAllOperators()[0].ID())
 	require.Same(t, oc.GetAllOperators()[0], s.trafficBalance.pending[0])
+	require.Zero(t, s.trafficBalance.countMoveGeneration, "rejected count candidates cannot consume the snapshot")
 }
 
 func TestTrafficBalanceAbsoluteFallback(t *testing.T) {
