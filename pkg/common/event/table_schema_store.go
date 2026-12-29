@@ -275,39 +275,43 @@ func (s *TableNameStore) AddEvent(event *DDLEvent) {
 func (s *TableNameStore) GetAllTableNames(ts uint64, needDroppedTableName bool) []*SchemaTableName {
 	// In non-mysqlSink cases, we have to send checkpointTs to the drop schema/tables so that consumer can know the schema/table is dropped.
 	tableNames := make([]*SchemaTableName, 0)
-	s.latestTableNameChanges.mutex.Lock()
-	if len(s.latestTableNameChanges.m) > 0 {
-		// update the existingTables with the latest table changes <= ts
-		for commitTs, tableNameChange := range s.latestTableNameChanges.m {
-			if commitTs <= ts {
-				if tableNameChange.DropDatabaseName != "" {
-					if needDroppedTableName {
-						tableNames = append(tableNames, &SchemaTableName{
-							SchemaName: tableNameChange.DropDatabaseName,
-						})
-					}
-					delete(s.existingTables, tableNameChange.DropDatabaseName)
-				} else {
-					// A multi-table RENAME can reuse a source name for another
-					// table. Remove all source names before adding the final names.
-					for _, dropName := range tableNameChange.DropName {
-						if needDroppedTableName {
-							tableNames = append(tableNames, &dropName)
-						}
-						delete(s.existingTables[dropName.SchemaName], dropName.TableName)
-						if len(s.existingTables[dropName.SchemaName]) == 0 {
-							delete(s.existingTables, dropName.SchemaName)
-						}
-					}
-					for _, addName := range tableNameChange.AddName {
-						s.Add(addName.SchemaName, addName.TableName)
-					}
-				}
-				delete(s.latestTableNameChanges.m, commitTs)
-			}
+	pending := s.latestTableNameChanges
+	pending.mutex.Lock()
+	// A checkpoint can cover several DDLs. Apply them in commit order so an
+	// earlier RENAME cannot add tables back after a later DROP DATABASE.
+	commitTsList := make([]uint64, 0, len(pending.m))
+	for commitTs := range pending.m {
+		if commitTs <= ts {
+			commitTsList = append(commitTsList, commitTs)
 		}
 	}
-	s.latestTableNameChanges.mutex.Unlock()
+	slices.Sort(commitTsList)
+	for _, commitTs := range commitTsList {
+		change := pending.m[commitTs]
+		delete(pending.m, commitTs)
+		if change.DropDatabaseName != "" {
+			if needDroppedTableName {
+				tableNames = append(tableNames, &SchemaTableName{SchemaName: change.DropDatabaseName})
+			}
+			delete(s.existingTables, change.DropDatabaseName)
+			continue
+		}
+		// A multi-table RENAME can reuse a source name for another
+		// table. Remove all source names before adding the final names.
+		for _, dropName := range change.DropName {
+			if needDroppedTableName {
+				tableNames = append(tableNames, &dropName)
+			}
+			delete(s.existingTables[dropName.SchemaName], dropName.TableName)
+			if len(s.existingTables[dropName.SchemaName]) == 0 {
+				delete(s.existingTables, dropName.SchemaName)
+			}
+		}
+		for _, addName := range change.AddName {
+			s.Add(addName.SchemaName, addName.TableName)
+		}
+	}
+	pending.mutex.Unlock()
 
 	// Reused names already receive this checkpoint as active tables.
 	tableNames = slices.DeleteFunc(tableNames, func(name *SchemaTableName) bool {

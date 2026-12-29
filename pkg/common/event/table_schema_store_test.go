@@ -224,25 +224,64 @@ func TestTableSchemaStoreCyclicRename(t *testing.T) {
 	a := SchemaTableName{SchemaName: "test", TableName: "a"}
 	b := SchemaTableName{SchemaName: "test", TableName: "b"}
 	tmp := SchemaTableName{SchemaName: "test", TableName: "tmp"}
-	store := NewTableSchemaStore([]*heartbeatpb.SchemaInfo{{
+	schemaInfos := []*heartbeatpb.SchemaInfo{{
 		SchemaName: "test",
 		Tables: []*heartbeatpb.TableInfo{
 			{TableID: 1, TableName: "a"},
 			{TableID: 2, TableName: "b"},
 		},
-	}}, common.KafkaSinkType, false)
+	}}
 
 	// RENAME TABLE a TO tmp, b TO a, tmp TO b
-	store.AddEvent(&DDLEvent{
+	rename := &DDLEvent{
 		FinishedTs: 10,
 		TableNameChange: &TableNameChange{
 			DropName: []SchemaTableName{a, b, tmp},
 			AddName:  []SchemaTableName{a, b},
 		},
+	}
+
+	t.Run("checkpoint after rename", func(t *testing.T) {
+		store := NewTableSchemaStore(schemaInfos, common.KafkaSinkType, false)
+		store.AddEvent(rename)
+		require.ElementsMatch(t, []*SchemaTableName{&a, &b, &tmp}, store.GetAllTableNames(10, true))
+		require.ElementsMatch(t, []*SchemaTableName{&a, &b}, store.GetAllTableNames(11, true))
 	})
 
-	require.ElementsMatch(t, []*SchemaTableName{&a, &b, &tmp}, store.GetAllTableNames(10, true))
-	require.ElementsMatch(t, []*SchemaTableName{&a, &b}, store.GetAllTableNames(11, true))
+	t.Run("drop database before the next checkpoint", func(t *testing.T) {
+		store := NewTableSchemaStore(schemaInfos, common.KafkaSinkType, false)
+		store.AddEvent(rename)
+		store.AddEvent(&DDLEvent{
+			FinishedTs:      20,
+			TableNameChange: &TableNameChange{DropDatabaseName: "test"},
+		})
+
+		// Dropped names receive one last checkpoint. None should remain active.
+		droppedSchema := SchemaTableName{SchemaName: "test"}
+		require.ElementsMatch(t, []*SchemaTableName{&a, &b, &tmp, &droppedSchema}, store.GetAllTableNames(20, true))
+		require.Empty(t, store.GetAllTableNames(21, true))
+	})
+}
+
+func TestTableSchemaStorePendingChangesInCommitOrder(t *testing.T) {
+	store := NewTableSchemaStore(nil, common.MysqlSinkType, true)
+	a := SchemaTableName{SchemaName: "test", TableName: "a"}
+	b := SchemaTableName{SchemaName: "test", TableName: "b"}
+	c := SchemaTableName{SchemaName: "test", TableName: "c"}
+
+	// Queue the first three DDLs in reverse order. At ts 30, both renames
+	// should have moved a to c and the DROP should still be pending.
+	store.AddEvent(&DDLEvent{FinishedTs: 30, TableNameChange: &TableNameChange{
+		DropName: []SchemaTableName{b}, AddName: []SchemaTableName{c},
+	}})
+	store.AddEvent(&DDLEvent{FinishedTs: 20, TableNameChange: &TableNameChange{
+		DropName: []SchemaTableName{a}, AddName: []SchemaTableName{b},
+	}})
+	store.AddEvent(&DDLEvent{FinishedTs: 10, TableNameChange: &TableNameChange{AddName: []SchemaTableName{a}}})
+	store.AddEvent(&DDLEvent{FinishedTs: 40, TableNameChange: &TableNameChange{DropName: []SchemaTableName{c}}})
+
+	require.ElementsMatch(t, []*SchemaTableName{&c}, store.GetAllTableNames(30, false))
+	require.Empty(t, store.GetAllTableNames(40, false))
 }
 
 func TestTableSchemaStoreNonMysqlTableIDsBootstrapOnly(t *testing.T) {
