@@ -60,16 +60,15 @@ func TestScheduleControllerSharesCountMoveSnapshot(t *testing.T) {
 			}
 			// Disable timer gating so each Execute checks the snapshot immediately.
 			sc := NewScheduleController(m.changefeedID, 10, operators[0], operators[1], controllers[0], controllers[1], 0, nil, nil, scheduler.NewDrainState(), 10)
-			publish := func(generation uint64, a, b float64) {
+			publish := func(a, b float64) {
 				source, target := resource.Load{resource.Sink: a}, resource.Load{resource.Sink: b}
 				tracker.ApplyGrant(&heartbeatpb.NodeHeartbeatResponse{
 					NodeLoadProtocolVersion: heartbeatpb.CurrentNodeLoadProtocolVersion,
-					NodeLoadGeneration:      generation,
 					NodeLoads:               []*heartbeatpb.NodeLoad{source.ToNodeLoad(self.String(), source), target.ToNodeLoad("target", target)},
 				})
 			}
 			// One move improves 240/180 to 200/220. Two would overshoot to 160/260.
-			publish(1, 240, 180)
+			publish(240, 180)
 			sc.GetScheduler(names[first]).Execute()
 			require.Equal(t, 1, operators[first].OperatorSize())
 			other := sc.GetScheduler(names[1-first])
@@ -78,13 +77,10 @@ func TestScheduleControllerSharesCountMoveSnapshot(t *testing.T) {
 			tracker.ApplyGrant(&heartbeatpb.NodeHeartbeatResponse{NodeLoadProtocolVersion: heartbeatpb.CurrentNodeLoadProtocolVersion})
 			other.Execute()
 			require.Zero(t, operators[1-first].OperatorSize(), "lease-only grants cannot release the second mode")
-			publish(1, 240, 180)
-			other.Execute()
-			require.Zero(t, operators[1-first].OperatorSize(), "a cached snapshot cannot be spent twice")
-			publish(2, 200, 220)
+			publish(200, 220)
 			other.Execute()
 			require.Zero(t, operators[1-first].OperatorSize(), "the updated load no longer permits a move")
-			publish(3, 300, 180)
+			publish(300, 180)
 			other.Execute()
 			require.Equal(t, 1, operators[1-first].OperatorSize(), "a new useful snapshot permits the second mode to move")
 		})

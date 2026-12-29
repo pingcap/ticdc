@@ -42,6 +42,7 @@ type captureLeaseNodeState struct {
 	lastRequestSeq     uint64
 	load               nodeLoadState
 	lastLoadSnapshotAt time.Time
+	lastLoadGen        uint64
 }
 
 type pendingWitnessChallenge struct {
@@ -280,11 +281,6 @@ func (c *captureWriteLeaseController) newGrant(
 	if c.p2pLeaseEnabled {
 		leaseDurationMs = uint64(writelease.P2PLeaseDuration.Milliseconds())
 	}
-	loads := c.nodeLoadSnapshot(target, now)
-	var generation uint64
-	if len(loads) > 0 {
-		generation = c.nodeLoadGeneration
-	}
 	return messaging.NewSingleTargetMessage(
 		target,
 		messaging.MaintainerManagerTopic,
@@ -293,8 +289,7 @@ func (c *captureWriteLeaseController) newGrant(
 			TargetNodeEpoch:         targetNodeEpoch,
 			RequestSeq:              requestSeq,
 			LeaseDurationMs:         leaseDurationMs,
-			NodeLoads:               loads,
-			NodeLoadGeneration:      generation,
+			NodeLoads:               c.nodeLoadSnapshot(target, now),
 			NodeLoadProtocolVersion: c.nodeLoadProtocolVersion,
 		},
 	)
@@ -333,6 +328,12 @@ func (c *captureWriteLeaseController) nodeLoadSnapshot(target node.ID, now time.
 		c.cachedNodeLoads = loads
 		c.nodeLoadGeneration++
 	}
+	// Attach each cached view at most once per recipient. Skipping a repeat
+	// must not delay delivery of the next snapshot.
+	if state.lastLoadGen == c.nodeLoadGeneration {
+		return nil
+	}
+	state.lastLoadGen = c.nodeLoadGeneration
 	state.lastLoadSnapshotAt = now
 	return c.cachedNodeLoads
 }

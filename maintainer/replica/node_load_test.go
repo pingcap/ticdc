@@ -77,7 +77,6 @@ func TestNodeLoadGenerationSurvivesCoordinatorChange(t *testing.T) {
 	load := resource.Load{resource.Sink: 100}
 	grant := &heartbeatpb.NodeHeartbeatResponse{
 		NodeLoadProtocolVersion: heartbeatpb.CurrentNodeLoadProtocolVersion,
-		NodeLoadGeneration:      1,
 		NodeLoads:               []*heartbeatpb.NodeLoad{load.ToNodeLoad("a", load)},
 	}
 	tracker.ApplyGrant(grant)
@@ -87,7 +86,7 @@ func TestNodeLoadGenerationSurvivesCoordinatorChange(t *testing.T) {
 	tracker.ApplyGrant(grant)
 	next, ok := tracker.Snapshot(nodes, time.Now())
 	require.True(t, ok)
-	require.Greater(t, next.Generation, first.Generation, "the next coordinator can restart at generation one")
+	require.Equal(t, first.Generation+1, next.Generation, "a new coordinator must not reuse a consumed local generation")
 }
 
 func TestNodeLoadTrackerPublishesBothViewsAtomically(t *testing.T) {

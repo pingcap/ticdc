@@ -241,9 +241,6 @@ message NodeHeartbeatResponse {
     // Zero keeps count balancing until every active capture has advertised
     // support for the cluster's node load protocol.
     uint32 node_load_protocol_version = 7;
-    // Identifies one cached snapshot within this coordinator's term.
-    // Zero when the grant carries no snapshot.
-    uint64 node_load_generation = 8;
 }
 
 // SetNodeLivenessRequest asks a node to transition its local liveness.

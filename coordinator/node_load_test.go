@@ -45,19 +45,16 @@ func TestNodeLoadGrantReusesSnapshot(t *testing.T) {
 	hb.NodeLoad = rateNodeLoad(1, 100, 200, 300)
 	c.handleHeartbeat("a", hb, nil)
 	first := requireWriteLeaseResponse(t, c.handleHeartbeat("b", hb, nil)[0])
-	require.NotZero(t, first.NodeLoadGeneration)
 	firstLoad := requireNodeLoad(t, first.NodeLoads, "a")
 	c.updateClusterMode([]node.ID{"b", "a"})
 	second := requireWriteLeaseResponse(t, c.handleHeartbeat("a", newWriteLeaseHeartbeat(1, 2), nil)[0])
 	require.Same(t, firstLoad, requireNodeLoad(t, second.NodeLoads, "a"), "each recipient can receive the same immutable vector")
-	require.Equal(t, first.NodeLoadGeneration, second.NodeLoadGeneration)
 
 	now = now.Add(500 * time.Millisecond)
 	hb = newWriteLeaseHeartbeat(1, 2)
 	hb.NodeLoad = rateNodeLoad(1, 999, 999, 999) // Same cached sample.
 	second = requireWriteLeaseResponse(t, c.handleHeartbeat("b", hb, nil)[0])
 	require.Empty(t, second.NodeLoads)
-	require.Zero(t, second.NodeLoadGeneration)
 	require.Same(t, firstLoad, requireNodeLoad(t, c.cachedNodeLoads, "a"))
 	now = now.Add(500 * time.Millisecond)
 	hb = newWriteLeaseHeartbeat(1, 3)
@@ -71,12 +68,18 @@ func TestNodeLoadGrantReusesSnapshot(t *testing.T) {
 	second = requireWriteLeaseResponse(t, c.handleHeartbeat("b", newWriteLeaseHeartbeat(1, 4), nil)[0])
 	require.NotEmpty(t, second.NodeLoads)
 	updated := requireNodeLoad(t, second.NodeLoads, "a")
-	require.Greater(t, second.NodeLoadGeneration, first.NodeLoadGeneration)
-	updatedGeneration := second.NodeLoadGeneration
 	require.NotSame(t, firstLoad, updated)
 	require.InDelta(t, 100+200*(1-math.Exp(-0.1)), updated.Resources[0].BytesPerSecond, 1e-9)
 	require.Equal(t, float64(300), updated.LatestResources[0].BytesPerSecond, "the latest window must remain unsmoothed")
 	require.Equal(t, float64(100), firstLoad.Resources[0].BytesPerSecond, "old responses stay immutable")
+
+	// Even when the interval has elapsed, only a new snapshot is eligible.
+	now = now.Add(nodeLoadSnapshotInterval)
+	repeated := requireWriteLeaseResponse(t, c.handleHeartbeat("b", newWriteLeaseHeartbeat(1, 5), nil)[0])
+	require.Empty(t, repeated.NodeLoads)
+	require.Equal(t, heartbeatpb.CurrentNodeLoadProtocolVersion, repeated.NodeLoadProtocolVersion)
+	require.Equal(t, now.Add(-nodeLoadSnapshotInterval), c.nodes["b"].lastLoadSnapshotAt)
+
 	// The heartbeat arrives exactly at b's expiry boundary. Processing it
 	// takes time, but its grant must use the same timestamp as the sample.
 	now = time.Unix(100, 0).Add(nodeLoadStaleThreshold)
@@ -85,14 +88,14 @@ func TestNodeLoadGrantReusesSnapshot(t *testing.T) {
 		now = now.Add(time.Nanosecond)
 		return at
 	}
-	hb.WriteLeaseRequestSeq = 4
+	hb = newWriteLeaseHeartbeat(1, 4)
+	hb.NodeLoad = rateNodeLoad(3, 300, 200, 300)
 	messages := c.handleHeartbeat("a", hb, nil)
 	require.Len(t, messages, 1)
 	second = requireWriteLeaseResponse(t, messages[0])
 	require.NotEmpty(t, second.NodeLoads)
-	require.Equal(t, updatedGeneration, second.NodeLoadGeneration, "resending a cached view preserves its generation")
 	// b is already due for a snapshot, so only expiry can suppress it.
-	messages = c.handleHeartbeat("b", newWriteLeaseHeartbeat(1, 5), nil)
+	messages = c.handleHeartbeat("b", newWriteLeaseHeartbeat(1, 6), nil)
 	require.Len(t, messages, 1)
 	second = requireWriteLeaseResponse(t, messages[0])
 	require.Empty(t, second.NodeLoads, "cached vectors must expire at their oldest sample")

@@ -51,7 +51,6 @@ func TestNodeHeartbeatResponseRemoteRoundTrip(t *testing.T) {
 		LeaseDurationMs:         5000,
 		NodeLoads:               []*heartbeatpb.NodeLoad{rates.ToNodeLoad("capture", rates)},
 		NodeLoadProtocolVersion: heartbeatpb.CurrentNodeLoadProtocolVersion,
-		NodeLoadGeneration:      42,
 	}
 	require.NoError(t, sender.SendCommand(
 		NewSingleTargetMessage(receiver.id, MaintainerManagerTopic, response),

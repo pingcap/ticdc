@@ -38,11 +38,10 @@ type NodeLoadSnapshot struct {
 // NodeLoadTracker shares an immutable coordinator snapshot among all maintainers
 // on a capture. It contains node totals only, never dispatcher placement.
 type NodeLoadTracker struct {
-	mu                    sync.RWMutex
-	snapshot              NodeLoadSnapshot
-	coordinatorGeneration uint64
-	updatedAt             time.Time
-	enabled               bool
+	mu        sync.RWMutex
+	snapshot  NodeLoadSnapshot
+	updatedAt time.Time
+	enabled   bool
 }
 
 func NewNodeLoadTracker() *NodeLoadTracker {
@@ -71,10 +70,9 @@ func (t *NodeLoadTracker) reset(enabled bool) {
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	// A new coordinator can reuse wire generations. Keep the local counter
-	// monotonic so its first snapshot cannot collide with a consumed one.
+	// Keep the local generation monotonic across coordinator and mode changes.
 	t.snapshot.Rates, t.snapshot.Latest = nil, nil
-	t.updatedAt, t.coordinatorGeneration = time.Time{}, 0
+	t.updatedAt = time.Time{}
 	t.enabled = enabled
 }
 
@@ -95,17 +93,14 @@ func (t *NodeLoadTracker) ApplyGrant(grant *heartbeatpb.NodeHeartbeatResponse) {
 		t.mu.Unlock()
 		return
 	}
-	t.replace(grant.NodeLoads, grant.NodeLoadGeneration)
+	t.Replace(grant.NodeLoads)
 }
 
-// Replace publishes a standalone snapshot for a cluster with reporting enabled.
+// Replace publishes a validated snapshot and its local generation together.
 func (t *NodeLoadTracker) Replace(loads []*heartbeatpb.NodeLoad) {
-	if t != nil && len(loads) != 0 {
-		t.replace(loads, 0)
+	if t == nil || len(loads) == 0 {
+		return
 	}
-}
-
-func (t *NodeLoadTracker) replace(loads []*heartbeatpb.NodeLoad, generation uint64) {
 	rates := make(map[node.ID]resource.Load, len(loads))
 	latest := make(map[node.ID]resource.Load, len(loads))
 	for _, load := range loads {
@@ -134,12 +129,7 @@ func (t *NodeLoadTracker) replace(loads []*heartbeatpb.NodeLoad, generation uint
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.enabled = true
-	// Repeated delivery of the cached view refreshes its receipt time only.
-	// A snapshot without a wire generation is a standalone publication.
-	if generation == 0 || generation != t.coordinatorGeneration {
-		t.snapshot.Generation++
-		t.coordinatorGeneration = generation
-	}
+	t.snapshot.Generation++
 	t.snapshot.Rates, t.snapshot.Latest, t.updatedAt = rates, latest, time.Now()
 }
 

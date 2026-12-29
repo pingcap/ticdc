@@ -112,16 +112,17 @@ an atomic measurement of all nodes at one instant. Local projections are not
 reservations and are not published back to the Coordinator. Other Maintainers
 continue using observations until the next accepted sample.
 
-Each capture can receive a complete snapshot on its first eligible grant
-and then at most once every two seconds. The Coordinator checks this interval
-before validating the view. Within the same mode, a grant without a snapshot
-leaves the local view and its original deadline unchanged, whether the interval
-has yet to elapse or a complete snapshot is unavailable.
+The Coordinator attaches each cached snapshot at most once per capture,
+with at least two seconds between snapshots for that capture. It records the
+cache generation for each recipient when constructing the grant. Skipping a
+duplicate leaves the next delivery deadline unchanged. If a grant is lost,
+the recipient waits for the next snapshot.
 
-Grants can share one immutable snapshot until a new sample or membership
-change invalidates it. The earliest sample expiry determines its deadline
-at the Coordinator. A capture that changes Coordinator clears its local view
-immediately.
+Different captures can receive the same immutable snapshot until a new sample
+or a membership change invalidates it. The earliest sample expiry determines
+its deadline at the Coordinator. Within the same mode, a grant without a
+snapshot leaves the local view and its original deadline unchanged. A capture
+that changes Coordinator clears its local view immediately.
 
 ## 3. Resource model and measurement
 
@@ -244,7 +245,6 @@ and the latest unsmoothed window for each node.
 | `NodeLoad.latest_resources[]` | Unset. | Latest unsmoothed rates, using the same resource dimensions as `resources`. |
 | `NodeLoad.sample_seq` | A positive ID identifies one cached sample. Zero means the sampling window is incomplete. | Unset. |
 | `NodeHeartbeatResponse.node_load_protocol_version` | Not applicable. | Zero selects count balancing. Version 1 requires a fresh and complete view. |
-| `NodeHeartbeatResponse.node_load_generation` | Not applicable. | The Coordinator assigns a generation when it rebuilds a snapshot and reuses it on cached deliveries. |
 | `NodeHeartbeatResponse.node_loads` | Not applicable. | A complete snapshot replaces the local view. Within the same mode an empty list leaves it untouched. |
 
 The report carries no window duration or absolute sample timestamp. Nodes use
@@ -571,9 +571,9 @@ When a count batch admits a move with positive sink traffic, the shared
 state records the snapshot generation. The batch can continue using its
 projected rates. Both modes then wait for a newer snapshot before balancing
 the default group again. Rejected moves and idle-only batches leave the
-snapshot available. Empty grants and repeated deliveries of a cached snapshot
-do not advance the generation. The tracker keeps a local counter across
-Coordinator changes so that a new Coordinator can restart its own numbering.
+snapshot available. The tracker increments its local generation only when
+it publishes a valid, nonempty snapshot, even if the rates are unchanged.
+The counter remains monotonic across Coordinator and scheduling mode changes.
 
 A new snapshot allows another check even if the previous count operators
 are still running. Its samples may predate the effects of those moves.
