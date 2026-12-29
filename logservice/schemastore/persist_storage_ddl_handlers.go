@@ -326,7 +326,7 @@ var allDDLHandlers = map[model.ActionType]*persistStorageDDLHandler{
 		updateSchemaMetadataFunc:   updateSchemaMetadataForCreateView,
 		iterateEventTablesFunc:     iterateEventTablesIgnore,
 		extractTableInfoFunc:       extractTableInfoFuncIgnore,
-		buildDDLEventFunc:          buildDDLEventForCreateView,
+		buildDDLEventFunc:          buildDDLEventForView,
 	},
 	model.ActionModifyTableCharsetAndCollate: {
 		buildPersistedDDLEventFunc: buildPersistedDDLEventForNormalDDLOnSingleTable,
@@ -353,7 +353,7 @@ var allDDLHandlers = map[model.ActionType]*persistStorageDDLHandler{
 		updateSchemaMetadataFunc:   updateSchemaMetadataForDropTable,
 		iterateEventTablesFunc:     iterateEventTablesIgnore,
 		extractTableInfoFunc:       extractTableInfoFuncIgnore,
-		buildDDLEventFunc:          buildDDLEventForDropView,
+		buildDDLEventFunc:          buildDDLEventForView,
 	},
 	model.ActionRecoverTable: {
 		buildPersistedDDLEventFunc: buildPersistedDDLEventForCreateTable,
@@ -750,9 +750,11 @@ func buildPersistedDDLEventForCreateView(args buildPersistedDDLEventFuncArgs) (P
 	event := buildPersistedDDLEventCommon(args)
 	event.SchemaName = getSchemaName(args.databaseMap, event.SchemaID)
 	event.TableName = resolveViewName(args)
-	// CREATE OR REPLACE VIEW invalidates the previous view ID.
-	if oldID, ok := findTableIDByName(args.tableMap, event.SchemaID, event.TableName); ok {
+	// CREATE OR REPLACE VIEW removes the old view in the same job. Keep its
+	// spelling because a case-sensitive rule can match only the old name.
+	if oldID, ok := findTableIDByName(args.tableMap, event.SchemaID, event.TableName); ok && args.tableMap[oldID].IsView {
 		event.ExtraTableID = oldID
+		event.ExtraTableName = args.tableMap[oldID].Name
 	}
 	return event, nil
 }
@@ -3057,33 +3059,45 @@ func buildDDLEventForDropPartition(rawEvent *PersistedDDLEvent, tableFilter filt
 	return ddlEvent, true, err
 }
 
-func buildDDLEventForCreateView(rawEvent *PersistedDDLEvent, tableFilter filter.Filter, tableID int64) (commonEvent.DDLEvent, bool, error) {
-	ddlEvent, ok, err := buildDDLEventCommon(rawEvent, tableFilter, WithoutTiDBOnly)
-	if err != nil {
-		return commonEvent.DDLEvent{}, false, err
+func buildDDLEventForView(rawEvent *PersistedDDLEvent, tableFilter filter.Filter, tableID int64) (commonEvent.DDLEvent, bool, error) {
+	dropReplacedView := rawEvent.ExtraTableName != "" && tableFilter != nil &&
+		tableFilter.ShouldIgnoreTable(rawEvent.SchemaName, rawEvent.TableName)
+	if dropReplacedView {
+		// CREATE VIEW appears in every table's history, but only the DDL
+		// dispatcher should execute the DROP when the view leaves the filter.
+		if tableID != common.DDLSpanTableID {
+			return commonEvent.DDLEvent{}, false, nil
+		}
+		// Apply table rules to the old name. Event filters still need the
+		// original CREATE OR REPLACE VIEW statement and its DDL type.
+		oldView := *rawEvent
+		oldView.TableID = rawEvent.ExtraTableID
+		oldView.TableName = rawEvent.ExtraTableName
+		oldView.TableInfo = &model.TableInfo{
+			ID:   oldView.TableID,
+			Name: ast.NewCIStr(oldView.TableName),
+			View: &model.ViewInfo{},
+		}
+		rawEvent = &oldView
 	}
-	if !ok {
-		return ddlEvent, false, err
-	}
-	ddlEvent.BlockedTables = &commonEvent.InfluencedTables{
-		InfluenceType: commonEvent.InfluenceTypeAll,
-	}
-	return ddlEvent, true, err
-}
 
-func buildDDLEventForDropView(rawEvent *PersistedDDLEvent, tableFilter filter.Filter, tableID int64) (commonEvent.DDLEvent, bool, error) {
 	ddlEvent, ok, err := buildDDLEventCommon(rawEvent, tableFilter, WithoutTiDBOnly)
-	if err != nil {
-		return commonEvent.DDLEvent{}, false, err
-	}
-	if !ok {
+	if err != nil || !ok {
 		return ddlEvent, false, err
 	}
-	ddlEvent.BlockedTables = &commonEvent.InfluencedTables{
-		InfluenceType: commonEvent.InfluenceTypeNormal,
-		TableIDs:      []int64{common.DDLSpanTableID},
+	if dropReplacedView {
+		ddlEvent.Type = byte(model.ActionDropView)
+		ddlEvent.Query = fmt.Sprintf("DROP VIEW %s", common.QuoteSchema(ddlEvent.SchemaName, ddlEvent.TableName))
 	}
-	return ddlEvent, true, err
+	if ddlEvent.GetDDLType() == model.ActionDropView {
+		ddlEvent.BlockedTables = &commonEvent.InfluencedTables{
+			InfluenceType: commonEvent.InfluenceTypeNormal,
+			TableIDs:      []int64{common.DDLSpanTableID},
+		}
+	} else {
+		ddlEvent.BlockedTables = &commonEvent.InfluencedTables{InfluenceType: commonEvent.InfluenceTypeAll}
+	}
+	return ddlEvent, true, nil
 }
 
 func buildDDLEventForTruncateAndReorganizePartition(rawEvent *PersistedDDLEvent, tableFilter filter.Filter, tableID int64) (commonEvent.DDLEvent, bool, error) {

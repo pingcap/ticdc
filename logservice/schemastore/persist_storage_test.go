@@ -5265,12 +5265,13 @@ func TestBuildSchemaAndViewDDLEvents(t *testing.T) {
 		helper := commonEvent.NewEventTestHelper(t)
 		t.Cleanup(helper.Close)
 		helper.DDL2Job("CREATE DATABASE view_lifecycle")
-		create := helper.DDL2Job("CREATE VIEW view_lifecycle.v AS SELECT 1 AS id")
-		replace := helper.DDL2Job("CREATE OR REPLACE VIEW view_lifecycle.v AS SELECT 2 AS id")
+		src := helper.DDL2Job("CREATE TABLE view_lifecycle.src (id INT PRIMARY KEY)")
+		create := helper.DDL2Job("CREATE VIEW view_lifecycle.openorders AS SELECT id FROM view_lifecycle.src")
+		replace := helper.DDL2Job("CREATE OR REPLACE VIEW view_lifecycle.OpenOrders AS SELECT 2 AS id")
 		path := t.TempDir()
 		storage := newPersistentStorageForTest(path, []mockDBInfo{{
 			dbInfo: &model.DBInfo{ID: create.SchemaID, Name: ast.NewCIStr("view_lifecycle")},
-			tables: []*model.TableInfo{create.BinlogInfo.TableInfo},
+			tables: []*model.TableInfo{src.BinlogInfo.TableInfo, create.BinlogInfo.TableInfo},
 		}})
 		t.Cleanup(func() { require.NoError(t, storage.close()) })
 		storage.kvStorage = helper.Storage()
@@ -5280,7 +5281,64 @@ func TestBuildSchemaAndViewDDLEvents(t *testing.T) {
 		require.NoError(t, storage.close())
 		storage = loadPersistentStorageFromPathForTest(path, replace.BinlogInfo.FinishedTS+1)
 		require.NotContains(t, storage.tableMap, create.TableID)
-		assertPhysicalTableIDs(t, storage, replace.BinlogInfo.FinishedTS, nil)
+		require.Contains(t, storage.tableMap, replace.TableID)
+		require.Equal(t, "OpenOrders", storage.tableMap[replace.TableID].Name)
+		assertPhysicalTableIDs(t, storage, replace.BinlogInfo.FinishedTS, []int64{src.TableID})
+
+		for _, tc := range []struct {
+			name, rule string
+			action     model.ActionType
+			ignoreSQL  bool
+		}{
+			{"old name only", "view_lifecycle.openorders", model.ActionDropView, false},
+			{"new name only", "view_lifecycle.OpenOrders", model.ActionCreateView, false},
+			{"both names", "view_lifecycle.*", model.ActionCreateView, false},
+			{"neither name", "view_lifecycle.other", model.ActionNone, false},
+			{"ignore replacement", "view_lifecycle.openorders", model.ActionDropView, true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg := &config.FilterConfig{Rules: []string{"view_lifecycle.src", tc.rule}}
+				if tc.ignoreSQL {
+					cfg.EventFilters = []*config.EventFilterRule{{
+						Matcher: []string{tc.rule}, IgnoreSQL: []string{"^CREATE OR REPLACE"},
+					}}
+				}
+				f, err := filter.NewFilter(cfg, "UTC", true, false)
+				require.NoError(t, err)
+				events, err := storage.fetchTableTriggerDDLEvents(f, nil, 0, 0, 10)
+				require.NoError(t, err)
+				tableEvents, err := storage.fetchTableDDLEvents(
+					common.NewDispatcherID(), src.TableID, f, nil, 0, replace.BinlogInfo.FinishedTS)
+				require.NoError(t, err)
+				if tc.action == model.ActionNone {
+					require.Empty(t, events)
+					require.Empty(t, tableEvents)
+					return
+				}
+				require.Len(t, events, 1)
+				ddl := &events[0]
+				require.NotNil(t, ddl.TableInfo)
+				require.NotNil(t, ddl.BlockedTables)
+				require.Equal(t, tc.action, ddl.GetDDLType())
+				require.Equal(t, tc.ignoreSQL, ddl.NotSync)
+				require.Equal(t, ddl.TableName, ddl.TableInfo.GetTableName())
+				if tc.action == model.ActionDropView {
+					require.Equal(t, create.TableID, ddl.GetTableID())
+					require.Equal(t, "openorders", ddl.TableName)
+					require.Equal(t, "DROP VIEW `view_lifecycle`.`openorders`", ddl.Query)
+					require.Equal(t, commonEvent.InfluenceTypeNormal, ddl.BlockedTables.InfluenceType)
+					require.Equal(t, []int64{common.DDLSpanTableID}, ddl.BlockedTables.TableIDs)
+					require.Empty(t, tableEvents)
+				} else {
+					require.Equal(t, replace.TableID, ddl.GetTableID())
+					require.Equal(t, "OpenOrders", ddl.TableName)
+					require.Contains(t, ddl.Query, "OR REPLACE")
+					require.Equal(t, commonEvent.InfluenceTypeAll, ddl.BlockedTables.InfluenceType)
+					require.Len(t, tableEvents, 1)
+					require.Equal(t, ddl.Query, tableEvents[0].Query)
+				}
+			})
+		}
 	})
 	t.Run("recover schema with view", func(t *testing.T) {
 		view := newEligibleTableInfoForTest(500, "v")
