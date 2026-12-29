@@ -238,7 +238,6 @@ message NodeHeartbeatResponse {
     WriteLeaseWitnessChallenge witness_challenge = 5;
     // Omitted when no complete snapshot is due. Receivers keep the original expiry.
     repeated NodeLoad node_loads = 6;
-    reserved 7;
 }
 
 // SetNodeLivenessRequest asks a node to transition its local liveness.
@@ -566,18 +565,16 @@ enum ResourceType {
 // Captures report local window rates in bytes per second.
 message ResourceUsage {
     ResourceType resource = 1;
-    reserved 2;
-    double bytes_per_second = 3;
+    double bytes_per_second = 2;
 }
 
 message NodeLoad {
     string node_id = 1;
-    reserved 2, 3;
     // Raw window rates in requests, smoothed rates in responses.
-    repeated ResourceUsage resources = 4;
+    repeated ResourceUsage resources = 2;
     // Positive sequences identify completed sampling windows in requests.
     // Zero signals a new baseline without a valid window.
-    uint64 sample_seq = 5;
+    uint64 sample_seq = 3;
     // Responses include the latest unsmoothed rates for the same resources.
-    repeated ResourceUsage latest_resources = 6;
+    repeated ResourceUsage latest_resources = 4;
 }
