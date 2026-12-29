@@ -34,6 +34,11 @@ import (
 	"github.com/pingcap/ticdc/pkg/node"
 	"github.com/pingcap/ticdc/pkg/pdutil"
 	"github.com/pingcap/ticdc/pkg/scheduler"
+<<<<<<< HEAD
+=======
+	"github.com/pingcap/ticdc/pkg/txnutil/gc"
+	"github.com/pingcap/ticdc/pkg/util"
+>>>>>>> d5eca774c (coordinator: remove stale Next-Gen keyspace GC protection (#7101))
 	"github.com/pingcap/ticdc/server/watcher"
 	"github.com/pingcap/ticdc/utils/chann"
 	"github.com/pingcap/ticdc/utils/threadpool"
@@ -48,6 +53,7 @@ const (
 	nodeChangeHandlerID           = "coordinator-controller"
 	createChangefeedMaxRetry      = 10
 	createChangefeedRetryInterval = 5 * time.Second
+	stopChangefeedWaitInterval    = time.Second
 )
 
 // Controller schedules and balance changefeeds, there are 3 main components:
@@ -86,14 +92,45 @@ type Controller struct {
 
 	changefeedChangeCh chan []*changefeedChange
 	apiLock            sync.RWMutex
+<<<<<<< HEAD
+=======
+
+	beforeAdvanceMoveOriginCheckpoint func() // Test hook while apiLock is held.
+
+	drainController *drain.Controller
+	writeLease      *captureWriteLeaseController
+
+	// drainSession is the in-memory drain state machine for v1 drain API.
+	// Only one drain session is allowed at a time.
+	drainSessionMu sync.Mutex
+	drainSession   *drainSession
+	// maxObservedDrainEpoch tracks the highest epoch reported by drain protocol
+	// participants, including empty clear targets. It keeps future drain
+	// fencing tokens compatible with old UnixNano-based epochs after rolling
+	// patch or owner failover.
+	maxObservedDrainEpoch uint64
+	// lastGeneratedDrainEpoch keeps epochs strictly increasing within one owner.
+	lastGeneratedDrainEpoch uint64
+	// drainClearState keeps a clearing tombstone after target membership removal
+	// closes the active drain session. It lets coordinator resend the clear
+	// request until all nodes confirm they have dropped the stale drain target
+	// for that epoch.
+	drainClearState *drainClearState
+	// drainCompleted keeps the last successfully completed drain target after
+	// membership removal closed the active session. It preserves v1 API polling
+	// semantics so late polls still observe success instead of capture-not-exist.
+	drainCompleted *drainCompletedState
+>>>>>>> d5eca774c (coordinator: remove stale Next-Gen keyspace GC protection (#7101))
 }
 
 type changefeedChange struct {
-	changefeedID common.ChangeFeedID
-	changefeed   *changefeed.Changefeed
-	state        config.FeedState
-	changeType   ChangeType
-	err          *config.RunningError
+	changefeedID   common.ChangeFeedID
+	changefeed     *changefeed.Changefeed
+	state          config.FeedState
+	changeType     ChangeType
+	err            *config.RunningError
+	heartbeatEpoch uint64
+	gcCheck        *gcCheckSnapshot
 }
 
 func newChangefeedChange(changefeed *changefeed.Changefeed, state config.FeedState, changeType ChangeType, err *config.RunningError) *changefeedChange {
@@ -450,7 +487,23 @@ func (c *Controller) handleSingleMaintainerStatus(
 	status *heartbeatpb.MaintainerStatus,
 	cfID common.ChangeFeedID,
 ) *changefeedChange {
+<<<<<<< HEAD
 	// Update the operator status first
+=======
+	cf := c.getChangefeed(cfID)
+	// A paused creation remains new across resume/restart until a current owner
+	// reports successful bootstrap and the acknowledgement is durably stored.
+	if cf != nil && util.GetOrZero(cf.GetInfo().BootstrapPending) &&
+		status.State == heartbeatpb.ComponentState_Working && status.BootstrapDone {
+		if !c.markChangefeedBootstrapped(cf, from, status.MaintainerEpoch) {
+			return nil
+		}
+	}
+	handoffCheckpointAdvanced := c.advanceMoveOriginCheckpoint(cf, from, status)
+
+	// Do not finish the add operator before the initial marker is persisted;
+	// advance a move only after its handoff checkpoint is visible.
+>>>>>>> d5eca774c (coordinator: remove stale Next-Gen keyspace GC protection (#7101))
 	c.operatorController.UpdateOperatorStatus(cfID, from, status)
 
 	cf := c.getChangefeed(cfID)
@@ -459,12 +512,59 @@ func (c *Controller) handleSingleMaintainerStatus(
 		return nil
 	}
 
+<<<<<<< HEAD
+=======
+	epoch := cf.GetInfo().Epoch
+	if !common.MaintainerEpochMatches(status.MaintainerEpoch, epoch) {
+		// A move bumps the owner epoch before the old maintainer is stopped. Its
+		// fenced terminal report is therefore expected to carry the previous
+		// epoch. Preserve the final committed checkpoint before adding the new
+		// owner, while continuing to reject all other stale-epoch reports.
+		if handoffCheckpointAdvanced {
+			log.Info("advance checkpoint from stopping maintainer",
+				zap.Stringer("changefeedID", cfID),
+				zap.Stringer("nodeID", from),
+				zap.Uint64("checkpointTs", status.CheckpointTs),
+				zap.Uint64("statusMaintainerEpoch", status.MaintainerEpoch),
+				zap.Uint64("currentMaintainerEpoch", cf.GetInfo().Epoch))
+			return newChangefeedChange(cf, cf.GetInfo().State, ChangeTs, nil)
+		}
+
+		log.Warn("drop stale maintainer status",
+			zap.Stringer("changefeed", cfID),
+			zap.Stringer("node", from),
+			zap.Uint64("statusMaintainerEpoch", status.MaintainerEpoch),
+			zap.Uint64("currentMaintainerEpoch", cf.GetInfo().Epoch))
+		return nil
+	}
+>>>>>>> d5eca774c (coordinator: remove stale Next-Gen keyspace GC protection (#7101))
 	if !c.validateMaintainerNode(cf, from, cfID) {
 		return nil
 	}
 
-	change := c.updateChangefeedStatus(cf, cfID, status)
-	return change
+	return c.updateChangefeedStatus(cf, cfID, status, epoch)
+}
+
+func (c *Controller) advanceMoveOriginCheckpoint(
+	cf *changefeed.Changefeed,
+	from node.ID,
+	status *heartbeatpb.MaintainerStatus,
+) bool {
+	if cf == nil || status.State == heartbeatpb.ComponentState_Working {
+		return false
+	}
+	// Pause can replace the move and resume can rewind the checkpoint on the
+	// same changefeed. Keep both checks and the update atomic with those APIs.
+	c.apiLock.RLock()
+	defer c.apiLock.RUnlock()
+	if !c.operatorController.AcceptsMoveOriginStopStatus(cf.ID, from, status) ||
+		!c.validateMaintainerNode(cf, from, cf.ID) {
+		return false
+	}
+	if c.beforeAdvanceMoveOriginCheckpoint != nil {
+		c.beforeAdvanceMoveOriginCheckpoint()
+	}
+	return cf.AdvanceCheckpointTs(status.CheckpointTs)
 }
 
 func (c *Controller) handleNonExistentChangefeed(
@@ -514,8 +614,9 @@ func (c *Controller) updateChangefeedStatus(
 	cf *changefeed.Changefeed,
 	cfID common.ChangeFeedID,
 	status *heartbeatpb.MaintainerStatus,
+	epoch uint64,
 ) *changefeedChange {
-	changed, state, err := cf.UpdateStatus(status)
+	changed, state, err := cf.UpdateStatusForEpoch(epoch, status)
 	var runningErr *config.RunningError
 	if err != nil {
 		runningErr = &config.RunningError{
@@ -536,6 +637,8 @@ func (c *Controller) updateChangefeedStatus(
 	}
 
 	change := newChangefeedChange(cf, state, changeType, runningErr)
+	// Remember the accepting owner even for legacy heartbeats reporting zero.
+	change.heartbeatEpoch = epoch
 	return change
 }
 
@@ -642,35 +745,33 @@ func (c *Controller) CreateChangefeed(ctx context.Context, info *config.ChangeFe
 		return errors.New("not initialized, wait a moment")
 	}
 
-	c.apiLock.Lock()
-	defer c.apiLock.Unlock()
-	old := c.changefeedDB.GetByChangefeedDisplayName(info.ChangefeedID.DisplayName)
-	if old != nil {
-		return errors.New("changefeed already exists")
-	}
-
-	// remove changefeed is async action, so when we create the same changefeed just when we remove the changefeed
-	// the remove changefeed may not finished, so we need to wait a moment
-	count := 0
-	ticker := time.NewTicker(createChangefeedRetryInterval)
-	defer ticker.Stop()
-	for count < createChangefeedMaxRetry {
-		ok := c.operatorController.HasOperator(info.ChangefeedID.DisplayName)
-		if !ok {
+	// A pending removal needs the event loop to process its stop acknowledgement.
+	// Release apiLock while waiting and recheck both conditions after every wakeup.
+	for attempt := 0; ; attempt++ {
+		c.apiLock.Lock()
+		if c.changefeedDB.GetByChangefeedDisplayName(info.ChangefeedID.DisplayName) != nil {
+			c.apiLock.Unlock()
+			return errors.New("changefeed already exists")
+		}
+		if !c.operatorController.HasOperator(info.ChangefeedID.DisplayName) {
 			break
+		}
+		c.apiLock.Unlock()
+		if attempt >= createChangefeedMaxRetry {
+			return errors.New("changefeed is still in scheduling, please try again later")
 		}
 		select {
 		case <-ctx.Done():
 			return errors.Trace(ctx.Err())
-		case <-ticker.C:
+		case <-time.After(createChangefeedRetryInterval):
 			log.Warn("changefeed is in scheduling, wait a moment", zap.String("changefeed", info.ChangefeedID.DisplayName.String()))
+<<<<<<< HEAD
 			count += 1
+=======
+>>>>>>> d5eca774c (coordinator: remove stale Next-Gen keyspace GC protection (#7101))
 		}
 	}
-
-	if count >= createChangefeedMaxRetry {
-		return errors.New("changefeed is still in scheduling, please try again later")
-	}
+	defer c.apiLock.Unlock()
 
 	// generate a unique changefeed epoch
 	info.Epoch = pdutil.GenerateChangefeedEpoch(ctx, c.pdClient)
@@ -763,9 +864,46 @@ func (c *Controller) ResumeChangefeed(
 	id common.ChangeFeedID,
 	newCheckpointTs uint64,
 	overwriteCheckpointTs bool,
+	gcServiceID string,
 ) error {
-	c.apiLock.Lock()
+	// Revalidate an ordinary resume if the durable restart point changed
+	// during API validation. Never wait for PD protection under apiLock.
+	var cf *changefeed.Changefeed
+	checkpointTs := newCheckpointTs
+	for {
+		c.apiLock.Lock()
+		cf = c.changefeedDB.GetByID(id)
+		if cf == nil {
+			c.apiLock.Unlock()
+			return errors.New("changefeed not found")
+		}
+		state := cf.GetInfo().State
+		if !state.IsResumable() {
+			c.apiLock.Unlock()
+			err := errors.ErrChangefeedUpdateRefused.GenWithStackByArgs(
+				fmt.Sprintf("can only resume changefeed when it is stopped, failed, or finished, but current state is %s", state),
+			)
+			log.Warn("refuse to resume the changefeed",
+				zap.Stringer("changefeedID", id), zap.Any("state", state))
+			return err
+		}
+		current := cf.GetStatus().CheckpointTs
+		if (overwriteCheckpointTs && newCheckpointTs > 0) || current == checkpointTs {
+			break
+		}
+		checkpointTs = current
+		if gcServiceID == "" {
+			// The caller didn't register temporary protection.
+			break
+		}
+		keyspaceID := cf.GetKeyspaceID()
+		c.apiLock.Unlock()
+		if err := gc.EnsureChangefeedStartTsSafety(ctx, c.pdClient, gcServiceID, keyspaceID, gc.ChangefeedTemporaryGCTTL, checkpointTs); err != nil {
+			return err
+		}
+	}
 	defer c.apiLock.Unlock()
+<<<<<<< HEAD
 
 	cf := c.changefeedDB.GetByID(id)
 	if cf == nil {
@@ -786,9 +924,14 @@ func (c *Controller) ResumeChangefeed(
 	}
 
 	clone, err := cf.GetInfo().Clone()
+=======
+	epoch := pdutil.GenerateChangefeedEpoch(ctx, c.pdClient)
+	info, err := c.backend.ResumeChangefeed(ctx, id, epoch, checkpointTs)
+>>>>>>> d5eca774c (coordinator: remove stale Next-Gen keyspace GC protection (#7101))
 	if err != nil {
 		return err
 	}
+<<<<<<< HEAD
 
 	clone.State = config.StateNormal
 	clone.Epoch = pdutil.GenerateChangefeedEpoch(ctx, c.pdClient)
@@ -804,6 +947,12 @@ func (c *Controller) ResumeChangefeed(
 		cf.SetLastSavedCheckPointTs(newCheckpointTs)
 	}
 	c.moveChangefeedToSchedulingQueue(id, true, overwriteCheckpointTs)
+=======
+	if info == nil {
+		return errors.New("resumed changefeed info is nil")
+	}
+	c.changefeedDB.Resume(cf, info, checkpointTs, overwriteCheckpointTs)
+>>>>>>> d5eca774c (coordinator: remove stale Next-Gen keyspace GC protection (#7101))
 	return nil
 }
 
@@ -865,7 +1014,40 @@ func (c *Controller) GetChangefeed(
 	}
 	status := &config.ChangeFeedStatus{CheckpointTs: cf.GetStatus().CheckpointTs, LastSyncedTs: cf.GetStatus().LastSyncedTs, LogCoordinatorResolvedTs: cf.GetLogCoordinatorResolvedTs()}
 	status.SetMaintainerAddr(maintainerAddr)
+<<<<<<< HEAD
 	return cf.GetInfo(), status, nil
+=======
+	return info, status, nil
+}
+
+// GetPersistedChangefeedInfo returns the latest changefeed info persisted in the backend.
+//
+// Use this for resume-time validation because stopped changefeed metadata can
+// be changed outside the coordinator process, for example during metadata
+// migration or by legacy tooling. GetChangefeed intentionally returns the
+// coordinator's in-memory copy.
+func (c *Controller) GetPersistedChangefeedInfo(ctx context.Context, id common.ChangeFeedID) (*config.ChangeFeedInfo, error) {
+	c.apiLock.RLock()
+	defer c.apiLock.RUnlock()
+	return c.backend.GetChangefeedInfo(ctx, id)
+}
+
+// updateChangefeedCheckpointTs persists the batch while the caller holds apiLock.
+func (c *Controller) updateChangefeedCheckpointTs(
+	ctx context.Context,
+	checkpointTsMap map[common.ChangeFeedID]uint64,
+) error {
+	for id := range checkpointTsMap {
+		cf := c.changefeedDB.GetByID(id)
+		if cf == nil || !shouldRunChangefeed(cf.GetInfo().State) {
+			delete(checkpointTsMap, id)
+		}
+	}
+	if len(checkpointTsMap) == 0 {
+		return nil
+	}
+	return c.backend.UpdateChangefeedCheckpointTs(ctx, checkpointTsMap)
+>>>>>>> d5eca774c (coordinator: remove stale Next-Gen keyspace GC protection (#7101))
 }
 
 // getChangefeed returns the changefeed by id, return nil if not found

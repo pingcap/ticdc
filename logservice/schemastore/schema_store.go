@@ -594,6 +594,23 @@ func (s *schemaStore) acquireInitialGCSafePoint(
 	gcKeeper *schemaStoreGCKeeper,
 ) (uint64, error) {
 	for {
+<<<<<<< HEAD
+=======
+		// A previous CDC process with the same advertise address can leave its
+		// schema-store GC service behind after a crash or kill. Remove it before
+		// reading the lower bound so it cannot pin the new initial snapshot.
+		if err := gcKeeper.close(ctx); err != nil {
+			log.Warn("cleanup stale schema store gc keeper failed, will retry in 1s",
+				zap.Any("keyspace", keyspaceMeta), zap.String("errorType", fmt.Sprintf("%T", errors.Cause(err))))
+			select {
+			case <-ctx.Done():
+				return 0, errors.Trace(err)
+			case <-time.After(time.Second):
+			}
+			continue
+		}
+
+>>>>>>> d5eca774c (coordinator: remove stale Next-Gen keyspace GC protection (#7101))
 		// Read the current lower bound first, then install a dedicated GC barrier
 		// for this schema store instance before any snapshot or incremental pull starts.
 		gcSafePoint, err := gc.UnifyGetServiceGCSafepoint(ctx, s.pdCli, keyspaceMeta.ID, defaultSchemaStoreGcServiceID)

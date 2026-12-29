@@ -15,6 +15,7 @@ package gc
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"time"
 
@@ -27,6 +28,7 @@ import (
 	pd "github.com/tikv/pd/client"
 	pdgc "github.com/tikv/pd/client/clients/gc"
 	"go.uber.org/zap"
+	"google.golang.org/grpc/status"
 )
 
 const (
@@ -38,54 +40,56 @@ const (
 	EnsureGCServiceInitializing = "-initializing-"
 )
 
-// EnsureChangefeedStartTsSafety checks if the startTs less than the minimum of
-// service GC safepoint and this function will update the service GC to startTs
-func EnsureChangefeedStartTsSafety(
-	ctx context.Context, pdCli pd.Client,
-	gcServiceIDPrefix string,
-	keyspaceID uint32,
-	changefeedID common.ChangeFeedID,
-	TTL int64, startTs uint64,
-) error {
-	gcServiceID := gcServiceIDPrefix + changefeedID.Keyspace() + "_" + changefeedID.Name()
+// ChangefeedTemporaryGCTTL is the one-hour create/resume safety window in
+// seconds. Validation and the first coordinator refresh can outlast a short
+// configured GC TTL. The cleaner releases protection as soon as it is covered.
+const ChangefeedTemporaryGCTTL int64 = 60 * 60
+
+// ChangefeedGCServiceID returns the service ID for a changefeed using the given prefix.
+func ChangefeedGCServiceID(prefix string, id common.ChangeFeedID) string {
+	return prefix + id.Keyspace() + "_" + id.Name()
+}
+
+// EnsureChangefeedStartTsSafety protects the start snapshot under the supplied service ID.
+func EnsureChangefeedStartTsSafety(ctx context.Context, pdCli pd.Client, gcServiceID string, keyspaceID uint32, ttl int64, startTs uint64) error {
+	// Protect the snapshot itself even if another service holding a lower
+	// safepoint is removed before the coordinator takes over.
+	barrierTS := startTs
+	if startTs > 0 {
+		barrierTS--
+	}
+	var minServiceGCTs uint64
+	var err error
 	if kerneltype.IsClassic() {
-		return ensureChangefeedStartTsSafetyClassic(ctx, pdCli, gcServiceID, TTL, startTs)
-	}
-	return ensureChangefeedStartTsSafetyNextGen(ctx, pdCli, gcServiceID, keyspaceID, TTL, startTs)
-}
-
-func ensureChangefeedStartTsSafetyClassic(ctx context.Context, pdCli GCServiceClient, gcServiceID string, ttl int64, startTs uint64) error {
-	// set gc safepoint for the changefeed gc service
-	minServiceGCTs, err := SetServiceGCSafepoint(ctx, pdCli, gcServiceID, ttl, startTs)
-	if err != nil {
-		return errors.Trace(err)
-	}
-	log.Info("set gc safepoint for changefeed",
-		zap.String("gcServiceID", gcServiceID),
-		zap.Uint64("expectedGCSafepoint", startTs),
-		zap.Uint64("actualGCSafepoint", minServiceGCTs),
-		zap.Int64("ttl", ttl))
-
-	// startTs should be greater than or equal to minServiceGCTs + 1, otherwise gcManager
-	// would return a ErrSnapshotLostByGC even though the changefeed would appear to be successfully
-	// created/resumed. See issue https://github.com/pingcap/tiflow/issues/6350 for more detail.
-	if startTs > 0 && startTs < minServiceGCTs+1 {
-		return errors.ErrStartTsBeforeGC.GenWithStackByArgs(startTs, minServiceGCTs)
-	}
-	return nil
-}
-
-func ensureChangefeedStartTsSafetyNextGen(ctx context.Context, pdCli pd.Client, gcServiceID string, keyspaceID uint32, ttl int64, startTs uint64) error {
-	minServiceGCTs, err := setKeyspaceGCSafepoint(ctx, pdCli, keyspaceID, gcServiceID, ttl, startTs)
-	if err != nil {
-		return errors.ErrStartTsBeforeGC.GenWithStackByArgs(startTs, minServiceGCTs)
-	}
-	// When legacy safepoint is enabled in next-gen, the logic should follow
-	// the classic architecture.
-	if useLegacySafePointInNextGen() {
-		if startTs > 0 && startTs < minServiceGCTs+1 {
+		minServiceGCTs, err = SetServiceGCSafepoint(ctx, pdCli, gcServiceID, ttl, barrierTS)
+		if err != nil {
+			return err
+		}
+		log.Info("set gc safepoint for changefeed",
+			zap.String("gcServiceID", gcServiceID),
+			zap.Uint64("expectedGCSafepoint", barrierTS),
+			zap.Uint64("actualGCSafepoint", minServiceGCTs),
+			zap.Int64("ttl", ttl))
+	} else {
+		minServiceGCTs, err = setKeyspaceGCSafepoint(ctx, pdCli, keyspaceID, gcServiceID, ttl, barrierTS)
+		if err != nil {
+			if useLegacySafePointInNextGen() {
+				return errors.WrapError(errors.ErrUpdateServiceSafepointFailed, err)
+			}
+			if !errors.IsGCBarrierTSBehindTxnSafePointError(err) {
+				return errors.WrapError(errors.ErrUpdateGCBarrierFailed, err)
+			}
+			minServiceGCTs, err = getKeyspaceGCSafepoint(ctx, pdCli, keyspaceID)
+			if err != nil {
+				return errors.WrapError(errors.ErrGetGCBarrierFailed, err)
+			}
 			return errors.ErrStartTsBeforeGC.GenWithStackByArgs(startTs, minServiceGCTs)
 		}
+	}
+	// Legacy APIs reject an outdated request by returning a higher minimum
+	// without an error. Native SetGCBarrier returns the installed barrier.
+	if startTs > 0 && minServiceGCTs > barrierTS {
+		return errors.ErrStartTsBeforeGC.GenWithStackByArgs(startTs, minServiceGCTs)
 	}
 	return nil
 }
@@ -98,7 +102,7 @@ func UndoEnsureChangefeedStartTsSafety(
 	gcServiceIDPrefix string,
 	changefeedID common.ChangeFeedID,
 ) error {
-	gcServiceID := gcServiceIDPrefix + changefeedID.Keyspace() + "_" + changefeedID.Name()
+	gcServiceID := ChangefeedGCServiceID(gcServiceIDPrefix, changefeedID)
 	log.Info("undo ensure changefeed start ts safety", zap.String("gcServiceID", gcServiceID))
 	err := UnifyDeleteGcSafepoint(ctx, pdCli, keyspaceID, gcServiceID)
 	if err != nil {
@@ -193,10 +197,17 @@ func deleteServiceGCSafepointV2(
 		func() error {
 			_, err := pdCli.DeleteServiceSafePointV2(ctx, keyspaceID, serviceID)
 			if err != nil {
+				// Transport errors may contain credentials. Preserve the cause
+				// type and distinguish context cancellation from gRPC errors.
+				st, ok := status.FromError(err)
+				if !ok {
+					st = status.FromContextError(err)
+				}
 				log.Warn("Delete service GC safepoint v2 failed, retry later",
 					zap.Uint32("keyspaceID", keyspaceID),
 					zap.String("serviceID", serviceID),
-					zap.Error(err))
+					zap.String("grpcCode", st.Code().String()),
+					zap.String("errorType", fmt.Sprintf("%T", errors.Cause(err))))
 			}
 			return err
 		},
@@ -244,13 +255,15 @@ func getKeyspaceGCSafepoint(
 	return 0, err
 }
 
-func deleteKeyspaceGCSafepoint(
+// DeleteKeyspaceGCSafepoint lets callers without server configuration select the PD API.
+func DeleteKeyspaceGCSafepoint(
 	ctx context.Context,
 	pdCli GCServiceClient,
 	keyspaceID uint32,
 	serviceID string,
+	legacy bool,
 ) error {
-	if useLegacySafePointInNextGen() {
+	if legacy {
 		if legacyCli, ok := pdCli.(pdgc.LegacyClientV2); ok {
 			return deleteServiceGCSafepointV2(ctx, legacyCli, keyspaceID, serviceID)
 		}
@@ -298,14 +311,17 @@ func SetGCBarrier(ctx context.Context, gcCli pdgc.GCStatesClient, serviceID stri
 	err = retry.Do(ctx, func() error {
 		barrierInfo, err1 := gcCli.SetGCBarrier(ctx, serviceID, ts, ttl)
 		if err1 != nil {
-			log.Warn("Set GC barrier failed, retry later", zap.Any("barrierInfo", barrierInfo), zap.Error(err1))
+			log.Warn("set GC barrier failed", zap.Any("barrierInfo", barrierInfo), zap.Error(err1))
 			return err1
 		}
 		barrierTS = barrierInfo.BarrierTS
 		return nil
 	}, retry.WithBackoffBaseDelay(gcServiceBackoffDelay),
 		retry.WithMaxTries(gcServiceMaxRetries),
-		retry.WithIsRetryableErr(errors.IsRetryableError))
+		retry.WithIsRetryableErr(func(err error) bool {
+			// The transaction safepoint cannot move backwards.
+			return !errors.IsGCBarrierTSBehindTxnSafePointError(err) && errors.IsRetryableError(err)
+		}))
 	return barrierTS, err
 }
 
@@ -335,7 +351,7 @@ func UnifyDeleteGcSafepoint(ctx context.Context, pdCli GCServiceClient, keyspace
 	if kerneltype.IsClassic() {
 		return removeServiceGCSafepoint(ctx, pdCli, serviceID)
 	}
-	return deleteKeyspaceGCSafepoint(ctx, pdCli, keyspaceID, serviceID)
+	return DeleteKeyspaceGCSafepoint(ctx, pdCli, keyspaceID, serviceID, useLegacySafePointInNextGen())
 }
 
 func useLegacySafePointInNextGen() bool {

@@ -48,7 +48,10 @@ type Changefeed struct {
 	// the heartbeatpb.MaintainerStatus is read only
 	status *atomic.Pointer[heartbeatpb.MaintainerStatus]
 
-	backoff *Backoff
+	// Serialize accepted heartbeats with the in-memory part of a manual resume.
+	statusMu        sync.Mutex
+	backoff         *Backoff
+	lastResumeEpoch uint64
 }
 
 // NewChangefeed creates a new changefeed instance
@@ -103,6 +106,22 @@ func (c *Changefeed) GetInfo() *config.ChangeFeedInfo {
 }
 
 func (c *Changefeed) SetInfo(info *config.ChangeFeedInfo) {
+<<<<<<< HEAD
+=======
+	if c == nil {
+		return
+	}
+	if info == nil {
+		log.Panic("changefeed info is nil", zap.Stringer("changefeedID", c.ID))
+	}
+	// Finish any heartbeat accepted by the old owner before publishing a new epoch.
+	c.statusMu.Lock()
+	defer c.statusMu.Unlock()
+	if c.info == nil {
+		c.info = atomic.NewPointer(info)
+		return
+	}
+>>>>>>> d5eca774c (coordinator: remove stale Next-Gen keyspace GC protection (#7101))
 	c.info.Store(info)
 }
 
@@ -144,6 +163,23 @@ func (c *Changefeed) GetGroupID() replica.GroupID {
 
 func (c *Changefeed) ShouldRun() bool {
 	return c.backoff.ShouldRun()
+}
+
+// LastResumeEpoch is the owner epoch installed by the last manual resume.
+// The coordinator serializes reads and resumes with apiLock.
+func (c *Changefeed) LastResumeEpoch() uint64 {
+	return c.lastResumeEpoch
+}
+
+// UpdateStatusForEpoch rechecks the owner after validation, including when
+// a legacy heartbeat has no epoch of its own.
+func (c *Changefeed) UpdateStatusForEpoch(epoch uint64, status *heartbeatpb.MaintainerStatus) (bool, config.FeedState, *heartbeatpb.RunningError) {
+	c.statusMu.Lock()
+	defer c.statusMu.Unlock()
+	if c.GetInfo().Epoch != epoch {
+		return false, config.StateNormal, nil
+	}
+	return c.UpdateStatus(status)
 }
 
 // UpdateStatus updates the changefeed status
