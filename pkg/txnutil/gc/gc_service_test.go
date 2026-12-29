@@ -47,25 +47,19 @@ func TestCheckSafetyOfStartTs(t *testing.T) {
 	if kerneltype.IsClassic() {
 		// assume no pd leader switch
 		pdCli.UpdateServiceGCSafePoint(ctx, "service1", 10, 60) //nolint:errcheck
-		err := EnsureChangefeedStartTsSafety(ctx, pdCli,
-			"ticdc-creating-",
-			0,
-			common.NewChangeFeedIDWithName("changefeed1", "default"), TTL, 50)
+		err := EnsureChangefeedStartTsSafety(ctx, pdCli, "ticdc-creating-default_changefeed1", 0, TTL, 50)
 		require.Equal(t,
 			"[CDC:ErrStartTsBeforeGC]fail to create or maintain changefeed "+
 				"because start-ts 50 is earlier than or equal to GC safepoint at 60", err.Error())
 		pdCli.UpdateServiceGCSafePoint(ctx, "service2", 10, 80) //nolint:errcheck
 		pdCli.UpdateServiceGCSafePoint(ctx, "service3", 10, 70) //nolint:errcheck
-		err = EnsureChangefeedStartTsSafety(ctx, pdCli,
-			"ticdc-creating-",
-			0,
-			common.NewChangeFeedIDWithName("changefeed2", "default"), TTL, 65)
+		err = EnsureChangefeedStartTsSafety(ctx, pdCli, "ticdc-creating-default_changefeed2", 0, TTL, 65)
 		require.Nil(t, err)
 		require.Equal(t, pdCli.serviceSafePoint, map[string]uint64{
 			"service1":                           60,
 			"service2":                           80,
 			"service3":                           70,
-			"ticdc-creating-default_changefeed2": 65,
+			"ticdc-creating-default_changefeed2": 64,
 		})
 		err = UndoEnsureChangefeedStartTsSafety(ctx, pdCli,
 			0,
@@ -83,46 +77,36 @@ func TestCheckSafetyOfStartTs(t *testing.T) {
 
 		pdCli.retryThreshold = 1
 		pdCli.retryCount = 0
-		err = EnsureChangefeedStartTsSafety(ctx, pdCli,
-			"ticdc-creating-",
-			0,
-			common.NewChangeFeedIDWithName("changefeed2", "default"), TTL, 65)
+		err = EnsureChangefeedStartTsSafety(ctx, pdCli, "ticdc-creating-default_changefeed2", 0, TTL, 65)
 		require.Nil(t, err)
 
 		pdCli.retryThreshold = gcServiceMaxRetries + 1
 		pdCli.retryCount = 0
-		err = EnsureChangefeedStartTsSafety(ctx, pdCli,
-			"ticdc-creating-",
-			0,
-			common.NewChangeFeedIDWithName("changefeed2", "default"), TTL, 65)
+		err = EnsureChangefeedStartTsSafety(ctx, pdCli, "ticdc-creating-default_changefeed2", 0, TTL, 65)
 		require.NotNil(t, err)
 		require.Equal(t, err.Error(),
 			"[CDC:ErrReachMaxTry]reach maximum try: 9, error: not pd leader: not pd leader")
 
 		pdCli.retryThreshold = 3
 		pdCli.retryCount = 0
-		err = EnsureChangefeedStartTsSafety(ctx, pdCli,
-			"ticdc-creating-",
-			0,
-			common.NewChangeFeedIDWithName("changefeed1", "default"), TTL, 50)
+		err = EnsureChangefeedStartTsSafety(ctx, pdCli, "ticdc-creating-default_changefeed1", 0, TTL, 50)
 		require.Equal(t, err.Error(),
 			"[CDC:ErrStartTsBeforeGC]fail to create or maintain changefeed "+
 				"because start-ts 50 is earlier than or equal to GC safepoint at 60")
 		return
 	}
 
-	err := EnsureChangefeedStartTsSafety(ctx, pdCli,
-		"ticdc-creating-",
-		0,
-		common.NewChangeFeedIDWithName("changefeed1", "default"), TTL, 50)
+	err := EnsureChangefeedStartTsSafety(ctx, pdCli, "ticdc-creating-default_changefeed1", 0, TTL, 50)
 	require.True(t, cerror.ErrStartTsBeforeGC.Equal(errors.Cause(err)))
+	require.ErrorContains(t, err, "GC safepoint at 60")
+	require.Equal(t, 1, pdCli.retryCount)
+	err = EnsureChangefeedStartTsSafety(ctx, pdCli, "ticdc-creating-default_changefeed1", 0, TTL, pdCli.txnSafePoint)
+	require.True(t, cerror.ErrStartTsBeforeGC.Equal(errors.Cause(err)))
+	require.NotContains(t, pdCli.gcBarriers, "ticdc-creating-default_changefeed1")
 
-	err = EnsureChangefeedStartTsSafety(ctx, pdCli,
-		"ticdc-creating-",
-		0,
-		common.NewChangeFeedIDWithName("changefeed2", "default"), TTL, 65)
+	err = EnsureChangefeedStartTsSafety(ctx, pdCli, "ticdc-creating-default_changefeed2", 0, TTL, 65)
 	require.NoError(t, err)
-	require.Equal(t, uint64(65), pdCli.gcBarriers["ticdc-creating-default_changefeed2"])
+	require.Equal(t, uint64(64), pdCli.gcBarriers["ticdc-creating-default_changefeed2"])
 
 	err = UndoEnsureChangefeedStartTsSafety(ctx, pdCli,
 		0,
@@ -136,26 +120,18 @@ func TestCheckSafetyOfStartTs(t *testing.T) {
 
 	pdCli.retryThreshold = 1
 	pdCli.retryCount = 0
-	err = EnsureChangefeedStartTsSafety(ctx, pdCli,
-		"ticdc-creating-",
-		0,
-		common.NewChangeFeedIDWithName("changefeed2", "default"), TTL, 65)
+	err = EnsureChangefeedStartTsSafety(ctx, pdCli, "ticdc-creating-default_changefeed2", 0, TTL, 65)
 	require.NoError(t, err)
 
 	pdCli.retryThreshold = gcServiceMaxRetries + 1
 	pdCli.retryCount = 0
-	err = EnsureChangefeedStartTsSafety(ctx, pdCli,
-		"ticdc-creating-",
-		0,
-		common.NewChangeFeedIDWithName("changefeed2", "default"), TTL, 65)
-	require.True(t, cerror.ErrStartTsBeforeGC.Equal(errors.Cause(err)))
+	err = EnsureChangefeedStartTsSafety(ctx, pdCli, "ticdc-creating-default_changefeed2", 0, TTL, 65)
+	require.ErrorIs(t, err, cerror.ErrUpdateGCBarrierFailed)
+	require.ErrorContains(t, err, "not pd leader")
 
 	pdCli.retryThreshold = 3
 	pdCli.retryCount = 0
-	err = EnsureChangefeedStartTsSafety(ctx, pdCli,
-		"ticdc-creating-",
-		0,
-		common.NewChangeFeedIDWithName("changefeed1", "default"), TTL, 50)
+	err = EnsureChangefeedStartTsSafety(ctx, pdCli, "ticdc-creating-default_changefeed1", 0, TTL, 50)
 	require.True(t, cerror.ErrStartTsBeforeGC.Equal(errors.Cause(err)))
 }
 
@@ -164,6 +140,7 @@ type mockPdClientForServiceGCSafePoint struct {
 	serviceSafePoint   map[string]uint64
 	gcBarriers         map[string]uint64
 	txnSafePoint       uint64
+	getGCStateErr      error
 	enableLeaderSwitch bool
 	retryCount         int
 	retryThreshold     int
@@ -228,6 +205,9 @@ func (m *mockGCStatesClient) DeleteGCBarrier(ctx context.Context, barrierID stri
 }
 
 func (m *mockGCStatesClient) GetGCState(ctx context.Context, opts ...pdgc.GCStatesAPIOption) (pdgc.GCState, error) {
+	if m.parent.getGCStateErr != nil {
+		return pdgc.GCState{}, m.parent.getGCStateErr
+	}
 	gcBarriers := make([]*pdgc.GCBarrierInfo, 0, len(m.parent.gcBarriers))
 	for id, ts := range m.parent.gcBarriers {
 		gcBarriers = append(gcBarriers, pdgc.NewGCBarrierInfo(id, ts, 0, time.Now()))

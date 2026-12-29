@@ -80,9 +80,8 @@ func (k *schemaStoreGCKeeper) refreshWithTs(ctx context.Context, ts uint64) erro
 	return gc.EnsureChangefeedStartTsSafety(
 		ctx,
 		k.pdCli,
-		k.gcServiceIDTag,
+		k.serviceID(),
 		k.keyspaceMeta.ID,
-		k.gcServiceIDParts,
 		defaultGcServiceTTL,
 		startTs,
 	)
@@ -153,7 +152,7 @@ func (k *schemaStoreGCKeeper) refreshSafepoint(ctx context.Context, resolvedTs u
 
 // serviceID returns the exact PD GC service ID used by this schema store keeper.
 func (k *schemaStoreGCKeeper) serviceID() string {
-	return k.gcServiceIDTag + k.gcServiceIDParts.Keyspace() + "_" + k.gcServiceIDParts.Name()
+	return gc.ChangefeedGCServiceID(k.gcServiceIDTag, k.gcServiceIDParts)
 }
 
 // sanitizeSchemaStoreNodeID normalizes the node identity before embedding it in
