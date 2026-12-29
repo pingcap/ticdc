@@ -184,7 +184,15 @@ func (m *Manager) recvMessages(ctx context.Context, msg *messaging.TargetMessage
 		messaging.TypeHeartBeatRequest,
 		messaging.TypeBlockStatusRequest,
 		messaging.TypeRedoResolvedTsProgressMessage:
-		cfID := msg.Message[0].(messaging.ChangefeedMessage).GetChangefeedID()
+		cfMsg, ok := msg.Message[0].(messaging.ChangefeedMessage)
+		if !ok {
+			log.Warn("ignore invalid maintainer message",
+				zap.Stringer("from", msg.From),
+				zap.String("type", msg.Type.String()),
+				zap.String("reason", "unexpected payload type"))
+			return nil
+		}
+		cfID := cfMsg.GetChangefeedID()
 		if cfID == nil {
 			log.Warn("ignore invalid maintainer message",
 				zap.Stringer("from", msg.From),

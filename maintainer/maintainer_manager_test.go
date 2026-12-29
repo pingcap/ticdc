@@ -131,6 +131,18 @@ func TestManagerIgnoresInvalidMessages(t *testing.T) {
 			message: []messaging.IOTypeT{(*heartbeatpb.BlockStatusRequest)(nil)},
 		},
 		{
+			name:    "nil payload for block status request",
+			handler: manager.recvMessages,
+			msgType: messaging.TypeBlockStatusRequest,
+			message: []messaging.IOTypeT{nil},
+		},
+		{
+			name:    "unexpected payload for block status request",
+			handler: manager.recvMessages,
+			msgType: messaging.TypeBlockStatusRequest,
+			message: []messaging.IOTypeT{&heartbeatpb.CoordinatorBootstrapRequest{}},
+		},
+		{
 			name:    "block status request without changefeed ID",
 			handler: manager.recvMessages,
 			msgType: messaging.TypeBlockStatusRequest,
