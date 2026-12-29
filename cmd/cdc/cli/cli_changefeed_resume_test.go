@@ -113,10 +113,12 @@ func TestChangefeedResumeWithNewCheckpointTs(t *testing.T) {
 	cmd := newCmdResumeChangefeed(f)
 
 	// 1. test changefeed resume with valid overwritten checkpointTs
+	const sinkURI = "mysql://user:xxxxx@127.0.0.1:4000/"
 	f.changefeeds.EXPECT().Get(gomock.Any(), gomock.Any(), "abc").Return(&v2.ChangeFeedInfo{
 		UpstreamID:     1,
 		Keyspace:       "default",
 		ID:             "abc",
+		SinkURI:        sinkURI,
 		Config:         &v2.ReplicaConfig{},
 		CheckpointTs:   2,
 		CheckpointTime: api.JSONTime{},
@@ -127,7 +129,11 @@ func TestChangefeedResumeWithNewCheckpointTs(t *testing.T) {
 		Timestamp: time.Now().Unix() * 1000,
 	}
 	f.tso.EXPECT().Query(gomock.Any(), gomock.Any()).Return(tso, nil).AnyTimes()
-	f.changefeeds.EXPECT().GetAllTables(gomock.Any(), gomock.Any(), gomock.Any()).Return(&v2.Tables{}, nil)
+	f.changefeeds.EXPECT().GetAllTables(gomock.Any(), &v2.VerifyTableConfig{
+		ReplicaConfig: &v2.ReplicaConfig{},
+		SinkURI:       sinkURI,
+		StartTs:       2,
+	}, gomock.Any()).Return(&v2.Tables{}, nil)
 	f.changefeeds.EXPECT().Resume(gomock.Any(), &v2.ResumeChangefeedConfig{
 		OverwriteCheckpointTs: oracle.ComposeTS(tso.Timestamp, tso.LogicTime),
 	}, gomock.Any(), "abc").Return(nil)

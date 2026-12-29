@@ -303,6 +303,9 @@ func TestShouldDiscardDDL(t *testing.T) {
 
 	// DDL (create table) does not match any discard rule, should not discard.
 	require.False(t, f.ShouldDiscardDDL("test", "t1", model.ActionCreateTable, nil))
+	require.False(t, f.ShouldDiscardDDL("test", "t1", model.ActionCreateMaterializedView, nil))
+	require.False(t, f.ShouldDiscardDDL("test", "t1", model.ActionDropMaterializedView, nil))
+	require.False(t, f.ShouldDiscardDDL("test", "t1", model.ActionMViewRefreshOutOfPlaceCutover, nil))
 
 	// DDL on system schema, should discard.
 	require.True(t, f.ShouldDiscardDDL("mysql", "t1", model.ActionCreateTable, nil))
@@ -338,6 +341,12 @@ func TestShouldIgnoreDDL(t *testing.T) {
 
 	// DDL matches an event filter rule (drop table), should ignore.
 	ignore, err := f.ShouldIgnoreDDL("test", "t1", "DROP TABLE t1", model.ActionDropTable, 0)
+	require.NoError(t, err)
+	require.True(t, ignore)
+
+	// DROP MATERIALIZED VIEW is emitted downstream as DROP TABLE and uses the
+	// same event-filter type.
+	ignore, err = f.ShouldIgnoreDDL("test", "t1", "DROP MATERIALIZED VIEW t1", model.ActionDropMaterializedView, 0)
 	require.NoError(t, err)
 	require.True(t, ignore)
 
@@ -1158,7 +1167,8 @@ func TestIsEligible(t *testing.T) {
 }
 
 func TestIsAllowedDDL(t *testing.T) {
-	require.Len(t, ddlWhiteListMap, 42)
+	require.Len(t, ddlWhiteListMap, 44)
+	require.NotContains(t, ddlWhiteListMap, model.ActionMViewRefreshOutOfPlaceCutover)
 	type testCase struct {
 		model.ActionType
 		allowed bool
@@ -1167,6 +1177,7 @@ func TestIsAllowedDDL(t *testing.T) {
 	for ddlType := range ddlWhiteListMap {
 		testCases = append(testCases, testCase{ddlType, true})
 	}
+	testCases = append(testCases, testCase{model.ActionMViewRefreshOutOfPlaceCutover, true})
 	testCases = append(testCases, testCase{model.ActionCreateSequence, false})
 	testCases = append(testCases, testCase{model.ActionAlterSequence, false})
 	testCases = append(testCases, testCase{model.ActionDropSequence, false})
@@ -1401,6 +1412,28 @@ func TestSharedFilterStorage_ForceReplicateFieldDifference(t *testing.T) {
 	require.NoError(t, err)
 
 	assertFilterInstancesDifferent(t, filter1, filter2)
+}
+
+func TestSharedFilterStorageMaterializedViewSelection(t *testing.T) {
+	storage := &SharedFilterStorage{m: make(map[common.ChangeFeedID]FilterWithConfig)}
+	id := createTestChangeFeedID("test-changefeed")
+	cfg := createTestFilterConfig()
+	cfg.ForceReplicate = true
+	kafkaCfg := *cfg
+	kafkaCfg.ReplicateMaterializedViews = true
+	mv := &common.TableInfo{MaterializedView: true}
+	for _, c := range []*eventpb.FilterConfig{cfg, &kafkaCfg, cfg} {
+		f, err := storage.GetOrSetFilter(id, c, "UTC")
+		require.NoError(t, err)
+		require.True(t, f.IsEligibleTable(&common.TableInfo{}))
+		require.Equal(t, c.ReplicateMaterializedViews, f.IsEligibleTable(mv))
+		for _, action := range []model.ActionType{
+			model.ActionCreateMaterializedView, model.ActionMViewRefreshOutOfPlaceCutover,
+			model.ActionDropMaterializedView, model.ActionDropTable,
+		} {
+			require.Equal(t, !c.ReplicateMaterializedViews, f.ShouldDiscardDDL("test", "mv", action, mv))
+		}
+	}
 }
 
 func TestSharedFilterStorage_RulesFieldDifference(t *testing.T) {

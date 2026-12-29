@@ -465,7 +465,11 @@ func (s *sink) sendMessages(ctx context.Context) error {
 }
 
 func (s *sink) sendDDLEvent(event *commonEvent.DDLEvent) error {
-	for _, e := range event.GetEvents() {
+	events, err := event.GetEvents()
+	if err != nil {
+		return err
+	}
+	for _, e := range events {
 		message, err := s.comp.encoder.EncodeDDLEvent(e)
 		if err != nil {
 			return err

@@ -21,6 +21,7 @@ import (
 
 	"github.com/pingcap/ticdc/pkg/common"
 	"github.com/pingcap/ticdc/pkg/errors"
+	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -398,6 +399,42 @@ func TestDDLEventDecodeV1WithMultipleTableInfos(t *testing.T) {
 	require.Len(t, reverseEvent.MultipleTableInfos, 2)
 	require.Equal(t, ddlEvent.MultipleTableInfos[0].TableName.TableID, reverseEvent.MultipleTableInfos[0].TableName.TableID)
 	require.Equal(t, ddlEvent.MultipleTableInfos[1].TableName.TableID, reverseEvent.MultipleTableInfos[1].TableName.TableID)
+}
+
+func TestGetEventsForSingleTableAlter(t *testing.T) {
+	info := &common.TableInfo{TableName: common.TableName{Schema: "test", Table: "t", TableID: 1}}
+	// Simple includes a slot for the previous schema even if it is absent.
+	ddl := &DDLEvent{
+		Type:               byte(model.ActionModifyColumn),
+		Query:              "ALTER TABLE t MODIFY a BIGINT",
+		TableInfo:          info,
+		BlockedTables:      &InfluencedTables{TableIDs: []int64{1}},
+		MultipleTableInfos: []*common.TableInfo{info, nil},
+	}
+	events, err := ddl.GetEvents()
+	require.NoError(t, err)
+	require.Len(t, events, 1)
+	require.Same(t, ddl, events[0])
+}
+
+func TestGetEventsRejectsInvalidMultiTableDDL(t *testing.T) {
+	ddl := &DDLEvent{
+		Type:               byte(model.ActionModifyColumn),
+		Query:              "ALTER TABLE src MODIFY g BIGINT",
+		BlockedTableNames:  []SchemaTableName{{TableName: "src"}, {TableName: "mv"}},
+		MultipleTableInfos: []*common.TableInfo{{}, {}},
+	}
+	events, err := ddl.GetEvents()
+	require.ErrorIs(t, err, errors.ErrDDLEventError)
+	require.Nil(t, events)
+
+	// An invalid second statement must not leave the first available for dispatch.
+	ddl.Type = byte(model.ActionRenameTables)
+	ddl.Query = "RENAME TABLE src TO dst; ALTER TABLE mv MODIFY g BIGINT"
+	ddl.TableNameChange = &TableNameChange{DropName: ddl.BlockedTableNames}
+	events, err = ddl.GetEvents()
+	require.ErrorIs(t, err, errors.ErrDDLEventError)
+	require.Nil(t, events)
 }
 
 // TestSplitQueries tests the SplitQueries function

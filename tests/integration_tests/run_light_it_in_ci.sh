@@ -93,7 +93,7 @@ kafka_groups=(
 	# G10
 	'changefeed_error batch_add_table fail_over_ddl_K'
 	# G11
-	'ddl_attributes multi_tables_ddl fail_over_ddl_L'
+	'ddl_attributes multi_tables_ddl materialized_view fail_over_ddl_L'
 	# G12
 	'row_format tiflash multi_rocks fail_over_ddl_M correctness_for_shared_column_schema partial_index'
 	# G13

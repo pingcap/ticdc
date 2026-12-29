@@ -401,6 +401,61 @@ func TestPersistSchemaSnapshotEncryptionRoundTrip(t *testing.T) {
 	require.Equal(t, "t1", tables[0].TableName)
 }
 
+func TestSchemaSnapshotSkipsUnfinishedMaterializedViews(t *testing.T) {
+	store, err := mockstore.NewMockStore()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+
+	dbInfo := &model.DBInfo{ID: 100, Name: ast.NewCIStr("test")}
+	base := newEligibleTableInfoForTest(200, "base")
+	baseIDs := []int64{base.ID}
+	const query = "SELECT a, COUNT(*) FROM base GROUP BY a"
+	ready := newEligibleMaterializedViewTableInfoForTest(201, "mv_ready", baseIDs, query)
+	building := newEligibleMaterializedViewTableInfoForTest(202, "mv_building", baseIDs, query)
+	building.MaterializedView.InitBuildState = model.MViewInitBuildBuilding
+	unfinished := building.Clone()
+	unfinished.ID = 203
+	unfinished.Name = ast.NewCIStr("mv_unfinished")
+
+	txn, err := store.Begin()
+	require.NoError(t, err)
+	m := meta.NewMutator(txn)
+	require.NoError(t, m.CreateDatabase(dbInfo))
+	for _, table := range []*model.TableInfo{base, ready, building, unfinished} {
+		table.State = model.StatePublic
+		require.NoError(t, m.CreateTableOrView(dbInfo.ID, table))
+	}
+	require.NoError(t, txn.Commit(t.Context()))
+
+	version, err := store.CurrentVersion(kv.GlobalTxnScope)
+	require.NoError(t, err)
+	storage := newPersistentStorage(t.Context(), t.TempDir(), 0, nil, store)
+	require.NoError(t, storage.initialize(t.Context(), version.Ver))
+	t.Cleanup(func() { require.NoError(t, storage.close()) })
+	assertPhysicalTableIDs(t, storage, version.Ver, []int64{base.ID, ready.ID})
+	require.NotContains(t, storage.tableMap, building.ID)
+	require.NotContains(t, storage.databaseMap[dbInfo.ID].Tables, building.ID)
+
+	// Only one build finishes. Replaying its CREATE must add it exactly once.
+	doneTs := version.Ver + 1
+	job := buildCreateMaterializedViewJobForTest(dbInfo.ID, building.ID, building.Name.O, baseIDs, query, doneTs)
+	// The original job arguments can still describe the build in progress.
+	job.FillArgs(&model.CreateMaterializedViewArgs{TableInfo: building})
+	require.NoError(t, storage.handleDDLJob(job))
+	job.BinlogInfo.FinishedTS++
+	require.NoError(t, storage.handleDDLJob(job))
+
+	events, err := storage.fetchTableTriggerDDLEvents(nil, nil, version.Ver, 0, 10)
+	require.NoError(t, err)
+	require.Len(t, events, 1)
+	require.Equal(t, byte(model.ActionCreateTable), events[0].Type)
+	require.Equal(t, building.ID, events[0].GetTableID())
+	require.Equal(t, doneTs, events[0].FinishedTs)
+	assertPhysicalTableIDs(t, storage, doneTs+1, []int64{base.ID, ready.ID, building.ID})
+	require.NotContains(t, storage.tableMap, unfinished.ID)
+	require.NotContains(t, storage.databaseMap[dbInfo.ID].Tables, unfinished.ID)
+}
+
 func TestGetAllPhysicalTablesSkipsViews(t *testing.T) {
 	db, err := pebble.Open(t.TempDir(), &pebble.Options{})
 	require.NoError(t, err)

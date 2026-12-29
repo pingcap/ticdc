@@ -793,12 +793,12 @@ github.com/pingcap/metering_sdk v0.0.0-20261118092607-18aaee053664 h1:ZGvCoF2XvB
 github.com/pingcap/metering_sdk v0.0.0-20261118092607-18aaee053664/go.mod h1:QB7zxLurgjCflL87A/WAWXVXXRmN7kXG2qNX1PG0ck0=
 github.com/pingcap/sysutil v1.0.1-0.20240311050922-ae81ee01f3a5 h1:T4pXRhBflzDeAhmOQHNPRRogMYxP13V7BkYw3ZsoSfE=
 github.com/pingcap/sysutil v1.0.1-0.20240311050922-ae81ee01f3a5/go.mod h1:rlimy0GcTvjiJqvD5mXTRr8O2eNZPBrcUgiWVYp9530=
-github.com/pingcap/tidb v1.1.0-beta.0.20261222084757-320b63e6599c h1:mtEbseMt9Br6D/3BRdiyqN9kqq887uoRuG007bPGmTk=
-github.com/pingcap/tidb v1.1.0-beta.0.20261222084757-320b63e6599c/go.mod h1:B/YDzD3iNjs5xyJ1vi0fVTUzjtwGOCLxLgeveHCfEo4=
+github.com/pingcap/tidb v1.1.0-beta.0.20261224024327-359dc23beba4 h1:y/GermqG6GOkBWNwajJtpfSw0ffaxgENuPYm3Nue9/A=
+github.com/pingcap/tidb v1.1.0-beta.0.20261224024327-359dc23beba4/go.mod h1:ef61Fk4I5zQgQVERVvzH4DJGCkdG0HaABZekfucjc7w=
 github.com/pingcap/tidb-dashboard v0.0.0-20260316045729-aa6178a60657 h1:o/epSPBAWPf4LC4qTAw/AkDRid5ejP4EOcV2CSZ06gw=
 github.com/pingcap/tidb-dashboard v0.0.0-20260316045729-aa6178a60657/go.mod h1:3C4RKDXCp3OtN0EsL4Qec3/LFXyJsWITsLCmvNV3bZ4=
-github.com/pingcap/tidb/pkg/parser v0.0.0-20261222084757-320b63e6599c h1:c4t+PCxRvnbgjL0S7HgpSuNwPFVCGC/PUVYpeuSSe1g=
-github.com/pingcap/tidb/pkg/parser v0.0.0-20261222084757-320b63e6599c/go.mod h1:XEb47aWhoyxiATE2QINEetOfdbwsauNVGBKReBloGAU=
+github.com/pingcap/tidb/pkg/parser v0.0.0-20261224024327-359dc23beba4 h1:/xLE/SZzdfavsD9v6TnQrpkrQIqRn8rCSphKnHruenA=
+github.com/pingcap/tidb/pkg/parser v0.0.0-20261224024327-359dc23beba4/go.mod h1:XEb47aWhoyxiATE2QINEetOfdbwsauNVGBKReBloGAU=
 github.com/pingcap/tiflow v0.0.0-20261124125452-fefa5a2d6e81 h1:BNWVZbv3cx5ffbO9fiN0WZu+VasMgw+MrA6VAxqtQSU=
 github.com/pingcap/tiflow v0.0.0-20261124125452-fefa5a2d6e81/go.mod h1:exO62xDQdiB/d3RYsjp+Ljgo/VBTVf/j8yFRj8cVfwE=
 github.com/pingcap/tipb v0.0.0-20261119104349-50c2ce536d1a h1:DS5vPCgwzNu3Tp61K2KBicIgy3Ny1qwoLixepAnJsls=

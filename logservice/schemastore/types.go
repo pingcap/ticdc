@@ -51,6 +51,12 @@ type PersistedDDLEvent struct {
 	// - for RenameTable, it is the table name of the old table
 	ExtraTableName string `msg:"extra_table_name"`
 
+	// The following fields are only used for materialized view out-of-place
+	// refresh cutover when the materialized view has an output MLog.
+	OldMLogID     int64  `msg:"old_mlog_id"`
+	NewMLogID     int64  `msg:"new_mlog_id"`
+	MLogTableName string `msg:"mlog_table_name"`
+
 	// the following fields are only used for RenameTables
 	SchemaIDs        []int64  `msg:"schema_ids"`
 	SchemaNames      []string `msg:"schema_names"`
@@ -88,7 +94,7 @@ type PersistedDDLEvent struct {
 	// - for TableLostReplicationKey, it is the table info before losing the key
 	ExtraTableInfo      *common.TableInfo `msg:"-"`
 	ExtraTableInfoValue []byte            `msg:"extra_table_info_value"`
-	// the following fields are just used for CreateTables and RenameTables
+	// MultipleTableInfos also holds dependent MVs changed by a base table ALTER.
 	MultipleTableInfos      []*model.TableInfo `msg:"-"`
 	MultipleTableInfosValue [][]byte           `msg:"multi_table_info_value"`
 
@@ -107,6 +113,10 @@ type PersistedDDLEvent struct {
 	// TableLostReplicationKey records loss of the last usable replication key.
 	// ExtraTableInfo holds the pre-DDL schema for filtering the removal event.
 	TableLostReplicationKey bool `msg:"table_lost_replication_key"`
+
+	// MVAlterQueries contains one ALTER per affected MV, in MultipleTableInfos order.
+	// Persist the SQL while the pre-DDL schemas are still available.
+	MVAlterQueries []string `msg:"mv_alter_queries"`
 }
 
 // queryForFilter keeps classic filtering semantics for rewritten special DDLs
@@ -142,10 +152,37 @@ type BasicDatabaseInfo struct {
 	Tables map[int64]bool
 }
 
+// TableKind distinguishes regular tables, materialized views and their
+// internal tables even when a DDL job omits TableInfo.
+//
+//msgp:ignore TableKind
+type TableKind uint8
+
+const (
+	TableKindRegular TableKind = iota
+	TableKindMaterializedView
+	TableKindMaterializedViewLog
+	TableKindMaterializedViewShadow
+)
+
 //msgp:ignore BasicTableInfo
 type BasicTableInfo struct {
 	SchemaID int64
 	Name     string
+	Kind     TableKind
+}
+
+func newBasicTableInfo(schemaID int64, info *model.TableInfo) *BasicTableInfo {
+	kind := TableKindRegular
+	switch {
+	case info.MaterializedViewLog != nil:
+		kind = TableKindMaterializedViewLog
+	case info.MaterializedViewShadow != nil:
+		kind = TableKindMaterializedViewShadow
+	case info.MaterializedView != nil:
+		kind = TableKindMaterializedView
+	}
+	return &BasicTableInfo{SchemaID: schemaID, Name: info.Name.O, Kind: kind}
 }
 
 type BasicPartitionInfo map[int64]interface{}

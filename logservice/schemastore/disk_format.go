@@ -353,10 +353,7 @@ func loadTablesInKVSnapWithEncryptionAndCallback(
 		}
 		// TODO: add a unit test for this case
 		databaseInfo.Tables[tableInfo.ID] = true
-		tablesInKVSnap[tableInfo.ID] = &BasicTableInfo{
-			SchemaID: table_info_entry.SchemaID,
-			Name:     tableInfo.Name.O,
-		}
+		tablesInKVSnap[tableInfo.ID] = newBasicTableInfo(table_info_entry.SchemaID, &tableInfo)
 		if onTable != nil {
 			onTable(table_info_entry.SchemaName, &tableInfo)
 		}
@@ -386,12 +383,13 @@ func physicalTableTraitsFromTiDBTableInfo(
 ) physicalTableTraits {
 	eligible := true
 	if tableFilter != nil {
-		// IsEligible only needs these structural fields. Avoid WrapTableInfo here,
+		// IsEligibleTable only needs these structural fields. Avoid WrapTableInfo here,
 		// which would build and retain a full column schema for every table.
 		compactTableInfo := &common.TableInfo{
 			HasPKOrNotNullUK: common.OriginalHasPKOrNotNullUK(tableInfo),
 			View:             tableInfo.View,
 			Sequence:         tableInfo.Sequence,
+			MaterializedView: isMaterializedViewTable(tableInfo),
 		}
 		eligible = tableFilter.IsEligibleTable(compactTableInfo)
 	}
@@ -853,7 +851,12 @@ func persistSchemaSnapshotWithEncryption(
 						callbackErr = err
 						return err
 					}
-					tableID, tableName, partitionIDs, marshalBuf, err := addTableInfoToBatchWithEncryption(
+					// TiDB publishes the result table before the initial build finishes.
+					// Snapshotting it now would make us skip the completed CREATE as a duplicate.
+					if mv := tableInfo.MaterializedView; mv != nil && !mv.InitBuildState.IsReady() {
+						return nil
+					}
+					tableID, _, partitionIDs, marshalBuf, err := addTableInfoToBatchWithEncryption(
 						ctx, batch, snapTs, dbInfo, tableInfo, encMgr, keyspaceID,
 						tableInfoEntryMarshalBuf)
 					tableInfoEntryMarshalBuf = marshalBuf
@@ -862,10 +865,7 @@ func persistSchemaSnapshotWithEncryption(
 						return callbackErr
 					}
 					if collectMetaInfo {
-						tableMap[tableID] = &BasicTableInfo{
-							SchemaID: dbInfo.ID,
-							Name:     tableName,
-						}
+						tableMap[tableID] = newBasicTableInfo(dbInfo.ID, tableInfo)
 						tablesInDB[tableID] = true
 						if len(partitionIDs) > 0 {
 							partitionMap[tableID] = make(BasicPartitionInfo)
@@ -1118,6 +1118,9 @@ func loadAllPhysicalTablesAtTs(
 				zap.Int64("tableID", tableID),
 				zap.String("tableName", tableInfo.Name),
 				zap.Any("databaseMapLen", len(databaseMap)))
+		}
+		if tableInfo.Kind == TableKindMaterializedViewLog || tableInfo.Kind == TableKindMaterializedViewShadow {
+			continue
 		}
 		schemaName := databaseMap[tableInfo.SchemaID].Name
 		physicalTableID := tableID

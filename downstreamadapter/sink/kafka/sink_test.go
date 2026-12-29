@@ -540,6 +540,23 @@ func TestKafkaSinkDDL(t *testing.T) {
 		require.Equal(t, cause, kafkaSink.sendDDLEvent(ddlEvent))
 	})
 
+	t.Run("invalid multi-table ALTER is not flushed", func(t *testing.T) {
+		kafkaSink, _, _, _ := newKafkaSinkForTest(
+			t, t.Context(), config.ProtocolCanalJSON, &config.SinkConfig{})
+		// A missing escape in the normalized ENUM member makes the base ALTER invalid.
+		ddl := &commonEvent.DDLEvent{
+			Type: byte(model.ActionMultiSchemaChange),
+			Query: `ALTER TABLE src MODIFY g BIGINT NOT NULL, MODIFY e ENUM('tail\') COMMENT 'new';
+				ALTER TABLE mv MODIFY g BIGINT NOT NULL`,
+			BlockedTableNames:  []commonEvent.SchemaTableName{{TableName: "src"}, {TableName: "mv"}},
+			MultipleTableInfos: []*common.TableInfo{{}, {}},
+		}
+		ddl.AddPostFlushFunc(func() { t.Fatal("failed DDL was marked as flushed") })
+
+		require.ErrorIs(t, kafkaSink.WriteBlockEvent(ddl), errors.ErrTiDBUnexpectedJobMeta)
+		require.False(t, kafkaSink.IsNormal())
+	})
+
 	t.Run("producer error marks sink abnormal", func(t *testing.T) {
 		kafkaSink, topicManager, _, syncProducer := newKafkaSinkForTest(
 			t, t.Context(), config.ProtocolOpen, &config.SinkConfig{})

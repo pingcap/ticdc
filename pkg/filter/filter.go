@@ -82,6 +82,24 @@ type DMLFilterContext struct {
 	EnableIgnoreUpdateOnlyColumns bool
 }
 
+// ExcludeMaterializedViews returns a filter that skips materialized views in
+// snapshots and incremental DDL. The original filter remains unchanged.
+func ExcludeMaterializedViews(f Filter) Filter {
+	return &materializedViewExclusionFilter{Filter: f}
+}
+
+type materializedViewExclusionFilter struct {
+	Filter
+}
+
+func (f *materializedViewExclusionFilter) IsEligibleTable(info *common.TableInfo) bool {
+	return !info.IsMaterializedView() && f.Filter.IsEligibleTable(info)
+}
+
+func (f *materializedViewExclusionFilter) ShouldDiscardDDL(schema, table string, ddlType timodel.ActionType, info *common.TableInfo) bool {
+	return info.IsMaterializedView() || f.Filter.ShouldDiscardDDL(schema, table, ddlType, info)
+}
+
 // filter implements Filter.
 type filter struct {
 	// tableFilter is used to filter in dml/ddl event by table name.
@@ -257,6 +275,10 @@ func (f *filter) shouldIgnoreStartTs(ts uint64) bool {
 }
 
 func isAllowedDDL(actionType timodel.ActionType) bool {
+	// MV cutover switches the active table internally and has no downstream event type.
+	if actionType == timodel.ActionMViewRefreshOutOfPlaceCutover {
+		return true
+	}
 	_, ok := ddlWhiteListMap[actionType]
 	return ok
 }
@@ -338,6 +360,9 @@ func (s *SharedFilterStorage) GetOrSetFilter(
 	if err != nil {
 		return nil, err
 	}
+	if !cfg.ReplicateMaterializedViews {
+		f = ExcludeMaterializedViews(f)
+	}
 	s.m[changeFeedID] = FilterWithConfig{
 		Filter:   f,
 		config:   cfg,
@@ -369,5 +394,6 @@ func isFilterConfigEqual(cfg1, cfg2 *eventpb.FilterConfig) bool {
 	// Compare only the configuration that affects replication filtering.
 	return cfg1.CaseSensitive == cfg2.CaseSensitive &&
 		cfg1.ForceReplicate == cfg2.ForceReplicate &&
+		cfg1.ReplicateMaterializedViews == cfg2.ReplicateMaterializedViews &&
 		proto.Equal(cfg1.FilterConfig, cfg2.FilterConfig)
 }

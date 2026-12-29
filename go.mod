@@ -68,9 +68,9 @@ require (
 	github.com/pingcap/kvproto v0.0.0-20261029034354-9192d38c8b67
 	github.com/pingcap/log v1.1.1-0.20261007233122-0034994d1a22
 	github.com/pingcap/sysutil v1.0.1-0.20240311050922-ae81ee01f3a5
-	github.com/pingcap/tidb v1.1.0-beta.0.20261222084757-320b63e6599c
+	github.com/pingcap/tidb v1.1.0-beta.0.20261224024327-359dc23beba4
 	github.com/pingcap/tidb-dashboard v0.0.0-20260316045729-aa6178a60657
-	github.com/pingcap/tidb/pkg/parser v0.0.0-20261222084757-320b63e6599c
+	github.com/pingcap/tidb/pkg/parser v0.0.0-20261224024327-359dc23beba4
 	github.com/pingcap/tiflow v0.0.0-20261124125452-fefa5a2d6e81
 	github.com/prometheus/client_golang v1.23.2
 	github.com/prometheus/client_model v0.6.2

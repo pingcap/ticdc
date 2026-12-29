@@ -119,12 +119,15 @@ func TestChangefeedUpdateCli(t *testing.T) {
 
 	oldInfo := &v2.ChangeFeedInfo{
 		ID:      "abc",
-		SinkURI: "kafka://user:xxxxx@127.0.0.1:9092/topic",
+		SinkURI: "kafka://user:xxxxx@127.0.0.1:9092/old-topic",
 		Config:  v2.ToAPIReplicaConfig(config.GetDefaultReplicaConfig()),
 	}
 	oldInfo.Config.Sink.KafkaConfig = &v2.KafkaConfig{SASLPassword: new("stored-password-sentinel")}
 	f.changefeeds.EXPECT().Get(gomock.Any(), gomock.Any(), "abc").Return(oldInfo, nil)
 	f.changefeeds.EXPECT().GetAllTables(gomock.Any(), gomock.Any(), "ks").
+		Do(func(_ context.Context, cfg *v2.VerifyTableConfig, _ string) {
+			require.Equal(t, "kafka://user:xxxxx@127.0.0.1:9092/topic", cfg.SinkURI)
+		}).
 		Return(&v2.Tables{}, nil)
 	f.changefeeds.EXPECT().Update(gomock.Any(), gomock.Any(), "ks", "abc").
 		DoAndReturn(func(_ context.Context, cfg *v2.ChangefeedConfig, _, _ string) (*v2.ChangeFeedInfo, error) {
