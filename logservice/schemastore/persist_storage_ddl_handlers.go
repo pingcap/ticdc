@@ -3311,6 +3311,15 @@ func buildDDLEventForRenameTables(rawEvent *PersistedDDLEvent, tableFilter filte
 			}
 			continue
 		}
+		// TiDB repeats the final table definition on intermediate hops.
+		// Only the last hop owns a live name. Keep all sources in DropName
+		// so GetEvents can still reconstruct each SQL pair.
+		if !ignorePrevTable && !ignoreCurrentTable && tableInfo.ID != InvalidTableID {
+			addNames = append(addNames, commonEvent.SchemaTableName{
+				SchemaName: rawEvent.SchemaNames[i],
+				TableName:  tableInfo.Name.O,
+			})
+		}
 		if isPartitionTable(tableInfo) {
 			allPhysicalIDs := getAllPartitionIDs(tableInfo)
 			if !ignorePrevTable {
@@ -3338,10 +3347,6 @@ func buildDDLEventForRenameTables(rawEvent *PersistedDDLEvent, tableFilter filte
 							})
 						}
 					}
-					addNames = append(addNames, commonEvent.SchemaTableName{
-						SchemaName: rawEvent.SchemaNames[i],
-						TableName:  tableInfo.Name.O,
-					})
 					dropNames = append(dropNames, commonEvent.SchemaTableName{
 						SchemaName: rawEvent.ExtraSchemaNames[i],
 						TableName:  rawEvent.ExtraTableNames[i],
@@ -3405,10 +3410,6 @@ func buildDDLEventForRenameTables(rawEvent *PersistedDDLEvent, tableFilter filte
 							NewSchemaID: rawEvent.SchemaIDs[i],
 						})
 					}
-					addNames = append(addNames, commonEvent.SchemaTableName{
-						SchemaName: rawEvent.SchemaNames[i],
-						TableName:  tableInfo.Name.O,
-					})
 					dropNames = append(dropNames, commonEvent.SchemaTableName{
 						SchemaName: rawEvent.ExtraSchemaNames[i],
 						TableName:  rawEvent.ExtraTableNames[i],

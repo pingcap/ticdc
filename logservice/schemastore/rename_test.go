@@ -154,7 +154,13 @@ func TestRenameTablesAcrossSchemasInOneStatement(t *testing.T) {
 	require.EqualValues(t, 20, change.TableID)
 	require.EqualValues(t, 1, change.OldSchemaID)
 	require.EqualValues(t, 2, change.NewSchemaID)
-	require.Len(t, trigger[0].GetEvents(), 2)
+	require.Len(t, trigger[0].TableNameChange.AddName, 1)
+	require.Equal(t, "archive", trigger[0].TableNameChange.AddName[0].SchemaName)
+	require.Equal(t, "b", trigger[0].TableNameChange.AddName[0].TableName)
+	pairs := trigger[0].GetEvents()
+	require.Len(t, pairs, 2)
+	require.Equal(t, "a", pairs[0].ExtraTableName)
+	require.Equal(t, "tmp", pairs[1].ExtraTableName)
 
 	// The moved table will never report the subsequent DROP DATABASE shop.
 	events, err := p.fetchTableDDLEvents(common.NewDispatcherID(), 20, nil, nil, 0, 110)
