@@ -115,7 +115,7 @@ func TestDebeziumReplaceNullWithDefault(t *testing.T) {
 							require.Len(t, messages, 1)
 							value := messages[0].Value
 							if protocol == config.ProtocolDebeziumAvro {
-								decoder, err := NewAvroDecoder(t.Context(), cfg, 0, nil)
+								decoder, err := NewAvroDecoder(t.Context(), cfg, nil)
 								require.NoError(t, err)
 								value, err = decoder.(*avroDecoder).toDebeziumJSON(value)
 								require.NoError(t, err)
