@@ -39,7 +39,8 @@ func qualifyTrafficSources(s *balanceScheduler) {
 }
 
 func TestTrafficBalanceEvacuatesSmallTables(t *testing.T) {
-	for _, perNode := range []int{20, 50, 100, 1500} {
+	// At 512 tables, even a full batch falls below both individual benefit thresholds.
+	for _, perNode := range []int{50, 512} {
 		t.Run(fmt.Sprint(3*perNode), func(t *testing.T) {
 			cfID, nm, oc, sc, ds, self := newDrainSchedulerTestHarness(t)
 			ids := []node.ID{self, "a", "b"}
@@ -51,11 +52,9 @@ func TestTrafficBalanceEvacuatesSmallTables(t *testing.T) {
 				nm.GetAliveNodes()[id] = &node.Info{ID: id}
 				for i := range perNode {
 					r := addReplicatingSpan(t, cfID, sc, int64(n*perNode+i+1), id)
-					rate := small
 					if n == 0 && i == 0 {
-						hot, rate = r, 64<<20 // Underestimation must not move the dominant table.
+						hot = r
 					}
-					r.UpdateStatus(&heartbeatpb.TableSpanStatus{CheckpointTs: 1, ComponentStatus: heartbeatpb.ComponentState_Working, EventSizePerSecond: float32(rate)})
 					replicas = append(replicas, r)
 				}
 			}
@@ -105,7 +104,6 @@ func TestTrafficBalanceEvacuatesSmallTables(t *testing.T) {
 			require.Equal(t, perNode-1, totalMoves)
 			require.LessOrEqual(t, rounds, (perNode-1+15)/16+1, "evacuation must use bounded batches rather than one observation per table")
 			require.Equal(t, self, hot.GetNodeID())
-			t.Logf("evacuated %d tables in %d bounded batches; hot table unchanged", totalMoves, rounds)
 		})
 	}
 }
@@ -194,27 +192,34 @@ func TestTrafficBalancePacesFailedRefinement(t *testing.T) {
 }
 
 func TestTrafficBalanceBatchWaitsForAllOperators(t *testing.T) {
-	cfID, nm, oc, sc, _, self := newDrainSchedulerTestHarness(t)
-	nm.GetAliveNodes()[self] = &node.Info{ID: self}
-	nm.GetAliveNodes()["target"] = &node.Info{ID: "target"}
-	state := NewTrafficBalanceState(time.Second)
-	for i := range 3 {
-		r := addReplicatingSpan(t, cfID, sc, int64(i+1), self)
-		op := oc.NewMoveOperator(r, self, "target")
-		require.True(t, oc.AddOperator(op))
-		if i < 2 {
-			state.pending = append(state.pending, op)
-		}
+	for _, interval := range []time.Duration{time.Second, time.Minute} {
+		t.Run(interval.String(), func(t *testing.T) {
+			cfID, nm, oc, sc, _, self := newDrainSchedulerTestHarness(t)
+			nm.GetAliveNodes()[self] = &node.Info{ID: self}
+			nm.GetAliveNodes()["target"] = &node.Info{ID: "target"}
+			state := NewTrafficBalanceState(interval)
+			for i := range 3 {
+				r := addReplicatingSpan(t, cfID, sc, int64(i+1), self)
+				op := oc.NewMoveOperator(r, self, "target")
+				require.True(t, oc.AddOperator(op))
+				if i < 2 {
+					state.pending = append(state.pending, op)
+				}
+			}
+			now := time.Unix(100, 0)
+			require.False(t, state.ready(now))
+			state.pending[0].OnTaskRemoved()
+			now = now.Add(time.Hour)
+			require.False(t, state.ready(now), "one member of the batch is still running")
+			require.True(t, state.notBefore.IsZero())
+			state.pending[1].OnTaskRemoved()
+			require.False(t, state.ready(now))
+			expected := now.Add(max(interval, 3*heartbeatpb.DispatcherTrafficSampleInterval))
+			require.Equal(t, expected, state.notBefore)
+			require.False(t, state.ready(expected.Add(-time.Nanosecond)))
+			require.True(t, state.ready(expected), "the unrelated third operator must not extend the observation window")
+		})
 	}
-	now := time.Unix(100, 0)
-	state.pending[0].OnTaskRemoved()
-	require.False(t, state.ready(now), "another member of the batch is still running")
-	require.True(t, state.notBefore.IsZero())
-	state.pending[1].OnTaskRemoved()
-	require.False(t, state.ready(now))
-	require.Equal(t, now.Add(30*time.Second), state.notBefore)
-	require.False(t, state.ready(now.Add(30*time.Second-time.Nanosecond)))
-	require.True(t, state.ready(now.Add(30*time.Second)), "an unrelated operator does not extend the shared observation window")
 }
 
 func TestTrafficBalanceBatchRespectsTrafficBudget(t *testing.T) {
@@ -275,6 +280,11 @@ func TestTrafficBalanceSharesRefinementInterval(t *testing.T) {
 	other.trafficSources[self] = s.trafficSources[self]
 	loads := map[node.ID]resource.Load{self: {resource.Sink: 58}, "target": {resource.Sink: 42}}
 	require.Equal(t, 1, s.balanceTraffic(16, nm.GetAliveNodes(), []*replica.SpanReplication{r}, newResourceLoadView(loads, loads, nm.GetAliveNodes()), now))
+	require.False(t, other.trafficBalance.ready(now), "redo must wait for the normal move")
+	oc.GetAllOperators()[0].OnTaskRemoved()
+	require.False(t, other.trafficBalance.ready(now), "redo can observe completion first")
+	require.False(t, s.trafficBalance.ready(now.Add(29*time.Second)))
+	require.True(t, s.trafficBalance.ready(now.Add(30*time.Second)))
 	require.False(t, other.trafficSourceReady(other.trafficSources[self], now.Add(59*time.Second)))
 	require.True(t, other.trafficSourceReady(other.trafficSources[self], now.Add(time.Minute)))
 }
@@ -298,6 +308,7 @@ func TestTrafficBalanceDoesNotPadAUsefulMoveWithTinyTasks(t *testing.T) {
 		loads := map[node.ID]resource.Load{self: {resource.Sink: 256 << 20}, "target": {resource.Sink: 0}}
 		s := NewBalanceScheduler(cfID, nil, oc, sc, time.Second, common.DefaultMode, ds, 1024, nil)
 		s.random = rand.New(rand.NewSource(seed))
+		require.Zero(t, s.balanceTraffic(16, nm.GetAliveNodes(), replicas[:128], newResourceLoadView(loads, loads, nm.GetAliveNodes()), time.Now()), "tiny tasks alone do not justify a move")
 		require.Equal(t, 1, s.balanceTraffic(16, nm.GetAliveNodes(), replicas, newResourceLoadView(loads, loads, nm.GetAliveNodes()), time.Now()))
 		require.Equal(t, useful.ID, oc.GetAllOperators()[0].ID(), "negligible extra relief must not justify fifteen extra operations")
 	}

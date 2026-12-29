@@ -14,7 +14,6 @@
 package replica
 
 import (
-	"math"
 	"testing"
 	"time"
 
@@ -31,20 +30,20 @@ func TestNodeLoadTracker(t *testing.T) {
 	tracker := NewNodeLoadTracker()
 	_, ok := tracker.Snapshot(nodes, now)
 	require.False(t, ok)
-	report := func(id string, rates resource.Load) *heartbeatpb.NodeLoad {
-		return rates.ToNodeLoad(id, rates)
-	}
-	loads := []*heartbeatpb.NodeLoad{report("a", resource.Load{resource.Sink: 100}), report("b", resource.Load{resource.Sink: 0})}
+	a := resource.Load{resource.Sink: 100, resource.EventStoreRead: 200}
+	latest := resource.Load{resource.Sink: 20, resource.EventStoreRead: 200}
+	b := resource.Load{resource.Sink: 0, resource.EventStoreRead: 300}
+	loads := []*heartbeatpb.NodeLoad{a.ToNodeLoad("a", latest), b.ToNodeLoad("b", b)}
 	tracker.Replace(loads)
 	snapshot, ok := tracker.Snapshot(nodes, now)
 	require.True(t, ok)
-	require.Equal(t, float64(100), snapshot.Rates["a"][resource.Sink])
-	// Mutating a protobuf or replacing the tracker never mutates old snapshots.
-	loads[0].Resources[0].BytesPerSecond = 200
+	loads[0].Resources[0].BytesPerSecond = 999
+	loads[0].LatestResources[0].BytesPerSecond = 999
 	tracker.Replace(loads)
-	require.Equal(t, float64(100), snapshot.Rates["a"][resource.Sink])
+	require.Equal(t, a, snapshot.Rates["a"], "replacing the view must not mutate earlier snapshots")
+	require.Equal(t, latest, snapshot.Latest["a"])
 	sampledAt := tracker.updatedAt
-	tracker.Replace(nil)
+	tracker.ApplyGrant(&heartbeatpb.NodeHeartbeatResponse{NodeLoadProtocolVersion: heartbeatpb.CurrentNodeLoadProtocolVersion})
 	require.Equal(t, sampledAt, tracker.updatedAt, "lease-only grants must not extend snapshot freshness")
 	_, ok = tracker.Snapshot(nodes, sampledAt.Add(NodeLoadStaleThreshold))
 	require.True(t, ok)
@@ -54,32 +53,21 @@ func TestNodeLoadTracker(t *testing.T) {
 	_, ok = tracker.Snapshot(nodes, now)
 	require.False(t, ok)
 	delete(nodes, "new")
-	// Resource vectors must be complete and must not alias incoming protobufs.
-	loads = []*heartbeatpb.NodeLoad{
-		report("a", resource.Load{resource.Sink: 100, resource.EventStoreRead: 200}),
-		report("b", resource.Load{resource.Sink: 0, resource.EventStoreRead: 300}),
-	}
-	tracker.Replace(loads)
-	snapshot, ok = tracker.Snapshot(nodes, now)
-	require.True(t, ok)
-	loads[0].Resources[1].BytesPerSecond = 999
-	require.Equal(t, float64(200), snapshot.Rates["a"][resource.EventStoreRead])
-	loads[1] = report("b", resource.Load{resource.Sink: 0})
-	tracker.Replace(loads)
-	_, ok = tracker.Snapshot(nodes, now)
-	require.False(t, ok)
+	sink := resource.Load{resource.Sink: 1}
 	for _, invalid := range [][]*heartbeatpb.NodeLoad{
 		{nil},
-		{{NodeId: ""}},
-		{report("a", resource.Load{resource.Sink: -1})},
-		{report("a", resource.Load{resource.Sink: math.NaN()})},
-		{report("a", resource.Load{resource.Sink: math.Inf(1)})},
+		{a.ToNodeLoad("", a)},
 		{loads[0], loads[0]},
+		{loads[0], sink.ToNodeLoad("b", sink)}, // Different dimensions across nodes.
+		{loads[0], b.ToNodeLoad("b", sink)},    // Different dimensions across windows.
+		{loads[0], b.ToNodeLoad("b", nil)},
+		{loads[0], resource.Load{resource.Sink: -1}.ToNodeLoad("b", b)},
 	} {
+		tracker.Replace(loads)
 		tracker.Replace(invalid)
 		require.False(t, tracker.CountOnly(), "malformed samples cannot disable resource checks")
 		_, ok = tracker.Snapshot(nodes, now)
-		require.False(t, ok)
+		require.False(t, ok, "invalid reports must invalidate the last good view")
 	}
 }
 
@@ -100,32 +88,6 @@ func TestNodeLoadGenerationSurvivesCoordinatorChange(t *testing.T) {
 	next, ok := tracker.Snapshot(nodes, time.Now())
 	require.True(t, ok)
 	require.Greater(t, next.Generation, first.Generation, "the next coordinator can restart at generation one")
-}
-
-func TestNodeLoadTrackerLatestWindow(t *testing.T) {
-	nodes := map[node.ID]*node.Info{"a": {ID: "a"}}
-	tracker := NewNodeLoadTracker()
-	load := resource.Load{resource.Sink: 100}.ToNodeLoad("a", resource.Load{resource.Sink: 20})
-	tracker.Replace([]*heartbeatpb.NodeLoad{load})
-	snapshot, ok := tracker.Snapshot(nodes, time.Now())
-	require.True(t, ok)
-	require.Equal(t, float64(100), snapshot.Rates["a"][resource.Sink])
-	require.Equal(t, float64(20), snapshot.Latest["a"][resource.Sink])
-	load.LatestResources[0].BytesPerSecond = 999
-	require.Equal(t, float64(20), snapshot.Latest["a"][resource.Sink], "incoming messages cannot mutate snapshots")
-	for _, current := range [][]*heartbeatpb.ResourceUsage{
-		nil,
-		{{Resource: resource.EventStoreRead}},
-		{{Resource: resource.Sink}, {Resource: resource.Sink}},
-		{{Resource: resource.Sink}, {Resource: resource.EventStoreRead}},
-		{{Resource: resource.Sink, BytesPerSecond: math.NaN()}},
-		{nil},
-	} {
-		load.LatestResources = current
-		tracker.Replace([]*heartbeatpb.NodeLoad{load})
-		_, ok = tracker.Snapshot(nodes, time.Now())
-		require.False(t, ok)
-	}
 }
 
 func TestNodeLoadTrackerPublishesBothViewsAtomically(t *testing.T) {

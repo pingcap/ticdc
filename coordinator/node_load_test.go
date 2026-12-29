@@ -74,7 +74,8 @@ func TestNodeLoadGrantReusesSnapshot(t *testing.T) {
 	require.Greater(t, second.NodeLoadGeneration, first.NodeLoadGeneration)
 	updatedGeneration := second.NodeLoadGeneration
 	require.NotSame(t, firstLoad, updated)
-	require.Equal(t, float64(300), updated.LatestResources[0].BytesPerSecond)
+	require.InDelta(t, 100+200*(1-math.Exp(-0.1)), updated.Resources[0].BytesPerSecond, 1e-9)
+	require.Equal(t, float64(300), updated.LatestResources[0].BytesPerSecond, "the latest window must remain unsmoothed")
 	require.Equal(t, float64(100), firstLoad.Resources[0].BytesPerSecond, "old responses stay immutable")
 	// The heartbeat arrives exactly at b's expiry boundary. Processing it
 	// takes time, but its grant must use the same timestamp as the sample.
@@ -95,34 +96,6 @@ func TestNodeLoadGrantReusesSnapshot(t *testing.T) {
 	require.Len(t, messages, 1)
 	second = requireWriteLeaseResponse(t, messages[0])
 	require.Empty(t, second.NodeLoads, "cached vectors must expire at their oldest sample")
-}
-
-func TestNodeLoadGrantInvalidatesMembershipAndMissingSamples(t *testing.T) {
-	now := time.Unix(100, 0)
-	c := newCaptureWriteLeaseController(10, "coordinator")
-	c.now = func() time.Time { return now }
-	enableP2PForNodes(c, "a")
-	hb := newWriteLeaseHeartbeat(1, 1)
-	hb.NodeLoad = rateNodeLoad(1, 100, 200, 300)
-	first := requireWriteLeaseResponse(t, c.handleHeartbeat("a", hb, nil)[0])
-	now = now.Add(nodeLoadSnapshotInterval)
-	c.updateClusterMode([]node.ID{"a", "b"})
-	response := requireWriteLeaseResponse(t, c.newGrant("a", 1, 2, now))
-	require.Empty(t, response.NodeLoads)
-	require.Zero(t, response.NodeLoadProtocolVersion)
-	c.removeNode("b")
-	c.updateClusterMode([]node.ID{"a"})
-	response = requireWriteLeaseResponse(t, c.newGrant("a", 1, 3, now))
-	require.Equal(t, heartbeatpb.CurrentNodeLoadProtocolVersion, response.NodeLoadProtocolVersion)
-	require.NotEmpty(t, response.NodeLoads)
-	require.Len(t, first.NodeLoads, 1)
-	response = requireWriteLeaseResponse(t, c.handleHeartbeat("a", newWriteLeaseHeartbeat(1, 4), nil)[0])
-	require.Empty(t, response.NodeLoads)
-	now = now.Add(nodeLoadSnapshotInterval)
-	hb = newWriteLeaseHeartbeat(1, 5)
-	hb.NodeLoad = &heartbeatpb.NodeLoad{}
-	response = requireWriteLeaseResponse(t, c.handleHeartbeat("a", hb, nil)[0])
-	require.Empty(t, response.NodeLoads, "a new baseline must invalidate the view immediately")
 }
 
 func BenchmarkNodeLoadGrant(b *testing.B) {
@@ -210,51 +183,36 @@ func TestNodeLoadCapabilityDuringRollingUpgrade(t *testing.T) {
 	require.Zero(t, mixed.NodeLoadProtocolVersion)
 	require.Empty(t, mixed.NodeLoads)
 
-	// Removal must discard the old capability, even if the ID rejoins.
+	// An incompatible capture leaving restores reporting on the remaining nodes.
 	c.removeNode("b")
+	c.updateClusterMode([]node.ID{"a"})
+	now = now.Add(nodeLoadSnapshotInterval)
+	remaining := grant(4)
+	require.Equal(t, heartbeatpb.CurrentNodeLoadProtocolVersion, remaining.NodeLoadProtocolVersion)
+	require.Len(t, remaining.NodeLoads, 1)
+
+	// The same ID must bootstrap again. Confirming support and providing a
+	// complete sample are separate steps.
 	c.updateClusterMode(nodes)
 	now = now.Add(nodeLoadSnapshotInterval)
-	joining := grant(4)
+	joining := grant(5)
 	require.Zero(t, joining.NodeLoadProtocolVersion)
-	require.Empty(t, joining.NodeLoads)
+	require.Zero(t, joining.LeaseDurationMs)
 	c.observeNodeCapability("b", heartbeatpb.CurrentWriteLeaseProtocolVersion, heartbeatpb.CurrentNodeLoadProtocolVersion)
 	c.updateClusterMode(nodes)
-	ready := grant(5)
+	ready := grant(6)
 	require.Equal(t, heartbeatpb.CurrentNodeLoadProtocolVersion, ready.NodeLoadProtocolVersion)
-	require.Empty(t, ready.NodeLoads, "all peers support reporting but the first sample is still pending")
-	c.handleHeartbeat("b", hb, nil)
-	recovered := grant(6)
-	require.Equal(t, heartbeatpb.CurrentNodeLoadProtocolVersion, recovered.NodeLoadProtocolVersion)
-	require.Len(t, recovered.NodeLoads, 2)
-}
-
-func TestNodeLoadJoiningNodeWaitsForFirstReport(t *testing.T) {
-	now := time.Unix(100, 0)
-	c := newCaptureWriteLeaseController(10, "coordinator")
-	c.now = func() time.Time { return now }
-	enableP2PForNodes(c, "existing")
-	hb := newWriteLeaseHeartbeat(1, 1)
-	hb.NodeLoad = rateNodeLoad(1, 100, 200, 300)
-	c.handleHeartbeat("existing", hb, nil)
-	now = now.Add(nodeLoadSnapshotInterval)
-	nodes := []node.ID{"existing", "joining"}
-	c.updateClusterMode(nodes)
-	require.Zero(t, c.nodeLoadProtocolVersion, "keep count balancing until the joining node reports its capability")
-	require.Empty(t, c.nodeLoadSnapshot("existing", now))
-
-	c.observeNodeCapability("joining", heartbeatpb.CurrentWriteLeaseProtocolVersion, heartbeatpb.CurrentNodeLoadProtocolVersion)
-	c.updateClusterMode(nodes)
-	require.Equal(t, heartbeatpb.CurrentNodeLoadProtocolVersion, c.nodeLoadProtocolVersion)
-	require.Empty(t, c.nodeLoadSnapshot("existing", now), "bootstrap capability does not provide a load sample")
+	require.Empty(t, ready.NodeLoads, "the joining capture has not reported yet")
 	hb = newWriteLeaseHeartbeat(1, 1)
 	hb.NodeLoad = &heartbeatpb.NodeLoad{}
-	c.handleHeartbeat("joining", hb, nil)
-	require.Empty(t, c.nodeLoadSnapshot("existing", now))
+	c.handleHeartbeat("b", hb, nil)
+	require.Empty(t, grant(7).NodeLoads, "a baseline is not a complete sample")
+
 	now = now.Add(time.Second)
 	hb = newWriteLeaseHeartbeat(1, 2)
 	hb.NodeLoad = rateNodeLoad(1, 0, 0, 0)
-	c.handleHeartbeat("joining", hb, nil)
-	require.NotEmpty(t, c.nodeLoadSnapshot("existing", now))
+	c.handleHeartbeat("b", hb, nil)
+	require.Len(t, grant(8).NodeLoads, 2, "a valid idle sample completes the view")
 }
 
 func TestNodeLoadSnapshotRequiresMatchingResources(t *testing.T) {
@@ -372,66 +330,15 @@ func TestNodeLoadReportedRates(t *testing.T) {
 		"a zero-rate window decays the smoother instead of replaying old traffic")
 }
 
-func TestNodeLoadReportedRateValidation(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		mutate func(*heartbeatpb.NodeLoad)
-	}{
-		{"nilResource", func(load *heartbeatpb.NodeLoad) { load.Resources[0] = nil }},
-		{"unknownResource", func(load *heartbeatpb.NodeLoad) {
-			load.Resources[0].Resource = heartbeatpb.ResourceType_RESOURCE_UNKNOWN
-		}},
-		{"noSink", func(load *heartbeatpb.NodeLoad) { load.Resources = load.Resources[1:] }},
-		{"duplicateResource", func(load *heartbeatpb.NodeLoad) { load.Resources = append(load.Resources, load.Resources[0]) }},
-		{"negativeRate", func(load *heartbeatpb.NodeLoad) { load.Resources[0].BytesPerSecond = -1 }},
-		{"nanRate", func(load *heartbeatpb.NodeLoad) { load.Resources[0].BytesPerSecond = math.NaN() }},
-		{"infiniteRate", func(load *heartbeatpb.NodeLoad) { load.Resources[0].BytesPerSecond = math.Inf(1) }},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			now := time.Unix(100, 0)
-			state := nodeLoadState{}
-			state.observe(rateNodeLoad(1, 100, 200, 300), now)
-			require.NotEmpty(t, state.rates)
-			invalid := rateNodeLoad(2, 9999, 9999, 9999)
-			tc.mutate(invalid)
-			state.observe(invalid, now.Add(time.Second))
-			require.Empty(t, state.rates)
-			state.observe(rateNodeLoad(3, 300, 400, 500), now.Add(2*time.Second))
-			require.Equal(t, resource.Load{resource.Sink: 300, resource.EventStoreWrite: 400, resource.EventStoreRead: 500}, state.rates)
-		})
-	}
-}
-
-func TestNodeLoadPublishesLatestWindowAfterBurst(t *testing.T) {
+func TestNodeLoadInvalidReportClearsHistory(t *testing.T) {
+	// resource.Rates tests the wire validation matrix. Here verify recovery.
 	now := time.Unix(100, 0)
-	c := newCaptureWriteLeaseController(10, "coordinator")
-	c.now = func() time.Time { return now }
-	enableP2PForNodes(c, "a", "b")
-	var response *heartbeatpb.NodeHeartbeatResponse
-	for second := range 12 {
-		for _, id := range []node.ID{"a", "b"} {
-			rate := float64(25 << 20)
-			if id == "a" {
-				rate = 20 << 20
-				if second < 2 {
-					rate = 100 << 20
-				}
-			}
-			hb := newWriteLeaseHeartbeat(1, uint64(second+1))
-			hb.NodeLoad = rateNodeLoad(uint64(second+1), rate, 0, 0)
-			messages := c.handleHeartbeat(id, hb, nil)
-			if id == "a" {
-				response = requireWriteLeaseResponse(t, messages[0])
-			}
-		}
-		if second < 11 {
-			now = now.Add(time.Second)
-		}
-	}
-	require.NotEmpty(t, response.NodeLoads)
-	load := requireNodeLoad(t, response.NodeLoads, "a")
-	require.InDelta(t, (20+80/math.E)*(1<<20), load.Resources[0].BytesPerSecond, 1e-6)
-	latest, valid := resource.Rates(load.LatestResources)
-	require.True(t, valid)
-	require.Equal(t, float64(20<<20), latest[resource.Sink])
+	var state nodeLoadState
+	state.observe(rateNodeLoad(1, 100, 200, 300), now)
+	require.True(t, state.observe(rateNodeLoad(2, -1, 0, 0), now.Add(time.Second)))
+	require.Nil(t, state.rates)
+	require.Nil(t, state.latest)
+	state.observe(rateNodeLoad(3, 300, 400, 500), now.Add(2*time.Second))
+	require.Equal(t, state.latest, state.rates, "a malformed report must reset smoothing")
+	require.Equal(t, float64(300), state.rates[resource.Sink])
 }

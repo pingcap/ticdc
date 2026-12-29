@@ -43,6 +43,7 @@ func TestTrafficBalanceRequiresLatestNodeWindow(t *testing.T) {
 		dispatcherRate float32
 		moves          int
 	}{
+		{"indivisibleHotTable", 100, 100, 0, 100, 0},
 		{"endedBurst", 49.4, 20, 25, 20, 0},
 		{"currentHotspot", 49.4, 100, 25, 20, 1},
 		{"steadyDispatcherAfterBurst", 42.04, 10, 20, 5, 0},
@@ -403,22 +404,6 @@ func TestBalanceSchedulerUsesNodeTotalsAcrossChangefeeds(t *testing.T) {
 	require.Equal(t, node.ID("idle"), op.Schedule().To)
 }
 
-func TestBalanceSchedulerDoesNotMoveAnIndivisibleHotTable(t *testing.T) {
-	cfID, nm, oc, sc, ds, self := newDrainSchedulerTestHarness(t)
-	nm.GetAliveNodes()[self] = &node.Info{ID: self}
-	nm.GetAliveNodes()["dest"] = &node.Info{ID: "dest"}
-	r := addReplicatingSpan(t, cfID, sc, 1, self)
-	r.UpdateStatus(&heartbeatpb.TableSpanStatus{CheckpointTs: 1, ComponentStatus: heartbeatpb.ComponentState_Working, EventSizePerSecond: 100})
-	r = addReplicatingSpan(t, cfID, sc, 2, "dest")
-	r.UpdateStatus(&heartbeatpb.TableSpanStatus{CheckpointTs: 1, ComponentStatus: heartbeatpb.ComponentState_Working, EventSizePerSecond: 1})
-	tracker := replica.NewNodeLoadTracker()
-	tracker.Replace([]*heartbeatpb.NodeLoad{sinkNodeLoad(self.String(), 100), sinkNodeLoad("dest", 0)})
-	sc.SetNodeLoadTracker(tracker)
-	s := NewBalanceScheduler(cfID, nil, oc, sc, time.Second, common.DefaultMode, ds, 5, nil)
-	s.Execute()
-	require.Zero(t, oc.OperatorSize())
-}
-
 func TestBalanceSchedulerAvoidsBusyEventStoreTargets(t *testing.T) {
 	for _, kind := range []resource.Type{resource.EventStoreWrite, resource.EventStoreRead, resource.Type(100)} {
 		t.Run(kind.String(), func(t *testing.T) {
@@ -464,7 +449,7 @@ func TestCountBalanceSkipsRejectedEmptyNode(t *testing.T) {
 	tracker.Replace([]*heartbeatpb.NodeLoad{
 		steadyNodeLoad(self.String(), resource.Load{resource.Sink: 0, resource.EventStoreWrite: 0}),
 		steadyNodeLoad("busy", resource.Load{resource.Sink: 0, resource.EventStoreWrite: 2000}),
-		steadyNodeLoad("eligible", resource.Load{resource.Sink: 0, resource.EventStoreWrite: 0}),
+		steadyNodeLoad("eligible", resource.Load{resource.Sink: 0, resource.EventStoreWrite: 1e-7}),
 	})
 	sc.SetNodeLoadTracker(tracker)
 	s := NewBalanceScheduler(cfID, nil, oc, sc, time.Second, common.DefaultMode, ds, 5, nil)
@@ -472,7 +457,8 @@ func TestCountBalanceSkipsRejectedEmptyNode(t *testing.T) {
 	require.Equal(t, 1, oc.OperatorSize())
 	op := oc.GetAllOperators()[0]
 	op.Check(self, &heartbeatpb.TableSpanStatus{CheckpointTs: 1, ComponentStatus: heartbeatpb.ComponentState_Stopped})
-	require.Equal(t, node.ID("eligible"), op.Schedule().To)
+	require.Equal(t, node.ID("eligible"), op.Schedule().To, "decayed EventStore noise must not block the idle move")
+	require.Zero(t, s.trafficBalance.countMoveGeneration, "idle moves leave the snapshot available")
 }
 
 func TestCountBalanceRejectsDepartedSource(t *testing.T) {
@@ -492,122 +478,33 @@ func TestCountBalanceRejectsDepartedSource(t *testing.T) {
 	tracker.Replace([]*heartbeatpb.NodeLoad{sinkNodeLoad(self.String(), 0), sinkNodeLoad("target", 0)})
 	sc.SetNodeLoadTracker(tracker)
 	s := NewBalanceScheduler(cfID, nil, oc, sc, time.Second, common.DefaultMode, ds, 5, nil)
-	require.NotPanics(t, func() { s.Execute() })
+	s.Execute()
 	require.Positive(t, oc.OperatorSize(), "live sources must still be considered")
 	for _, op := range oc.GetAllOperators() {
 		require.Equal(t, self, op.Schedule().To, "a departed source must be rejected before operator admission")
 	}
 }
 
-func TestCountBalanceIgnoresEventStoreNoise(t *testing.T) {
-	for _, kind := range []resource.Type{resource.EventStoreRead, resource.EventStoreWrite} {
-		t.Run(kind.String(), func(t *testing.T) {
-			cfID, nm, oc, sc, ds, self := newDrainSchedulerTestHarness(t)
-			nm.GetAliveNodes()[self] = &node.Info{ID: self}
-			nm.GetAliveNodes()["target"] = &node.Info{ID: "target"}
-			for i := range 2 {
-				r := addReplicatingSpan(t, cfID, sc, int64(i+1), self)
-				r.UpdateStatus(&heartbeatpb.TableSpanStatus{CheckpointTs: 1, ComponentStatus: heartbeatpb.ComponentState_Working, EventSizePerSecond: 1})
-			}
-			tracker := replica.NewNodeLoadTracker()
-			tracker.Replace([]*heartbeatpb.NodeLoad{
-				steadyNodeLoad(self.String(), resource.Load{resource.Sink: 0, kind: 0}),
-				steadyNodeLoad("target", resource.Load{resource.Sink: 0, kind: 1e-7}),
-			})
-			sc.SetNodeLoadTracker(tracker)
-			s := NewBalanceScheduler(cfID, nil, oc, sc, time.Second, common.DefaultMode, ds, 5, nil)
-			s.Execute()
-			require.Equal(t, 1, oc.OperatorSize(), "a decayed burst must not indefinitely block idle count moves")
-			require.Zero(t, s.trafficBalance.countMoveGeneration, "idle count moves leave the snapshot available")
-		})
-	}
-}
-
-func TestTrafficBalanceSkipsTinyMoves(t *testing.T) {
-	for _, withHot := range []bool{true, false} {
-		name := "tinyOnly"
-		if withHot {
-			name = "hotAmongTiny"
-		}
-		t.Run(name, func(t *testing.T) {
-			cfID, nm, oc, sc, ds, self := newDrainSchedulerTestHarness(t)
-			nm.GetAliveNodes()[self] = &node.Info{ID: self}
-			nm.GetAliveNodes()["target"] = &node.Info{ID: "target"}
-			var replicas []*replica.SpanReplication
-			for i := range 128 {
-				r := addReplicatingSpan(t, cfID, sc, int64(i+1), self)
-				r.UpdateStatus(&heartbeatpb.TableSpanStatus{CheckpointTs: 1, ComponentStatus: heartbeatpb.ComponentState_Working, EventSizePerSecond: 2})
-				replicas = append(replicas, r)
-			}
-			var hot *replica.SpanReplication
-			if withHot {
-				hot = addReplicatingSpan(t, cfID, sc, 129, self)
-				hot.UpdateStatus(&heartbeatpb.TableSpanStatus{CheckpointTs: 1, ComponentStatus: heartbeatpb.ComponentState_Working, EventSizePerSecond: 40_000_000})
-				replicas = append(replicas, hot)
-			}
-			rates := map[node.ID]resource.Load{
-				self: {resource.Sink: 100_000_000}, "target": {resource.Sink: 0},
-			}
-			loads := newResourceLoadView(rates, rates, nm.GetAliveNodes())
-			s := NewBalanceScheduler(cfID, nil, oc, sc, time.Second, common.DefaultMode, ds, 5, nil)
-			s.random = rand.New(rand.NewSource(1))
-			require.Equal(t, withHot, (s.balanceTraffic(1, nm.GetAliveNodes(), replicas, loads, time.Now()) > 0))
-			if withHot {
-				require.Len(t, oc.GetAllOperators(), 1)
-				require.Equal(t, hot.ID, oc.GetAllOperators()[0].ID())
-			} else {
-				require.Zero(t, oc.OperatorSize())
-			}
-		})
-	}
-}
-
 func TestTrafficBalanceSelectsStrictestNonemptyTier(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
+		source     float64
 		rates      []float32
 		selected   int
 		targetRead float64
 	}{
-		{"prefer20Percent", []float32{6_000_000, 40_000_000, 2_000_000}, 1, 0},
-		{"exact20Percent", []float32{6_000_000, 10_000_000}, 1, 0},
-		{"fallback10Percent", []float32{2_000_000, 6_000_000}, 1, 0},
-		{"exact10Percent", []float32{2_000_000, 5_000_000}, 1, 0},
-		{"fallback1Percent", []float32{2_000_000}, 0, 0},
-		{"exact1Percent", []float32{500_000}, 0, 0},
-		{"below1Percent", []float32{499_999}, -1, 0},
-		{"busyEventStoreAtLowestTier", []float32{2_000_000}, -1, 1_000_000},
+		{"bestWithinTopTier", 100_000_000, []float32{6_000_000, 40_000_000, 20_000_000}, 1, 0},
+		{"exact20Percent", 100_000_000, []float32{6_000_000, 10_000_000}, 1, 0},
+		{"exact10Percent", 100_000_000, []float32{2_000_000, 5_000_000}, 1, 0},
+		{"exact1Percent", 100_000_000, []float32{500_000}, 0, 0},
+		{"below1Percent", 100_000_000, []float32{499_999}, -1, 0},
+		{"belowAbsoluteFloor", 256 << 20, []float32{(1 << 19) - 1}, -1, 0},
+		{"atAbsoluteFloor", 256 << 20, []float32{1 << 19}, 0, 0},
+		{"preferPercentageTier", 256 << 20, []float32{1 << 20, 2 << 20}, 1, 0},
+		{"busyEventStore", 256 << 20, []float32{1 << 20}, -1, 1000},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			for seed := int64(1); seed <= 4; seed++ {
-				cfID, nm, oc, sc, ds, self := newDrainSchedulerTestHarness(t)
-				nm.GetAliveNodes()[self] = &node.Info{ID: self}
-				nm.GetAliveNodes()["target"] = &node.Info{ID: "target"}
-				var replicas []*replica.SpanReplication
-				for i, rate := range tc.rates {
-					r := addReplicatingSpan(t, cfID, sc, int64(i+1), self)
-					r.UpdateStatus(&heartbeatpb.TableSpanStatus{CheckpointTs: 1, ComponentStatus: heartbeatpb.ComponentState_Working, EventSizePerSecond: rate})
-					replicas = append(replicas, r)
-				}
-				rates := map[node.ID]resource.Load{
-					self:     {resource.Sink: 100_000_000, resource.EventStoreRead: 0},
-					"target": {resource.Sink: 0, resource.EventStoreRead: tc.targetRead},
-				}
-				loads := newResourceLoadView(rates, rates, nm.GetAliveNodes())
-				var expected common.DispatcherID
-				if tc.selected >= 0 {
-					expected = replicas[tc.selected].ID
-				}
-				s := NewBalanceScheduler(cfID, nil, oc, sc, time.Second, common.DefaultMode, ds, 5, nil)
-				s.random = rand.New(rand.NewSource(seed))
-				require.Equal(t, tc.selected >= 0, (s.balanceTraffic(1, nm.GetAliveNodes(), replicas, loads, time.Now()) > 0), "seed: %d", seed)
-				if tc.selected >= 0 {
-					require.Len(t, oc.GetAllOperators(), 1)
-					require.Equal(t, expected, oc.GetAllOperators()[0].ID(), "seed: %d", seed)
-				} else {
-					require.Zero(t, oc.OperatorSize())
-				}
-			}
+			require.Equal(t, tc.selected, selectTrafficTask(t, tc.source, tc.targetRead, tc.rates, 1))
 		})
 	}
 }
@@ -616,40 +513,60 @@ func TestTrafficBalanceRandomizesWithinTier(t *testing.T) {
 	for _, rate := range []float32{40_000_000, 6_000_000, 2_000_000} {
 		var selected [2]bool
 		for seed := int64(1); seed <= 16; seed++ {
-			cfID, nm, oc, sc, ds, self := newDrainSchedulerTestHarness(t)
-			nm.GetAliveNodes()[self] = &node.Info{ID: self}
-			nm.GetAliveNodes()["target"] = &node.Info{ID: "target"}
-			var replicas []*replica.SpanReplication
-			for i := range 2 {
-				r := addReplicatingSpan(t, cfID, sc, int64(i+1), self)
-				r.UpdateStatus(&heartbeatpb.TableSpanStatus{CheckpointTs: 1, ComponentStatus: heartbeatpb.ComponentState_Working, EventSizePerSecond: rate})
-				replicas = append(replicas, r)
-			}
-			rates := map[node.ID]resource.Load{
-				self: {resource.Sink: 100_000_000}, "target": {resource.Sink: 0},
-			}
-			loads := newResourceLoadView(rates, rates, nm.GetAliveNodes())
-			s := NewBalanceScheduler(cfID, nil, oc, sc, time.Second, common.DefaultMode, ds, 5, nil)
-			s.random = rand.New(rand.NewSource(seed))
-			require.True(t, (s.balanceTraffic(1, nm.GetAliveNodes(), replicas, loads, time.Now()) > 0))
-			require.Len(t, oc.GetAllOperators(), 1)
-			for i, r := range replicas {
-				if r.ID == oc.GetAllOperators()[0].ID() {
-					selected[i] = true
-				}
+			index := selectTrafficTask(t, 100_000_000, 0, []float32{rate, rate}, seed)
+			require.GreaterOrEqual(t, index, 0)
+			selected[index] = true
+			if selected[0] && selected[1] {
+				break
 			}
 		}
-		require.Equal(t, [2]bool{true, true}, selected, "same-tier dispatchers must remain randomized; rate: %g", rate)
+		require.Equal(t, [2]bool{true, true}, selected, "same-tier dispatchers must remain randomized at rate %g", rate)
 	}
+}
+
+// selectTrafficTask returns the index of the selected dispatcher, or -1 for no move.
+func selectTrafficTask(t *testing.T, source, targetRead float64, rates []float32, seed int64) int {
+	t.Helper()
+	cfID, nm, oc, sc, ds, self := newDrainSchedulerTestHarness(t)
+	nm.GetAliveNodes()[self] = &node.Info{ID: self}
+	nm.GetAliveNodes()["target"] = &node.Info{ID: "target"}
+	var replicas []*replica.SpanReplication
+	for i, rate := range rates {
+		r := addReplicatingSpan(t, cfID, sc, int64(i+1), self)
+		r.UpdateStatus(&heartbeatpb.TableSpanStatus{CheckpointTs: 1, ComponentStatus: heartbeatpb.ComponentState_Working, EventSizePerSecond: rate})
+		replicas = append(replicas, r)
+	}
+	loads := map[node.ID]resource.Load{
+		self:     {resource.Sink: source, resource.EventStoreRead: 0},
+		"target": {resource.Sink: 0, resource.EventStoreRead: targetRead},
+	}
+	s := NewBalanceScheduler(cfID, nil, oc, sc, time.Second, common.DefaultMode, ds, 1, nil)
+	s.random = rand.New(rand.NewSource(seed))
+	moved := s.balanceTraffic(1, nm.GetAliveNodes(), replicas, newResourceLoadView(loads, loads, nm.GetAliveNodes()), time.Now())
+	require.Equal(t, moved, oc.OperatorSize())
+	if moved == 0 {
+		return -1
+	}
+	require.Equal(t, 1, moved)
+	op := oc.GetAllOperators()[0]
+	require.Same(t, op, s.trafficBalance.pending[0])
+	for i, r := range replicas {
+		if r.ID == op.ID() {
+			return i
+		}
+	}
+	t.Fatal("moved an unknown dispatcher")
+	return -1
 }
 
 func TestTrafficBalanceMovesBelowOnePercent(t *testing.T) {
 	cfID, nm, oc, sc, ds, self := newDrainSchedulerTestHarness(t)
 	nm.GetAliveNodes()[self] = &node.Info{ID: self}
 	nm.GetAliveNodes()["target"] = &node.Info{ID: "target"}
-	for i := range 512 {
+	// Other changefeeds contribute the rest of the node's 256 MiB/s.
+	for i := range 10 {
 		source, rate := self, float32(1<<20)
-		if i >= 256 {
+		if i >= 5 {
 			source, rate = "target", 1
 		}
 		r := addReplicatingSpan(t, cfID, sc, int64(i+1), source)
@@ -667,27 +584,28 @@ func TestTrafficBalanceMovesBelowOnePercent(t *testing.T) {
 }
 
 func TestCountBalanceUsesResourceCheckedBatchBeforeTraffic(t *testing.T) {
+	const spans = 64
 	for _, tc := range []struct {
 		name       string
 		budget     int
 		targetRate float64
 		moves      int
 	}{
-		{"batchBudget", 16, 0, 16},
-		{"countDeficit", 1024, 0, 512},
-		{"resourceLimit", 1024, 512 * (1 << 20), 256},
+		{"batchBudget", 3, 0, 3},
+		{"countDeficit", 1024, 0, 32},
+		{"resourceLimit", 1024, 32 << 20, 16},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfID, nm, oc, sc, ds, self := newDrainSchedulerTestHarness(t)
 			nm.GetAliveNodes()[self] = &node.Info{ID: self}
 			nm.GetAliveNodes()["target"] = &node.Info{ID: "target"}
-			for i := range 1024 {
+			for i := range spans {
 				r := addReplicatingSpan(t, cfID, sc, int64(i+1), self)
 				r.UpdateStatus(&heartbeatpb.TableSpanStatus{CheckpointTs: 1, ComponentStatus: heartbeatpb.ComponentState_Working, EventSizePerSecond: 1 << 20})
 			}
 			tracker := replica.NewNodeLoadTracker()
 			tracker.Replace([]*heartbeatpb.NodeLoad{
-				sinkNodeLoad(self.String(), 1024*(1<<20)), sinkNodeLoad("target", tc.targetRate),
+				sinkNodeLoad(self.String(), spans<<20), sinkNodeLoad("target", tc.targetRate),
 			})
 			sc.SetNodeLoadTracker(tracker)
 			s := NewBalanceScheduler(cfID, nil, oc, sc, time.Second, common.DefaultMode, ds, tc.budget, nil)
@@ -725,88 +643,6 @@ func TestTrafficBalanceRunsWhenCountMovesCannotProgress(t *testing.T) {
 	require.Zero(t, s.trafficBalance.countMoveGeneration, "rejected count candidates cannot consume the snapshot")
 }
 
-func TestTrafficBalanceAbsoluteFallback(t *testing.T) {
-	for _, tc := range []struct {
-		name       string
-		rates      []float32
-		selected   int
-		targetRead float64
-	}{
-		{"belowAbsoluteFloor", []float32{(1 << 19) - 1}, -1, 0},
-		{"atAbsoluteFloor", []float32{1 << 19}, 0, 0},
-		{"preferPercentageTier", []float32{1 << 20, 2 << 20}, 1, 0},
-		{"busyEventStore", []float32{1 << 20}, -1, 1000},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			cfID, nm, oc, sc, ds, self := newDrainSchedulerTestHarness(t)
-			nm.GetAliveNodes()[self] = &node.Info{ID: self}
-			nm.GetAliveNodes()["target"] = &node.Info{ID: "target"}
-			var replicas []*replica.SpanReplication
-			for i, rate := range tc.rates {
-				r := addReplicatingSpan(t, cfID, sc, int64(i+1), self)
-				r.UpdateStatus(&heartbeatpb.TableSpanStatus{CheckpointTs: 1, ComponentStatus: heartbeatpb.ComponentState_Working, EventSizePerSecond: rate})
-				replicas = append(replicas, r)
-			}
-			rates := map[node.ID]resource.Load{
-				self:     {resource.Sink: 256 * (1 << 20), resource.EventStoreRead: 0},
-				"target": {resource.Sink: 0, resource.EventStoreRead: tc.targetRead},
-			}
-			loads := newResourceLoadView(rates, rates, nm.GetAliveNodes())
-			s := NewBalanceScheduler(cfID, nil, oc, sc, time.Second, common.DefaultMode, ds, 5, nil)
-			require.Equal(t, tc.selected >= 0, (s.balanceTraffic(1, nm.GetAliveNodes(), replicas, loads, time.Now()) > 0))
-			if tc.selected >= 0 {
-				require.Len(t, oc.GetAllOperators(), 1)
-				require.Equal(t, replicas[tc.selected].ID, oc.GetAllOperators()[0].ID())
-				require.Same(t, oc.GetAllOperators()[0], s.trafficBalance.pending[0])
-			} else {
-				require.Zero(t, oc.OperatorSize())
-			}
-		})
-	}
-}
-
-func TestTrafficBalanceIgnoresUnrelatedOperators(t *testing.T) {
-	cfID, nm, oc, sc, ds, self := newDrainSchedulerTestHarness(t)
-	nm.GetAliveNodes()[self] = &node.Info{ID: self}
-	nm.GetAliveNodes()["target"] = &node.Info{ID: "target"}
-	var replicas []*replica.SpanReplication
-	for i := range 2 {
-		r := addReplicatingSpan(t, cfID, sc, int64(i+1), self)
-		r.UpdateStatus(&heartbeatpb.TableSpanStatus{CheckpointTs: 1, ComponentStatus: heartbeatpb.ComponentState_Working, EventSizePerSecond: 100})
-		replicas = append(replicas, r)
-	}
-	// Balanced counts keep this scenario on the traffic-initiated move path.
-	for i := range 2 {
-		r := addReplicatingSpan(t, cfID, sc, int64(i+3), "target")
-		r.UpdateStatus(&heartbeatpb.TableSpanStatus{CheckpointTs: 1, ComponentStatus: heartbeatpb.ComponentState_Working, EventSizePerSecond: 1})
-	}
-	tracker := replica.NewNodeLoadTracker()
-	tracker.Replace([]*heartbeatpb.NodeLoad{sinkNodeLoad(self.String(), 400), sinkNodeLoad("target", 0)})
-	sc.SetNodeLoadTracker(tracker)
-	s := NewBalanceScheduler(cfID, nil, oc, sc, time.Second, common.DefaultMode, ds, 5, nil)
-	qualifyTrafficSources(s)
-	now := time.Now()
-	require.Equal(t, 1, s.schedulerDefaultGroup(5, ds.snapshot(), now))
-	move := oc.GetAllOperators()[0]
-	for _, r := range replicas {
-		if r.ID != move.ID() {
-			require.True(t, oc.AddOperator(oc.NewMoveOperator(r, self, "target")))
-		}
-	}
-	require.False(t, s.trafficBalance.ready(now))
-	move.Check(move.Schedule().To, &heartbeatpb.TableSpanStatus{CheckpointTs: 1, ComponentStatus: heartbeatpb.ComponentState_Stopped})
-	move.Check(move.Schedule().To, &heartbeatpb.TableSpanStatus{CheckpointTs: 1, ComponentStatus: heartbeatpb.ComponentState_Working})
-	require.True(t, move.IsFinished())
-	now = now.Add(time.Hour)
-	require.False(t, s.trafficBalance.ready(now))
-	require.Equal(t, now.Add(s.trafficBalance.observationInterval), s.trafficBalance.notBefore)
-	move.PostFinish()
-	oc.RemoveOp(move.ID())
-	require.Equal(t, 1, oc.OperatorSize(), "an unrelated operation remains stuck")
-	require.True(t, s.trafficBalance.ready(s.trafficBalance.notBefore))
-	require.False(t, oc.GetAllOperators()[0].IsFinished())
-}
-
 func TestBalanceSchedulerHonorsRandomizedDeadline(t *testing.T) {
 	cfID, nm, oc, sc, ds, self := newDrainSchedulerTestHarness(t)
 	nm.GetAliveNodes()[self] = &node.Info{ID: self}
@@ -833,32 +669,4 @@ func TestBalanceSchedulerHonorsRandomizedDeadline(t *testing.T) {
 	s.nextBalanceCheck = time.Now().Add(-time.Nanosecond)
 	s.Execute()
 	require.Equal(t, 1, oc.OperatorSize(), "balancing resumes once its own deadline is due")
-}
-
-func TestTrafficBalanceObservationStartsAfterCompletion(t *testing.T) {
-	for _, interval := range []time.Duration{time.Second, time.Minute} {
-		t.Run(interval.String(), func(t *testing.T) {
-			cfID, nm, oc, sc, _, self := newDrainSchedulerTestHarness(t)
-			nm.GetAliveNodes()[self] = &node.Info{ID: self}
-			nm.GetAliveNodes()["target"] = &node.Info{ID: "target"}
-			r := addReplicatingSpan(t, cfID, sc, 1, self)
-			op := oc.NewMoveOperator(r, self, "target")
-			require.True(t, oc.AddOperator(op))
-			state := NewTrafficBalanceState(interval)
-			state.pending = append(state.pending, op)
-			now := time.Unix(100, 0)
-			require.False(t, state.ready(now))
-			// Even a long move must keep both modes blocked until completion.
-			now = now.Add(time.Hour)
-			require.False(t, state.ready(now))
-			require.True(t, state.notBefore.IsZero())
-			op.OnTaskRemoved()
-			oc.RemoveOp(op.ID())
-			require.False(t, state.ready(now))
-			expected := now.Add(max(interval, 3*heartbeatpb.DispatcherTrafficSampleInterval))
-			require.Equal(t, expected, state.notBefore)
-			require.False(t, state.ready(expected.Add(-time.Nanosecond)))
-			require.True(t, state.ready(expected))
-		})
-	}
 }

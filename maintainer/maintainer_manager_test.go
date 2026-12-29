@@ -402,13 +402,6 @@ func TestManagerMaintainerSet_RemoveMissingMaintainerReportsRequestEpoch(t *test
 // This is a integration test for maintainer manager, it may consume a lot of time.
 // scale out/in close, add/remove tables
 func TestMaintainerSchedulesNodeChanges(t *testing.T) {
-	// This test exercises count balancing without a Coordinator to publish node loads.
-	oldConfig := config.GetGlobalServerConfig()
-	cfg := oldConfig.Clone()
-	cfg.Debug.EnableTrafficScheduling = false
-	config.StoreGlobalServerConfig(cfg)
-	t.Cleanup(func() { config.StoreGlobalServerConfig(oldConfig) })
-
 	ctx := context.Background()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
