@@ -22,6 +22,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/cockroachdb/pebble"
@@ -54,6 +55,7 @@ type mockSubscriptionClient struct {
 }
 
 type spyEncryptionManager struct {
+	beforeEncrypt     func(uint32) error
 	encryptKeyspaceID uint32
 	decryptKeyspaceID uint32
 	encryptCalls      int
@@ -81,6 +83,11 @@ func (m *unencryptedMetaManager) Stop() {}
 func (m *spyEncryptionManager) EncryptData(ctx context.Context, keyspaceID uint32, data []byte) ([]byte, error) {
 	m.encryptKeyspaceID = keyspaceID
 	m.encryptCalls++
+	if m.beforeEncrypt != nil {
+		if err := m.beforeEncrypt(keyspaceID); err != nil {
+			return nil, err
+		}
+	}
 	encrypted := make([]byte, encryption.EncryptionHeaderSize+len(data))
 	encrypted[0] = 0x01
 	encrypted[3] = 0x01
@@ -389,9 +396,8 @@ func TestEventStoreUsesKeyspaceIDForEncryption(t *testing.T) {
 		Key:     []byte("k-large"),
 		Value:   bytes.Repeat([]byte("v"), es.compressionThreshold+1),
 	}
-	encoder, err := zstd.NewWriter(nil)
-	require.NoError(t, err)
-	defer encoder.Close()
+	var encoder batchEncoder
+	defer encoder.close()
 
 	events := []eventWithCallback{
 		{
@@ -403,9 +409,7 @@ func TestEventStoreUsesKeyspaceIDForEncryption(t *testing.T) {
 			callback:          func() {},
 		},
 	}
-	var compressionBuf []byte
-	var rawValueBuf []byte
-	err = es.writeEvents(es.dbs[subStat.dbIndex], events, encoder, &compressionBuf, &rawValueBuf)
+	err := es.writeEvents(es.dbs[subStat.dbIndex], events, &encoder)
 	require.NoError(t, err)
 	require.Equal(t, uint32(42), spy.encryptKeyspaceID)
 	require.Equal(t, 2, spy.encryptCalls)
@@ -483,9 +487,8 @@ func TestEventStoreHandlesUnencryptedValuesFromEncryptionLayer(t *testing.T) {
 		Key:     []byte("k-large"),
 		Value:   bytes.Repeat([]byte("v"), es.compressionThreshold+1),
 	}
-	encoder, err := zstd.NewWriter(nil)
-	require.NoError(t, err)
-	defer encoder.Close()
+	var encoder batchEncoder
+	defer encoder.close()
 
 	events := []eventWithCallback{
 		{
@@ -497,9 +500,7 @@ func TestEventStoreHandlesUnencryptedValuesFromEncryptionLayer(t *testing.T) {
 			callback:          func() {},
 		},
 	}
-	var compressionBuf []byte
-	var rawValueBuf []byte
-	err = es.writeEvents(es.dbs[subStat.dbIndex], events, encoder, &compressionBuf, &rawValueBuf)
+	err := es.writeEvents(es.dbs[subStat.dbIndex], events, &encoder)
 	require.NoError(t, err)
 
 	subStat.resolvedTs.Store(largeKV.CRTs)
@@ -1344,18 +1345,15 @@ func TestEventStoreRowLevelScanPositionSurvivesSubStatSwitch(t *testing.T) {
 		{OpType: common.OpTypePut, StartTs: txnStartTs, CRTs: txnCommitTs, Key: []byte("c-row-2"), Value: []byte("value-2")},
 		{OpType: common.OpTypePut, StartTs: nextStartTs, CRTs: nextCommitTs, Key: []byte("c-next-row"), Value: []byte("value-3")},
 	}
-	encoder, err := zstd.NewWriter(nil)
-	require.NoError(t, err)
-	defer encoder.Close()
-	var compressionBuf []byte
-	var rawValueBuf []byte
+	var encoder batchEncoder
+	defer encoder.close()
 	writeRows := func(subStat *subscriptionStat) {
 		err := store.writeEvents(store.dbs[subStat.dbIndex], []eventWithCallback{{
 			subID:    subStat.subID,
 			tableID:  tableID,
 			kvs:      rows,
 			callback: func() {},
-		}}, encoder, &compressionBuf, &rawValueBuf)
+		}}, &encoder)
 		require.NoError(t, err)
 	}
 	writeRows(oldSubStat)
@@ -1468,13 +1466,10 @@ func TestWriteToEventStore(t *testing.T) {
 			},
 		},
 	}
-	encoder, err := zstd.NewWriter(nil)
-	require.NoError(t, err)
-	defer encoder.Close()
+	var encoder batchEncoder
+	defer encoder.close()
 
-	var compressionBuf []byte
-	var rawValueBuf []byte
-	err = store.writeEvents(store.dbs[0], events, encoder, &compressionBuf, &rawValueBuf)
+	err := store.writeEvents(store.dbs[0], events, &encoder)
 	require.NoError(t, err)
 
 	// Read events back and verify.
@@ -1550,13 +1545,10 @@ func TestWriteToEventStoreZstdCompressionDisabled(t *testing.T) {
 		callback: func() {},
 	}}
 
-	encoder, err := zstd.NewWriter(nil)
-	require.NoError(t, err)
-	defer encoder.Close()
+	var encoder batchEncoder
+	defer encoder.close()
 
-	var compressionBuf []byte
-	var rawValueBuf []byte
-	err = store.writeEvents(store.dbs[0], events, encoder, &compressionBuf, &rawValueBuf)
+	err := store.writeEvents(store.dbs[0], events, &encoder)
 	require.NoError(t, err)
 
 	iter, err := store.dbs[0].NewIter(&pebble.IterOptions{})
@@ -1577,52 +1569,227 @@ func TestWriteToEventStoreZstdCompressionDisabled(t *testing.T) {
 	require.Equal(t, 1, count)
 }
 
-func TestEncodeAndMaybeCompressValue(t *testing.T) {
+func TestValueEncoder(t *testing.T) {
 	entry := &common.RawKVEntry{
-		OpType:  common.OpTypePut,
-		StartTs: 100,
-		CRTs:    200,
-		Key:     []byte("encode-key"),
-		Value:   bytes.Repeat([]byte("value"), 32),
+		OpType: common.OpTypePut, StartTs: 100, CRTs: 200,
+		Key: []byte("encode-key"), Value: bytes.Repeat([]byte("value"), 32),
 	}
-
-	encoder, err := zstd.NewWriter(nil)
+	var encoder valueEncoder
+	defer encoder.close()
+	expected := entry.Encode()
+	require.Equal(t, expected, encoder.encode(entry, false))
+	require.Nil(t, encoder.encoder)
+	require.Nil(t, encoder.dst)
+	raw := &encoder.raw[0]
+	compressed := encoder.encode(entry, true)
+	require.Same(t, raw, &encoder.raw[0])
+	decoder, err := zstd.NewReader(nil)
 	require.NoError(t, err)
-	defer encoder.Close()
+	defer decoder.Close()
+	decoded, err := decoder.DecodeAll(compressed, nil)
+	require.NoError(t, err)
+	require.Equal(t, expected, decoded)
+	require.Same(t, &compressed[0], &encoder.encode(entry, true)[0])
+}
 
-	expectedRawValue := entry.Encode()
+func wideUpdate(key string, value byte) common.RawKVEntry {
+	return common.RawKVEntry{
+		OpType: common.OpTypePut, StartTs: 10, CRTs: 20, Key: []byte(key),
+		Value: bytes.Repeat([]byte{value}, 144<<10), OldValue: bytes.Repeat([]byte{'o'}, 144<<10),
+	}
+}
 
-	t.Run("withoutCompression", func(t *testing.T) {
-		dstBuf := make([]byte, 0, 8)
-		value, compressionType, nextRawBuf, nextDstBuf := encodeAndMaybeCompressValue(
-			entry, encoder, nil, dstBuf, false,
-		)
-		require.Equal(t, CompressionNone, compressionType)
-		require.Equal(t, expectedRawValue, value)
-		require.Len(t, nextRawBuf, 0)
-		require.GreaterOrEqual(t, cap(nextRawBuf), len(expectedRawValue))
-		require.Empty(t, nextDstBuf)
-		require.Equal(t, cap(dstBuf), cap(nextDstBuf))
-	})
+func TestBatchEncoderOrder(t *testing.T) {
+	const threshold = 16 << 10
+	store := &eventStore{enableZstdCompression: true, compressionThreshold: threshold}
+	shared := []common.RawKVEntry{wideUpdate("shared", 's')}
+	events := []eventWithCallback{
+		{subID: 1, tableID: 2, kvs: []common.RawKVEntry{wideUpdate("dup", 'a'), makeBenchmarkWriteRawKVEntries(threshold)[0]}},
+		{subID: 1, tableID: 2, currentResolvedTs: 20, kvs: []common.RawKVEntry{wideUpdate("expired", 'b')}},
+		{},
+		{subID: 1, tableID: 2, kvs: []common.RawKVEntry{makeBenchmarkWriteRawKVEntries(threshold + 1)[0], wideUpdate("dup", 'c')}},
+		{subID: 3, tableID: 4, kvs: shared},
+		{subID: 5, tableID: 6, kvs: shared},
+	}
+	var serial, parallel batchEncoder
+	defer serial.close()
+	defer parallel.close()
+	var want, got pebble.Batch
+	// Feed the same batch one row at a time to force the serial path.
+	for _, event := range events {
+		for i := range event.kvs {
+			one := event
+			one.kvs = event.kvs[i : i+1]
+			require.NoError(t, store.prepareEvents(&want, []eventWithCallback{one}, &serial))
+		}
+	}
+	require.Nil(t, serial.jobs)
+	before := testutil.ToFloat64(eventStoreCompressedRowsCount)
+	require.NoError(t, store.prepareEvents(&got, events, &parallel))
+	require.NotNil(t, parallel.jobs)
+	require.Equal(t, before+5, testutil.ToFloat64(eventStoreCompressedRowsCount))
+	require.Equal(t, uint32(6), got.Count())
+	require.Equal(t, want.Repr(), got.Repr())
+	reader := got.Reader()
+	for _, expected := range []CompressionType{CompressionZSTD, CompressionNone, CompressionZSTD, CompressionZSTD, CompressionZSTD, CompressionZSTD} {
+		_, key, _, ok, err := reader.Next()
+		require.NoError(t, err)
+		require.True(t, ok)
+		_, compression := DecodeKeyAttributes(key)
+		require.Equal(t, expected, compression)
+		require.False(t, KeyUsesEncryptionLayer(key))
+	}
+}
 
-	t.Run("withCompression", func(t *testing.T) {
-		value, compressionType, nextRawBuf, nextDstBuf := encodeAndMaybeCompressValue(
-			entry, encoder, nil, nil, true,
-		)
-		require.Equal(t, CompressionZSTD, compressionType)
-		require.Len(t, nextRawBuf, 0)
-		require.GreaterOrEqual(t, cap(nextRawBuf), len(expectedRawValue))
-		require.Empty(t, nextDstBuf)
-		require.GreaterOrEqual(t, cap(nextDstBuf), len(value))
+func TestBatchEncoderSerialPaths(t *testing.T) {
+	store := &eventStore{compressionThreshold: 16 << 10}
+	var encoder batchEncoder
+	defer encoder.close()
+	var batch pebble.Batch
+	rows := []common.RawKVEntry{wideUpdate("one", 'a'), wideUpdate("two", 'b')}
+	events := []eventWithCallback{{kvs: rows}}
+	require.NoError(t, store.prepareEvents(&batch, events, &encoder))
+	require.Nil(t, encoder.local.encoder)
+	store.enableZstdCompression = true
+	events[0].kvs = rows[:1]
+	require.NoError(t, store.prepareEvents(&batch, events, &encoder))
+	require.NotNil(t, encoder.local.encoder)
 
+	rows[1].Value = bytes.Repeat([]byte{'b'}, 2*maxParallelKVSize)
+	events[0].kvs = rows
+	require.NoError(t, store.prepareEvents(&batch, events, &encoder))
+	require.Nil(t, encoder.jobs)
+	require.Nil(t, encoder.local.raw)
+	require.Nil(t, encoder.local.dst)
+}
+
+func TestBatchEncoderEncryptionOrder(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var encoder batchEncoder
+		defer encoder.close()
+		var batch pebble.Batch
+		var keyspaces []uint32
+		spy := &spyEncryptionManager{beforeEncrypt: func(id uint32) error {
+			if len(keyspaces) == 0 {
+				// The second row must be ready before the first is added.
+				synctest.Wait()
+				require.Len(t, encoder.results, 1)
+				require.Zero(t, batch.Count())
+			}
+			keyspaces = append(keyspaces, id)
+			return nil
+		}}
+		store := &eventStore{enableZstdCompression: true, compressionThreshold: 16 << 10, encryptionManager: spy}
+		events := []eventWithCallback{
+			{keyspaceID: 42, kvs: []common.RawKVEntry{wideUpdate("a", 'a')}},
+			{keyspaceID: 73, kvs: []common.RawKVEntry{wideUpdate("b", 'b')}},
+		}
+		require.NoError(t, store.prepareEvents(&batch, events, &encoder))
+		require.Equal(t, []uint32{42, 73}, keyspaces)
 		decoder, err := zstd.NewReader(nil)
 		require.NoError(t, err)
 		defer decoder.Close()
-
-		decodedValue, err := decoder.DecodeAll(value, nil)
-		require.NoError(t, err)
-		require.Equal(t, expectedRawValue, decodedValue)
+		reader := batch.Reader()
+		for _, event := range events {
+			_, key, value, ok, err := reader.Next()
+			require.NoError(t, err)
+			require.True(t, ok)
+			require.True(t, KeyUsesEncryptionLayer(key))
+			_, compression := DecodeKeyAttributes(key)
+			require.Equal(t, CompressionZSTD, compression)
+			compressed, err := spy.DecryptData(context.Background(), event.keyspaceID, value)
+			require.NoError(t, err)
+			decoded, err := decoder.DecodeAll(compressed, nil)
+			require.NoError(t, err)
+			require.Equal(t, event.kvs[0].Encode(), decoded)
+		}
 	})
+}
+
+func TestBatchEncoderFailure(t *testing.T) {
+	db, err := pebble.Open(t.TempDir(), &pebble.Options{})
+	require.NoError(t, err)
+	defer db.Close()
+	var encoder batchEncoder
+	defer encoder.close()
+	failure := cerrors.ErrDataKeyNotFound.GenWithStackByArgs("unavailable")
+	spy := &spyEncryptionManager{beforeEncrypt: func(id uint32) error {
+		if id == 2 {
+			require.NotNil(t, encoder.pending)
+			return failure
+		}
+		return nil
+	}}
+	store := &eventStore{enableZstdCompression: true, compressionThreshold: 16 << 10, encryptionManager: spy}
+	events := []eventWithCallback{
+		{keyspaceID: 1, kvs: []common.RawKVEntry{makeBenchmarkRawKVEntry(0, 20)}},
+		{keyspaceID: 2, kvs: []common.RawKVEntry{wideUpdate("a", 'a'), wideUpdate("b", 'b')}},
+	}
+	require.ErrorIs(t, store.writeEvents(db, events, &encoder), failure)
+	require.Nil(t, encoder.pending)
+	require.Empty(t, encoder.results)
+	iter, err := db.NewIter(nil)
+	require.NoError(t, err)
+	require.False(t, iter.First())
+	require.NoError(t, iter.Close())
+	spy.beforeEncrypt = nil
+	require.NoError(t, store.writeEvents(db, events, &encoder))
+	require.Equal(t, 5, spy.encryptCalls)
+}
+
+func TestWriteWorkerCommitAndShutdown(t *testing.T) {
+	_, s := newEventStoreForTest(t.TempDir())
+	store := s.(*eventStore)
+	defer store.Close(context.Background())
+	store.enableZstdCompression = true
+	rows := []common.RawKVEntry{wideUpdate("dup", 'a'), wideUpdate("dup", 'b')}
+	key := EncodeKey(1, 2, &rows[0], CompressionZSTD)
+	var order []int
+	var values [][]byte
+	done := make(chan struct{}, 2)
+	for i := range rows {
+		store.chs[0].Push(eventWithCallback{
+			subID: 1, tableID: 2, kvs: rows[i : i+1],
+			callback: func() {
+				order = append(order, i)
+				if v, closer, err := store.dbs[0].Get(key); err == nil {
+					values = append(values, bytes.Clone(v))
+					closer.Close()
+				}
+				done <- struct{}{}
+			},
+		})
+	}
+	before := testutil.ToFloat64(eventStoreWriteRequestsCount)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stopped := make(chan error, 1)
+	go func() { stopped <- store.Run(ctx) }()
+	for range rows {
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Fatal("missing callback")
+		}
+	}
+	cancel()
+	select {
+	case err := <-stopped:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(10 * time.Second):
+		t.Fatal("idle write workers did not stop")
+	}
+	require.Equal(t, before+1, testutil.ToFloat64(eventStoreWriteRequestsCount))
+	require.Equal(t, []int{0, 1}, order)
+	require.Len(t, values, 2)
+	decoder, err := zstd.NewReader(nil)
+	require.NoError(t, err)
+	defer decoder.Close()
+	for _, v := range values {
+		decoded, err := decoder.DecodeAll(v, nil)
+		require.NoError(t, err)
+		require.Equal(t, rows[1].Encode(), decoded)
+	}
 }
 
 func TestEventStoreCompressionAndIterDecodeBufferReuse(t *testing.T) {
@@ -1659,12 +1826,9 @@ func TestEventStoreCompressionAndIterDecodeBufferReuse(t *testing.T) {
 
 	beforeMetric := testutil.ToFloat64(eventStoreCompressedRowsCount)
 
-	encoder, err := zstd.NewWriter(nil)
-	require.NoError(t, err)
-	defer encoder.Close()
-	var compressionBuf []byte
-	var rawValueBuf []byte
-	err = store.writeEvents(store.dbs[0], events, encoder, &compressionBuf, &rawValueBuf)
+	var encoder batchEncoder
+	defer encoder.close()
+	err := store.writeEvents(store.dbs[0], events, &encoder)
 	require.NoError(t, err)
 	afterMetric := testutil.ToFloat64(eventStoreCompressedRowsCount)
 	require.InDelta(t, float64(len(expectedValues)), afterMetric-beforeMetric, 1e-9)
@@ -1740,10 +1904,9 @@ func TestEventStoreKVEntryCount(t *testing.T) {
 		before[i] = testutil.ToFloat64(metric)
 	}
 
-	encoder, err := zstd.NewWriter(nil)
-	require.NoError(t, err)
-	defer encoder.Close()
-	require.NoError(t, store.writeEvents(store.dbs[0], events, encoder, nil, nil))
+	var encoder batchEncoder
+	defer encoder.close()
+	require.NoError(t, store.writeEvents(store.dbs[0], events, &encoder))
 
 	for i, metric := range entryMetrics {
 		require.Equal(t, before[i]+1, testutil.ToFloat64(metric))
@@ -1773,13 +1936,10 @@ func TestEventStoreIterReadsLegacyCompressedValuesWithEncryptionManager(t *testi
 		callback: func() {},
 	}}
 
-	encoder, err := zstd.NewWriter(nil)
-	require.NoError(t, err)
-	defer encoder.Close()
+	var encoder batchEncoder
+	defer encoder.close()
 
-	var compressionBuf []byte
-	var rawValueBuf []byte
-	err = store.writeEvents(store.dbs[0], events, encoder, &compressionBuf, &rawValueBuf)
+	err := store.writeEvents(store.dbs[0], events, &encoder)
 	require.NoError(t, err)
 
 	innerIter, err := store.dbs[0].NewIter(&pebble.IterOptions{})
@@ -1849,12 +2009,9 @@ func TestEventStoreGetIteratorConcurrently(t *testing.T) {
 			callback: func() {},
 		})
 	}
-	encoder, err := zstd.NewWriter(nil)
-	require.NoError(t, err)
-	defer encoder.Close()
-	var compressionBuf []byte
-	var rawValueBuf []byte
-	err = store.(*eventStore).writeEvents(store.(*eventStore).dbs[0], events, encoder, &compressionBuf, &rawValueBuf)
+	var encoder batchEncoder
+	defer encoder.close()
+	err := store.(*eventStore).writeEvents(store.(*eventStore).dbs[0], events, &encoder)
 	require.NoError(t, err)
 
 	// 3. Advance resolved ts for the subscription.
@@ -1937,12 +2094,9 @@ func TestEventStoreResumeTokenSupportsRowLevelResume(t *testing.T) {
 			callback: func() {},
 		},
 	}
-	encoder, err := zstd.NewWriter(nil)
-	require.NoError(t, err)
-	defer encoder.Close()
-	var compressionBuf []byte
-	var rawValueBuf []byte
-	err = store.writeEvents(store.dbs[subStat.dbIndex], events, encoder, &compressionBuf, &rawValueBuf)
+	var encoder batchEncoder
+	defer encoder.close()
+	err := store.writeEvents(store.dbs[subStat.dbIndex], events, &encoder)
 	require.NoError(t, err)
 	subStat.resolvedTs.Store(nextCommitTs)
 

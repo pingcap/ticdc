@@ -27,7 +27,6 @@ import (
 
 	"github.com/cockroachdb/pebble"
 	"github.com/klauspost/compress/zstd"
-	"github.com/pingcap/errors"
 	"github.com/pingcap/log"
 	"github.com/pingcap/ticdc/heartbeatpb"
 	"github.com/pingcap/ticdc/logservice/logpuller"
@@ -36,6 +35,7 @@ import (
 	appcontext "github.com/pingcap/ticdc/pkg/common/context"
 	"github.com/pingcap/ticdc/pkg/config"
 	"github.com/pingcap/ticdc/pkg/encryption"
+	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/logger"
 	"github.com/pingcap/ticdc/pkg/messaging"
 	"github.com/pingcap/ticdc/pkg/node"
@@ -258,8 +258,9 @@ type eventStore struct {
 	// which need to be uploaded to log coordinator periodically.
 	subscriptionChangeCh *chann.DrainableChann[SubscriptionChange]
 
-	// To manage background goroutines.
-	wg sync.WaitGroup
+	// Serialize writer startup with shutdown before closing Pebble.
+	writerMu sync.Mutex
+	wg       sync.WaitGroup
 
 	dispatcherMeta struct {
 		sync.RWMutex
@@ -366,14 +367,8 @@ func (p *writeTaskPool) run(ctx context.Context) {
 	for i := 0; i < p.workerNum; i++ {
 		go func(workerID int) {
 			defer p.store.wg.Done()
-			var compressionBuf []byte
-			var rawValueBuf []byte
-			encodeOpt := zstd.WithEncoderLevel(zstd.SpeedFastest)
-			encoder, err := zstd.NewWriter(nil, encodeOpt)
-			if err != nil {
-				log.Panic("failed to create zstd encoder", zap.Error(err))
-			}
-			defer encoder.Close()
+			var encoder batchEncoder
+			defer encoder.close()
 			buffer := make([]eventWithCallback, 0, 128)
 			queueDuration := eventStoreWriteQueueDurationHistogram
 
@@ -393,7 +388,7 @@ func (p *writeTaskPool) run(ctx context.Context) {
 						queueDuration.Observe(float64(time.Now().UnixNano()-events[0].enqueueTimeNano) / float64(time.Second))
 					}
 					start := time.Now()
-					if err = p.store.writeEvents(p.db, events, encoder, &compressionBuf, &rawValueBuf); err != nil {
+					if err := p.store.writeEvents(p.db, events, &encoder); err != nil {
 						log.Panic("write events failed", zap.Error(err))
 					}
 					ioWriteDuration.Observe(time.Since(start).Seconds())
@@ -404,7 +399,7 @@ func (p *writeTaskPool) run(ctx context.Context) {
 						events[idx].callback()
 					}
 
-					buffer = buffer[:0]
+					clear(events)
 				}
 			}
 		}(i)
@@ -429,13 +424,17 @@ func (e *eventStore) Name() string {
 func (e *eventStore) Run(ctx context.Context) error {
 	log.Info("event store start to run")
 
+	e.writerMu.Lock()
+	if e.closed.Load() {
+		e.writerMu.Unlock()
+		return nil
+	}
 	eg, ctx := errgroup.WithContext(ctx)
 	for _, p := range e.writeTaskPools {
-		eg.Go(func() error {
-			p.run(ctx)
-			return nil
-		})
+		p.run(ctx)
 	}
+	e.writerMu.Unlock()
+	defer e.stopWriters()
 
 	// TODO: manage gcManager exit
 	eg.Go(func() error {
@@ -459,11 +458,22 @@ func (e *eventStore) Run(ctx context.Context) error {
 	return eg.Wait()
 }
 
+func (e *eventStore) stopWriters() {
+	// GetMultipleNoGroup waits for data even when the context is canceled.
+	e.writerMu.Lock()
+	defer e.writerMu.Unlock()
+	for _, ch := range e.chs {
+		ch.Close()
+	}
+	e.wg.Wait()
+}
+
 func (e *eventStore) Close(_ context.Context) error {
 	log.Info("event store start to close")
 	defer log.Info("event store closed")
 
 	e.closed.Store(true)
+	e.stopWriters()
 
 	for _, db := range e.dbs {
 		if err := db.Close(); err != nil {
@@ -1389,32 +1399,31 @@ func (e *eventStore) collectAndReportStoreMetrics() {
 	eventStoreResolvedTsLagGauge.Set(eventStoreResolvedTsLagInSec)
 }
 
-func (e *eventStore) writeEvents(
-	db *pebble.DB,
-	events []eventWithCallback,
-	encoder *zstd.Encoder,
-	compressionBuf *[]byte,
-	rawValueBuf *[]byte,
-) error {
+func (e *eventStore) writeEvents(db *pebble.DB, events []eventWithCallback, encoder *batchEncoder) error {
 	eventStoreWriteRequestsCount.Inc()
 	prepareStart := time.Now()
 	batch := db.NewBatch()
 	defer batch.Close()
+	if err := e.prepareEvents(batch, events, encoder); err != nil {
+		return err
+	}
+	eventStoreWritePrepareDurationHistogram.Observe(time.Since(prepareStart).Seconds())
+	start := time.Now()
+	err := batch.Commit(pebble.NoSync)
+	eventStoreWriteDurationHistogram.Observe(time.Since(start).Seconds())
+	return err
+}
+
+func (e *eventStore) prepareEvents(batch *pebble.Batch, events []eventWithCallback, encoder *batchEncoder) error {
+	defer encoder.finishBatch()
 	kvCount := 0
 	insertCount := 0
 	updateCount := 0
 	deleteCount := 0
 	var totalValueBytesBefore int64
 	var totalValueBytesAfter int64
-	var dstBuf []byte
-	if compressionBuf != nil {
-		dstBuf = *compressionBuf
-	}
-	var rawBuf []byte
-	if rawValueBuf != nil {
-		rawBuf = *rawValueBuf
-	}
-	for _, event := range events {
+	for eventIndex := range events {
+		event := &events[eventIndex]
 		kvCount += len(event.kvs)
 		for i := range event.kvs {
 			kv := &event.kvs[i]
@@ -1438,7 +1447,6 @@ func (e *eventStore) writeEvents(
 			valueBytesBefore := kv.GetSize()
 			valueBytesAfter := valueBytesBefore
 			keyLen := encodedKeyLen(kv)
-			compressionType := CompressionNone
 			needCompress := e.enableZstdCompression && valueBytesBefore > int64(e.compressionThreshold)
 			if e.encryptionManager == nil && !needCompress {
 				// SetDeferred reserves the final Pebble batch space up front, so
@@ -1456,47 +1464,28 @@ func (e *eventStore) writeEvents(
 				if err := op.Finish(); err != nil {
 					return err
 				}
-			} else if e.encryptionManager != nil {
-				var value []byte
-				value, compressionType, rawBuf, dstBuf = encodeAndMaybeCompressValue(kv, encoder, rawBuf, dstBuf, needCompress)
-				valueBytesAfter = int64(len(value))
-
-				// Encrypt if encryption is enabled (after compression)
-				encryptedValue, err := e.encryptionManager.EncryptData(context.Background(), event.keyspaceID, value)
-				if err != nil {
-					return err
-				}
-
-				op := batch.SetDeferred(keyLen, len(encryptedValue))
-				if err := encodeDeferredEventKey(op, keyLen, uint64(event.subID), event.tableID, kv, compressionType, true); err != nil {
-					return err
-				}
-				copiedValueLen := copy(op.Value, encryptedValue)
-				op.Value = op.Value[:copiedValueLen]
-				if copiedValueLen != len(encryptedValue) {
-					return fmt.Errorf("encrypted raw kv entry size mismatch, expected %d, got %d",
-						len(encryptedValue), copiedValueLen)
-				}
-				if err := op.Finish(); err != nil {
-					return err
-				}
 			} else {
-				var value []byte
-				value, compressionType, rawBuf, dstBuf = encodeAndMaybeCompressValue(kv, encoder, rawBuf, dstBuf, true)
+				value, compressionType := encoder.encode(events[eventIndex:], i, e.compressionThreshold, needCompress)
+				if needCompress {
+					eventStoreCompressedRowsCount.Inc()
+				}
 				valueBytesAfter = int64(len(value))
-				// SetDeferred is a write path optimization. Now that the compressed
-				// value length is known, reserve the exact key/value space in the
-				// Pebble batch, encode the key directly into op.Key, and copy the
-				// compressed value into op.Value without building a temporary key.
+				// Encryption is always serial, after compression, on the writer.
+				if e.encryptionManager != nil {
+					encryptedValue, err := e.encryptionManager.EncryptData(context.Background(), event.keyspaceID, value)
+					if err != nil {
+						return err
+					}
+					value = encryptedValue
+				}
 				op := batch.SetDeferred(keyLen, len(value))
-				if err := encodeDeferredEventKey(op, keyLen, uint64(event.subID), event.tableID, kv, compressionType, false); err != nil {
+				if err := encodeDeferredEventKey(
+					op, keyLen, uint64(event.subID), event.tableID, kv, compressionType, e.encryptionManager != nil,
+				); err != nil {
 					return err
 				}
-				copiedValueLen := copy(op.Value, value)
-				op.Value = op.Value[:copiedValueLen]
-				if copiedValueLen != len(value) {
-					return fmt.Errorf("compressed raw kv entry size mismatch, expected %d, got %d",
-						len(value), copiedValueLen)
+				if n := copy(op.Value, value); n != len(value) {
+					return errors.ErrEncodeFailed.FastGen("encoded raw kv entry size mismatch, expected %d, got %d", len(value), n)
 				}
 				if err := op.Finish(); err != nil {
 					return err
@@ -1505,12 +1494,6 @@ func (e *eventStore) writeEvents(
 			totalValueBytesBefore += valueBytesBefore
 			totalValueBytesAfter += valueBytesAfter
 		}
-	}
-	if compressionBuf != nil {
-		*compressionBuf = dstBuf
-	}
-	if rawValueBuf != nil {
-		*rawValueBuf = rawBuf
 	}
 	kvEventCount.Add(float64(kvCount))
 	insertKVEntryCount.Add(float64(insertCount))
@@ -1522,44 +1505,7 @@ func (e *eventStore) writeEvents(
 	if totalValueBytesAfter > 0 {
 		eventStoreCompressionRatioHistogram.Observe(float64(totalValueBytesBefore) / float64(totalValueBytesAfter))
 	}
-	eventStoreWritePrepareDurationHistogram.Observe(time.Since(prepareStart).Seconds())
-	start := time.Now()
-	err := batch.Commit(pebble.NoSync)
-	eventStoreWriteDurationHistogram.Observe(time.Since(start).Seconds())
-	return err
-}
-
-func encodeAndMaybeCompressValue(
-	kv *common.RawKVEntry,
-	encoder *zstd.Encoder,
-	rawBuf []byte,
-	dstBuf []byte,
-	needCompress bool,
-) (value []byte, compressionType CompressionType, nextRawBuf []byte, nextDstBuf []byte) {
-	rawValue := ensureValueBuffer(rawBuf, int(kv.GetSize()))
-	rawValue = kv.EncodeTo(rawValue)
-	value = rawValue
-	compressionType = CompressionNone
-	nextRawBuf = rawValue[:0]
-	nextDstBuf = dstBuf
-	if !needCompress {
-		return value, compressionType, nextRawBuf, nextDstBuf
-	}
-
-	maxEncodedSize := encoder.MaxEncodedSize(len(rawValue))
-	value = ensureValueBuffer(dstBuf, maxEncodedSize)
-	value = encoder.EncodeAll(rawValue, value)
-	compressionType = CompressionZSTD
-	nextDstBuf = value[:0]
-	eventStoreCompressedRowsCount.Inc()
-	return value, compressionType, nextRawBuf, nextDstBuf
-}
-
-func ensureValueBuffer(buf []byte, minCap int) []byte {
-	if cap(buf) < minCap {
-		return make([]byte, 0, minCap)
-	}
-	return buf[:0]
+	return nil
 }
 
 func encodeDeferredEventKey(

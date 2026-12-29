@@ -17,6 +17,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"math/rand"
 	"testing"
 
 	"github.com/cockroachdb/pebble"
@@ -97,21 +98,17 @@ func BenchmarkEventStoreWriteEvents(b *testing.B) {
 						b.Fatalf("32K case should trigger compression, threshold=%d", store.compressionThreshold)
 					}
 
-					encoder, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedFastest))
-					if err != nil {
-						b.Fatal(err)
-					}
-					defer encoder.Close()
-					var compressionBuf []byte
-					var rawValueBuf []byte
-
+					var encoder batchEncoder
+					defer encoder.close()
+					b.SetBytes(int64(size.size))
 					b.ReportAllocs()
 					b.ResetTimer()
 					for i := 0; i < b.N; i++ {
-						if err := store.writeEvents(store.dbs[0], events, encoder, &compressionBuf, &rawValueBuf); err != nil {
+						if err := store.writeEvents(store.dbs[0], events, &encoder); err != nil {
 							b.Fatal(err)
 						}
 					}
+					b.StopTimer()
 				})
 			}
 		})
@@ -130,6 +127,103 @@ func hasCompressibleBenchmarkKV(store *eventStore, events []eventWithCallback) b
 		}
 	}
 	return false
+}
+
+// Each batch is prepared by one writer. The six copies of a random block
+// model a moderately compressible UPDATE with equally sized old/new values.
+func makeWideBenchmarkEvents(workload string) []eventWithCallback {
+	rng := rand.New(rand.NewSource(42))
+	kvs := make([]common.RawKVEntry, 32)
+	for i := range kvs {
+		size, copies := 288*benchmarkKiB, 6
+		switch workload {
+		case "Random":
+			copies = 1
+		case "Mixed":
+			size = []int{256, 4, 320, 32, 288, 16, 304, 8}[i%8] * benchmarkKiB
+			if i%8 == 2 {
+				copies = 1
+			}
+		}
+		data := make([]byte, size)
+		for offset := 0; offset < size; offset += 6 * benchmarkKiB {
+			block := data[offset:min(offset+6*benchmarkKiB, size)]
+			n := len(block) / copies
+			_, _ = rng.Read(block[:n])
+			for j := n; j < len(block); j += n {
+				copy(block[j:], block[:n])
+			}
+		}
+		kvs[i] = common.RawKVEntry{
+			OpType: common.OpTypePut, Key: []byte(fmt.Sprintf("row-%04d", i)),
+			StartTs: uint64(100 + i), CRTs: uint64(200 + i),
+			Value: data[:size/2], OldValue: data[size/2:],
+		}
+	}
+	return []eventWithCallback{{subID: 1, tableID: 1, kvs: kvs}}
+}
+
+func BenchmarkEventStoreWideUpdates(b *testing.B) {
+	for _, workload := range []string{"Wide", "Random", "Mixed"} {
+		events := makeWideBenchmarkEvents(workload)
+		for _, commit := range []bool{false, true} {
+			phase := "Prepare"
+			if commit {
+				phase = "Commit"
+			}
+			b.Run(workload+"/"+phase, func(b *testing.B) {
+				db, err := pebble.Open(b.TempDir(), newPebbleOptions(dbCount))
+				if err != nil {
+					b.Fatal(err)
+				}
+				defer db.Close()
+				store := &eventStore{enableZstdCompression: true, compressionThreshold: 16 << 10}
+				var encoder batchEncoder
+				defer encoder.close()
+				var rawBytes, storedBytes int64
+				for i := range events[0].kvs {
+					rawBytes += events[0].kvs[i].GetSize()
+				}
+				batch := db.NewBatch()
+				if err := store.prepareEvents(batch, events, &encoder); err != nil {
+					b.Fatal(err)
+				}
+				if encoder.jobs == nil {
+					b.Fatal("wide batch did not start parallel compression")
+				}
+				reader := batch.Reader()
+				for {
+					_, _, value, ok, err := reader.Next()
+					if err != nil {
+						b.Fatal(err)
+					}
+					if !ok {
+						break
+					}
+					storedBytes += int64(len(value))
+				}
+				batch.Close()
+				b.SetBytes(rawBytes)
+				b.ReportAllocs()
+				b.ResetTimer()
+				for range b.N {
+					if commit {
+						if err := store.writeEvents(db, events, &encoder); err != nil {
+							b.Fatal(err)
+						}
+					} else {
+						batch := db.NewBatch()
+						if err := store.prepareEvents(batch, events, &encoder); err != nil {
+							b.Fatal(err)
+						}
+						batch.Close()
+					}
+				}
+				b.StopTimer()
+				b.ReportMetric(float64(rawBytes)/float64(storedBytes), "ratio")
+			})
+		}
+	}
 }
 
 func BenchmarkEventWithCallbackSizer(b *testing.B) {
@@ -165,14 +259,9 @@ func BenchmarkEventStoreIteratorNext(b *testing.B) {
 		kvs:      kvs,
 		callback: func() {},
 	}}
-	encoder, err := zstd.NewWriter(nil)
-	if err != nil {
-		b.Fatal(err)
-	}
-	defer encoder.Close()
-	var compressionBuf []byte
-	var rawValueBuf []byte
-	if err := store.writeEvents(db, events, encoder, &compressionBuf, &rawValueBuf); err != nil {
+	var encoder batchEncoder
+	defer encoder.close()
+	if err := store.writeEvents(db, events, &encoder); err != nil {
 		b.Fatal(err)
 	}
 
