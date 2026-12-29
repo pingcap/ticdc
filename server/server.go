@@ -675,6 +675,14 @@ func (c *server) Close() {
 	}
 	cleanShutdown = <-preServicesClosed && cleanShutdown
 
+	// If prepare failed before creating the session, there is no capture to remove.
+	if c.session != nil && c.info != nil && c.EtcdClient != nil {
+		c.unregisterNodeFromEtcd(closeCtx, cleanShutdown)
+	}
+	log.Info("server closed", zap.Any("ServerInfo", c.info))
+}
+
+func (c *server) unregisterNodeFromEtcd(closeCtx context.Context, cleanShutdown bool) {
 	// Publish a durable proof only after all modules have stopped. The compare on
 	// the lease prevents a slow shutdown from recreating an expired capture key.
 	timeoutCtx, timeoutCancel := context.WithTimeout(closeCtx, cleanMetaDuration)
@@ -703,8 +711,6 @@ func (c *server) Close() {
 	} else {
 		log.Info("server info deleted from etcd", zap.String("captureID", string(c.info.ID)))
 	}
-
-	log.Info("server closed", zap.Any("ServerInfo", c.info))
 }
 
 func (c *server) markCaptureWriteStopped(ctx context.Context, leaseID clientv3.LeaseID) (bool, error) {
