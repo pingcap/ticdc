@@ -3886,11 +3886,15 @@ func TestBuildPersistedDDLEventForRenameTablesCyclicRename(t *testing.T) {
 	ddl, ok, err := buildDDLEventForRenameTables(&raw, nil, common.DDLSpanTableID)
 	require.NoError(t, err)
 	require.True(t, ok)
+	require.NoError(t, ddl.GetError())
 	events := ddl.GetEvents()
 	require.Len(t, events, 3)
-	for i, source := range []string{"A", "B", "C"} {
-		require.Equal(t, source, events[i].ExtraTableName)
+	for i, pair := range []struct{ source, target string }{{"A", "C"}, {"B", "A"}, {"C", "B"}} {
+		require.Equal(t, pair.source, events[i].ExtraTableName)
+		require.Equal(t, pair.target, events[i].TableName)
+		require.Equal(t, pair.target, events[i].TableInfo.GetTableName())
 	}
+	require.Equal(t, "B", raw.MultipleTableInfos[0].Name.O)
 
 	names := commonEvent.NewTableSchemaStore(nil, common.KafkaSinkType, false)
 	names.AddEvent(&ddl)
@@ -3898,6 +3902,24 @@ func TestBuildPersistedDDLEventForRenameTablesCyclicRename(t *testing.T) {
 		{SchemaName: "Sales", TableName: "A"},
 		{SchemaName: "Sales", TableName: "B"},
 	}, names.GetAllTableNames(ddl.FinishedTs, false))
+
+	// TiCDC rejects a rename when only its destination matches the filter.
+	for _, tc := range []struct {
+		name  string
+		rules []string
+	}{
+		{"A to C when only C matches", []string{"Sales.C"}},
+		{"B to A when B is excluded", []string{"Sales.*", "!Sales.B"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, err := filter.NewFilter(&config.FilterConfig{Rules: tc.rules}, "UTC", true, false)
+			require.NoError(t, err)
+			filtered, ok, err := buildDDLEventForRenameTables(&raw, f, common.DDLSpanTableID)
+			require.NoError(t, err)
+			require.True(t, ok)
+			require.ErrorContains(t, filtered.GetError(), "ErrSyncRenameTableFailed")
+		})
+	}
 }
 
 func TestRenameTablesWithPostRenameSnapshot(t *testing.T) {
@@ -3924,9 +3946,13 @@ func TestRenameTablesWithPostRenameSnapshot(t *testing.T) {
 	require.Equal(t, "RENAME TABLE `Sales`.`a` TO `Archive`.`Tmp`;"+
 		"RENAME TABLE `Archive`.`Tmp` TO `Sales`.`A`;", raw.Query)
 
-	ddl, ok, err := buildDDLEventForRenameTables(&raw, nil, common.DDLSpanTableID)
+	ddl, ok, err := buildDDLEventForRenameTables(&raw, nil, 201)
 	require.NoError(t, err)
 	require.True(t, ok)
+	require.Len(t, ddl.MultipleTableInfos, 2)
+	require.Equal(t, "Tmp", ddl.MultipleTableInfos[0].GetTableName())
+	require.NotNil(t, ddl.TableInfo)
+	require.Equal(t, "A", ddl.TableInfo.GetTableName())
 	require.Equal(t, []commonEvent.SchemaTableName{
 		{SchemaName: "Sales", TableName: "A"},
 	}, ddl.TableNameChange.AddName)

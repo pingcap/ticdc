@@ -3252,6 +3252,18 @@ func buildDDLEventForRenameTables(rawEvent *PersistedDDLEvent, tableFilter filte
 		ignorePrevTable, ignoreCurrentTable := false, false
 		notSyncPrevTable := false
 		if tableInfo != nil {
+			// TiDB reports the final name even for intermediate steps. In a
+			// rename such as A -> C -> B, use C from the first statement as
+			// its destination for both filtering and the emitted DDL.
+			if tableInfo.ID == InvalidTableID {
+				pair, ok := parseRenameTableQueryInfo(querys[i])
+				if !ok || pair.newTableName == "" {
+					return commonEvent.DDLEvent{}, false, cerror.ErrDDLEventError.GenWithStackByArgs()
+				}
+				step := *tableInfo
+				step.Name = ast.NewCIStr(pair.newTableName)
+				tableInfo = &step
+			}
 			ignorePrevTable, notSyncPrevTable, err = filterDDL(
 				tableFilter, rawEvent.ExtraSchemaNames[i], rawEvent.ExtraTableNames[i], strings.TrimSuffix(querys[i], ";"),
 				model.ActionType(rawEvent.Type), tableInfo, rawEvent.StartTs)
@@ -3344,7 +3356,7 @@ func buildDDLEventForRenameTables(rawEvent *PersistedDDLEvent, tableFilter filte
 			} else {
 				// if the table is both filtered out before and after rename table, ignore
 			}
-			if tableID != 0 {
+			if tableID != 0 && tableInfo.ID != InvalidTableID {
 				// This ddl event is for the dispatcher corresponding to tableID,
 				// so we should set the table info in DDLEvent to the table info of tableID.
 				// Otherwise, the table info in DDLEvent is always the first table info in rename tables.
