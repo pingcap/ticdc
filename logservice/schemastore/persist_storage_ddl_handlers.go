@@ -1223,7 +1223,16 @@ func buildPersistedDDLEventForRenameTables(args buildPersistedDDLEventFuncArgs) 
 	// same table. Only the last step identifies its final schema and name.
 	// See https://github.com/pingcap/tidb/issues/63710
 	lastRename := make(map[int64]int, len(renameTableInfos))
+	event.ExtraSchemaIDs = make([]int64, len(renameTableInfos))
 	for i, info := range renameTableInfos {
+		// Dispatchers move once per statement. For a chain such as
+		// Sales.A -> Archive.Tmp -> Archive.B, the move starts in Sales
+		// even though the last step starts in Archive.
+		if prev, ok := lastRename[info.TableID]; ok {
+			event.ExtraSchemaIDs[i] = event.ExtraSchemaIDs[prev]
+		} else {
+			event.ExtraSchemaIDs[i] = info.OldSchemaID
+		}
 		lastRename[info.TableID] = i
 	}
 
@@ -1269,7 +1278,6 @@ func buildPersistedDDLEventForRenameTables(args buildPersistedDDLEventFuncArgs) 
 		oldTableName = renameSourceName(source, oldSchemaID, oldTableName)
 		renamed[info.TableID] = &BasicTableInfo{SchemaID: info.NewSchemaID, Name: newTableName}
 
-		event.ExtraSchemaIDs = append(event.ExtraSchemaIDs, oldSchemaID)
 		event.ExtraSchemaNames = append(event.ExtraSchemaNames, oldSchemaName)
 		event.ExtraTableNames = append(event.ExtraTableNames, oldTableName)
 		event.SchemaIDs = append(event.SchemaIDs, info.NewSchemaID)
@@ -1821,10 +1829,13 @@ func updateSchemaMetadataForRenameTables(args updateSchemaMetadataFuncArgs) {
 		if info.ID == InvalidTableID {
 			continue
 		}
-		if info.IsView() && args.tableMap[info.ID] == nil {
-			continue
-		}
-		if filter.IsSysSchema(args.event.ExtraSchemaNames[i]) {
+		table := args.tableMap[info.ID]
+		if table == nil {
+			if info.IsView() {
+				continue
+			}
+			// A table moved out of a system schema has no catalog entry,
+			// even if the last step starts in a user schema.
 			newTableArgs := args
 			newTableArgs.event = &PersistedDDLEvent{
 				SchemaID:  args.event.SchemaIDs[i],
@@ -1834,12 +1845,13 @@ func updateSchemaMetadataForRenameTables(args updateSchemaMetadataFuncArgs) {
 			updateSchemaMetadataForNewTableDDL(newTableArgs)
 			continue
 		}
-		if args.event.ExtraSchemaIDs[i] != args.event.SchemaIDs[i] {
-			args.tableMap[info.ID].SchemaID = args.event.SchemaIDs[i]
-			args.removeTableFromDB(info.ID, args.event.ExtraSchemaIDs[i])
-			args.addTableToDB(info.ID, args.event.SchemaIDs[i])
+		// The snapshot may already place the table in its final schema.
+		if schemaID := args.event.SchemaIDs[i]; table.SchemaID != schemaID {
+			args.removeTableFromDB(info.ID, table.SchemaID)
+			args.addTableToDB(info.ID, schemaID)
+			table.SchemaID = schemaID
 		}
-		args.tableMap[info.ID].Name = info.Name.O
+		table.Name = info.Name.O
 	}
 }
 

@@ -3922,6 +3922,58 @@ func TestBuildPersistedDDLEventForRenameTablesCyclicRename(t *testing.T) {
 	}
 }
 
+func TestRenameTablesAcrossSchemasThenDropSource(t *testing.T) {
+	storage := newPersistentStorageForTest(t.TempDir(), []mockDBInfo{
+		{
+			dbInfo: &model.DBInfo{ID: 100, Name: ast.NewCIStr("Sales")},
+			tables: []*model.TableInfo{newEligibleTableInfoForTest(200, "A")},
+		},
+		{dbInfo: &model.DBInfo{ID: 101, Name: ast.NewCIStr("Archive")}},
+	})
+	t.Cleanup(func() { require.NoError(t, storage.close()) })
+	f, err := filter.NewFilter(&config.FilterConfig{
+		Rules: []string{"Sales.A", "Archive.Tmp", "Archive.B"},
+	}, "UTC", true, false)
+	require.NoError(t, err)
+
+	rename := buildRenameTablesJobForTest(
+		[]int64{100, 101}, []int64{101, 101}, []int64{200, 200},
+		[]string{"Sales", "Archive"}, []string{"A", "tmp"}, []string{"Tmp", "B"}, 10)
+	rename.Query = "RENAME TABLE Sales.A TO Archive.Tmp, Archive.tmp TO Archive.B"
+	// TiDB reports the final name for both steps.
+	rename.BinlogInfo.MultipleTableInfos[0].Name = ast.NewCIStr("B")
+	require.NoError(t, storage.handleDDLJob(rename))
+	require.NotContains(t, storage.databaseMap[100].Tables, int64(200))
+	require.Contains(t, storage.databaseMap[101].Tables, int64(200))
+
+	drop := buildDropSchemaJobForTest(100, 20)
+	drop.BinlogInfo.DBInfo.Name = ast.NewCIStr("Sales")
+	drop.Query = "DROP DATABASE Sales"
+	require.NoError(t, storage.handleDDLJob(drop))
+	require.Equal(t, &BasicTableInfo{SchemaID: 101, Name: "B"}, storage.tableMap[200])
+
+	events, err := storage.fetchTableTriggerDDLEvents(f, nil, 0, 0, 10)
+	require.NoError(t, err)
+	require.Len(t, events, 2)
+	require.NoError(t, events[0].GetError())
+	require.Equal(t, []commonEvent.SchemaIDChange{
+		{TableID: 200, OldSchemaID: 100, NewSchemaID: 101},
+	}, events[0].UpdatedSchemas)
+	store := commonEvent.NewTableSchemaStore(nil, common.MysqlSinkType, false)
+	store.TableIDStore.Add(100, 200)
+	store.AddEvent(&events[0])
+	store.AddEvent(&events[1])
+	require.Equal(t, []int64{200}, store.GetNormalTableIdsByDB(101))
+
+	// Replaying the persisted DDLs must also preserve Archive.B.
+	tables, err := storage.getAllPhysicalTables(20, f, nil)
+	require.NoError(t, err)
+	require.Len(t, tables, 1)
+	require.Equal(t, int64(200), tables[0].TableID)
+	require.Equal(t, int64(101), tables[0].SchemaID)
+	require.Equal(t, &commonEvent.SchemaTableName{SchemaName: "Archive", TableName: "B"}, tables[0].SchemaTableName)
+}
+
 func TestRenameTablesWithPostRenameSnapshot(t *testing.T) {
 	job := buildRenameTablesJobForTest(
 		[]int64{100, 101}, []int64{101, 100}, []int64{200, 200},
@@ -3949,6 +4001,7 @@ func TestRenameTablesWithPostRenameSnapshot(t *testing.T) {
 	ddl, ok, err := buildDDLEventForRenameTables(&raw, nil, 201)
 	require.NoError(t, err)
 	require.True(t, ok)
+	require.Empty(t, ddl.UpdatedSchemas)
 	require.Len(t, ddl.MultipleTableInfos, 2)
 	require.Equal(t, "Tmp", ddl.MultipleTableInfos[0].GetTableName())
 	require.NotNil(t, ddl.TableInfo)
