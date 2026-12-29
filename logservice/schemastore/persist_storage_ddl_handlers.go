@@ -1295,19 +1295,36 @@ func buildPersistedDDLEventForRenameTables(args buildPersistedDDLEventFuncArgs) 
 			zap.String("query", args.job.Query))
 	}
 
+	// System databases are absent from databaseMap. The source of a
+	// later hop can identify an unqualified temporary destination.
+	systemNames := make(map[int64]string)
+	if filter.IsSysSchema(args.job.SchemaName) {
+		systemNames[args.job.SchemaID] = args.job.SchemaName
+	}
+	lastHop := make(map[int64]int)
+	for i, info := range renameTableInfos {
+		lastHop[multipleTableInfos[i].ID] = i
+		if filter.IsSysSchema(info.OldSchemaName.O) {
+			systemNames[info.OldSchemaID] = info.OldSchemaName.O
+		}
+	}
+
+	type source struct {
+		schemaID      int64
+		schema, table string
+	}
+	origins := make(map[int64]source)
 	var querys []string
 	for i, info := range renameTableInfos {
-		// Keep the original index for matching SQL and args, but omit the
-		// whole sequence pair from the persisted SQL and parallel slices.
 		if multipleTableInfos[i].IsSequence() {
 			continue
 		}
 		oldSchemaID := info.OldSchemaID
 		oldSchemaName := info.OldSchemaName.O
 		oldTableName := info.OldTableName.O
-		newSchemaName, err := args.renameSchemaName(info.NewSchemaID)
-		if err != nil {
-			return PersistedDDLEvent{}, err
+		newSchemaName := systemNames[info.NewSchemaID]
+		if db := args.databaseMap[info.NewSchemaID]; db != nil {
+			newSchemaName = db.Name
 		}
 		newTableName := info.NewTableName.O
 		if queryParsed {
@@ -1326,10 +1343,41 @@ func buildPersistedDDLEventForRenameTables(args buildPersistedDDLEventFuncArgs) 
 			}
 		}
 
+		if !filter.IsSysSchema(newSchemaName) && args.databaseMap[info.NewSchemaID] == nil {
+			return PersistedDDLEvent{}, cerror.ErrSnapshotSchemaNotFound.GenWithStackByArgs(info.NewSchemaID)
+		}
 		if !filter.IsSysSchema(oldSchemaName) && args.databaseMap[oldSchemaID] == nil {
 			return PersistedDDLEvent{}, cerror.ErrSnapshotSchemaNotFound.GenWithStackByArgs(oldSchemaID)
 		}
-		event.MultipleTableInfos = append(event.MultipleTableInfos, multipleTableInfos[i])
+		// Preserve SQL order, including cycles. Only the final hop owns a
+		// physical table. TiDB repeats its definition on earlier hops.
+		table := multipleTableInfos[i]
+		id := table.ID
+		origin, seen := origins[id]
+		if !seen {
+			origin = source{oldSchemaID, oldSchemaName, oldTableName}
+			origins[id] = origin
+		}
+		if filter.IsSysSchema(origin.schema) {
+			// A system table has no dispatcher or downstream source. Only
+			// its admission into a user schema is visible to changefeeds.
+			if i != lastHop[id] || filter.IsSysSchema(newSchemaName) {
+				continue
+			}
+			oldSchemaID, oldSchemaName, oldTableName = origin.schemaID, origin.schema, origin.table
+		}
+		if len(event.MultipleTableInfos) == 0 {
+			event.TableID = id
+		}
+		if i != lastHop[id] {
+			intermediate := *table
+			intermediate.ID = InvalidTableID
+			intermediate.Name = ast.NewCIStr(newTableName)
+			table = &intermediate
+		} else {
+			oldSchemaID = origin.schemaID
+		}
+		event.MultipleTableInfos = append(event.MultipleTableInfos, table)
 		event.ExtraSchemaIDs = append(event.ExtraSchemaIDs, oldSchemaID)
 		event.ExtraSchemaNames = append(event.ExtraSchemaNames, oldSchemaName)
 		event.ExtraTableNames = append(event.ExtraTableNames, oldTableName)
@@ -1341,31 +1389,10 @@ func buildPersistedDDLEventForRenameTables(args buildPersistedDDLEventFuncArgs) 
 	}
 
 	event.Query = strings.Join(querys, "")
-	if n := len(event.MultipleTableInfos); n > 0 && n < len(multipleTableInfos) {
-		// Match TiDB's first table ID and last target schema and definition.
-		event.TableID = event.MultipleTableInfos[0].ID
+	if n := len(event.MultipleTableInfos); n > 0 {
+		// Match TiDB's last retained target schema and definition.
 		event.TableInfo = event.MultipleTableInfos[n-1]
 		event.SchemaID = event.SchemaIDs[n-1]
-	}
-	// we have to reverse MultipleTableInfos to get correct schema name
-	// see https://github.com/pingcap/tidb/issues/63710
-	//
-	// If renaming tables creates cycles, some tables may not be created, and their table IDs may coincide with the latest table.
-	// For example: renaming table 'a' to 'common.c', 'b' to 'a', and 'common.c' to 'b' results in table 'c' not being created,
-	// with its table ID equal to that of 'b'. This leads to incorrect table info in the function `extractTableInfoFuncForRenameTables`.
-	// To avoid this situation, we must use the latest table info and disregard previous entries when encountering duplicate table info.
-	// Therefore, we set the table ID of the previous table info to `InvalidTableID` to ensure that each table ID is unique.
-	finalIndex := make(map[int64]int)
-	for i := len(event.MultipleTableInfos) - 1; i >= 0; i-- {
-		id := event.MultipleTableInfos[i].ID
-		if last, ok := finalIndex[id]; ok {
-			// Only the last hop schedules the table. Compare its destination
-			// with the original schema, keeping each SQL pair's names intact.
-			event.ExtraSchemaIDs[last] = event.ExtraSchemaIDs[i]
-			event.MultipleTableInfos[i].ID = InvalidTableID
-		} else {
-			finalIndex[id] = i
-		}
 	}
 	return event, nil
 }
@@ -1912,9 +1939,16 @@ func updateSchemaMetadataForRenameTables(args updateSchemaMetadataFuncArgs) {
 		log.Panic("multiple table infos should not be nil")
 	}
 	for i, info := range e.MultipleTableInfos {
-		if info.ID != InvalidTableID {
-			args.renameTable(e.SchemaIDs[i], e.ExtraSchemaNames[i], info)
+		if info.ID == InvalidTableID {
+			continue
 		}
+		if filter.IsSysSchema(e.SchemaNames[i]) {
+			if table := args.tableMap[info.ID]; table != nil {
+				args.dropTable(table.SchemaID, info.ID)
+			}
+			continue
+		}
+		args.renameTable(e.SchemaIDs[i], e.ExtraSchemaNames[i], info)
 	}
 }
 
@@ -2216,21 +2250,14 @@ func extractTableInfoFuncForTruncateAndReorganizePartition(event *PersistedDDLEv
 }
 
 func extractTableInfoFuncForRenameTables(event *PersistedDDLEvent, tableID int64) (*common.TableInfo, bool) {
-	for i, tableInfo := range event.MultipleTableInfos {
-		if tableInfo.ID == InvalidTableID {
+	for i, info := range event.MultipleTableInfos {
+		if info.ID == InvalidTableID || !slices.Contains(catalogPhysicalIDs(info), tableID) {
 			continue
 		}
-		if isPartitionTable(tableInfo) {
-			for _, partitionID := range getAllPartitionIDs(tableInfo) {
-				if tableID == partitionID {
-					return common.WrapTableInfo(event.SchemaNames[i], tableInfo), false
-				}
-			}
-		} else {
-			if tableID == tableInfo.ID {
-				return common.WrapTableInfo(event.SchemaNames[i], tableInfo), false
-			}
+		if filter.IsSysSchema(event.SchemaNames[i]) {
+			return nil, true
 		}
+		return common.WrapTableInfo(event.SchemaNames[i], info), false
 	}
 	log.Panic("should not reach here", zap.Int64("tableID", tableID))
 	return nil, false
@@ -3275,179 +3302,113 @@ func buildDDLEventForRenameTables(rawEvent *PersistedDDLEvent, tableFilter filte
 	if len(querys) != len(rawEvent.MultipleTableInfos) {
 		log.Panic("rename tables length is not equal table infos", zap.Any("querys", querys), zap.Any("tableInfos", rawEvent.MultipleTableInfos))
 	}
-	for i, tableInfo := range rawEvent.MultipleTableInfos {
-		ignorePrevTable, ignoreCurrentTable := false, false
-		notSyncPrevTable := false
-		if tableInfo != nil {
-			ignorePrevTable, notSyncPrevTable, err = filterDDL(
-				tableFilter, rawEvent.ExtraSchemaNames[i], rawEvent.ExtraTableNames[i], strings.TrimSuffix(querys[i], ";"),
-				model.ActionType(rawEvent.Type), tableInfo, rawEvent.StartTs)
-			if err != nil {
-				return commonEvent.DDLEvent{}, false, err
-			}
-			ignoreCurrentTable, _, err = filterDDL(
-				tableFilter, rawEvent.SchemaNames[i], tableInfo.Name.O, strings.TrimSuffix(querys[i], ";"),
-				model.ActionType(rawEvent.Type), tableInfo, rawEvent.StartTs)
+	// The persisted SQL retains every hop, but only the final TableInfo
+	// carries the physical ID. Follow temporary names in statement order
+	// so an interleaved swap inherits the original source's filter decision.
+	type renameSource struct {
+		first, previous  int
+		ignored, notSync bool
+	}
+	key := func(schema, table string) [2]string {
+		return [2]string{strings.ToLower(schema), strings.ToLower(table)}
+	}
+	pending := make(map[[2]string]renameSource)
+	for i, info := range rawEvent.MultipleTableInfos {
+		old := commonEvent.SchemaTableName{SchemaName: rawEvent.ExtraSchemaNames[i], TableName: rawEvent.ExtraTableNames[i]}
+		oldKey := key(old.SchemaName, old.TableName)
+		source, continued := pending[oldKey]
+		if continued {
+			delete(pending, oldKey)
+		} else {
+			source.first = i
+			source.ignored, source.notSync, err = filterDDL(tableFilter, old.SchemaName, old.TableName,
+				strings.TrimSuffix(querys[i], ";"), model.ActionRenameTables, info, rawEvent.StartTs)
 			if err != nil {
 				return commonEvent.DDLEvent{}, false, err
 			}
 		}
-		if ignorePrevTable && ignoreCurrentTable {
+
+		schema := rawEvent.SchemaNames[i]
+		if info.ID == InvalidTableID {
+			// TiDB repeats the final definition even on earlier hops. Use
+			// the SQL destination for both chaining and split DDL events.
+			// Older records kept the final name even on intermediate hops.
+			if !strings.HasSuffix(querys[i], common.QuoteSchema(schema, info.Name.O)+";") {
+				pair, ok := parseRenameTableQueryInfo(querys[i])
+				if !ok {
+					return commonEvent.DDLEvent{}, false, cerror.ErrTiDBUnexpectedJobMeta.GenWithStackByArgs()
+				}
+				hop := *info
+				hop.Name = ast.NewCIStr(pair.newTableName)
+				info = &hop
+			}
+			next := source
+			next.previous = i
+			pending[key(schema, info.Name.O)] = next
+		}
+		if !source.ignored && !source.notSync {
+			// A temporary database may not exist downstream. Only fold
+			// adjacent steps: an intervening rename can reuse the old name.
+			if continued && source.previous+1 == i && (filter.IsSysSchema(old.SchemaName) ||
+				(tableFilter != nil && tableFilter.ShouldIgnoreSchema(old.SchemaName))) {
+				last := len(resultQuerys) - 1
+				from := dropNames[last]
+				resultQuerys[last] = fmt.Sprintf("RENAME TABLE %s TO %s;",
+					common.QuoteSchema(from.SchemaName, from.TableName), common.QuoteSchema(schema, info.Name.O))
+				tableInfos[last] = common.WrapTableInfo(schema, info)
+			} else {
+				resultQuerys = append(resultQuerys, querys[i])
+				tableInfos = append(tableInfos, common.WrapTableInfo(schema, info))
+				// GetEvents indexes DropName in emitted SQL order.
+				dropNames = append(dropNames, old)
+			}
+		}
+		if info.ID == InvalidTableID {
+			continue
+		}
+
+		ignored, _, err := filterDDL(tableFilter, schema, info.Name.O,
+			strings.TrimSuffix(querys[i], ";"), model.ActionRenameTables, info, rawEvent.StartTs)
+		if err != nil {
+			return commonEvent.DDLEvent{}, false, err
+		}
+		if source.ignored && ignored {
 			continue
 		}
 		allFiltered = false
-		if tableInfo != nil && tableInfo.IsView() {
-			if ignorePrevTable {
-				ddlEvent.Err = cerror.ErrSyncRenameTableFailed.GenWithStackByArgs(tableInfo.ID, rawEvent.Query).Error()
-			} else if !notSyncPrevTable {
-				resultQuerys = append(resultQuerys, querys[i])
-				tableInfos = append(tableInfos, common.WrapTableInfo(rawEvent.SchemaNames[i], tableInfo))
-				// GetEvents uses DropName to recover the source identity of each
-				// emitted rename. Do not add the view to the physical table names.
-				dropNames = append(dropNames, commonEvent.SchemaTableName{
-					SchemaName: rawEvent.ExtraSchemaNames[i],
-					TableName:  rawEvent.ExtraTableNames[i],
-				})
-			}
+		if source.ignored {
+			// A rename cannot introduce a previously unreplicated table.
+			ddlEvent.Err = cerror.ErrSyncRenameTableFailed.GenWithStackByArgs(info.ID, rawEvent.Query).Error()
 			continue
 		}
-		// TiDB repeats the final table definition on intermediate hops.
-		// Only the last hop owns a live name. Keep all sources in DropName
-		// so GetEvents can still reconstruct each SQL pair.
-		if !ignorePrevTable && !ignoreCurrentTable && tableInfo.ID != InvalidTableID {
-			addNames = append(addNames, commonEvent.SchemaTableName{
-				SchemaName: rawEvent.SchemaNames[i],
-				TableName:  tableInfo.Name.O,
-			})
+		if info.IsView() {
+			continue
 		}
-		if isPartitionTable(tableInfo) {
-			allPhysicalIDs := getAllPartitionIDs(tableInfo)
-			if !ignorePrevTable {
-				if !notSyncPrevTable {
-					// only when the previous table is not filtered and not NotSync, we add the query and table info
-					// to the DDLEvent. otherwise, we just skip it.
-					resultQuerys = append(resultQuerys, querys[i])
-					tableInfos = append(tableInfos, common.WrapTableInfo(rawEvent.SchemaNames[i], tableInfo))
-				}
-				blockedTableNames = append(blockedTableNames, commonEvent.SchemaTableName{
-					SchemaName: rawEvent.ExtraSchemaNames[i],
-					TableName:  rawEvent.ExtraTableNames[i],
-				})
-				if tableInfo.ID != InvalidTableID {
-					ddlEvent.BlockedTables.TableIDs = append(ddlEvent.BlockedTables.TableIDs, allPhysicalIDs...)
-				}
-				if !ignoreCurrentTable {
-					// check whether schema change
-					if rawEvent.ExtraSchemaIDs[i] != rawEvent.SchemaIDs[i] && tableInfo.ID != InvalidTableID {
-						for _, id := range allPhysicalIDs {
-							ddlEvent.UpdatedSchemas = append(ddlEvent.UpdatedSchemas, commonEvent.SchemaIDChange{
-								TableID:     id,
-								OldSchemaID: rawEvent.ExtraSchemaIDs[i],
-								NewSchemaID: rawEvent.SchemaIDs[i],
-							})
-						}
-					}
-					dropNames = append(dropNames, commonEvent.SchemaTableName{
-						SchemaName: rawEvent.ExtraSchemaNames[i],
-						TableName:  rawEvent.ExtraTableNames[i],
-					})
-				} else {
-					// the table is filtered out after rename table, we need drop the table
-					if ddlEvent.NeedDroppedTables == nil {
-						ddlEvent.NeedDroppedTables = &commonEvent.InfluencedTables{
-							InfluenceType: commonEvent.InfluenceTypeNormal,
-						}
-					}
-					if tableInfo.ID != InvalidTableID {
-						ddlEvent.NeedDroppedTables.TableIDs = append(ddlEvent.NeedDroppedTables.TableIDs, allPhysicalIDs...)
-					}
-					dropNames = append(dropNames, commonEvent.SchemaTableName{
-						SchemaName: rawEvent.ExtraSchemaNames[i],
-						TableName:  rawEvent.ExtraTableNames[i],
-					})
-				}
-			} else if !ignoreCurrentTable {
-				// ignorePrevTable & !ignoreCurrentTable is not allowed as in: https://docs.pingcap.com/tidb/dev/ticdc-ddl
-				ddlEvent.Err = cerror.ErrSyncRenameTableFailed.GenWithStackByArgs(rawEvent.TableID, rawEvent.Query).Error()
-			} else {
-				// if the table is both filtered out before and after rename table, ignore
-			}
-			if tableID != 0 {
-				// This ddl event is for the dispatcher corresponding to tableID,
-				// so we should set the table info in DDLEvent to the table info of tableID.
-				// Otherwise, the table info in DDLEvent is always the first table info in rename tables.
-				// And dispatcher only checks TableInfo instead of MultipleTableInfos for now, even it's a multi-table DDL.
-				// tableID will be a physical table ID if the table is a partition table.
-				// So here we need to check whether tableID is in allPhysicalIDs.
-				// If we find it, we set the TableInfo in DDLEvent to the table info of tableID.
-				for _, id := range allPhysicalIDs {
-					if id == tableID {
-						ddlEvent.TableInfo = common.WrapTableInfo(rawEvent.SchemaNames[i], tableInfo)
-						break
-					}
-				}
-			}
-		} else {
-			if !ignorePrevTable {
-				if !notSyncPrevTable {
-					// only when the previous table is not filtered and not NotSync, we add the query and table info
-					// to the DDLEvent. otherwise, we just skip it.
-					resultQuerys = append(resultQuerys, querys[i])
-					tableInfos = append(tableInfos, common.WrapTableInfo(rawEvent.SchemaNames[i], tableInfo))
-				}
-				blockedTableNames = append(blockedTableNames, commonEvent.SchemaTableName{
-					SchemaName: rawEvent.ExtraSchemaNames[i],
-					TableName:  rawEvent.ExtraTableNames[i],
-				})
-				if tableInfo.ID != InvalidTableID {
-					ddlEvent.BlockedTables.TableIDs = append(ddlEvent.BlockedTables.TableIDs, tableInfo.ID)
-				}
-				if !ignoreCurrentTable {
-					if rawEvent.ExtraSchemaIDs[i] != rawEvent.SchemaIDs[i] && tableInfo.ID != InvalidTableID {
-						ddlEvent.UpdatedSchemas = append(ddlEvent.UpdatedSchemas, commonEvent.SchemaIDChange{
-							TableID:     tableInfo.ID,
-							OldSchemaID: rawEvent.ExtraSchemaIDs[i],
-							NewSchemaID: rawEvent.SchemaIDs[i],
-						})
-					}
-					dropNames = append(dropNames, commonEvent.SchemaTableName{
-						SchemaName: rawEvent.ExtraSchemaNames[i],
-						TableName:  rawEvent.ExtraTableNames[i],
-					})
-				} else {
-					// the table is filtered out after rename table, we need drop the table
-					if ddlEvent.NeedDroppedTables == nil {
-						ddlEvent.NeedDroppedTables = &commonEvent.InfluencedTables{
-							InfluenceType: commonEvent.InfluenceTypeNormal,
-						}
-					}
-					if tableInfo.ID != InvalidTableID {
-						ddlEvent.NeedDroppedTables.TableIDs = append(ddlEvent.NeedDroppedTables.TableIDs, tableInfo.ID)
-					}
-					dropNames = append(dropNames, commonEvent.SchemaTableName{
-						SchemaName: rawEvent.ExtraSchemaNames[i],
-						TableName:  rawEvent.ExtraTableNames[i],
-					})
-				}
-			} else if !ignoreCurrentTable {
-				// ignorePrevTable & !ignoreCurrentTable is not allowed as in: https://docs.pingcap.com/tidb/dev/ticdc-ddl
-				ddlEvent.Err = cerror.ErrSyncRenameTableFailed.GenWithStackByArgs(rawEvent.TableID, rawEvent.Query).Error()
-			} else {
-				// ignore
-			}
-			if tableID != 0 {
-				// Here we set TableInfo to the table info of tableID.
-				// tableID is a normal table ID if the table is not a partition table.
-				if tableInfo.ID == tableID {
-					ddlEvent.TableInfo = common.WrapTableInfo(rawEvent.SchemaNames[i], tableInfo)
-				}
-			}
+		first := source.first
+		original := commonEvent.SchemaTableName{SchemaName: rawEvent.ExtraSchemaNames[first], TableName: rawEvent.ExtraTableNames[first]}
+		blockedTableNames = append(blockedTableNames, original)
+		if source.notSync {
+			notSyncDropNames = append(notSyncDropNames, original)
 		}
-		if !ignorePrevTable && notSyncPrevTable {
-			// Keep the first DropName entries aligned with the emitted queries.
-			// Ignored SQL still carries the table's name lifecycle change.
-			notSyncDropNames = append(notSyncDropNames, dropNames[len(dropNames)-1])
-			dropNames = dropNames[:len(dropNames)-1]
+		ids := catalogPhysicalIDs(info)
+		ddlEvent.BlockedTables.TableIDs = append(ddlEvent.BlockedTables.TableIDs, ids...)
+		if tableID != common.DDLSpanTableID && slices.Contains(ids, tableID) {
+			ddlEvent.TableInfo = common.WrapTableInfo(schema, info)
+		}
+		if ignored {
+			if ddlEvent.NeedDroppedTables == nil {
+				ddlEvent.NeedDroppedTables = &commonEvent.InfluencedTables{InfluenceType: commonEvent.InfluenceTypeNormal}
+			}
+			ddlEvent.NeedDroppedTables.TableIDs = append(ddlEvent.NeedDroppedTables.TableIDs, ids...)
+			continue
+		}
+		addNames = append(addNames, commonEvent.SchemaTableName{SchemaName: schema, TableName: info.Name.O})
+		if rawEvent.ExtraSchemaIDs[first] != rawEvent.SchemaIDs[i] {
+			for _, id := range ids {
+				ddlEvent.UpdatedSchemas = append(ddlEvent.UpdatedSchemas, commonEvent.SchemaIDChange{
+					TableID: id, OldSchemaID: rawEvent.ExtraSchemaIDs[first], NewSchemaID: rawEvent.SchemaIDs[i],
+				})
+			}
 		}
 	}
 	if allFiltered {

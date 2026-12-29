@@ -910,6 +910,11 @@ func (p *persistentStorage) handleDDLJob(job *model.Job) error {
 		tableMap:     p.tableMap,
 		partitionMap: p.partitionMap,
 	})
+	if err == nil && job.Type == model.ActionRenameTables && len(ddlEvent.MultipleTableInfos) == 0 {
+		// All pairs belong to system schemas or sequences.
+		p.mu.Unlock()
+		return nil
+	}
 	if err == nil && (job.Type == model.ActionRenameTable || job.Type == model.ActionRenameTables) {
 		err = p.checkRenameSources(&ddlEvent)
 	}

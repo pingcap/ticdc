@@ -17,17 +17,20 @@ package schemastore
 import (
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/pingcap/ticdc/pkg/common"
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
+	"github.com/pingcap/ticdc/pkg/pdutil"
 	tiddl "github.com/pingcap/tidb/pkg/ddl"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/tablecodec"
+	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/stretchr/testify/require"
 )
 
@@ -338,5 +341,189 @@ func checkRestoreUnlock(t *testing.T, h *commonEvent.EventTestHelper, fetcher *d
 		}
 		replayCatalogSchedule(t, p, sink, ts)
 		checkCatalogSQL(t, h, ts, p, sink, mode == model.TableModeNormal)
+	}
+}
+
+// Include the ingestion filter: applying jobs directly to persistentStorage
+// would hide the case where the last rename pair suppresses the entire job.
+func catalogDDLExecutor(t *testing.T, h *commonEvent.EventTestHelper, p *persistentStorage) func(string) *model.Job {
+	fetcher := &ddlJobFetcher{ctx: t.Context(), kvStorage: h.Storage()}
+	store := &keyspaceSchemaStore{ctx: t.Context(), pdClock: pdutil.NewClock4Test(), dataStorage: p, unsortedCache: newDDLCache()}
+	return func(sql string) *model.Job {
+		t.Helper()
+		h.Tk().MustExec(sql)
+		job := lastCatalogJob(t, h, fetcher)
+		ts := job.BinlogInfo.FinishedTS
+		store.writeDDLEvent(DDLJobWithCommitTs{Job: job, CommitTs: ts})
+		store.pendingResolvedTs.Store(ts)
+		store.tryUpdateResolvedTs()
+		if failure := store.failure.Load(); failure != nil {
+			t.Fatalf("%s: %v", sql, failure.err)
+		}
+		require.Equal(t, ts, store.resolvedTs.Load(), sql)
+		return job
+	}
+}
+
+// Each byte chooses a schema. Deleting a byte removes a hop without making
+// the SQL invalid. The independent BR rename can appear between any two hops.
+func FuzzPitrRenameDDL(f *testing.F) {
+	f.Add([]byte{0, 1, 1}, byte(0)) // shop.a -> archive.tmp -> archive.b
+	f.Add([]byte{0, 0}, byte(2))    // BR first
+	f.Add([]byte{0, 0}, byte(5))    // BR last, partitioned
+	f.Add([]byte{0, 2, 0}, byte(0))
+	f.Add([]byte{2, 0, 0}, byte(1))
+	f.Add([]byte{0, 1, 0}, byte(5))
+	f.Add([]byte{0, 2, 1, 0, 2}, byte(7))
+	f.Add([]byte{2, 0, 2}, byte(3))
+	f.Fuzz(func(t *testing.T, path []byte, options byte) {
+		if len(path) < 2 || len(path) > 10 {
+			t.Skip()
+		}
+		const br = "__tidb_br_temporary_mysql"
+		dbs := []string{"cdc_shop", "cdc_archive", br}
+		src, dst := dbs[int(path[0])%3], dbs[int(path[len(path)-1])%3]
+		var pairs []string
+		prev := src + ".a"
+		for i, step := range path[1:] {
+			next := fmt.Sprintf("%s.tmp%d", dbs[int(step)%3], i)
+			if i == len(path)-2 {
+				next = dst + ".b"
+			}
+			pairs = append(pairs, prev+" TO "+next)
+			prev = next
+		}
+		if pos := int(options >> 1); pos > 0 || len(pairs) == 1 {
+			pairs = slices.Insert(pairs, max(0, pos-1)%len(path), br+".z TO "+br+".zz")
+		}
+		query := "RENAME TABLE " + strings.Join(pairs, ", ")
+		t.Log(query, "partitioned", options&1 != 0)
+		h := commonEvent.NewEventTestHelperWithPrivateStore(t)
+		defer h.Close()
+		dir := t.TempDir()
+		p := newPersistentStorageForTest(dir, nil)
+		defer func() { require.NoError(t, p.close()) }()
+		exec := catalogDDLExecutor(t, h, p)
+		dbIDs := make(map[string]int64)
+		for _, db := range dbs {
+			dbIDs[db] = exec("CREATE DATABASE " + db).SchemaID
+		}
+		exec("CREATE TABLE " + br + ".z (id BIGINT PRIMARY KEY)")
+		create := "CREATE TABLE " + src + ".a (id BIGINT PRIMARY KEY)"
+		if options&1 != 0 {
+			create += " PARTITION BY HASH(id) PARTITIONS 2"
+		}
+		before := exec(create)
+		ts := exec(query).BinlogInfo.FinishedTS
+		// TiDB's committed catalog is independent of the encoded DDL arguments.
+		info, err := h.GetCurrentMeta().GetTable(dbIDs[dst], before.TableID)
+		require.NoError(t, err)
+		require.NotNil(t, info)
+		require.Equal(t, "b", info.Name.O)
+		ids := catalogPhysicalIDs(info)
+		drop := exec("DROP DATABASE cdc_shop").BinlogInfo.FinishedTS
+		require.NoError(t, p.close())
+		p = loadPersistentStorageFromPathForTest(dir, drop)
+
+		// Replay the same commit for several independent changefeeds.
+		for _, rule := range [][2]string{{"*", "*"}, {"cdc_shop", "*"}, {"*", "a"}, {"*", "b"}, {"*", "tmp*"}} {
+			t.Log("filter", rule)
+			filter := buildTableFilterByNameForTest(rule[0], rule[1])
+			oldVisible := !filter.ShouldIgnoreTable(src, "a")
+			newVisible := !filter.ShouldIgnoreTable(dst, "b")
+			snapshot, err := p.getAllPhysicalTables(ts, filter, nil)
+			require.NoError(t, err)
+			want := make(map[int64]int64)
+			if newVisible {
+				for _, id := range ids {
+					want[id] = dbIDs[dst]
+				}
+			}
+			got := make(map[int64]int64)
+			for _, table := range snapshot {
+				got[table.TableID] = table.SchemaID
+				require.Equal(t, "b", table.TableName)
+			}
+			require.Equal(t, want, got)
+			events, err := p.fetchTableTriggerDDLEvents(filter, nil, ts-1, ts, 2)
+			require.NoError(t, err)
+			if !oldVisible && !newVisible {
+				require.Empty(t, events)
+				continue
+			}
+			require.Len(t, events, 1)
+			e := &events[0]
+			if !oldVisible {
+				require.Contains(t, e.Err, "ErrSyncRenameTableFailed")
+				continue
+			}
+			require.NoError(t, e.GetError())
+			if dst != br {
+				require.NotContains(t, e.Query, br)
+			}
+			pairs := e.GetEvents()
+			require.NotEmpty(t, pairs)
+			require.Equal(t, "a", pairs[0].ExtraTableName)
+			require.Equal(t, "b", pairs[len(pairs)-1].TableName)
+			for i := 1; i < len(pairs); i++ {
+				require.Equal(t, pairs[i-1].SchemaName, pairs[i].ExtraSchemaName)
+				require.Equal(t, pairs[i-1].TableName, pairs[i].ExtraTableName)
+			}
+			require.ElementsMatch(t, append([]int64{common.DDLSpanTableID}, ids...), e.BlockedTables.TableIDs)
+			if !newVisible {
+				require.NotNil(t, e.NeedDroppedTables)
+				require.ElementsMatch(t, ids, e.NeedDroppedTables.TableIDs)
+			}
+			sink := commonEvent.NewTableSchemaStore(nil, common.MysqlSinkType, true)
+			for _, id := range ids {
+				sink.TableIDStore.Add(before.SchemaID, id)
+				local, err := p.fetchTableDDLEvents(common.NewDispatcherID(), id, filter, nil, ts-1, drop)
+				require.NoError(t, err)
+				require.NotEmpty(t, local)
+				require.Equal(t, ts, local[0].FinishedTs)
+				require.Equal(t, e.NeedDroppedTables, local[0].NeedDroppedTables)
+				require.Equal(t, e.UpdatedSchemas, local[0].UpdatedSchemas)
+				// A retired dispatcher stops at the rename. Surviving
+				// dispatchers must cover exactly the next DB barrier.
+				if newVisible {
+					require.Equal(t, dst == "cdc_shop", len(local) == 2)
+				}
+			}
+			sink.AddEvent(e)
+			require.Equal(t, want, sink.TableIDStore.TableIDToSchemaID)
+		}
+	})
+}
+
+// A swap needs all three pairs, even when the temporary name is filtered.
+// Executing the emitted SQL a second time must restore the original owners.
+func TestRenameSwapThroughFilteredSchema(t *testing.T) {
+	h := commonEvent.NewEventTestHelperWithPrivateStore(t)
+	defer h.Close()
+	p := newPersistentStorageForTest(t.TempDir(), nil)
+	defer p.close()
+	exec := catalogDDLExecutor(t, h, p)
+	exec("CREATE DATABASE shop")
+	exec("CREATE TABLE shop.a (id BIGINT PRIMARY KEY)")
+	exec("CREATE TABLE shop.b (id BIGINT PRIMARY KEY)")
+	h.Tk().MustExec("INSERT INTO shop.a VALUES (1)")
+	h.Tk().MustExec("INSERT INTO shop.b VALUES (2)")
+	for _, db := range []string{"archive", "__tidb_br_temporary_mysql"} {
+		exec("CREATE DATABASE " + db)
+		ts := exec(fmt.Sprintf("RENAME TABLE shop.a TO %[1]s.tmp, shop.b TO shop.a, %[1]s.tmp TO shop.b", db)).BinlogInfo.FinishedTS
+		events, err := p.fetchTableTriggerDDLEvents(buildTableFilterByNameForTest("shop", "*"), nil, ts-1, ts, 2)
+		require.NoError(t, err)
+		require.Len(t, events, 1)
+		event := &events[0]
+		require.NoError(t, event.GetError())
+		require.Nil(t, event.NeedDroppedTables)
+		require.Empty(t, event.UpdatedSchemas)
+		require.Len(t, event.BlockedTables.TableIDs, 3)
+		query, skip, err := commonEvent.BuildAtomicRenameTablesQuery(event)
+		require.NoError(t, err)
+		require.False(t, skip)
+		exec(query)
+		h.Tk().MustQuery("SELECT id FROM shop.a").Check(testkit.Rows("1"))
+		h.Tk().MustQuery("SELECT id FROM shop.b").Check(testkit.Rows("2"))
 	}
 }

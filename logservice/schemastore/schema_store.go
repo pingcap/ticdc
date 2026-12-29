@@ -16,7 +16,6 @@ package schemastore
 import (
 	"context"
 	"fmt"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -313,18 +312,10 @@ func (s *keyspaceSchemaStore) writeDDLEvent(ddlEvent DDLJobWithCommitTs) {
 	}
 
 	job := ddlEvent.Job
-	if ddlEvent.Err == nil && filter.IsSysSchema(job.SchemaName) {
-		// TiDB takes SchemaName from the last pair. A sequence that we
-		// discard must not hide a preceding rename in a user database.
-		last := job.BinlogInfo.TableInfo
-		if job.Type != model.ActionRenameTables || last == nil || !last.IsSequence() {
-			return
-		}
-		if !slices.ContainsFunc(job.InvolvingSchemaInfo, func(ref model.InvolvingSchemaInfo) bool {
-			return !filter.IsSysSchema(ref.Database)
-		}) {
-			return
-		}
+	// TiDB takes SchemaName from the last pair. A multi-rename can
+	// include user tables even when it ends in a BR temporary schema.
+	if ddlEvent.Err == nil && job.Type != model.ActionRenameTables && filter.IsSysSchema(job.SchemaName) {
+		return
 	}
 	s.unsortedCache.addDDLEvent(ddlEvent)
 }
