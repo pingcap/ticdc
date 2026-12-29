@@ -21,6 +21,7 @@ import (
 	"net/url"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/golang/mock/gomock"
 	"github.com/pingcap/ticdc/cmd/consumer/decode"
@@ -445,14 +446,18 @@ func TestConductorFlushUnblockedWithoutWatermark(t *testing.T) {
 }
 
 func TestConductorSimpleWaitingWatermarkAndWakeup(t *testing.T) {
+	upperV1 := newTestTableInfo(1, "T1", 50, "id", "v")
+	upperV2 := newTestTableInfo(1, "T1", 350, "id", "v", "c")
 	t1V1 := newTestTableInfo(1, "t1", 50, "id", "v")
 	t1V2 := newTestTableInfo(1, "t1", 350, "id", "v", "c")
 
 	h := newSimpleTestConductor(t, 2)
 	c, enc := h.c, h.enc
-	bootMsg, err := enc.EncodeDDLEvent(codec.NewBootstrapDDLEvent(t1V1))
+	bootMsg, err := enc.EncodeDDLEvent(codec.NewBootstrapDDLEvent(upperV1))
 	require.NoError(t, err)
-	val100 := encodeSimpleRow(t, enc, newInsertDML(t1V1, 100, 1, 10), 100)
+	upperBootV2, err := enc.EncodeDDLEvent(codec.NewBootstrapDDLEvent(upperV2))
+	require.NoError(t, err)
+	val100 := encodeSimpleRow(t, enc, newInsertDML(upperV1, 100, 1, 10), 100)
 	val360 := encodeSimpleRow(t, enc, newInsertDML(t1V2, 360, 3, 30, 40), 360)
 
 	alterDDL := newAlterTableDDL("test", "t1", 1, 350)
@@ -463,7 +468,8 @@ func TestConductorSimpleWaitingWatermarkAndWakeup(t *testing.T) {
 
 	w, rec := newRecordingWriter(t)
 
-	// Buffer known-schema t1@100, then park missing-schema t1@360 in c.waiting.
+	// Buffer known-schema T1@100, then park missing-schema t1@360 in c.waiting;
+	// waiting tracking matches case-insensitively so T1@100 is parked too.
 	h.acceptPayloads(t,
 		&source.Payload{AckPos: source.AckPosition{Partition: 0, Offset: 1}, Value: bootMsg.Value},
 		&source.Payload{AckPos: source.AckPosition{Partition: 0, Offset: 2}, Value: val100},
@@ -474,8 +480,12 @@ func TestConductorSimpleWaitingWatermarkAndWakeup(t *testing.T) {
 	require.Equal(t, uint64(360), c.waiting.minTs)
 	require.Negative(t, c.pendingDML[1].heapIndex)
 
+	// A differently spelled bootstrap (T1) must not decode or wake parked t1@360.
+	h.acceptPayloads(t, &source.Payload{AckPos: source.AckPosition{Partition: 0, Offset: 3}, Value: upperBootV2.Value})
+	require.Equal(t, 1, c.waiting.count)
+
 	// Advancing watermarks past waiting ts (380 >= 360): effectiveWatermark caps at 359
-	// and buffered t1@100 keeps checkpoint < 100.
+	// and buffered T1@100 keeps checkpoint < 100.
 	c.advanceWatermark(380, 0)
 	c.advanceWatermark(380, 1)
 	require.NoError(t, c.flush(t.Context(), w))
@@ -483,7 +493,7 @@ func TestConductorSimpleWaitingWatermarkAndWakeup(t *testing.T) {
 	require.Equal(t, uint64(359), c.effectiveWatermark())
 	require.Less(t, w.Checkpoint(), uint64(100))
 
-	// Wake with ALTER@350 and advance watermark past 360: all buffered/woken rows flush with zero drops.
+	// Wake with ALTER@350 for t1 and advance watermark past 360: all buffered/woken rows flush with zero drops.
 	h.acceptPayloads(t, &source.Payload{AckPos: source.AckPosition{Partition: 1, Offset: 2}, Value: alterMsg.Value})
 	require.Zero(t, c.waiting.count)
 	require.Zero(t, c.waiting.minTs)
@@ -495,7 +505,7 @@ func TestConductorSimpleWaitingWatermarkAndWakeup(t *testing.T) {
 	writtenRows, droppedRows := w.Stats()
 	require.Equal(t, int64(2), writtenRows)
 	require.Zero(t, droppedRows)
-	require.Equal(t, []string{"t1:dml@100#1", "t1:ddl@350", "t1:dml@360#1"}, rec.snapshot())
+	require.Equal(t, []string{"T1:dml@100#1", "t1:ddl@350", "t1:dml@360#1"}, rec.snapshot())
 	require.Equal(t, uint64(400), w.Checkpoint())
 	require.Zero(t, c.bufferedBytes)
 }
@@ -688,4 +698,68 @@ func TestConductorRunAdvancesCheckpointWhenIdle(t *testing.T) {
 	w2.SyncCheckpoint()
 	h2.publishCheckpoint(w2)
 	require.Equal(t, uint64(160), h2.Checkpoint())
+}
+
+func TestConductorSimpleFilteredRemovePartitioningOrder(t *testing.T) {
+	t1V1 := newTestTableInfo(101, "t1", 50, "id", "v")
+	t1V2 := newTestTableInfo(200, "t1", 200, "id", "v", "extra")
+
+	h := newSimpleTestConductor(t, 1)
+	bootV1, err := h.enc.EncodeDDLEvent(codec.NewBootstrapDDLEvent(t1V1))
+	require.NoError(t, err)
+	bootV2, err := h.enc.EncodeDDLEvent(codec.NewBootstrapDDLEvent(t1V2))
+	require.NoError(t, err)
+	row1 := encodeSimpleRow(t, h.enc, newInsertDML(t1V1, 100, 1, 20), 100)
+	row2 := encodeSimpleRow(t, h.enc, newInsertDML(t1V2, 250, 1, 30, 0), 250)
+
+	var count atomic.Int32
+	firstDML := make(chan *event.DMLEvent, 1)
+	secondDML := make(chan *event.DMLEvent, 1)
+	ctrl := gomock.NewController(t)
+	target := sinkmock.NewMockSink(ctrl)
+	target.EXPECT().AddDMLEvent(gomock.Any()).Do(func(dml *event.DMLEvent) {
+		if count.Add(1) == 1 {
+			firstDML <- dml
+			return
+		}
+		secondDML <- dml
+		dml.PostFlush()
+	}).AnyTimes()
+	target.EXPECT().AddCheckpointTs(gomock.Any()).AnyTimes()
+	w := writer.NewWithSink(target)
+
+	// First update for old partition ID 101 stays in flight.
+	h.acceptPayloads(t,
+		&source.Payload{AckPos: source.AckPosition{Partition: 0, Offset: 1}, Value: bootV1.Value},
+		&source.Payload{AckPos: source.AckPosition{Partition: 0, Offset: 2}, Value: row1},
+	)
+	require.NoError(t, h.c.flush(t.Context(), w))
+	first := <-firstDML
+
+	// Filtered REMOVE PARTITIONING exposes new table ID 200 via BOOTSTRAP and a second update.
+	h.acceptPayloads(t,
+		&source.Payload{AckPos: source.AckPosition{Partition: 0, Offset: 3}, Value: bootV2.Value},
+		&source.Payload{AckPos: source.AckPosition{Partition: 0, Offset: 4}, Value: row2},
+	)
+
+	flushDone := make(chan error, 1)
+	go func() {
+		flushDone <- h.c.flush(t.Context(), w)
+	}()
+
+	select {
+	case <-secondDML:
+		t.Fatal("second update submitted before first update finished")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	first.PostFlush()
+
+	require.NoError(t, <-flushDone)
+	second := <-secondDML
+
+	require.Equal(t, first.PhysicalTableID, second.PhysicalTableID)
+	require.Equal(t, first.DispatcherID, second.DispatcherID)
+	require.Equal(t, uint64(100), first.CommitTs)
+	require.Equal(t, uint64(250), second.CommitTs)
 }

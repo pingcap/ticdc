@@ -74,101 +74,62 @@ func (c *verifyGCSafepointTestGCStatesClient) GetGCState(context.Context, ...pdg
 }
 
 func TestVerifyGCSafepointRun(t *testing.T) {
-	t.Run("uses the current keyspace transaction safepoint", func(t *testing.T) {
-		pdClient := &verifyGCSafepointTestPDClient{
-			keyspaceID:   42,
-			txnSafePoint: 123,
-			gcSafePoint:  100,
-		}
-		o := &verifyGCSafepointOptions{
-			keyspace: "essential-v1",
-			pdClient: pdClient,
-			listDatabases: func(_ context.Context, keyspace string, ts uint64) (int, error) {
-				require.Equal(t, "essential-v1", keyspace)
-				require.Equal(t, pdClient.txnSafePoint, ts)
-				return 3, nil
-			},
-		}
-		cmd := &cobra.Command{}
-		output := new(bytes.Buffer)
-		cmd.SetOut(output)
+	const keyspace = "essential-v1"
+	for _, tc := range []struct {
+		name          string
+		legacy        bool
+		txnTS, wantTS uint64
+		readErr       error
+		wantErr       string
+	}{
+		{name: "native transaction safepoint", txnTS: 123, wantTS: 123},
+		{name: "legacy minimum service safepoint", legacy: true, txnTS: 123, wantTS: 456},
+		{
+			name: "snapshot error", txnTS: 123, wantTS: 123,
+			readErr: errors.WrapError(errors.ErrMetaListDatabases, context.Canceled), wantErr: "meta store list databases",
+		},
+		{name: "zero safepoint", wantErr: "safepoint is zero"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &verifyGCSafepointTestPDClient{
+				keyspaceID: 42, txnSafePoint: tc.txnTS, gcSafePoint: 100, legacySafePoint: 456,
+			}
+			o := &verifyGCSafepointOptions{
+				keyspace: keyspace, legacySafepoint: tc.legacy, pdClient: client,
+				listDatabases: func(_ context.Context, ks string, ts uint64) (int, error) {
+					require.NotZero(t, tc.wantTS, "must not read a snapshot at zero")
+					require.Equal(t, keyspace, ks)
+					require.Equal(t, tc.wantTS, ts)
+					return 3, tc.readErr
+				},
+			}
+			cmd := &cobra.Command{}
+			cmd.SetContext(t.Context())
+			var output bytes.Buffer
+			cmd.SetOut(&output)
 
-		require.NoError(t, o.run(cmd))
-		require.Equal(t, "essential-v1", pdClient.loadedKeyspace)
-		require.Equal(t, pdClient.keyspaceID, pdClient.requestedKeyspaceID)
-		require.True(t, pdClient.closed)
-		require.Contains(t, output.String(), "WARNING: this verification holds no service safepoint")
-		require.Contains(t, output.String(), "databases: 3")
-	})
-
-	t.Run("uses the legacy minimum service safepoint when requested", func(t *testing.T) {
-		pdClient := &verifyGCSafepointTestPDClient{
-			keyspaceID:      42,
-			txnSafePoint:    123,
-			legacySafePoint: 456,
-		}
-		o := &verifyGCSafepointOptions{
-			keyspace:        "essential-v1",
-			legacySafepoint: true,
-			pdClient:        pdClient,
-			listDatabases: func(_ context.Context, keyspace string, ts uint64) (int, error) {
-				require.Equal(t, "essential-v1", keyspace)
-				require.Equal(t, pdClient.legacySafePoint, ts)
-				return 3, nil
-			},
-		}
-		cmd := &cobra.Command{}
-		cmd.SetContext(context.Background())
-		cmd.SetOut(new(bytes.Buffer))
-
-		require.NoError(t, o.run(cmd))
-		require.Equal(t, pdClient.keyspaceID, pdClient.legacyKeyspaceID)
-		require.False(t, pdClient.gcStateRequested)
-		require.True(t, pdClient.closed)
-	})
-
-	t.Run("snapshot error is returned", func(t *testing.T) {
-		pdClient := &verifyGCSafepointTestPDClient{
-			keyspaceID:   42,
-			txnSafePoint: 123,
-		}
-		o := &verifyGCSafepointOptions{
-			keyspace: "essential-v1",
-			pdClient: pdClient,
-			listDatabases: func(context.Context, string, uint64) (int, error) {
-				return 0, errors.WrapError(errors.ErrMetaListDatabases, context.Canceled)
-			},
-		}
-		cmd := &cobra.Command{}
-		output := new(bytes.Buffer)
-		cmd.SetOut(output)
-
-		err := o.run(cmd)
-		require.ErrorContains(t, err, "meta store list databases")
-		require.True(t, pdClient.closed)
-		require.Contains(t, output.String(), "before the read completes")
-	})
-
-	t.Run("zero safepoint is rejected", func(t *testing.T) {
-		pdClient := &verifyGCSafepointTestPDClient{
-			keyspaceID:   42,
-			txnSafePoint: 0,
-		}
-		o := &verifyGCSafepointOptions{
-			keyspace: "essential-v1",
-			pdClient: pdClient,
-			listDatabases: func(context.Context, string, uint64) (int, error) {
-				t.Fatal("listDatabases must not be called with a zero safepoint")
-				return 0, nil
-			},
-		}
-		cmd := &cobra.Command{}
-		cmd.SetOut(new(bytes.Buffer))
-
-		err := o.run(cmd)
-		require.ErrorContains(t, err, "safepoint is zero")
-		require.True(t, pdClient.closed)
-	})
+			err := o.run(cmd)
+			require.True(t, client.closed)
+			require.Equal(t, keyspace, client.loadedKeyspace)
+			if tc.legacy {
+				require.Equal(t, client.keyspaceID, client.legacyKeyspaceID)
+				require.False(t, client.gcStateRequested)
+			} else {
+				require.Equal(t, client.keyspaceID, client.requestedKeyspaceID)
+				require.Zero(t, client.legacyKeyspaceID)
+			}
+			if tc.wantTS != 0 {
+				require.Contains(t, output.String(), "WARNING: this verification holds no service safepoint")
+				require.Contains(t, output.String(), "before the read completes")
+			}
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Contains(t, output.String(), "databases: 3")
+		})
+	}
 }
 
 func TestVerifyGCSafepointFlags(t *testing.T) {

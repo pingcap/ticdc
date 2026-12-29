@@ -386,8 +386,7 @@ func (c *Conductor) acceptPending(items []decode.PendingRow, partition int32, of
 		if len(c.readyHeap) != 0 && prevWaiting == 0 {
 			var parked []*tableQueue
 			for _, q := range c.readyHeap {
-				if info := q.entries[0].event.TableInfo; info.GetSchemaName() == pending.Schema &&
-					info.GetTableName() == pending.Table {
+				if c.waiting.hasTable(q.entries[0].event.TableInfo) {
 					parked = append(parked, q)
 				}
 			}
@@ -412,9 +411,9 @@ func (c *Conductor) wakeWaiting(info *common.TableInfo) {
 		c.recordTableSource(dml, item.partition)
 		c.queueDML(dml, item.partition)
 	}
+	name := tableOrderKey(info.GetSchemaName(), info.GetTableName())
 	for _, q := range c.parkedDML {
-		if headInfo := q.entries[0].event.TableInfo; headInfo.GetSchemaName() == info.GetSchemaName() &&
-			headInfo.GetTableName() == info.GetTableName() {
+		if headInfo := q.entries[0].event.TableInfo; tableOrderKey(headInfo.GetSchemaName(), headInfo.GetTableName()) == name {
 			c.syncTable(q)
 		}
 	}

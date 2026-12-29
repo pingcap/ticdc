@@ -302,7 +302,12 @@ func TestE2EPartitionTable(t *testing.T) {
 		decodedDDL := dec.NextDDLEvent()
 		require.NoError(t, err)
 		require.NotNil(t, decodedDDL)
-		require.Equal(t, decodedDDL.TableInfo.TableName.TableID, createPartitionTableDDL.TableInfo.TableName.TableID, format)
+		simpleDec := dec.(*Decoder)
+		expectedTableID := simpleDec.memo.AllocateTableID(
+			createPartitionTableDDL.TableInfo.TableName.Schema,
+			createPartitionTableDDL.TableInfo.TableName.Table,
+		)
+		require.Equal(t, expectedTableID, decodedDDL.TableInfo.TableName.TableID, format)
 
 		physicalTableID := make([]int64, 0, len(events))
 		for _, e := range events {
@@ -323,10 +328,11 @@ func TestE2EPartitionTable(t *testing.T) {
 			tp, hasNext = dec.HasNext()
 			require.True(t, hasNext)
 			require.Equal(t, common.MessageTypeRow, tp)
+			require.Equal(t, e.GetTableID(), simpleDec.msg.TableID, format)
 
 			decodedEvent := dec.NextDMLEvent()
-			// table id should be set to the partition table id, the PhysicalTableID
-			require.Equal(t, decodedEvent.GetTableID(), e.GetTableID())
+			// Consumer/decoder unifies physical partition IDs under the table's allocated logical ID.
+			require.Equal(t, expectedTableID, decodedEvent.GetTableID(), format)
 
 			physicalTableID = append(physicalTableID, e.GetTableID())
 			e.Rewind()
@@ -345,9 +351,7 @@ func TestE2EPartitionTable(t *testing.T) {
 		require.Equal(t, common.MessageTypeDDL, tp)
 
 		decodedDDL = dec.NextDDLEvent()
-		for _, item := range physicalTableID {
-			require.Contains(t, decodedDDL.GetBlockedTables().TableIDs, item, format)
-		}
+		require.Contains(t, decodedDDL.GetBlockedTables().TableIDs, expectedTableID, format)
 	}
 }
 
@@ -901,7 +905,10 @@ func TestEncodeDDLEvent(t *testing.T) {
 			event := dec.NextDDLEvent()
 
 			require.NoError(t, err)
-			require.Equal(t, createTableDDLEvent.TableInfo.TableName.TableID, event.TableInfo.TableName.TableID)
+			require.Equal(t, dec.memo.AllocateTableID(
+				createTableDDLEvent.TableInfo.TableName.Schema,
+				createTableDDLEvent.TableInfo.TableName.Table,
+			), event.TableInfo.TableName.TableID)
 			require.Equal(t, createTableDDLEvent.GetCommitTs(), event.GetCommitTs())
 			require.Equal(t, createTableDDLEvent.Query, event.Query)
 			require.Equal(t, len(createTableDDLEvent.TableInfo.GetColumns()), len(event.TableInfo.GetColumns()))
@@ -949,7 +956,10 @@ func TestEncodeDDLEvent(t *testing.T) {
 			require.NotEqual(t, 0, dec.msg.BuildTs)
 
 			event = dec.NextDDLEvent()
-			require.Equal(t, renameTableDDLEvent.TableInfo.TableName.TableID, event.TableInfo.TableName.TableID)
+			require.Equal(t, dec.memo.AllocateTableID(
+				renameTableDDLEvent.TableInfo.TableName.Schema,
+				renameTableDDLEvent.TableInfo.TableName.Table,
+			), event.TableInfo.TableName.TableID)
 			require.Equal(t, renameTableDDLEvent.GetCommitTs(), event.GetCommitTs())
 			require.Equal(t, renameTableDDLEvent.Query, event.Query)
 			require.Equal(t, len(renameTableDDLEvent.TableInfo.GetColumns()), len(event.TableInfo.GetColumns()))
@@ -1305,7 +1315,8 @@ func TestE2EPartitionTableDMLBeforeDDL(t *testing.T) {
 			decodedRow := simpleDec.DecodeDMLWithInfo(pending, tableInfo)
 			require.NotNil(t, decodedRow)
 			require.NotNil(t, decodedRow.TableInfo)
-			require.Equal(t, decodedRow.GetTableID(), events[idx].GetTableID())
+			require.Equal(t, events[idx].GetTableID(), pending.msg.TableID)
+			require.Equal(t, simpleDec.memo.AllocateTableID(pending.Schema, pending.Table), decodedRow.GetTableID())
 		}
 	}
 }
@@ -1425,7 +1436,10 @@ func TestEncodeBootstrapEvent(t *testing.T) {
 			require.NotEqual(t, 0, dec.msg.BuildTs)
 
 			event := dec.NextDDLEvent()
-			require.Equal(t, ddlEvent.TableInfo.TableName.TableID, event.TableInfo.TableName.TableID)
+			require.Equal(t, dec.memo.AllocateTableID(
+				ddlEvent.TableInfo.TableName.Schema,
+				ddlEvent.TableInfo.TableName.Table,
+			), event.TableInfo.TableName.TableID)
 			// Bootstrap event doesn't have query
 			require.Equal(t, "", event.Query)
 			require.Equal(t, len(ddlEvent.TableInfo.GetColumns()), len(event.TableInfo.GetColumns()))
@@ -1544,7 +1558,10 @@ func TestEncodeLargeEventsNormal(t *testing.T) {
 				require.Equal(t, decodedRow.CommitTs, event.CommitTs)
 				require.Equal(t, decodedRow.TableInfo.GetSchemaName(), event.TableInfo.GetSchemaName())
 				require.Equal(t, decodedRow.TableInfo.GetTableName(), event.TableInfo.GetTableName())
-				require.Equal(t, decodedRow.GetTableID(), event.GetTableID())
+				require.Equal(t, dec.memo.AllocateTableID(
+					event.TableInfo.GetSchemaName(),
+					event.TableInfo.GetTableName(),
+				), decodedRow.GetTableID())
 
 				decoded, ok := decodedRow.GetNextRow()
 				require.True(t, ok)

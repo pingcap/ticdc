@@ -468,6 +468,7 @@ func (d *Group) decodeStorage(ctx context.Context, state *storageDecodeState, fu
 	case config.ProtocolCanalJSON:
 		if state.canalTxnDec == nil {
 			state.canalTxnDec = canal.NewTxnDecoder(d.codecConfig)
+			state.canalTxnDec.ShareTableInfo(d.schemas)
 		}
 		state.canalTxnDec.SetTableVersion(schema.TableVersion)
 		decoder = state.canalTxnDec

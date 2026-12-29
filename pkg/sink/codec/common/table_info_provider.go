@@ -17,6 +17,7 @@ import (
 	"maps"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -29,6 +30,13 @@ import (
 type accessKey struct {
 	schema string
 	table  string
+}
+
+func lowerAccessKey(schema, table string) accessKey {
+	return accessKey{
+		schema: strings.ToLower(schema),
+		table:  strings.ToLower(table),
+	}
 }
 
 // TableInfoProvider keeps the TableInfo of every table version. Decoders may
@@ -214,12 +222,13 @@ func (c *TableInfoProvider) table(schema, table string) *tableVersions {
 	return versions
 }
 
-// AllocateTableID allocates a physical table ID scoped to this provider.
+// AllocateTableID allocates a logical table ID scoped to this provider.
+// Identifiers are matched case-insensitively so spelling variants share an ID.
 func (c *TableInfoProvider) AllocateTableID(schema, table string) int64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	key := accessKey{schema, table}
+	key := lowerAccessKey(schema, table)
 	if tableID, ok := c.tableIDs[key]; ok {
 		return tableID
 	}
@@ -233,7 +242,7 @@ func (c *TableInfoProvider) AddBlockTableID(schema, table string, physicalTableI
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	key := accessKey{schema, table}
+	key := lowerAccessKey(schema, table)
 	if _, ok := c.blockedTableIDs[key]; !ok {
 		c.blockedTableIDs[key] = make(map[int64]struct{})
 	}
@@ -245,7 +254,7 @@ func (c *TableInfoProvider) GetBlockedTables(schema, table string) []int64 {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
-	return slices.Collect(maps.Keys(c.blockedTableIDs[accessKey{schema, table}]))
+	return slices.Collect(maps.Keys(c.blockedTableIDs[lowerAccessKey(schema, table)]))
 }
 
 // tableVersions keeps the versions of one table in ascending order. A table has
