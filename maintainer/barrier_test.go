@@ -2479,3 +2479,98 @@ func TestDBBarrierRecoversIgnoredWaitingStatusAfterDispatcherMove(t *testing.T) 
 	require.Len(t, resp.DispatcherStatuses, 2)
 	require.Equal(t, heartbeatpb.Action_Write, resp.DispatcherStatuses[1].Action.Action)
 }
+
+func TestPitrCatalogBarrierReports(t *testing.T) {
+	tables := func(ids ...int64) *heartbeatpb.InfluencedTables {
+		return &heartbeatpb.InfluencedTables{InfluenceType: heartbeatpb.InfluenceType_Normal, TableIDs: ids}
+	}
+	const ts = uint64(100)
+	wait := func(ids ...int64) *heartbeatpb.State {
+		return &heartbeatpb.State{IsBlocked: true, BlockTs: ts, Stage: heartbeatpb.BlockStage_WAITING, BlockTables: tables(ids...)}
+	}
+	for _, tc := range []string{"tables first", "trigger first", "bootstrap", "recovered trigger", "pass in flight"} {
+		t.Run(tc, func(t *testing.T) {
+			b, _, cf, trigger, first, _ := newBarrierRoutePrecheckTestFixture(t, nil)
+			c := b.spanController
+			add := func(id int64) common.DispatcherID {
+				c.AddNewTable(commonEvent.Table{SchemaID: 1, TableID: id}, 10)
+				task := c.GetTasksByTableID(id)[0]
+				c.BindSpanToNode("", "node1", task)
+				c.MarkSpanReplicating(task)
+				return task.ID
+			}
+			second, third := add(2), add(3)
+			full := wait(0, 1, 2, 3)
+			full.NeedDroppedTables = tables(3)
+			full.NeedAddedTables = []*heartbeatpb.Table{{TableID: 4, SchemaID: 2, Restored: true}}
+			full.UpdatedSchemas = []*heartbeatpb.SchemaIDChange{{TableID: 2, OldSchemaID: 1, NewSchemaID: 2}}
+			report := func(id common.DispatcherID, state *heartbeatpb.State) *heartbeatpb.DispatcherStatus {
+				t.Helper()
+				_, action, _, ack := b.handleOneStatus(cf.ToPB(), &heartbeatpb.TableSpanBlockStatus{ID: id.ToPB(), State: state})
+				require.True(t, ack)
+				return action
+			}
+			done := &heartbeatpb.State{IsBlocked: true, BlockTs: ts, Stage: heartbeatpb.BlockStage_DONE}
+			switch tc {
+			case "tables first":
+				require.Nil(t, report(first, wait(0, 1)))
+				require.Nil(t, report(second, wait(0, 2)))
+				require.Nil(t, report(first, wait(0, 1)))
+				require.Empty(t, b.Resend())
+				require.Nil(t, report(trigger, full))
+			case "trigger first":
+				require.Nil(t, report(trigger, full))
+				require.Nil(t, report(first, wait(0, 1)))
+				require.Nil(t, report(second, wait(0, 2)))
+			case "bootstrap", "recovered trigger", "pass in flight":
+				spans := []*heartbeatpb.BootstrapTableSpan{
+					{ID: first.ToPB(), BlockState: wait(0, 1)},
+					{ID: second.ToPB(), BlockState: wait(0, 2)},
+				}
+				switch tc {
+				case "bootstrap":
+					spans = append(spans, &heartbeatpb.BootstrapTableSpan{ID: trigger.ToPB(), BlockState: full})
+				case "pass in flight":
+					spans[0].BlockState.Stage = heartbeatpb.BlockStage_WRITING
+				case "recovered trigger":
+					c.GetDDLDispatcher().UpdateStatus(&heartbeatpb.TableSpanStatus{
+						ID: trigger.ToPB(), ComponentStatus: heartbeatpb.ComponentState_Working, CheckpointTs: ts,
+					})
+				}
+				b = NewBarrier(c, b.operatorController, true, map[node.ID]*heartbeatpb.MaintainerBootstrapResponse{
+					"node1": {ChangefeedID: cf.ToPB(), Spans: spans},
+				}, common.DefaultMode, nil)
+				if tc != "bootstrap" {
+					// A third waiter can arrive after the writer has finished.
+					require.Nil(t, report(third, wait(0, 3)))
+					msgs := b.Resend()
+					require.Len(t, msgs, 1)
+					status := msgs[0].Message[0].(*heartbeatpb.HeartBeatResponse).DispatcherStatuses[0]
+					require.Equal(t, heartbeatpb.Action_Pass, status.Action.Action)
+					require.ElementsMatch(t, []*heartbeatpb.DispatcherID{trigger.ToPB(), first.ToPB(), second.ToPB(), third.ToPB()}, status.InfluencedDispatchers.DispatcherIDs)
+					report(first, done)
+					report(second, done)
+					require.Equal(t, 1, b.blockedEvents.Len())
+					report(third, done)
+					if tc == "pass in flight" {
+						report(trigger, done)
+					}
+					require.Zero(t, b.blockedEvents.Len())
+					return
+				}
+			}
+			require.Equal(t, ts, b.GetMinBlockedCheckpointTsForNewTables(ts+10))
+			require.Zero(t, b.pendingEvents.Len())
+			action := report(third, wait(0, 3))
+			require.NotNil(t, action)
+			require.Equal(t, heartbeatpb.Action_Write, action.Action.Action)
+			require.Equal(t, trigger.ToPB(), action.InfluencedDispatchers.DispatcherIDs[0])
+			require.Len(t, c.GetTasksByTableID(3), 1)
+			require.Empty(t, c.GetTasksByTableID(4))
+			report(trigger, done)
+			require.Empty(t, c.GetTasksByTableID(3))
+			require.EqualValues(t, 2, c.GetTasksByTableID(2)[0].GetSchemaID())
+			require.Equal(t, ts, c.GetTasksByTableID(4)[0].GetStatus().CheckpointTs)
+		})
+	}
+}

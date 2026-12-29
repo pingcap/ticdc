@@ -1355,13 +1355,16 @@ func buildPersistedDDLEventForRenameTables(args buildPersistedDDLEventFuncArgs) 
 	// with its table ID equal to that of 'b'. This leads to incorrect table info in the function `extractTableInfoFuncForRenameTables`.
 	// To avoid this situation, we must use the latest table info and disregard previous entries when encountering duplicate table info.
 	// Therefore, we set the table ID of the previous table info to `InvalidTableID` to ensure that each table ID is unique.
-	visitTableIDs := make(map[int64]struct{})
+	finalIndex := make(map[int64]int)
 	for i := len(event.MultipleTableInfos) - 1; i >= 0; i-- {
 		id := event.MultipleTableInfos[i].ID
-		if _, ok := visitTableIDs[id]; ok {
+		if last, ok := finalIndex[id]; ok {
+			// Only the last hop schedules the table. Compare its destination
+			// with the original schema, keeping each SQL pair's names intact.
+			event.ExtraSchemaIDs[last] = event.ExtraSchemaIDs[i]
 			event.MultipleTableInfos[i].ID = InvalidTableID
 		} else {
-			visitTableIDs[id] = struct{}{}
+			finalIndex[id] = i
 		}
 	}
 	return event, nil

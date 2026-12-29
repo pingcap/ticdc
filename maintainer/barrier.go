@@ -255,22 +255,19 @@ func (b *Barrier) handleBootstrapResponse(bootstrapRespMap map[node.ID]*heartbea
 			blockState := span.BlockState
 			b.observeRemoval(id, blockState)
 			key := getEventKey(blockState.BlockTs, blockState.IsSyncPoint)
-			event, ok := b.blockedEvents.Get(key)
-			if !ok {
-				event = NewBlockEvent(
-					common.NewChangefeedIDFromPB(resp.ChangefeedID), id,
-					b.spanController, b.operatorController, blockState, b.splitTableEnabled, b.mode,
-				)
-				b.blockedEvents.Set(key, event)
-			}
+			event := b.getOrInsertNewEvent(common.NewChangefeedIDFromPB(resp.ChangefeedID), id, key, blockState)
 			switch blockState.Stage {
 			case heartbeatpb.BlockStage_WAITING:
 				// it's the dispatcher's responsibility to resend the block event
 			case heartbeatpb.BlockStage_WRITING:
-				// it's in writing stage, must be the writer dispatcher
-				// it's the maintainer's responsibility to resend the write action
+				// Dispatchers use WRITING while processing PASS too. A table
+				// waiting on the trigger cannot be the writer of this DDL.
 				event.selected.Store(true)
-				event.writerDispatcher = id
+				if !b.spanController.IsDDLDispatcher(id) && slices.Contains(blockState.BlockTables.GetTableIDs(), common.DDLSpanTableID) {
+					event.writerDispatcherAdvanced = true
+				} else {
+					event.writerDispatcher = id
+				}
 			case heartbeatpb.BlockStage_DONE:
 				// it's the maintainer's responsibility to resend the pass action
 				event.selected.Store(true)
@@ -386,7 +383,7 @@ func (b *Barrier) prepareRouteEventForResend(event *BarrierEvent) bool {
 func (b *Barrier) ShouldBlockCheckpointTs() bool {
 	flag := false
 	b.blockedEvents.RangeWithoutLock(func(key eventKey, barrierEvent *BarrierEvent) bool {
-		if barrierEvent.hasNewTable {
+		if barrierEvent.hasNewTable.Load() {
 			flag = true
 			return false
 		}
@@ -398,7 +395,7 @@ func (b *Barrier) ShouldBlockCheckpointTs() bool {
 // GetMinBlockedCheckpointTsForNewTables returns the minimum checkpoint ts for the new tables
 func (b *Barrier) GetMinBlockedCheckpointTsForNewTables(minCheckpointTs uint64) uint64 {
 	b.blockedEvents.Range(func(key eventKey, barrierEvent *BarrierEvent) bool {
-		if barrierEvent.hasNewTable && minCheckpointTs > barrierEvent.commitTs {
+		if barrierEvent.hasNewTable.Load() && minCheckpointTs > barrierEvent.commitTs {
 			minCheckpointTs = barrierEvent.commitTs
 		}
 		return true
@@ -523,7 +520,6 @@ func (b *Barrier) handleBlockState(changefeedID common.ChangeFeedID,
 				zap.String("dispatcherID", dispatcherID.String()),
 				zap.Uint64("commitTs", blockState.BlockTs),
 				zap.Int64("mode", b.mode))
-			event.tableTriggerDispatcherRelated = true
 		}
 		if event.selected.Load() {
 			// the event already in the selected state, ignore the block event just sent ack
@@ -655,6 +651,15 @@ func (b *Barrier) getOrInsertNewEvent(changefeedID common.ChangeFeedID, dispatch
 	if !ok {
 		event = NewBlockEvent(changefeedID, dispatcherID, b.spanController, b.operatorController, blockState, b.splitTableEnabled, b.mode)
 		b.blockedEvents.Set(key, event)
+	} else if event.participantTables != nil {
+		if b.spanController.IsDDLDispatcher(dispatcherID) {
+			event.setSchedule(blockState)
+		} else {
+			event.addParticipantTables(blockState.BlockTables)
+		}
+	}
+	if b.spanController.IsDDLDispatcher(dispatcherID) {
+		event.tableTriggerDispatcherRelated = true
 	}
 	return event
 }

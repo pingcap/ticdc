@@ -105,8 +105,8 @@ func TestPitrCatalogReconcileScopeAndReplay(t *testing.T) {
 			retiring, ok, err := buildDDLEventForCatalog(raw, nil, 101)
 			require.NoError(t, err)
 			require.True(t, ok)
-			require.Equal(t, event.NeedDroppedTables, retiring.NeedDroppedTables)
-			require.Equal(t, event.NeedAddedTables, retiring.NeedAddedTables)
+			require.Equal(t, []int64{101}, retiring.NeedDroppedTables.TableIDs)
+			require.Empty(t, retiring.NeedAddedTables)
 			for _, added := range event.NeedAddedTables {
 				require.NotContains(t, []int64{103, 1042, 201, 301}, added.TableID)
 			}

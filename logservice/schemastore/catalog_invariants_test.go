@@ -144,10 +144,19 @@ func TestPitrPhysicalOwnership(t *testing.T) {
 					events, err := p.fetchTableDDLEvents(common.NewDispatcherID(), id, f, nil, e.FinishedTs-1, e.FinishedTs)
 					require.NoError(t, err)
 					require.Len(t, events, 1)
-					require.Equal(t, e.BlockedTables, events[0].BlockedTables)
-					require.Equal(t, e.NeedDroppedTables, events[0].NeedDroppedTables)
-					require.Equal(t, e.NeedAddedTables, events[0].NeedAddedTables)
-					require.Equal(t, e.UpdatedSchemas, events[0].UpdatedSchemas)
+					local := events[0]
+					require.Equal(t, []int64{common.DDLSpanTableID, id}, local.BlockedTables.TableIDs)
+					require.Empty(t, local.NeedAddedTables)
+					require.Nil(t, local.TableNameChange)
+					if _, survives := active[id]; survives {
+						require.Nil(t, local.NeedDroppedTables)
+						require.Len(t, local.UpdatedSchemas, 1)
+						require.Equal(t, id, local.UpdatedSchemas[0].TableID)
+						require.Contains(t, e.UpdatedSchemas, local.UpdatedSchemas[0])
+					} else {
+						require.Equal(t, []int64{id}, local.NeedDroppedTables.TableIDs)
+						require.Empty(t, local.UpdatedSchemas)
+					}
 				}
 			}
 			// Check the first unlock, then the same metadata replayed at new TSs.
@@ -583,19 +592,23 @@ func TestPitrDispatcherBarrierIsolation(t *testing.T) {
 	}
 	first := read(nil)
 	first.BlockedTables.TableIDs[0] = 99
-	first.NeedDroppedTables.TableIDs[0] = 99
-	first.NeedAddedTables[0].TableID = 99
 	first.UpdatedSchemas[0].TableID = 99
-	first.TableNameChange.AddName[0].TableName = "other"
 	for _, rules := range []filter.Filter{nil, f, nil} {
 		got := read(rules)
 		trigger, _, err := buildDDLEventForCatalog(raw, rules, common.DDLSpanTableID)
 		require.NoError(t, err)
-		require.Equal(t, trigger.BlockedTables, got.BlockedTables)
-		require.Equal(t, trigger.NeedDroppedTables, got.NeedDroppedTables)
-		require.Equal(t, trigger.NeedAddedTables, got.NeedAddedTables)
-		require.Equal(t, trigger.UpdatedSchemas, got.UpdatedSchemas)
-		require.Equal(t, trigger.TableNameChange, got.TableNameChange)
+		require.Equal(t, []int64{common.DDLSpanTableID, 21, 22}, trigger.BlockedTables.TableIDs)
+		require.Equal(t, []int64{common.DDLSpanTableID, 21}, got.BlockedTables.TableIDs)
+		require.Empty(t, got.NeedAddedTables)
+		require.Nil(t, got.TableNameChange)
+		if rules == nil {
+			require.Len(t, trigger.NeedAddedTables, 1)
+			require.Nil(t, got.NeedDroppedTables)
+			require.Equal(t, trigger.UpdatedSchemas, got.UpdatedSchemas)
+		} else {
+			require.Equal(t, []int64{21}, got.NeedDroppedTables.TableIDs)
+			require.Empty(t, got.UpdatedSchemas)
+		}
 	}
 }
 
@@ -622,7 +635,7 @@ func BenchmarkPitrCatalogBarriers(b *testing.B) {
 				for id := int64(1); id <= size; id++ {
 					entry := idx.indexedEvent()
 					event, ok, err := buildTableDDLEvent(&entry, nil, nil, id)
-					if err != nil || !ok || event.BlockedTables == nil || len(event.BlockedTables.TableIDs) != size+1 {
+					if err != nil || !ok || event.BlockedTables == nil || len(event.BlockedTables.TableIDs) != 2 || event.TableNameChange != nil {
 						b.Fatalf("incomplete barrier for %d, err=%v", id, err)
 					}
 				}

@@ -17,7 +17,6 @@ package schemastore
 import (
 	"context"
 	"slices"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -207,16 +206,17 @@ func (e *PersistedDDLEvent) catalogEntries() map[int64]catalogEntry {
 		return e.catalogIndex.entries
 	}
 	entries := make(map[int64]catalogEntry, len(e.CatalogBefore))
-	for _, old := range e.CatalogBefore {
+	for i := range e.CatalogBefore {
+		old := &e.CatalogBefore[i]
 		for _, id := range old.PhysicalIDs {
-			entries[id] = catalogEntry{}
+			entries[id] = catalogEntry{before: old}
 		}
 	}
 	for i := range e.Catalog {
 		db := &e.Catalog[i]
 		for _, info := range db.Tables {
 			for _, id := range catalogPhysicalIDs(info) {
-				entries[id] = catalogEntry{db, info}
+				entries[id] = catalogEntry{before: entries[id].before, db: db, info: info}
 			}
 		}
 	}
@@ -246,20 +246,28 @@ func buildDDLEventForCatalog(raw *PersistedDDLEvent, f filter.Filter, tableID in
 		applyCatalogScheduling(raw, f, &ddl)
 		return ddl, ddl.BlockedTables != nil || len(ddl.NeedAddedTables) > 0 || ddl.TableNameChange != nil, nil
 	}
-	if len(raw.CatalogBefore) > 0 {
-		if idx := raw.catalogIndex; idx != nil {
-			if idx.copyBarrier(f, tableID, &ddl) {
-				return ddl, true, nil
+	// Only the trigger carries the full schedule. Each participant reports
+	// the trigger and itself, with just the changes needed for its own span.
+	entry := raw.catalogEntries()[tableID]
+	old := entry.before
+	if old != nil && old.includedInCatalog(old.SchemaName, f) {
+		drop := entry.info == nil || !basicTableInfo(entry.db.SchemaID, entry.info).includedInCatalog(entry.db.SchemaName, f)
+		if drop || old.movedOrRenamed(entry.db, entry.info) {
+			ddl.BlockedTables = &commonEvent.InfluencedTables{
+				InfluenceType: commonEvent.InfluenceTypeNormal, TableIDs: []int64{common.DDLSpanTableID, tableID},
 			}
-		} else {
-			barrier := ddl
-			applyCatalogScheduling(raw, f, &barrier)
-			if barrier.BlockedTables != nil && slices.Contains(barrier.BlockedTables.TableIDs, tableID) {
-				return barrier, true, nil
+			if drop {
+				ddl.NeedDroppedTables = &commonEvent.InfluencedTables{
+					InfluenceType: commonEvent.InfluenceTypeNormal, TableIDs: []int64{tableID},
+				}
+			} else if old.SchemaID != entry.db.SchemaID {
+				ddl.UpdatedSchemas = []commonEvent.SchemaIDChange{{
+					TableID: tableID, OldSchemaID: old.SchemaID, NewSchemaID: entry.db.SchemaID,
+				}}
 			}
+			return ddl, true, nil
 		}
 	}
-	entry := raw.catalogEntries()[tableID]
 	if entry.info == nil {
 		return commonEvent.DDLEvent{}, false, nil
 	}
@@ -332,19 +340,16 @@ func (p *persistentStorage) evictIdleCatalogIndexes(now time.Time) {
 }
 
 // catalogIndex shares immutable metadata across table scans at one refresh.
-// Retiring, moving and renamed spans still need the full, filter-specific barrier.
+// Each physical ID links its previous and final owners for local filtering.
 type catalogIndex struct {
 	lastUsed atomic.Int64
 	raw      *PersistedDDLEvent
 	entries  map[int64]catalogEntry
-	// Bound memory to one filter per refresh. Dispatchers of a changefeed share its filter.
-	mu      sync.Mutex
-	filter  filter.Filter
-	barrier *commonEvent.DDLEvent
 }
 type catalogEntry struct {
-	db   *SchemaCatalog
-	info *model.TableInfo
+	before *previousTable
+	db     *SchemaCatalog
+	info   *model.TableInfo
 }
 
 func newCatalogIndex(raw *PersistedDDLEvent) *catalogIndex {
@@ -357,42 +362,4 @@ func (idx *catalogIndex) indexedEvent() PersistedDDLEvent {
 	raw := *idx.raw
 	raw.catalogIndex = idx
 	return raw
-}
-
-// Dispatchers in the same barrier need identical routing and scheduling
-// decisions. Cache the computation but give each caller its own mutable slices.
-func (idx *catalogIndex) copyBarrier(f filter.Filter, id int64, ddl *commonEvent.DDLEvent) bool {
-	idx.mu.Lock()
-	if idx.barrier == nil || idx.filter != f {
-		idx.filter = f
-		idx.barrier = &commonEvent.DDLEvent{}
-		applyCatalogScheduling(idx.raw, f, idx.barrier)
-	}
-	barrier := idx.barrier
-	idx.mu.Unlock()
-	if barrier.BlockedTables == nil {
-		return false
-	}
-	if _, blocked := slices.BinarySearch(barrier.BlockedTables.TableIDs, id); !blocked {
-		return false
-	}
-	cloneTables := func(src *commonEvent.InfluencedTables) *commonEvent.InfluencedTables {
-		if src == nil {
-			return nil
-		}
-		dst := *src
-		dst.TableIDs = slices.Clone(src.TableIDs)
-		return &dst
-	}
-	ddl.BlockedTables = cloneTables(barrier.BlockedTables)
-	ddl.NeedDroppedTables = cloneTables(barrier.NeedDroppedTables)
-	ddl.NeedAddedTables = slices.Clone(barrier.NeedAddedTables)
-	ddl.UpdatedSchemas = slices.Clone(barrier.UpdatedSchemas)
-	if names := barrier.TableNameChange; names != nil {
-		change := *names
-		change.AddName = slices.Clone(names.AddName)
-		change.DropName = slices.Clone(names.DropName)
-		ddl.TableNameChange = &change
-	}
-	return true
 }

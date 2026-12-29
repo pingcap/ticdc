@@ -1166,10 +1166,13 @@ func buildDDLEvent(rawEvent *PersistedDDLEvent, tableFilter filter.Filter, txnOr
 		}
 	}
 	if err == nil && ok && txnOrderMatcher != nil {
-		// A continuing dispatcher only changes its own schema. The trigger
-		// and barrier participants validate the full scheduling change.
-		if rawEvent.catalogIndex != nil && tableID != common.DDLSpanTableID && ddl.BlockedTables == nil {
+		// The trigger validates the full refresh. A physical dispatcher
+		// only validates its own surviving table.
+		if rawEvent.catalogIndex != nil && tableID != common.DDLSpanTableID {
 			entry := rawEvent.catalogIndex.entries[tableID]
+			if entry.info == nil || ddl.NeedDroppedTables != nil {
+				return ddl, ok, nil
+			}
 			rawEvent = &PersistedDDLEvent{Type: rawEvent.Type, SchemaName: entry.db.SchemaName, TableInfo: entry.info}
 		}
 		if validationErr := applyTxnOrderDDLPolicy(rawEvent, tableFilter, txnOrderMatcher, ddl.NeedAddedTables); validationErr != nil {

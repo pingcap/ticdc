@@ -127,3 +127,38 @@ func TestRenameMissingSchemaBeforePersistence(t *testing.T) {
 		check(t, job)
 	})
 }
+
+func TestRenameTablesAcrossSchemasInOneStatement(t *testing.T) {
+	p := newPersistentStorageForTest(t.TempDir(), []mockDBInfo{{
+		dbInfo: &model.DBInfo{ID: 1, Name: ast.NewCIStr("shop")},
+		tables: []*model.TableInfo{newEligibleTableInfoForTest(20, "a")},
+	}, {dbInfo: &model.DBInfo{ID: 2, Name: ast.NewCIStr("archive")}}})
+	defer p.close()
+
+	// TiDB records the final table definition for both hops.
+	job := buildRenameTablesJobForTest(
+		[]int64{1, 2}, []int64{2, 2}, []int64{20, 20},
+		[]string{"shop", "archive"}, []string{"a", "tmp"}, []string{"tmp", "b"}, 100)
+	job.Query = "RENAME TABLE shop.a TO archive.tmp, archive.tmp TO archive.b"
+	job.SchemaID, job.SchemaName, job.TableID = 2, "archive", 20
+	job.BinlogInfo.MultipleTableInfos[0].Name = ast.NewCIStr("b")
+	require.NoError(t, p.handleDDLJob(job))
+	require.NoError(t, p.handleDDLJob(buildDropSchemaJobForTest(1, 110)))
+	require.EqualValues(t, 2, p.tableMap[20].SchemaID)
+
+	trigger, err := p.fetchTableTriggerDDLEvents(nil, nil, 0, 110, 5)
+	require.NoError(t, err)
+	require.Len(t, trigger, 2)
+	require.Len(t, trigger[0].UpdatedSchemas, 1)
+	change := trigger[0].UpdatedSchemas[0]
+	require.EqualValues(t, 20, change.TableID)
+	require.EqualValues(t, 1, change.OldSchemaID)
+	require.EqualValues(t, 2, change.NewSchemaID)
+	require.Len(t, trigger[0].GetEvents(), 2)
+
+	// The moved table will never report the subsequent DROP DATABASE shop.
+	events, err := p.fetchTableDDLEvents(common.NewDispatcherID(), 20, nil, nil, 0, 110)
+	require.NoError(t, err)
+	require.Len(t, events, 1)
+	require.Equal(t, trigger[0].UpdatedSchemas, events[0].UpdatedSchemas)
+}

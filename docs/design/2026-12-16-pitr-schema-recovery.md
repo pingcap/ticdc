@@ -160,10 +160,16 @@ Dispatcher 21 drains and exits at the barrier. Partition 22 keeps its
 progress and receives the new schema. Partition 23 starts at R.
 
 [SchemaStore](../../logservice/schemastore/catalog_refresh.go) shares a
-single physical ID index for multi-table or partitioned refreshes. It caches one
-filter's scheduling decisions. Each participant gets a private copy of the
-barrier. A continuing Dispatcher receives only its own schema update.
-Single-table events without partitions use the decoded record directly.
+single index of previous and final owners by physical ID for multi-table or
+partitioned refreshes. Single-table events without partitions use the decoded
+record directly. Only the Table Trigger carries the full scheduling changes.
+Each participating Dispatcher reports the Table Trigger and its own physical
+ID, together with any removal or schema change for that ID.
+
+The Maintainer keeps early reports until the Table Trigger supplies the full
+list of participants. It checks coverage against that list before issuing
+WRITE. If the Table Trigger has already advanced past the DDL on recovery,
+the Maintainer can resend PASS to the remaining waiters.
 
 ### Protecting the checkpoint
 

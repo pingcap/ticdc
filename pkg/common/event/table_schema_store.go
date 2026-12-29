@@ -14,6 +14,8 @@
 package event
 
 import (
+	"maps"
+	"slices"
 	"sync"
 
 	"github.com/pingcap/log"
@@ -276,9 +278,10 @@ func (s *TableNameStore) GetAllTableNames(ts uint64, needDroppedTableName bool) 
 	tableNames := make([]*SchemaTableName, 0)
 	s.latestTableNameChanges.mutex.Lock()
 	if len(s.latestTableNameChanges.m) > 0 {
-		// update the existingTables with the latest table changes <= ts
-		for commitTs, tableNameChange := range s.latestTableNameChanges.m {
+		// A restore can retire and then re-admit the same name between checkpoints.
+		for _, commitTs := range slices.Sorted(maps.Keys(s.latestTableNameChanges.m)) {
 			if commitTs <= ts {
+				tableNameChange := s.latestTableNameChanges.m[commitTs]
 				if tableNameChange.DropDatabaseName != "" {
 					if needDroppedTableName {
 						tableNames = append(tableNames, &SchemaTableName{
