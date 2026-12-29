@@ -41,13 +41,14 @@ func TestSchemaStoreGCKeeperLifecycle(t *testing.T) {
 	serviceID := keeper.serviceID()
 
 	require.Contains(t, serviceID, "node_127_0_0_1_8300")
+	require.Equal(t, serviceID, newSchemaStoreGCKeeper(pdCli, common.DefaultKeyspace).serviceID())
 
 	ctx := context.Background()
 	require.NoError(t, keeper.initialize(ctx, 100))
-	assertSchemaStoreBarrierTS(t, state, serviceID, 101)
+	assertSchemaStoreBarrierTS(t, state, serviceID, 100)
 
 	require.NoError(t, keeper.refresh(ctx, 130))
-	assertSchemaStoreBarrierTS(t, state, serviceID, 131)
+	assertSchemaStoreBarrierTS(t, state, serviceID, 130)
 
 	require.NoError(t, keeper.close(ctx))
 	if kerneltype.IsClassic() {
@@ -77,7 +78,7 @@ func TestCloseSchemaStoreGCKeeperUsesFreshContext(t *testing.T) {
 
 	ctx := context.Background()
 	require.NoError(t, keeper.initialize(ctx, 100))
-	assertSchemaStoreBarrierTS(t, state, serviceID, 101)
+	assertSchemaStoreBarrierTS(t, state, serviceID, 100)
 
 	canceledCtx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -97,6 +98,54 @@ func TestCloseSchemaStoreGCKeeperUsesFreshContext(t *testing.T) {
 	require.False(t, ok)
 }
 
+<<<<<<< HEAD
+=======
+func TestAcquireInitialGCSafePointCleansStaleKeeperService(t *testing.T) {
+	if !kerneltype.IsClassic() {
+		t.Skip("stale classic service safepoints only affect classic mode")
+	}
+
+	originalConfig := config.GetGlobalServerConfig()
+	cfg := originalConfig.Clone()
+	cfg.AdvertiseAddr = "127.0.0.1:8301"
+	config.StoreGlobalServerConfig(cfg)
+	defer config.StoreGlobalServerConfig(originalConfig)
+
+	pdCli, state := newMockGCServiceClientForSchemaStoreGC(t)
+	keeper := newSchemaStoreGCKeeper(pdCli, common.DefaultKeyspace)
+	serviceID := keeper.serviceID()
+
+	state.serviceSafePoint[serviceID] = 100
+	state.serviceSafePoint["ticdc-default-changefeed"] = 200
+	pdCli.UpdateServiceGCSafePointFunc = func(ctx context.Context, serviceID string, ttl int64, safePoint uint64) (uint64, error) {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		if ttl == 0 && safePoint == math.MaxUint64 {
+			delete(state.serviceSafePoint, serviceID)
+			return minSchemaStoreServiceSafePoint(state), nil
+		}
+		if serviceID == defaultSchemaStoreGcServiceID && ttl == 0 && safePoint == 0 {
+			return minSchemaStoreServiceSafePoint(state), nil
+		}
+
+		minBefore := minSchemaStoreServiceSafePoint(state)
+		_, existed := state.serviceSafePoint[serviceID]
+		state.serviceSafePoint[serviceID] = safePoint
+		if existed {
+			return minSchemaStoreServiceSafePoint(state), nil
+		}
+		return minBefore, nil
+	}
+
+	s := &schemaStore{pdCli: pdCli}
+	gcSafePoint, err := s.acquireInitialGCSafePoint(context.Background(), common.DefaultKeyspace, keeper)
+	require.NoError(t, err)
+	require.Equal(t, uint64(200), gcSafePoint)
+	require.Equal(t, uint64(200), state.serviceSafePoint[serviceID])
+}
+
+>>>>>>> d5eca774c (coordinator: remove stale Next-Gen keyspace GC protection (#7101))
 func TestSanitizeSchemaStoreNodeID(t *testing.T) {
 	testCases := []struct {
 		name     string
@@ -187,7 +236,7 @@ func newMockGCServiceClientForSchemaStoreGC(t *testing.T) (*gc.MockPDClient, *sc
 				return minSafePoint, nil
 			}
 			state.serviceSafePoint[serviceID] = safePoint
-			return minSafePoint, nil
+			return min(minSafePoint, safePoint), nil
 		},
 		GetGCStatesClientFunc: func(keyspaceID uint32) pdgc.GCStatesClient {
 			return gcStatesCli

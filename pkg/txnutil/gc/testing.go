@@ -17,6 +17,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/pingcap/kvproto/pkg/keyspacepb"
 	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/tikv/client-go/v2/oracle"
@@ -31,6 +32,7 @@ type MockPDClient struct {
 	ClusterID        uint64
 	GetAllStoresFunc func(ctx context.Context, opts ...pdopt.GetStoreOption) ([]*metapb.Store, error)
 
+	GetAllKeyspacesFunc          func(ctx context.Context, startID, limit uint32) ([]*keyspacepb.KeyspaceMeta, error)
 	UpdateServiceGCSafePointFunc func(ctx context.Context, serviceID string, ttl int64, safePoint uint64) (uint64, error)
 	GetGCStatesClientFunc        func(keyspaceID uint32) pdgc.GCStatesClient
 	GetMinServiceSafePointV2Func func(ctx context.Context, keyspaceID uint32) (uint64, error)
@@ -62,6 +64,14 @@ func (m *MockPDClient) GetAllStores(
 	ctx context.Context, opts ...pdopt.GetStoreOption,
 ) ([]*metapb.Store, error) {
 	return m.GetAllStoresFunc(ctx, opts...)
+}
+
+// GetAllKeyspaces implements pd.Client.GetAllKeyspaces.
+func (m *MockPDClient) GetAllKeyspaces(ctx context.Context, startID, limit uint32) ([]*keyspacepb.KeyspaceMeta, error) {
+	if m.GetAllKeyspacesFunc != nil {
+		return m.GetAllKeyspacesFunc(ctx, startID, limit)
+	}
+	return m.Client.GetAllKeyspaces(ctx, startID, limit)
 }
 
 // LoadGlobalConfig loads global config from PD.

@@ -15,28 +15,26 @@ package coordinator
 
 import (
 	"context"
-	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
-	"github.com/pingcap/ticdc/coordinator/changefeed"
+	"github.com/golang/mock/gomock"
 	"github.com/pingcap/ticdc/coordinator/gccleaner"
 	"github.com/pingcap/ticdc/pkg/common"
-	"github.com/pingcap/ticdc/pkg/pdutil"
+	"github.com/pingcap/ticdc/pkg/config"
+	"github.com/pingcap/ticdc/pkg/config/kerneltype"
 	"github.com/pingcap/ticdc/pkg/txnutil/gc"
 	"github.com/stretchr/testify/require"
-	pd "github.com/tikv/pd/client"
 	pdgc "github.com/tikv/pd/client/clients/gc"
 )
 
-type noopGCManager struct{}
-
-var _ gc.Manager = noopGCManager{}
-
-func (noopGCManager) TryUpdateServiceGCSafepoint(ctx context.Context, checkpointTs common.Ts) error {
-	return nil
+type cleanupGCStatesClient struct {
+	pdgc.GCStatesClient
+	onDelete func(context.Context, string) error
 }
 
+<<<<<<< HEAD
 func (noopGCManager) CheckStaleCheckpointTs(keyspaceID uint32, changefeedID common.ChangeFeedID, checkpointTs common.Ts) error {
 	return nil
 }
@@ -135,53 +133,103 @@ func (c *blockingGCStatesClient) GetAllKeyspacesGCStates(
 	ctx context.Context, opts ...pdgc.GCStatesAPIOption,
 ) (pdgc.ClusterGCStates, error) {
 	return pdgc.NewClusterGCStatesWithoutGlobalGCBarriers(map[uint32]pdgc.GCState{}), nil
+=======
+func (c cleanupGCStatesClient) DeleteGCBarrier(ctx context.Context, id string) (*pdgc.GCBarrierInfo, error) {
+	return nil, c.onDelete(ctx, id)
+}
+
+func runTestGCCleaner(t *testing.T, co *coordinator, onDelete func(context.Context, string) error) {
+	t.Helper()
+	co.gcCleaner = gccleaner.New(&gc.MockPDClient{
+		UpdateServiceGCSafePointFunc: func(ctx context.Context, id string, _ int64, ts uint64) (uint64, error) {
+			return ts, onDelete(ctx, id)
+		},
+		DeleteServiceSafePointV2Func: func(ctx context.Context, _ uint32, id string) (uint64, error) {
+			return 0, onDelete(ctx, id)
+		},
+		GetGCStatesClientFunc: func(uint32) pdgc.GCStatesClient {
+			return cleanupGCStatesClient{onDelete: onDelete}
+		},
+	})
+	go func() { _ = co.gcCleaner.Run(t.Context()) }()
+>>>>>>> d5eca774c (coordinator: remove stale Next-Gen keyspace GC protection (#7101))
 }
 
 func TestTryClearEnsureGCSafepointDoesNotBlockChangefeedChanges(t *testing.T) {
-	undoStarted := make(chan struct{})
-	releaseUndo := make(chan struct{})
-	pdClient := &blockingPdClient{
-		undoStarted: undoStarted,
-		releaseUndo: releaseUndo,
-	}
-
-	co := &coordinator{
-		controller: &Controller{
-			changefeedDB: changefeed.NewChangefeedDB(1),
-		},
-		gcServiceID:        "test-gc-service",
-		gcManager:          noopGCManager{},
-		pdClient:           pdClient,
-		pdClock:            pdutil.NewClock4Test(),
-		changefeedChangeCh: make(chan []*changefeedChange),
-		gcCleaner:          gccleaner.New(pdClient, "test-gc-service"),
-		lastTickTime:       time.Now(),
-		gcTickInterval:     100 * time.Millisecond,
-	}
-
-	cfID := common.NewChangeFeedIDWithName("test", common.DefaultKeyspaceName)
-	co.gcCleaner.Add(cfID, 1, gc.EnsureGCServiceCreating)
-
-	errCh := make(chan error, 2)
-	ctx, cancel := context.WithCancel(context.Background())
-
-	go func() { errCh <- co.gcCleaner.Run(ctx) }()
-	go func() { errCh <- co.run(ctx) }()
-	t.Cleanup(func() {
-		cancel()
-		close(releaseUndo)
-		<-errCh
-		<-errCh
+	synctest.Test(t, func(t *testing.T) {
+		co, _, _, manager := newGCTestCoordinator(t)
+		co.changefeedChangeCh = make(chan []*changefeedChange)
+		if kerneltype.IsClassic() {
+			manager.EXPECT().TryDeleteServiceGCSafepoint(gomock.Any()).Return(nil)
+		}
+		started := make(chan struct{})
+		runTestGCCleaner(t, co, func(ctx context.Context, _ string) error {
+			close(started)
+			<-ctx.Done()
+			return ctx.Err()
+		})
+		id := common.NewChangeFeedIDWithName("test", common.DefaultKeyspaceName)
+		co.gcCleaner.Add(id, 1, "creating")
+		runTestCoordinator(t, co)
+		synctest.Sleep(co.gcTickInterval)
+		select {
+		case <-started:
+		default:
+			t.Fatal("cleanup never reached PD")
+		}
+		select {
+		case co.changefeedChangeCh <- nil:
+		default:
+			t.Fatal("pending PD cleanup blocked changefeed changes")
+		}
 	})
-	select {
-	case <-undoStarted:
-	case <-time.After(2 * time.Second):
-		require.FailNow(t, "timeout waiting for undo ensure gc safepoint")
-	}
+}
 
-	select {
-	case co.changefeedChangeCh <- nil:
-	case <-time.After(200 * time.Millisecond):
-		require.FailNow(t, "changefeedChangeCh send blocked by tryClearEnsureGCSafepoint")
+func TestTemporaryGCProtectionWaitsForCoveredCheckpoint(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		busy    bool
+		barrier uint64
+	}{
+		{"API write in progress", true, 99},
+		{"snapshot not covered", false, 100},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				co, db, backend, _ := newGCTestCoordinator(t)
+				var deleted []string
+				runTestGCCleaner(t, co, func(_ context.Context, id string) error {
+					deleted = append(deleted, id)
+					return nil
+				})
+				// A rewind to 100 needs the snapshot at 99.
+				feed := addGCFeed(db, common.KeyspaceMeta{ID: 1, Name: common.DefaultKeyspaceName}, "rewind", config.StateStopped, 200)
+				expectResumeChangefeed(t, backend, feed.ID, feed, 100)
+				require.NoError(t, co.ResumeChangefeed(t.Context(), feed.ID, 100, true, "current-resume"))
+				tick := func(barrier uint64) {
+					co.gcCleaner.BeginGCTick()
+					co.finishGCTick(func(uint32) (uint64, bool) { return barrier, true })
+				}
+				removed := common.NewChangeFeedIDWithName("removed", common.DefaultKeyspaceName)
+				co.gcCleaner.Add(removed, 1, "already-removed")
+				if tc.busy {
+					co.controller.apiLock.Lock()
+				}
+				tick(tc.barrier)
+				if tc.busy {
+					co.controller.apiLock.Unlock()
+				}
+				synctest.Wait()
+				if tc.busy {
+					require.Empty(t, deleted)
+				} else {
+					require.Equal(t, []string{"already-removed"}, deleted)
+				}
+				tick(99)
+				synctest.Sleep(time.Second)
+				require.ElementsMatch(t, []string{"already-removed", "current-resume"}, deleted)
+				require.Zero(t, co.gcCleaner.PendingLen())
+			})
+		})
 	}
 }

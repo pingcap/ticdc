@@ -35,13 +35,14 @@ type Coordinator interface {
 	// GetChangefeed returns a changefeed
 	GetChangefeed(ctx context.Context, changefeedDisplayName common.ChangeFeedDisplayName) (*config.ChangeFeedInfo, *config.ChangeFeedStatus, error)
 	// CreateChangefeed creates a new changefeed
-	CreateChangefeed(ctx context.Context, info *config.ChangeFeedInfo) error
+	CreateChangefeed(ctx context.Context, info *config.ChangeFeedInfo, gcServiceID string) error
 	// RemoveChangefeed gets a changefeed
 	RemoveChangefeed(ctx context.Context, id common.ChangeFeedID) (uint64, error)
 	// PauseChangefeed pauses a changefeed
 	PauseChangefeed(ctx context.Context, id common.ChangeFeedID) error
-	// ResumeChangefeed resumes a changefeed
-	ResumeChangefeed(ctx context.Context, id common.ChangeFeedID, newCheckpointTs uint64, overwriteCheckpointTs bool) error
+	// ResumeChangefeed resumes a changefeed. gcServiceID identifies this resume's
+	// temporary GC protection and is empty if none was registered.
+	ResumeChangefeed(ctx context.Context, id common.ChangeFeedID, newCheckpointTs uint64, overwriteCheckpointTs bool, gcServiceID string) error
 	// UpdateChangefeed updates a changefeed
 	UpdateChangefeed(ctx context.Context, change *config.ChangeFeedInfo) error
 	// RequestResolvedTsFromLogCoordinator requests the log coordinator to report the resolved ts of the changefeed,

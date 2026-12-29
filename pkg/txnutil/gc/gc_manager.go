@@ -16,6 +16,7 @@ package gc
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pingcap/failpoint"
@@ -28,17 +29,24 @@ import (
 	"github.com/pingcap/ticdc/pkg/pdutil"
 	"github.com/tikv/client-go/v2/oracle"
 	pd "github.com/tikv/pd/client"
-	"go.uber.org/atomic"
 	"go.uber.org/zap"
 )
 
 // Manager is an interface for gc manager
 type Manager interface {
 	// TryUpdateServiceGCSafepoint tries to update TiCDC service GC safepoint.
+<<<<<<< HEAD
 	TryUpdateServiceGCSafepoint(ctx context.Context, checkpointTs common.Ts) error
+=======
+	TryUpdateServiceGCSafepoint(ctx context.Context, checkpointTs common.Ts) (bool, error)
+	// TryDeleteServiceGCSafepoint removes the TiCDC service GC safepoint when no changefeed needs it.
+	TryDeleteServiceGCSafepoint(ctx context.Context) error
+>>>>>>> d5eca774c (coordinator: remove stale Next-Gen keyspace GC protection (#7101))
 	CheckStaleCheckpointTs(keyspaceID uint32, changefeedID common.ChangeFeedID, checkpointTs common.Ts) error
-	// TryUpdateKeyspaceGCBarrier tries to update gc barrier of a keyspace
-	TryUpdateKeyspaceGCBarrier(ctx context.Context, keyspaceID uint32, keyspaceName string, checkpointTs common.Ts) error
+	// TryUpdateKeyspaceGCBarrier reports whether PD installed protection for the keyspace.
+	TryUpdateKeyspaceGCBarrier(ctx context.Context, keyspace common.KeyspaceMeta, checkpointTs common.Ts) (bool, error)
+	// DeleteKeyspaceGCBarrier deletes the coordinator barrier of an unused keyspace.
+	DeleteKeyspaceGCBarrier(ctx context.Context, keyspace common.KeyspaceMeta) error
 }
 
 // keyspaceGCBarrierInfo is the gc info for a keyspace
@@ -53,8 +61,8 @@ type gcManager struct {
 	pdClock     pdutil.Clock
 	gcTTL       int64
 
-	lastSafePointTs atomic.Uint64
-	isTiCDCBlockGC  atomic.Bool
+	// Checkpoint persistence can read this pair while the GC worker updates it.
+	globalGCInfo atomic.Pointer[keyspaceGCBarrierInfo]
 
 	// keyspaceGCBarrierInfoMap store gc info of each keyspace
 	// key => keyspaceID
@@ -74,12 +82,12 @@ func NewManager(gcServiceID string, pdClient pd.Client) Manager {
 
 func (m *gcManager) TryUpdateServiceGCSafepoint(
 	ctx context.Context, checkpointTs common.Ts,
-) error {
+) (bool, error) {
 	minServiceGCSafepoint, err := SetServiceGCSafepoint(ctx, m.pdClient, m.gcServiceID, m.gcTTL, checkpointTs)
 	if err != nil {
 		log.Warn("update service gc safepoint failed", zap.Uint64("checkpointTs", checkpointTs),
 			zap.String("serviceID", m.gcServiceID), zap.Error(err))
-		return errors.WrapError(errors.ErrUpdateServiceSafepointFailed, err)
+		return false, errors.WrapError(errors.ErrUpdateServiceSafepointFailed, err)
 	}
 	failpoint.Inject("InjectActualGCSafePoint", func(val failpoint.Value) {
 		minServiceGCSafepoint = uint64(val.(int))
@@ -103,13 +111,34 @@ func (m *gcManager) TryUpdateServiceGCSafepoint(
 	// if the min checkpoint ts is equal to the current gc safe point, it
 	// means that the service gc safe point set by TiCDC is the min service
 	// gc safe point
-	m.isTiCDCBlockGC.Store(minServiceGCSafepoint == checkpointTs)
-	m.lastSafePointTs.Store(minServiceGCSafepoint)
+	m.globalGCInfo.Store(&keyspaceGCBarrierInfo{
+		lastSafePointTs: minServiceGCSafepoint,
+		isTiCDCBlockGC:  minServiceGCSafepoint == checkpointTs,
+	})
 	minServiceGCSafePointGauge.Set(float64(oracle.ExtractPhysical(minServiceGCSafepoint)))
 	cdcGCSafePointGauge.Set(float64(oracle.ExtractPhysical(checkpointTs)))
+	return checkpointTs >= minServiceGCSafepoint, nil
+}
+
+<<<<<<< HEAD
+=======
+func (m *gcManager) TryDeleteServiceGCSafepoint(ctx context.Context) error {
+	// There are no protected feeds left. A concurrent create must not inherit
+	// the old TTL verdict, even if deletion times out or fails.
+	m.globalGCInfo.Store(nil)
+	if err := UnifyDeleteGcSafepoint(ctx, m.pdClient, 0, m.gcServiceID); err != nil {
+		log.Warn("delete service gc safepoint failed",
+			zap.String("serviceID", m.gcServiceID),
+			zap.Error(err))
+		return errors.WrapError(errors.ErrUpdateServiceSafepointFailed, err)
+	}
+
+	minServiceGCSafePointGauge.Set(0)
+	cdcGCSafePointGauge.Set(0)
 	return nil
 }
 
+>>>>>>> d5eca774c (coordinator: remove stale Next-Gen keyspace GC protection (#7101))
 func (m *gcManager) CheckStaleCheckpointTs(
 	keyspaceID uint32, changefeedID common.ChangeFeedID, checkpointTs common.Ts,
 ) error {
@@ -164,20 +193,25 @@ func (m *gcManager) checkStaleCheckpointTsKeyspace(keyspaceID uint32, changefeed
 }
 
 func (m *gcManager) checkStaleCheckPointTsGlobal(changefeedID common.ChangeFeedID, checkpointTs common.Ts) error {
-	return checkStaleCheckpointTs(changefeedID, checkpointTs, m.pdClock, m.isTiCDCBlockGC.Load(), m.lastSafePointTs.Load(), m.gcTTL)
+	info := m.globalGCInfo.Load()
+	if info == nil {
+		return nil
+	}
+	return checkStaleCheckpointTs(changefeedID, checkpointTs, m.pdClock, info.isTiCDCBlockGC, info.lastSafePointTs, m.gcTTL)
 }
 
-func (m *gcManager) TryUpdateKeyspaceGCBarrier(ctx context.Context, keyspaceID uint32, keyspaceName string, checkpointTs common.Ts) error {
-	_, setBarrierErr := setKeyspaceGCSafepoint(ctx, m.pdClient, keyspaceID, m.gcServiceID, m.gcTTL, checkpointTs)
+func (m *gcManager) TryUpdateKeyspaceGCBarrier(ctx context.Context, keyspace common.KeyspaceMeta, checkpointTs common.Ts) (bool, error) {
+	_, setBarrierErr := setKeyspaceGCSafepoint(ctx, m.pdClient, keyspace.ID, m.gcServiceID, m.gcTTL, checkpointTs)
 	if setBarrierErr != nil && !errors.IsGCBarrierTSBehindTxnSafePointError(setBarrierErr) {
 		log.Warn("update keyspace gc barrier failed",
-			zap.Uint32("keyspaceID", keyspaceID), zap.Uint64("checkpointTs", checkpointTs),
+			zap.Uint32("keyspaceID", keyspace.ID), zap.Uint64("checkpointTs", checkpointTs),
 			zap.String("serviceID", m.gcServiceID), zap.Error(setBarrierErr))
-		return errors.WrapError(errors.ErrUpdateGCBarrierFailed, setBarrierErr)
+		return false, errors.WrapError(errors.ErrUpdateGCBarrierFailed, setBarrierErr)
 	}
-	minGCBarrier, err := UnifyGetServiceGCSafepoint(ctx, m.pdClient, keyspaceID, m.gcServiceID)
+	minGCBarrier, err := UnifyGetServiceGCSafepoint(ctx, m.pdClient, keyspace.ID, m.gcServiceID)
 	if err != nil {
-		return err
+		log.Warn("failed to read keyspace gc state after barrier update", zap.Uint32("keyspaceID", keyspace.ID), zap.Error(err))
+		return false, err
 	}
 
 	failpoint.Inject("InjectActualGCSafePoint", func(val failpoint.Value) {
@@ -186,7 +220,7 @@ func (m *gcManager) TryUpdateKeyspaceGCBarrier(ctx context.Context, keyspaceID u
 
 	if setBarrierErr != nil {
 		log.Warn("update keyspace gc barrier failed, checkpointTs smaller than the minimum gc barrier",
-			zap.Uint32("keyspaceID", keyspaceID),
+			zap.Uint32("keyspaceID", keyspace.ID),
 			zap.Uint64("checkpointTs", checkpointTs),
 			zap.Uint64("minGCBarrier", minGCBarrier),
 			zap.String("serviceID", m.gcServiceID),
@@ -198,13 +232,35 @@ func (m *gcManager) TryUpdateKeyspaceGCBarrier(ctx context.Context, keyspaceID u
 		lastSafePointTs: minGCBarrier,
 		isTiCDCBlockGC:  minGCBarrier == checkpointTs,
 	}
-	m.keyspaceGCBarrierInfoMap.Store(keyspaceID, newBarrierInfo)
+	m.keyspaceGCBarrierInfoMap.Store(keyspace.ID, newBarrierInfo)
+	minGCBarrierGauge.WithLabelValues(keyspace.Name).Set(float64(oracle.ExtractPhysical(minGCBarrier)))
+	cdcGCBarrierGauge.WithLabelValues(keyspace.Name).Set(float64(oracle.ExtractPhysical(checkpointTs)))
+	return setBarrierErr == nil && minGCBarrier <= checkpointTs, nil
+}
 
-	minGCBarrierMetric := minGCBarrierGauge.WithLabelValues(keyspaceName)
-	minGCBarrierMetric.Set(float64(oracle.ExtractPhysical(minGCBarrier)))
-
-	cdcGcBarrierMetric := cdcGCBarrierGauge.WithLabelValues(keyspaceName)
-	cdcGcBarrierMetric.Set(float64(oracle.ExtractPhysical(checkpointTs)))
-
+func (m *gcManager) DeleteKeyspaceGCBarrier(ctx context.Context, keyspace common.KeyspaceMeta) error {
+	// Forget local state even if this batch has no time left for PD.
+	m.keyspaceGCBarrierInfoMap.Delete(keyspace.ID)
+	minGCBarrierGauge.DeleteLabelValues(keyspace.Name)
+	cdcGCBarrierGauge.DeleteLabelValues(keyspace.Name)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Scan one entry starting at the original ID. An empty result or a
+	// higher ID means the keyspace was deleted and needs no further retries.
+	metas, err := m.pdClient.GetAllKeyspaces(ctx, keyspace.ID, 1)
+	if err != nil {
+		return errors.WrapError(errors.ErrDeleteServiceSafepointFailed, err)
+	}
+	if len(metas) == 0 || metas[0].GetId() != keyspace.ID {
+		return nil
+	}
+	// Unified GC shares the coordinator service ID across keyspaces.
+	if !pd.IsKeyspaceUsingKeyspaceLevelGC(metas[0]) {
+		return nil
+	}
+	if err := UnifyDeleteGcSafepoint(ctx, m.pdClient, keyspace.ID, m.gcServiceID); err != nil {
+		return errors.WrapError(errors.ErrDeleteServiceSafepointFailed, err)
+	}
 	return nil
 }

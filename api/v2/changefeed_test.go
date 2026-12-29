@@ -15,30 +15,265 @@ package v2
 
 import (
 	"context"
+<<<<<<< HEAD
 	"net/http"
 	"net/http/httptest"
+=======
+	"encoding/json"
+	"maps"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"path/filepath"
+	"slices"
+	"strings"
+>>>>>>> d5eca774c (coordinator: remove stale Next-Gen keyspace GC protection (#7101))
 	"testing"
 
 	"github.com/gin-gonic/gin"
 	"github.com/golang/mock/gomock"
+	"github.com/google/uuid"
 	"github.com/pingcap/kvproto/pkg/keyspacepb"
 	"github.com/pingcap/ticdc/api/middleware"
+<<<<<<< HEAD
+=======
+	"github.com/pingcap/ticdc/logservice/schemastore"
+>>>>>>> d5eca774c (coordinator: remove stale Next-Gen keyspace GC protection (#7101))
 	"github.com/pingcap/ticdc/pkg/api"
 	"github.com/pingcap/ticdc/pkg/common"
 	"github.com/pingcap/ticdc/pkg/config"
 	"github.com/pingcap/ticdc/pkg/config/kerneltype"
 	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/etcd"
+	"github.com/pingcap/ticdc/pkg/eventservice"
 	"github.com/pingcap/ticdc/pkg/keyspace"
 	"github.com/pingcap/ticdc/pkg/server"
 	"github.com/pingcap/ticdc/pkg/util"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
+<<<<<<< HEAD
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/stretchr/testify/require"
 )
 
+=======
+	"github.com/pingcap/tidb/pkg/store/mockstore"
+	"github.com/pingcap/tidb/pkg/store/mockstore/unistore/tikv"
+	"github.com/pingcap/tidb/pkg/types"
+	"github.com/stretchr/testify/require"
+	pdgc "github.com/tikv/pd/client/clients/gc"
+	"github.com/twmb/franz-go/pkg/kfake"
+	clientv3 "go.etcd.io/etcd/client/v3"
+)
+
+func TestTemporaryGCProtectionHandoff(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	store, err := mockstore.NewMockStore()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	previous, _ := appcontext.TryGetService[keyspace.Manager](appcontext.KeyspaceManager)
+	previousSchema, _ := appcontext.TryGetService[schemastore.SchemaStore](appcontext.SchemaStore)
+	t.Cleanup(func() {
+		appcontext.SetService(appcontext.KeyspaceManager, previous)
+		appcontext.SetService(appcontext.SchemaStore, previousSchema)
+	})
+	manager := keyspace.NewMockManager(ctrl)
+	manager.EXPECT().GetStorage(gomock.Any(), common.DefaultKeyspaceName).Return(store, nil).AnyTimes()
+	appcontext.SetService[keyspace.Manager](appcontext.KeyspaceManager, manager)
+	appcontext.SetService[schemastore.SchemaStore](appcontext.SchemaStore, eventservice.NewMockSchemaStore())
+	if kerneltype.IsClassic() {
+		testTemporaryGCProtectionHandoff(t, false)
+		return
+	}
+	t.Run("native", func(t *testing.T) { testTemporaryGCProtectionHandoff(t, false) })
+	t.Run("legacy", func(t *testing.T) { testTemporaryGCProtectionHandoff(t, true) })
+}
+
+func newTemporaryGCClient(t *testing.T, legacy bool) (*gc.MockPDClient, func() []string) {
+	t.Helper()
+	client := &gc.MockPDClient{}
+	protected := make(map[string]bool)
+	active := func() []string { return slices.Collect(maps.Keys(protected)) }
+	record := func(ctx context.Context, id string, ttl int64, ts uint64) (uint64, error) {
+		if ttl == 0 {
+			deadline, ok := ctx.Deadline()
+			require.True(t, ok)
+			require.Greater(t, time.Until(deadline), time.Second)
+			require.Contains(t, protected, id)
+			delete(protected, id)
+		} else {
+			protected[id] = true
+		}
+		return ts, nil
+	}
+	switch {
+	case kerneltype.IsClassic():
+		client.UpdateServiceGCSafePointFunc = record
+	case legacy:
+		client.SetServiceSafePointV2Func = func(ctx context.Context, _ uint32, id string, ttl int64, ts uint64) (uint64, error) {
+			return record(ctx, id, ttl, ts)
+		}
+		client.DeleteServiceSafePointV2Func = func(ctx context.Context, _ uint32, id string) (uint64, error) {
+			return record(ctx, id, 0, 0)
+		}
+	default:
+		native := tikv.NewMockPD(nil).GetGCStatesClient(0)
+		client.GetGCStatesClientFunc = func(id uint32) pdgc.GCStatesClient {
+			require.Zero(t, id)
+			return native
+		}
+		active = func() []string {
+			state, err := native.GetGCState(t.Context(), pdgc.ExcludeGCBarriers(false))
+			require.NoError(t, err)
+			barriers, err := state.GetGCBarriers()
+			require.NoError(t, err)
+			var ids []string
+			for _, barrier := range barriers {
+				ids = append(ids, barrier.BarrierID)
+			}
+			return ids
+		}
+	}
+	return client, active
+}
+
+func testTemporaryGCProtectionHandoff(t *testing.T, legacy bool) {
+	ctrl := gomock.NewController(t)
+	if kerneltype.IsNextGen() {
+		original := config.GetGlobalServerConfig()
+		cfg := original.Clone()
+		cfg.EnableLegacySafePoint = legacy
+		config.StoreGlobalServerConfig(cfg)
+		t.Cleanup(func() { config.StoreGlobalServerConfig(original) })
+	}
+	client, active := newTemporaryGCClient(t, legacy)
+	kv := etcd.NewMockClient(ctrl)
+	kv.EXPECT().Get(gomock.Any(), registerImportTaskPrefix, gomock.Any()).Return(&clientv3.GetResponse{}, nil).Times(2)
+	meta := etcd.NewMockCDCEtcdClient(ctrl)
+	meta.EXPECT().GetEtcdClient().Return(kv).Times(2)
+	for _, tag := range []string{gc.EnsureGCServiceCreating, gc.EnsureGCServiceResuming} {
+		meta.EXPECT().GetEnsureGCServiceID(tag).Return("test" + tag).Times(2)
+	}
+	info := &config.ChangeFeedInfo{
+		ChangefeedID: common.NewChangefeedID4Test("default", "test"), State: config.StateStopped,
+		Config: config.GetDefaultReplicaConfig(), SinkURI: "blackhole://",
+	}
+	co := &resumeNormalCoordinator{info: info, persistedInfo: info}
+	srv := mock.NewMockServer(ctrl)
+	srv.EXPECT().GetCoordinator().Return(co, nil).AnyTimes()
+	srv.EXPECT().GetPdClient().Return(client).AnyTimes()
+	srv.EXPECT().GetEtcdClient().Return(meta).AnyTimes()
+	h := &OpenAPIV2{server: srv}
+	var attempts, successful []string
+	for _, resume := range []bool{false, true} {
+		for _, failure := range []error{context.Canceled, nil} {
+			var serviceID string
+			co.handoff = func(id string) error {
+				require.Contains(t, active(), id)
+				serviceID = id
+				return failure
+			}
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Set("ctx-keyspace", &keyspacepb.KeyspaceMeta{State: keyspacepb.KeyspaceState_ENABLED})
+			if resume {
+				co.status = &config.ChangeFeedStatus{CheckpointTs: 100}
+				c.Params = gin.Params{{Key: api.APIOpVarChangefeedID, Value: "test"}}
+				c.Request = httptest.NewRequest(http.MethodPost, "/changefeeds/test/resume", nil)
+				h.ResumeChangefeed(c)
+			} else {
+				c.Request = httptest.NewRequest(http.MethodPost, "/changefeeds",
+					strings.NewReader(`{"changefeed_id":"test","sink_uri":"blackhole://"}`))
+				h.CreateChangefeed(c)
+			}
+			if failure != nil {
+				require.Len(t, c.Errors, 1)
+				require.ErrorIs(t, c.Errors.Last().Err, failure)
+			} else {
+				require.Empty(t, c.Errors)
+			}
+			require.Greater(t, len(serviceID), 36)
+			_, err := uuid.Parse(serviceID[len(serviceID)-36:])
+			require.NoError(t, err)
+			require.NotContains(t, attempts, serviceID)
+			attempts = append(attempts, serviceID)
+			if failure == nil {
+				successful = append(successful, serviceID)
+			}
+			require.ElementsMatch(t, successful, active())
+		}
+	}
+
+	// A zero checkpoint skips registration and therefore has nothing to undo.
+	co.status = &config.ChangeFeedStatus{}
+	co.handoff = func(id string) error {
+		require.Empty(t, id)
+		return context.Canceled
+	}
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Set("ctx-keyspace", &keyspacepb.KeyspaceMeta{State: keyspacepb.KeyspaceState_ENABLED})
+	c.Params = gin.Params{{Key: api.APIOpVarChangefeedID, Value: "test"}}
+	c.Request = httptest.NewRequest(http.MethodPost, "/changefeeds/test/resume", nil)
+	h.ResumeChangefeed(c)
+	require.Len(t, c.Errors, 1)
+	require.ErrorIs(t, c.Errors.Last().Err, context.Canceled)
+	require.ElementsMatch(t, successful, active())
+}
+
+func TestCreateChangefeedRejectsRunningImport(t *testing.T) {
+	_, etcdServer, err := etcd.SetupEmbedEtcd(t.TempDir())
+	require.NoError(t, err)
+	t.Cleanup(etcdServer.Close)
+	cli, err := clientv3.New(clientv3.Config{
+		Endpoints:   []string{etcdServer.Clients[0].Addr().String()},
+		DialTimeout: 3 * time.Second,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, cli.Close()) })
+	wrappedClient := etcd.NewWrappedClient(cli)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	t.Cleanup(cancel)
+
+	for _, taskType := range []string{"lightning", "restore", "import-into"} {
+		t.Run(taskType, func(t *testing.T) {
+			lease, err := cli.Grant(ctx, 180)
+			require.NoError(t, err)
+			_, err = cli.Put(ctx, registerImportTaskPrefix+"/"+taskType+"/test", "", clientv3.WithLease(lease.ID))
+			require.NoError(t, err)
+
+			ctrl := gomock.NewController(t)
+			cdcEtcdClient := etcd.NewMockCDCEtcdClient(ctrl)
+			cdcEtcdClient.EXPECT().GetEtcdClient().Return(wrappedClient)
+			srv := mock.NewMockServer(ctrl)
+			srv.EXPECT().GetCoordinator().Return(&deleteMissingCoordinator{}, nil)
+			srv.EXPECT().GetPdClient().Return(&gc.MockPDClient{ClusterID: 123}).AnyTimes()
+			srv.EXPECT().GetEtcdClient().Return(cdcEtcdClient)
+			h := OpenAPIV2{server: srv}
+			router := gin.New()
+			router.Use(middleware.ErrorHandleMiddleware())
+			router.POST("/changefeeds", func(c *gin.Context) {
+				c.Set("ctx-keyspace", &keyspacepb.KeyspaceMeta{State: keyspacepb.KeyspaceState_ENABLED})
+				h.CreateChangefeed(c)
+			})
+			w := httptest.NewRecorder()
+			request := `{"changefeed_id":"test","sink_uri":"blackhole://"}`
+			router.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/changefeeds", strings.NewReader(request)))
+
+			require.Equal(t, http.StatusInternalServerError, w.Code, w.Body.String())
+			var response api.HTTPError
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &response))
+			require.Equal(t, "CDC:ErrUpstreamHasRunningImport", response.Code)
+			require.Contains(t, response.Error, "upstream-id: 123")
+			require.Contains(t, response.Error, "please stop or wait")
+
+			_, err = cli.Revoke(ctx, lease.ID)
+			require.NoError(t, err)
+			require.NoError(t, hasRunningImport(ctx, wrappedClient, 123))
+		})
+	}
+}
+
+>>>>>>> d5eca774c (coordinator: remove stale Next-Gen keyspace GC protection (#7101))
 func TestDeleteMissingChangefeedRequiresAuthentication(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
@@ -76,6 +311,137 @@ func TestDeleteMissingChangefeedRequiresAuthentication(t *testing.T) {
 	require.False(t, coordinator.removeCalled)
 }
 
+<<<<<<< HEAD
+=======
+func TestGetChangefeedRequiresAuthentication(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	originalConfig := config.GetGlobalServerConfig()
+	t.Cleanup(func() {
+		config.StoreGlobalServerConfig(originalConfig)
+	})
+	cfg := originalConfig.Clone()
+	cfg.Security.ClientUserRequired = true
+	cfg.Security.ClientAllowedUser = []string{"alice"}
+	config.StoreGlobalServerConfig(cfg)
+
+	ctrl := gomock.NewController(t)
+	etcdClient := etcd.NewMockCDCEtcdClient(ctrl)
+	etcdClient.EXPECT().GetEtcdClient().Return(nil)
+
+	const keyspaceID = uint32(42)
+	coordinator := &resumeNormalCoordinator{
+		info: &config.ChangeFeedInfo{
+			ChangefeedID: common.NewChangeFeedIDWithName("test", "keyspace-a"),
+			KeyspaceID:   keyspaceID,
+			State:        config.StateFailed,
+			Error: &config.RunningError{
+				Message: "sensitive-row-value",
+			},
+		},
+		status: &config.ChangeFeedStatus{},
+	}
+	handler := &OpenAPIV2{server: &deleteMissingServer{
+		coordinator: coordinator,
+		etcdClient:  etcdClient,
+	}}
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(
+		http.MethodGet,
+		"/api/v2/changefeeds/test?keyspace=keyspace-a",
+		nil,
+	)
+	c.Params = gin.Params{{Key: api.APIOpVarChangefeedID, Value: "test"}}
+
+	handler.GetChangeFeed(c)
+
+	require.Equal(t, http.StatusUnauthorized, w.Code)
+	require.NotContains(t, w.Body.String(), "sensitive-row-value")
+	require.Equal(t, keyspaceID, middleware.GetKeyspaceFromContext(c).GetId())
+}
+
+func TestListChangefeedsRequiresAuthentication(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	originalConfig := config.GetGlobalServerConfig()
+	t.Cleanup(func() {
+		config.StoreGlobalServerConfig(originalConfig)
+	})
+	cfg := originalConfig.Clone()
+	cfg.Security.ClientUserRequired = true
+	cfg.Security.ClientAllowedUser = []string{"alice"}
+	config.StoreGlobalServerConfig(cfg)
+
+	ctrl := gomock.NewController(t)
+	etcdClient := etcd.NewMockCDCEtcdClient(ctrl)
+	etcdClient.EXPECT().GetEtcdClient().Return(nil)
+
+	const keyspaceID = uint32(42)
+	coordinator := &resumeNormalCoordinator{
+		listInfos: []*config.ChangeFeedInfo{
+			{
+				ChangefeedID: common.NewChangeFeedIDWithName("test", "deleted-keyspace"),
+				KeyspaceID:   keyspaceID,
+				State:        config.StateFailed,
+				Error: &config.RunningError{
+					Message: "sensitive-row-value",
+				},
+			},
+		},
+		listStatuses: []*config.ChangeFeedStatus{{CheckpointTs: 1}},
+	}
+	handler := &OpenAPIV2{server: &deleteMissingServer{
+		coordinator: coordinator,
+		etcdClient:  etcdClient,
+	}}
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(
+		http.MethodGet,
+		"/api/v2/changefeeds?keyspace=deleted-keyspace",
+		nil,
+	)
+
+	handler.ListChangeFeeds(c)
+
+	require.Equal(t, http.StatusUnauthorized, w.Code)
+	require.NotContains(t, w.Body.String(), "sensitive-row-value")
+	require.Equal(t, keyspaceID, middleware.GetKeyspaceFromContext(c).GetId())
+}
+
+func TestListChangefeedsAllowsEmptyResultWithoutAuthentication(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	originalConfig := config.GetGlobalServerConfig()
+	t.Cleanup(func() {
+		config.StoreGlobalServerConfig(originalConfig)
+	})
+	cfg := originalConfig.Clone()
+	cfg.Security.ClientUserRequired = true
+	config.StoreGlobalServerConfig(cfg)
+
+	srv := mock.NewMockServer(gomock.NewController(t))
+	srv.EXPECT().GetCoordinator().Return(&resumeNormalCoordinator{}, nil)
+	handler := &OpenAPIV2{server: srv}
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(
+		http.MethodGet,
+		"/api/v2/changefeeds?keyspace=deleted-keyspace",
+		nil,
+	)
+
+	handler.ListChangeFeeds(c)
+
+	require.Equal(t, http.StatusOK, w.Code)
+	require.JSONEq(t, `{"total":0,"items":[]}`, w.Body.String())
+}
+
+>>>>>>> d5eca774c (coordinator: remove stale Next-Gen keyspace GC protection (#7101))
 func TestLoadKeyspaceInContext(t *testing.T) {
 	if !kerneltype.IsNextGen() {
 		t.Skip("keyspace authentication context is only needed in next-gen")
@@ -97,6 +463,210 @@ func TestLoadKeyspaceInContext(t *testing.T) {
 	require.Equal(t, uint32(1), middleware.GetKeyspaceFromContext(c).GetId())
 }
 
+<<<<<<< HEAD
+=======
+func TestVerifyTableSkipsRedoStorageIOCheck(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	previous, _ := appcontext.TryGetService[keyspace.Manager](appcontext.KeyspaceManager)
+	t.Cleanup(func() { appcontext.SetService(appcontext.KeyspaceManager, previous) })
+	manager := keyspace.NewMockManager(gomock.NewController(t))
+	manager.EXPECT().GetStorage(gomock.Any(), common.DefaultKeyspaceName).
+		Return(nil, errors.New("stop after replica config validation"))
+	appcontext.SetService[keyspace.Manager](appcontext.KeyspaceManager, manager)
+
+	storageDir := filepath.Join(t.TempDir(), "redo")
+	replicaConfig := GetDefaultReplicaConfig()
+	replicaConfig.Consistent.Level = new("eventual")
+	replicaConfig.Consistent.Storage = new("nfs://" + storageDir)
+	body, err := json.Marshal(&ChangefeedConfig{
+		SinkURI:       "blackhole://",
+		ReplicaConfig: replicaConfig,
+	})
+	require.NoError(t, err)
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(
+		http.MethodPost,
+		"/api/v2/verify_table?keyspace="+common.DefaultKeyspaceName,
+		strings.NewReader(string(body)),
+	)
+	c.Request.Header.Set("Content-Type", "application/json")
+
+	(&OpenAPIV2{}).VerifyTable(c)
+
+	require.Len(t, c.Errors, 1)
+	require.NoDirExists(t, storageDir)
+}
+
+// TestValidateResumeChangefeedState covers the API-side guard that runs before
+// resume GC safepoint/barrier setup. Running states must fail fast, while states
+// that are actually stopped can proceed to the remaining resume validation.
+func TestValidateResumeChangefeedState(t *testing.T) {
+	for _, state := range []config.FeedState{config.StateStopped, config.StateFailed, config.StateFinished} {
+		require.NoError(t, validateResumeChangefeedState(state))
+	}
+
+	for _, state := range []config.FeedState{config.StateNormal, config.StateWarning, config.StatePending} {
+		err := validateResumeChangefeedState(state)
+		require.True(t, errors.ErrChangefeedUpdateRefused.Equal(err))
+		require.Contains(t, err.Error(), string(state))
+	}
+}
+
+// TestResumeChangefeedRejectsNormalBeforeGC covers the HTTP resume regression:
+// a normal changefeed must fail before the handler requests PD/etcd clients for
+// GC safepoint/barrier setup or calls the coordinator resume path.
+func TestResumeChangefeedRejectsNormalBeforeGC(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	co := &resumeNormalCoordinator{}
+	srv := mock.NewMockServer(gomock.NewController(t))
+	srv.EXPECT().GetCoordinator().Return(co, nil)
+	h := &OpenAPIV2{server: srv}
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/api/v2/changefeeds/test/resume?keyspace=default", nil)
+	c.Params = gin.Params{{Key: api.APIOpVarChangefeedID, Value: "test"}}
+	c.Set("ctx-keyspace", &keyspacepb.KeyspaceMeta{
+		Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: common.DefaultKeyspaceID},
+		State:    keyspacepb.KeyspaceState_ENABLED,
+	})
+
+	h.ResumeChangefeed(c)
+
+	require.Len(t, c.Errors, 1)
+	require.True(t, errors.ErrChangefeedUpdateRefused.Equal(c.Errors.Last().Err))
+	require.False(t, co.resumeCalled)
+}
+
+type resumeNormalCoordinator struct {
+	server.Coordinator
+	handoff       func(string) error
+	resumeCalled  bool
+	info          *config.ChangeFeedInfo
+	status        *config.ChangeFeedStatus
+	listInfos     []*config.ChangeFeedInfo
+	listStatuses  []*config.ChangeFeedStatus
+	updated       *config.ChangeFeedInfo
+	persistedInfo *config.ChangeFeedInfo
+}
+
+func (c *resumeNormalCoordinator) ListChangefeeds(ctx context.Context, keyspace string) ([]*config.ChangeFeedInfo, []*config.ChangeFeedStatus, error) {
+	return c.listInfos, c.listStatuses, nil
+}
+
+func (c *resumeNormalCoordinator) GetChangefeed(ctx context.Context, changefeedDisplayName common.ChangeFeedDisplayName) (*config.ChangeFeedInfo, *config.ChangeFeedStatus, error) {
+	if c.info != nil {
+		info, err := c.info.Clone()
+		return info, c.status, err
+	}
+	changefeedID := common.NewChangeFeedIDWithName(changefeedDisplayName.Name, changefeedDisplayName.Keyspace)
+	return &config.ChangeFeedInfo{
+		ChangefeedID: changefeedID,
+		State:        config.StateNormal,
+	}, &config.ChangeFeedStatus{
+		CheckpointTs: 123,
+	}, nil
+}
+
+func (c *resumeNormalCoordinator) GetPersistedChangefeedInfo(ctx context.Context, id common.ChangeFeedID) (*config.ChangeFeedInfo, error) {
+	if c.persistedInfo != nil {
+		return c.persistedInfo.Clone()
+	}
+	return &config.ChangeFeedInfo{
+		ChangefeedID: id,
+		State:        config.StateNormal,
+	}, nil
+}
+
+func TestChangefeedTargetTsValidation(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, tc := range []struct {
+		name      string
+		resume    bool
+		target    uint64
+		overwrite uint64
+		refused   bool
+	}{
+		{name: "update before checkpoint", target: 99, refused: true},
+		{name: "update at checkpoint", target: 100},
+		{name: "update after checkpoint", target: 101},
+		{name: "resume before checkpoint", resume: true, target: 99, refused: true},
+		{name: "resume overwrite beyond target", resume: true, target: 100, overwrite: 101, refused: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			info := &config.ChangeFeedInfo{
+				ChangefeedID: common.NewChangefeedID4Test("default", "test"), StartTs: 80,
+				State: config.StateStopped, SinkURI: "blackhole://", Config: config.GetDefaultReplicaConfig(),
+			}
+			if tc.resume {
+				info.TargetTs = tc.target
+			}
+			co := &resumeNormalCoordinator{info: info, persistedInfo: info, status: &config.ChangeFeedStatus{CheckpointTs: 100}}
+			srv := mock.NewMockServer(gomock.NewController(t))
+			srv.EXPECT().GetCoordinator().Return(co, nil)
+			if !tc.refused {
+				srv.EXPECT().GetPdClient().Return(&gc.MockPDClient{ClusterID: 1}).AnyTimes()
+			}
+			h := &OpenAPIV2{server: srv}
+			body := map[string]uint64{"target_ts": tc.target}
+			if tc.resume {
+				body = map[string]uint64{"overwrite_checkpoint_ts": tc.overwrite}
+			}
+			data, err := json.Marshal(body)
+			require.NoError(t, err)
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/changefeeds/test", strings.NewReader(string(data)))
+			c.Params = gin.Params{{Key: api.APIOpVarChangefeedID, Value: "test"}}
+			c.Set("ctx-keyspace", &keyspacepb.KeyspaceMeta{State: keyspacepb.KeyspaceState_ENABLED})
+			if tc.resume {
+				h.ResumeChangefeed(c)
+			} else {
+				h.UpdateChangefeed(c)
+			}
+			if tc.refused {
+				require.Len(t, c.Errors, 1)
+				require.Nil(t, co.updated)
+				require.False(t, co.resumeCalled)
+				if tc.resume {
+					require.True(t, errors.ErrTargetTsBeforeStartTs.Equal(c.Errors.Last().Err))
+				} else {
+					require.True(t, errors.ErrChangefeedUpdateRefused.Equal(c.Errors.Last().Err))
+				}
+			} else {
+				require.Empty(t, c.Errors)
+				require.Equal(t, tc.target, co.updated.TargetTs)
+			}
+		})
+	}
+}
+
+func (c *resumeNormalCoordinator) CreateChangefeed(ctx context.Context, info *config.ChangeFeedInfo, gcServiceID string) error {
+	if c.handoff != nil {
+		return c.handoff(gcServiceID)
+	}
+	return nil
+}
+
+func (c *resumeNormalCoordinator) ResumeChangefeed(ctx context.Context, id common.ChangeFeedID, newCheckpointTs uint64, overwriteCheckpointTs bool, gcServiceID string) error {
+	c.resumeCalled = true
+	if c.handoff != nil {
+		return c.handoff(gcServiceID)
+	}
+	return nil
+}
+
+func (c *resumeNormalCoordinator) UpdateChangefeed(ctx context.Context, change *config.ChangeFeedInfo) error {
+	c.updated = change
+	return nil
+}
+
+func (c *resumeNormalCoordinator) Initialized() bool { return true }
+
+>>>>>>> d5eca774c (coordinator: remove stale Next-Gen keyspace GC protection (#7101))
 type deleteMissingServer struct {
 	server.Server
 	coordinator server.Coordinator
