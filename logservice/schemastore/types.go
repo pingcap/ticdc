@@ -149,6 +149,8 @@ type BasicTableInfo struct {
 	Name     string
 	// Views are tracked by name for DDLs and have no physical dispatcher.
 	IsView bool
+	// The table revision in the initial snapshot, before replaying DDLs.
+	snapshotRevision uint64
 }
 
 type BasicPartitionInfo map[int64]interface{}

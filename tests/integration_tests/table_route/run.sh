@@ -439,7 +439,14 @@ function run_flashback_database_case() {
 
 function verify_rename_out_of_filter() {
 	local changefeed_id=$1
-	run_sql "CREATE DATABASE source_db; CREATE TABLE source_db.rename_source (id INT PRIMARY KEY);" "$UP_TIDB_HOST" "$UP_TIDB_PORT"
+	# RenameFinal stays excluded even though the SQL spells it renamefinal.
+	# The next CREATE must reach the sink without waiting for a dispatcher for RenameFinal.
+	run_sql "CREATE DATABASE source_db;
+		CREATE TABLE source_db.RenameFinal (id INT PRIMARY KEY);
+		RENAME TABLE source_db.renamefinal TO source_db.RenameTmp,
+			source_db.RenameTmp TO source_db.RenameFinal;
+		DROP TABLE source_db.RenameFinal;
+		CREATE TABLE source_db.rename_source (id INT PRIMARY KEY);" "$UP_TIDB_HOST" "$UP_TIDB_PORT"
 	check_table_exists target_db.rename_source_routed "$DOWN_TIDB_HOST" "$DOWN_TIDB_PORT"
 	query_dispatcher_count "${CDC_HOST}:${CDC_PORT}" "$changefeed_id" 2 60 eq
 

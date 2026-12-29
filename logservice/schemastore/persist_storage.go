@@ -75,6 +75,9 @@ type persistentStorage struct {
 	BDRMode bool
 	// the current gcTs on disk
 	gcTs uint64
+	// GC advances gcTs without reloading the in-memory catalog.
+	// Keep the timestamp of the snapshot used to initialize tableMap.
+	catalogSnapshotTs uint64
 
 	upperBound UpperBoundMeta
 
@@ -244,6 +247,7 @@ func (p *persistentStorage) initializeFromKVStorage(ctx context.Context, dbPath 
 	}
 
 	p.gcTs = gcTs
+	p.catalogSnapshotTs = gcTs
 	p.upperBound = UpperBoundMeta{
 		FinishedDDLTs: 0,
 		ResolvedTs:    gcTs,
@@ -258,6 +262,7 @@ func (p *persistentStorage) initializeFromKVStorage(ctx context.Context, dbPath 
 }
 
 func (p *persistentStorage) initializeFromDisk() {
+	p.catalogSnapshotTs = p.gcTs
 	cleanObsoleteData(p.db, 0, p.gcTs)
 
 	storageSnap := p.db.NewSnapshot()
@@ -823,10 +828,11 @@ func (p *persistentStorage) handleDDLJob(job *model.Job) error {
 	p.mu.Lock()
 
 	ddlEvent, err := handler.buildPersistedDDLEventFunc(buildPersistedDDLEventFuncArgs{
-		job:          job,
-		databaseMap:  p.databaseMap,
-		tableMap:     p.tableMap,
-		partitionMap: p.partitionMap,
+		job:               job,
+		databaseMap:       p.databaseMap,
+		tableMap:          p.tableMap,
+		partitionMap:      p.partitionMap,
+		catalogSnapshotTs: p.catalogSnapshotTs,
 	})
 	if err != nil {
 		p.mu.Unlock()

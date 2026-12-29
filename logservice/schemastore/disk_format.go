@@ -354,9 +354,10 @@ func loadTablesInKVSnapWithEncryptionAndCallback(
 		// TODO: add a unit test for this case
 		databaseInfo.Tables[tableInfo.ID] = true
 		tablesInKVSnap[tableInfo.ID] = &BasicTableInfo{
-			SchemaID: table_info_entry.SchemaID,
-			Name:     tableInfo.Name.O,
-			IsView:   tableInfo.IsView(),
+			SchemaID:         table_info_entry.SchemaID,
+			Name:             tableInfo.Name.O,
+			IsView:           tableInfo.IsView(),
+			snapshotRevision: tableInfo.Revision,
 		}
 		if onTable != nil {
 			onTable(table_info_entry.SchemaName, &tableInfo)
@@ -860,9 +861,10 @@ func persistSchemaSnapshotWithEncryption(
 					}
 					if collectMetaInfo {
 						tableMap[tableID] = &BasicTableInfo{
-							SchemaID: dbInfo.ID,
-							Name:     tableName,
-							IsView:   tableInfo.IsView(),
+							SchemaID:         dbInfo.ID,
+							Name:             tableName,
+							IsView:           tableInfo.IsView(),
+							snapshotRevision: tableInfo.Revision,
 						}
 						tablesInDB[tableID] = true
 						if len(partitionIDs) > 0 {

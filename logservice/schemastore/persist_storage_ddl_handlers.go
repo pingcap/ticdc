@@ -41,10 +41,11 @@ const (
 )
 
 type buildPersistedDDLEventFuncArgs struct {
-	job          *model.Job
-	databaseMap  map[int64]*BasicDatabaseInfo
-	tableMap     map[int64]*BasicTableInfo
-	partitionMap map[int64]BasicPartitionInfo
+	job               *model.Job
+	databaseMap       map[int64]*BasicDatabaseInfo
+	tableMap          map[int64]*BasicTableInfo
+	partitionMap      map[int64]BasicPartitionInfo
+	catalogSnapshotTs uint64
 }
 
 type updateDDLHistoryFuncArgs struct {
@@ -1278,6 +1279,9 @@ func buildPersistedDDLEventForRenameTables(args buildPersistedDDLEventFuncArgs) 
 	event.MultipleTableInfos = slices.Clone(multipleTableInfos)
 	steps := event.renameStepsByTableID()
 	previousNames := make(map[int64]string)
+	// TiDB changes the names in the first step. RealStartTS records when
+	// that step started, while TiCDC sets StartTS from the final transaction.
+	startedBeforeSnapshot := args.job.RealStartTS != 0 && args.job.RealStartTS < args.catalogSnapshotTs
 	var query strings.Builder
 	for i, info := range renameTableInfos {
 		oldSchemaID := info.OldSchemaID
@@ -1305,11 +1309,13 @@ func buildPersistedDDLEventForRenameTables(args buildPersistedDDLEventFuncArgs) 
 			oldTableName = name
 		} else {
 			source := args.tableMap[info.TableID]
-			// For a rename such as a -> tmp -> A, the snapshot may already
-			// contain A. Keep the source spelling from the job if the
-			// snapshot matches the final schema and name exactly.
-			if i != last && source != nil && source.SchemaID == renameTableInfos[last].NewSchemaID &&
-				source.Name == multipleTableInfos[last].Name.O {
+			// For A -> Tmp -> A the final name also matches the original.
+			// Use the SQL spelling only if the snapshot could already
+			// contain the result of this rename.
+			final := multipleTableInfos[last]
+			if i != last && startedBeforeSnapshot && source != nil &&
+				source.SchemaID == renameTableInfos[last].NewSchemaID && source.Name == final.Name.O &&
+				source.snapshotRevision == final.Revision {
 				source = nil
 			}
 			oldTableName = renameSourceName(source, oldSchemaID, oldTableName)
@@ -3095,6 +3101,10 @@ func buildDDLEventForView(rawEvent *PersistedDDLEvent, tableFilter filter.Filter
 			TableIDs:      []int64{common.DDLSpanTableID},
 		}
 	} else {
+		if oldName := rawEvent.ExtraTableName; oldName != "" && oldName != ddlEvent.TableName &&
+			(tableFilter == nil || !tableFilter.ShouldIgnoreTable(ddlEvent.SchemaName, oldName)) {
+			ddlEvent.ReplacedViewName = oldName
+		}
 		ddlEvent.BlockedTables = &commonEvent.InfluencedTables{InfluenceType: commonEvent.InfluenceTypeAll}
 	}
 	return ddlEvent, true, nil

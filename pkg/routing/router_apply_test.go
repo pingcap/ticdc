@@ -426,6 +426,62 @@ func TestApplyToDDLEvent(t *testing.T) {
 	}
 }
 
+func TestRouteViewReplacement(t *testing.T) {
+	t.Parallel()
+
+	ddl := &event.DDLEvent{
+		Version: event.DDLEventVersion1, Type: byte(model.ActionCreateView),
+		SchemaName: "db", TableName: "vW", ReplacedViewName: "Vw",
+		Query: "CREATE OR REPLACE VIEW db.vW AS SELECT 2 AS id",
+	}
+	// The old name must survive delivery to the event collector.
+	data, err := ddl.Marshal()
+	require.NoError(t, err)
+	var received event.DDLEvent
+	require.NoError(t, received.Unmarshal(data))
+	require.Equal(t, "Vw", received.ReplacedViewName)
+
+	oldRule := &config.DispatchRule{Matcher: []string{"db.Vw"}, TargetSchema: "target", TargetTable: "old_v"}
+	newRule := &config.DispatchRule{Matcher: []string{"db.vW"}, TargetSchema: "target", TargetTable: "new_v"}
+	for _, tc := range []struct {
+		name  string
+		rules []*config.DispatchRule
+	}{
+		{"different targets", []*config.DispatchRule{oldRule, newRule}},
+		{"only the old view is routed", []*config.DispatchRule{oldRule}},
+		{"only the new view is routed", []*config.DispatchRule{newRule}},
+		{"case-sensitive targets", []*config.DispatchRule{{Matcher: []string{"db.*"}, TargetSchema: "target"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			router := newTestRouter(t, true, tc.rules)
+			_, err := router.ApplyToDDLEvent(&received)
+			require.ErrorContains(t, err, "CREATE OR REPLACE VIEW cannot move a view")
+			require.True(t, errors.ErrTableRoutingFailed.Equal(err))
+			require.Equal(t, ddl.Query, received.Query)
+		})
+	}
+
+	router := newTestRouter(t, true, []*config.DispatchRule{{
+		Matcher: []string{"db.*"}, TargetSchema: "target", TargetTable: "shared_view",
+	}})
+	routed, err := router.ApplyToDDLEvent(&received)
+	require.NoError(t, err)
+	require.Contains(t, routed.Query, "`target`.`shared_view`")
+	require.Equal(t, "Vw", routed.ReplacedViewName)
+
+	router = newTestRouter(t, false, []*config.DispatchRule{{
+		Matcher: []string{"db.*"}, TargetSchema: "target", TargetTable: "{table}_r",
+	}})
+	routed, err = router.ApplyToDDLEvent(&received)
+	require.NoError(t, err)
+	require.Contains(t, routed.Query, "`target`.`vW_r`")
+
+	received.NotSync = true
+	router = newTestRouter(t, true, []*config.DispatchRule{oldRule, newRule})
+	_, err = router.ApplyToDDLEvent(&received)
+	require.NoError(t, err)
+}
+
 func TestApplyToDDLEventRejectsAmbiguousSchemaRouting(t *testing.T) {
 	router := newTestRouter(t, false, []*config.DispatchRule{
 		{
