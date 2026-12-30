@@ -68,6 +68,10 @@ type RedoApplier struct {
 	mysqlSink       *mysql.Sink
 	appliedDDLCount uint64
 
+	// The reader orders DDLs by commit ts, so only the last successful
+	// commit ts of each non-idempotent DDL type is needed across redo files.
+	lastAppliedDDLTs map[timodel.ActionType]uint64
+
 	eventsGroup     map[commonType.TableID]*message.EventsGroup
 	spillStore      *message.SpillStore
 	tableDDLTs      map[commonType.TableID]ddlTs
@@ -82,6 +86,7 @@ type RedoApplier struct {
 func NewRedoApplier(cfg *RedoApplierConfig) *RedoApplier {
 	return &RedoApplier{
 		cfg:              cfg,
+		lastAppliedDDLTs: make(map[timodel.ActionType]uint64),
 		tableDDLTs:       make(map[commonType.TableID]ddlTs),
 		eventsGroup:      make(map[commonType.TableID]*message.EventsGroup),
 		spillStore:       message.NewSpillStore(),
@@ -263,11 +268,15 @@ func (ra *RedoApplier) consumeLogs(ctx context.Context) error {
 func (ra *RedoApplier) applyDDL(
 	ctx context.Context, ddl *commonEvent.RedoDDLEvent, checkpointTs uint64,
 ) error {
+	ddlType := timodel.ActionType(ddl.Type)
 	shouldSkip := func() (bool, error) {
 		if ddl.DDL == nil {
 			// Note this could only happen when using old version of cdc, and the commit ts
 			// of the DDL should be equal to checkpoint ts or resolved ts.
 			log.Warn("ignore DDL without table info", zap.Any("ddl", ddl))
+			return true, nil
+		}
+		if ts, ok := ra.lastAppliedDDLTs[ddlType]; ok && ts == ddl.DDL.CommitTs {
 			return true, nil
 		}
 
@@ -278,7 +287,7 @@ func (ra *RedoApplier) applyDDL(
 			tableDDLTs = ddlTs{ts: int64(checkpointTs - 1)}
 		} else {
 			// we get start-ts from different table id according the ddl type
-			switch timodel.ActionType(ddl.Type) {
+			switch ddlType {
 			case timodel.ActionAddColumn, timodel.ActionDropColumn,
 				timodel.ActionAddIndex, timodel.ActionDropIndex,
 				timodel.ActionAddForeignKey, timodel.ActionDropForeignKey,
@@ -342,7 +351,7 @@ func (ra *RedoApplier) applyDDL(
 		}
 		// compatible with old arch
 		if ra.needRecoveryInfo && ddl.DDL.CommitTs == checkpointTs {
-			if _, ok := unsupportedDDL[timodel.ActionType(ddl.Type)]; ok {
+			if _, ok := unsupportedDDL[ddlType]; ok {
 				log.Warn("ignore unsupported DDL", zap.String("ddl", ddl.DDL.Query))
 				return true, nil
 			}
@@ -370,6 +379,10 @@ func (ra *RedoApplier) applyDDL(
 	ra.mysqlSink.SetTableSchemaStore(ddl.TableSchemaStore)
 	if err := ra.mysqlSink.WriteBlockEvent(ddl.ToDDLEvent()); err != nil {
 		return err
+	}
+	switch ddlType {
+	case timodel.ActionRenameTables, timodel.ActionExchangeTablePartition:
+		ra.lastAppliedDDLTs[ddlType] = ddl.DDL.CommitTs
 	}
 	ra.appliedDDLCount++
 	return nil
