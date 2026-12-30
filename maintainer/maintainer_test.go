@@ -753,6 +753,122 @@ func TestMaintainerCalculateNewCheckpointTs(t *testing.T) {
 	})
 }
 
+// The node manager has lost a capture that the bootstrapper still tracks.
+func newMaintainerWithOfflineCapture(t testing.TB, mode int64, checkpointTs uint64) (*Maintainer, *replica.SpanReplication) {
+	t.Helper()
+	m, self := newMaintainerForRedoCheckpointCalculationTest(t)
+	m.initialized.Store(true)
+	const lost node.ID = "nodeA"
+	m.nodeManager = appcontext.GetService[*watcher.NodeManager](watcher.NodeManagerName)
+	m.nodeManager.GetAliveNodes()[self] = m.selfNode
+	m.bootstrapper.HandleNodesChange(map[node.ID]*node.Info{self: m.selfNode, lost: {ID: lost}})
+	m.nodeChanged.changed = true
+
+	id := common.NewDispatcherID()
+	working := replica.NewWorkingSpanReplication(m.changefeedID, id, 1, testutil.GetTableSpanByID(101),
+		&heartbeatpb.TableSpanStatus{
+			ID:              id.ToPB(),
+			ComponentStatus: heartbeatpb.ComponentState_Working,
+			CheckpointTs:    checkpointTs,
+			Mode:            mode,
+		}, lost, false)
+	m.controller.getSpanController(mode).AddReplicatingSpan(working)
+	return m, working
+}
+
+func waitForLockContention(t *testing.T, tryLock func() bool, unlock func()) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		if !tryLock() {
+			return true
+		}
+		unlock()
+		return false
+	}, time.Second, time.Millisecond)
+}
+
+func TestMaintainerCheckpointDuringNodeRemoval(t *testing.T) {
+	for _, mode := range []int64{common.DefaultMode, common.RedoMode} {
+		t.Run(common.StringMode(mode), func(t *testing.T) {
+			m, working := newMaintainerWithOfflineCapture(t, mode, 100)
+			spans := m.controller.getSpanController(mode)
+			watermarks, barrier := m.checkpointTsByCapture, m.controller.barrier
+			calculate := m.calculateNewCheckpointTs
+			if common.IsRedoMode(mode) {
+				watermarks, barrier = m.redoTsByCapture, m.controller.redoBarrier
+				calculate = m.calculateNewRedoCheckpointTs
+			}
+			watermarks.Set(m.selfNode.ID, heartbeatpb.Watermark{CheckpointTs: 200, ResolvedTs: 200})
+			watermarks.Set(working.GetNodeID(), heartbeatpb.Watermark{CheckpointTs: 100, ResolvedTs: 100})
+			before, ok := calculate()
+			require.True(t, ok)
+			require.EqualValues(t, 100, before.CheckpointTs)
+
+			// Pause between the scheduler and heartbeat reads, then queue node removal.
+			var during *heartbeatpb.Watermark
+			func() {
+				var wg sync.WaitGroup
+				defer wg.Wait()
+				barrier.blockedEvents.mutex.Lock()
+				defer barrier.blockedEvents.mutex.Unlock()
+				wg.Go(func() { during, _ = calculate() })
+				waitForLockContention(t, m.nodeChanged.TryLock, m.nodeChanged.Unlock)
+				wg.Go(m.checkNodeChanged)
+				waitForLockContention(t, m.nodeChanged.TryRLock, m.nodeChanged.RUnlock)
+			}()
+
+			require.NotNil(t, during)
+			require.EqualValues(t, 100, during.CheckpointTs)
+			spans.AdvanceMaintainerCommittedCheckpointTs(during.CheckpointTs)
+			require.Equal(t, 1, spans.GetAbsentSize())
+			after, ok := calculate()
+			require.True(t, ok)
+			require.EqualValues(t, 100, after.CheckpointTs)
+			msg := working.NewAddDispatcherMessage(m.selfNode.ID, heartbeatpb.OperatorType_O_Add, 1)
+			require.EqualValues(t, 100, msg.Message[0].(*heartbeatpb.ScheduleDispatcherRequest).Config.StartTs)
+		})
+	}
+}
+
+func TestMaintainerRemovalSerializesWithNodeChange(t *testing.T) {
+	// A pending writer blocks new readers. Wait for that point before
+	// inspecting or changing the removal state.
+	withQueuedWriter := func(t *testing.T, m *Maintainer, writer, whileWaiting func()) {
+		t.Helper()
+		var wg sync.WaitGroup
+		defer wg.Wait()
+		m.nodeChanged.RLock()
+		defer m.nodeChanged.RUnlock()
+		wg.Go(writer)
+		waitForLockContention(t, m.nodeChanged.TryRLock, m.nodeChanged.RUnlock)
+		whileWaiting()
+	}
+
+	t.Run("stop waits for membership updates", func(t *testing.T) {
+		m, _ := newMaintainerWithOfflineCapture(t, common.DefaultMode, 100)
+		withQueuedWriter(t, m, func() { m.onRemoveMaintainer(false, false) }, func() {
+			require.False(t, m.removing.Load())
+		})
+		require.True(t, m.removing.Load())
+	})
+
+	t.Run("queued node change preserves the handoff checkpoint", func(t *testing.T) {
+		m, working := newMaintainerWithOfflineCapture(t, common.DefaultMode, 100)
+		m.checkpointTsByCapture.Set(m.selfNode.ID, heartbeatpb.Watermark{CheckpointTs: 200, ResolvedTs: 200})
+		m.checkpointTsByCapture.Set(working.GetNodeID(), heartbeatpb.Watermark{CheckpointTs: 100, ResolvedTs: 100})
+		withQueuedWriter(t, m, m.checkNodeChanged, func() {
+			// The stop won after the node check first observed removing=false.
+			m.removing.Store(true)
+			m.controller.EnterRemovingMode(m.ddlSpan.ID, m.redoDDLSpan.ID)
+		})
+
+		wm, ok := m.calculateNewCheckpointTs()
+		require.True(t, ok)
+		m.controller.spanController.AdvanceMaintainerCommittedCheckpointTs(wm.CheckpointTs)
+		require.EqualValues(t, 100, m.GetMaintainerStatus().CheckpointTs)
+	})
+}
+
 func TestMaintainerIgnoresRedoMessagesWhenRedoIsDisabled(t *testing.T) {
 	m, selfNodeID := newMaintainerForCheckpointCalculationTest(t)
 	m.initialized.Store(true)
@@ -936,32 +1052,21 @@ func TestMaintainerSetWatermarkReportsChanges(t *testing.T) {
 }
 
 func TestMaintainerHandleRedoMetaTsMessageUsesRedoCheckpointForRedoController(t *testing.T) {
-	m, selfNodeID := newMaintainerForRedoCheckpointCalculationTest(t)
-	m.initialized.Store(true)
-	m.watermark.Watermark = &heartbeatpb.Watermark{
-		CheckpointTs: 100,
-		ResolvedTs:   100,
-	}
+	// Only the redo loop runs. It must process the removal to discover the
+	// absent span's checkpoint, since the lost capture has no heartbeat.
+	m, _ := newMaintainerWithOfflineCapture(t, common.RedoMode, 40)
+	m.watermark.Watermark = &heartbeatpb.Watermark{CheckpointTs: 100, ResolvedTs: 100}
+	m.redoTsByCapture.Set(m.selfNode.ID, heartbeatpb.Watermark{CheckpointTs: 200, ResolvedTs: 200})
 
-	m.redoTsByCapture.Set(selfNodeID, heartbeatpb.Watermark{
-		CheckpointTs: 40,
-		ResolvedTs:   40,
-	})
-
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		m.handleRedoMetaTsMessage(ctx)
-	}()
+	defer wg.Wait()
+	defer cancel()
+	wg.Go(func() { m.handleRedoMetaTsMessage(ctx) })
 
 	require.Eventually(t, func() bool {
 		return m.controller.redoSpanController.GetMaintainerCommittedCheckpointTs() == 40
 	}, 2*time.Second, 50*time.Millisecond)
-
-	cancel()
-	wg.Wait()
 }
 
 func newMaintainerForCheckpointCalculationTest(t testing.TB) (*Maintainer, node.ID) {
@@ -1044,6 +1149,8 @@ func newMaintainerForRedoCheckpointCalculationTest(t testing.TB) (*Maintainer, n
 		changefeedID:          cfID,
 		selfNode:              selfNode,
 		controller:            controller,
+		ddlSpan:               ddlSpan,
+		redoDDLSpan:           redoDDLSpan,
 		mc:                    appcontext.GetService[messaging.MessageCenter](appcontext.MessageCenter),
 		pdClock:               pdutil.NewClock4Test(),
 		bootstrapper:          bootstrapper,
