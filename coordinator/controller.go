@@ -643,7 +643,7 @@ func (c *Controller) onMaintainerBootstrapResponse(ctx context.Context, req *mes
 		zap.Int("maintainerCount", len(response.Statuses)))
 	responses := c.bootstrapper.HandleBootstrapResponse(req.From, response)
 	if c.bootstrapper.HasNode(req.From) {
-		c.writeLease.observeNodeCapability(req.From, response.GetWriteLeaseProtocolVersion())
+		c.writeLease.observeNodeCapability(req.From, response.GetWriteLeaseProtocolVersion(), response.GetNodeLoadProtocolVersion())
 		c.writeLease.updateClusterMode(c.bootstrapper.GetAllNodeIDs())
 		if c.maybeAddDispatcherDrainSyncNode(req.From, response.GetDrainProtocolVersion()) {
 			c.maybeBroadcastDispatcherDrainTarget(true)

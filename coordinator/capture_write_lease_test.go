@@ -171,8 +171,8 @@ func TestCaptureWriteLeaseClusterModeFollowsNodeCapabilities(t *testing.T) {
 	legacyID := node.ID("legacy")
 	currentID := node.ID("current")
 
-	controller.observeNodeCapability(coordinatorID, heartbeatpb.CurrentWriteLeaseProtocolVersion)
-	controller.observeNodeCapability(legacyID, heartbeatpb.LegacyWriteLeaseProtocolVersion)
+	controller.observeNodeCapability(coordinatorID, heartbeatpb.CurrentWriteLeaseProtocolVersion, heartbeatpb.CurrentNodeLoadProtocolVersion)
+	controller.observeNodeCapability(legacyID, heartbeatpb.LegacyWriteLeaseProtocolVersion, 0)
 	controller.updateClusterMode([]node.ID{coordinatorID, legacyID})
 	require.False(t, controller.p2pLeaseEnabled)
 
@@ -190,7 +190,7 @@ func TestCaptureWriteLeaseClusterModeFollowsNodeCapabilities(t *testing.T) {
 	controller.updateClusterMode([]node.ID{coordinatorID, currentID})
 	require.False(t, controller.p2pLeaseEnabled)
 
-	controller.observeNodeCapability(currentID, heartbeatpb.CurrentWriteLeaseProtocolVersion)
+	controller.observeNodeCapability(currentID, heartbeatpb.CurrentWriteLeaseProtocolVersion, heartbeatpb.CurrentNodeLoadProtocolVersion)
 	controller.updateClusterMode([]node.ID{coordinatorID, currentID})
 	require.True(t, controller.p2pLeaseEnabled)
 
@@ -255,7 +255,7 @@ func newWriteLeaseHeartbeat(nodeEpoch, requestSeq uint64) *heartbeatpb.NodeHeart
 
 func enableP2PForNodes(controller *captureWriteLeaseController, ids ...node.ID) {
 	for _, id := range ids {
-		controller.observeNodeCapability(id, heartbeatpb.CurrentWriteLeaseProtocolVersion)
+		controller.observeNodeCapability(id, heartbeatpb.CurrentWriteLeaseProtocolVersion, heartbeatpb.CurrentNodeLoadProtocolVersion)
 	}
 	controller.updateClusterMode(ids)
 }

@@ -21,6 +21,7 @@ import (
 	"github.com/pingcap/ticdc/heartbeatpb"
 	"github.com/pingcap/ticdc/logservice/logservicepb"
 	"github.com/pingcap/ticdc/pkg/node"
+	"github.com/pingcap/ticdc/pkg/scheduler/resource"
 	"github.com/stretchr/testify/require"
 )
 
@@ -42,11 +43,14 @@ func TestNodeHeartbeatResponseRemoteRoundTrip(t *testing.T) {
 		return nil
 	})
 
+	rates := resource.Load{resource.Sink: 1234.5}
 	response := &heartbeatpb.NodeHeartbeatResponse{
-		CoordinatorVersion: 10,
-		TargetNodeEpoch:    11,
-		RequestSeq:         12,
-		LeaseDurationMs:    5000,
+		CoordinatorVersion:      10,
+		TargetNodeEpoch:         11,
+		RequestSeq:              12,
+		LeaseDurationMs:         5000,
+		NodeLoads:               []*heartbeatpb.NodeLoad{rates.ToNodeLoad("capture", rates)},
+		NodeLoadProtocolVersion: heartbeatpb.CurrentNodeLoadProtocolVersion,
 	}
 	require.NoError(t, sender.SendCommand(
 		NewSingleTargetMessage(receiver.id, MaintainerManagerTopic, response),
@@ -64,11 +68,14 @@ func TestNodeHeartbeatResponseRemoteRoundTrip(t *testing.T) {
 }
 
 func TestNodeHeartbeatResponseIOTypeRoundTrip(t *testing.T) {
+	rates := resource.Load{resource.Sink: 1234.5}
 	response := &heartbeatpb.NodeHeartbeatResponse{
-		CoordinatorVersion: 10,
-		TargetNodeEpoch:    11,
-		RequestSeq:         12,
-		LeaseDurationMs:    5000,
+		CoordinatorVersion:      10,
+		TargetNodeEpoch:         11,
+		RequestSeq:              12,
+		LeaseDurationMs:         5000,
+		NodeLoads:               []*heartbeatpb.NodeLoad{rates.ToNodeLoad("capture", rates)},
+		NodeLoadProtocolVersion: heartbeatpb.CurrentNodeLoadProtocolVersion,
 		WitnessChallenge: &heartbeatpb.WriteLeaseWitnessChallenge{
 			CoordinatorVersion:   10,
 			CoordinatorNodeEpoch: 11,
@@ -85,6 +92,27 @@ func TestNodeHeartbeatResponseIOTypeRoundTrip(t *testing.T) {
 	decoded, err := decodeIOType(TypeNodeHeartbeatResponse, data)
 	require.NoError(t, err)
 	require.Equal(t, response, decoded)
+
+	heartbeat := &heartbeatpb.NodeHeartbeat{
+		NodeEpoch: 11,
+		NodeLoad: &heartbeatpb.NodeLoad{
+			SampleSeq: 7,
+			Resources: []*heartbeatpb.ResourceUsage{
+				{Resource: heartbeatpb.ResourceType_RESOURCE_SINK, BytesPerSecond: 100},
+				{Resource: heartbeatpb.ResourceType_RESOURCE_EVENT_STORE_WRITE, BytesPerSecond: 200},
+				{Resource: heartbeatpb.ResourceType_RESOURCE_EVENT_STORE_READ, BytesPerSecond: 300},
+			},
+		},
+	}
+	// An omitted sample preserves the previous window. An empty message resets it.
+	for _, load := range []*heartbeatpb.NodeLoad{heartbeat.NodeLoad, nil, {}} {
+		heartbeat.NodeLoad = load
+		data, err = heartbeat.Marshal()
+		require.NoError(t, err)
+		decoded, err = decodeIOType(TypeNodeHeartbeatRequest, data)
+		require.NoError(t, err)
+		require.Equal(t, heartbeat, decoded)
+	}
 }
 
 func TestEventBrokerDispatcherCountIOTypeRoundTrip(t *testing.T) {

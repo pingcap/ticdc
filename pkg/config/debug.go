@@ -55,6 +55,9 @@ type DebugConfig struct {
 	// EnableKafkaFranzGo is a temporary migration switch that makes franz-go the
 	// default Kafka sink client. The kafka-client URI parameter takes precedence.
 	EnableKafkaFranzGo bool `toml:"enable-kafka-franz-go" json:"enable_kafka_franz_go"`
+
+	// EnableTrafficScheduling enables resource-aware dispatcher balancing.
+	EnableTrafficScheduling bool `toml:"enable-traffic-scheduling" json:"enable_traffic_scheduling"`
 }
 
 // ValidateAndAdjust validates and adjusts the debug configuration

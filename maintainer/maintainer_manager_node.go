@@ -51,6 +51,8 @@ type managerNodeState struct {
 	// lastNodeHeartbeatSentAt records the last successful periodic node heartbeat
 	// send so background heartbeats can be throttled.
 	lastNodeHeartbeatSentAt time.Time
+	// Only the manager event loop sends heartbeats and advances this sequence.
+	lastReportedSampleSeq uint64
 
 	writeLeaseRequestSeq    uint64
 	writeLeaseRequestSentAt map[uint64]time.Time
@@ -102,6 +104,11 @@ func (m *Manager) sendNodeHeartbeat(force bool) {
 	requestSeq := m.node.writeLeaseRequestSeq
 	m.node.writeLeaseRequestSentAt[requestSeq] = now
 	m.node.pruneWriteLeaseRequests(now)
+	load := m.nodeStats.Snapshot(now)
+	// Always send an explicit baseline so the coordinator can invalidate old rates.
+	if load != nil && load.SampleSeq != 0 && load.SampleSeq == m.node.lastReportedSampleSeq {
+		load = nil
+	}
 	hb := &heartbeatpb.NodeHeartbeat{
 		Liveness:  m.toNodeLivenessPB(currentLiveness),
 		NodeEpoch: m.node.nodeEpoch,
@@ -112,6 +119,7 @@ func (m *Manager) sendNodeHeartbeat(force bool) {
 		WriteLeaseRequestSeq:        requestSeq,
 		WriteLeaseProtocolVersion:   heartbeatpb.CurrentWriteLeaseProtocolVersion,
 		WriteLeaseWitnessAck:        m.node.pendingWitnessAck,
+		NodeLoad:                    load,
 	}
 	target := m.newCoordinatorTopicMessage(hb)
 	if err := m.mc.SendCommand(target); err != nil {
@@ -121,6 +129,9 @@ func (m *Manager) sendNodeHeartbeat(force bool) {
 			zap.Stringer("target", target.To),
 			zap.Error(err))
 		return
+	}
+	if load != nil {
+		m.node.lastReportedSampleSeq = load.SampleSeq
 	}
 	m.node.pendingWitnessAck = nil
 }
@@ -190,6 +201,7 @@ func (m *Manager) onNodeHeartbeatResponse(msg *messaging.TargetMessage) {
 		m.writeGate.SetP2PRequired(true)
 	}
 	captureLeaseResponseCounter.WithLabelValues("accepted").Inc()
+	m.nodeLoads.ApplyGrant(response)
 	m.node.lastAppliedLeaseSeq = requestSeq
 	for seq := range m.node.writeLeaseRequestSentAt {
 		if seq <= requestSeq {

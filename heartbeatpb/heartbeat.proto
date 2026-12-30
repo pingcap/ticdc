@@ -210,6 +210,8 @@ message NodeHeartbeat {
     uint64 write_lease_request_seq = 5;
     uint32 write_lease_protocol_version = 6;
     WriteLeaseWitnessAck write_lease_witness_ack = 7;
+    // Omitted between samples. An explicit empty load invalidates the last window.
+    NodeLoad node_load = 8;
 }
 
 message WriteLeaseWitnessChallenge {
@@ -234,6 +236,11 @@ message NodeHeartbeatResponse {
     uint64 request_seq = 3;
     uint64 lease_duration_ms = 4;
     WriteLeaseWitnessChallenge witness_challenge = 5;
+    // Omitted when no complete snapshot is due. Receivers keep the original expiry.
+    repeated NodeLoad node_loads = 6;
+    // Zero keeps count balancing until every active capture has advertised
+    // support for the cluster's node load protocol.
+    uint32 node_load_protocol_version = 7;
 }
 
 // SetNodeLivenessRequest asks a node to transition its local liveness.
@@ -276,6 +283,8 @@ message CoordinatorBootstrapResponse {
     string dispatcher_drain_target_node_id = 3;
     uint64 dispatcher_drain_target_epoch = 4;
     uint32 write_lease_protocol_version = 5;
+    // Reporting capability is independent of write leases and local scheduling settings.
+    uint32 node_load_protocol_version = 6;
 }
 
 message AddMaintainerRequest {
@@ -549,4 +558,28 @@ message DispatcherSetChecksumUpdateRequest {
     int64 mode = 3;
     uint64 seq = 4;
     DispatcherSetChecksum checksum = 5;
+}
+
+enum ResourceType {
+    RESOURCE_UNKNOWN = 0;
+    RESOURCE_SINK = 1;
+    RESOURCE_EVENT_STORE_WRITE = 2;
+    RESOURCE_EVENT_STORE_READ = 3;
+}
+
+// Captures report local window rates in bytes per second.
+message ResourceUsage {
+    ResourceType resource = 1;
+    double bytes_per_second = 2;
+}
+
+message NodeLoad {
+    string node_id = 1;
+    // Raw window rates in requests, smoothed rates in responses.
+    repeated ResourceUsage resources = 2;
+    // Positive sequences identify completed sampling windows in requests.
+    // Zero signals a new baseline without a valid window.
+    uint64 sample_seq = 3;
+    // Responses include the latest unsmoothed rates for the same resources.
+    repeated ResourceUsage latest_resources = 4;
 }
