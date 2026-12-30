@@ -87,6 +87,21 @@ func ackBlockEvent(dispatcher *EventDispatcher, commitTs uint64) {
 	})
 }
 
+func TestSchemaIDToDispatchersUpdate(t *testing.T) {
+	dispatchers := NewSchemaIDToDispatchers()
+	moving := common.DispatcherID{Low: 1}
+	sourcePeer := common.DispatcherID{Low: 2}
+	targetPeer := common.DispatcherID{Low: 3}
+	dispatchers.Set(10, moving)
+	dispatchers.Set(10, sourcePeer)
+	dispatchers.Set(20, targetPeer)
+
+	dispatchers.Update(10, 20, moving)
+
+	require.ElementsMatch(t, []common.DispatcherID{sourcePeer}, dispatchers.GetDispatcherIDs(10))
+	require.ElementsMatch(t, []common.DispatcherID{targetPeer, moving}, dispatchers.GetDispatcherIDs(20))
+}
+
 func TestHasTableScheduleChanges(t *testing.T) {
 	for _, tc := range []struct {
 		name              string

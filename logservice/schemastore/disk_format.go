@@ -354,8 +354,10 @@ func loadTablesInKVSnapWithEncryptionAndCallback(
 		// TODO: add a unit test for this case
 		databaseInfo.Tables[tableInfo.ID] = true
 		tablesInKVSnap[tableInfo.ID] = &BasicTableInfo{
-			SchemaID: table_info_entry.SchemaID,
-			Name:     tableInfo.Name.O,
+			SchemaID:         table_info_entry.SchemaID,
+			Name:             tableInfo.Name.O,
+			IsView:           tableInfo.IsView(),
+			snapshotRevision: tableInfo.Revision,
 		}
 		if onTable != nil {
 			onTable(table_info_entry.SchemaName, &tableInfo)
@@ -372,8 +374,6 @@ func loadTablesInKVSnapWithEncryptionAndCallback(
 }
 
 type physicalTableTraits struct {
-	// isView indicates whether the table is a view without physical KV data.
-	isView bool
 	// eligible indicates whether the table can be replicated by the changefeed.
 	eligible bool
 	// splitable indicates whether the table can be split across dispatchers.
@@ -396,7 +396,6 @@ func physicalTableTraitsFromTiDBTableInfo(
 		eligible = tableFilter.IsEligibleTable(compactTableInfo)
 	}
 	return physicalTableTraits{
-		isView:    tableInfo.View != nil,
 		eligible:  eligible,
 		splitable: isSplitable(tableInfo),
 	}
@@ -411,7 +410,6 @@ func physicalTableTraitsFromCommonTableInfo(
 		eligible = tableFilter.IsEligibleTable(tableInfo)
 	}
 	return physicalTableTraits{
-		isView:    tableInfo.IsView(),
 		eligible:  eligible,
 		splitable: commonEvent.IsSplitable(tableInfo),
 	}
@@ -863,8 +861,10 @@ func persistSchemaSnapshotWithEncryption(
 					}
 					if collectMetaInfo {
 						tableMap[tableID] = &BasicTableInfo{
-							SchemaID: dbInfo.ID,
-							Name:     tableName,
+							SchemaID:         dbInfo.ID,
+							Name:             tableName,
+							IsView:           tableInfo.IsView(),
+							snapshotRevision: tableInfo.Revision,
 						}
 						tablesInDB[tableID] = true
 						if len(partitionIDs) > 0 {
@@ -1112,6 +1112,11 @@ func loadAllPhysicalTablesAtTs(
 		zap.Int("partitionMapLen", len(partitionMap)))
 	tables := make([]commonEvent.Table, 0)
 	for tableID, tableInfo := range tableMap {
+		// Skip views before loading physical table traits. A view created
+		// after the snapshot has no physical table history to replay.
+		if tableInfo.IsView {
+			continue
+		}
 		if _, ok := databaseMap[tableInfo.SchemaID]; !ok {
 			log.Panic("database not found",
 				zap.Int64("schemaID", tableInfo.SchemaID),
@@ -1140,12 +1145,6 @@ func loadAllPhysicalTablesAtTs(
 			if err != nil {
 				return nil, err
 			}
-		}
-		// Views have no physical KV events. Their DDLs are replicated by the
-		// table-trigger dispatcher, so creating a table dispatcher for a view can
-		// only leave an orphan after the view is dropped.
-		if traits.isView {
-			continue
 		}
 		if tableFilter != nil && tableFilter.ShouldIgnoreTable(schemaName, tableInfo.Name) {
 			continue

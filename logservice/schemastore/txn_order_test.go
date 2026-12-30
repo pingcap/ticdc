@@ -191,7 +191,8 @@ func TestTxnOrderRenameTablesValidatesFinalNames(t *testing.T) {
 		},
 	})
 	require.NoError(t, err)
-	require.EqualValues(t, InvalidTableID, raw.MultipleTableInfos[0].ID)
+	require.Equal(t, int64(200), raw.MultipleTableInfos[0].ID)
+	require.Equal(t, "tmp", raw.MultipleTableInfos[0].Name.O)
 
 	for _, tc := range []struct {
 		rule string

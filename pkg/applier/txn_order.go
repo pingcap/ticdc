@@ -46,7 +46,22 @@ func (ra *RedoApplier) verifyTxnOrderDDL(ctx context.Context, ddl *commonEvent.R
 		return nil
 	}
 	if len(ddl.Tables) != 0 {
-		for _, table := range ddl.Tables {
+		// A RENAME can move a partitioned table through a temporary name.
+		// Only its final name determines whether transaction ordering applies.
+		var lastRename map[int64]int
+		if model.ActionType(ddl.Type) == model.ActionRenameTables {
+			lastRename = make(map[int64]int, len(ddl.Tables))
+			for i, table := range ddl.Tables {
+				// Older logs may use a shared placeholder for unknown table IDs.
+				if id := table.Source.TableID; id > 0 {
+					lastRename[id] = i
+				}
+			}
+		}
+		for i, table := range ddl.Tables {
+			if last, ok := lastRename[table.Source.TableID]; ok && i != last {
+				continue
+			}
 			if err := ra.verifyRedoTable(&table.Source, &table.Target); err != nil {
 				return err
 			}

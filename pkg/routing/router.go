@@ -102,8 +102,9 @@ type rule struct {
 // Router is used to support the table route functionality,
 // which map the origin schema/table names to target schema/table names based on the given rules.
 type Router struct {
-	changefeedID common.ChangeFeedID
-	rules        []rule
+	changefeedID  common.ChangeFeedID
+	caseSensitive bool
+	rules         []rule
 }
 
 // HasTableRoute returns whether the router contains any table route rule.
@@ -143,8 +144,9 @@ func NewRouter(
 	}
 
 	return Router{
-		changefeedID: changefeedID,
-		rules:        routingRules,
+		changefeedID:  changefeedID,
+		caseSensitive: caseSensitive,
+		rules:         routingRules,
 	}, nil
 }
 
@@ -202,7 +204,10 @@ func (r Router) ApplyToDDLEvent(ddl *commonEvent.DDLEvent) (*commonEvent.DDLEven
 	}
 
 	queryRouted := plan.query != ddl.Query
-	if !queryRouted && !plan.hasOutOfBandTableMetadata {
+	// The old view name is absent from the SQL. Its route can change even
+	// when the new view does not match any routing rule.
+	checkViewRoute := ddl.GetDDLType() == model.ActionCreateView && ddl.ReplacedViewName != "" && !ddl.NotSync
+	if !queryRouted && !plan.hasOutOfBandTableMetadata && !checkViewRoute {
 		return ddl, nil
 	}
 	if err := r.validateTableNamePreservingSchemaChanges(
@@ -215,6 +220,21 @@ func (r Router) ApplyToDDLEvent(ddl *commonEvent.DDLEvent) (*commonEvent.DDLEven
 	binding, err := r.Route(ddl.GetSchemaName(), ddl.GetTableName())
 	if err != nil {
 		return nil, err
+	}
+	if checkViewRoute {
+		old, err := r.Route(ddl.GetSchemaName(), ddl.ReplacedViewName)
+		if err != nil {
+			return nil, err
+		}
+		// CREATE OR REPLACE only replaces the view at the new target.
+		// Compare targets using the same identity rules as the route registry.
+		if (old.routed() || binding.routed()) &&
+			old.Target.normalized(r.caseSensitive) != binding.Target.normalized(r.caseSensitive) {
+			return nil, errors.ErrTableRoutingFailed.GenWithStack(
+				"CREATE OR REPLACE VIEW cannot move a view from %s to %s. Route both names to the same target",
+				common.QuoteSchema(old.Target.Schema, old.Target.Table),
+				common.QuoteSchema(binding.Target.Schema, binding.Target.Table))
+		}
 	}
 
 	extraBinding, err := r.Route(ddl.GetExtraSchemaName(), ddl.GetExtraTableName())

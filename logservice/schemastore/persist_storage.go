@@ -75,6 +75,9 @@ type persistentStorage struct {
 	BDRMode bool
 	// the current gcTs on disk
 	gcTs uint64
+	// GC advances gcTs without reloading the in-memory catalog.
+	// Keep the timestamp of the snapshot used to initialize tableMap.
+	catalogSnapshotTs uint64
 
 	upperBound UpperBoundMeta
 
@@ -244,6 +247,7 @@ func (p *persistentStorage) initializeFromKVStorage(ctx context.Context, dbPath 
 	}
 
 	p.gcTs = gcTs
+	p.catalogSnapshotTs = gcTs
 	p.upperBound = UpperBoundMeta{
 		FinishedDDLTs: 0,
 		ResolvedTs:    gcTs,
@@ -258,6 +262,7 @@ func (p *persistentStorage) initializeFromKVStorage(ctx context.Context, dbPath 
 }
 
 func (p *persistentStorage) initializeFromDisk() {
+	p.catalogSnapshotTs = p.gcTs
 	cleanObsoleteData(p.db, 0, p.gcTs)
 
 	storageSnap := p.db.NewSnapshot()
@@ -823,10 +828,11 @@ func (p *persistentStorage) handleDDLJob(job *model.Job) error {
 	p.mu.Lock()
 
 	ddlEvent, err := handler.buildPersistedDDLEventFunc(buildPersistedDDLEventFuncArgs{
-		job:          job,
-		databaseMap:  p.databaseMap,
-		tableMap:     p.tableMap,
-		partitionMap: p.partitionMap,
+		job:               job,
+		databaseMap:       p.databaseMap,
+		tableMap:          p.tableMap,
+		partitionMap:      p.partitionMap,
+		catalogSnapshotTs: p.catalogSnapshotTs,
 	})
 	if err != nil {
 		p.mu.Unlock()
@@ -836,8 +842,8 @@ func (p *persistentStorage) handleDDLJob(job *model.Job) error {
 	p.mu.Unlock()
 
 	// Bind view dependencies to the catalog at this DDL's commit, before storing
-	// the SQL. Current in-memory metadata omits newly created views, and replay
-	// must not depend on the latest catalog or on a changefeed's route rules.
+	// the SQL. Replay must not depend on the latest catalog or on a changefeed's
+	// route rules.
 	if job.Type == model.ActionCreateView && ddlEvent.TableInfo != nil && ddlEvent.TableInfo.View != nil {
 		resolve := newViewTableResolver(getSnapshotMeta(p.kvStorage, ddlEvent.FinishedTs))
 		if err := normalizeCreateViewQueryWithStoredSelect(&ddlEvent, resolve); err != nil {
@@ -1038,11 +1044,7 @@ func applyTxnOrderDDLPolicy(rawEvent *PersistedDDLEvent, tableFilter filter.Filt
 	if err := verify(schema, rawEvent.TableInfo); err != nil {
 		return err
 	}
-	for i, info := range rawEvent.MultipleTableInfos {
-		// Intermediate rename steps do not describe a table in the final schema.
-		if info != nil && info.ID == InvalidTableID {
-			continue
-		}
+	for i, info := range rawEvent.finalTableInfos() {
 		schema := rawEvent.SchemaName
 		if len(rawEvent.SchemaNames) > i {
 			schema = rawEvent.SchemaNames[i]

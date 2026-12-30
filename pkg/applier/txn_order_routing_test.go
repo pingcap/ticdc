@@ -115,6 +115,33 @@ func TestRedoMultiTablePartitionMetadata(t *testing.T) {
 	}
 }
 
+func TestRedoRenameChecksFinalPartitionedTableNames(t *testing.T) {
+	partitioned := func(id int64, name string) *common.TableInfo {
+		return common.WrapTableInfo("test", &model.TableInfo{
+			ID: id, Name: ast.NewCIStr(name), Partition: &model.PartitionInfo{Enable: true},
+		})
+	}
+	// The first and last pairs move the same table. The middle pair reuses its old name.
+	ddl := (&commonEvent.DDLEvent{
+		Type: byte(model.ActionRenameTables),
+		Query: "RENAME TABLE test.p TO test.ordered_tmp; RENAME TABLE test.q TO test.p; " +
+			"RENAME TABLE test.ordered_tmp TO test.p2",
+		MultipleTableInfos: []*common.TableInfo{
+			partitioned(11, "ordered_tmp"), partitioned(22, "p"), partitioned(11, "p2"),
+		},
+	}).ToRedoLog().RedoDDL
+
+	verify := func(rule string) error {
+		matcher, err := ordering.NewTxnOrderMatcher([]string{rule}, false)
+		require.NoError(t, err)
+		ap := &RedoApplier{txnOrderMatcher: matcher}
+		return ap.verifyTxnOrderDDL(t.Context(), ddl)
+	}
+	require.NoError(t, verify("test.ordered_tmp"))
+	require.ErrorContains(t, verify("test.p"), "does not support partitioned table test.p")
+	require.ErrorContains(t, verify("test.p2"), "does not support partitioned table test.p2")
+}
+
 func TestLegacyRedoRenameChecksEveryTable(t *testing.T) {
 	for _, tc := range []struct {
 		name                           string

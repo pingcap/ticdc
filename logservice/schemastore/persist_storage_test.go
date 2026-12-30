@@ -28,6 +28,7 @@ import (
 	"github.com/pingcap/log"
 	"github.com/pingcap/ticdc/pkg/common"
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
+	"github.com/pingcap/ticdc/pkg/config"
 	"github.com/pingcap/ticdc/pkg/filter"
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
@@ -3452,9 +3453,81 @@ func TestGCPersistStorage(t *testing.T) {
 	// TODO: test obsolete data can be removed
 }
 
+func TestDDLCatalogNamesOnReplay(t *testing.T) {
+	storage := newPersistentStorageForTest(t.TempDir(), []mockDBInfo{
+		{dbInfo: &model.DBInfo{ID: 1, Name: ast.NewCIStr("Sales")}},
+		{dbInfo: &model.DBInfo{ID: 2, Name: ast.NewCIStr("Archive")}},
+	})
+	t.Cleanup(func() { require.NoError(t, storage.close()) })
+
+	create := buildCreateTableJobForTest(1, 100, "Orders", 10)
+	create.Query = "CREATE TABLE Sales.Orders (a INT PRIMARY KEY, b INT)"
+	like := buildCreateTableJobForTest(1, 101, "Copy", 20)
+	like.Query = "CREATE TABLE Sales.Copy LIKE sales.orders"
+	rename := buildRenameTableJobForTest(2, 100, "History", 30, &model.InvolvingSchemaInfo{
+		Database: "sales", Table: "orders",
+	})
+	rename.Version = model.JobVersion2
+	rename.FillArgs(&model.RenameTableArgs{
+		OldSchemaID: 1, OldSchemaName: ast.NewCIStr("Sales"), NewTableName: ast.NewCIStr("History"),
+	})
+	rename.Query = "ALTER TABLE sales.orders RENAME TO archive.History"
+	batch := buildRenameTablesJobForTest(
+		[]int64{2, 1}, []int64{1, 2}, []int64{100, 101},
+		[]string{"Archive", "Sales"}, []string{"history", "copy"}, []string{"Past", "Backup"}, 40)
+	batch.Query = "RENAME TABLE archive.history TO sales.Past, sales.copy TO archive.Backup"
+	for _, job := range []*model.Job{create, like, rename, batch} {
+		require.NoError(t, storage.handleDDLJob(job))
+	}
+
+	// The catalog now contains only Sales.Past and Archive.Backup. Replay
+	// must still use the names that existed at the time of each DDL.
+	for _, tc := range []struct {
+		caseSensitive bool
+		rules         []string
+	}{
+		{true, []string{"Sales.Orders", "Sales.Copy", "Archive.History", "Sales.Past", "Archive.Backup"}},
+		{false, []string{"sales.*", "archive.*"}},
+	} {
+		f, err := filter.NewFilter(&config.FilterConfig{Rules: tc.rules}, "UTC", tc.caseSensitive, false)
+		require.NoError(t, err)
+		events, err := storage.fetchTableTriggerDDLEvents(f, nil, 0, 0, 10)
+		require.NoError(t, err)
+		require.Len(t, events, 4)
+		orders := commonEvent.SchemaTableName{SchemaName: "Sales", TableName: "Orders"}
+		require.ElementsMatch(t, []int64{common.DDLSpanTableID, 100}, events[1].BlockedTables.TableIDs)
+		require.Equal(t, []commonEvent.SchemaTableName{orders}, events[1].BlockedTableNames)
+		require.Equal(t, []commonEvent.SchemaTableName{orders}, events[2].BlockedTableNames)
+		require.Equal(t, []commonEvent.SchemaTableName{
+			{SchemaName: "Archive", TableName: "History"},
+			{SchemaName: "Sales", TableName: "Copy"},
+		}, events[3].BlockedTableNames)
+
+		names := commonEvent.NewTableSchemaStore(nil, common.KafkaSinkType, false)
+		var current []*commonEvent.SchemaTableName
+		for i := range events {
+			require.NoError(t, events[i].GetError())
+			names.AddEvent(&events[i])
+			current = names.GetAllTableNames(events[i].FinishedTs, false)
+		}
+		require.ElementsMatch(t, []*commonEvent.SchemaTableName{
+			{SchemaName: "Sales", TableName: "Past"},
+			{SchemaName: "Archive", TableName: "Backup"},
+		}, current)
+	}
+
+	// The case-sensitive rule sales.orders does not match Sales.Orders.
+	// Only the DDL dispatcher should participate in the barrier.
+	f, err := filter.NewFilter(&config.FilterConfig{Rules: []string{"Sales.Copy", "sales.orders"}}, "UTC", true, false)
+	require.NoError(t, err)
+	events, err := storage.fetchTableTriggerDDLEvents(f, nil, 10, 20, 1)
+	require.NoError(t, err)
+	require.Len(t, events, 1)
+	require.Equal(t, []int64{common.DDLSpanTableID}, events[0].BlockedTables.TableIDs)
+}
+
 func TestRenameTable(t *testing.T) {
-	// Case: query specifies both old and new schema; use query for old schema/table.
-	// use t;
+	// The SQL omits the source schema. InvolvingSchemaInfo identifies it as t.
 	job := buildRenameTableJobForTest(100, 101, "t1", 101, &model.InvolvingSchemaInfo{
 		Database: "t",
 		Table:    "t3",
@@ -3474,13 +3547,13 @@ func TestRenameTable(t *testing.T) {
 	})
 	assert.Equal(t, "RENAME TABLE `t`.`t3` TO `test`.`t1`", ddl.Query)
 
-	// Case: same-schema rename, query omits schema; fallback to InvolvingSchemaInfo.
+	// The statement omits the schema and uses a different spelling of the old name.
 	// use test;
 	job = buildRenameTableJobForTest(100, 101, "t2", 100, &model.InvolvingSchemaInfo{
 		Database: "test",
 		Table:    "t1",
 	})
-	job.Query = "RENAME TABLE t1 TO t2"
+	job.Query = "RENAME TABLE T1 TO t2"
 	ddl, _ = buildPersistedDDLEventForRenameTable(buildPersistedDDLEventFuncArgs{
 		job: job,
 		databaseMap: map[int64]*BasicDatabaseInfo{
@@ -3779,36 +3852,348 @@ func TestBuildPersistedDDLEventForRenameTablesFallbackOldTableName(t *testing.T)
 }
 
 func TestBuildPersistedDDLEventForRenameTablesCyclicRename(t *testing.T) {
-	// Simulate: rename table a to c, b to a, c to b.
-	// Table c only exists as a temporary name inside this statement.
+	// The last pair refers to the temporary name created by the first pair.
 	job := buildRenameTablesJobForTest(
 		[]int64{100, 100, 100},
 		[]int64{100, 100, 100},
-		[]int64{200, 201, 201},
-		[]string{"test", "test", "test"},
+		[]int64{200, 201, 200},
+		[]string{"Sales", "Sales", "Sales"},
 		[]string{"", "", ""},
-		[]string{"c", "a", "b"},
+		[]string{"C", "A", "B"},
 		1010,
 	)
-	job.Query = "RENAME TABLE `test`.`a` TO `test`.`c`, `test`.`b` TO `test`.`a`, `test`.`c` TO `test`.`b`"
+	job.Query = "RENAME TABLE Sales.a TO Sales.C, Sales.b TO Sales.A, Sales.c TO Sales.B"
+	// Both entries for table 200 carry its final name.
+	job.BinlogInfo.MultipleTableInfos[0].Name = ast.NewCIStr("B")
 
-	ddl, _ := buildPersistedDDLEventForRenameTables(buildPersistedDDLEventFuncArgs{
+	raw, err := buildPersistedDDLEventForRenameTables(buildPersistedDDLEventFuncArgs{
 		job: job,
 		databaseMap: map[int64]*BasicDatabaseInfo{
-			100: {Name: "test", Tables: map[int64]bool{200: true, 201: true}},
+			100: {Name: "Sales", Tables: map[int64]bool{200: true, 201: true}},
 		},
 		tableMap: map[int64]*BasicTableInfo{
-			200: {SchemaID: 100, Name: "a"},
-			201: {SchemaID: 100, Name: "b"},
+			200: {SchemaID: 100, Name: "A"},
+			201: {SchemaID: 100, Name: "B"},
 		},
 	})
+	require.NoError(t, err)
+	require.Equal(t,
+		"RENAME TABLE `Sales`.`A` TO `Sales`.`C`;"+
+			"RENAME TABLE `Sales`.`B` TO `Sales`.`A`;"+
+			"RENAME TABLE `Sales`.`C` TO `Sales`.`B`;",
+		raw.Query)
 
-	assert.Equal(t,
-		"RENAME TABLE `test`.`a` TO `test`.`c`;"+
-			"RENAME TABLE `test`.`b` TO `test`.`a`;"+
-			"RENAME TABLE `test`.`c` TO `test`.`b`;",
-		ddl.Query)
-	assert.Equal(t, []string{"a", "b", "c"}, ddl.ExtraTableNames)
+	ddl, ok, err := buildDDLEventForRenameTables(&raw, nil, common.DDLSpanTableID)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.NoError(t, ddl.GetError())
+	require.ElementsMatch(t, []int64{common.DDLSpanTableID, 200, 201}, ddl.BlockedTables.TableIDs)
+	require.Nil(t, ddl.NeedDroppedTables)
+	events := ddl.GetEvents()
+	require.Len(t, events, 3)
+	for i, pair := range []struct {
+		id             int64
+		source, target string
+	}{{200, "A", "C"}, {201, "B", "A"}, {200, "C", "B"}} {
+		require.Equal(t, pair.id, events[i].GetTableID())
+		require.Equal(t, pair.source, events[i].ExtraTableName)
+		require.Equal(t, pair.target, events[i].TableName)
+		require.Equal(t, pair.target, events[i].TableInfo.GetTableName())
+	}
+	require.Equal(t, "B", job.BinlogInfo.MultipleTableInfos[0].Name.O)
+
+	names := commonEvent.NewTableSchemaStore(nil, common.KafkaSinkType, false)
+	names.AddEvent(&ddl)
+	require.ElementsMatch(t, []*commonEvent.SchemaTableName{
+		{SchemaName: "Sales", TableName: "A"},
+		{SchemaName: "Sales", TableName: "B"},
+	}, names.GetAllTableNames(ddl.FinishedTs, false))
+
+	// TiCDC rejects a rename when only its destination matches the filter.
+	for _, tc := range []struct {
+		name  string
+		rules []string
+	}{
+		{"A to C when only C matches", []string{"Sales.C"}},
+		{"B to A when B is excluded", []string{"Sales.*", "!Sales.B"}},
+		{"A to C to B when C is excluded", []string{"Sales.*", "!Sales.C"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, err := filter.NewFilter(&config.FilterConfig{Rules: tc.rules}, "UTC", true, false)
+			require.NoError(t, err)
+			filtered, ok, err := buildDDLEventForRenameTables(&raw, f, common.DDLSpanTableID)
+			require.NoError(t, err)
+			require.True(t, ok)
+			require.ErrorContains(t, filtered.GetError(), "ErrSyncRenameTableFailed")
+		})
+	}
+}
+
+func TestRenameTablesLeaveFilterAtIntermediateName(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		table       *model.TableInfo
+		physicalIDs []int64
+	}{
+		{"ordinary table", newEligibleTableInfoForTest(200, "A"), []int64{200}},
+		{
+			"partitioned table",
+			newEligiblePartitionTableInfoForTest(200, "A", []model.PartitionDefinition{{ID: 201}, {ID: 202}}),
+			[]int64{201, 202},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			storage := newPersistentStorageForTest(t.TempDir(), []mockDBInfo{{
+				dbInfo: &model.DBInfo{ID: 100, Name: ast.NewCIStr("Sales")},
+				tables: []*model.TableInfo{tc.table},
+			}})
+			t.Cleanup(func() { require.NoError(t, storage.close()) })
+			f, err := filter.NewFilter(&config.FilterConfig{
+				Rules: []string{"Sales.A", "Sales.tmp"},
+			}, "UTC", true, false)
+			require.NoError(t, err)
+
+			job := buildRenameTablesJobForTest(
+				[]int64{100, 100}, []int64{100, 100}, []int64{200, 200},
+				[]string{"Sales", "Sales"}, []string{"A", "tmp"}, []string{"Tmp", "B"}, 10)
+			job.Query = "RENAME TABLE Sales.A TO Sales.Tmp, Sales.tmp TO Sales.B"
+			// TiDB reports the final table definition for both steps.
+			for i := range job.BinlogInfo.MultipleTableInfos {
+				info := tc.table.Clone()
+				info.Name = ast.NewCIStr("B")
+				job.BinlogInfo.MultipleTableInfos[i] = info
+			}
+			require.NoError(t, storage.handleDDLJob(job))
+
+			events, err := storage.fetchTableTriggerDDLEvents(f, nil, 0, 10, 10)
+			require.NoError(t, err)
+			require.Len(t, events, 1)
+			ddl := &events[0]
+			require.NoError(t, ddl.GetError())
+			// Sales.tmp in the SQL refers to Sales.Tmp, which does not match the case-sensitive rule.
+			require.Equal(t, "RENAME TABLE `Sales`.`A` TO `Sales`.`Tmp`;", ddl.Query)
+			require.NotNil(t, ddl.BlockedTables)
+			require.Equal(t, commonEvent.InfluenceTypeNormal, ddl.BlockedTables.InfluenceType)
+			require.ElementsMatch(t, append([]int64{common.DDLSpanTableID}, tc.physicalIDs...), ddl.BlockedTables.TableIDs)
+			require.NotNil(t, ddl.NeedDroppedTables)
+			require.Equal(t, commonEvent.InfluenceTypeNormal, ddl.NeedDroppedTables.InfluenceType)
+			require.ElementsMatch(t, tc.physicalIDs, ddl.NeedDroppedTables.TableIDs)
+
+			for _, id := range tc.physicalIDs {
+				tableEvents, err := storage.fetchTableDDLEvents(common.NewDispatcherID(), id, f, nil, 0, 10)
+				require.NoError(t, err)
+				require.Len(t, tableEvents, 1)
+				require.NoError(t, tableEvents[0].GetError())
+				require.Equal(t, ddl.BlockedTables, tableEvents[0].BlockedTables)
+				require.Equal(t, ddl.NeedDroppedTables, tableEvents[0].NeedDroppedTables)
+				require.NotNil(t, tableEvents[0].TableInfo)
+				require.Equal(t, "B", tableEvents[0].TableInfo.GetTableName())
+			}
+		})
+	}
+}
+
+func TestInterleavedRenamesAcrossSchemas(t *testing.T) {
+	storage := newPersistentStorageForTest(t.TempDir(), []mockDBInfo{
+		{
+			dbInfo: &model.DBInfo{ID: 100, Name: ast.NewCIStr("Sales")},
+			tables: []*model.TableInfo{newEligibleTableInfoForTest(200, "A")},
+		},
+		{
+			dbInfo: &model.DBInfo{ID: 101, Name: ast.NewCIStr("Archive")},
+			tables: []*model.TableInfo{newEligibleTableInfoForTest(300, "C")},
+		},
+	})
+	t.Cleanup(func() { require.NoError(t, storage.close()) })
+	f, err := filter.NewFilter(&config.FilterConfig{
+		Rules: []string{"Sales.A", "Archive.C", "Sales.Tmp", "Sales.D"},
+		EventFilters: []*config.EventFilterRule{{
+			Matcher:   []string{"Sales.A"},
+			IgnoreSQL: []string{"^RENAME TABLE"},
+		}},
+	}, "UTC", true, false)
+	require.NoError(t, err)
+
+	// Both tables use Tmp in different schemas. Only table 300 remains in the filter.
+	job := buildRenameTablesJobForTest(
+		[]int64{100, 101, 101, 100}, []int64{101, 100, 101, 100}, []int64{200, 300, 200, 300},
+		[]string{"Sales", "Archive", "Archive", "Sales"}, []string{"A", "C", "Tmp", "Tmp"},
+		[]string{"Tmp", "Tmp", "B", "D"}, 10)
+	job.Query = "RENAME TABLE Sales.A TO Archive.Tmp, Archive.C TO Sales.Tmp, " +
+		"Archive.Tmp TO Archive.B, Sales.Tmp TO Sales.D"
+	job.BinlogInfo.MultipleTableInfos[0].Name = ast.NewCIStr("B")
+	job.BinlogInfo.MultipleTableInfos[1].Name = ast.NewCIStr("D")
+	require.NoError(t, storage.handleDDLJob(job))
+
+	events, err := storage.fetchTableTriggerDDLEvents(f, nil, 0, 10, 10)
+	require.NoError(t, err)
+	require.Len(t, events, 1)
+	ddl := &events[0]
+	require.NoError(t, ddl.GetError())
+	require.NotNil(t, ddl.BlockedTables)
+	require.ElementsMatch(t, []int64{common.DDLSpanTableID, 200, 300}, ddl.BlockedTables.TableIDs)
+	require.ElementsMatch(t, []commonEvent.SchemaTableName{
+		{SchemaName: "Sales", TableName: "A"},
+		{SchemaName: "Archive", TableName: "C"},
+	}, ddl.BlockedTableNames)
+	require.NotNil(t, ddl.NeedDroppedTables)
+	require.Equal(t, []int64{200}, ddl.NeedDroppedTables.TableIDs)
+	require.Equal(t, []commonEvent.SchemaIDChange{
+		{TableID: 300, OldSchemaID: 101, NewSchemaID: 100},
+	}, ddl.UpdatedSchemas)
+
+	// Ignoring the SQL for A must preserve its removal and leave the two
+	// emitted statements aligned with their respective source names.
+	pairs := ddl.GetEvents()
+	require.Len(t, pairs, 2)
+	require.Equal(t, "C", pairs[0].ExtraTableName)
+	require.Equal(t, "Tmp", pairs[1].ExtraTableName)
+	require.Contains(t, ddl.TableNameChange.DropName, commonEvent.SchemaTableName{SchemaName: "Sales", TableName: "A"})
+	require.Equal(t, []commonEvent.SchemaTableName{{SchemaName: "Sales", TableName: "D"}}, ddl.TableNameChange.AddName)
+}
+
+func TestRenameTablesAcrossSchemasThenDropSource(t *testing.T) {
+	storage := newPersistentStorageForTest(t.TempDir(), []mockDBInfo{
+		{
+			dbInfo: &model.DBInfo{ID: 100, Name: ast.NewCIStr("Sales")},
+			tables: []*model.TableInfo{newEligibleTableInfoForTest(200, "A")},
+		},
+		{dbInfo: &model.DBInfo{ID: 101, Name: ast.NewCIStr("Archive")}},
+	})
+	t.Cleanup(func() { require.NoError(t, storage.close()) })
+	f, err := filter.NewFilter(&config.FilterConfig{
+		Rules: []string{"Sales.A", "Archive.Tmp", "Archive.B"},
+	}, "UTC", true, false)
+	require.NoError(t, err)
+
+	rename := buildRenameTablesJobForTest(
+		[]int64{100, 101}, []int64{101, 101}, []int64{200, 200},
+		[]string{"Sales", "Archive"}, []string{"A", "tmp"}, []string{"Tmp", "B"}, 10)
+	rename.Query = "RENAME TABLE Sales.A TO Archive.Tmp, Archive.tmp TO Archive.B"
+	// TiDB reports the final name for both steps.
+	rename.BinlogInfo.MultipleTableInfos[0].Name = ast.NewCIStr("B")
+	require.NoError(t, storage.handleDDLJob(rename))
+	require.NotContains(t, storage.databaseMap[100].Tables, int64(200))
+	require.Contains(t, storage.databaseMap[101].Tables, int64(200))
+
+	drop := buildDropSchemaJobForTest(100, 20)
+	drop.BinlogInfo.DBInfo.Name = ast.NewCIStr("Sales")
+	drop.Query = "DROP DATABASE Sales"
+	require.NoError(t, storage.handleDDLJob(drop))
+	require.Equal(t, &BasicTableInfo{SchemaID: 101, Name: "B"}, storage.tableMap[200])
+
+	events, err := storage.fetchTableTriggerDDLEvents(f, nil, 0, 0, 10)
+	require.NoError(t, err)
+	require.Len(t, events, 2)
+	require.NoError(t, events[0].GetError())
+	require.Equal(t, []commonEvent.SchemaIDChange{
+		{TableID: 200, OldSchemaID: 100, NewSchemaID: 101},
+	}, events[0].UpdatedSchemas)
+	store := commonEvent.NewTableSchemaStore(nil, common.MysqlSinkType, false)
+	store.TableIDStore.Add(100, 200)
+	store.AddEvent(&events[0])
+	store.AddEvent(&events[1])
+	require.Equal(t, []int64{200}, store.GetNormalTableIdsByDB(101))
+
+	// Replaying the persisted DDLs must also preserve Archive.B.
+	tables, err := storage.getAllPhysicalTables(20, f, nil)
+	require.NoError(t, err)
+	require.Len(t, tables, 1)
+	require.Equal(t, int64(200), tables[0].TableID)
+	require.Equal(t, int64(101), tables[0].SchemaID)
+	require.Equal(t, &commonEvent.SchemaTableName{SchemaName: "Archive", TableName: "B"}, tables[0].SchemaTableName)
+}
+
+func TestRenameTablesReturnToCatalogName(t *testing.T) {
+	helper := commonEvent.NewEventTestHelper(t)
+	t.Cleanup(helper.Close)
+	storage := newPersistentStorageForTest(t.TempDir(), nil)
+	t.Cleanup(func() { require.NoError(t, storage.close()) })
+
+	db := helper.DDL2Job("CREATE DATABASE Sales")
+	require.NoError(t, storage.handleDDLJob(db))
+	create := helper.DDL2Job("CREATE TABLE Sales.A (id INT PRIMARY KEY)")
+	require.NoError(t, storage.handleDDLJob(create))
+	rename := helper.DDL2Job("RENAME TABLE Sales.a TO Sales.Tmp, Sales.Tmp TO Sales.A")
+	// DDL2Job reconstructs the arguments for multi-table renames in V1 format.
+	rename.Version = model.JobVersion1
+	require.NoError(t, storage.handleDDLJob(rename))
+
+	// The SQL refers to Sales.a, but the table was created as Sales.A.
+	f, err := filter.NewFilter(&config.FilterConfig{Rules: []string{"Sales.a"}}, "UTC", true, false)
+	require.NoError(t, err)
+	events, err := storage.fetchTableTriggerDDLEvents(f, nil, db.BinlogInfo.FinishedTS, 0, 10)
+	require.NoError(t, err)
+	require.Empty(t, events)
+
+	f, err = filter.NewFilter(&config.FilterConfig{Rules: []string{"Sales.A", "Sales.Tmp"}}, "UTC", true, false)
+	require.NoError(t, err)
+	events, err = storage.fetchTableTriggerDDLEvents(f, nil, create.BinlogInfo.FinishedTS, 0, 10)
+	require.NoError(t, err)
+	require.Len(t, events, 1)
+	ddl := &events[0]
+	require.NoError(t, ddl.GetError())
+	require.Equal(t, "RENAME TABLE `Sales`.`A` TO `Sales`.`Tmp`;"+
+		"RENAME TABLE `Sales`.`Tmp` TO `Sales`.`A`;", ddl.Query)
+	require.NotNil(t, ddl.BlockedTables)
+	require.ElementsMatch(t, []int64{common.DDLSpanTableID, create.TableID}, ddl.BlockedTables.TableIDs)
+	require.Nil(t, ddl.NeedDroppedTables)
+}
+
+func TestRenameTablesWithPostRenameSnapshot(t *testing.T) {
+	job := buildRenameTablesJobForTest(
+		[]int64{100, 101}, []int64{101, 100}, []int64{200, 200},
+		[]string{"Sales", "Archive"}, []string{"a", "tmp"}, []string{"Tmp", "A"}, 1010)
+	job.Query = "RENAME TABLE Sales.a TO Archive.Tmp, Archive.tmp TO Sales.A"
+	job.RealStartTS, job.StartTS = 990, 1005
+	for i := range job.BinlogInfo.MultipleTableInfos {
+		job.BinlogInfo.MultipleTableInfos[i] = newEligiblePartitionTableInfoForTest(
+			200, "A", []model.PartitionDefinition{{ID: 201}, {ID: 202}})
+		job.BinlogInfo.MultipleTableInfos[i].Revision = 5
+	}
+
+	args := buildPersistedDDLEventFuncArgs{
+		job:               job,
+		catalogSnapshotTs: 1000,
+		databaseMap: map[int64]*BasicDatabaseInfo{
+			100: {Name: "Sales"},
+			101: {Name: "Archive"},
+		},
+		tableMap: map[int64]*BasicTableInfo{200: {SchemaID: 100, Name: "A", snapshotRevision: 5}},
+	}
+	// The snapshot already contains Sales.A, but the first step renames Sales.a.
+	raw, err := buildPersistedDDLEventForRenameTables(args)
+	require.NoError(t, err)
+	require.Equal(t, []string{"a", "Tmp"}, raw.ExtraTableNames)
+	require.Equal(t, "RENAME TABLE `Sales`.`a` TO `Archive`.`Tmp`;"+
+		"RENAME TABLE `Archive`.`Tmp` TO `Sales`.`A`;", raw.Query)
+
+	ddl, ok, err := buildDDLEventForRenameTables(&raw, nil, 201)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Empty(t, ddl.UpdatedSchemas)
+	require.Len(t, ddl.MultipleTableInfos, 2)
+	require.Equal(t, "Tmp", ddl.MultipleTableInfos[0].GetTableName())
+	require.NotNil(t, ddl.TableInfo)
+	require.Equal(t, "A", ddl.TableInfo.GetTableName())
+	require.Equal(t, []commonEvent.SchemaTableName{
+		{SchemaName: "Sales", TableName: "A"},
+	}, ddl.TableNameChange.AddName)
+
+	// Older TiDB versions can leave the revision unchanged on rename.
+	// A snapshot taken before the job started still has the source name.
+	args.catalogSnapshotTs = 980
+	raw, err = buildPersistedDDLEventForRenameTables(args)
+	require.NoError(t, err)
+	require.Equal(t, []string{"A", "Tmp"}, raw.ExtraTableNames)
+
+	// A lower revision identifies a snapshot taken while the first step
+	// was running, before the renamed table became visible.
+	args.catalogSnapshotTs = 1000
+	args.tableMap[200].snapshotRevision = 3
+	raw, err = buildPersistedDDLEventForRenameTables(args)
+	require.NoError(t, err)
+	require.Equal(t, []string{"A", "Tmp"}, raw.ExtraTableNames)
 }
 
 func TestBuildPersistedDDLEventForRenameTablesPreferQueryNames(t *testing.T) {
@@ -4146,13 +4531,11 @@ func TestParseRenameTablesQueryInfos(t *testing.T) {
 				{
 					oldSchemaName: "db1",
 					oldTableName:  "t1",
-					newSchemaName: "db2",
 					newTableName:  "t2",
 				},
 				{
 					oldSchemaName: "db1",
 					oldTableName:  "t3",
-					newSchemaName: "db2",
 					newTableName:  "t4",
 				},
 			},
@@ -4165,7 +4548,6 @@ func TestParseRenameTablesQueryInfos(t *testing.T) {
 				{
 					oldSchemaName: "",
 					oldTableName:  "t1",
-					newSchemaName: "",
 					newTableName:  "t2",
 				},
 			},
@@ -4196,6 +4578,42 @@ func TestParseRenameTablesQueryInfos(t *testing.T) {
 			assert.Equal(t, tc.parsed, parsed)
 			assert.Equal(t, tc.expected, got)
 		})
+	}
+}
+
+func TestViewDDLCatalogNames(t *testing.T) {
+	helper := commonEvent.NewEventTestHelper(t)
+	t.Cleanup(helper.Close)
+	storage := newPersistentStorageForTest(t.TempDir(), nil)
+	t.Cleanup(func() { require.NoError(t, storage.close()) })
+	storage.kvStorage = helper.Storage()
+	db := helper.DDL2Job("CREATE DATABASE Sales")
+	require.NoError(t, storage.handleDDLJob(db))
+	create := helper.DDL2Job("CREATE VIEW Sales.OpenOrders AS SELECT 1 AS id")
+	require.NoError(t, storage.handleDDLJob(create))
+	rename := helper.DDL2Job("RENAME TABLE sales.openorders TO sales.ClosedOrders")
+	require.NoError(t, storage.handleDDLJob(rename))
+	assertPhysicalTableIDs(t, storage, rename.BinlogInfo.FinishedTS, nil)
+	drop := helper.DDL2Job("DROP VIEW sales.closedorders")
+	require.NoError(t, storage.handleDDLJob(drop))
+	require.NotContains(t, storage.tableMap, create.TableID)
+
+	for _, tc := range []struct {
+		caseSensitive bool
+		rule          string
+	}{
+		{true, "Sales.*Orders"},
+		{false, "sales.*orders"},
+	} {
+		f, err := filter.NewFilter(&config.FilterConfig{Rules: []string{tc.rule}}, "UTC", tc.caseSensitive, false)
+		require.NoError(t, err)
+		events, err := storage.fetchTableTriggerDDLEvents(f, nil, db.BinlogInfo.FinishedTS, 0, 10)
+		require.NoError(t, err)
+		require.Len(t, events, 3)
+		require.Equal(t, "OpenOrders", events[0].TableName)
+		require.NoError(t, events[1].GetError())
+		require.Equal(t, "OpenOrders", events[1].ExtraTableName)
+		require.Equal(t, "DROP VIEW `Sales`.`ClosedOrders`", events[2].Query)
 	}
 }
 
@@ -4384,6 +4802,17 @@ func TestBuildDDLEventForNewTableDDL_CreateTableLikeBlockedTableNames(t *testing
 	}
 }
 
+func TestCatalogIdentifierMatching(t *testing.T) {
+	// TiDB treats "ſ" (U+017F, long s) and "s" as distinct identifiers.
+	dbs := map[int64]*BasicDatabaseInfo{1: {Name: "ſ"}}
+	tables := map[int64]*BasicTableInfo{10: {SchemaID: 1, Name: "ſ"}}
+	_, ok := findSchemaIDByName(dbs, "s")
+	require.False(t, ok)
+	_, ok = findTableIDByName(tables, 1, "s")
+	require.False(t, ok)
+	require.Equal(t, "s", renameSourceName(tables[10], 1, "s"))
+}
+
 func TestBuildPersistedDDLEventForCreateTableLikeSetsReferTableID(t *testing.T) {
 	cases := []struct {
 		name            string
@@ -4409,13 +4838,14 @@ func TestBuildPersistedDDLEventForCreateTableLikeSetsReferTableID(t *testing.T) 
 			query:           "CREATE TABLE `b` LIKE `A`",
 			partitionIDs:    nil,
 			expectedReferID: 101,
+			expectedQuery:   "CREATE TABLE `b` LIKE `a`",
 		},
 		{
 			name:            "refer schema and table names with different case",
 			query:           "CREATE TABLE `b` LIKE `TeSt`.`A`",
 			partitionIDs:    nil,
 			expectedReferID: 101,
-			expectedQuery:   "CREATE TABLE `b` LIKE `TeSt`.`A`",
+			expectedQuery:   "CREATE TABLE `b` LIKE `test`.`a`",
 		},
 	}
 
@@ -4442,6 +4872,7 @@ func TestBuildPersistedDDLEventForCreateTableLikeSetsReferTableID(t *testing.T) 
 			partitionMap: partitionMap,
 		})
 		require.Equal(t, tc.expectedReferID, ddl.ExtraTableID, tc.name)
+		require.Equal(t, tc.query, ddl.queryForFilter(), tc.name)
 		if tc.expectedQuery != "" {
 			require.Equal(t, tc.expectedQuery, ddl.Query, tc.name)
 		}
@@ -4889,12 +5320,13 @@ func TestBuildSchemaAndViewDDLEvents(t *testing.T) {
 		helper := commonEvent.NewEventTestHelper(t)
 		t.Cleanup(helper.Close)
 		helper.DDL2Job("CREATE DATABASE view_lifecycle")
-		create := helper.DDL2Job("CREATE VIEW view_lifecycle.v AS SELECT 1 AS id")
-		replace := helper.DDL2Job("CREATE OR REPLACE VIEW view_lifecycle.v AS SELECT 2 AS id")
+		src := helper.DDL2Job("CREATE TABLE view_lifecycle.src (id INT PRIMARY KEY)")
+		create := helper.DDL2Job("CREATE VIEW view_lifecycle.openorders AS SELECT id FROM view_lifecycle.src")
+		replace := helper.DDL2Job("CREATE OR REPLACE VIEW view_lifecycle.OpenOrders AS SELECT 2 AS id")
 		path := t.TempDir()
 		storage := newPersistentStorageForTest(path, []mockDBInfo{{
 			dbInfo: &model.DBInfo{ID: create.SchemaID, Name: ast.NewCIStr("view_lifecycle")},
-			tables: []*model.TableInfo{create.BinlogInfo.TableInfo},
+			tables: []*model.TableInfo{src.BinlogInfo.TableInfo, create.BinlogInfo.TableInfo},
 		}})
 		t.Cleanup(func() { require.NoError(t, storage.close()) })
 		storage.kvStorage = helper.Storage()
@@ -4904,7 +5336,67 @@ func TestBuildSchemaAndViewDDLEvents(t *testing.T) {
 		require.NoError(t, storage.close())
 		storage = loadPersistentStorageFromPathForTest(path, replace.BinlogInfo.FinishedTS+1)
 		require.NotContains(t, storage.tableMap, create.TableID)
-		assertPhysicalTableIDs(t, storage, replace.BinlogInfo.FinishedTS, nil)
+		require.Contains(t, storage.tableMap, replace.TableID)
+		require.Equal(t, "OpenOrders", storage.tableMap[replace.TableID].Name)
+		assertPhysicalTableIDs(t, storage, replace.BinlogInfo.FinishedTS, []int64{src.TableID})
+
+		for _, tc := range []struct {
+			name, rule       string
+			action           model.ActionType
+			ignoreSQL        bool
+			replacedViewName string
+		}{
+			{"old name only", "view_lifecycle.openorders", model.ActionDropView, false, ""},
+			{"new name only", "view_lifecycle.OpenOrders", model.ActionCreateView, false, ""},
+			{"both names", "view_lifecycle.*", model.ActionCreateView, false, "openorders"},
+			{"neither name", "view_lifecycle.other", model.ActionNone, false, ""},
+			{"ignore replacement", "view_lifecycle.openorders", model.ActionDropView, true, ""},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg := &config.FilterConfig{Rules: []string{"view_lifecycle.src", tc.rule}}
+				if tc.ignoreSQL {
+					cfg.EventFilters = []*config.EventFilterRule{{
+						Matcher: []string{tc.rule}, IgnoreSQL: []string{"^CREATE OR REPLACE"},
+					}}
+				}
+				f, err := filter.NewFilter(cfg, "UTC", true, false)
+				require.NoError(t, err)
+				events, err := storage.fetchTableTriggerDDLEvents(f, nil, 0, 0, 10)
+				require.NoError(t, err)
+				tableEvents, err := storage.fetchTableDDLEvents(
+					common.NewDispatcherID(), src.TableID, f, nil, 0, replace.BinlogInfo.FinishedTS)
+				require.NoError(t, err)
+				if tc.action == model.ActionNone {
+					require.Empty(t, events)
+					require.Empty(t, tableEvents)
+					return
+				}
+				require.Len(t, events, 1)
+				ddl := &events[0]
+				require.NotNil(t, ddl.TableInfo)
+				require.NotNil(t, ddl.BlockedTables)
+				require.Equal(t, tc.action, ddl.GetDDLType())
+				require.Equal(t, tc.ignoreSQL, ddl.NotSync)
+				require.Equal(t, tc.replacedViewName, ddl.ReplacedViewName)
+				require.Equal(t, ddl.TableName, ddl.TableInfo.GetTableName())
+				if tc.action == model.ActionDropView {
+					require.Equal(t, create.TableID, ddl.GetTableID())
+					require.Equal(t, "openorders", ddl.TableName)
+					require.Equal(t, "DROP VIEW `view_lifecycle`.`openorders`", ddl.Query)
+					require.Equal(t, commonEvent.InfluenceTypeNormal, ddl.BlockedTables.InfluenceType)
+					require.Equal(t, []int64{common.DDLSpanTableID}, ddl.BlockedTables.TableIDs)
+					require.Empty(t, tableEvents)
+				} else {
+					require.Equal(t, replace.TableID, ddl.GetTableID())
+					require.Equal(t, "OpenOrders", ddl.TableName)
+					require.Contains(t, ddl.Query, "OR REPLACE")
+					require.Equal(t, commonEvent.InfluenceTypeAll, ddl.BlockedTables.InfluenceType)
+					require.Len(t, tableEvents, 1)
+					require.Equal(t, ddl.Query, tableEvents[0].Query)
+					require.Equal(t, tc.replacedViewName, tableEvents[0].ReplacedViewName)
+				}
+			})
+		}
 	})
 	t.Run("recover schema with view", func(t *testing.T) {
 		view := newEligibleTableInfoForTest(500, "v")

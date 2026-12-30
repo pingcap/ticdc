@@ -258,6 +258,10 @@ func NewSchemaIDToDispatchers() *SchemaIDToDispatchers {
 func (s *SchemaIDToDispatchers) Set(schemaID int64, dispatcherID common.DispatcherID) {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
+	s.setLocked(schemaID, dispatcherID)
+}
+
+func (s *SchemaIDToDispatchers) setLocked(schemaID int64, dispatcherID common.DispatcherID) {
 	if _, ok := s.m[schemaID]; !ok {
 		s.m[schemaID] = make(map[common.DispatcherID]interface{})
 	}
@@ -272,15 +276,22 @@ func (s *SchemaIDToDispatchers) Delete(schemaID int64, dispatcherID common.Dispa
 	}
 }
 
-func (s *SchemaIDToDispatchers) Update(oldSchemaID int64, newSchemaID int64) {
+func (s *SchemaIDToDispatchers) Update(oldSchemaID, newSchemaID int64, dispatcherID common.DispatcherID) {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
-	if _, ok := s.m[oldSchemaID]; ok {
-		s.m[newSchemaID] = s.m[oldSchemaID]
-		delete(s.m, oldSchemaID)
-	} else {
+	dispatchers, ok := s.m[oldSchemaID]
+	if !ok {
 		log.Error("schemaID not found", zap.Any("schemaID", oldSchemaID))
+		return
 	}
+	if _, ok := dispatchers[dispatcherID]; !ok {
+		return
+	}
+	delete(dispatchers, dispatcherID)
+	if len(dispatchers) == 0 {
+		delete(s.m, oldSchemaID)
+	}
+	s.setLocked(newSchemaID, dispatcherID)
 }
 
 func (s *SchemaIDToDispatchers) GetDispatcherIDs(schemaID int64) []common.DispatcherID {

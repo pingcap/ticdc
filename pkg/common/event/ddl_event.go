@@ -74,6 +74,10 @@ type DDLEvent struct {
 	ExtraSchemaName string `json:"extra_schema_name"`
 	ExtraTableName  string `json:"extra_table_name"`
 
+	// ReplacedViewName identifies the previous view in SchemaName when both
+	// spellings are replicated. Routing must keep them on the same target.
+	ReplacedViewName string `json:"replaced_view_name,omitempty"`
+
 	// target related fields carry routed names.
 	// They are set after the unmarshal, so no need to be serialized.
 	targetSchemaName      string `json:"-"`
@@ -582,6 +586,7 @@ func NewRoutedDDLEvent(
 		TableName:             d.TableName,
 		ExtraSchemaName:       d.ExtraSchemaName,
 		ExtraTableName:        d.ExtraTableName,
+		ReplacedViewName:      d.ReplacedViewName,
 		targetSchemaName:      targetSchemaName,
 		targetTableName:       targetTableName,
 		targetExtraSchemaName: targetExtraSchemaName,

@@ -51,7 +51,8 @@ type PersistedDDLEvent struct {
 	// - for RenameTable, it is the table name of the old table
 	ExtraTableName string `msg:"extra_table_name"`
 
-	// the following fields are only used for RenameTables
+	// Each RENAME pair records its source and destination in statement order.
+	// Pairs for the same table share the table ID in MultipleTableInfos.
 	SchemaIDs        []int64  `msg:"schema_ids"`
 	SchemaNames      []string `msg:"schema_names"`
 	ExtraSchemaIDs   []int64  `msg:"extra_schema_ids"`
@@ -146,6 +147,10 @@ type BasicDatabaseInfo struct {
 type BasicTableInfo struct {
 	SchemaID int64
 	Name     string
+	// Views are tracked by name for DDLs and have no physical dispatcher.
+	IsView bool
+	// The table revision in the initial snapshot, before replaying DDLs.
+	snapshotRevision uint64
 }
 
 type BasicPartitionInfo map[int64]interface{}
