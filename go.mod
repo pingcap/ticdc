@@ -63,6 +63,7 @@ require (
 	github.com/pierrec/lz4/v4 v4.1.33
 	github.com/pingcap/errors v0.11.5-0.20250523034308-74f78ae071ee
 	github.com/pingcap/failpoint v0.0.0-20240528011301-b51a646c7c86
+<<<<<<< HEAD
 	github.com/pingcap/kvproto v0.0.0-20261026071505-70b5775c3362
 	github.com/pingcap/log v1.1.1-0.20250917021125-19901e015dc9
 	github.com/pingcap/sysutil v1.0.1-0.20240311050922-ae81ee01f3a5
@@ -70,6 +71,15 @@ require (
 	github.com/pingcap/tidb-dashboard v0.0.0-20260603054940-9e92195886c3
 	github.com/pingcap/tidb/pkg/parser v0.0.0-20261118190421-17662441aa23
 	github.com/pingcap/tiflow v0.0.0-20261222112357-cf36e62e014b
+=======
+	github.com/pingcap/kvproto v0.0.0-20261210054847-a97a75c2105a
+	github.com/pingcap/log v1.1.1-0.20261007233122-0034994d1a22
+	github.com/pingcap/sysutil v1.0.1-0.20240311050922-ae81ee01f3a5
+	github.com/pingcap/tidb v1.1.0-beta.0.20261229040127-c782b25617bf
+	github.com/pingcap/tidb-dashboard v0.0.0-20260316045729-aa6178a60657
+	github.com/pingcap/tidb/pkg/parser v0.0.0-20261229040127-c782b25617bf
+	github.com/pingcap/tiflow v0.0.0-20261124125452-fefa5a2d6e81
+>>>>>>> d1c1577af (deps: upgrade TiDB to support IMDSv2 for Alibaba Cloud OSS (#7236))
 	github.com/prometheus/client_golang v1.23.2
 	github.com/prometheus/client_model v0.6.2
 	github.com/r3labs/diff v1.1.0
@@ -81,9 +91,15 @@ require (
 	github.com/spf13/pflag v1.0.10
 	github.com/stretchr/testify v1.12.1
 	github.com/thanhpk/randstr v1.0.6
+<<<<<<< HEAD
 	github.com/tikv/client-go/v2 v2.0.8-0.20261029152027-3f9d5b43e9e5
 	github.com/tikv/pd v1.1.0-beta.0.20260611085009-4ae8cc5777be
 	github.com/tikv/pd/client v0.0.0-20261102082917-b90022db077a
+=======
+	github.com/tikv/client-go/v2 v2.0.8-0.20261222063527-2acc03cda986
+	github.com/tikv/pd v1.1.0-beta.0.20260604125942-9f1c47b1e851
+	github.com/tikv/pd/client v0.0.0-20261208034717-d5c1ba0823cb
+>>>>>>> d1c1577af (deps: upgrade TiDB to support IMDSv2 for Alibaba Cloud OSS (#7236))
 	github.com/tinylib/msgp v1.5.0
 	github.com/twmb/franz-go v1.22.2
 	github.com/twmb/franz-go/pkg/kadm v1.19.0
