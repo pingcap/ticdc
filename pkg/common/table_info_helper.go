@@ -504,6 +504,14 @@ func unmarshalJsonToColumnSchema(data []byte) (*columnSchema, error) {
 	if err != nil {
 		return nil, err
 	}
+	// A sender on an earlier version may have selected a virtual or partial
+	// unique index. Recompute implicit handles before sharing the schema.
+	if len(colSchema.PKIndex) == 0 && len(colSchema.HandleKeyIDs) > 0 {
+		clear(colSchema.HandleKeyIDs)
+		colSchema.HandleKeyIDList = colSchema.HandleKeyIDList[:0]
+		colSchema.IndexColumns = colSchema.IndexColumns[:0]
+		colSchema.initIndexColumns()
+	}
 	colSchema.InitPreSQLs("")
 
 	sharedColumnSchema := GetSharedColumnSchemaStorage().getOrSetColumnSchemaByColumnSchema(&colSchema)
@@ -631,28 +639,16 @@ func (s *columnSchema) GetPrimaryKey() *model.IndexInfo {
 			continue
 		}
 		// find the first unique key with NOT NULL columns
-		if implicitPK == nil && key.Unique {
-			// ensure all columns in unique key have NOT NULL flag
-			allColNotNull := true
-			skip := false
+		if implicitPK == nil && key.Unique && !key.HasCondition() {
+			usable := true
 			for _, idxCol := range key.Columns {
 				col := model.FindColumnInfo(s.Cols(), idxCol.Name.L)
-				// This index has a column in DeleteOnly state,
-				// or it is expression index (it defined on a hidden column),
-				// it can not be implicit PK, go to next index iterator
-				if col == nil || col.Hidden {
-					skip = true
-					break
-				}
-				if !mysql.HasNotNullFlag(col.GetFlag()) {
-					allColNotNull = false
+				if !isUsableUniqueKeyColumn(col) {
+					usable = false
 					break
 				}
 			}
-			if skip {
-				continue
-			}
-			if allColNotNull {
+			if usable {
 				implicitPK = key
 			}
 		}
@@ -710,21 +706,21 @@ func (s *columnSchema) initIndexColumns() {
 				hasPrimary = true
 			}
 		} else if idx.Unique {
-			hasNotNullUK := true
+			usable := len(idx.Columns) > 0 && !idx.HasCondition()
 			// append index
 			indexColOffset := make([]int64, 0, len(idx.Columns))
 			for _, idxCol := range idx.Columns {
 				colInfo := s.Columns[idxCol.Offset]
 				indexColOffset = append(indexColOffset, colInfo.ID)
-				if !mysql.HasNotNullFlag(colInfo.GetFlag()) {
-					hasNotNullUK = false
+				if !isUsableUniqueKeyColumn(colInfo) {
+					usable = false
 				}
 			}
 			if len(indexColOffset) > 0 {
 				s.IndexColumns = append(s.IndexColumns, indexColOffset)
 			}
 			// check handle key with not null unique key
-			if hasPrimary || !hasNotNullUK {
+			if hasPrimary || !usable {
 				continue
 			}
 			if handleIndexOffset < 0 {

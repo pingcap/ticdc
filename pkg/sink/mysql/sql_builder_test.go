@@ -316,6 +316,107 @@ func TestBuildDelete(t *testing.T) {
 	require.Equal(t, expectedArgs, args)
 }
 
+func TestWhereSliceWithGeneratedUniqueKey(t *testing.T) {
+	helper := commonEvent.NewEventTestHelper(t)
+	defer helper.Close()
+	helper.Tk().MustExec("use test")
+	for _, tc := range []struct {
+		table   string
+		indexes string
+		key     []string
+		where   []string
+		args    []any
+	}{
+		{
+			table:   "virtual_only",
+			indexes: "virtual not null, unique key (a, v)",
+			where:   []string{"a", "x", "y"},
+			args:    []any{int64(1), int64(20), int64(200)},
+		},
+		{
+			table:   "with_partial_key",
+			indexes: "virtual not null, unique key (v), unique key (a) where a < 0",
+			where:   []string{"a", "x", "y"},
+			args:    []any{int64(1), int64(20), int64(200)},
+		},
+		{
+			table:   "with_partial_and_real_keys",
+			indexes: "virtual not null, unique key (v), unique key (a) where a < 0, unique key (a, x)",
+			key:     []string{"a", "x"},
+			where:   []string{"a", "x"},
+			args:    []any{int64(1), int64(20)},
+		},
+		{
+			table:   "with_real_key",
+			indexes: "virtual not null, unique key (a, v), unique key (a, x)",
+			key:     []string{"a", "x"},
+			where:   []string{"a", "x"},
+			args:    []any{int64(1), int64(20)},
+		},
+		{
+			table:   "stored_key",
+			indexes: "stored not null, unique key (a, v)",
+			key:     []string{"a", "v"},
+			where:   []string{"a", "v"},
+			args:    []any{int64(1), int64(20)},
+		},
+	} {
+		t.Run(tc.table, func(t *testing.T) {
+			helper.DDL2Job("create table " + tc.table +
+				"(a int not null, x int not null, y int not null, v int as (x) " + tc.indexes + ")")
+			event := helper.DML2Event("test", tc.table, "insert into "+tc.table+" (a,x,y) values (1,20,200)")
+			row, ok := event.GetNextRow()
+			require.True(t, ok)
+			info := event.TableInfo
+			columns, args := whereSlice(&row.Row, info)
+			require.Equal(t, tc.where, columns)
+			require.Equal(t, tc.args, args)
+			require.Equal(t, tc.key != nil, info.IsEligible(false))
+			require.True(t, info.IsEligible(true))
+			require.Equal(t, tc.key, info.GetPrimaryKeyColumnNames())
+			ids := info.GetOrderedHandleKeyColumnIDs()
+			require.Len(t, ids, len(tc.key))
+			for i, id := range ids {
+				require.Equal(t, tc.key[i], info.ForceGetColumnName(id))
+			}
+			writer := &Writer{cfg: &Config{BatchDMLEnable: true, MaxTxnRow: 2, whereClause: "v2"}}
+			require.Equal(t, tc.key != nil, writer.canBatchTable(info))
+			if tc.key == nil {
+				// Simulate an old sender that included v in the handle. Use
+				// a private copy so the shared schema stays immutable.
+				model := info.ToTiDBTableInfo().Clone()
+				model.Columns[3].GeneratedStored = true
+				legacy := common.NewTableInfo4Decoder("test", model)
+				model.Columns[3].GeneratedStored = false
+				require.True(t, legacy.IsHandleKey(model.Columns[3].ID))
+				require.False(t, writer.canBatchTable(legacy))
+
+				// The receiver can reuse a locally cached schema with no handle
+				// while the eligibility bit still comes from the older sender.
+				mixed := info.CloneWithRouting("", "")
+				mixed.HasPKOrNotNullUK = true
+				require.False(t, writer.canBatchTable(mixed))
+				columns, args = whereSlice(&row.Row, legacy)
+				require.Equal(t, tc.where, columns)
+				require.Equal(t, tc.args, args)
+				return
+			}
+
+			// Rows sharing the same prefix must remain distinct in a batch.
+			next := helper.DML2Event("test", tc.table, "insert into "+tc.table+" (a,x,y) values (1,30,300)")
+			second, ok := next.GetNextRow()
+			require.True(t, ok)
+			sqls, values, _ := writer.batchSingleTxnRowChanges([]commonEvent.RowChange{
+				{RowType: common.RowTypeDelete, PreRow: row.Row},
+				{RowType: common.RowTypeDelete, PreRow: second.Row},
+			}, info, false)
+			require.Len(t, sqls, 1)
+			require.Contains(t, sqls[0], "WHERE (`a`,`"+tc.key[1]+"`) IN ((?,?),(?,?))")
+			require.Equal(t, [][]any{{int64(1), int64(20), int64(1), int64(30)}}, values)
+		})
+	}
+}
+
 func TestBuildUpdate(t *testing.T) {
 	helper := commonEvent.NewEventTestHelper(t)
 	defer helper.Close()

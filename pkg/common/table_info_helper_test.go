@@ -670,6 +670,27 @@ func TestGetOrSetColumnSchema_DifferentIndexState(t *testing.T) {
 	require.NotEqual(t, publicSchema.Digest, writeOnlySchema.Digest, "Digest should differ when index state differs")
 }
 
+func TestUnmarshalRechecksImplicitHandle(t *testing.T) {
+	x := newColumnInfo(1, "x", mysql.TypeLong, mysql.NotNullFlag)
+	idx := newIndexInfo("uk", []*model.IndexColumn{{Name: x.Name, Offset: 0}}, false, true)
+	idx.ConditionExprString = "x > 0"
+	schema := NewColumnSchema4Decoder(&model.TableInfo{
+		Columns: []*model.ColumnInfo{x},
+		Indices: []*model.IndexInfo{idx},
+	})
+	// Older senders selected the partial index as a row handle.
+	schema.HandleKeyIDs[x.ID] = struct{}{}
+	schema.HandleKeyIDList = []int64{x.ID}
+	data, err := schema.Marshal()
+	require.NoError(t, err)
+	restored, err := unmarshalJsonToColumnSchema(data)
+	require.NoError(t, err)
+	defer GetSharedColumnSchemaStorage().tryReleaseColumnSchema(restored)
+	require.Empty(t, restored.HandleKeyIDs)
+	require.Empty(t, restored.HandleKeyIDList)
+	require.Equal(t, schema.IndexColumns, restored.IndexColumns)
+}
+
 func TestSharedColumnSchemaPartialIndex(t *testing.T) {
 	storage := &SharedColumnSchemaStorage{m: make(map[Digest][]ColumnSchemaWithCount)}
 	x := newColumnInfo(1, "x", mysql.TypeLong, 0)

@@ -365,8 +365,15 @@ func whereSlice(row *chunk.Row, tableInfo *common.TableInfo) ([]string, []interf
 	colNames := make([]string, 0, len(tableInfo.GetColumns()))
 	// Try to use unique key values when available
 	for i, col := range tableInfo.GetColumns() {
-		if col == nil || !tableInfo.IsHandleKey(col.ID) || col.IsVirtualGenerated() {
+		if col == nil || !tableInfo.IsHandleKey(col.ID) {
 			continue
+		}
+		// Older senders may have picked a key containing a virtual column.
+		// Its remaining columns alone do not uniquely identify a row.
+		if col.IsVirtualGenerated() {
+			colNames = colNames[:0]
+			args = args[:0]
+			break
 		}
 		colNames = append(colNames, col.Name.O)
 		v := common.ExtractColVal(row, col, i)
