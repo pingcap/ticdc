@@ -14,13 +14,18 @@
 package mysql
 
 import (
+	"bufio"
+	"context"
 	"database/sql"
+	"net"
 	"net/url"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
+	gmysql "github.com/go-mysql-org/go-mysql/mysql"
+	"github.com/go-mysql-org/go-mysql/server"
 	dmysql "github.com/go-sql-driver/mysql"
 	"github.com/pingcap/failpoint"
 	bf "github.com/pingcap/ticdc/pkg/binlog-filter"
@@ -29,6 +34,109 @@ import (
 	"github.com/pingcap/ticdc/pkg/util"
 	"github.com/stretchr/testify/require"
 )
+
+type preparedStmtQueryFailure struct {
+	server.EmptyHandler
+	cancel context.CancelFunc
+}
+
+// Flush the row and its EOF packet together. The driver's max_allowed_packet
+// probe reads the value from a buffer that can be reused on the next read.
+type bufferedResponse struct {
+	net.Conn
+	writer *bufio.Writer
+}
+
+func (c bufferedResponse) Write(data []byte) (int, error) {
+	return c.writer.Write(data)
+}
+
+func (h preparedStmtQueryFailure) HandleQuery(query string) (*gmysql.Result, error) {
+	var value string
+	switch strings.ToLower(query) {
+	case "select @@global.max_prepared_stmt_count;":
+		return nil, gmysql.NewError(gmysql.ER_UNKNOWN_ERROR, "prepared statement limit unavailable")
+	case "select @@max_allowed_packet":
+		value = "67108864"
+	case "select version()":
+		// The DML pool is open, and the next query uses the caller's context.
+		if h.cancel != nil {
+			h.cancel()
+		}
+		value = "8.0.36"
+	default:
+		return nil, nil
+	}
+	rs, err := gmysql.BuildSimpleResultset([]string{"value"}, [][]any{{value}}, false)
+	return gmysql.NewResult(rs), err
+}
+
+func (h preparedStmtQueryFailure) serve(listener net.Listener) error {
+	s := server.NewServer("8.0.36", gmysql.DEFAULT_COLLATION_ID, gmysql.AUTH_NATIVE_PASSWORD, nil, nil)
+	// GenerateDSN opens a probe connection before the DML pool is created.
+	for range 2 {
+		conn, err := listener.Accept()
+		if err != nil {
+			return err
+		}
+		defer conn.Close()
+		if err := conn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+			return err
+		}
+		c, err := s.NewConn(conn, "root", "", h)
+		if err != nil {
+			return err
+		}
+		writer := bufio.NewWriter(conn)
+		c.Conn.Conn = bufferedResponse{conn, writer}
+		for !c.Closed() {
+			if err := c.HandleCommand(); err != nil {
+				return err
+			}
+			if err := writer.Flush(); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func TestMysqlConfigClosesPoolOnQueryError(t *testing.T) {
+	for _, name := range []string{"query error", "canceled context"} {
+		t.Run(name, func(t *testing.T) {
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			defer listener.Close() // Unblock Accept if the client exits early.
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			handler := preparedStmtQueryFailure{}
+			if name == "canceled context" {
+				handler.cancel = cancel
+			}
+			done := make(chan error, 1)
+			go func() {
+				defer listener.Close()
+				done <- handler.serve(listener)
+			}()
+			uri := &url.URL{Scheme: "mysql", Host: listener.Addr().String()}
+			cfg, db, err := NewMysqlConfigAndDB(ctx, common.NewChangefeedID4Test("default", "test"), uri,
+				&config.ChangefeedConfig{TimeZone: "UTC", SinkConfig: &config.SinkConfig{}})
+			if handler.cancel != nil {
+				require.ErrorIs(t, err, context.Canceled)
+			} else {
+				require.ErrorContains(t, err, "prepared statement limit unavailable")
+			}
+			require.Nil(t, cfg)
+			require.Nil(t, db)
+			select {
+			case err := <-done:
+				require.NoError(t, err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("DML connection was not closed")
+			}
+		})
+	}
+}
 
 func TestGenerateDSNByConfig(t *testing.T) {
 	t.Parallel()

@@ -480,7 +480,8 @@ func newMysqlConfigAndDB(
 	if err != nil {
 		return nil, nil, "", err
 	}
-	defer func() {
+	// An error return clears the named db result before deferred calls run.
+	defer func(db *sql.DB) {
 		if err == nil {
 			return
 		}
@@ -490,7 +491,7 @@ func newMysqlConfigAndDB(
 				zap.String("changefeedID", changefeedID.Name()),
 				zap.Error(closeErr))
 		}
-	}()
+	}(db)
 
 	cfg.ServerInfo = getTiDBVersion(db)
 	cfg.HasVectorType = shouldFormatVectorType(cfg)
