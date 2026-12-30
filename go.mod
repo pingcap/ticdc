@@ -49,6 +49,7 @@ require (
 	github.com/pierrec/lz4/v4 v4.1.21
 	github.com/pingcap/errors v0.11.5-0.20250523034308-74f78ae071ee
 	github.com/pingcap/failpoint v0.0.0-20240528011301-b51a646c7c86
+<<<<<<< HEAD
 	github.com/pingcap/kvproto v0.0.0-20251109100001-1907922fbd18
 	github.com/pingcap/log v1.1.1-0.20250917021125-19901e015dc9
 	github.com/pingcap/sysutil v1.0.1-0.20240311050922-ae81ee01f3a5
@@ -57,6 +58,17 @@ require (
 	github.com/pingcap/tidb/pkg/parser v0.0.0-20251121075944-8f2630e53d5d
 	github.com/pingcap/tiflow v0.0.0-20251126091504-de107ef8ff0f
 	github.com/prometheus/client_golang v1.22.0
+=======
+	github.com/pingcap/kvproto v0.0.0-20261210054847-a97a75c2105a
+	github.com/pingcap/log v1.1.1-0.20261007233122-0034994d1a22
+	github.com/pingcap/sysutil v1.0.1-0.20240311050922-ae81ee01f3a5
+	github.com/pingcap/tidb v1.1.0-beta.0.20261229040127-c782b25617bf
+	github.com/pingcap/tidb-dashboard v0.0.0-20260316045729-aa6178a60657
+	github.com/pingcap/tidb/pkg/parser v0.0.0-20261229040127-c782b25617bf
+	github.com/pingcap/tiflow v0.0.0-20261124125452-fefa5a2d6e81
+	github.com/prometheus/client_golang v1.23.2
+	github.com/prometheus/client_model v0.6.2
+>>>>>>> d1c1577af (deps: upgrade TiDB to support IMDSv2 for Alibaba Cloud OSS (#7236))
 	github.com/r3labs/diff v1.1.0
 	github.com/rcrowley/go-metrics v0.0.0-20201227073835-cf1acfcdf475
 	github.com/robfig/cron v1.2.0
@@ -66,9 +78,15 @@ require (
 	github.com/spf13/pflag v1.0.7
 	github.com/stretchr/testify v1.11.1
 	github.com/thanhpk/randstr v1.0.6
+<<<<<<< HEAD
 	github.com/tikv/client-go/v2 v2.0.8-0.20251112113123-1264c1278595
 	github.com/tikv/pd v1.1.0-beta.0.20240407022249-7179657d129b
 	github.com/tikv/pd/client v0.0.0-20250901035025-22b7ce6d4993
+=======
+	github.com/tikv/client-go/v2 v2.0.8-0.20261222063527-2acc03cda986
+	github.com/tikv/pd v1.1.0-beta.0.20260604125942-9f1c47b1e851
+	github.com/tikv/pd/client v0.0.0-20261208034717-d5c1ba0823cb
+>>>>>>> d1c1577af (deps: upgrade TiDB to support IMDSv2 for Alibaba Cloud OSS (#7236))
 	github.com/tinylib/msgp v1.5.0
 	github.com/uber-go/atomic v1.4.0
 	github.com/xdg/scram v1.0.5
