@@ -178,6 +178,58 @@ func TestRedoMetaSharedStorage(t *testing.T) {
 	}
 }
 
+func TestRedoMetaPreservesForeignDeleteMarker(t *testing.T) {
+	ctx := t.Context()
+	storage, uri, err := util.GetTestExtStorage(ctx, t.TempDir())
+	require.NoError(t, err)
+	defer storage.Close()
+	checkFile := func(path string, wantExists bool) {
+		t.Helper()
+		exists, err := storage.FileExists(ctx, path)
+		require.NoError(t, err)
+		require.Equal(t, wantExists, exists, path)
+	}
+
+	// A's matcher "_tenant_a_" also occurs in B's marker "delete_tenant_a_b".
+	idA := common.NewChangeFeedIDWithName("a", "tenant")
+	idB := common.NewChangeFeedIDWithName("b", "tenant_a")
+	markerA := getDeletedChangefeedMarker(idA)
+	markerB := getDeletedChangefeedMarker(idB)
+	metaB := getMetafileName("cdc:8300", idB, uuid.NewGenerator())
+
+	// B's cleanup stopped after writing its marker but before removing its meta.
+	stale := misc.NewMeta(100, 200)
+	data, err := stale.MarshalMsg(nil)
+	require.NoError(t, err)
+	require.NoError(t, storage.WriteFile(ctx, metaB, data))
+	require.NoError(t, storage.WriteFile(ctx, markerB, []byte("D")))
+
+	// Both pre-start cleanup and explicit cleanup of A must leave B intact.
+	require.NoError(t, storage.WriteFile(ctx, markerA, []byte("D")))
+	cfg := testutil.NewConsistentConfig(uri.String())
+	a := NewRedoMeta(idA, 10, cfg)
+	defer a.CleanupMetrics()
+	a.captureID = "cdc:8300"
+	require.NoError(t, a.PreStart(ctx))
+	defer a.closeExtStorage()
+	checkFile(markerA, false)
+	checkFile(markerB, true)
+	require.NoError(t, a.Cleanup(ctx))
+	checkFile(markerA, true)
+	checkFile(markerB, true)
+	checkFile(metaB, true)
+
+	// Recreating B must consume only B's marker and discard its stale watermarks.
+	b := NewRedoMeta(idB, 10, cfg)
+	defer b.CleanupMetrics()
+	require.NoError(t, b.PreStart(ctx))
+	defer b.closeExtStorage()
+	require.Equal(t, misc.NewMeta(10, 10), b.GetFlushedMeta())
+	checkFile(markerA, true)
+	checkFile(markerB, false)
+	checkFile(metaB, false)
+}
+
 func TestRedoMetaFlushWaitsForWriteGate(t *testing.T) {
 	ctx := t.Context()
 	changefeedID := common.NewChangeFeedIDWithName(t.Name(), common.DefaultKeyspaceName)

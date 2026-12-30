@@ -284,7 +284,7 @@ func (m *RedoMeta) preCleanupExtStorage(ctx context.Context) error {
 		return err
 	}
 
-	if err := m.removeChangefeedFiles(ctx, deleteMarker); err != nil {
+	if err := m.removeChangefeedFiles(ctx); err != nil {
 		return err
 	}
 
@@ -362,16 +362,21 @@ func (m *RedoMeta) deleteAllLogs(ctx context.Context) error {
 	if err := writelease.WaitForWrite(ctx, m.writeGate); err != nil {
 		return err
 	}
-	return m.removeChangefeedFiles(ctx, deleteMarker)
+	return m.removeChangefeedFiles(ctx)
 }
 
-func (m *RedoMeta) removeChangefeedFiles(ctx context.Context, deleteMarker string) error {
+func (m *RedoMeta) removeChangefeedFiles(ctx context.Context) error {
 	changefeedMatcher := getChangefeedMatcher(m.changeFeedID)
 	return util.RemoveFilesIf(ctx, m.extStorage, func(path string) bool {
 		if strings.HasSuffix(path, redo.MetaEXT) {
 			return m.ownsMetaFile(path)
 		}
-		return path != deleteMarker && strings.Contains(path, changefeedMatcher)
+		// Only preCleanupExtStorage may remove a marker, by its exact path
+		// after the corresponding changefeed's stale files are gone.
+		if strings.HasPrefix(filepath.Base(path), deleteMarkerPrefix) && filepath.Ext(path) == "" {
+			return false
+		}
+		return strings.Contains(path, changefeedMatcher)
 	}, nil)
 }
 
@@ -577,9 +582,11 @@ func getChangefeedMatcher(changeFeedID common.ChangeFeedID) string {
 	return fmt.Sprintf("_%s_%s_", changeFeedID.Keyspace(), changeFeedID.Name())
 }
 
+const deleteMarkerPrefix = "delete_"
+
 func getDeletedChangefeedMarker(changeFeedID common.ChangeFeedID) string {
 	if changeFeedID.Keyspace() == common.DefaultKeyspaceName {
-		return fmt.Sprintf("delete_%s", changeFeedID.Name())
+		return deleteMarkerPrefix + changeFeedID.Name()
 	}
-	return fmt.Sprintf("delete_%s_%s", changeFeedID.Keyspace(), changeFeedID.Name())
+	return deleteMarkerPrefix + changeFeedID.Keyspace() + "_" + changeFeedID.Name()
 }
