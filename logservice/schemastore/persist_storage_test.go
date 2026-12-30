@@ -26,6 +26,7 @@ import (
 	"github.com/pingcap/log"
 	"github.com/pingcap/ticdc/pkg/common"
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
+	"github.com/pingcap/ticdc/pkg/config"
 	"github.com/pingcap/ticdc/pkg/filter"
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
@@ -3996,6 +3997,52 @@ func TestBuildDDLEventForNewTableDDL_CreateTableLikeBlockedTableNames(t *testing
 	}
 }
 
+func TestCatalogIdentifierMatching(t *testing.T) {
+	// TiDB treats "ſ" (U+017F, long s) and "s" as distinct identifiers.
+	dbs := map[int64]*BasicDatabaseInfo{1: {Name: "ſ"}}
+	tables := map[int64]*BasicTableInfo{10: {SchemaID: 1, Name: "ſ"}}
+	_, ok := findSchemaIDByName(dbs, "s")
+	require.False(t, ok)
+	_, ok = findTableIDByName(tables, 1, "s")
+	require.False(t, ok)
+}
+
+func TestCreateTableLikeSourceFilterOnReplay(t *testing.T) {
+	storage := newPersistentStorageForTest(t.TempDir(), []mockDBInfo{
+		{dbInfo: &model.DBInfo{ID: 1, Name: ast.NewCIStr("Sales")}},
+		{dbInfo: &model.DBInfo{ID: 2, Name: ast.NewCIStr("Archive")}},
+	})
+	t.Cleanup(func() { require.NoError(t, storage.close()) })
+
+	source := buildCreatePartitionTableJobForTest(1, 100, "Orders", []int64{101, 102}, 10)
+	like := buildCreatePartitionTableJobForTest(2, 200, "Backup", []int64{201, 202}, 20)
+	like.Query = "CREATE TABLE Archive.Backup LIKE sales.orders"
+	require.NoError(t, storage.handleDDLJob(source))
+	require.NoError(t, storage.handleDDLJob(like))
+
+	for _, tc := range []struct {
+		sourceRule    string
+		caseSensitive bool
+		blockedIDs    []int64
+	}{
+		{"Sales.Orders", true, []int64{common.DDLSpanTableID, 101, 102}},
+		{"sales.orders", true, []int64{common.DDLSpanTableID}},
+		{"sales.orders", false, []int64{common.DDLSpanTableID, 101, 102}},
+	} {
+		f, err := filter.NewFilter(&config.FilterConfig{
+			Rules: []string{"Archive.Backup", tc.sourceRule},
+		}, "UTC", tc.caseSensitive, false)
+		require.NoError(t, err)
+		events, err := storage.fetchTableTriggerDDLEvents(f, nil, 10, 20, 1)
+		require.NoError(t, err)
+		require.Len(t, events, 1)
+		require.ElementsMatch(t, tc.blockedIDs, events[0].BlockedTables.TableIDs)
+		require.Equal(t, []commonEvent.SchemaTableName{
+			{SchemaName: "Sales", TableName: "Orders"},
+		}, events[0].BlockedTableNames)
+	}
+}
+
 func TestBuildPersistedDDLEventForCreateTableLikeSetsReferTableID(t *testing.T) {
 	cases := []struct {
 		name            string
@@ -4021,13 +4068,14 @@ func TestBuildPersistedDDLEventForCreateTableLikeSetsReferTableID(t *testing.T) 
 			query:           "CREATE TABLE `b` LIKE `A`",
 			partitionIDs:    nil,
 			expectedReferID: 101,
+			expectedQuery:   "CREATE TABLE `b` LIKE `a`",
 		},
 		{
 			name:            "refer schema and table names with different case",
 			query:           "CREATE TABLE `b` LIKE `TeSt`.`A`",
 			partitionIDs:    nil,
 			expectedReferID: 101,
-			expectedQuery:   "CREATE TABLE `b` LIKE `TeSt`.`A`",
+			expectedQuery:   "CREATE TABLE `b` LIKE `test`.`a`",
 		},
 	}
 
@@ -4054,6 +4102,7 @@ func TestBuildPersistedDDLEventForCreateTableLikeSetsReferTableID(t *testing.T) 
 			partitionMap: partitionMap,
 		})
 		require.Equal(t, tc.expectedReferID, ddl.ExtraTableID, tc.name)
+		require.Equal(t, tc.query, ddl.queryForFilter(), tc.name)
 		if tc.expectedQuery != "" {
 			require.Equal(t, tc.expectedQuery, ddl.Query, tc.name)
 		}
@@ -4086,7 +4135,7 @@ func TestBuildPersistedDDLEventForCreateTableLikeSetsReferTableID(t *testing.T) 
 
 func TestBuildPersistedDDLEventForCreateTableLikeUsesInvolvingReferSchema(t *testing.T) {
 	job := buildCreateTableJobForTest(100, 200, "t", 1010)
-	job.Query = "CREATE TABLE `dst_db`.`t` LIKE `t`"
+	job.Query = "CREATE TABLE `dst_db`.`t` LIKE `T`"
 	job.InvolvingSchemaInfo = []model.InvolvingSchemaInfo{
 		{Database: "dst_db", Table: "t"},
 		{Database: "src_db", Table: "t", Mode: model.SharedInvolving},

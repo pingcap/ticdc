@@ -82,7 +82,8 @@ ALTER TABLE orders ADD INDEX idx_user_id (user_id);
 -- ============================================
 -- DDL: CROSS DATABASE
 -- ============================================
-CREATE TABLE `source_extra_db`.`external_users` LIKE `source_db`.`users`;
+-- The case-sensitive route for source_db.* must also apply to this LIKE source.
+CREATE TABLE `source_extra_db`.`external_users` LIKE `SOURCE_DB`.`Users`;
 INSERT INTO `source_extra_db`.`external_users`
     SELECT `id`, `name`, `email` FROM `source_db`.`users` WHERE `id` <= 2;
 UPDATE `source_extra_db`.`external_users` SET `email` = 'external_alice@example.com' WHERE `id` = 1;
