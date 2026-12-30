@@ -421,20 +421,11 @@ func (h *logHeap) Pop() interface{} {
 }
 
 func getChangefeedFromMetaPath(path string) (commonType.ChangeFeedID, error) {
-	base := filepath.Base(path)
-	if filepath.Ext(base) != redo.MetaEXT {
+	keyspace, name, ok := redo.ParseMetaFileName(path)
+	if !ok {
 		return commonType.ChangeFeedID{}, errors.ErrRedoMetaInitialize.
-			GenWithStack("invalid redo meta file extension: %s", base)
+			GenWithStack("invalid redo meta file name: %s", filepath.Base(path))
 	}
-	parts := strings.Split(strings.TrimSuffix(base, redo.MetaEXT), "_")
-	if len(parts) < 5 || parts[0] == "" || parts[len(parts)-2] != redo.RedoMetaFileType || parts[len(parts)-1] == "" {
-		return commonType.ChangeFeedID{}, errors.ErrRedoMetaInitialize.
-			GenWithStack("invalid redo meta file name: %s", base)
-	}
-	// Changefeed names cannot contain underscores, but keyspaces can.
-	nameIdx := len(parts) - 3
-	keyspace := strings.Join(parts[1:nameIdx], "_")
-	name := parts[nameIdx]
 	if err := commonType.ValidateChangefeedID(name); err != nil {
 		return commonType.ChangeFeedID{}, err
 	}

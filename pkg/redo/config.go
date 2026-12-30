@@ -269,6 +269,68 @@ const (
 	RedoMetaFileFormat = "%s_%s_%s_%s_%s%s"
 )
 
+// ParseMetaFileName extracts the keyspace and changefeed name from a redo
+// metadata path. Callers validate the names or match them against a known ID.
+func ParseMetaFileName(path string) (keyspace, changefeed string, ok bool) {
+	base, ok := strings.CutSuffix(filepath.Base(path), MetaEXT)
+	if !ok {
+		return "", "", false
+	}
+	stem, uuid, _ := strings.CutLast(base, "_")
+	identity, ok := strings.CutSuffix(stem, "_"+RedoMetaFileType)
+	if !ok || uuid == "" {
+		return "", "", false
+	}
+
+	return parseFileIdentity(identity, false)
+}
+
+// ParseLogFileIdentity returns the owner and maximum commit TS of a row or DDL
+// log. V1 logs omit the keyspace, so they return an empty keyspace.
+func ParseLogFileIdentity(path string) (keyspace, changefeed string, commitTs uint64, ok bool) {
+	base := filepath.Base(path)
+	base = strings.TrimSuffix(base, SortLogEXT)
+	base = strings.TrimSuffix(base, TmpEXT)
+	stem, ok := strings.CutSuffix(base, LogEXT)
+	if !ok {
+		return "", "", 0, false
+	}
+	identity, fileType, ts, uuid := splitLogFileName(stem)
+	if uuid == "" || (fileType != RedoRowLogFileType && fileType != RedoDDLLogFileType) {
+		return "", "", 0, false
+	}
+	commitTs, err := strconv.ParseUint(ts, 10, 64)
+	if err != nil {
+		return "", "", 0, false
+	}
+	keyspace, changefeed, ok = parseFileIdentity(identity, true)
+	return keyspace, changefeed, commitTs, ok
+}
+
+// parseFileIdentity parses captureID_[keyspace_]changefeedID. Only V1 logs
+// may omit the keyspace. Capture hosts and keyspaces can contain underscores.
+func parseFileIdentity(identity string, allowV1 bool) (keyspace, changefeed string, ok bool) {
+	// The first underscore after the port ends the capture ID. Bare capture
+	// IDs have no colon, so start at the beginning in that case.
+	capture, owner, ok := strings.Cut(identity[strings.LastIndexByte(identity, ':')+1:], "_")
+	if !ok || capture == "" || owner == "" {
+		return "", "", false
+	}
+	// Changefeed names never contain underscores.
+	keyspace, changefeed, hasKeyspace := strings.CutLast(owner, "_")
+	if !hasKeyspace {
+		return "", owner, allowV1
+	}
+	return keyspace, changefeed, keyspace != "" && changefeed != ""
+}
+
+func splitLogFileName(stem string) (identity, fileType, ts, uuid string) {
+	stem, uuid, _ = strings.CutLast(stem, "_")
+	stem, ts, _ = strings.CutLast(stem, "_")
+	identity, fileType, _ = strings.CutLast(stem, "_")
+	return identity, fileType, ts, uuid
+}
+
 // ParseLogFileName extract the commitTs, fileType from log fileName
 func ParseLogFileName(name string) (uint64, string, error) {
 	ext := filepath.Ext(name)
@@ -288,21 +350,11 @@ func ParseLogFileName(name string) (uint64, string, error) {
 		return 0, "", nil
 	}
 
-	// if the keyspace is not default, the log looks like:
-	// fmt.Sprintf("%s_%s_%s_%s_%d_%s%s", w.cfg.captureID,
-	// w.cfg.changeFeedID.Keyspace,w.cfg.changeFeedID.ID,
-	// w.cfg.fileType, w.commitTS.Load(), uuid, redo.LogEXT)
-	// otherwise it looks like:
-	// fmt.Sprintf("%s_%s_%s_%d_%s%s", w.cfg.captureID,
-	// w.cfg.changeFeedID.ID,
-	// w.cfg.fileType, w.commitTS.Load(), uuid, redo.LogEXT)
-	parts := strings.Split(strings.TrimSuffix(name, ext), "_")
-	if len(parts) < 5 {
+	identity, fileType, ts, _ := splitLogFileName(strings.TrimSuffix(name, ext))
+	if !strings.Contains(identity, "_") {
 		return 0, "", errors.Annotatef(errors.Errorf("missing fields"), "bad log name: %s", name)
 	}
-
-	fileType := parts[len(parts)-3]
-	commitTs, err := strconv.ParseUint(parts[len(parts)-2], 10, 64)
+	commitTs, err := strconv.ParseUint(ts, 10, 64)
 	if err != nil {
 		return 0, "", errors.Annotatef(err, "bad log name: %s", name)
 	}

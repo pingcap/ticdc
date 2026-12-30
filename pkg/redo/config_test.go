@@ -24,6 +24,40 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestParseLogFileIdentity(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		path     string
+		keyspace string
+	}{
+		{"capture_cf-1_row_150_uuid.log", ""},
+		{"cdc_0:8300_default_cf-1_ddl_150_uuid.log", "default"},
+		{"prefix_with_underscores/cdc_0:8300__tenant__a__cf-1_row_150_uuid.log.tmp", "_tenant__a_"},
+		{"[::1]:8300_tenant_a_cf-1_ddl_150_uuid.log.sort", "tenant_a"},
+	} {
+		keyspace, name, ts, ok := ParseLogFileIdentity(tc.path)
+		require.True(t, ok, tc.path)
+		require.Equal(t, tc.keyspace, keyspace)
+		require.Equal(t, "cf-1", name)
+		require.Equal(t, uint64(150), ts)
+	}
+
+	for _, path := range []string{
+		"delete_tenant_a_cf-1",
+		"capture_tenant_a_cf-1_row_150_uuid.log.bak",
+		"capture_tenant_a_cf-1_other_150_uuid.log",
+		"capture_tenant_a_cf-1_row_bad-ts_uuid.log",
+		"capture_tenant_a_cf-1_row_150_.log",
+		"capture__cf-1_ddl_150_uuid.log",
+		"capture_tenant_a__ddl_150_uuid.log",
+		"prefix_tenant_a_/unrelated.log",
+	} {
+		_, _, _, ok := ParseLogFileIdentity(path)
+		require.False(t, ok, path)
+	}
+}
+
 func TestParseLogFileName(t *testing.T) {
 	t.Parallel()
 

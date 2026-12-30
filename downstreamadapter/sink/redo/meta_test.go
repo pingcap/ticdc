@@ -17,7 +17,6 @@ import (
 	"context"
 	"fmt"
 	"net/url"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -72,7 +71,8 @@ func TestInitAndWriteMeta(t *testing.T) {
 	var notRemoveFiles []string
 	require.NoError(t, err)
 	for i := 0; i < 10; i++ {
-		fileName := "dummy" + getChangefeedMatcher(changefeedID) + strconv.Itoa(i)
+		fileName := fmt.Sprintf(redo.RedoLogFileFormatV1, captureID, changefeedID.Name(),
+			redo.RedoRowLogFileType, 100+i, uuid.NewGenerator().NewString(), redo.LogEXT)
 		err = extStorage.WriteFile(ctx, fileName, []byte{})
 		require.NoError(t, err)
 		notRemoveFiles = append(notRemoveFiles, fileName)
@@ -178,6 +178,81 @@ func TestRedoMetaSharedStorage(t *testing.T) {
 	}
 }
 
+func TestRedoMetaPreservesForeignLogs(t *testing.T) {
+	ctx := t.Context()
+	storage, uri, err := util.GetTestExtStorage(ctx, t.TempDir())
+	require.NoError(t, err)
+	defer storage.Close()
+
+	// B is paused with no deletion marker. Its keyspace contains A's full identity.
+	idA := common.NewChangeFeedIDWithName("a", "tenant")
+	idB := common.NewChangeFeedIDWithName("b", "tenant_a")
+	meta := misc.NewMeta(100, 200)
+	data, err := meta.MarshalMsg(nil)
+	require.NoError(t, err)
+	filesB := map[string][]byte{getMetafileName("cdc:8300", idB, uuid.NewGenerator()): data}
+	for _, fileType := range []string{redo.RedoRowLogFileType, redo.RedoDDLLogFileType} {
+		path := fmt.Sprintf(redo.RedoLogFileFormatV2, "cdc:8300", idB.Keyspace(), idB.Name(),
+			fileType, 150, uuid.NewGenerator().NewString(), redo.LogEXT)
+		filesB[path] = []byte(fileType)
+	}
+	for path, content := range filesB {
+		require.NoError(t, storage.WriteFile(ctx, path, content))
+	}
+	checkFilesB := func() {
+		t.Helper()
+		for path, content := range filesB {
+			got, err := storage.ReadFile(ctx, path)
+			require.NoError(t, err, path)
+			require.Equal(t, content, got, path)
+		}
+	}
+
+	cfg := testutil.NewConsistentConfig(uri.String())
+	a := NewRedoMeta(idA, 200, cfg)
+	defer a.CleanupMetrics()
+	a.captureID = "cdc:8300"
+	require.NoError(t, a.PreStart(ctx))
+	defer a.closeExtStorage()
+	own := fmt.Sprintf(redo.RedoLogFileFormatV2, "cdc_0:8300", idA.Keyspace(), idA.Name(),
+		redo.RedoRowLogFileType, 150, uuid.NewGenerator().NewString(), redo.LogEXT)
+	require.NoError(t, storage.WriteFile(ctx, own, []byte("row")))
+	require.NoError(t, a.Cleanup(ctx))
+	exists, err := storage.FileExists(ctx, own)
+	require.NoError(t, err)
+	require.False(t, exists)
+	checkFilesB()
+
+	// A late upload from the old changefeed should be removed on recreation.
+	require.NoError(t, storage.WriteFile(ctx, own, []byte("late row")))
+	recreated := NewRedoMeta(idA, 210, cfg)
+	recreated.captureID = "cdc:8300"
+	require.NoError(t, recreated.PreStart(ctx))
+	defer recreated.closeExtStorage()
+	exists, err = storage.FileExists(ctx, own)
+	require.NoError(t, err)
+	require.False(t, exists)
+	checkFilesB()
+}
+
+func TestRedoLogGCIsolation(t *testing.T) {
+	tenant := &RedoMeta{changeFeedID: common.NewChangeFeedIDWithName("a", "tenant")}
+	defaultKS := &RedoMeta{changeFeedID: common.NewChangeFeedIDWithName("a", common.DefaultKeyspaceName)}
+	for _, fileType := range []string{redo.RedoRowLogFileType, redo.RedoDDLLogFileType} {
+		v1 := fmt.Sprintf(redo.RedoLogFileFormatV1, "cdc_0:8300", "a", fileType, 150, "uuid", redo.LogEXT)
+		v2 := fmt.Sprintf(redo.RedoLogFileFormatV2, "[::1]:8300", "tenant", "a", fileType, 150, "uuid", redo.LogEXT)
+		foreign := fmt.Sprintf(redo.RedoLogFileFormatV2, "cdc:8300", "tenant_a", "b", fileType, 150, "uuid", redo.LogEXT)
+		require.True(t, defaultKS.shouldRemoved(v1, 151))
+		require.False(t, defaultKS.shouldRemoved(v2, 151))
+		require.True(t, tenant.shouldRemoved(v2, 151))
+		require.False(t, tenant.shouldRemoved(v2, 150))
+		require.False(t, tenant.shouldRemoved(v2+redo.TmpEXT, 151))
+		require.False(t, tenant.shouldRemoved(v2+redo.SortLogEXT, 151))
+		require.False(t, tenant.shouldRemoved(v1, 151))
+		require.False(t, tenant.shouldRemoved(foreign, 151))
+	}
+}
+
 func TestRedoMetaPreservesForeignDeleteMarker(t *testing.T) {
 	ctx := t.Context()
 	storage, uri, err := util.GetTestExtStorage(ctx, t.TempDir())
@@ -190,7 +265,7 @@ func TestRedoMetaPreservesForeignDeleteMarker(t *testing.T) {
 		require.Equal(t, wantExists, exists, path)
 	}
 
-	// A's matcher "_tenant_a_" also occurs in B's marker "delete_tenant_a_b".
+	// A's keyspace and name also occur in B's marker "delete_tenant_a_b".
 	idA := common.NewChangeFeedIDWithName("a", "tenant")
 	idB := common.NewChangeFeedIDWithName("b", "tenant_a")
 	markerA := getDeletedChangefeedMarker(idA)
@@ -301,8 +376,9 @@ func TestPreCleanupAndWriteMeta(t *testing.T) {
 	// write delete mark to simulate a deleted changefeed
 	err = extStorage.WriteFile(ctx, getDeletedChangefeedMarker(changefeedID), []byte{})
 	require.NoError(t, err)
-	for i := 0; i < 10; i++ {
-		fileName := "dummy" + getChangefeedMatcher(changefeedID) + strconv.Itoa(i)
+	for _, suffix := range []string{"", redo.TmpEXT, redo.SortLogEXT} {
+		fileName := fmt.Sprintf(redo.RedoLogFileFormatV1, captureID, changefeedID.Name(),
+			redo.RedoRowLogFileType, 1, uuid.NewGenerator().NewString(), redo.LogEXT) + suffix
 		err = extStorage.WriteFile(ctx, fileName, []byte{})
 		require.NoError(t, err)
 		toRemoveFiles = append(toRemoveFiles, fileName)

@@ -300,9 +300,12 @@ func TestReadMetaPreservesKeyspace(t *testing.T) {
 			meta := misc.NewMeta(11, 22)
 			data, err := meta.MarshalMsg(nil)
 			require.NoError(t, err)
-			name := fmt.Sprintf(redo.RedoMetaFileFormat, "127.0.0.1:8300", keyspace,
-				"cf-1", redo.RedoMetaFileType, uuid.NewString(), redo.MetaEXT)
-			require.NoError(t, os.WriteFile(filepath.Join(prefix, name), data, 0o600))
+			// A changefeed may leave metadata from different captures after failover.
+			for _, capture := range []string{"127.0.0.1:8300", "cdc_0:8300", "[::1]:8300"} {
+				name := fmt.Sprintf(redo.RedoMetaFileFormat, capture, keyspace,
+					"cf-1", redo.RedoMetaFileType, uuid.NewString(), redo.MetaEXT)
+				require.NoError(t, os.WriteFile(filepath.Join(prefix, name), data, 0o600))
+			}
 			uri, err := url.Parse("file://" + remoteDir)
 			require.NoError(t, err)
 			rd, err := newLogReader(t.Context(), &LogReaderConfig{
