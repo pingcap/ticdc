@@ -101,7 +101,7 @@ func (v *tableVerifier) sendTask(task tableTask) bool {
 func (v *tableVerifier) appendResults(
 	tableInfos []*common.TableInfo, ineligibleTables, eligibleTables, allTables []common.TableName,
 ) {
-	if len(tableInfos) == 0 {
+	if len(allTables) == 0 {
 		return
 	}
 	v.appendMu.Lock()
@@ -147,6 +147,10 @@ func (v *tableVerifier) worker() {
 			// Sequence is not supported yet, TiCDC needs to filter all sequence tables.
 			// See https://github.com/pingcap/tiflow/issues/4559
 			if tbInfo.Sequence != nil {
+				continue
+			}
+			// MV result tables, logs and shadows must not trigger missing-key warnings.
+			if tableKind(tbInfo) != TableKindRegular {
 				continue
 			}
 

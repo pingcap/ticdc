@@ -14,6 +14,7 @@
 package schemastore
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"slices"
@@ -26,8 +27,11 @@ import (
 	cerror "github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/filter"
 	"github.com/pingcap/ticdc/pkg/sqlname"
+	"github.com/pingcap/ticdc/pkg/util"
+	"github.com/pingcap/tidb/pkg/executor"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
+	"github.com/pingcap/tidb/pkg/meta/autoid"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
@@ -163,6 +167,33 @@ var allDDLHandlers = map[model.ActionType]*persistStorageDDLHandler{
 		extractTableInfoFunc:       extractTableInfoFuncForSingleTableDDL,
 		buildDDLEventFunc:          buildDDLEventForNewTableDDL,
 	},
+	model.ActionCreateMaterializedView: {
+		buildPersistedDDLEventFunc: buildPersistedDDLEventForCreateMaterializedView,
+		updateDDLHistoryFunc:       updateDDLHistoryForAddDropTable,
+		updateFullTableInfoFunc:    updateFullTableInfoForSingleTableDDL,
+		updateSchemaMetadataFunc:   updateSchemaMetadataForNewTableDDL,
+		iterateEventTablesFunc:     iterateEventTablesForSingleTableDDL,
+		extractTableInfoFunc:       extractTableInfoFuncForSingleTableDDL,
+		buildDDLEventFunc:          buildDDLEventIgnore,
+	},
+	model.ActionCreateMaterializedViewShadow: {
+		buildPersistedDDLEventFunc: buildPersistedDDLEventForCreateTable,
+		updateDDLHistoryFunc:       updateDDLHistoryForNormalDDLOnSingleTable,
+		updateFullTableInfoFunc:    updateFullTableInfoForSingleTableDDL,
+		updateSchemaMetadataFunc:   updateSchemaMetadataForNewTableDDL,
+		iterateEventTablesFunc:     iterateEventTablesForSingleTableDDL,
+		extractTableInfoFunc:       extractTableInfoFuncForSingleTableDDL,
+		buildDDLEventFunc:          buildDDLEventIgnore,
+	},
+	model.ActionCreateMaterializedViewLog: {
+		buildPersistedDDLEventFunc: buildPersistedDDLEventForCreateMaterializedViewLog,
+		updateDDLHistoryFunc:       updateDDLHistoryForNormalDDLOnSingleTable,
+		updateFullTableInfoFunc:    updateFullTableInfoForSingleTableDDL,
+		updateSchemaMetadataFunc:   updateSchemaMetadataForNewTableDDL,
+		iterateEventTablesFunc:     iterateEventTablesForSingleTableDDL,
+		extractTableInfoFunc:       extractTableInfoFuncForSingleTableDDL,
+		buildDDLEventFunc:          buildDDLEventIgnore,
+	},
 	model.ActionDropTable: {
 		buildPersistedDDLEventFunc: buildPersistedDDLEventForDropTable,
 		updateDDLHistoryFunc:       updateDDLHistoryForAddDropTable,
@@ -171,6 +202,33 @@ var allDDLHandlers = map[model.ActionType]*persistStorageDDLHandler{
 		iterateEventTablesFunc:     iterateEventTablesForSingleTableDDL,
 		extractTableInfoFunc:       extractTableInfoFuncForDropTable,
 		buildDDLEventFunc:          buildDDLEventForDropTable,
+	},
+	model.ActionDropMaterializedView: {
+		buildPersistedDDLEventFunc: buildPersistedDDLEventForDropTable,
+		updateDDLHistoryFunc:       updateDDLHistoryForAddDropTable,
+		updateFullTableInfoFunc:    updateFullTableInfoForDropTable,
+		updateSchemaMetadataFunc:   updateSchemaMetadataForDropTable,
+		iterateEventTablesFunc:     iterateEventTablesForSingleTableDDL,
+		extractTableInfoFunc:       extractTableInfoFuncForDropTable,
+		buildDDLEventFunc:          buildDDLEventIgnore,
+	},
+	model.ActionDropMaterializedViewLog: {
+		buildPersistedDDLEventFunc: buildPersistedDDLEventForDropTable,
+		updateDDLHistoryFunc:       updateDDLHistoryForNormalDDLOnSingleTable,
+		updateFullTableInfoFunc:    updateFullTableInfoForDropTable,
+		updateSchemaMetadataFunc:   updateSchemaMetadataForDropTable,
+		iterateEventTablesFunc:     iterateEventTablesForSingleTableDDL,
+		extractTableInfoFunc:       extractTableInfoFuncForDropTable,
+		buildDDLEventFunc:          buildDDLEventIgnore,
+	},
+	model.ActionDropMaterializedViewShadow: {
+		buildPersistedDDLEventFunc: buildPersistedDDLEventForDropTable,
+		updateDDLHistoryFunc:       updateDDLHistoryForNormalDDLOnSingleTable,
+		updateFullTableInfoFunc:    updateFullTableInfoForDropTable,
+		updateSchemaMetadataFunc:   updateSchemaMetadataForDropTable,
+		iterateEventTablesFunc:     iterateEventTablesForSingleTableDDL,
+		extractTableInfoFunc:       extractTableInfoFuncForDropTable,
+		buildDDLEventFunc:          buildDDLEventIgnore,
 	},
 	model.ActionAddColumn: {
 		buildPersistedDDLEventFunc: buildPersistedDDLEventForNormalDDLOnSingleTable,
@@ -337,6 +395,15 @@ var allDDLHandlers = map[model.ActionType]*persistStorageDDLHandler{
 		iterateEventTablesFunc:     iterateEventTablesForSingleTableDDL,
 		extractTableInfoFunc:       extractTableInfoFuncForSingleTableDDL,
 		buildDDLEventFunc:          buildDDLEventForNormalDDLOnSingleTable,
+	},
+	model.ActionMViewRefreshOutOfPlaceCutover: {
+		buildPersistedDDLEventFunc: buildPersistedDDLEventForMViewRefreshOutOfPlaceCutover,
+		updateDDLHistoryFunc:       updateDDLHistoryForMViewRefreshOutOfPlaceCutover,
+		updateFullTableInfoFunc:    updateFullTableInfoForTruncateTable,
+		updateSchemaMetadataFunc:   updateSchemaMetadataForMViewRefreshOutOfPlaceCutover,
+		iterateEventTablesFunc:     iterateEventTablesForMViewRefreshOutOfPlaceCutover,
+		extractTableInfoFunc:       extractTableInfoFuncForMViewRefreshOutOfPlaceCutover,
+		buildDDLEventFunc:          buildDDLEventIgnore,
 	},
 	model.ActionTruncateTablePartition: {
 		buildPersistedDDLEventFunc: buildPersistedDDLEventForNormalPartitionDDL,
@@ -663,8 +730,8 @@ func buildPersistedDDLEventCommon(args buildPersistedDDLEventFuncArgs) Persisted
 		query = job.Query
 	}
 
-	// Note: if a ddl involve multiple tables, job.TableID is different with job.BinlogInfo.TableInfo.ID
-	// and usually job.BinlogInfo.TableInfo.ID will be the newly created IDs.
+	// Multi-table jobs can report a different table in BinlogInfo.TableInfo.
+	// For example, CREATE MATERIALIZED VIEW can report the base table here.
 	event := PersistedDDLEvent{
 		ID:             job.ID,
 		Type:           byte(job.Type),
@@ -763,7 +830,29 @@ func buildPersistedDDLEventForCreateTable(args buildPersistedDDLEventFuncArgs) (
 	event := buildPersistedDDLEventCommon(args)
 	event.SchemaName = getSchemaName(args.databaseMap, event.SchemaID)
 	event.TableName = event.TableInfo.Name.O
-	setReferTableForCreateTableLike(&event, args)
+	if event.Query == "" {
+		return event, nil
+	}
+	stmt, err := parser.New().ParseOneStmt(event.Query, "", "")
+	if err != nil {
+		log.Error("parse create table ddl failed",
+			zap.String("query", event.Query),
+			zap.Error(err))
+		return event, nil
+	}
+	createStmt, ok := stmt.(*ast.CreateTableStmt)
+	if !ok || createStmt.ReferTable == nil {
+		return event, nil
+	}
+	event.Query, event.ExtraTableID, err = resolveCreateTableLike(args, createStmt, event.TableInfo, event.Query)
+	if err != nil {
+		return PersistedDDLEvent{}, err
+	}
+	if event.ExtraTableID != 0 {
+		for id := range args.partitionMap[event.ExtraTableID] {
+			event.ReferTablePartitionIDs = append(event.ReferTablePartitionIDs, id)
+		}
+	}
 	return event, nil
 }
 
@@ -774,60 +863,85 @@ type createTableLikeReferSchemaInfo struct {
 	qualifyQuery bool
 }
 
-func setReferTableForCreateTableLike(event *PersistedDDLEvent, args buildPersistedDDLEventFuncArgs) {
-	if event.Query == "" {
-		return
-	}
-	stmt, err := parser.New().ParseOneStmt(event.Query, "", "")
-	if err != nil {
-		log.Error("parse create table ddl failed",
-			zap.String("query", event.Query),
-			zap.Error(err))
-		return
-	}
-	createStmt, ok := stmt.(*ast.CreateTableStmt)
-	if !ok || createStmt.ReferTable == nil {
-		return
-	}
+func resolveCreateTableLike(
+	args buildPersistedDDLEventFuncArgs, createStmt *ast.CreateTableStmt, target *model.TableInfo, query string,
+) (string, int64, error) {
 	refTable := createStmt.ReferTable.Name.O
 	// refSchema is the schema name of the table referenced by
 	// CREATE TABLE ... LIKE. It can be absent in the original query.
 	refSchemaInQuery := createStmt.ReferTable.Schema.O
+	if args.job.Type == model.ActionCreateTables && refSchemaInQuery == "" && createStmt.Table.Schema.O != "" {
+		// TiDB drops the shared source metadata when merging CREATE jobs.
+		// In CREATE TABLE dst.t LIKE mv, the session database can differ
+		// from dst. Use the target definition if any matching source is an MV.
+		for _, source := range args.tableMap {
+			if source.Kind != TableKindRegular && strings.EqualFold(source.Name, refTable) {
+				standalone, err := restoreStandaloneCreateTable(createStmt, target)
+				return standalone, 0, err
+			}
+		}
+		return query, 0, nil
+	}
 	referSchemaInfo, ok := resolveCreateTableLikeReferSchema(args, refSchemaInQuery, refTable)
 	if !ok {
 		log.Warn("refer schema not found for create table like",
 			zap.String("schema", referSchemaInfo.schemaName),
-			zap.String("table", refTable),
-			zap.String("query", event.Query))
-		return
+			zap.String("table", refTable))
+		return query, 0, nil
 	}
 	if referSchemaInfo.qualifyQuery {
 		createStmt.ReferTable.Schema = ast.NewCIStr(referSchemaInfo.schemaName)
-		query, err := commonEvent.Restore(createStmt)
+		qualified, err := commonEvent.Restore(createStmt)
 		if err != nil {
 			log.Warn("restore create table like ddl failed",
 				zap.String("schema", referSchemaInfo.schemaName),
-				zap.String("query", event.Query),
 				zap.Error(err))
-			return
+			return query, 0, nil
 		}
-		event.Query = query
+		query = qualified
 	}
 	refTableID, ok := findTableIDByName(args.tableMap, referSchemaInfo.schemaID, refTable)
 	if !ok {
 		log.Warn("refer table not found for create table like",
 			zap.String("schema", referSchemaInfo.schemaName),
-			zap.String("table", refTable),
-			zap.String("query", event.Query))
-		return
+			zap.String("table", refTable))
+		return query, 0, nil
 	}
-	event.ExtraTableID = refTableID
-	if partitions, ok := args.partitionMap[refTableID]; ok {
-		event.ReferTablePartitionIDs = event.ReferTablePartitionIDs[:0]
-		for id := range partitions {
-			event.ReferTablePartitionIDs = append(event.ReferTablePartitionIDs, id)
-		}
+	if args.tableMap[refTableID].Kind == TableKindRegular {
+		return query, refTableID, nil
 	}
+	standalone, err := restoreStandaloneCreateTable(createStmt, target)
+	return standalone, 0, err
+}
+
+// The LIKE target is an ordinary table. A changefeed may have neither
+// a dispatcher nor a downstream table for the source. Persist a standalone
+// CREATE from TiDB's target schema and omit the source from the DDL barrier.
+func restoreStandaloneCreateTable(createStmt *ast.CreateTableStmt, target *model.TableInfo) (string, error) {
+	if target == nil {
+		return "", cerror.ErrTiDBUnexpectedJobMeta.GenWithStack("missing target schema for CREATE TABLE LIKE")
+	}
+	var buf bytes.Buffer
+	if err := executor.ConstructResultOfShowCreateTable(
+		util.NewSessionCtx(nil), createStmt.Table.Schema, target, autoid.Allocators{}, &buf,
+	); err != nil {
+		return "", cerror.WrapError(cerror.ErrTiDBUnexpectedJobMeta, err)
+	}
+	stmt, err := parser.New().ParseOneStmt(buf.String(), "", "")
+	if err != nil {
+		return "", cerror.WrapError(cerror.ErrTiDBUnexpectedJobMeta, err)
+	}
+	standalone, ok := stmt.(*ast.CreateTableStmt)
+	if !ok {
+		return "", cerror.ErrTiDBUnexpectedJobMeta.GenWithStack("expected CREATE TABLE for LIKE target %s", target.Name.O)
+	}
+	standalone.Table = createStmt.Table
+	standalone.IfNotExists = createStmt.IfNotExists
+	query, err := commonEvent.Restore(standalone)
+	if err != nil {
+		return "", cerror.WrapError(cerror.ErrTiDBUnexpectedJobMeta, err)
+	}
+	return query, nil
 }
 
 func resolveCreateTableLikeReferSchema(
@@ -874,10 +988,62 @@ func resolveCreateTableLikeReferSchema(
 	}, true
 }
 
+func buildPersistedDDLEventForCreateMaterializedView(args buildPersistedDDLEventFuncArgs) (PersistedDDLEvent, error) {
+	// The job arguments contain the MV schema even when BinlogInfo.TableInfo describes a base table.
+	job := args.job
+	mvArgs, err := model.GetCreateMaterializedViewArgs(job)
+	if err != nil {
+		return PersistedDDLEvent{}, cerror.WrapError(cerror.ErrInvalidDDLJob, err, job.ID)
+	}
+	if mvArgs == nil || tableKind(mvArgs.TableInfo) != TableKindMaterializedView || job.TableID <= 0 || mvArgs.TableInfo.ID != job.TableID {
+		return PersistedDDLEvent{}, cerror.ErrInvalidDDLJob.GenWithStackByArgs(job.ID)
+	}
+	event := buildPersistedDDLEventCommon(args)
+	event.SchemaName = getSchemaName(args.databaseMap, event.SchemaID)
+	event.TableInfo = mvArgs.TableInfo
+	event.TableName = event.TableInfo.Name.O
+	return event, nil
+}
+
+func buildPersistedDDLEventForCreateMaterializedViewLog(args buildPersistedDDLEventFuncArgs) (PersistedDDLEvent, error) {
+	job := args.job
+	event := buildPersistedDDLEventCommon(args)
+	if tableKind(event.TableInfo) != TableKindMaterializedViewLog {
+		logArgs, err := model.GetCreateMaterializedViewLogArgs(job)
+		if err != nil {
+			return PersistedDDLEvent{}, cerror.WrapError(cerror.ErrInvalidDDLJob, err, job.ID)
+		}
+		if logArgs == nil || tableKind(logArgs.TableInfo) != TableKindMaterializedViewLog {
+			return PersistedDDLEvent{}, cerror.ErrInvalidDDLJob.GenWithStackByArgs(job.ID)
+		}
+		event.TableInfo = logArgs.TableInfo
+	}
+	if event.TableID <= 0 || event.TableInfo.ID != event.TableID {
+		return PersistedDDLEvent{}, cerror.ErrInvalidDDLJob.GenWithStackByArgs(job.ID)
+	}
+	event.SchemaName = getSchemaName(args.databaseMap, event.SchemaID)
+	event.TableName = event.TableInfo.Name.O
+	return event, nil
+}
+
 func buildPersistedDDLEventForDropTable(args buildPersistedDDLEventFuncArgs) (PersistedDDLEvent, error) {
 	event := buildPersistedDDLEventCommon(args)
 	event.SchemaName = getSchemaName(args.databaseMap, event.SchemaID)
 	event.TableName = getTableName(args.tableMap, event.TableID)
+	// DROP can omit the dropped table's schema or carry the base table instead.
+	// Persist the table kind before removing the ID from the catalog.
+	kind := args.tableMap[event.TableID].Kind
+	if kind != TableKindRegular && tableKind(event.TableInfo) != kind {
+		event.TableInfo = &model.TableInfo{ID: event.TableID, Name: ast.NewCIStr(event.TableName)}
+		switch kind {
+		case TableKindMaterializedView:
+			event.TableInfo.MaterializedView = &model.MaterializedViewInfo{}
+		case TableKindMaterializedViewLog:
+			event.TableInfo.MaterializedViewLog = &model.MaterializedViewLogInfo{}
+		case TableKindMaterializedViewShadow:
+			event.TableInfo.MaterializedViewShadow = &model.MaterializedViewShadowInfo{}
+		}
+	}
 	// The query in job maybe "DROP TABLE test1.table1, test2.table2", we need rebuild it here.
 	event.Query = fmt.Sprintf("DROP TABLE %s", common.QuoteSchema(event.SchemaName, event.TableName))
 	return event, nil
@@ -920,6 +1086,42 @@ func buildPersistedDDLEventForTruncateTable(args buildPersistedDDLEventFuncArgs)
 		}
 	}
 	return event, nil
+}
+
+func buildPersistedDDLEventForMViewRefreshOutOfPlaceCutover(args buildPersistedDDLEventFuncArgs) (PersistedDDLEvent, error) {
+	event := buildPersistedDDLEventCommon(args)
+	cutoverArgs, err := model.GetRefreshMaterializedViewCompleteOutOfPlaceCutoverArgs(args.job)
+	if err != nil {
+		return PersistedDDLEvent{}, cerror.WrapError(cerror.ErrInvalidDDLJob, err, event.ID)
+	}
+	if cutoverArgs == nil || tableKind(event.TableInfo) != TableKindMaterializedView ||
+		event.TableID <= 0 || event.TableID != cutoverArgs.OldMViewID ||
+		event.TableInfo.ID <= 0 || event.TableInfo.ID != cutoverArgs.ShadowTableID || event.TableInfo.ID == event.TableID {
+		return PersistedDDLEvent{}, cerror.ErrInvalidDDLJob.GenWithStackByArgs(event.ID)
+	}
+	event.ExtraTableID = cutoverArgs.ShadowTableID
+	event.SchemaName = getSchemaName(args.databaseMap, event.SchemaID)
+	event.TableName = event.TableInfo.Name.O
+
+	base := event.TableInfo.MaterializedViewBase
+	if cutoverArgs.OldMLogID == 0 && cutoverArgs.NewMLogID == 0 && (base == nil || base.MLogID == 0) {
+		return event, nil
+	}
+	// A cutover with an output log replaces both tables in the same job.
+	oldMLog := args.tableMap[cutoverArgs.OldMLogID]
+	if oldMLog == nil || oldMLog.Kind != TableKindMaterializedViewLog || oldMLog.SchemaID != event.SchemaID ||
+		cutoverArgs.NewMLogID <= 0 || args.tableMap[cutoverArgs.NewMLogID] != nil ||
+		base == nil || base.MLogID != cutoverArgs.NewMLogID {
+		return PersistedDDLEvent{}, cerror.ErrInvalidDDLJob.GenWithStackByArgs(event.ID)
+	}
+	event.OldMLogID = cutoverArgs.OldMLogID
+	event.NewMLogID = cutoverArgs.NewMLogID
+	event.MLogTableName = oldMLog.Name
+	return event, nil
+}
+
+func isMLogIDInMViewCutoverEvent(event *PersistedDDLEvent, tableID int64) bool {
+	return event.OldMLogID != 0 && (tableID == event.OldMLogID || tableID == event.NewMLogID)
 }
 
 func buildPersistedDDLEventForRenameTable(args buildPersistedDDLEventFuncArgs) (PersistedDDLEvent, error) {
@@ -1311,13 +1513,19 @@ func buildPersistedDDLEventForCreateTables(args buildPersistedDDLEventFuncArgs) 
 		}
 		event.OriginalQueries = make([]string, 0, len(stmts))
 		queries := make([]string, 0, len(stmts))
-		for _, stmt := range stmts {
+		for i, stmt := range stmts {
 			// TiDB adds separators when it batches independent CREATE jobs.
 			query := strings.TrimSpace(stmt.OriginalText())
 			event.OriginalQueries = append(event.OriginalQueries, strings.TrimSpace(strings.TrimSuffix(query, ";")))
 			query, err = commonEvent.Restore(stmt)
 			if err != nil {
 				return PersistedDDLEvent{}, cerror.WrapError(cerror.ErrTiDBUnexpectedJobMeta, err)
+			}
+			if create, ok := stmt.(*ast.CreateTableStmt); ok && create.ReferTable != nil {
+				query, _, err = resolveCreateTableLike(args, create, event.MultipleTableInfos[i], query)
+				if err != nil {
+					return PersistedDDLEvent{}, err
+				}
 			}
 			queries = append(queries, query)
 		}
@@ -1408,6 +1616,9 @@ func updateDDLHistoryForSchemaDDL(args updateDDLHistoryFuncArgs) []uint64 {
 }
 
 func updateDDLHistoryForAddDropTable(args updateDDLHistoryFuncArgs) []uint64 {
+	if tableKind(args.ddlEvent.TableInfo) != TableKindRegular {
+		return updateDDLHistoryForNormalDDLOnSingleTable(args)
+	}
 	args.appendTableTriggerDDLHistory(args.ddlEvent.FinishedTs)
 	if args.ddlEvent.TableInfo != nil && args.ddlEvent.TableInfo.IsView() {
 		return args.tableTriggerDDLHistory
@@ -1433,7 +1644,7 @@ func updateDDLHistoryForAddDropTable(args updateDDLHistoryFuncArgs) []uint64 {
 }
 
 func enrichPersistedDDLEventForReplicationKey(getTableInfo func(int64, uint64) (*common.TableInfo, error), event *PersistedDDLEvent) error {
-	if event.TableInfo == nil {
+	if event.TableInfo == nil || tableKind(event.TableInfo) != TableKindRegular {
 		return nil
 	}
 	hasKey := common.OriginalHasPKOrNotNullUK(event.TableInfo)
@@ -1493,6 +1704,15 @@ func updateDDLHistoryForTruncateTable(args updateDDLHistoryFuncArgs) []uint64 {
 		args.appendTablesDDLHistory(args.ddlEvent.FinishedTs, args.ddlEvent.PrevPartitions...)
 	} else {
 		args.appendTablesDDLHistory(args.ddlEvent.FinishedTs, args.ddlEvent.TableID, args.ddlEvent.ExtraTableID)
+	}
+	return args.tableTriggerDDLHistory
+}
+
+func updateDDLHistoryForMViewRefreshOutOfPlaceCutover(args updateDDLHistoryFuncArgs) []uint64 {
+	event := args.ddlEvent
+	args.appendTablesDDLHistory(event.FinishedTs, event.TableID, event.ExtraTableID)
+	if event.OldMLogID != 0 {
+		args.appendTablesDDLHistory(event.FinishedTs, event.OldMLogID, event.NewMLogID)
 	}
 	return args.tableTriggerDDLHistory
 }
@@ -1697,10 +1917,7 @@ func updateSchemaMetadataForNewTableDDL(args updateSchemaMetadataFuncArgs) {
 	tableID := args.event.TableID
 	schemaID := args.event.SchemaID
 	args.addTableToDB(tableID, schemaID)
-	args.tableMap[tableID] = &BasicTableInfo{
-		SchemaID: schemaID,
-		Name:     args.event.TableInfo.Name.O,
-	}
+	args.tableMap[tableID] = newBasicTableInfo(schemaID, args.event.TableInfo)
 	if isPartitionTable(args.event.TableInfo) {
 		partitionInfo := make(BasicPartitionInfo)
 		partitionInfo.AddPartitionIDs(getAllPartitionIDs(args.event.TableInfo)...)
@@ -1734,15 +1951,28 @@ func updateSchemaMetadataForTruncateTable(args updateSchemaMetadataFuncArgs) {
 	args.removeTableFromDB(oldTableID, schemaID)
 	delete(args.tableMap, oldTableID)
 	args.addTableToDB(newTableID, schemaID)
-	args.tableMap[newTableID] = &BasicTableInfo{
-		SchemaID: schemaID,
-		Name:     args.event.TableInfo.Name.O,
-	}
+	args.tableMap[newTableID] = newBasicTableInfo(schemaID, args.event.TableInfo)
 	if isPartitionTable(args.event.TableInfo) {
 		delete(args.partitionMap, oldTableID)
 		partitionInfo := make(BasicPartitionInfo)
 		partitionInfo.AddPartitionIDs(getAllPartitionIDs(args.event.TableInfo)...)
 		args.partitionMap[newTableID] = partitionInfo
+	}
+}
+
+func updateSchemaMetadataForMViewRefreshOutOfPlaceCutover(args updateSchemaMetadataFuncArgs) {
+	updateSchemaMetadataForTruncateTable(args)
+	if args.event.OldMLogID == 0 {
+		return
+	}
+
+	args.removeTableFromDB(args.event.OldMLogID, args.event.SchemaID)
+	delete(args.tableMap, args.event.OldMLogID)
+	args.addTableToDB(args.event.NewMLogID, args.event.SchemaID)
+	args.tableMap[args.event.NewMLogID] = &BasicTableInfo{
+		SchemaID: args.event.SchemaID,
+		Name:     args.event.MLogTableName,
+		Kind:     TableKindMaterializedViewLog,
 	}
 }
 
@@ -1852,10 +2082,7 @@ func updateSchemaMetadataForCreateTables(args updateSchemaMetadataFuncArgs) {
 	}
 	for _, info := range args.event.MultipleTableInfos {
 		args.addTableToDB(info.ID, args.event.SchemaID)
-		args.tableMap[info.ID] = &BasicTableInfo{
-			SchemaID: args.event.SchemaID,
-			Name:     info.Name.O,
-		}
+		args.tableMap[info.ID] = newBasicTableInfo(args.event.SchemaID, info)
 		if isPartitionTable(info) {
 			partitionInfo := make(BasicPartitionInfo)
 			partitionInfo.AddPartitionIDs(getAllPartitionIDs(info)...)
@@ -1956,6 +2183,14 @@ func iterateEventTablesForTruncateTable(args iterateEventTablesFuncArgs) {
 		apply(getAllPartitionIDs(event.TableInfo)...)
 	} else {
 		apply(event.ExtraTableID, event.TableID)
+	}
+}
+
+func iterateEventTablesForMViewRefreshOutOfPlaceCutover(args iterateEventTablesFuncArgs) {
+	iterateEventTablesForTruncateTable(args)
+	event := args.event
+	if event.OldMLogID != 0 {
+		args.apply(event.OldMLogID, event.NewMLogID)
 	}
 }
 
@@ -2155,6 +2390,22 @@ func extractTableInfoFuncForTruncateTable(event *PersistedDDLEvent, tableID int6
 	return nil, false
 }
 
+func extractTableInfoFuncForMViewRefreshOutOfPlaceCutover(event *PersistedDDLEvent, tableID int64) (*common.TableInfo, bool) {
+	if isMLogIDInMViewCutoverEvent(event, tableID) {
+		if tableID == event.OldMLogID {
+			return nil, true
+		}
+		return common.WrapTableInfo(event.SchemaName, &model.TableInfo{
+			ID:   event.NewMLogID,
+			Name: ast.NewCIStr(event.MLogTableName),
+			MaterializedViewLog: &model.MaterializedViewLogInfo{
+				BaseTableID: event.ExtraTableID,
+			},
+		}), false
+	}
+	return extractTableInfoFuncForTruncateTable(event, tableID)
+}
+
 func extractTableInfoFuncForAddPartition(event *PersistedDDLEvent, tableID int64) (*common.TableInfo, bool) {
 	if slices.Contains(getAllPartitionIDs(event.TableInfo), tableID) {
 		return common.WrapTableInfo(event.SchemaName, event.TableInfo), false
@@ -2268,6 +2519,10 @@ func extractTableInfoFuncForRemovePartitioning(event *PersistedDDLEvent, tableID
 // =======
 
 func buildDDLEventCommon(rawEvent *PersistedDDLEvent, tableFilter filter.Filter, tiDBOnly bool) (commonEvent.DDLEvent, bool, error) {
+	// TiDB also uses ordinary DDL jobs for MV comments, manual drops and recovery.
+	if tableKind(rawEvent.TableInfo) != TableKindRegular {
+		return commonEvent.DDLEvent{}, false, nil
+	}
 	var wrapTableInfo *common.TableInfo
 	// Note: not all ddl types will respect the `filtered` result: create tables, rename tables, rename table, exchange table partition.
 	filtered, notSync := false, false
@@ -2358,6 +2613,10 @@ func buildDDLEventCommon(rawEvent *PersistedDDLEvent, tableFilter filter.Filter,
 	}, !filtered, nil
 }
 
+func buildDDLEventIgnore(*PersistedDDLEvent, filter.Filter, int64) (commonEvent.DDLEvent, bool, error) {
+	return commonEvent.DDLEvent{}, false, nil
+}
+
 // filterDDL returns whether to discard a table's DDL or skip its SQL downstream.
 func filterDDL(tableFilter filter.Filter, schema, table, query string, ddlType model.ActionType, tableInfo *model.TableInfo, startTs uint64) (bool, bool, error) {
 	filtered, notSync := false, false
@@ -2420,6 +2679,9 @@ func buildDDLEventForRecoverSchema(rawEvent *PersistedDDLEvent, tableFilter filt
 	ddlEvent.MultipleTableInfos = make([]*common.TableInfo, 0, len(rawEvent.MultipleTableInfos))
 	ddlEvent.TableNameChange = &commonEvent.TableNameChange{}
 	for _, tableInfo := range rawEvent.MultipleTableInfos {
+		if tableKind(tableInfo) != TableKindRegular {
+			continue
+		}
 		filtered, notSync, err := filterDDL(
 			tableFilter, rawEvent.SchemaName, tableInfo.Name.O, rawEvent.queryForFilter(),
 			model.ActionType(rawEvent.Type), tableInfo, rawEvent.StartTs)

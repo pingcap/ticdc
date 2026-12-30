@@ -51,6 +51,12 @@ type PersistedDDLEvent struct {
 	// - for RenameTable, it is the table name of the old table
 	ExtraTableName string `msg:"extra_table_name"`
 
+	// The following fields are only used for materialized view out-of-place
+	// refresh cutover when the materialized view has an output MLog.
+	OldMLogID     int64  `msg:"old_mlog_id"`
+	NewMLogID     int64  `msg:"new_mlog_id"`
+	MLogTableName string `msg:"mlog_table_name"`
+
 	// the following fields are only used for RenameTables
 	SchemaIDs        []int64  `msg:"schema_ids"`
 	SchemaNames      []string `msg:"schema_names"`
@@ -142,10 +148,43 @@ type BasicDatabaseInfo struct {
 	Tables map[int64]bool
 }
 
+// TableKind distinguishes regular tables, materialized views and their
+// internal tables even when a DDL job omits TableInfo.
+//
+//msgp:ignore TableKind
+type TableKind uint8
+
+const (
+	TableKindRegular TableKind = iota
+	TableKindMaterializedView
+	TableKindMaterializedViewLog
+	TableKindMaterializedViewShadow
+)
+
 //msgp:ignore BasicTableInfo
 type BasicTableInfo struct {
 	SchemaID int64
 	Name     string
+	Kind     TableKind
+}
+
+func newBasicTableInfo(schemaID int64, info *model.TableInfo) *BasicTableInfo {
+	return &BasicTableInfo{SchemaID: schemaID, Name: info.Name.O, Kind: tableKind(info)}
+}
+
+func tableKind(info *model.TableInfo) TableKind {
+	switch {
+	case info == nil:
+		return TableKindRegular
+	case info.MaterializedViewLog != nil:
+		return TableKindMaterializedViewLog
+	case info.MaterializedViewShadow != nil:
+		return TableKindMaterializedViewShadow
+	case info.MaterializedView != nil:
+		return TableKindMaterializedView
+	default:
+		return TableKindRegular
+	}
 }
 
 type BasicPartitionInfo map[int64]interface{}
