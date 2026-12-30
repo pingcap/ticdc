@@ -14,6 +14,7 @@
 package operator
 
 import (
+	"math"
 	"testing"
 	"time"
 
@@ -154,6 +155,104 @@ func TestMoveOperator_DestNodeRemovedAfterOriginStopped(t *testing.T) {
 	require.True(t, op.IsFinished())
 	require.Equal(t, absentSizeBefore+1, spanController.GetAbsentSize())
 	require.Equal(t, "", replicaSet.GetNodeID().String())
+}
+
+func TestMoveNodeRemovedDuringFinalization(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		selfMove     bool
+		beforeUpdate bool
+		postFinished bool
+		finalized    bool
+		removeOrigin bool
+	}{
+		{name: "destination after working"},
+		{name: "destination before span status update", beforeUpdate: true},
+		{name: "destination after post finish", postFinished: true},
+		{name: "destination after operator removal", finalized: true},
+		{name: "self move", selfMove: true},
+		{name: "origin after working", removeOrigin: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			messageCenter, _, _ := messaging.NewMessageCenterForTest(t)
+			appcontext.SetService(appcontext.MessageCenter, messageCenter)
+			sc, changefeedID, task, origin, dest := setupTestEnvironment(t)
+			sc.AddReplicatingSpan(task)
+			nodes := appcontext.GetService[*watcher.NodeManager](watcher.NodeManagerName)
+			setAliveNodes(nodes, map[node.ID]*node.Info{origin: {}, dest: {}})
+			if tc.selfMove {
+				dest = origin
+			}
+			oc := NewOperatorController(changefeedID, sc, 1, common.DefaultMode)
+			op := NewMoveDispatcherOperator(sc, task, origin, dest, 7)
+			require.True(t, oc.AddOperator(op))
+			checkpoint := uint64(1000)
+			if !tc.selfMove {
+				checkpoint = 1500
+				oc.UpdateOperatorStatus(task.ID, origin, &heartbeatpb.TableSpanStatus{
+					ID: task.ID.ToPB(), ComponentStatus: heartbeatpb.ComponentState_Stopped, CheckpointTs: checkpoint,
+				})
+				checkpoint = 1600
+				working := &heartbeatpb.TableSpanStatus{
+					ID: task.ID.ToPB(), ComponentStatus: heartbeatpb.ComponentState_Working, CheckpointTs: checkpoint,
+				}
+				// HandleStatus updates the operator before the span itself.
+				oc.UpdateOperatorStatus(task.ID, dest, working)
+				if !tc.beforeUpdate {
+					sc.UpdateStatus(task, working)
+				}
+			}
+			require.True(t, op.IsFinished())
+			if tc.postFinished {
+				op.PostFinish()
+			}
+			if tc.finalized {
+				oc.Execute()
+				require.Nil(t, oc.GetOperator(task.ID))
+			}
+			removed, remaining := dest, origin
+			if tc.removeOrigin {
+				removed, remaining = origin, dest
+			}
+			if tc.selfMove {
+				setAliveNodes(nodes, map[node.ID]*node.Info{})
+			} else {
+				setAliveNodes(nodes, map[node.ID]*node.Info{remaining: {}})
+			}
+			oc.OnNodeRemoved(removed)
+			oc.Execute()
+
+			require.Nil(t, oc.GetOperator(task.ID))
+			require.Zero(t, sc.GetSchedulingSize())
+			if tc.removeOrigin {
+				require.Equal(t, dest, task.GetNodeID())
+				require.Equal(t, 1, sc.GetReplicatingSize())
+				return
+			}
+			require.Empty(t, task.GetNodeID())
+			require.Equal(t, 1, sc.GetAbsentSize())
+			require.Zero(t, sc.GetReplicatingSize())
+			require.Equal(t, checkpoint, sc.GetMinCheckpointTsForNonReplicatingSpans(math.MaxUint64))
+		})
+	}
+}
+
+func TestMoveIgnoresRemovalOfPreviousDestination(t *testing.T) {
+	sc, _, task, origin, dest := setupTestEnvironment(t)
+	sc.AddReplicatingSpan(task)
+	op := NewMoveDispatcherOperator(sc, task, origin, dest, 7)
+	op.Start()
+	op.OnNodeRemove(origin)
+	op.Check(dest, &heartbeatpb.TableSpanStatus{ComponentStatus: heartbeatpb.ComponentState_Working})
+	op.PostFinish()
+
+	// The controller took a snapshot of operators before a newer move started.
+	next := node.ID("node-c")
+	sc.BindSpanToNode(dest, next, task)
+	op.OnNodeRemove(dest)
+	require.Equal(t, next, task.GetNodeID())
+	require.Zero(t, sc.GetAbsentSize())
+	require.Equal(t, 1, sc.GetSchedulingSize())
 }
 
 func TestMoveOperator_UsesOriginFinalCheckpointForDestination(t *testing.T) {

@@ -147,6 +147,9 @@ func (m *MoveDispatcherOperator) Check(from node.ID, status *heartbeatpb.TableSp
 		}
 	}
 	if m.state == moveStateAddDest && from == m.dest && status.ComponentStatus == heartbeatpb.ComponentState_Working {
+		// Node removal can clear the binding before the generic status handler
+		// sees this heartbeat. Keep its checkpoint for rescheduling.
+		m.replicaSet.UpdateStatus(status)
 		log.Info("replica set added to dest node",
 			zap.String("dest", m.dest.String()),
 			zap.String("dispatcherID", m.replicaSet.ID.String()))
@@ -181,6 +184,13 @@ func (m *MoveDispatcherOperator) OnNodeRemove(n node.ID) {
 	defer m.lck.Unlock()
 
 	if m.isFinished() {
+		// A successful move still owns the span until the controller removes
+		// the operator. The notification may also arrive after PostFinish.
+		if m.state == moveStateDoneSuccess && n == m.dest {
+			m.spanController.MarkSpanAbsentIfCurrent(m.replicaSet, m.dest)
+			m.state = moveStateDoneNoPostFinish
+			return
+		}
 		log.Info("move dispatcher operator is finished, no need to handle node remove",
 			zap.String("dispatcherID", m.replicaSet.ID.String()),
 			zap.String("origin", m.origin.String()),
