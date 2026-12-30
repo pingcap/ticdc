@@ -1298,6 +1298,7 @@ func (c *dbzCodec) EncodeDDLEvent(
 		timodel.ActionModifyTableCharsetAndCollate,
 		timodel.ActionModifySchemaCharsetAndCollate,
 		timodel.ActionAddIndex,
+		timodel.ActionDropIndex,
 		timodel.ActionAlterIndexVisibility,
 		timodel.ActionRenameIndex,
 		timodel.ActionRenameTable,
@@ -1307,7 +1308,6 @@ func (c *dbzCodec) EncodeDDLEvent(
 		changeType = "ALTER"
 	case timodel.ActionDropSchema,
 		timodel.ActionDropTable,
-		timodel.ActionDropIndex,
 		timodel.ActionDropView,
 		timodel.ActionTruncateTable:
 		changeType = "DROP"
