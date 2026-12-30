@@ -46,7 +46,11 @@ type decoder struct {
 	keyBytes   []byte
 	valueBytes []byte
 
-	nextKey *messageKey
+	nextKey    *messageKey
+	nextKeyBuf messageKey
+	nextKeyPtn int64
+
+	fast fastRowDecoder
 
 	storage storeapi.Storage
 
@@ -54,6 +58,8 @@ type decoder struct {
 
 	upstreamTiDB *sql.DB
 }
+
+var _ common.RowSkipper = (*decoder)(nil)
 
 // NewDecoder creates a new decoder, reusing storage when provided.
 func NewDecoder(
@@ -120,12 +126,30 @@ func (b *decoder) HasNext() (common.MessageType, bool) {
 
 	keyLen := binary.BigEndian.Uint64(b.keyBytes[:8])
 	key := b.keyBytes[8 : keyLen+8]
-	msgKey := new(messageKey)
-	msgKey.Decode(key)
-	b.nextKey = msgKey
+	b.nextKeyBuf = messageKey{}
+	b.fast.decodeMessageKey(key, &b.nextKeyBuf, &b.nextKeyPtn)
+	b.nextKey = &b.nextKeyBuf
 	b.keyBytes = b.keyBytes[keyLen+8:]
 
 	return b.nextKey.Type, true
+}
+
+// NextDMLCommitTs returns the pending DML row's commit timestamp, or 0 if not a row.
+func (b *decoder) NextDMLCommitTs() uint64 {
+	if b.nextKey == nil || b.nextKey.Type != common.MessageTypeRow {
+		return 0
+	}
+	return b.nextKey.Ts
+}
+
+// SkipDMLEvent discards the current DML row's raw value without decoding JSON.
+func (b *decoder) SkipDMLEvent() {
+	if b.nextKey == nil || b.nextKey.Type != common.MessageTypeRow {
+		log.Panic("message type is not row", zap.Any("messageType", b.nextKey))
+	}
+	valueLen := binary.BigEndian.Uint64(b.valueBytes[:8])
+	b.valueBytes = b.valueBytes[valueLen+8:]
+	b.nextKey = nil
 }
 
 // NextResolvedEvent implements the Decoder interface
@@ -199,7 +223,7 @@ func (b *decoder) nextDMLValue() []byte {
 	valueLen := binary.BigEndian.Uint64(b.valueBytes[:8])
 	value := b.valueBytes[8 : valueLen+8]
 	b.valueBytes = b.valueBytes[valueLen+8:]
-	return append([]byte(nil), value...)
+	return value
 }
 
 func (b *decoder) decodeDMLMessage(key *messageKey, value []byte) *commonEvent.DMLEvent {
@@ -208,6 +232,16 @@ func (b *decoder) decodeDMLMessage(key *messageKey, value []byte) *commonEvent.D
 		log.Panic("decompress failed",
 			zap.String("compression", b.config.LargeMessageHandle.LargeMessageHandleCompression),
 			zap.Any("value", util.RedactAny(value)), zap.Error(err))
+	}
+
+	if key.ClaimCheckLocation == "" && (!key.OnlyHandleKey || b.upstreamTiDB == nil) && b.cache != nil {
+		if _, tableInfo, meta := b.cache.ReadAtWithMeta(key.Schema, key.Table, key.Ts); tableInfo != nil {
+			if layout, ok := meta.(*openLayout); ok {
+				if dml, ok := b.fast.decodeDMLEvent(key, value, tableInfo, layout); ok {
+					return dml
+				}
+			}
+		}
 	}
 
 	nextRow := new(messageRow)
@@ -230,7 +264,7 @@ func buildColumns(
 	holder *common.ColumnsHolder, columns map[string]column,
 ) map[string]column {
 	columnsCount := holder.Length()
-	for i := 0; i < columnsCount; i++ {
+	for i := range columnsCount {
 		columnType := holder.Types[i]
 		name := columnType.Name()
 		if _, ok := columns[name]; ok {
@@ -262,7 +296,7 @@ func (b *decoder) snapshotColumns(ctx context.Context, key *messageKey, ts uint6
 	if info == nil {
 		holder := common.MustSnapshotQuery(ctx, b.upstreamTiDB, ts, schema, table, conditions)
 		columns = buildColumns(holder, columns)
-		info = b.queryTableInfo(key, &messageRow{Update: columns})
+		info = b.newTableInfo(key, &messageRow{Update: columns})
 		if !slices.ContainsFunc(info.GetColumns(), isEnumOrSet) {
 			return columns
 		}
@@ -288,7 +322,7 @@ func (b *decoder) snapshotColumns(ctx context.Context, key *messageKey, ts uint6
 
 func (b *decoder) assembleHandleKeyOnlyDMLEvent(ctx context.Context, key *messageKey, row *messageRow) *commonEvent.DMLEvent {
 	commitTs := key.Ts
-	conditions := make(map[string]interface{}, 1)
+	conditions := make(map[string]any, 1)
 	if len(row.Delete) != 0 {
 		for name, col := range row.Delete {
 			conditions[name] = col.Value
@@ -308,7 +342,6 @@ func (b *decoder) assembleHandleKeyOnlyDMLEvent(ctx context.Context, key *messag
 	} else {
 		log.Panic("unknown event type")
 	}
-	key.OnlyHandleKey = false
 	return b.assembleDMLEvent(key, row)
 }
 
@@ -373,19 +406,25 @@ func (b *decoder) ShareTableInfo(cache *common.TableInfoProvider) {
 }
 
 func (b *decoder) queryTableInfo(key *messageKey, value *messageRow) *commonType.TableInfo {
-	version, info := b.cache.ReadAt(key.Schema, key.Table, key.Ts)
-	if info != nil {
-		id := info.TableName.TableID
-		key.Partition = &id
+	version, cached, meta := b.cache.ReadAtWithMeta(key.Schema, key.Table, key.Ts)
+	if layout, ok := meta.(*openLayout); cached != nil && ok && layout.matchesRow(value) {
+		key.Partition = new(cached.TableName.TableID)
+		return cached
+	}
+	info := b.newTableInfo(key, value)
+	// Neither a cold delete nor a handle-key-only snapshot carries the full
+	// wire protocol column layout, so do not seed the shared cache with either.
+	if value.Update == nil || key.OnlyHandleKey {
 		return info
 	}
-	info = b.newTableInfo(key, value)
-	// A delete can contain only handle columns. Use a complete row to seed
-	// the cache; a cold delete must not define the layout of later inserts.
-	if value.Update == nil {
-		return info
+	writeVersion := version
+	if cached != nil {
+		if key.Ts <= version {
+			return info
+		}
+		writeVersion = key.Ts
 	}
-	b.cache.Write(key.Schema, key.Table, version, info)
+	b.cache.WriteWithMeta(key.Schema, key.Table, writeVersion, info, buildOpenLayout(info, value.Update))
 	return info
 }
 
@@ -561,8 +600,7 @@ func (b *decoder) assembleDMLEvent(key *messageKey, value *messageRow) *commonEv
 	if len(value.Delete) == 0 && len(value.Update) != 0 && len(value.PreColumns) != 0 {
 		rowCap = 2
 	}
-	chk, release := common.NewRowsChunk(tableInfo.GetFieldSlice(), rowCap)
-	result.AddPostFlushFunc(release)
+	chk := common.NewPooledRowsChunk(tableInfo.GetFieldSlice(), rowCap)
 	columns := tableInfo.GetColumns()
 	if len(value.Delete) != 0 {
 		data := collectAllColumnsValue(value.Delete, columns)

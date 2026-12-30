@@ -105,6 +105,12 @@ func hashTableInfo(tableInfo *model.TableInfo) Digest {
 		sha256Hasher.Write(buf)
 		binary.BigEndian.PutUint64(buf, col.Version)
 		sha256Hasher.Write(buf)
+		// An explicit SRID 0 is different from an unspecified SRID.
+		if col.HasSRID {
+			sha256Hasher.Write([]byte("srid"))
+			binary.BigEndian.PutUint32(buf, col.SRID)
+			sha256Hasher.Write(buf[:4])
+		}
 	}
 	// idx info
 	sha256Hasher.Write([]byte("idxInfo"))
@@ -137,6 +143,15 @@ func hashTableInfo(tableInfo *model.TableInfo) Digest {
 		// primary
 		binary.BigEndian.PutUint64(buf, uint64(boolToInt(idx.Primary)))
 		sha256Hasher.Write(buf)
+		if idx.HasCondition() {
+			sha256Hasher.Write([]byte(idx.ConditionExprString))
+			binary.BigEndian.PutUint64(buf, uint64(len(idx.AffectColumn)))
+			sha256Hasher.Write(buf)
+			for _, col := range idx.AffectColumn {
+				binary.BigEndian.PutUint64(buf, uint64(col.Offset))
+				sha256Hasher.Write(buf)
+			}
+		}
 	}
 	// Handle-related flags affect how rows are decoded and how handle keys are built.
 	// Include them in the hash to avoid incorrectly sharing schemas across tables.
@@ -207,6 +222,9 @@ func (s *columnSchema) sameColumnsAndIndices(columns []*model.ColumnInfo, indice
 		if !col.FieldType.Equal(&columns[i].FieldType) {
 			return false
 		}
+		if col.HasSRID != columns[i].HasSRID || col.SRID != columns[i].SRID {
+			return false
+		}
 		if col.State != columns[i].State {
 			return false
 		}
@@ -271,6 +289,16 @@ func (s *columnSchema) sameColumnsAndIndices(columns []*model.ColumnInfo, indice
 		if idx.Primary != indices[i].Primary {
 			return false
 		}
+		// Partial indexes on the same keys can depend on different predicate columns.
+		if idx.ConditionExprString != indices[i].ConditionExprString ||
+			len(idx.AffectColumn) != len(indices[i].AffectColumn) {
+			return false
+		}
+		for j, col := range idx.AffectColumn {
+			if col.Offset != indices[i].AffectColumn[j].Offset {
+				return false
+			}
+		}
 	}
 	return true
 }
@@ -288,18 +316,12 @@ func (s *SharedColumnSchemaStorage) incColumnSchemaCount(columnSchema *columnSch
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 
-	colSchemas, ok := s.m[columnSchema.Digest]
-	if !ok {
-		log.Error("inc column schema count failed, column schema not found", zap.Any("columnSchema", columnSchema))
-	}
+	colSchemas := s.m[columnSchema.Digest]
 	for idx, colSchemaWithCount := range colSchemas {
 		if colSchemaWithCount.equal(columnSchema) {
 			s.m[columnSchema.Digest][idx].count++
 			return
 		}
-	}
-	if !ok {
-		log.Error("inc column schema count failed, column schema not found", zap.Any("columnSchema", columnSchema))
 	}
 }
 
@@ -378,7 +400,6 @@ func (s *SharedColumnSchemaStorage) tryReleaseColumnSchema(columnSchema *columnS
 	defer s.mutex.Unlock()
 	colSchemas, ok := s.m[columnSchema.Digest]
 	if !ok {
-		log.Warn("try release column schema failed, column schema not found", zap.Any("columnSchema", columnSchema))
 		return
 	}
 	for idx, colSchemaWithCount := range colSchemas {

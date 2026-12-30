@@ -14,6 +14,7 @@
 package filter
 
 import (
+	"bytes"
 	"strings"
 	"sync"
 
@@ -120,9 +121,9 @@ func (r *updateOnlyColumnsRule) shouldSkipUpdate(
 		return false, nil
 	}
 
-	for _, col := range tableInfo.GetColumns() {
-		offset, ok := tableInfo.GetRowColumnsOffset()[col.ID]
-		if !ok {
+	// Decoded rows retain a NULL slot for each virtual column.
+	for offset, col := range tableInfo.GetColumns() {
+		if !common.IsColCDCVisible(col) {
 			continue
 		}
 		if offset >= preRow.Len() || offset >= row.Len() {
@@ -168,20 +169,11 @@ func (r *updateOnlyColumnsRule) resolveColumns(tableInfo *common.TableInfo) reso
 	resolved := resolvedUpdateOnlyColumns{
 		updateTS:     updateTS,
 		ignoredColID: make(map[int64]struct{}, len(r.configured)),
-		keyColID:     makeColumnIDSet(tableInfo.GetIndexColumns()),
+		keyColID:     makeKeyColumnIDSet(tableInfo),
 	}
-	rowColumnsOffset := tableInfo.GetRowColumnsOffset()
 	for _, columnName := range r.configured {
 		col, ok := r.resolveColumnByName(tableInfo, columnName)
-		if !ok {
-			log.Warn("ignore update only column not found, skip it",
-				zap.String("schema", tableInfo.GetSchemaName()),
-				zap.String("table", tableInfo.GetTableName()),
-				zap.String("column", columnName),
-				zap.Bool("caseSensitive", r.caseSensitive))
-			continue
-		}
-		if _, ok := rowColumnsOffset[col.ID]; !ok {
+		if !ok || !common.IsColCDCVisible(col) {
 			log.Warn("ignore update only column not found, skip it",
 				zap.String("schema", tableInfo.GetSchemaName()),
 				zap.String("table", tableInfo.GetTableName()),
@@ -207,11 +199,38 @@ func (r *updateOnlyColumnsRule) resolveColumnByName(tableInfo *common.TableInfo,
 	return nil, false
 }
 
-func makeColumnIDSet(indexColumns [][]int64) map[int64]struct{} {
+func makeKeyColumnIDSet(tableInfo *common.TableInfo) map[int64]struct{} {
 	set := make(map[int64]struct{})
-	for _, index := range indexColumns {
+	var addColumn func(int64)
+	addColumn = func(id int64) {
+		if _, ok := set[id]; ok {
+			return
+		}
+		set[id] = struct{}{}
+		col, ok := tableInfo.GetColumnInfo(id)
+		if !ok || !col.IsVirtualGenerated() {
+			return
+		}
+		// Virtual key values are unavailable in the row. Keep updates to their
+		// inputs, including those reached through other virtual columns.
+		for name := range col.Dependences {
+			if dep := model.FindColumnInfo(tableInfo.GetColumns(), name); dep != nil {
+				addColumn(dep.ID)
+			}
+		}
+	}
+	for _, index := range tableInfo.GetIndexColumns() {
 		for _, colID := range index {
-			set[colID] = struct{}{}
+			addColumn(colID)
+		}
+	}
+	// A predicate change can add or remove a unique key without changing its value.
+	for _, index := range tableInfo.GetIndices() {
+		if !index.Unique {
+			continue
+		}
+		for _, col := range index.AffectColumn {
+			addColumn(tableInfo.GetColumns()[col.Offset].ID)
 		}
 	}
 	return set
@@ -248,6 +267,14 @@ func columnValueEqualFastPath(preRow, row chunk.Row, offset int, ft *types.Field
 		return preRow.GetFloat32(offset) == row.GetFloat32(offset), true
 	case mysql.TypeDouble:
 		return preRow.GetFloat64(offset) == row.GetFloat64(offset), true
+	case mysql.TypeSet:
+		// For SET and ENUM, zero and an empty-string member can share the same name.
+		return preRow.GetSet(offset).Value == row.GetSet(offset).Value, true
+	case mysql.TypeEnum:
+		return preRow.GetEnum(offset).Value == row.GetEnum(offset).Value, true
+	case mysql.TypeJSON, mysql.TypeTiDBVectorFloat32:
+		// JSON_TYPE distinguishes 1 from 1.0 and VEC_AS_TEXT distinguishes [0] from [-0].
+		return bytes.Equal(preRow.GetRaw(offset), row.GetRaw(offset)), true
 	case mysql.TypeVarchar, mysql.TypeVarString, mysql.TypeString,
 		mysql.TypeBlob, mysql.TypeTinyBlob, mysql.TypeMediumBlob, mysql.TypeLongBlob:
 		return preRow.GetString(offset) == row.GetString(offset), true

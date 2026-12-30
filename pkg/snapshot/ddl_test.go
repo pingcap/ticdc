@@ -62,6 +62,22 @@ func TestFreezeSQLSchemaAtBackupTimestamp(t *testing.T) {
 	require.NotContains(t, string(data), `"sql"`)
 }
 
+func TestRenderDDLWithFrozenDatabase(t *testing.T) {
+	h := commonEvent.NewEventTestHelperWithPrivateStore(t)
+	defer h.Close()
+	job := h.DDL2Job("CREATE TABLE test.frozen_ddl (id BIGINT PRIMARY KEY)")
+	h.Tk().MustExec("DROP TABLE test.frozen_ddl")
+
+	db := &model.DBInfo{Name: ast.NewCIStr("Backup-DB")}
+	query, err := renderDDL(db, job.BinlogInfo.TableInfo)
+	require.NoError(t, err)
+	stmt, err := parser.New().ParseOneStmt(query, "", "")
+	require.NoError(t, err)
+	table := stmt.(*ast.CreateTableStmt).Table
+	require.Equal(t, db.Name, table.Schema)
+	require.Equal(t, "frozen_ddl", table.Name.O)
+}
+
 func TestRenderDDLNormalizesTTLPlacementAndEscaping(t *testing.T) {
 	h := commonEvent.NewEventTestHelperWithPrivateStore(t)
 	defer h.Close()

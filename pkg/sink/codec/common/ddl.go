@@ -162,13 +162,16 @@ func GetBlockedTables(
 ) *commonEvent.InfluencedTables {
 	action := timodel.ActionType(ddl.Type)
 	var blockedTableIDs []int64
-	switch action {
-	case timodel.ActionRenameTable, timodel.ActionRenameTables, timodel.ActionExchangeTablePartition:
+	mustParseDDL := func() ast.StmtNode {
 		stmt, err := parser.New().ParseOneStmt(ddl.Query, "", "")
 		if err != nil {
 			log.Panic("parse statement failed", zap.String("DDL", ddl.GetDDLQuery()), zap.Error(err))
 		}
-		switch s := stmt.(type) {
+		return stmt
+	}
+	switch action {
+	case timodel.ActionRenameTable, timodel.ActionRenameTables, timodel.ActionExchangeTablePartition:
+		switch s := mustParseDDL().(type) {
 		case *ast.RenameTableStmt:
 			if action == timodel.ActionRenameTable {
 				oldTable := s.TableToTables[0].OldTable
@@ -178,6 +181,7 @@ func GetBlockedTables(
 			for _, pair := range s.TableToTables {
 				blockedTableIDs = appendBlockedTableIDs(accessor, blockedTableIDs, ddl.SchemaName, pair.OldTable)
 				blockedTableIDs = appendBlockedTableIDs(accessor, blockedTableIDs, ddl.SchemaName, pair.NewTable)
+				ddl.BlockedTableNames = appendDDLTableNames(ddl.BlockedTableNames, ddl.SchemaName, pair.OldTable, pair.NewTable)
 			}
 		case *ast.AlterTableStmt:
 			if action == timodel.ActionRenameTable {
@@ -185,14 +189,50 @@ func GetBlockedTables(
 				ddl.ExtraTableName = s.Table.Name.O
 			}
 			blockedTableIDs = appendBlockedTableIDs(accessor, blockedTableIDs, ddl.SchemaName, s.Table)
+			ddl.BlockedTableNames = appendDDLTableNames(ddl.BlockedTableNames, ddl.SchemaName, s.Table)
 			for _, spec := range s.Specs {
 				if spec.Tp == ast.AlterTableExchangePartition || spec.Tp == ast.AlterTableRenameTable {
 					blockedTableIDs = appendBlockedTableIDs(accessor, blockedTableIDs, ddl.SchemaName, spec.NewTable)
+					ddl.BlockedTableNames = appendDDLTableNames(ddl.BlockedTableNames, ddl.SchemaName, spec.NewTable)
 				}
 			}
 		}
+	case timodel.ActionCreateTable:
+		if ddl.Query != "" {
+			if s, ok := mustParseDDL().(*ast.CreateTableStmt); ok {
+				var refs []*ast.TableName
+				if s.ReferTable != nil {
+					refs = append(refs, s.ReferTable)
+				}
+				for _, constraint := range s.Constraints {
+					if constraint.Tp == ast.ConstraintForeignKey && constraint.Refer != nil && constraint.Refer.Table != nil {
+						refs = append(refs, constraint.Refer.Table)
+					}
+				}
+				for _, col := range s.Cols {
+					for _, opt := range col.Options {
+						if opt.Tp == ast.ColumnOptionReference && opt.Refer != nil && opt.Refer.Table != nil {
+							refs = append(refs, opt.Refer.Table)
+						}
+					}
+				}
+				if len(refs) != 0 {
+					ddl.BlockedTableNames = appendDDLTableNames(ddl.BlockedTableNames, ddl.SchemaName, s.Table)
+					ddl.BlockedTableNames = appendDDLTableNames(ddl.BlockedTableNames, ddl.SchemaName, refs...)
+				}
+			}
+		}
+	case timodel.ActionDropTable:
+		if ddl.Query != "" {
+			if s, ok := mustParseDDL().(*ast.DropTableStmt); ok {
+				ddl.BlockedTableNames = appendDDLTableNames(ddl.BlockedTableNames, ddl.SchemaName, s.Tables...)
+			}
+		}
+		fallthrough
 	default:
-		blockedTableIDs = accessor.GetBlockedTables(ddl.SchemaName, ddl.TableName)
+		if accessor != nil {
+			blockedTableIDs = accessor.GetBlockedTables(ddl.SchemaName, ddl.TableName)
+		}
 	}
 
 	switch action {
@@ -206,7 +246,7 @@ func GetBlockedTables(
 		return &commonEvent.InfluencedTables{
 			InfluenceType: commonEvent.InfluenceTypeDB,
 		}
-	case timodel.ActionCreateView:
+	case timodel.ActionCreateView, timodel.ActionAddForeignKey:
 		return &commonEvent.InfluencedTables{
 			InfluenceType: commonEvent.InfluenceTypeAll,
 		}
@@ -215,7 +255,7 @@ func GetBlockedTables(
 		timodel.ActionAddColumn, timodel.ActionDropColumn,
 		timodel.ActionModifyColumn, timodel.ActionSetDefaultValue,
 		timodel.ActionAddIndex, timodel.ActionDropIndex, timodel.ActionRenameIndex,
-		timodel.ActionAddForeignKey, timodel.ActionDropForeignKey,
+		timodel.ActionDropForeignKey,
 		timodel.ActionAddPrimaryKey, timodel.ActionDropPrimaryKey,
 		timodel.ActionModifyTableCharsetAndCollate, timodel.ActionModifyTableComment, timodel.ActionAlterIndexVisibility,
 		timodel.ActionRebaseAutoID, timodel.ActionMultiSchemaChange, timodel.ActionDropView,
@@ -233,13 +273,29 @@ func GetBlockedTables(
 	return nil
 }
 
+func appendDDLTableNames(names []commonEvent.SchemaTableName, defaultSchema string, tables ...*ast.TableName) []commonEvent.SchemaTableName {
+	for _, table := range tables {
+		if table == nil {
+			continue
+		}
+		entry := commonEvent.SchemaTableName{
+			SchemaName: cmp.Or(table.Schema.O, defaultSchema),
+			TableName:  table.Name.O,
+		}
+		if !slices.Contains(names, entry) {
+			names = append(names, entry)
+		}
+	}
+	return names
+}
+
 func appendBlockedTableIDs(
 	accessor *TableInfoProvider,
 	dst []int64,
 	defaultSchema string,
 	table *ast.TableName,
 ) []int64 {
-	if table == nil {
+	if accessor == nil || table == nil {
 		return dst
 	}
 	schemaName := cmp.Or(table.Schema.O, defaultSchema)

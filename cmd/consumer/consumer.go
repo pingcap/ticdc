@@ -17,6 +17,8 @@ package main
 import (
 	"cmp"
 	"context"
+	"math"
+	"runtime/debug"
 	"strings"
 	"time"
 
@@ -34,11 +36,14 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
+const memoryLimitRatio = 0.8
+
 type consumer struct {
 	reader    source.Reader
 	decoder   *decode.Group
 	conductor *conductor.Conductor
 	writer    *writer.Writer
+	httpAddr  string
 }
 
 func newConsumer(ctx context.Context, options *options) *consumer {
@@ -51,6 +56,7 @@ func newConsumer(ctx context.Context, options *options) *consumer {
 	}
 
 	version.LogVersionInfo("consumer")
+	pauseBytes := configureMemoryLimit()
 
 	tz := resolveTimezone(options.timezone)
 
@@ -77,18 +83,10 @@ func newConsumer(ctx context.Context, options *options) *consumer {
 		PulsarAuth: source.PulsarAuthOptions{
 			TLSCertificatePath: options.authTLSCertificatePath,
 			TLSPrivateKeyPath:  options.authTLSPrivateKeyPath,
-			OAuth2PrivateKey:   options.oauth2PrivateKey,
-			OAuth2IssuerURL:    options.oauth2IssuerURL,
-			OAuth2ClientID:     options.oauth2ClientID,
-			OAuth2Scope:        options.oauth2Scope,
-			OAuth2Audience:     options.oauth2Audience,
 		},
 	})
 
-	var validator source.Validator
-	if v, ok := reader.(source.Validator); ok {
-		validator = v
-	}
+	validator, _ := reader.(source.Validator)
 
 	decoder := decode.NewGroup(ctx, decode.Options{
 		CodecConfig:     codecConfig,
@@ -98,17 +96,41 @@ func newConsumer(ctx context.Context, options *options) *consumer {
 		Validator:       validator,
 	})
 
+	fastFlush := conductor.NewFastFlushPolicy(sourceType, reader, codecConfig.Protocol, replicaConfig)
+	cond := conductor.New(reader, decoder, pauseBytes, fastFlush)
+	log.Info("consumer fast flush configured",
+		zap.Bool("fastFlush", fastFlush.AllowDDL()),
+		zap.String("sourceType", string(sourceType)),
+		zap.Int32("partitions", reader.Partitions()),
+		zap.String("protocol", codecConfig.Protocol.String()),
+		zap.Int64("pausePendingBytes", pauseBytes),
+		zap.Int64("resumePendingBytes", pauseBytes/2))
+
+	w := writer.New(ctx, options.downstreamURI, replicaConfig)
+	decoder.SetDurableCheckpoint(w.Checkpoint)
+
 	c := &consumer{
 		reader:    reader,
 		decoder:   decoder,
-		conductor: conductor.New(reader, decoder.Schemas(), decoder),
-		writer:    writer.New(ctx, options.downstreamURI, replicaConfig),
+		conductor: cond,
+		writer:    w,
+		httpAddr:  strings.TrimSpace(options.addr),
 	}
 	return c
 }
 
 func (c *consumer) start(ctx context.Context) error {
+	defer c.decoder.Close()
+	defer c.reader.Close()
+
 	g, ctx := errgroup.WithContext(ctx)
+	if c.httpAddr != "" {
+		_, serveHTTP, err := startHTTPServer(ctx, c.httpAddr, c.conductor.Checkpoint)
+		if err != nil {
+			return err
+		}
+		g.Go(serveHTTP)
+	}
 
 	g.Go(func() error {
 		return c.readSource(ctx)
@@ -126,10 +148,7 @@ func (c *consumer) start(ctx context.Context) error {
 		return c.writer.Start(ctx)
 	})
 
-	err := g.Wait()
-	c.reader.Close()
-	c.decoder.Close()
-	return err
+	return g.Wait()
 }
 
 func (c *consumer) readSource(ctx context.Context) error {
@@ -161,5 +180,28 @@ func resolveConsumerID(opts *options) string {
 	if id := cmp.Or(strings.TrimSpace(opts.consumerID), strings.TrimSpace(opts.consumerGroupID)); id != "" {
 		return id
 	}
-	return "consumer_" + uuid.NewString()
+	return "consumer_" + uuid.New().String()
+}
+
+func pauseBytesForMemoryLimit(limit int64) int64 {
+	return min(int64(512<<20), max(int64(64<<20), limit/6))
+}
+
+func configureMemoryLimit() int64 {
+	if existing := debug.SetMemoryLimit(-1); existing != math.MaxInt64 {
+		return pauseBytesForMemoryLimit(existing)
+	}
+	total, err := util.GetMemoryLimit()
+	if err != nil || total == 0 {
+		return 512 << 20
+	}
+	limit := int64(float64(total) * memoryLimitRatio)
+	if limit <= 0 {
+		return 512 << 20
+	}
+	debug.SetMemoryLimit(limit)
+	log.Info("consumer memory limit configured",
+		zap.Uint64("totalMemoryBytes", total),
+		zap.Int64("goMemLimitBytes", limit))
+	return pauseBytesForMemoryLimit(limit)
 }

@@ -35,6 +35,8 @@ func main() {
 	timeout := flag.Duration("timeout", 90*time.Second, "How long to wait for matching messages.")
 	untilTable := flag.String("until-table", "", "Stop after seeing this many DML messages for the table.")
 	untilCount := flag.Int("until-count", 1, "Number of matching table messages required to stop.")
+	requireAllPartitions := flag.Bool("require-all-partitions", false, "Wait until a matching message for the table is seen on every partition.")
+	minPartitions := flag.Int("min-partitions", 0, "Fail if the topic has fewer than this many partitions.")
 	registryURL := flag.String("schema-registry-uri", "", "Decode Confluent Avro keys and values using this Schema Registry.")
 	flag.Parse()
 	avroDecoder := &avroMessageDecoder{
@@ -74,6 +76,7 @@ func main() {
 		log.Fatalf("create Kafka consumer: %v", err)
 	}
 	admin := kadm.NewClient(consumer)
+	var partitionCount int
 	if err := waitFor(ctx, func() error {
 		details, err := admin.ListTopics(ctx, *topic)
 		if err != nil {
@@ -89,19 +92,30 @@ func main() {
 		if len(detail.Partitions) == 0 {
 			return fmt.Errorf("topic %s has no partitions", *topic)
 		}
+		partitionCount = len(detail.Partitions)
 		return nil
 	}); err != nil {
 		log.Fatalf("list partitions for %s: %v", *topic, err)
 	}
+	if *minPartitions > 0 && partitionCount < *minPartitions {
+		log.Fatalf("topic %s has %d partitions, want at least %d", *topic, partitionCount, *minPartitions)
+	}
 
 	matched := 0
+	matchedPartitions := make(map[int32]struct{})
+	incompleteMsg := func(reason string) string {
+		if *requireAllPartitions {
+			return fmt.Sprintf("%s: saw table %s on %d/%d partitions", reason, *untilTable, len(matchedPartitions), partitionCount)
+		}
+		return fmt.Sprintf("%s: saw %d DML messages for table %s, want %d", reason, matched, *untilTable, *untilCount)
+	}
 	for {
 		fetches := consumer.PollFetches(ctx)
 		if ctx.Err() != nil {
-			log.Fatalf("timeout: saw %d DML messages for table %s, want %d", matched, *untilTable, *untilCount)
+			log.Fatal(incompleteMsg("timeout"))
 		}
 		if fetches.IsClientClosed() {
-			log.Fatalf("consumer exited: saw %d DML messages for table %s, want %d", matched, *untilTable, *untilCount)
+			log.Fatal(incompleteMsg("consumer exited"))
 		}
 		for _, err := range fetches.Errors() {
 			log.Printf("consume error: topic=%s partition=%d: %v", err.Topic, err.Partition, err.Err)
@@ -109,7 +123,7 @@ func main() {
 		iter := fetches.RecordIter()
 		for !iter.Done() {
 			if ctx.Err() != nil {
-				log.Fatalf("timeout: saw %d DML messages for table %s, want %d", matched, *untilTable, *untilCount)
+				log.Fatal(incompleteMsg("timeout"))
 			}
 			r := iter.Next()
 			if *registryURL != "" {
@@ -136,7 +150,12 @@ func main() {
 			}
 			if tableOf(r.Value) == *untilTable {
 				matched++
-				if matched >= *untilCount {
+				matchedPartitions[r.Partition] = struct{}{}
+				if *requireAllPartitions {
+					if len(matchedPartitions) >= partitionCount {
+						return
+					}
+				} else if matched >= *untilCount {
 					return
 				}
 			}

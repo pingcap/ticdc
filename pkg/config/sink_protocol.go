@@ -150,10 +150,14 @@ const (
 	PulsarHTTPSScheme = "pulsar+https"
 )
 
+// IsKafkaScheme returns true if the scheme belongs to kafka scheme.
+func IsKafkaScheme(scheme string) bool {
+	return scheme == KafkaScheme || scheme == KafkaSSLScheme
+}
+
 // IsMQScheme returns true if the scheme belong to mq scheme.
 func IsMQScheme(scheme string) bool {
-	return scheme == KafkaScheme || scheme == KafkaSSLScheme ||
-		scheme == PulsarScheme || scheme == PulsarSSLScheme || scheme == PulsarHTTPScheme || scheme == PulsarHTTPSScheme
+	return IsKafkaScheme(scheme) || IsPulsarScheme(scheme)
 }
 
 // IsMySQLCompatibleScheme returns true if the scheme is compatible with MySQL.

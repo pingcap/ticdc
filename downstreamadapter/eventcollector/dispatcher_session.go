@@ -593,6 +593,7 @@ func (s *dispatcherSession) newDispatcherRegisterRequest(serverID string, onlyRe
 			DispatcherId: s.target.GetId().ToPB(),
 			TableSpan:    s.target.GetTableSpan(),
 			StartTs:      startTs,
+			TargetTs:     s.target.GetTargetTs(),
 			// ServerId is the id of the request sender.
 			ServerId:                      serverID,
 			ActionType:                    eventpb.ActionType_ACTION_TYPE_REGISTER,
@@ -629,6 +630,7 @@ func (s *dispatcherSession) newDispatcherResetRequest(serverID string, resetTs u
 			DispatcherId: s.target.GetId().ToPB(),
 			TableSpan:    s.target.GetTableSpan(),
 			StartTs:      resetTs,
+			TargetTs:     s.target.GetTargetTs(),
 			// ServerId is the id of the request sender.
 			ServerId:          serverID,
 			ActionType:        eventpb.ActionType_ACTION_TYPE_RESET,

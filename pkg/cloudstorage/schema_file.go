@@ -22,6 +22,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/common"
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/hash"
+	codecCommon "github.com/pingcap/ticdc/pkg/sink/codec/common"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/charset"
@@ -190,19 +191,28 @@ type checksumPayload struct {
 	TotalColumns int        `json:"TableColumnsTotal"`
 }
 
-// DDLEvent returns the DDL event represented by SchemaFile.
-// The returned event includes a TableInfo rebuilt from Columns plus the Query,
-// Type, schema/table name, and FinishedTs from the schema file.
+// DDLEvent builds a DDLEvent from SchemaFile metadata with resolved scope and blocked table names.
 func (t *SchemaFile) DDLEvent() *commonEvent.DDLEvent {
-	return &commonEvent.DDLEvent{
-		TableInfo:     t.TableInfo(),
-		FinishedTs:    t.TableVersion,
-		Type:          t.Type,
-		Query:         t.Query,
-		SchemaName:    t.Schema,
-		TableName:     t.Table,
-		BlockedTables: &commonEvent.InfluencedTables{InfluenceType: commonEvent.InfluenceTypeAll},
+	ddl := &commonEvent.DDLEvent{
+		TableInfo:  t.TableInfo(),
+		FinishedTs: t.TableVersion,
+		Type:       t.Type,
+		Query:      t.Query,
+		SchemaName: t.Schema,
+		TableName:  t.Table,
 	}
+	if t.Query != "" {
+		ddl.BlockedTables = codecCommon.GetBlockedTables(nil, ddl)
+	} else {
+		ddl.BlockedTables = &commonEvent.InfluencedTables{InfluenceType: commonEvent.InfluenceTypeNormal}
+	}
+	switch {
+	case t.Schema == "" || model.ActionType(t.Type) == model.ActionCreateView:
+		ddl.BlockedTables.InfluenceType = commonEvent.InfluenceTypeAll
+	case t.Table == "":
+		ddl.BlockedTables.InfluenceType = commonEvent.InfluenceTypeDB
+	}
+	return ddl
 }
 
 // Build fills SchemaFile from a DDL event for persistence.
@@ -234,7 +244,8 @@ func (t *SchemaFile) Build(event *commonEvent.DDLEvent, outputColumnID bool) {
 // It uses deterministic mock column IDs starting from 100.
 func (t *SchemaFile) TableInfo() *common.TableInfo {
 	tidbTableInfo := &model.TableInfo{
-		Name: ast.NewCIStr(t.Table),
+		Name:     ast.NewCIStr(t.Table),
+		UpdateTS: t.TableVersion,
 	}
 	nextMockID := int64(100) // 100 is an arbitrary number
 	indexColumns := make([]*model.IndexColumn, 0, 1)

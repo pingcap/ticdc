@@ -8,6 +8,21 @@ WORK_DIR=$OUT_DIR/$TEST_NAME
 CDC_BINARY=cdc.test
 SINK_TYPE=$1
 
+function check_consumer_checkpoint() {
+	local log_file=$1 target_ts=$2 addr checkpoint
+	# run_consumer lets the OS assign the consumer's HTTP port.
+	[ -f "$log_file" ] || return 1
+	addr=$(sed -nE '/consumer HTTP server listening/s/.*(127\.0\.0\.1:[0-9]+).*/\1/p' "$log_file") || return 1
+	[ -n "$addr" ] || return 1
+
+	# Preserve the full TSO precision when reading the JSON number.
+	checkpoint=$(curl -fsS --max-time 5 "http://$addr/status" |
+		grep -oE '"checkpoint_ts"[[:space:]]*:[[:space:]]*[0-9]+' | grep -oE '[0-9]+$') || return 1
+	echo "consumer checkpoint $checkpoint, target $target_ts"
+	[ "$checkpoint" -gt "$target_ts" ]
+}
+export -f check_consumer_checkpoint
+
 function check_result() {
 	run_sql "SELECT version, updated_at FROM ignore_update_only_columns.user_a WHERE id = 1;" ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT}
 	check_contains "version: 1"
@@ -16,6 +31,9 @@ function check_result() {
 	run_sql "SELECT version, updated_at FROM ignore_update_only_columns.user_b WHERE id = 1;" ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT}
 	check_contains "version: 1"
 	check_contains "updated_at: 10"
+
+	run_sql "SELECT normalized_email FROM ignore_update_only_columns.user_b WHERE id = 2;" ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT}
+	check_contains "normalized_email: user-b-updated@example.com"
 
 	run_sql "SELECT name, version FROM ignore_update_only_columns.user_a WHERE id = 2;" ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT}
 	check_contains "name: Bob updated"
@@ -36,6 +54,36 @@ function check_result() {
 
 	run_sql "select count(1) from ignore_update_only_columns.user_a where id = 6;" ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT}
 	check_contains "count(1): 1"
+
+	run_sql "SELECT amount FROM ignore_update_only_columns.t_loss WHERE id = 1;" ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT}
+	check_contains "amount: 9999"
+
+	run_sql "SELECT version FROM ignore_update_only_columns.t_crash WHERE id = 1;" ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT}
+	check_contains "version: 1"
+
+	run_sql "SELECT email, version FROM ignore_update_only_columns.users_expr_uk WHERE id = 1;" ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT}
+	check_contains "email: b@example.com"
+	check_contains "version: 2"
+
+	run_sql "SELECT tags, version FROM ignore_update_only_columns.tags_uk WHERE id = 1;" ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT}
+	check_contains "tags: [2]"
+	check_contains "version: 2"
+
+	run_sql "SELECT payload_type, version FROM ignore_update_only_columns.json_events WHERE id = 1;" ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT}
+	check_contains "payload_type: DOUBLE"
+	check_contains "version: 2"
+
+	run_sql "SELECT k, version FROM ignore_update_only_columns.set_events WHERE id = 1;" ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT}
+	check_contains "k: 1"
+	check_contains "version: 2"
+
+	run_sql "SELECT k, version FROM ignore_update_only_columns.vector_events WHERE id = 1;" ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT}
+	check_contains "k: [-0]"
+	check_contains "version: 2"
+
+	run_sql "SELECT COUNT(*) AS matching_rows FROM ignore_update_only_columns.partial_uk
+		WHERE v = 8 AND (id, is_active) IN ((1, 0), (2, 1));" ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT}
+	check_contains "matching_rows: 2"
 }
 
 function run() {
@@ -59,7 +107,10 @@ function run() {
 
 	run_sql_file $CUR/data/data.sql ${UP_TIDB_HOST} ${UP_TIDB_PORT}
 
-	check_table_exists "ignore_update_only_columns.finish_mark" ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT} 200
+	# Wait for writes from all partitions before checking which updates were filtered.
+	local target_ts
+	target_ts=$(run_cdc_cli_tso_query ${UP_PD_HOST_1} ${UP_PD_PORT_1})
+	ensure 20 check_consumer_checkpoint "$WORK_DIR/cdc_consumer.log" "$target_ts"
 	check_result
 
 	cleanup_process $CDC_BINARY

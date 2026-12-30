@@ -12,6 +12,7 @@ import (
 	"github.com/pingcap/tidb/pkg/executor"
 	"github.com/pingcap/tidb/pkg/expression/exprctx"
 	"github.com/pingcap/tidb/pkg/expression/exprstatic"
+	infoschemactx "github.com/pingcap/tidb/pkg/infoschema/context"
 	"github.com/pingcap/tidb/pkg/meta/autoid"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser"
@@ -34,6 +35,10 @@ type ddlContext struct {
 func (c *ddlContext) GetSessionVars() *variable.SessionVars { return c.vars }
 func (c *ddlContext) GetExprCtx() exprctx.ExprContext       { return c.expr }
 
+// SHOW CREATE uses the live InfoSchema for masking policy comments only.
+// Render executable DDL from the frozen table without consulting a live domain.
+func (*ddlContext) GetInfoSchema() infoschemactx.MetaOnlyInfoSchema { return nil }
+
 func renderDDL(db *model.DBInfo, table *model.TableInfo) (query string, err error) {
 	defer func() {
 		if recover() != nil {
@@ -55,7 +60,7 @@ func renderDDL(db *model.DBInfo, table *model.TableInfo) (query string, err erro
 	if table == nil {
 		err = executor.ConstructResultOfShowCreateDatabase(ctx, db, true, &buf)
 	} else {
-		err = executor.ConstructResultOfShowCreateTable(ctx, table, autoid.Allocators{}, &buf)
+		err = executor.ConstructResultOfShowCreateTable(ctx, db.Name, table, autoid.Allocators{}, &buf)
 	}
 	if err != nil {
 		return "", protocol.Invalid("cannot render frozen snapshot schema (%T)", err)

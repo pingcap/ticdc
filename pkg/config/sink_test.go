@@ -348,6 +348,187 @@ func TestApplyParameterBySinkURI(t *testing.T) {
 	}
 }
 
+func TestValidateDDLDispatchRule(t *testing.T) {
+	t.Parallel()
+	testCases := []struct {
+		name     string
+		sinkURI  string
+		protocol string
+		rule     DDLDispatchRule
+		wantErr  string
+	}{
+		{
+			name:     "unset keeps protocol default",
+			sinkURI:  "kafka://127.0.0.1:9092?protocol=canal-json",
+			protocol: "canal-json",
+		},
+		{
+			name:     "canal-json all partitions",
+			sinkURI:  "kafka://127.0.0.1:9092?protocol=canal-json",
+			protocol: "canal-json",
+			rule:     DDLDispatchRulePartitionAll,
+		},
+		{
+			name:     "canal zero on ssl",
+			sinkURI:  "kafka+ssl://127.0.0.1:9093?protocol=canal",
+			protocol: "canal",
+			rule:     DDLDispatchRulePartitionZero,
+		},
+		{
+			name:     "pulsar rejected",
+			sinkURI:  "pulsar://127.0.0.1:6650/test?protocol=canal-json",
+			protocol: "canal-json",
+			rule:     DDLDispatchRulePartitionAll,
+			wantErr:  "only supported for Kafka",
+		},
+		{
+			name:     "non-canal protocol rejected",
+			sinkURI:  "kafka://127.0.0.1:9092?protocol=open-protocol",
+			protocol: "open-protocol",
+			rule:     DDLDispatchRulePartitionAll,
+			wantErr:  "only supported for canal and canal-json",
+		},
+		{
+			name:     "invalid value rejected",
+			sinkURI:  "kafka://127.0.0.1:9092?protocol=canal-json",
+			protocol: "canal-json",
+			rule:     DDLDispatchRule("all"),
+			wantErr:  "invalid ddl-dispatch-rule",
+		},
+		{
+			name:    "invalid uri value rejected",
+			sinkURI: "kafka://127.0.0.1:9092?protocol=canal-json&ddl-dispatch-rule=invalid",
+			wantErr: "invalid ddl-dispatch-rule",
+		},
+		{
+			name:    "mysql rejected",
+			sinkURI: "mysql://127.0.0.1:3306/test",
+			rule:    DDLDispatchRulePartitionAll,
+			wantErr: "only supported for Kafka",
+		},
+		{
+			name:     "storage rejected",
+			sinkURI:  "s3://bucket/test?protocol=canal-json",
+			protocol: "canal-json",
+			rule:     DDLDispatchRulePartitionAll,
+			wantErr:  "only supported for Kafka",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := &SinkConfig{}
+			if tc.protocol != "" {
+				cfg.Protocol = new(tc.protocol)
+			}
+			if tc.rule != "" {
+				cfg.DDLDispatchRule = new(tc.rule)
+			}
+			parsedSinkURI, err := url.Parse(tc.sinkURI)
+			require.NoError(t, err)
+			err = cfg.validateAndAdjust(parsedSinkURI)
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestApplyDDLDispatchRule(t *testing.T) {
+	t.Parallel()
+
+	var cfg SinkConfig
+	_, err := toml.Decode("ddl-dispatch-rule = \"partition-all\"", &cfg)
+	require.NoError(t, err)
+	require.Equal(t, new(DDLDispatchRulePartitionAll), cfg.DDLDispatchRule)
+
+	cfg = SinkConfig{Protocol: new("canal-json")}
+	sinkURI, err := url.Parse("kafka://127.0.0.1:9092?ddl-dispatch-rule=partition-all")
+	require.NoError(t, err)
+	require.NoError(t, cfg.applyParameterBySinkURI(sinkURI))
+	require.Equal(t, new(DDLDispatchRulePartitionAll), cfg.DDLDispatchRule)
+
+	conflict := SinkConfig{
+		Protocol:        new("canal-json"),
+		DDLDispatchRule: new(DDLDispatchRulePartitionZero),
+	}
+	err = conflict.applyParameterBySinkURI(sinkURI)
+	require.ErrorContains(t, err, "incompatible configuration in sink uri")
+	require.Equal(t, new(DDLDispatchRulePartitionAll), conflict.DDLDispatchRule)
+
+	var emptyCfg SinkConfig
+	_, err = toml.Decode("ddl-dispatch-rule = \"\"", &emptyCfg)
+	require.NoError(t, err)
+	require.Equal(t, new(DDLDispatchRule("")), emptyCfg.DDLDispatchRule)
+	canalURI, err := url.Parse("kafka://127.0.0.1:9092?protocol=canal-json")
+	require.NoError(t, err)
+	require.ErrorContains(t, emptyCfg.validateAndAdjust(canalURI), "invalid ddl-dispatch-rule")
+
+	emptyCfg = SinkConfig{
+		Protocol:        new("canal-json"),
+		DDLDispatchRule: new(DDLDispatchRulePartitionAll),
+	}
+	emptyURI, err := url.Parse("kafka://127.0.0.1:9092?protocol=canal-json&ddl-dispatch-rule=")
+	require.NoError(t, err)
+	require.ErrorContains(t, emptyCfg.validateAndAdjust(emptyURI), "invalid ddl-dispatch-rule")
+}
+
+func TestResolveDDLDispatchRule(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name     string
+		protocol Protocol
+		rule     *DDLDispatchRule
+		expected DDLDispatchRule
+	}{
+		{
+			name:     "unset rule canal-json",
+			protocol: ProtocolCanalJSON,
+			expected: DDLDispatchRulePartitionZero,
+		},
+		{
+			name:     "unset rule open",
+			protocol: ProtocolOpen,
+			expected: DDLDispatchRulePartitionAll,
+		},
+		{
+			name:     "empty rule open fallback",
+			protocol: ProtocolOpen,
+			rule:     new(DDLDispatchRule("")),
+			expected: DDLDispatchRulePartitionAll,
+		},
+		{
+			name:     "canal all",
+			protocol: ProtocolCanal,
+			rule:     new(DDLDispatchRulePartitionAll),
+			expected: DDLDispatchRulePartitionAll,
+		},
+		{
+			name:     "canal-json all",
+			protocol: ProtocolCanalJSON,
+			rule:     new(DDLDispatchRulePartitionAll),
+			expected: DDLDispatchRulePartitionAll,
+		},
+		{
+			name:     "canal-json zero",
+			protocol: ProtocolCanalJSON,
+			rule:     new(DDLDispatchRulePartitionZero),
+			expected: DDLDispatchRulePartitionZero,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, tc.expected, ResolveDDLDispatchRule(tc.protocol, tc.rule))
+		})
+	}
+}
+
 func TestCheckCompatibilityWithSinkURI(t *testing.T) {
 	t.Parallel()
 	testCases := []struct {

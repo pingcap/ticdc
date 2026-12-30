@@ -1,3 +1,14 @@
+[[filter.event-filters]]
+matcher = ["test.filtered_*"]
+ignore-event = [
+    "remove table partitioning",
+    "alter table partitioning",
+    "reorganize table partition",
+    "truncate table",
+    "truncate table partition",
+    "exchange table partition",
+]
+
 [integrity]
 integrity-check-level = "correctness"
 corruption-handle-level = "error"

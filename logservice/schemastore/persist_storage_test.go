@@ -2732,7 +2732,7 @@ func TestApplyDDLJobs(t *testing.T) {
 					}
 				}
 				for _, testCase := range tt.fetchTableTriggerDDLEvents {
-					events, err := pStorage.fetchTableTriggerDDLEvents(testCase.tableFilter, nil, testCase.startTs, testCase.limit)
+					events, err := pStorage.fetchTableTriggerDDLEvents(testCase.tableFilter, nil, testCase.startTs, 0, testCase.limit)
 					require.Nil(t, err)
 					if !checkDDLEvents(testCase.result, events) {
 						log.Warn("fetchTableTriggerDDLEvents result wrong",
@@ -4915,7 +4915,7 @@ func TestBuildSchemaAndViewDDLEvents(t *testing.T) {
 			newEligibleTableInfoForTest(200, "t"), view,
 		}, 1000)
 		require.NoError(t, storage.handleDDLJob(job))
-		events, err := storage.fetchTableTriggerDDLEvents(nil, nil, 999, 10)
+		events, err := storage.fetchTableTriggerDDLEvents(nil, nil, 999, 0, 10)
 		require.NoError(t, err)
 		require.Len(t, events, 1)
 		require.Len(t, events[0].MultipleTableInfos, 2)

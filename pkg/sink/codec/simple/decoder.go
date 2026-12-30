@@ -158,7 +158,6 @@ func (d *Decoder) NextDMLEvent() *commonEvent.DMLEvent {
 		return nil
 	}
 
-	d.memo.AddBlockTableID(msg.Schema, msg.Table, msg.TableID)
 	return d.assembleDMLEvent(msg, tableInfo)
 }
 
@@ -272,7 +271,6 @@ func (d *Decoder) NextDDLEvent() *commonEvent.DDLEvent {
 	ddl := d.buildDDLEvent(d.msg)
 	d.msg = nil
 
-	d.memo.AddBlockTableID(ddl.SchemaName, ddl.TableName, ddl.TableInfo.TableName.TableID)
 	if ddl.Query != "" {
 		ddl.BlockedTables = common.GetBlockedTables(d.memo, ddl)
 	}
@@ -319,7 +317,6 @@ func (d *Decoder) TakePendingDML() *PendingMessage {
 
 // DecodeDMLWithInfo assembles a pending DML message directly from tableInfo.
 func (d *Decoder) DecodeDMLWithInfo(pending *PendingMessage, tableInfo *commonType.TableInfo) *commonEvent.DMLEvent {
-	d.memo.AddBlockTableID(pending.msg.Schema, pending.msg.Table, pending.msg.TableID)
 	return d.assembleDMLEvent(pending.msg, tableInfo)
 }
 
@@ -420,12 +417,15 @@ func newTiIndexInfo(indexSchema *IndexSchema, columns []*timodel.ColumnInfo) *ti
 	}
 }
 
-func newTableInfo(m *TableSchema) *commonType.TableInfo {
+func (d *Decoder) newTableInfo(m *TableSchema) *commonType.TableInfo {
 	var schema string
 	tidbTableInfo := &timodel.TableInfo{}
 	if m != nil {
 		schema = m.Schema
-		tidbTableInfo.ID = m.TableID
+		if m.Schema != "" && m.Table != "" && d.memo != nil {
+			tidbTableInfo.ID = d.memo.AllocateTableID(m.Schema, m.Table)
+			d.memo.AddBlockTableID(m.Schema, m.Table, tidbTableInfo.ID)
+		}
 		tidbTableInfo.Name = ast.NewCIStr(m.Table)
 		tidbTableInfo.UpdateTS = m.Version
 		nextMockID := int64(1)
@@ -450,9 +450,9 @@ func (d *Decoder) buildDDLEvent(msg *message) *commonEvent.DDLEvent {
 		tableInfo    *commonType.TableInfo
 		preTableInfo *commonType.TableInfo
 	)
-	tableInfo = newTableInfo(msg.TableSchema)
+	tableInfo = d.newTableInfo(msg.TableSchema)
 	if msg.PreTableSchema != nil {
-		preTableInfo = newTableInfo(msg.PreTableSchema)
+		preTableInfo = d.newTableInfo(msg.PreTableSchema)
 	}
 
 	result := new(commonEvent.DDLEvent)
@@ -544,7 +544,7 @@ func buildDMLEvent(msg *message, tableInfo *commonType.TableInfo, enableRowCheck
 	result := &commonEvent.DMLEvent{
 		StartTs:         startTsFromMessage(msg),
 		CommitTs:        msg.CommitTs,
-		PhysicalTableID: msg.TableID,
+		PhysicalTableID: tableInfo.TableName.TableID,
 		TableInfo:       tableInfo,
 		Length:          1,
 	}
@@ -553,8 +553,7 @@ func buildDMLEvent(msg *message, tableInfo *commonType.TableInfo, enableRowCheck
 	if msg.Type == DMLTypeUpdate {
 		rowCap = 2
 	}
-	chk, release := common.NewRowsChunk(tableInfo.GetFieldSlice(), rowCap)
-	result.AddPostFlushFunc(release)
+	chk := common.NewPooledRowsChunk(tableInfo.GetFieldSlice(), rowCap)
 	columns := tableInfo.GetColumns()
 	switch msg.Type {
 	case DMLTypeDelete:

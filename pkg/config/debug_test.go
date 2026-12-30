@@ -15,8 +15,11 @@
 package config
 
 import (
+	"encoding/json"
 	"testing"
 
+	"github.com/BurntSushi/toml"
+	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/stretchr/testify/require"
 )
 
@@ -43,4 +46,71 @@ func TestPullerConfigValidateAndAdjustRegionRequestWindow(t *testing.T) {
 	require.Equal(t, defaultCfg.OldStartTsScanLowPriorityThreshold, cfg.OldStartTsScanLowPriorityThreshold)
 	require.Equal(t, defaultCfg.MemoryQuota, cfg.MemoryQuota)
 	require.Equal(t, defaultCfg.ScanBaseSize, cfg.ScanBaseSize)
+}
+
+func TestServerPullerSplitConfig(t *testing.T) {
+	t.Parallel()
+	cfg := GetDefaultServerConfig()
+	require.Equal(t, PullerSplitConfig{EnableSpanSplit: true, RegionThreshold: 500000, RegionCountPerSpan: 100000}, cfg.Debug.Puller.SpanSplit)
+	meta, err := toml.Decode(`[debug.puller.span-split]
+region-threshold = 600000
+region-count-per-span = 200000
+`, cfg)
+	require.NoError(t, err)
+	require.Empty(t, meta.Undecoded())
+	require.NoError(t, cfg.ValidateAndAdjust())
+	require.Equal(t, PullerSplitConfig{EnableSpanSplit: true, RegionThreshold: 600000, RegionCountPerSpan: 200000}, cfg.Debug.Puller.SpanSplit)
+	data, err := json.Marshal(cfg.Debug.Puller.SpanSplit)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"enabled":true,"region_threshold":600000,"region_count_per_span":200000}`, string(data))
+	clone := cfg.Clone()
+	require.Equal(t, cfg.Debug.Puller, clone.Debug.Puller)
+	clone.Debug.Puller.SpanSplit.EnableSpanSplit = false
+	require.True(t, cfg.Debug.Puller.SpanSplit.EnableSpanSplit)
+
+	cfg = GetDefaultServerConfig()
+	cfg.Debug.Puller = nil
+	require.NoError(t, cfg.ValidateAndAdjust())
+	require.Equal(t, *NewDefaultPullerSplitConfig(), cfg.Debug.Puller.SpanSplit)
+
+	meta, err = toml.Decode(`[debug.puller.span-split]
+enabled = false
+`, cfg)
+	require.NoError(t, err)
+	require.Empty(t, meta.Undecoded())
+	require.NoError(t, cfg.ValidateAndAdjust())
+	require.Equal(t, PullerSplitConfig{EnableSpanSplit: false, RegionThreshold: 500000, RegionCountPerSpan: 100000}, cfg.Debug.Puller.SpanSplit)
+
+	const (
+		thresholdErr = "[CDC:ErrInvalidServerOption]debug.puller.span-split.region-threshold must be at least 200000"
+		perSpanErr   = "[CDC:ErrInvalidServerOption]debug.puller.span-split.region-count-per-span must be at least 100000"
+	)
+	for _, test := range []struct {
+		threshold int
+		perSpan   int
+		wantErr   string
+	}{
+		{500000, 100000, ""},
+		{200000, 100000, ""},
+		{200000, 200000, ""},
+		{500000, 500001, ""},
+		{199999, 100000, thresholdErr},
+		{200000, 99999, perSpanErr},
+		{0, 100000, thresholdErr},
+		{-1, 100000, thresholdErr},
+		{500000, 0, perSpanErr},
+		{500000, -1, perSpanErr},
+	} {
+		cfg := GetDefaultServerConfig()
+		cfg.Debug.Puller.SpanSplit.RegionThreshold = test.threshold
+		cfg.Debug.Puller.SpanSplit.RegionCountPerSpan = test.perSpan
+		err := cfg.ValidateAndAdjust()
+		if test.wantErr == "" {
+			require.NoError(t, err)
+			require.Equal(t, test.perSpan, cfg.Debug.Puller.SpanSplit.RegionCountPerSpan)
+		} else {
+			require.True(t, errors.ErrInvalidServerOption.Equal(err))
+			require.EqualError(t, err, test.wantErr)
+		}
+	}
 }

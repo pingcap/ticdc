@@ -21,9 +21,11 @@ import (
 	"time"
 
 	"github.com/cockroachdb/pebble"
+	"github.com/golang/mock/gomock"
 	"github.com/pingcap/log"
 	"github.com/pingcap/ticdc/heartbeatpb"
 	"github.com/pingcap/ticdc/logservice/logpuller"
+	"github.com/pingcap/ticdc/logservice/schemastore/mock"
 	"github.com/pingcap/ticdc/pkg/common"
 	appcontext "github.com/pingcap/ticdc/pkg/common/context"
 	"github.com/pingcap/ticdc/pkg/config"
@@ -35,6 +37,62 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 )
+
+func TestTableTriggerBoundPrecedesEventConstruction(t *testing.T) {
+	for _, filtered := range []bool{false, true} {
+		t.Run(map[bool]string{false: "full page", true: "filtered history"}[filtered], func(t *testing.T) {
+			storage := newPersistentStorageForTest(t.TempDir(), nil)
+			t.Cleanup(func() { require.NoError(t, storage.close()) })
+			storage.tableTriggerDDLHistory = []uint64{90, 100, 110}
+			for _, ts := range storage.tableTriggerDDLHistory {
+				schema := "test"
+				if ts == 90 && filtered {
+					schema = "skip"
+				}
+				require.NoError(t, writePersistedDDLEvent(storage.db, &PersistedDDLEvent{
+					Type: byte(model.ActionCreateSchema), SchemaID: int64(ts), SchemaName: schema,
+					FinishedTs: ts, StartTs: ts - 1, Query: schema,
+				}))
+			}
+			keyspace := &keyspaceSchemaStore{dataStorage: storage}
+			keyspace.resolvedTs.Store(120)
+			store := &schemaStore{keyspaceSchemaStoreMap: map[uint32]*keyspaceSchemaStore{0: keyspace}}
+			f := mock.NewMockFilter(gomock.NewController(t))
+			f.EXPECT().ShouldDiscardDDL(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+				DoAndReturn(func(schema, _ string, _ model.ActionType, _ *common.TableInfo) bool {
+					return schema == "skip"
+				}).AnyTimes()
+			f.EXPECT().ShouldIgnoreSchema(gomock.Any()).Return(false).AnyTimes()
+			buildFailure := cerror.ErrInvalidReplicaConfig.GenWithStackByArgs("DDL build failed")
+			f.EXPECT().ShouldIgnoreDDL(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+				DoAndReturn(func(_, _, _ string, _ model.ActionType, startTs uint64) (bool, error) {
+					if startTs == 109 {
+						return false, buildFailure
+					}
+					return false, nil
+				}).AnyTimes()
+			id := common.NewDispatcherID()
+			events, resolved, err := store.FetchTableTriggerDDLEvents(common.DefaultKeyspace, id, f, nil, 80, 100, 1)
+			require.NoError(t, err)
+			require.Len(t, events, 1)
+			expected := uint64(90)
+			if filtered {
+				expected = 100
+			}
+			require.Equal(t, expected, resolved, "a limited page only covers its final event")
+			events, resolved, err = store.FetchTableTriggerDDLEvents(common.DefaultKeyspace, id, f, nil, 80, 100, 100)
+			require.NoError(t, err)
+			require.Equal(t, uint64(100), resolved)
+			require.Equal(t, uint64(100), events[len(events)-1].FinishedTs)
+			// Bringing the failing event inside the range must still report its error.
+			for _, end := range []uint64{110, 0} {
+				events, _, err = store.FetchTableTriggerDDLEvents(common.DefaultKeyspace, id, f, nil, 80, end, 100)
+				require.ErrorIs(t, err, buildFailure)
+				require.Empty(t, events)
+			}
+		})
+	}
+}
 
 type trackingSubscriptionClient struct {
 	nextID        atomic.Uint64
@@ -458,12 +516,12 @@ func TestRenameTableFromSystemSchema(t *testing.T) {
 				buildTableFilterByNameForTest("test", "a"),
 				buildTableFilterByNameForTest("*", "*"),
 			} {
-				events, err := pstorage.fetchTableTriggerDDLEvents(tableFilter, nil, 1000, 10)
+				events, err := pstorage.fetchTableTriggerDDLEvents(tableFilter, nil, 1000, 0, 10)
 				require.NoError(t, err)
 				require.Len(t, events, 1)
 				require.Contains(t, events[0].Err, "ErrSyncRenameTableFailed")
 			}
-			events, err := pstorage.fetchTableTriggerDDLEvents(buildTableFilterByNameForTest("other", "*"), nil, 1000, 10)
+			events, err := pstorage.fetchTableTriggerDDLEvents(buildTableFilterByNameForTest("other", "*"), nil, 1000, 0, 10)
 			require.NoError(t, err)
 			require.Empty(t, events)
 
