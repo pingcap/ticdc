@@ -15,6 +15,7 @@ package open
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 
 	"github.com/pingcap/log"
@@ -92,6 +93,65 @@ func TestEncodeFlag(t *testing.T) {
 	messageType, hasNext = decoder.HasNext()
 	require.False(t, hasNext)
 	require.Equal(t, common.MessageTypeUnknown, messageType)
+}
+
+func encodeAndCheckRow(t *testing.T, cfg *common.Config, enc common.EventEncoder, event *commonEvent.DMLEvent) messageRow {
+	t.Helper()
+	event.Rewind()
+	row, ok := event.GetNextRow()
+	require.True(t, ok)
+	require.NoError(t, enc.AppendRowChangedEvent(t.Context(), "", &commonEvent.RowEvent{
+		PhysicalTableID: event.GetTableID(),
+		TableInfo:       event.TableInfo,
+		CommitTs:        event.CommitTs,
+		Event:           row,
+		ColumnSelector:  columnselector.NewDefaultColumnSelector(),
+	}))
+	messages := enc.Build()
+	require.Len(t, messages, 1)
+	msg := messages[0]
+	var value messageRow
+	require.NoError(t, json.Unmarshal(msg.Value[rowLengthPrefixBytes:], &value))
+
+	decoder, err := NewDecoder(t.Context(), cfg, nil, nil)
+	require.NoError(t, err)
+	decoder.AddKeyValue(msg.Key, msg.Value)
+	kind, ok := decoder.HasNext()
+	require.True(t, ok)
+	require.Equal(t, common.MessageTypeRow, kind)
+	decoded := decoder.NextDMLEvent()
+	change, ok := decoded.GetNextRow()
+	require.True(t, ok)
+	common.CompareRow(t, row, event.TableInfo, change, decoded.TableInfo)
+	return value
+}
+
+func TestEncodePartitionColumnFlagsAfterDDL(t *testing.T) {
+	helper := commonEvent.NewEventTestHelper(t)
+	defer helper.Close()
+	helper.Tk().MustExec("use test")
+	helper.DDL2Job("create table t(id int primary key, c int) partition by range(id) (partition p0 values less than (100))")
+	before := helper.DML2Event4PartitionTable("test", "t", "p0", "insert into t values (1, 1)")
+	ddl := helper.DDL2Event("alter table t add column b varbinary(16), modify column c int unsigned")
+	after := helper.DML2Event4PartitionTable("test", "t", "p0", "insert into t values (2, 2, x'0001')")
+	require.Equal(t, before.GetTableID(), after.GetTableID())
+	require.NotEqual(t, before.GetTableID(), ddl.GetTableID())
+
+	cfg := common.NewConfig(config.ProtocolOpen)
+	enc, err := NewBatchEncoder(cfg, nil)
+	require.NoError(t, err)
+	other, err := NewBatchEncoder(cfg, nil)
+	require.NoError(t, err)
+	require.Equal(t, binaryFlag|nullableFlag, encodeAndCheckRow(t, cfg, enc, before).Update["c"].Flag)
+	// DDL and DML do not have to pass through the same encoder.
+	_, err = other.EncodeDDLEvent(ddl)
+	require.NoError(t, err)
+	updated := encodeAndCheckRow(t, cfg, enc, after).Update
+	require.Equal(t, binaryFlag|nullableFlag, updated["b"].Flag)
+	require.Equal(t, binaryFlag|nullableFlag|unsignedFlag, updated["c"].Flag)
+	// Another changefeed can still be sending rows from before the DDL.
+	require.Equal(t, binaryFlag|nullableFlag, encodeAndCheckRow(t, cfg, other, before).Update["c"].Flag)
+	require.Equal(t, updated, encodeAndCheckRow(t, cfg, enc, after).Update)
 }
 
 func TestIntegerTypes(t *testing.T) {

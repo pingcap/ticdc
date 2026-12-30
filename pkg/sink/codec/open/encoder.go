@@ -17,9 +17,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
-	"sync"
 
 	"github.com/pingcap/log"
+	commonType "github.com/pingcap/ticdc/pkg/common"
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/sink/codec/common"
@@ -29,18 +29,14 @@ import (
 )
 
 const (
-	batchVersion1 uint64 = 1
+	batchVersion1        uint64 = 1
+	columnFlagsCacheSize        = 32
 
 	// Open protocol framing: one version head per record, and a length prefix
 	// before each row's key and value. The size estimates in codec.go count
 	// exactly these bytes.
 	protocolVersionBytes = 8
 	rowLengthPrefixBytes = 8
-)
-
-var (
-	lock             sync.RWMutex
-	columnFlagsCache = make(map[int64]map[string]uint64, 32)
 )
 
 // batchEncoder for open protocol will batch multiple row changed events into a single message.
@@ -53,30 +49,21 @@ type batchEncoder struct {
 	claimCheck *claimcheck.ClaimCheck
 
 	config *common.Config
+
+	// Bound the number of schema snapshots retained by each encoder. The
+	// partition ID only selects a slot. The snapshot identifies its contents.
+	columnFlags [columnFlagsCacheSize]struct {
+		tableInfo *commonType.TableInfo
+		flags     map[string]uint64
+	}
 }
 
 // NewBatchEncoder creates a new batchEncoder.
 func NewBatchEncoder(config *common.Config, claimCheck *claimcheck.ClaimCheck) (common.EventEncoder, error) {
-	lock.Lock()
-	clear(columnFlagsCache)
-	lock.Unlock()
 	return &batchEncoder{
 		config:     config,
 		claimCheck: claimCheck,
 	}, nil
-}
-
-func (d *batchEncoder) fetchColumnFlags(e *commonEvent.RowEvent) map[string]uint64 {
-	lock.RLock()
-	result, ok := columnFlagsCache[e.GetTableID()]
-	lock.RUnlock()
-	if !ok {
-		result = initColumnFlags(e.TableInfo)
-		lock.Lock()
-		columnFlagsCache[e.GetTableID()] = result
-		lock.Unlock()
-	}
-	return result
 }
 
 // AppendRowChangedEvent implements the RowEventEncoder interface
@@ -85,7 +72,12 @@ func (d *batchEncoder) AppendRowChangedEvent(
 	_ string,
 	e *commonEvent.RowEvent,
 ) error {
-	columnFlags := d.fetchColumnFlags(e)
+	slot := &d.columnFlags[uint64(e.GetTableID())%columnFlagsCacheSize]
+	if slot.tableInfo != e.TableInfo {
+		slot.flags = initColumnFlags(e.TableInfo)
+		slot.tableInfo = e.TableInfo
+	}
+	columnFlags := slot.flags
 	key, value, length, err := encodeRowChangedEvent(e, columnFlags, d.config, false, "")
 	if err != nil {
 		return errors.Trace(err)
@@ -236,11 +228,6 @@ func enhancedKeyValue(key, value []byte) ([]byte, []byte) {
 }
 
 func (d *batchEncoder) EncodeDDLEvent(e *commonEvent.DDLEvent) (*common.Message, error) {
-	lock.Lock()
-	tableID := e.GetTableID()
-	delete(columnFlagsCache, tableID)
-	defer lock.Unlock()
-
 	key, value, err := encodeDDLEvent(e, d.config)
 	if err != nil {
 		return nil, errors.Trace(err)
