@@ -124,11 +124,10 @@ type Maintainer struct {
 	statusChanged *atomic.Bool
 
 	nodeChanged struct {
-		// We use a mutex to protect the nodeChanged field
-		// because it is accessed by multiple goroutines.
-		// Note: a atomic.Bool is not enough here, because we need to
-		// protect the nodeChange from being changed when onNodeChanged() is running.
-		sync.Mutex
+		// Writers protect changed and the entire node transition. Checkpoint
+		// readers must see either the departing capture's watermark or its
+		// absent spans when they combine scheduler and heartbeat constraints.
+		sync.RWMutex
 		changed bool
 	}
 
@@ -373,6 +372,14 @@ func (m *Maintainer) checkNodeChanged() {
 	if m.removing.Load() {
 		return
 	}
+	// Let ordinary events proceed concurrently with checkpoint calculations.
+	m.nodeChanged.RLock()
+	changed := m.nodeChanged.changed
+	m.nodeChanged.RUnlock()
+	if !changed {
+		return
+	}
+
 	m.nodeChanged.Lock()
 	defer m.nodeChanged.Unlock()
 	if m.nodeChanged.changed {
@@ -681,6 +688,7 @@ func (m *Maintainer) handleRedoMetaTsMessage(ctx context.Context) {
 					zap.Stringer("changefeedID", m.changefeedID))
 				break
 			}
+			m.checkNodeChanged()
 			needUpdate := false
 			redoWatermark, canUpdate := m.calculateNewRedoCheckpointTs()
 			if canUpdate {
@@ -744,14 +752,8 @@ func (m *Maintainer) calCheckpointTs(ctx context.Context) {
 			continue
 		}
 
-		// first check the online/offline nodes
-		// we need to check node changed before calculating checkpointTs
-		// to avoid the case when a node is offline, the node's heartbeat is missing
-		// while the span in this node still not set to absent, which may cause
-		// the checkpointTs be advanced incorrectly
 		m.checkNodeChanged()
 
-		// CRITICAL SECTION: Calculate checkpointTs with proper ordering to prevent race condition
 		newWatermark, canUpdate := m.calculateNewCheckpointTs()
 		if canUpdate {
 			m.controller.spanController.AdvanceMaintainerCommittedCheckpointTs(newWatermark.CheckpointTs)
@@ -787,6 +789,9 @@ func (m *Maintainer) calCheckpointTs(ctx context.Context) {
 //
 // Returns: (newWatermark, canUpdate)
 func (m *Maintainer) calculateNewCheckpointTs() (*heartbeatpb.Watermark, bool) {
+	m.nodeChanged.RLock()
+	defer m.nodeChanged.RUnlock()
+
 	// Step 1: Get current operator and barrier constraints first
 	newWatermark := heartbeatpb.NewMaxWatermark()
 	minCheckpointTsForScheduler := m.controller.GetMinCheckpointTs(newWatermark.CheckpointTs)
@@ -847,6 +852,9 @@ func (m *Maintainer) calculateNewRedoCheckpointTs() (*heartbeatpb.Watermark, boo
 	if !m.enableRedo || m.controller == nil || m.controller.redoSpanController == nil || m.controller.redoBarrier == nil {
 		return nil, false
 	}
+
+	m.nodeChanged.RLock()
+	defer m.nodeChanged.RUnlock()
 
 	newWatermark := heartbeatpb.NewMaxWatermark()
 	minRedoCheckpointTsForScheduler := m.controller.GetMinRedoCheckpointTs(newWatermark.CheckpointTs)
@@ -1190,10 +1198,9 @@ func newDDLSpan(keyspaceID uint32, cfID common.ChangeFeedID, checkpointTs uint64
 }
 
 func (m *Maintainer) onBootstrapResponses(responses map[node.ID]*heartbeatpb.MaintainerBootstrapResponse) {
-	// calCheckpointTs() skips advancing checkpoint when bootstrapped is false, so it won't call
-	// onNodeChanged() before FinishBootstrap succeeds. All other callers of onNodeChanged() and
-	// onMaintainerBootstrapResponse() run in the same event loop goroutine as onRemoveMaintainer(),
-	// hence guarding with m.removing is sufficient to avoid accessing a removed DDL span leading to panic.
+	// Both checkpoint loops wait for initialization before calling onNodeChanged().
+	// Before then, only the event loop handles bootstrap responses and removal,
+	// so checking m.removing suffices to avoid accessing a removed DDL span.
 	if responses == nil || m.removing.Load() {
 		return
 	}
