@@ -775,6 +775,18 @@ func newMaintainerWithOfflineCapture(t testing.TB, mode int64, checkpointTs uint
 	return m, working
 }
 
+// A queued writer prevents new readers from acquiring the membership lock.
+func waitForNodeChangeWriter(t *testing.T, m *Maintainer) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		if !m.nodeChanged.TryRLock() {
+			return true
+		}
+		m.nodeChanged.RUnlock()
+		return false
+	}, time.Second, time.Millisecond, "expected a writer waiting on the membership lock")
+}
+
 func TestMaintainerCheckpointDuringNodeRemoval(t *testing.T) {
 	for _, mode := range []int64{common.DefaultMode, common.RedoMode} {
 		t.Run(common.StringMode(mode), func(t *testing.T) {
@@ -813,14 +825,7 @@ func TestMaintainerCheckpointDuringNodeRemoval(t *testing.T) {
 				}, time.Second, time.Millisecond, "calculation did not hold the membership lock")
 
 				wg.Go(m.checkNodeChanged)
-				// A waiting writer prevents new readers from entering.
-				require.Eventually(t, func() bool {
-					if !m.nodeChanged.TryRLock() {
-						return true
-					}
-					m.nodeChanged.RUnlock()
-					return false
-				}, time.Second, time.Millisecond, "node removal did not queue behind the calculation")
+				waitForNodeChangeWriter(t, m)
 				require.True(t, m.bootstrapper.HasNode(lost))
 				wg.Go(func() { second, _ = calculate() })
 			}()
@@ -840,6 +845,52 @@ func TestMaintainerCheckpointDuringNodeRemoval(t *testing.T) {
 			require.EqualValues(t, 100, req.Config.StartTs)
 		})
 	}
+}
+
+func TestMaintainerRemovalSerializesWithNodeChange(t *testing.T) {
+	t.Run("stop waits for the membership lock before quiescing", func(t *testing.T) {
+		m, _ := newMaintainerWithOfflineCapture(t, common.DefaultMode, 100)
+		var wg sync.WaitGroup
+		func() {
+			m.nodeChanged.RLock()
+			defer m.nodeChanged.RUnlock()
+			wg.Go(func() { m.onRemoveMaintainer(false, false) })
+			waitForNodeChangeWriter(t, m)
+			require.False(t, m.removing.Load())
+		}()
+		wg.Wait()
+		require.True(t, m.removing.Load())
+	})
+
+	t.Run("queued node change preserves the handoff checkpoint", func(t *testing.T) {
+		m, working := newMaintainerWithOfflineCapture(t, common.DefaultMode, 100)
+		lost := working.GetNodeID()
+		m.checkpointTsByCapture.Set(m.selfNode.ID, heartbeatpb.Watermark{CheckpointTs: 200, ResolvedTs: 200})
+		m.checkpointTsByCapture.Set(lost, heartbeatpb.Watermark{CheckpointTs: 100, ResolvedTs: 100})
+		m.nodeChanged.changed = true
+
+		var wg sync.WaitGroup
+		func() {
+			// Pause the checkpoint loop's node check after it observed removing=false.
+			m.nodeChanged.RLock()
+			defer m.nodeChanged.RUnlock()
+			wg.Go(m.checkNodeChanged)
+			waitForNodeChangeWriter(t, m)
+
+			// Model the stop winning the race for the write lock. A quiesced
+			// controller can no longer take over the lost capture's constraint.
+			m.removing.Store(true)
+			m.controller.EnterRemovingMode(m.ddlSpan.ID, m.redoDDLSpan.ID)
+		}()
+		wg.Wait()
+
+		wm, ok := m.calculateNewCheckpointTs()
+		require.True(t, ok)
+		m.controller.spanController.AdvanceMaintainerCommittedCheckpointTs(wm.CheckpointTs)
+		require.EqualValues(t, 100, m.GetMaintainerStatus().CheckpointTs)
+		require.True(t, m.bootstrapper.HasNode(lost))
+		require.Zero(t, m.controller.spanController.GetAbsentSize())
+	})
 }
 
 func TestMaintainerIgnoresRedoMessagesWhenRedoIsDisabled(t *testing.T) {
@@ -1132,6 +1183,8 @@ func newMaintainerForRedoCheckpointCalculationTest(t testing.TB) (*Maintainer, n
 		changefeedID:          cfID,
 		selfNode:              selfNode,
 		controller:            controller,
+		ddlSpan:               ddlSpan,
+		redoDDLSpan:           redoDDLSpan,
 		mc:                    appcontext.GetService[messaging.MessageCenter](appcontext.MessageCenter),
 		pdClock:               pdutil.NewClock4Test(),
 		bootstrapper:          bootstrapper,

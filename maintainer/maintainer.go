@@ -382,7 +382,8 @@ func (m *Maintainer) checkNodeChanged() {
 
 	m.nodeChanged.Lock()
 	defer m.nodeChanged.Unlock()
-	if m.nodeChanged.changed {
+	// The maintainer may have started removing while we waited for the lock.
+	if m.nodeChanged.changed && !m.removing.Load() {
 		m.onNodeChanged()
 		m.nodeChanged.changed = false
 	}
@@ -605,7 +606,12 @@ func (m *Maintainer) onRemoveMaintainer(cascade, changefeedRemoved bool) {
 			zap.Stringer("changefeedID", m.changefeedID))
 		return
 	}
+	// Finish any in-flight node change and prevent new ones before quiescing.
+	// Once quiesced, OnNodeRemoved skips marking spans absent, so we must
+	// keep the departing capture's watermark for the final checkpoint.
+	m.nodeChanged.Lock()
 	m.removing.Store(true)
+	m.nodeChanged.Unlock()
 	m.cascadeRemoving.Store(cascade)
 	m.changefeedRemoved.Store(changefeedRemoved)
 	// Freeze ordinary scheduling on the old maintainer before we start the close flow.
