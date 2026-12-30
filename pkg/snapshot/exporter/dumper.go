@@ -168,7 +168,10 @@ func (d *Dumper) Plan(ctx context.Context, spec protocol.Spec) (protocol.Plan, e
 			if e1 != nil || e2 != nil {
 				return plan, protocol.Invalid("invalid dumper shard keys")
 			}
-			plan.Ranges = append(plan.Ranges, protocol.Span{RangeID: strconv.Itoa(len(plan.Ranges)), TableID: span.TableID, Start: start, End: end})
+			plan.Ranges = append(plan.Ranges, protocol.Span{
+				RangeID: strconv.Itoa(len(plan.Ranges)), TableID: span.TableID,
+				Start: start, End: end,
+			})
 		}
 	}
 	return plan, protocol.ValidatePlan(spec, plan)

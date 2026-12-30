@@ -33,6 +33,7 @@ type kafkaContext struct {
 	topics          topicmanager.TopicManager
 	admin           kafka.AdminClient
 	metadataFactory kafka.Factory
+	broadcastDDL    bool
 	claimCheck      *claimcheck.ClaimCheck
 	gate            *writelease.Gate
 }
@@ -162,6 +163,8 @@ func newKafkaWriter(ctx context.Context, cfg *config.ChangefeedConfig, uri *url.
 	}
 	writer := newWriter(ctx, outputs, cfg.Snapshot, cfg.Epoch, statistics, encoderConfig.TimeZone)
 	if wireProtocol == config.ProtocolCanalJSON {
+		rule := config.ResolveDDLDispatchRule(wireProtocol, cfg.SinkConfig.DDLDispatchRule)
+		shared.broadcastDDL = rule == config.DDLDispatchRulePartitionAll
 		writer.publishSchema = first.publishSchema
 	}
 	writer.cleanup = shared.close
@@ -176,8 +179,8 @@ type kafkaOutput struct {
 	collector kafka.MetricsCollector
 }
 
-// Canal-JSON DDLs use the same topic routing and partition zero as incremental
-// DDLs. The first worker is idle until all schema messages have been delivered.
+// Route initial Canal-JSON DDLs like incremental DDLs. The first worker is
+// idle until all schema messages have been delivered.
 func (o *kafkaOutput) publishSchema(ctx context.Context, ddls []bootstrap.InitialDDL) error {
 	if len(ddls) == 0 {
 		return nil
@@ -202,13 +205,19 @@ func (o *kafkaOutput) publishSchema(ctx context.Context, ddls []bootstrap.Initia
 		if err := writelease.WaitForWrite(ctx, s.gate); err != nil {
 			return err
 		}
-		if _, err := s.topics.GetPartitionNum(ctx, topic); err != nil {
+		partitions, err := s.topics.GetPartitionNum(ctx, topic)
+		if err != nil {
 			return protocol.Invalid("cannot resolve snapshot DDL topic (%T)", err)
 		}
 		if err := writelease.WaitForWrite(ctx, s.gate); err != nil {
 			return err
 		}
-		if err := producer.SendMessage(ctx, topic, 0, message); err != nil {
+		if s.broadcastDDL {
+			err = producer.SendMessages(ctx, topic, partitions, message)
+		} else {
+			err = producer.SendMessage(ctx, topic, 0, message)
+		}
+		if err != nil {
 			return protocol.Invalid("cannot send snapshot DDL (%T)", err)
 		}
 	}

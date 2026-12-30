@@ -82,8 +82,21 @@ func TestSnapshotCanalJSONInitialDDL(t *testing.T) {
 	ver, err := h.Storage().CurrentVersion(oracle.GlobalTxnScope)
 	require.NoError(t, err)
 	h.Tk().MustExec("alter table test.snap_two add column later int")
-	for _, client := range []string{"sarama", "franz"} {
-		t.Run(client, func(t *testing.T) {
+	for _, tc := range []struct {
+		client    string
+		broadcast bool
+	}{
+		{"sarama", false},
+		{"sarama", true},
+		{"franz", false},
+		{"franz", true},
+	} {
+		client := tc.client
+		name := client + "/default"
+		if tc.broadcast {
+			name = client + "/partition-all"
+		}
+		t.Run(name, func(t *testing.T) {
 			const topic = "initial-ddl"
 			cluster := kfake.MustCluster(kfake.NumBrokers(1), kfake.SeedTopics(2, topic))
 			defer cluster.Close()
@@ -100,6 +113,9 @@ func TestSnapshotCanalJSONInitialDDL(t *testing.T) {
 				Snapshot: &protocol.Config{ApplyWorkers: 1},
 			}
 			cfg.SinkConfig.Protocol = util.AddressOf("canal-json")
+			if tc.broadcast {
+				cfg.SinkConfig.DDLDispatchRule = util.AddressOf(config.DDLDispatchRulePartitionAll)
+			}
 			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 			defer cancel()
 			bundle, _, err := FreezeSchema(ctx, h.Storage(), ver.Ver, cfg)
@@ -111,7 +127,11 @@ func TestSnapshotCanalJSONInitialDDL(t *testing.T) {
 			defer w.Close()
 			require.NoError(t, w.publishSchema(ctx, bundle.InitialDDL))
 			require.EqualValues(t, 2, cluster.PartitionInfo(topic, 0).HighWatermark)
-			require.Zero(t, cluster.PartitionInfo(topic, 1).HighWatermark)
+			if tc.broadcast {
+				require.EqualValues(t, 2, cluster.PartitionInfo(topic, 1).HighWatermark)
+			} else {
+				require.Zero(t, cluster.PartitionInfo(topic, 1).HighWatermark)
+			}
 			reader, err := kgo.NewClient(kgo.SeedBrokers(cluster.ListenAddrs()...), kgo.ConsumePartitions(map[string]map[int32]kgo.Offset{
 				topic: {0: kgo.NewOffset().AtStart()},
 			}))

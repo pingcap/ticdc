@@ -67,11 +67,17 @@ captures together before enabling the feature.
 
 TiDB requires exclusive, initially absent tables. CDC creates the schema
 and records target table IDs. An ambiguous CREATE without a saved receipt
-requires manual inspection. Canal-JSON Kafka publishes initial table DDLs
-at B−1. Storage publishes database and table definitions. Kafka Open Protocol
-sends snapshot rows without these initial DDLs. Kafka Simple Protocol,
-target-name routing, transaction start timestamp filters and SQL dry runs
-are unsupported.
+requires manual inspection. Initial DDL uses the schema at B and does not
+copy masking policies. Canal-JSON Kafka publishes initial table DDLs at B−1
+using the same DDL dispatch rule as incremental replication. By default they
+go to partition 0. Set `ddl-dispatch-rule` to `partition-all` to broadcast
+them. Storage publishes database and table definitions. Kafka Open Protocol
+sends snapshot rows without these initial DDLs.
+
+During bootstrap TiCDC rejects Kafka Simple Protocol, target-name routing,
+transaction start timestamp filters and SQL dry runs. The `/synced` endpoint
+reports `false` until the snapshot commits. After commit, normal incremental
+configuration and lag checks apply.
 
 ## Tuning and monitoring
 

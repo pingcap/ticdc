@@ -46,6 +46,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/ordering"
 	"github.com/pingcap/ticdc/pkg/routing"
 	"github.com/pingcap/ticdc/pkg/server"
+	"github.com/pingcap/ticdc/pkg/snapshot"
 	"github.com/pingcap/ticdc/pkg/snapshot/exporter"
 	"github.com/pingcap/ticdc/pkg/snapshot/protocol"
 	"github.com/pingcap/ticdc/pkg/txnutil/gc"
@@ -201,9 +202,14 @@ func (h *OpenAPIV2) CreateChangefeed(c *gin.Context) {
 
 	// fill replicaConfig
 	replicaCfg := cfg.ReplicaConfig.ToInternalReplicaConfig()
-	err = replicaCfg.ValidateAndAdjust(sinkURIParsed)
+	tmpInfo := &config.ChangeFeedInfo{
+		ChangefeedID: changefeedID,
+		SinkURI:      cfg.SinkURI,
+		Config:       replicaCfg,
+	}
+	err = validateReplicaConfig(tmpInfo, nil, sinkURIParsed)
 	if err != nil {
-		_ = c.Error(errors.WrapError(errors.ErrInvalidReplicaConfig, err))
+		_ = c.Error(err)
 		return
 	}
 
@@ -213,11 +219,6 @@ func (h *OpenAPIV2) CreateChangefeed(c *gin.Context) {
 		return
 	}
 
-	tmpInfo := &config.ChangeFeedInfo{
-		ChangefeedID: changefeedID,
-		SinkURI:      cfg.SinkURI,
-		Config:       replicaCfg,
-	}
 	err = check.ValidateActiveActiveTSOIndexes(ctx, pdClient, tmpInfo.ToChangefeedConfig())
 	if err != nil {
 		_ = c.Error(err)
@@ -480,12 +481,11 @@ func (h *OpenAPIV2) VerifyTable(c *gin.Context) {
 		return
 	}
 
-	// fill replicaConfig
-	replicaCfg := cfg.ReplicaConfig.ToInternalReplicaConfig()
 	if err := h.resolveSnapshot(c, cfg); err != nil {
 		_ = c.Error(err)
 		return
 	}
+	replicaCfg := cfg.ReplicaConfig.ToInternalReplicaConfig()
 	// VerifyTable is a preflight API. Keep configuration validation free of
 	// storage side effects; CreateChangefeed performs the actual accessibility
 	// check before persisting the changefeed.
@@ -497,9 +497,12 @@ func (h *OpenAPIV2) VerifyTable(c *gin.Context) {
 		_ = c.Error(genSinkURIInvalidError(cfg.SinkURI, err))
 		return
 	}
-	err = replicaCfg.ValidateAndAdjust(sinkURIParsed)
+	keyspaceName := GetKeyspaceValueWithDefault(c)
+	changefeedID := common.NewChangeFeedIDWithName(cfg.ID, keyspaceName)
+	info := &config.ChangeFeedInfo{ChangefeedID: changefeedID, SinkURI: cfg.SinkURI, Config: replicaCfg}
+	err = validateReplicaConfig(info, nil, sinkURIParsed)
 	if err != nil {
-		_ = c.Error(errors.WrapError(errors.ErrInvalidReplicaConfig, err))
+		_ = c.Error(err)
 		return
 	}
 
@@ -515,13 +518,11 @@ func (h *OpenAPIV2) VerifyTable(c *gin.Context) {
 	protocol, _ := config.ParseSinkProtocolFromString(util.GetOrZero(replicaCfg.Sink.Protocol))
 
 	keyspaceManager := appcontext.GetService[keyspace.Manager](appcontext.KeyspaceManager)
-	keyspaceName := GetKeyspaceValueWithDefault(c)
 	kvStorage, err := keyspaceManager.GetStorage(ctx, keyspaceName)
 	if err != nil {
 		_ = c.Error(err)
 		return
 	}
-	changefeedID := common.NewChangeFeedIDWithName(cfg.ID, keyspaceName)
 	ineligibleTables, eligibleTables, allTables, err := getVerifiedTables(ctx, changefeedID, replicaCfg, kvStorage, cfg.StartTs, scheme, topic, protocol)
 	if err != nil {
 		_ = c.Error(err)
@@ -605,6 +606,24 @@ func toAPIModelFunc(tbls []common.TableName) []TableName {
 	return apiModels
 }
 
+// A newly created snapshot has no durable status until the maintainer starts.
+func isSnapshotPending(info *config.ChangeFeedInfo, status *config.ChangeFeedStatus) bool {
+	return info.Config != nil && info.Config.Snapshot != nil &&
+		(status == nil || status.Snapshot == nil || status.Snapshot.Phase != "SNAPSHOT_COMMITTED")
+}
+
+func validateReplicaConfig(info *config.ChangeFeedInfo, status *config.ChangeFeedStatus, sinkURI *url.URL) error {
+	if err := info.Config.ValidateAndAdjust(sinkURI); err != nil {
+		return errors.WrapError(errors.ErrInvalidReplicaConfig, err)
+	}
+	if isSnapshotPending(info, status) {
+		if err := snapshot.Validate(info.ToChangefeedConfig()); err != nil {
+			return errors.WrapError(errors.ErrAPIInvalidParam, err)
+		}
+	}
+	return nil
+}
+
 func CfInfoToAPIModel(
 	info *config.ChangeFeedInfo,
 	status *config.ChangeFeedStatus,
@@ -629,28 +648,26 @@ func CfInfoToAPIModel(
 	}
 
 	apiInfoModel := &ChangeFeedInfo{
-		Snapshot: status.Snapshot,
-		BootstrapComplete: info.Config == nil ||
-			info.Config.Snapshot == nil ||
-			status.Snapshot != nil && status.Snapshot.Phase == "SNAPSHOT_COMMITTED",
-		UpstreamID:     info.UpstreamID,
-		ID:             info.ChangefeedID.Name(),
-		Keyspace:       info.ChangefeedID.Keyspace(),
-		SinkURI:        util.MaskSensitiveDataInURI(info.SinkURI),
-		CreateTime:     info.CreateTime,
-		StartTs:        info.StartTs,
-		TargetTs:       info.TargetTs,
-		AdminJobType:   info.AdminJobType,
-		Config:         replicaConfig,
-		State:          info.State,
-		Error:          runningError,
-		CreatorVersion: info.CreatorVersion,
-		CheckpointTs:   status.CheckpointTs,
-		ResolvedTs:     status.CheckpointTs,
-		CheckpointTime: api.JSONTime(oracle.GetTimeFromTS(status.CheckpointTs)),
-		TaskStatus:     taskStatus,
-		MaintainerAddr: status.GetMaintainerAddr(),
-		GID:            info.ChangefeedID.ID(),
+		Snapshot:          status.Snapshot,
+		BootstrapComplete: !isSnapshotPending(info, status),
+		UpstreamID:        info.UpstreamID,
+		ID:                info.ChangefeedID.Name(),
+		Keyspace:          info.ChangefeedID.Keyspace(),
+		SinkURI:           util.MaskSensitiveDataInURI(info.SinkURI),
+		CreateTime:        info.CreateTime,
+		StartTs:           info.StartTs,
+		TargetTs:          info.TargetTs,
+		AdminJobType:      info.AdminJobType,
+		Config:            replicaConfig,
+		State:             info.State,
+		Error:             runningError,
+		CreatorVersion:    info.CreatorVersion,
+		CheckpointTs:      status.CheckpointTs,
+		ResolvedTs:        status.CheckpointTs,
+		CheckpointTime:    api.JSONTime(oracle.GetTimeFromTS(status.CheckpointTs)),
+		TaskStatus:        taskStatus,
+		MaintainerAddr:    status.GetMaintainerAddr(),
+		GID:               info.ChangefeedID.ID(),
 	}
 	return apiInfoModel
 }
@@ -867,10 +884,8 @@ func (h *OpenAPIV2) ResumeChangefeed(c *gin.Context) {
 	// If there is no overrideCheckpointTs, then check whether the currentCheckpointTs is smaller than gc safepoint or not.
 	newCheckpointTs := status.CheckpointTs
 	overwriteCheckpointTs := false
-	snapshotPending := cfInfo.Config != nil && cfInfo.Config.Snapshot != nil &&
-		(status.Snapshot == nil || status.Snapshot.Phase != "SNAPSHOT_COMMITTED")
 	if cfg.OverwriteCheckpointTs != 0 {
-		if snapshotPending && cfg.OverwriteCheckpointTs != cfInfo.StartTs {
+		if isSnapshotPending(cfInfo, status) && cfg.OverwriteCheckpointTs != cfInfo.StartTs {
 			_ = c.Error(errors.ErrAPIInvalidParam.GenWithStack("cannot change checkpoint during snapshot bootstrap"))
 			return
 		}
@@ -1099,8 +1114,7 @@ func (h *OpenAPIV2) UpdateChangefeed(c *gin.Context) {
 			_ = c.Error(errors.ErrChangefeedUpdateRefused.GenWithStackByArgs("snapshot source can only be set at creation"))
 			return
 		}
-		if oldCfInfo.Config.Snapshot != nil && replicaConfig.Snapshot == nil &&
-			(status.Snapshot == nil || status.Snapshot.Phase != "SNAPSHOT_COMMITTED") {
+		if replicaConfig.Snapshot == nil && isSnapshotPending(oldCfInfo, status) {
 			_ = c.Error(errors.ErrChangefeedUpdateRefused.GenWithStackByArgs("cannot remove an unfinished snapshot"))
 			return
 		}
@@ -1130,9 +1144,9 @@ func (h *OpenAPIV2) UpdateChangefeed(c *gin.Context) {
 			_ = c.Error(genSinkURIInvalidError(oldCfInfo.SinkURI, err))
 			return
 		}
-		err = oldCfInfo.Config.ValidateAndAdjust(sinkURIParsed)
+		err = validateReplicaConfig(oldCfInfo, status, sinkURIParsed)
 		if err != nil {
-			_ = c.Error(errors.WrapError(errors.ErrInvalidReplicaConfig, err))
+			_ = c.Error(err)
 			return
 		}
 
@@ -1764,7 +1778,8 @@ func (h *OpenAPIV2) synced(c *gin.Context) {
 	}
 
 	co.RequestResolvedTsFromLogCoordinator(c, changefeedDisplayName)
-	info, status, err := runtimeChangefeed(c, co, changefeedDisplayName)
+	// The checkpoint can equal the snapshot timestamp before any rows are delivered.
+	info, status, err := co.GetChangefeed(c, changefeedDisplayName)
 	if err != nil {
 		_ = c.Error(err)
 		return
@@ -1786,56 +1801,29 @@ func (h *OpenAPIV2) synced(c *gin.Context) {
 		return
 	}
 
-	// If physcialNow - lastSyncedTs > SyncedCheckInterval && physcialNow - CheckpointTs < CheckpointInterval
-	//         --> reach strict synced status
-	if (ts-oracle.ExtractPhysical(status.LastSyncedTs) > syncedCheckInterval*1000) &&
-		(ts-oracle.ExtractPhysical(status.CheckpointTs) < checkpointInterval*1000) {
-		c.JSON(http.StatusOK, SyncedStatus{
-			Synced:           true,
-			SinkCheckpointTs: api.JSONTime(oracle.GetTimeFromTS(status.CheckpointTs)),
-			PullerResolvedTs: api.JSONTime(oracle.GetTimeFromTS(status.LogCoordinatorResolvedTs)),
-			LastSyncedTs:     api.JSONTime(oracle.GetTimeFromTS(status.LastSyncedTs)),
-			NowTs:            api.JSONTime(time.Unix(ts/1e3, 0)),
-			Info:             "The data syncing is finished",
-		})
-		return
-	}
-
-	// If physcialNow - lastSyncedTs > SyncedCheckInterval && physcialNow - CheckpointTs > CheckpointInterval
-	//         we should consider the situation that pd or tikv region is not healthy and blocked the advancing resolveTs.
-	//         if pullerResolvedTs - checkpointTs > CheckpointInterval-->  data is not synced
-	//         otherwise, if pd & tikv is healthy --> data is not synced
-	//                    if not healthy --> data is synced
-	if ts-oracle.ExtractPhysical(status.LastSyncedTs) > syncedCheckInterval*1000 {
-		var message string
-		if oracle.ExtractPhysical(status.LogCoordinatorResolvedTs)-oracle.ExtractPhysical(status.CheckpointTs) < checkpointInterval*1000 {
-			message = fmt.Sprintf("Please check whether PD is online and TiKV Regions are all available. " +
-				"If PD is offline or some TiKV regions are not available, it means that the data syncing process is complete. " +
-				"If the gap is large, such as a few minutes, it means that some regions in TiKV are unavailable. " +
-				"Otherwise, if the gap is small and PD is online, it means the data syncing is incomplete, so please wait")
-		} else {
-			message = "The data syncing is not finished, please wait"
-		}
-		c.JSON(http.StatusOK, SyncedStatus{
-			Synced:           false,
-			SinkCheckpointTs: api.JSONTime(oracle.GetTimeFromTS(status.CheckpointTs)),
-			PullerResolvedTs: api.JSONTime(oracle.GetTimeFromTS(status.LogCoordinatorResolvedTs)),
-			LastSyncedTs:     api.JSONTime(oracle.GetTimeFromTS(status.LastSyncedTs)),
-			NowTs:            api.JSONTime(time.Unix(ts/1e3, 0)),
-			Info:             message,
-		})
-		return
-	}
-
-	// If physcialNow - lastSyncedTs < SyncedCheckInterval --> data is not synced
-	c.JSON(http.StatusOK, SyncedStatus{
-		Synced:           false,
+	result := SyncedStatus{
 		SinkCheckpointTs: api.JSONTime(oracle.GetTimeFromTS(status.CheckpointTs)),
 		PullerResolvedTs: api.JSONTime(oracle.GetTimeFromTS(status.LogCoordinatorResolvedTs)),
 		LastSyncedTs:     api.JSONTime(oracle.GetTimeFromTS(status.LastSyncedTs)),
 		NowTs:            api.JSONTime(time.Unix(ts/1e3, 0)),
 		Info:             "The data syncing is not finished, please wait",
-	})
+	}
+	idle := ts-oracle.ExtractPhysical(status.LastSyncedTs) > syncedCheckInterval*1000
+	checkpoint := oracle.ExtractPhysical(status.CheckpointTs)
+	switch {
+	case isSnapshotPending(info, status):
+		result.Info = "Snapshot bootstrap is in progress"
+	case idle && ts-checkpoint < checkpointInterval*1000:
+		result.Synced = true
+		result.Info = "The data syncing is finished"
+	case idle && oracle.ExtractPhysical(status.LogCoordinatorResolvedTs)-checkpoint < checkpointInterval*1000:
+		// A stale checkpoint close to resolved-ts may indicate PD or TiKV unavailability.
+		result.Info = "Please check whether PD is online and TiKV Regions are all available. " +
+			"If PD is offline or some TiKV regions are not available, it means that the data syncing process is complete. " +
+			"If the gap is large, such as a few minutes, it means that some regions in TiKV are unavailable. " +
+			"Otherwise, if the gap is small and PD is online, it means the data syncing is incomplete, so please wait"
+	}
+	c.JSON(http.StatusOK, result)
 }
 
 func getVerifiedTables(

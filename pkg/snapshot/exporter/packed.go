@@ -62,7 +62,9 @@ func readManifest(ctx context.Context, bucket, key string) ([]byte, error) {
 	}
 	opts := []func(*config.LoadOptions) error{config.WithRegion(region)}
 	if id := os.Getenv("DFS_S3_KEY_ID"); id != "" {
-		opts = append(opts, config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(id, os.Getenv("DFS_S3_SECRET_KEY"), "")))
+		opts = append(opts, config.WithCredentialsProvider(
+			credentials.NewStaticCredentialsProvider(id, os.Getenv("DFS_S3_SECRET_KEY"), ""),
+		))
 	}
 	cfg, err := config.LoadDefaultConfig(ctx, opts...)
 	if err != nil {

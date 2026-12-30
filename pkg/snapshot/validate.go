@@ -47,7 +47,7 @@ func Validate(cfg *config.ChangefeedConfig) error {
 		}
 		options := kafka.NewOptions()
 		if err = options.Apply(cfg.ChangefeedID, uri, cfg.SinkConfig); err != nil {
-			return err
+			return protocol.Invalid("invalid snapshot Kafka options (%T)", err)
 		}
 		if options.RequiredAcks == kafka.NoResponse {
 			return protocol.Invalid("snapshot requires Kafka acknowledgements")

@@ -16,6 +16,25 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestSnapshotValidationStopsAtCommit(t *testing.T) {
+	repo := NewMockRepository(gomock.NewController(t))
+	id := common.NewChangeFeedIDWithName("resume", common.DefaultKeyspaceName)
+	cfg := &config.ChangefeedConfig{
+		ChangefeedID: id, Epoch: 7, StartTS: 42, SinkURI: "tidb://db",
+		Snapshot: &protocol.Config{BackupURI: "s3://bucket/data.packed.meta"},
+		Filter:   &config.FilterConfig{IgnoreTxnStartTs: []uint64{101}},
+	}
+	s := NewService("new", repo, nil)
+	for _, state := range []*protocol.State{nil, {SnapshotTS: 42, Phase: "APPLYING"}} {
+		repo.EXPECT().LoadSnapshot(gomock.Any(), id, cfg.Epoch).Return(state, nil)
+		require.ErrorContains(t, s.Bootstrap(t.Context(), cfg, 1), "ignore-txn-start-ts")
+	}
+	committed := &protocol.State{SnapshotTS: 42, Phase: "SNAPSHOT_COMMITTED"}
+	repo.EXPECT().LoadSnapshot(gomock.Any(), id, cfg.Epoch).Return(committed, nil)
+	require.NoError(t, s.Bootstrap(t.Context(), cfg, 1))
+	require.Empty(t, s.jobs)
+}
+
 func TestMaintainerBindsLocallyBeforeStarting(t *testing.T) {
 	repo := NewMockRepository(gomock.NewController(t))
 	id := common.NewChangeFeedIDWithName("move", common.DefaultKeyspaceName)

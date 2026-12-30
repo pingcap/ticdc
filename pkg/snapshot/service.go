@@ -148,9 +148,6 @@ func (s *Service) register(ctx context.Context, id common.ChangeFeedID, next *ex
 // Bootstrap binds each snapshot to the local maintainer. Preserve the frozen
 // source and SQL receipts across a move, but never trust another node's disk.
 func (s *Service) Bootstrap(ctx context.Context, cfg *config.ChangefeedConfig, keyspace uint32) error {
-	if err := Validate(cfg); err != nil {
-		return err
-	}
 	ctx, cancel := context.WithCancel(ctx)
 	job := &execution{epoch: cfg.Epoch, cancel: cancel, done: make(chan struct{})}
 	if err := s.register(ctx, cfg.ChangefeedID, job); err != nil {
@@ -172,6 +169,10 @@ func (s *Service) Bootstrap(ctx context.Context, cfg *config.ChangefeedConfig, k
 	}
 	if state != nil && state.Phase == "SNAPSHOT_COMMITTED" {
 		return nil
+	}
+	// After commit only incremental replication uses the current configuration.
+	if err := Validate(cfg); err != nil {
+		return err
 	}
 	if state == nil {
 		id := uuid.NewString()
