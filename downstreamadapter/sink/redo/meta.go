@@ -208,13 +208,8 @@ func (m *RedoMeta) initMeta(ctx context.Context) error {
 		&meta,
 	}
 	var toRemoveMetaFiles []string
-	err := m.extStorage.WalkDir(ctx, nil, func(path string, size int64) error {
-		log.Info("redo: meta manager walk dir",
-			zap.String("keyspace", m.changeFeedID.Keyspace()),
-			zap.String("changefeed", m.changeFeedID.Name()),
-			zap.String("path", path), zap.Int64("size", size))
-		// TODO: use prefix to accelerate traverse operation
-		if !strings.HasSuffix(path, redo.MetaEXT) {
+	err := m.extStorage.WalkDir(ctx, nil, func(path string, _ int64) error {
+		if !m.ownsMetaFile(path) {
 			return nil
 		}
 		toRemoveMetaFiles = append(toRemoveMetaFiles, path)
@@ -289,14 +284,7 @@ func (m *RedoMeta) preCleanupExtStorage(ctx context.Context) error {
 		return err
 	}
 
-	changefeedMatcher := getChangefeedMatcher(m.changeFeedID)
-	err = util.RemoveFilesIf(ctx, m.extStorage, func(path string) bool {
-		if path == deleteMarker || !strings.Contains(path, changefeedMatcher) {
-			return false
-		}
-		return true
-	}, nil)
-	if err != nil {
+	if err := m.removeChangefeedFiles(ctx, deleteMarker); err != nil {
 		return err
 	}
 
@@ -374,12 +362,16 @@ func (m *RedoMeta) deleteAllLogs(ctx context.Context) error {
 	if err := writelease.WaitForWrite(ctx, m.writeGate); err != nil {
 		return err
 	}
+	return m.removeChangefeedFiles(ctx, deleteMarker)
+}
+
+func (m *RedoMeta) removeChangefeedFiles(ctx context.Context, deleteMarker string) error {
 	changefeedMatcher := getChangefeedMatcher(m.changeFeedID)
 	return util.RemoveFilesIf(ctx, m.extStorage, func(path string) bool {
-		if path == deleteMarker || !strings.Contains(path, changefeedMatcher) {
-			return false
+		if strings.HasSuffix(path, redo.MetaEXT) {
+			return m.ownsMetaFile(path)
 		}
-		return true
+		return path != deleteMarker && strings.Contains(path, changefeedMatcher)
 	}, nil)
 }
 
@@ -558,6 +550,24 @@ func getMetafileName(
 	return fmt.Sprintf(redo.RedoMetaFileFormat, captureID,
 		changeFeedID.Keyspace(), changeFeedID.Name(),
 		redo.RedoMetaFileType, uuidGenerator.NewString(), redo.MetaEXT)
+}
+
+func (m *RedoMeta) ownsMetaFile(path string) bool {
+	base, ok := strings.CutSuffix(filepath.Base(path), redo.MetaEXT)
+	if !ok {
+		return false
+	}
+	// Both the capture host and keyspace can contain underscores. The first
+	// underscore after the port ends the capture ID. Bare IDs have no colon.
+	capture, rest, ok := strings.Cut(base[strings.LastIndexByte(base, ':')+1:], "_")
+	if !ok || capture == "" {
+		return false
+	}
+	// Changefeed names cannot contain underscores, so match the full identity
+	// between the capture and the final UUID field.
+	i := strings.LastIndexByte(rest, '_')
+	return i > 0 && i < len(rest)-1 &&
+		rest[:i] == m.changeFeedID.Keyspace()+"_"+m.changeFeedID.Name()+"_"+redo.RedoMetaFileType
 }
 
 func getChangefeedMatcher(changeFeedID common.ChangeFeedID) string {

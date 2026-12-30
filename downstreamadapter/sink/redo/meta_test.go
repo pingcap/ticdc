@@ -113,6 +113,71 @@ func TestInitAndWriteMeta(t *testing.T) {
 	require.ErrorIs(t, eg.Wait(), context.Canceled)
 }
 
+func TestRedoMetaSharedStorage(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		keyspace string
+		previous bool
+		recreate bool
+		expected misc.LogMeta
+	}{
+		{"new", common.DefaultKeyspaceName, false, false, misc.NewMeta(10, 10)},
+		{"restart", "tenant_a", true, false, misc.NewMeta(12, 15)},
+		{"recreate", common.DefaultKeyspaceName, true, true, misc.NewMeta(10, 10)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			storage, uri, err := util.GetTestExtStorage(ctx, t.TempDir())
+			require.NoError(t, err)
+			defer storage.Close()
+
+			id := common.NewChangeFeedIDWithName("cf-a", tc.keyspace)
+			foreign := misc.NewMeta(100, 200)
+			data, err := foreign.MarshalMsg(nil)
+			require.NoError(t, err)
+			otherFiles := map[string][]byte{
+				"cap1_" + tc.keyspace + "_cf-b_meta_uuid.meta":             data,
+				"cdc_0:8300_other_" + tc.keyspace + "_cf-a_meta_uuid.meta": data,
+				"cap2_" + tc.keyspace + "_cf-a_meta_.meta":                 []byte("invalid"),
+			}
+			for path, content := range otherFiles {
+				require.NoError(t, storage.WriteFile(ctx, path, content))
+			}
+
+			own := getMetafileName("cdc_0:8300", id, uuid.NewGenerator())
+			if tc.previous {
+				previous := misc.NewMeta(12, 15)
+				data, err := previous.MarshalMsg(nil)
+				require.NoError(t, err)
+				require.NoError(t, storage.WriteFile(ctx, own, data))
+			}
+			if tc.recreate {
+				require.NoError(t, storage.WriteFile(ctx, getDeletedChangefeedMarker(id), []byte("D")))
+			}
+
+			m := NewRedoMeta(id, 10, testutil.NewConsistentConfig(uri.String()))
+			m.captureID = "[::1]:8300"
+			defer m.CleanupMetrics()
+			require.NoError(t, m.PreStart(ctx))
+			defer m.closeExtStorage()
+			require.Equal(t, tc.expected, m.GetFlushedMeta())
+			exists, err := storage.FileExists(ctx, own)
+			require.NoError(t, err)
+			require.False(t, exists)
+
+			require.NoError(t, m.Cleanup(ctx))
+			exists, err = storage.FileExists(ctx, m.preMetaFile)
+			require.NoError(t, err)
+			require.False(t, exists)
+			for path, content := range otherFiles {
+				got, err := storage.ReadFile(ctx, path)
+				require.NoError(t, err, path)
+				require.Equal(t, content, got, path)
+			}
+		})
+	}
+}
+
 func TestRedoMetaFlushWaitsForWriteGate(t *testing.T) {
 	ctx := t.Context()
 	changefeedID := common.NewChangeFeedIDWithName(t.Name(), common.DefaultKeyspaceName)
