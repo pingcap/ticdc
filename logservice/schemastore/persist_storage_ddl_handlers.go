@@ -952,12 +952,28 @@ func (args buildPersistedDDLEventFuncArgs) renameSchemaName(schemaID int64) (str
 	return db.Name, nil
 }
 
+// TiDB resolves names case-insensitively, while downstream checkpoint
+// tracking uses exact names. Use catalog spelling only for the same identity.
+// A GC snapshot can already contain the post-rename table.
+func (args buildPersistedDDLEventFuncArgs) renameSource(schemaID, tableID int64, schema, table string) (string, string) {
+	if db := args.databaseMap[schemaID]; db != nil && strings.EqualFold(db.Name, schema) {
+		schema = db.Name
+	}
+	if old := args.tableMap[tableID]; old != nil && old.SchemaID == schemaID && strings.EqualFold(old.Name, table) {
+		table = old.Name
+	}
+	return schema, table
+}
+
 func buildPersistedDDLEventForRenameTable(args buildPersistedDDLEventFuncArgs) (PersistedDDLEvent, error) {
 	event := buildPersistedDDLEventCommon(args)
 	var err error
-	event.SchemaName, err = args.renameSchemaName(event.SchemaID)
-	if err != nil {
-		return PersistedDDLEvent{}, err
+	event.SchemaName = args.job.SchemaName
+	if !filter.IsSysSchema(event.SchemaName) {
+		event.SchemaName, err = args.renameSchemaName(event.SchemaID)
+		if err != nil {
+			return PersistedDDLEvent{}, err
+		}
 	}
 	event.TableName = event.TableInfo.Name.O
 
@@ -982,14 +998,13 @@ func buildPersistedDDLEventForRenameTable(args buildPersistedDDLEventFuncArgs) (
 	//     old table name, but the old schema name is optional. Prefer names parsed from SQL
 	//     because they preserve the identifier capitalization written by the user.
 	//  4. Complete the old schema identity with databaseMap: look up the schema ID when only
-	//     its name is known, or look up its name when only the ID is known. If the original
-	//     SQL explicitly specifies the old schema name, preserve that spelling.
+	//     its name is known, or look up its name when only the ID is known. Use the
+	//     catalog spelling when the source is still present.
 	//
 	// Rename jobs from supported TiDB versions provide enough information to recover all three
-	// old identity fields. tableMap is only a defensive fallback for a malformed or unsupported
-	// job whose args cannot be decoded or whose SQL cannot be parsed. If this fallback is used
-	// with a post-rename snapshot, the Extra fields may describe the new table and cause incorrect
-	// filter or table-name-store behavior.
+	// old identity fields. Only fall back to the full tableMap identity if the job lacks
+	// usable arguments and SQL. With a post-rename snapshot, that fallback can
+	// incorrectly identify the new table as the source.
 	oldSchemaID := int64(0)
 	oldSchemaName := ""
 	oldTableName := ""
@@ -1090,8 +1105,7 @@ func buildPersistedDDLEventForRenameTable(args buildPersistedDDLEventFuncArgs) (
 
 	// Persist the recovered old identity for downstream filtering and coordination.
 	event.ExtraSchemaID = oldSchemaID
-	event.ExtraSchemaName = oldSchemaName
-	event.ExtraTableName = oldTableName
+	event.ExtraSchemaName, event.ExtraTableName = args.renameSource(oldSchemaID, event.TableID, oldSchemaName, oldTableName)
 
 	// Keep the executable query consistent with the recovered structured metadata.
 	if event.ExtraSchemaName != "" && event.ExtraTableName != "" {
@@ -1312,6 +1326,7 @@ func buildPersistedDDLEventForRenameTables(args buildPersistedDDLEventFuncArgs) 
 	type source struct {
 		schemaID      int64
 		schema, table string
+		previous      int // last emitted hop for this table
 	}
 	origins := make(map[int64]source)
 	var querys []string
@@ -1335,7 +1350,7 @@ func buildPersistedDDLEventForRenameTables(args buildPersistedDDLEventFuncArgs) 
 			if queryInfo.oldTableName != "" {
 				oldTableName = queryInfo.oldTableName
 			}
-			if queryInfo.newSchemaName != "" {
+			if newSchemaName == "" {
 				newSchemaName = queryInfo.newSchemaName
 			}
 			if queryInfo.newTableName != "" {
@@ -1355,9 +1370,19 @@ func buildPersistedDDLEventForRenameTables(args buildPersistedDDLEventFuncArgs) 
 		id := table.ID
 		origin, seen := origins[id]
 		if !seen {
-			origin = source{oldSchemaID, oldSchemaName, oldTableName}
-			origins[id] = origin
+			oldSchemaName, oldTableName = args.renameSource(oldSchemaID, id, oldSchemaName, oldTableName)
+			origin = source{schemaID: oldSchemaID, schema: oldSchemaName, table: oldTableName}
+		} else if !filter.IsSysSchema(origin.schema) {
+			// Reuse the exact name created by the previous hop, even when
+			// the SQL uses different casing after an intervening rename.
+			prevSchema := event.SchemaNames[origin.previous]
+			prevTable := event.MultipleTableInfos[origin.previous].Name.O
+			if strings.EqualFold(oldSchemaName, prevSchema) && strings.EqualFold(oldTableName, prevTable) {
+				oldSchemaName, oldTableName = prevSchema, prevTable
+			}
 		}
+		origin.previous = len(event.MultipleTableInfos)
+		origins[id] = origin
 		if filter.IsSysSchema(origin.schema) {
 			// A system table has no dispatcher or downstream source. Only
 			// its admission into a user schema is visible to changefeeds.
@@ -1888,10 +1913,16 @@ func updateSchemaMetadataForTruncateTable(args updateSchemaMetadataFuncArgs) {
 	args.addTable(args.event.SchemaID, args.event.TableInfo)
 }
 
-func (args *updateSchemaMetadataFuncArgs) renameTable(schemaID int64, oldSchemaName string, info *model.TableInfo) {
+func (args *updateSchemaMetadataFuncArgs) renameTable(schemaID int64, schemaName, oldSchemaName string, info *model.TableInfo) {
 	// Incrementally created views are absent from tableMap. Snapshot views
 	// still need their existing metadata updated.
 	table := args.tableMap[info.ID]
+	if filter.IsSysSchema(schemaName) {
+		if table != nil {
+			args.dropTable(table.SchemaID, info.ID)
+		}
+		return
+	}
 	if info.IsView() && table == nil {
 		return
 	}
@@ -1909,7 +1940,7 @@ func (args *updateSchemaMetadataFuncArgs) renameTable(schemaID int64, oldSchemaN
 
 func updateSchemaMetadataForRenameTable(args updateSchemaMetadataFuncArgs) {
 	e := args.event
-	args.renameTable(e.SchemaID, e.ExtraSchemaName, e.TableInfo)
+	args.renameTable(e.SchemaID, e.SchemaName, e.ExtraSchemaName, e.TableInfo)
 }
 
 func updateSchemaMetadataForPartitions(args updateSchemaMetadataFuncArgs) {
@@ -1942,13 +1973,7 @@ func updateSchemaMetadataForRenameTables(args updateSchemaMetadataFuncArgs) {
 		if info.ID == InvalidTableID {
 			continue
 		}
-		if filter.IsSysSchema(e.SchemaNames[i]) {
-			if table := args.tableMap[info.ID]; table != nil {
-				args.dropTable(table.SchemaID, info.ID)
-			}
-			continue
-		}
-		args.renameTable(e.SchemaIDs[i], e.ExtraSchemaNames[i], info)
+		args.renameTable(e.SchemaIDs[i], e.SchemaNames[i], e.ExtraSchemaNames[i], info)
 	}
 }
 
@@ -2103,6 +2128,9 @@ func iterateEventTablesForRemovePartitioning(args iterateEventTablesFuncArgs) {
 // =======
 
 func extractTableInfoFuncForSingleTableDDL(event *PersistedDDLEvent, tableID int64) (*common.TableInfo, bool) {
+	if model.ActionType(event.Type) == model.ActionRenameTable && filter.IsSysSchema(event.SchemaName) {
+		return nil, true
+	}
 	if isPartitionTable(event.TableInfo) {
 		for _, partitionID := range getAllPartitionIDs(event.TableInfo) {
 			if tableID == partitionID {
@@ -2889,6 +2917,11 @@ func buildDDLEventForRenameTable(rawEvent *PersistedDDLEvent, tableFilter filter
 			return commonEvent.DDLEvent{}, false, err
 		}
 	}
+	// System schemas aren't replicated. Retire the source dispatchers
+	// without executing SQL against a potentially absent BR schema.
+	systemTarget := filter.IsSysSchema(rawEvent.SchemaName)
+	ignoreCurrentTable = ignoreCurrentTable || systemTarget
+	ddlEvent.NotSync = notSyncPrevTable || systemTarget
 	if rawEvent.TableInfo != nil && rawEvent.TableInfo.IsView() {
 		// Views have no physical dispatcher. Only the table trigger participates
 		// in the barrier, as it does for DROP VIEW.
@@ -2899,7 +2932,6 @@ func buildDDLEventForRenameTable(rawEvent *PersistedDDLEvent, tableFilter filter
 		if ignorePrevTable {
 			ddlEvent.Err = cerror.ErrSyncRenameTableFailed.GenWithStackByArgs(rawEvent.TableID, rawEvent.Query).Error()
 		}
-		ddlEvent.NotSync = notSyncPrevTable
 		return ddlEvent, true, nil
 	}
 	if isPartitionTable(rawEvent.TableInfo) {
@@ -3024,8 +3056,6 @@ func buildDDLEventForRenameTable(rawEvent *PersistedDDLEvent, tableFilter filter
 				zap.Int64("tableID", rawEvent.TableID))
 		}
 	}
-	// For rename table, we only set NotSync to true when the previous table is filtered.
-	ddlEvent.NotSync = notSyncPrevTable
 	return ddlEvent, true, err
 }
 
@@ -3296,6 +3326,7 @@ func buildDDLEventForRenameTables(rawEvent *PersistedDDLEvent, tableFilter filte
 	}
 	var addNames, dropNames, notSyncDropNames []commonEvent.SchemaTableName
 	allFiltered := true
+	hasUserTarget := false
 	resultQuerys := make([]string, 0)
 	tableInfos := make([]*common.TableInfo, 0)
 	blockedTableNames := make([]commonEvent.SchemaTableName, 0)
@@ -3381,6 +3412,11 @@ func buildDDLEventForRenameTables(rawEvent *PersistedDDLEvent, tableFilter filte
 			ddlEvent.Err = cerror.ErrSyncRenameTableFailed.GenWithStackByArgs(info.ID, rawEvent.Query).Error()
 			continue
 		}
+		if filter.IsSysSchema(schema) {
+			ignored = true
+		} else if !source.notSync {
+			hasUserTarget = true
+		}
 		if info.IsView() {
 			continue
 		}
@@ -3424,9 +3460,9 @@ func buildDDLEventForRenameTables(rawEvent *PersistedDDLEvent, tableFilter filte
 	ddlEvent.Query = strings.Join(resultQuerys, "")
 	ddlEvent.BlockedTableNames = blockedTableNames
 	ddlEvent.MultipleTableInfos = tableInfos
-	// For rename tables, we don't set NotSync, because we have already filter out the querys and multiple table infos which are NotSync.
-	// So here we just set NotSync to false.
-	ddlEvent.NotSync = false
+	// Keep the batch atomic when it moves user tables. If all emitted
+	// chains end in system schemas, only the retirement schedule applies.
+	ddlEvent.NotSync = len(resultQuerys) > 0 && !hasUserTarget
 	return ddlEvent, true, err
 }
 

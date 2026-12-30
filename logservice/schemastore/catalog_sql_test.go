@@ -140,6 +140,7 @@ func checkCatalogSQL(t *testing.T, h *commonEvent.EventTestHelper, ts uint64, p 
 	require.NoError(t, err)
 	want := make(map[int64]int64)
 	owners := make(map[int64]commonEvent.SchemaTableName)
+	logical := make(map[int64]int64)
 	var names []*commonEvent.SchemaTableName
 	for _, db := range dbs {
 		if !strings.HasPrefix(db.Name.O, "cdc_") {
@@ -156,11 +157,11 @@ func checkCatalogSQL(t *testing.T, h *commonEvent.EventTestHelper, ts uint64, p 
 			names = append(names, &name)
 			if info.Partition == nil {
 				ids = append(ids, info.ID)
-				want[info.ID], owners[info.ID] = db.ID, name
+				want[info.ID], owners[info.ID], logical[info.ID] = db.ID, name, info.ID
 			} else {
 				for _, def := range info.Partition.Definitions {
 					ids = append(ids, def.ID)
-					want[def.ID], owners[def.ID] = db.ID, name
+					want[def.ID], owners[def.ID], logical[def.ID] = db.ID, name, info.ID
 				}
 			}
 		}
@@ -178,6 +179,7 @@ func checkCatalogSQL(t *testing.T, h *commonEvent.EventTestHelper, ts uint64, p 
 			require.Equal(t, owners[table.TableID], *table.SchemaTableName, "physical table %d", table.TableID)
 			info, err := p.getTableInfoAtTs(table.TableID, ts)
 			require.NoError(t, err)
+			require.Equal(t, logical[table.TableID], info.TableName.TableID, "physical table %d", table.TableID)
 			require.Equal(t, table.SchemaName, info.GetSchemaName())
 			require.Equal(t, table.TableName, info.GetTableName())
 		}
@@ -369,6 +371,8 @@ func catalogDDLExecutor(t *testing.T, h *commonEvent.EventTestHelper, p *persist
 // the SQL invalid. The independent BR rename can appear between any two hops.
 func FuzzPitrRenameDDL(f *testing.F) {
 	f.Add([]byte{0, 1, 1}, byte(0)) // shop.a -> archive.tmp -> archive.b
+	f.Add([]byte{0, 2}, byte(0))    // single rename into a BR schema
+	f.Add([]byte{0, 1, 2}, byte(1)) // multi-hop retirement
 	f.Add([]byte{0, 0}, byte(2))    // BR first
 	f.Add([]byte{0, 0}, byte(5))    // BR last, partitioned
 	f.Add([]byte{0, 2, 0}, byte(0))
@@ -393,7 +397,7 @@ func FuzzPitrRenameDDL(f *testing.F) {
 			pairs = append(pairs, prev+" TO "+next)
 			prev = next
 		}
-		if pos := int(options >> 1); pos > 0 || len(pairs) == 1 {
+		if pos := int(options >> 1); pos > 0 {
 			pairs = slices.Insert(pairs, max(0, pos-1)%len(path), br+".z TO "+br+".zz")
 		}
 		query := "RENAME TABLE " + strings.Join(pairs, ", ")
@@ -458,6 +462,7 @@ func FuzzPitrRenameDDL(f *testing.F) {
 				continue
 			}
 			require.NoError(t, e.GetError())
+			require.Equal(t, dst == br, e.NotSync)
 			if dst != br {
 				require.NotContains(t, e.Query, br)
 			}
@@ -510,7 +515,7 @@ func TestRenameSwapThroughFilteredSchema(t *testing.T) {
 	h.Tk().MustExec("INSERT INTO shop.b VALUES (2)")
 	for _, db := range []string{"archive", "__tidb_br_temporary_mysql"} {
 		exec("CREATE DATABASE " + db)
-		ts := exec(fmt.Sprintf("RENAME TABLE shop.a TO %[1]s.tmp, shop.b TO shop.a, %[1]s.tmp TO shop.b", db)).BinlogInfo.FinishedTS
+		ts := exec(fmt.Sprintf("RENAME TABLE shop.a TO %s.Tmp, shop.b TO shop.a, %s.tmp TO shop.b", db, strings.ToUpper(db))).BinlogInfo.FinishedTS
 		events, err := p.fetchTableTriggerDDLEvents(buildTableFilterByNameForTest("shop", "*"), nil, ts-1, ts, 2)
 		require.NoError(t, err)
 		require.Len(t, events, 1)
@@ -519,6 +524,10 @@ func TestRenameSwapThroughFilteredSchema(t *testing.T) {
 		require.Nil(t, event.NeedDroppedTables)
 		require.Empty(t, event.UpdatedSchemas)
 		require.Len(t, event.BlockedTables.TableIDs, 3)
+		pairs := event.GetEvents()
+		require.Len(t, pairs, 3)
+		require.Equal(t, pairs[0].SchemaName, pairs[2].ExtraSchemaName)
+		require.Equal(t, pairs[0].TableName, pairs[2].ExtraTableName)
 		query, skip, err := commonEvent.BuildAtomicRenameTablesQuery(event)
 		require.NoError(t, err)
 		require.False(t, skip)

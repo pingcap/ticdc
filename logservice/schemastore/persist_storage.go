@@ -1035,9 +1035,9 @@ func (p *persistentStorage) checkDDLMetadata(job *model.Job) error {
 	if job.SchemaID <= 0 || job.Type == model.ActionCreateSchema || job.Type == model.ActionRecoverSchema {
 		return nil
 	}
-	// A multi-rename's job schema describes only the last pair, which may
-	// be a sequence. The builder validates each retained pair.
-	if job.Type == model.ActionRenameTables {
+	// A multi-rename validates each retained pair. A single rename
+	// into a system database only needs its source in the catalog.
+	if job.Type == model.ActionRenameTables || (job.Type == model.ActionRenameTable && filter.IsSysSchema(job.SchemaName)) {
 		return nil
 	}
 	if p.databaseMap[job.SchemaID] == nil {
@@ -1097,7 +1097,8 @@ func shouldSkipDDL(job *model.Job, tableMap map[int64]*BasicTableInfo) bool {
 		}
 	// Sequences are omitted from snapshots and their other DDLs are ignored.
 	case model.ActionRenameTable:
-		return job.BinlogInfo.TableInfo != nil && job.BinlogInfo.TableInfo.IsSequence()
+		return (job.BinlogInfo.TableInfo != nil && job.BinlogInfo.TableInfo.IsSequence()) ||
+			(filter.IsSysSchema(job.SchemaName) && tableMap[job.TableID] == nil)
 	case model.ActionRenameTables:
 		for _, info := range job.BinlogInfo.MultipleTableInfos {
 			if !info.IsSequence() {

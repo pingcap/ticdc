@@ -210,8 +210,10 @@ func (v *versionedTableInfoStore) doApplyDDL(event *PersistedDDLEvent) {
 	tableInfo, deleted := handler.extractTableInfoFunc(event, v.tableID)
 	if tableInfo != nil {
 		switch ddlType {
-		case model.ActionRecoverTable, model.ActionRecoverSchema, model.ActionRefreshMeta:
-			// Preserve the deleted interval when the physical ID becomes live again.
+		case model.ActionRecoverTable, model.ActionRecoverSchema, model.ActionRefreshMeta,
+			model.ActionRenameTable, model.ActionRenameTables:
+			// Preserve the deleted interval on recovery or when an ID
+			// returns from a system schema under a new name.
 			if v.deleteVersion < event.FinishedTs {
 				v.infos = append(v.infos, &tableInfoItem{Version: v.deleteVersion})
 			}

@@ -312,9 +312,11 @@ func (s *keyspaceSchemaStore) writeDDLEvent(ddlEvent DDLJobWithCommitTs) {
 	}
 
 	job := ddlEvent.Job
-	// TiDB takes SchemaName from the last pair. A multi-rename can
-	// include user tables even when it ends in a BR temporary schema.
-	if ddlEvent.Err == nil && job.Type != model.ActionRenameTables && filter.IsSysSchema(job.SchemaName) {
+	// A rename's destination (the last one for a batch) can be a
+	// system schema even when a user table must be retired. Check the
+	// source against the catalog after preceding jobs have been applied.
+	if ddlEvent.Err == nil && job.Type != model.ActionRenameTables && job.Type != model.ActionRenameTable &&
+		filter.IsSysSchema(job.SchemaName) {
 		return
 	}
 	s.unsortedCache.addDDLEvent(ddlEvent)
