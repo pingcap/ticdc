@@ -64,6 +64,7 @@ type MoveDispatcherOperator struct {
 	//        | (dest offline)            | (dest offline)
 	//        v                           v
 	//   abortRemoveOrigin --(origin stopped/origin offline)-> doneNoPostFinish (span absent)
+	//   doneSuccess --(dest offline before finalization)----> doneNoPostFinish (span absent)
 	//
 	// Note: state is protected by lck.
 	state moveState
@@ -181,10 +182,12 @@ func (m *MoveDispatcherOperator) OnNodeRemove(n node.ID) {
 	defer m.lck.Unlock()
 
 	if m.isFinished() {
-		log.Info("move dispatcher operator is finished, no need to handle node remove",
-			zap.String("dispatcherID", m.replicaSet.ID.String()),
-			zap.String("origin", m.origin.String()),
-			zap.String("dest", m.dest.String()))
+		if m.state == moveStateDoneSuccess && n == m.dest {
+			// PostFinish may already have run. Only clear this move's binding
+			// because the controller's operator snapshot can outlive the move.
+			m.spanController.MarkSpanAbsentIfCurrent(m.replicaSet, m.dest)
+			m.state = moveStateDoneNoPostFinish
+		}
 		return
 	}
 

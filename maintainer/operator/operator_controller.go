@@ -286,9 +286,7 @@ func (oc *Controller) UpdateOperatorStatus(id common.DispatcherID, from node.ID,
 	}
 }
 
-// OnNodeRemoved is called when a node is offline,
-// the controller will mark all spans on the node as absent if no operator is handling it,
-// then the controller will notify all operators.
+// OnNodeRemoved notifies operators and marks any remaining spans without an operator as absent.
 func (oc *Controller) OnNodeRemoved(n node.ID) {
 	oc.admissionMu.RLock()
 	defer oc.admissionMu.RUnlock()
@@ -296,17 +294,15 @@ func (oc *Controller) OnNodeRemoved(n node.ID) {
 	if oc.isQuiescing() {
 		return
 	}
-	for _, span := range oc.spanController.GetTaskByNodeID(n) {
-		oc.mu.RLock()
-		_, ok := oc.operators[span.ID]
-		oc.mu.RUnlock()
-		if !ok {
-			oc.spanController.MarkSpanAbsent(span)
-		}
-	}
-	ops := oc.GetAllOperators()
-	for _, op := range ops {
+	// Notify operators first. Otherwise an operator finalized between the two
+	// passes could cause its span to be skipped by both.
+	for _, op := range oc.GetAllOperators() {
 		op.OnNodeRemove(n)
+	}
+	for _, span := range oc.spanController.GetTaskByNodeID(n) {
+		if oc.GetOperator(span.ID) == nil {
+			oc.spanController.MarkSpanAbsentIfCurrent(span, n)
+		}
 	}
 }
 

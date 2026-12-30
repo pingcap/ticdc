@@ -14,6 +14,8 @@
 package operator
 
 import (
+	"maps"
+	"math"
 	"testing"
 	"time"
 
@@ -154,6 +156,104 @@ func TestMoveOperator_DestNodeRemovedAfterOriginStopped(t *testing.T) {
 	require.True(t, op.IsFinished())
 	require.Equal(t, absentSizeBefore+1, spanController.GetAbsentSize())
 	require.Equal(t, "", replicaSet.GetNodeID().String())
+}
+
+func setupSuccessfulMove(t *testing.T, selfMove bool) (*Controller, *MoveDispatcherOperator) {
+	t.Helper()
+	appcontext.SetService(appcontext.MessageCenter, messaging.NewMockMessageCenter())
+	sc, changefeedID, replicaSet, nodeA, nodeB := setupTestEnvironment(t)
+	sc.AddReplicatingSpan(replicaSet)
+	oc := NewOperatorController(changefeedID, sc, 1, common.DefaultMode)
+	setAliveNodes(oc.nodeManager, map[node.ID]*node.Info{nodeA: {ID: nodeA}, nodeB: {ID: nodeB}})
+
+	dest := nodeB
+	if selfMove {
+		dest = nodeA
+	}
+	op := NewMoveDispatcherOperator(sc, replicaSet, nodeA, dest, 7)
+	require.True(t, oc.AddOperator(op))
+	if !selfMove {
+		oc.UpdateOperatorStatus(op.ID(), nodeA, &heartbeatpb.TableSpanStatus{
+			ID:              op.ID().ToPB(),
+			ComponentStatus: heartbeatpb.ComponentState_Stopped,
+			CheckpointTs:    1500,
+		})
+		oc.UpdateOperatorStatus(op.ID(), dest, &heartbeatpb.TableSpanStatus{
+			ID:              op.ID().ToPB(),
+			ComponentStatus: heartbeatpb.ComponentState_Working,
+			CheckpointTs:    1500,
+		})
+	}
+	require.Equal(t, moveStateDoneSuccess, op.state)
+	require.Equal(t, dest, replicaSet.GetNodeID())
+	return oc, op
+}
+
+func TestMoveOperatorDestinationRemovedAfterSuccess(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		selfMove        bool
+		afterPostFinish bool
+		afterExecute    bool
+		wantCheckpoint  uint64
+	}{
+		{name: "before PostFinish", wantCheckpoint: 1500},
+		{name: "after PostFinish before deletion", afterPostFinish: true, wantCheckpoint: 1500},
+		{name: "after deletion", afterExecute: true, wantCheckpoint: 1500},
+		{name: "self move", selfMove: true, wantCheckpoint: 1000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			oc, op := setupSuccessfulMove(t, tc.selfMove)
+			sc := oc.spanController
+			if tc.afterPostFinish {
+				// Simulate finalizeOperator between PostFinish and deleting the operator.
+				op.PostFinish()
+				require.Equal(t, 1, sc.GetReplicatingSize())
+			}
+			if tc.afterExecute {
+				oc.Execute()
+				require.Zero(t, oc.OperatorSize())
+			}
+
+			alive := maps.Clone(oc.nodeManager.GetAliveNodes())
+			delete(alive, op.dest)
+			setAliveNodes(oc.nodeManager, alive)
+			oc.OnNodeRemoved(op.dest)
+			oc.Execute()
+
+			require.Zero(t, oc.OperatorSize())
+			require.Empty(t, op.replicaSet.GetNodeID())
+			require.Equal(t, 1, sc.GetAbsentSize())
+			require.Zero(t, sc.GetSchedulingSize())
+			require.Zero(t, sc.GetReplicatingSize())
+			require.Equal(t, tc.wantCheckpoint, sc.GetMinCheckpointTsForNonReplicatingSpans(math.MaxUint64))
+		})
+	}
+}
+
+func TestMoveOperatorOriginRemovedAfterSuccess(t *testing.T) {
+	oc, op := setupSuccessfulMove(t, false)
+	setAliveNodes(oc.nodeManager, map[node.ID]*node.Info{op.dest: {ID: op.dest}})
+	oc.OnNodeRemoved(op.origin)
+	oc.Execute()
+
+	require.Zero(t, oc.OperatorSize())
+	require.Equal(t, op.dest, op.replicaSet.GetNodeID())
+	require.Equal(t, 1, oc.spanController.GetReplicatingSize())
+	require.Zero(t, oc.spanController.GetAbsentSize())
+}
+
+func TestMoveOperatorStaleDestinationRemoval(t *testing.T) {
+	oc, op := setupSuccessfulMove(t, false)
+	oc.Execute()
+
+	// A notification from an old operator snapshot can arrive after the next move has rebound the span.
+	nodeC := node.ID("node-c")
+	oc.spanController.BindSpanToNode(op.dest, nodeC, op.replicaSet)
+	op.OnNodeRemove(op.dest)
+	require.Equal(t, nodeC, op.replicaSet.GetNodeID())
+	require.Equal(t, 1, oc.spanController.GetSchedulingSize())
+	require.Zero(t, oc.spanController.GetAbsentSize())
 }
 
 func TestMoveOperator_UsesOriginFinalCheckpointForDestination(t *testing.T) {
