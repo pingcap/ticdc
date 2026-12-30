@@ -209,7 +209,7 @@ func (c *server) initialize(ctx context.Context) error {
 		appctx.GetService[messaging.MessageCenter](appctx.MessageCenter).OnNodeChanges)
 
 	conf := config.GetGlobalServerConfig()
-	schemaStore := schemastore.New(conf.DataDir, c.pdClient)
+	schemaStore := schemastore.New(conf.DataDir, c.pdClient, c.EtcdClient)
 	subscriptionClient := logpuller.NewSubscriptionClient(
 		c.pdClient,
 		txnutil.NewDataLockResolver(),

@@ -15,9 +15,11 @@ package schemastore
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/cockroachdb/pebble"
@@ -29,12 +31,17 @@ import (
 	"github.com/pingcap/ticdc/pkg/common"
 	appcontext "github.com/pingcap/ticdc/pkg/common/context"
 	"github.com/pingcap/ticdc/pkg/config"
+	"github.com/pingcap/ticdc/pkg/config/kerneltype"
 	cerror "github.com/pingcap/ticdc/pkg/errors"
+	"github.com/pingcap/ticdc/pkg/etcd"
 	"github.com/pingcap/ticdc/pkg/filter"
+	"github.com/pingcap/ticdc/pkg/keyspace"
 	"github.com/pingcap/ticdc/pkg/pdutil"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/stretchr/testify/require"
+	"go.etcd.io/etcd/api/v3/etcdserverpb"
+	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.uber.org/zap"
 )
 
@@ -159,37 +166,48 @@ func (s *trackingSubscriptionClient) subscriptionPriorities() []logpuller.ScanPr
 }
 
 func TestSchemaStoreCloseCancelsKeyspaceInitialization(t *testing.T) {
-	lifecycleCtx, lifecycleCancel := context.WithCancel(context.Background())
-	store := &schemaStore{
-		ctx:                    lifecycleCtx,
-		cancel:                 lifecycleCancel,
-		keyspaceSchemaStoreMap: make(map[uint32]*keyspaceSchemaStore),
-		tombstoneKeyspaces:     make(map[uint32]struct{}),
-	}
-	initializationCtx, cancel := store.newInitializationContext(context.Background())
-	defer cancel()
+	synctest.Test(t, func(t *testing.T) {
+		manager := keyspace.NewMockManager(gomock.NewController(t))
+		previous, _ := appcontext.TryGetService[keyspace.Manager](appcontext.KeyspaceManager)
+		appcontext.SetService(appcontext.KeyspaceManager, manager)
+		defer appcontext.SetService(appcontext.KeyspaceManager, previous)
 
-	// Registration holds this lock while loading the initial snapshot. Close
-	// must cancel that work before waiting for the lock.
-	store.keyspaceLocker.Lock()
-	closeDone := make(chan error, 1)
-	go func() {
-		closeDone <- store.Close(context.Background())
-	}()
-	select {
-	case <-initializationCtx.Done():
-		require.ErrorIs(t, initializationCtx.Err(), context.Canceled)
-	case <-time.After(time.Second):
-		store.keyspaceLocker.Unlock()
-		require.FailNow(t, "keyspace initialization context was not canceled")
-	}
-	store.keyspaceLocker.Unlock()
-	select {
-	case err := <-closeDone:
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		active := common.KeyspaceMeta{ID: 1, Name: "active"}
+		opening := common.KeyspaceMeta{ID: 2, Name: "opening"}
+		store := &schemaStore{
+			ctx: ctx, cancel: cancel,
+			keyspaceSchemaStoreMap: map[uint32]*keyspaceSchemaStore{active.ID: {ctx: ctx}},
+		}
+		started := make(chan struct{})
+		manager.EXPECT().GetStorage(gomock.Any(), opening.Name).Do(func(ctx context.Context, _ string) {
+			close(started)
+			<-ctx.Done()
+		}).Return(nil, context.Canceled)
+		registered := make(chan error, 1)
+		go func() { registered <- store.RegisterKeyspace(t.Context(), opening) }()
+		<-started
+
+		// The slow initializer must leave unrelated reads and same-keyspace
+		// waiters free to proceed or cancel.
+		require.True(t, store.keyspaceLocker.TryRLock())
+		store.keyspaceLocker.RUnlock()
+		release, err := store.AcquireKeyspace(t.Context(), active)
 		require.NoError(t, err)
-	case <-time.After(time.Second):
-		require.FailNow(t, "schema store did not close after registration finished")
-	}
+		release()
+		waitCtx, stopWaiting := context.WithCancel(t.Context())
+		waited := make(chan error, 1)
+		go func() { waited <- store.RegisterKeyspace(waitCtx, opening) }()
+		synctest.Wait()
+		stopWaiting()
+		require.ErrorIs(t, <-waited, context.Canceled)
+
+		require.NoError(t, store.Close(t.Context()))
+		require.ErrorIs(t, <-registered, context.Canceled)
+		require.Empty(t, store.initializing)
+		require.NotContains(t, store.keyspaceSchemaStoreMap, opening.ID)
+	})
 }
 
 func TestSchemaStoreRejectsRegistrationAfterClose(t *testing.T) {
@@ -211,6 +229,256 @@ func TestSchemaStoreRejectsRegistrationAfterClose(t *testing.T) {
 
 	require.NoError(t, store.Close(context.Background()))
 	require.ErrorIs(t, store.RegisterKeyspace(context.Background(), keyspaceMeta), context.Canceled)
+}
+
+func idleCheckResponse(counts ...int64) *clientv3.TxnResponse {
+	resp := &clientv3.TxnResponse{Succeeded: true}
+	for _, count := range counts {
+		resp.Responses = append(resp.Responses, &etcdserverpb.ResponseOp{
+			Response: &etcdserverpb.ResponseOp_ResponseRange{ResponseRange: &etcdserverpb.RangeResponse{Count: count}},
+		})
+	}
+	return resp
+}
+
+func TestPruneIdleKeyspacesBatchesAndLimitsReads(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		cli := etcd.NewMockClient(ctrl)
+		cdcEtcd := etcd.NewMockCDCEtcdClient(ctrl)
+		cdcEtcd.EXPECT().GetClusterID().Return("cluster").AnyTimes()
+		cdcEtcd.EXPECT().GetEtcdClient().Return(cli).AnyTimes()
+		store := &schemaStore{
+			ctx:                    t.Context(),
+			etcdCli:                cdcEtcd,
+			keyspaceSchemaStoreMap: make(map[uint32]*keyspaceSchemaStore),
+		}
+		const total = schemaStoreIdleCheckBatchSize*2 + 3
+		remaining := make(map[string]bool)
+		for i := range total {
+			meta := common.KeyspaceMeta{ID: uint32(i), Name: fmt.Sprintf("ks%d", i)}
+			store.keyspaceSchemaStoreMap[meta.ID] = &keyspaceSchemaStore{
+				ctx: t.Context(), gcKeeper: &schemaStoreGCKeeper{keyspaceMeta: meta},
+			}
+			remaining[etcd.GetEtcdKeyChangeFeedList("cluster", meta.Name)+"/"] = true
+		}
+		var rechecked []string
+		cli.EXPECT().Txn(gomock.Any(), nil, gomock.Any(), nil).Times(3).DoAndReturn(
+			func(_ context.Context, _ []clientv3.Cmp, ops, _ []clientv3.Op) (*clientv3.TxnResponse, error) {
+				require.Len(t, ops, min(len(remaining), schemaStoreIdleCheckBatchSize))
+				counts := make([]int64, len(ops))
+				for i, op := range ops {
+					prefix := string(op.KeyBytes())
+					require.True(t, remaining[prefix])
+					delete(remaining, prefix)
+					require.True(t, op.IsGet() && op.IsCountOnly())
+					require.True(t, op.IsSerializable())
+					require.Equal(t, clientv3.GetPrefixRangeEnd(prefix), string(op.RangeBytes()))
+					counts[i] = 1
+				}
+				if len(remaining) == 0 {
+					counts[0], counts[2] = 0, 0
+					rechecked = []string{string(ops[0].KeyBytes()), string(ops[2].KeyBytes())}
+				}
+				return idleCheckResponse(counts...), nil
+			})
+		// The second read observes newly created feeds and prevents retirement.
+		cli.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(2).DoAndReturn(
+			func(_ context.Context, prefix string, opts ...clientv3.OpOption) (*clientv3.GetResponse, error) {
+				require.False(t, clientv3.OpGet(prefix, opts...).IsSerializable())
+				require.Equal(t, rechecked[0], prefix)
+				rechecked = rechecked[1:]
+				return &clientv3.GetResponse{Count: 1}, nil
+			})
+		start := time.Now()
+		for i := range 3 {
+			store.pruneIdleKeyspaces(t.Context())
+			require.Len(t, remaining, max(0, total-(i+1)*schemaStoreIdleCheckBatchSize))
+		}
+		require.Empty(t, rechecked)
+		require.GreaterOrEqual(t, time.Since(start), schemaStoreIdleCheckInterval/schemaStoreIdleCheckBatchSize)
+		require.Len(t, store.keyspaceSchemaStoreMap, total)
+	})
+}
+
+func TestPruneIdleKeyspaces(t *testing.T) {
+	if kerneltype.IsClassic() {
+		t.Skip("classic uses a shared schema store for the default keyspace")
+	}
+	originalConfig := config.GetGlobalServerConfig()
+	cfg := originalConfig.Clone()
+	cfg.EnableLegacySafePoint = true
+	config.StoreGlobalServerConfig(cfg)
+	t.Cleanup(func() { config.StoreGlobalServerConfig(originalConfig) })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	keyspaceCtx, cancelKeyspace := context.WithCancel(ctx)
+	defer cancelKeyspace()
+	meta := common.KeyspaceMeta{ID: 42, Name: "keyspace42"}
+	pdCli, gcState := newMockGCServiceClientForSchemaStoreGC(t)
+	keeper := newSchemaStoreGCKeeper(pdCli, meta)
+	require.NoError(t, keeper.initialize(ctx, 100))
+	subClient := newTrackingSubscriptionClient()
+	fetcher := newDDLJobFetcher(keyspaceCtx, subClient, nil, meta.ID, nil, nil)
+	subID := subClient.AllocSubscriptionID()
+	subClient.Subscribe(subID, heartbeatpb.TableSpan{}, 0, nil, nil, 0, false, logpuller.ScanPriorityLow)
+	fetcher.resolvedTsTracker.resolvedTsItemMap[subID] = &resolvedTsItem{}
+	keyspaceStore := &keyspaceSchemaStore{
+		ctx: keyspaceCtx, cancel: cancelKeyspace, ddlJobFetcher: fetcher, gcKeeper: keeper,
+	}
+
+	mockCtrl := gomock.NewController(t)
+	etcdCli := etcd.NewMockClient(mockCtrl)
+	cdcEtcd := etcd.NewMockCDCEtcdClient(mockCtrl)
+	cdcEtcd.EXPECT().GetClusterID().Return("test-cluster").AnyTimes()
+	cdcEtcd.EXPECT().GetEtcdClient().Return(etcdCli).AnyTimes()
+	prefix := etcd.GetEtcdKeyChangeFeedList("test-cluster", meta.Name) + "/"
+	lookup := func(count int64, err error) *gomock.Call {
+		return etcdCli.EXPECT().Txn(gomock.Any(), nil, gomock.Any(), nil).
+			Return(idleCheckResponse(count), err)
+	}
+	recheck := func(count int64, err error) *gomock.Call {
+		return etcdCli.EXPECT().Get(gomock.Any(), prefix, gomock.Any(), gomock.Any()).
+			Return(&clientv3.GetResponse{Count: count}, err)
+	}
+	store := &schemaStore{
+		ctx: ctx, cancel: cancel, etcdCli: cdcEtcd,
+		keyspaceSchemaStoreMap: map[uint32]*keyspaceSchemaStore{meta.ID: keyspaceStore},
+	}
+
+	lookup(1, nil)
+	store.pruneIdleKeyspaces(ctx)
+	lookup(0, context.DeadlineExceeded)
+	store.pruneIdleKeyspaces(ctx)
+	// A create holds the store before its metadata is visible, even without tables.
+	releaseCreate, err := store.AcquireKeyspace(ctx, meta)
+	require.NoError(t, err)
+	store.pruneIdleKeyspaces(ctx)
+	require.NoError(t, keyspaceCtx.Err())
+	require.Contains(t, gcState.legacyServiceSafePoint, keeper.serviceID())
+	releaseCreate()
+	lookup(1, nil)
+	store.pruneIdleKeyspaces(ctx)
+	keyspaceStore.dataStorage = &persistentStorage{
+		tableInfoStoreMap: map[int64]*versionedTableInfoStore{1: newEmptyVersionedTableInfoStore(1)},
+	}
+	store.pruneIdleKeyspaces(ctx)
+	keyspaceStore.dataStorage = nil
+
+	// A caller can acquire the store while the first metadata read is in flight.
+	lookup(0, nil).Do(func(context.Context, []clientv3.Cmp, []clientv3.Op, []clientv3.Op) {
+		releaseCreate, err = store.AcquireKeyspace(ctx, meta)
+		require.NoError(t, err)
+	})
+	store.pruneIdleKeyspaces(ctx)
+	releaseCreate() // A failed create leaves no metadata and must allow later retirement.
+	// Another changefeed is created between selecting and rechecking the candidate.
+	gomock.InOrder(lookup(0, nil), recheck(0, context.DeadlineExceeded))
+	store.pruneIdleKeyspaces(ctx)
+	gomock.InOrder(lookup(0, nil), recheck(1, nil))
+	store.pruneIdleKeyspaces(ctx)
+	require.NoError(t, keyspaceCtx.Err())
+	require.True(t, subClient.contains(subID))
+	require.Contains(t, gcState.legacyServiceSafePoint, keeper.serviceID())
+
+	var deleteAttempts int
+	keyspaceStore.dataStorage = newPersistentStorageForTest(t.TempDir(), nil)
+	keyspaceStore.unsortedCache = newDDLCache()
+	pdCli.DeleteServiceSafePointV2Func = func(context.Context, uint32, string) (uint64, error) {
+		deleteAttempts++
+		return 0, context.Canceled
+	}
+	gomock.InOrder(lookup(0, nil), recheck(0, nil))
+	store.pruneIdleKeyspaces(ctx)
+	require.ErrorIs(t, keyspaceCtx.Err(), context.Canceled)
+	require.False(t, subClient.contains(subID))
+	require.Contains(t, gcState.legacyServiceSafePoint, keeper.serviceID())
+	require.NotContains(t, store.keyspaceSchemaStoreMap, meta.ID)
+	// Failed deletion must not resurrect the store or queue another attempt.
+	store.pruneIdleKeyspaces(ctx)
+	require.Equal(t, 1, deleteAttempts)
+	require.NotContains(t, store.keyspaceSchemaStoreMap, meta.ID)
+	require.NotContains(t, store.tombstoneKeyspaces, meta.ID)
+}
+
+func TestRetireIdleKeyspaceDoesNotBlockAnotherKeyspaceSchemaRead(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	idleCtx, cancelIdle := context.WithCancel(ctx)
+	defer cancelIdle()
+	idle := common.KeyspaceMeta{ID: 1, Name: "idle"}
+	active := common.KeyspaceMeta{ID: 2, Name: "active"}
+	idleStore := &keyspaceSchemaStore{
+		ctx: idleCtx, cancel: cancelIdle, gcKeeper: &schemaStoreGCKeeper{keyspaceMeta: idle},
+	}
+
+	const tableID = 21
+	tableInfo := common.WrapTableInfo("test", &model.TableInfo{ID: tableID, Name: ast.NewCIStr("items")})
+	versions := newEmptyVersionedTableInfoStore(tableID)
+	versions.addInitialTableInfo(tableInfo, 100)
+	versions.setTableInfoInitialized()
+	activeStore := &keyspaceSchemaStore{
+		ctx:         ctx,
+		dataStorage: &persistentStorage{tableInfoStoreMap: map[int64]*versionedTableInfoStore{tableID: versions}},
+	}
+	activeStore.resolvedTs.Store(100)
+
+	mockCtrl := gomock.NewController(t)
+	etcdCli := etcd.NewMockClient(mockCtrl)
+	cdcEtcd := etcd.NewMockCDCEtcdClient(mockCtrl)
+	cdcEtcd.EXPECT().GetClusterID().Return("test-cluster")
+	cdcEtcd.EXPECT().GetEtcdClient().Return(etcdCli)
+	started, release, retired := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	prefix := etcd.GetEtcdKeyChangeFeedList("test-cluster", idle.Name) + "/"
+	etcdCli.EXPECT().Get(gomock.Any(), prefix, gomock.Any(), gomock.Any()).
+		DoAndReturn(func(ctx context.Context, _ string, _ ...clientv3.OpOption) (*clientv3.GetResponse, error) {
+			close(started)
+			select {
+			case <-release:
+				return &clientv3.GetResponse{Count: 1}, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		})
+	store := &schemaStore{
+		ctx: ctx, cancel: cancel, etcdCli: cdcEtcd,
+		keyspaceSchemaStoreMap: map[uint32]*keyspaceSchemaStore{idle.ID: idleStore, active.ID: activeStore},
+	}
+	go func() {
+		store.retireIdleKeyspace(ctx, idleStore)
+		close(retired)
+	}()
+	defer func() {
+		close(release)
+		<-retired
+	}()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("retirement did not reach the metadata recheck")
+	}
+
+	type result struct {
+		info *common.TableInfo
+		err  error
+	}
+	read := make(chan result, 1)
+	go func() {
+		info, err := store.GetTableInfo(ctx, active, tableID, 100)
+		read <- result{info: info, err: err}
+	}()
+	select {
+	case res := <-read:
+		require.NoError(t, res.err)
+		require.Same(t, tableInfo, res.info)
+	case <-time.After(time.Second):
+		t.Fatal("metadata recheck blocked a schema read in another keyspace")
+	}
+
+	idleRequestCtx, cancelIdleRequest := context.WithCancel(ctx)
+	cancelIdleRequest()
+	require.ErrorIs(t, store.RegisterKeyspace(idleRequestCtx, idle), context.Canceled)
 }
 
 func TestRemoveTombstoneKeyspace(t *testing.T) {

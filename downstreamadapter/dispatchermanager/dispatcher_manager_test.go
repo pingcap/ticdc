@@ -193,7 +193,10 @@ func TestCountIgnoreUpdateOnlyColumnsRules(t *testing.T) {
 	}
 }
 
-type bootstrapSchemaStoreForTest struct{}
+type bootstrapSchemaStoreForTest struct {
+	failTableID  int64
+	unregistered []int64
+}
 
 func (s *bootstrapSchemaStoreForTest) Name() string { return "bootstrap-schema-store-for-test" }
 
@@ -224,6 +227,7 @@ func (s *bootstrapSchemaStoreForTest) UnregisterTable(
 	keyspaceMeta common.KeyspaceMeta,
 	tableID int64,
 ) error {
+	s.unregistered = append(s.unregistered, tableID)
 	return nil
 }
 
@@ -233,6 +237,9 @@ func (s *bootstrapSchemaStoreForTest) GetTableInfo(
 	tableID int64,
 	ts uint64,
 ) (*common.TableInfo, error) {
+	if tableID == s.failTableID {
+		return nil, context.Canceled
+	}
 	return &common.TableInfo{
 		TableName: common.TableName{
 			Schema:  "test",
@@ -270,6 +277,10 @@ func (s *bootstrapSchemaStoreForTest) FetchTableTriggerDDLEvents(
 	limit int,
 ) ([]event.DDLEvent, uint64, error) {
 	return nil, 0, nil
+}
+
+func (s *bootstrapSchemaStoreForTest) AcquireKeyspace(context.Context, common.KeyspaceMeta) (func(), error) {
+	return func() {}, nil
 }
 
 func (s *bootstrapSchemaStoreForTest) RegisterKeyspace(
@@ -648,7 +659,8 @@ func TestLocalFenceCancelsWritePathWithoutWaitingForCleanup(t *testing.T) {
 
 func TestLocalFenceDoesNotWaitForBootstrapWriteBlockEvent(t *testing.T) {
 	manager := createTestManager(t)
-	appcontext.SetService(appcontext.SchemaStore, &bootstrapSchemaStoreForTest{})
+	schemaStore := &bootstrapSchemaStoreForTest{failTableID: 12}
+	appcontext.SetService(appcontext.SchemaStore, schemaStore)
 	heartbeatCollector := &HeartBeatCollector{}
 	heartbeatCollector.isClosed.Store(true)
 	appcontext.SetService(appcontext.HeartbeatCollector, heartbeatCollector)
@@ -700,6 +712,7 @@ func TestLocalFenceDoesNotWaitForBootstrapWriteBlockEvent(t *testing.T) {
 				SchemaName: "test",
 				Tables: []*heartbeatpb.TableInfo{
 					{TableID: 11, TableName: "t"},
+					{TableID: 12, TableName: "failed_lookup"},
 				},
 			},
 		})
@@ -707,6 +720,7 @@ func TestLocalFenceDoesNotWaitForBootstrapWriteBlockEvent(t *testing.T) {
 
 	select {
 	case <-writeStarted:
+		require.ElementsMatch(t, []int64{11, 12}, schemaStore.unregistered)
 	case <-time.After(time.Second):
 		require.FailNow(t, "bootstrap should reach WriteBlockEvent")
 	}
