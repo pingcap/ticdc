@@ -80,12 +80,19 @@ func TestTableIDIsolation(t *testing.T) {
 	id := p1.AllocateTableID("test", "t1")
 	p1.AddBlockTableID("test", "t1", id)
 	p1.AddBlockTableID("test", "t1", id)
+	require.Equal(t, id, p1.AllocateTableID("TEST", "T1"))
 
 	p2 := NewTableInfoProvider()
 	p2.AllocateTableID("test", "t1")
 
 	require.Equal(t, []int64{id}, p1.GetBlockedTables("test", "t1"))
+	require.Equal(t, []int64{id}, p1.GetBlockedTables("TEST", "T1"))
 	require.Empty(t, p2.GetBlockedTables("test", "t1"))
+
+	lowerInfo := commonType.WrapTableInfo("test", &timodel.TableInfo{ID: id, Name: ast.NewCIStr("t1"), UpdateTS: 100})
+	p1.WriteTableInfo(lowerInfo, 0)
+	require.Same(t, lowerInfo, p1.Read("test", "t1", 100))
+	require.Nil(t, p1.Read("TEST", "T1", 100))
 }
 
 func TestReleaseBefore(t *testing.T) {

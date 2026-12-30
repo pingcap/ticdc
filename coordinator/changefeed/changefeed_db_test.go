@@ -403,3 +403,12 @@ func TestCalculateGCSafepoint(t *testing.T) {
 	db.AddStoppedChangefeed(cf6)
 	require.Equal(t, uint64(6), db.CalculateGlobalGCSafepoint())
 }
+
+func TestFailedFeedWithoutErrorStillBlocksGC(t *testing.T) {
+	db := NewChangefeedDB(1)
+	id := common.NewChangeFeedIDWithName("missing-error", "ks")
+	db.AddStoppedChangefeed(NewChangefeed(id, &config.ChangeFeedInfo{
+		ChangefeedID: id, KeyspaceID: 3, Config: config.GetDefaultReplicaConfig(), State: config.StateFailed,
+	}, 100, false))
+	require.EqualValues(t, 100, db.CalculateKeyspaceGCBarrier()[common.KeyspaceMeta{ID: 3, Name: "ks"}])
+}

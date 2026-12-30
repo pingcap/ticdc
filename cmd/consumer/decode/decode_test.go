@@ -22,6 +22,7 @@ import (
 
 	"github.com/pingcap/ticdc/cmd/consumer/source"
 	"github.com/pingcap/ticdc/downstreamadapter/sink/columnselector"
+	"github.com/pingcap/ticdc/pkg/cloudstorage"
 	commonType "github.com/pingcap/ticdc/pkg/common"
 	"github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/config"
@@ -175,4 +176,54 @@ func TestDecodeGroupOpenSkipAndDDLSchemaChange(t *testing.T) {
 	require.Equal(t, uint64(180), dml2.CommitTs)
 	require.Len(t, dml2.TableInfo.GetColumns(), 2)
 	dml2.PostFlush()
+}
+
+func TestStorageCanalJSONTableIDsAcrossWorkers(t *testing.T) {
+	cfg := common.NewConfig(config.ProtocolCanalJSON)
+	cfg.EnableTiDBExtension = true
+	group := startTestGroup(t, "file:///tmp/storage-test?protocol=canal-json&enable-tidb-extension=true", cfg)
+
+	schema := &cloudstorage.SchemaFile{
+		Table:        "t1",
+		Schema:       "test",
+		TableVersion: 100,
+	}
+	// Use distinct storage file table IDs so payloads land on different decode workers.
+	cases := []struct {
+		tableID int64
+		rowID   int
+		ts      int
+	}{
+		{tableID: 10, rowID: 1, ts: 101},
+		{tableID: 20, rowID: 2, ts: 102},
+	}
+	payloads := make([]*source.Payload, len(cases))
+	for i, tc := range cases {
+		val := fmt.Sprintf(
+			`{"id":0,"database":"test","table":"t1","pkNames":["id"],"isDdl":false,"type":"INSERT","es":%d,"ts":%d,"sql":"","sqlType":{"id":4},"mysqlType":{"id":"int"},"data":[{"id":"%d"}],"old":null,"_tidb":{"commitTs":%d}}`,
+			tc.rowID, tc.rowID, tc.rowID, tc.ts,
+		)
+		payloads[i] = &source.Payload{
+			Kind:   source.PayloadStorageDML,
+			File:   &source.File{Schema: schema, TableID: tc.tableID},
+			Value:  []byte(val),
+			AckPos: source.AckPosition{Partition: 0, Offset: int64(i + 1)},
+		}
+	}
+	require.NoError(t, group.Add(t.Context(), payloads))
+
+	var t1ID int64
+	for range cases {
+		f := <-group.Output()
+		require.NoError(t, f.Ready(t.Context()))
+		require.Len(t, f.Events, 1)
+		dml := f.Events[0].(*event.DMLEvent)
+		if t1ID == 0 {
+			t1ID = dml.TableInfo.TableName.TableID
+			require.NotZero(t, t1ID)
+		} else {
+			require.Equal(t, t1ID, dml.TableInfo.TableName.TableID)
+		}
+		dml.PostFlush()
+	}
 }

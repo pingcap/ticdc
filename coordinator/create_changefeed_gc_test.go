@@ -17,88 +17,24 @@ import (
 	"context"
 	"fmt"
 	"testing"
-	"time"
 
 	"github.com/golang/mock/gomock"
 	"github.com/pingcap/ticdc/coordinator/changefeed"
-	mock_changefeed "github.com/pingcap/ticdc/coordinator/changefeed/mock"
-	"github.com/pingcap/ticdc/coordinator/gccleaner"
-	"github.com/pingcap/ticdc/coordinator/operator"
 	"github.com/pingcap/ticdc/heartbeatpb"
 	"github.com/pingcap/ticdc/pkg/common"
-	appcontext "github.com/pingcap/ticdc/pkg/common/context"
 	"github.com/pingcap/ticdc/pkg/config"
-	"github.com/pingcap/ticdc/pkg/config/kerneltype"
 	"github.com/pingcap/ticdc/pkg/errors"
-	"github.com/pingcap/ticdc/pkg/messaging"
-	"github.com/pingcap/ticdc/pkg/node"
-	"github.com/pingcap/ticdc/pkg/pdutil"
-	"github.com/pingcap/ticdc/pkg/txnutil/gc"
-	"github.com/pingcap/ticdc/server/watcher"
 	"github.com/stretchr/testify/require"
-	"go.uber.org/atomic"
 )
-
-func newTestCoordinatorWithGCManager(
-	t *testing.T,
-	backend *mock_changefeed.MockBackend,
-	gcManager gc.Manager,
-) (*coordinator, *changefeed.ChangefeedDB) {
-	t.Helper()
-
-	mc := messaging.NewMockMessageCenter()
-	nodeManager := watcher.NewNodeManager(nil, nil)
-	appcontext.SetService(appcontext.MessageCenter, mc)
-	appcontext.SetService(watcher.NodeManagerName, nodeManager)
-
-	self := node.NewInfo("node1", "")
-	nodeManager.GetAliveNodes()[self.ID] = self
-
-	changefeedDB := changefeed.NewChangefeedDB(1)
-	controller := &Controller{
-		backend:      backend,
-		changefeedDB: changefeedDB,
-		operatorController: operator.NewOperatorController(
-			self,
-			changefeedDB,
-			backend,
-			nil,
-			10,
-		),
-		initialized: atomic.NewBool(true),
-		nodeManager: nodeManager,
-	}
-
-	co := &coordinator{
-		controller: controller,
-		backend:    backend,
-		gcManager:  gcManager,
-		pdClock:    pdutil.NewClock4Test(),
-
-		gcCleaner: gccleaner.New(nil, "test-gc-service"),
-	}
-	return co, changefeedDB
-}
 
 func TestCreateChangefeedDoesNotUpdateGCSafepoint(t *testing.T) {
 	for _, state := range []config.FeedState{config.StateNormal, config.StateStopped} {
 		t.Run(string(state), func(t *testing.T) {
-			ctrl := gomock.NewController(t)
-			backend := mock_changefeed.NewMockBackend(ctrl)
-			gcManager := gc.NewMockManager(ctrl)
-
-			co, changefeedDB := newTestCoordinatorWithGCManager(t, backend, gcManager)
-
-			cfID := common.NewChangeFeedIDWithName("test", common.DefaultKeyspaceName)
-			info := &config.ChangeFeedInfo{
-				ChangefeedID: cfID,
-				StartTs:      100,
-				State:        state,
-				Config:       config.GetDefaultReplicaConfig(),
-				SinkURI:      "kafka://127.0.0.1:9092",
-				KeyspaceID:   1,
-			}
-
+			// The strict GC mock has no expectations until the periodic tick.
+			co, changefeedDB, backend, _ := newGCTestCoordinator(t)
+			meta := common.KeyspaceMeta{ID: 1, Name: common.DefaultKeyspaceName}
+			info := newGCFeedInfo(meta, "test", state, 100)
+			cfID := info.ChangefeedID
 			backend.EXPECT().CreateChangefeed(gomock.Any(), gomock.Any()).DoAndReturn(
 				func(_ context.Context, saved *config.ChangeFeedInfo) error {
 					require.Equal(t, state, saved.State)
@@ -106,17 +42,7 @@ func TestCreateChangefeedDoesNotUpdateGCSafepoint(t *testing.T) {
 					return nil
 				}).Times(1)
 
-			if kerneltype.IsClassic() {
-				gcManager.EXPECT().
-					TryUpdateServiceGCSafepoint(gomock.Any(), gomock.Any()).
-					Times(0)
-			} else {
-				gcManager.EXPECT().
-					TryUpdateKeyspaceGCBarrier(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
-					Times(0)
-			}
-
-			require.NoError(t, co.CreateChangefeed(context.Background(), info))
+			require.NoError(t, co.CreateChangefeed(context.Background(), info, "test-create"))
 			if state == config.StateStopped {
 				require.Equal(t, 0, changefeedDB.GetAbsentSize())
 				require.Equal(t, 1, changefeedDB.GetStoppedSize())
@@ -127,12 +53,14 @@ func TestCreateChangefeedDoesNotUpdateGCSafepoint(t *testing.T) {
 			require.Equal(t, state, changefeedDB.GetByID(cfID).GetInfo().State)
 			require.Equal(t, info.StartTs, changefeedDB.GetByID(cfID).GetStatus().CheckpointTs)
 			require.Equal(t, info.StartTs, changefeedDB.CalculateGlobalGCSafepoint())
-			require.Equal(t, info.StartTs, changefeedDB.CalculateKeyspaceGCBarrier()[common.KeyspaceMeta{ID: 1, Name: cfID.Keyspace()}])
+			require.Equal(t, info.StartTs, changefeedDB.CalculateKeyspaceGCBarrier()[meta])
 			require.Equal(t, 1, co.gcCleaner.PendingLen())
 			if state == config.StateStopped {
 				cf := changefeedDB.GetByID(cfID)
 				expectResumeChangefeed(t, backend, cfID, cf, info.StartTs)
-				require.NoError(t, co.ResumeChangefeed(context.Background(), cfID, 0, false))
+				require.NoError(t, co.ResumeChangefeed(context.Background(), cfID, info.StartTs, false, "test-resume"))
+				// Resume must preserve the still-pending create attempt as well.
+				require.Equal(t, 2, co.gcCleaner.PendingLen())
 				require.Equal(t, config.StateNormal, cf.GetInfo().State)
 				require.Equal(t, info.StartTs, cf.GetStatus().CheckpointTs)
 				require.Equal(t, 0, changefeedDB.GetStoppedSize())
@@ -142,267 +70,12 @@ func TestCreateChangefeedDoesNotUpdateGCSafepoint(t *testing.T) {
 	}
 }
 
-func TestUpdateGCSafepointCallsGCManagerUpdate(t *testing.T) {
-	for _, state := range []config.FeedState{config.StateNormal, config.StateStopped} {
-		t.Run(string(state), func(t *testing.T) {
-			ctrl := gomock.NewController(t)
-			backend := mock_changefeed.NewMockBackend(ctrl)
-			gcManager := gc.NewMockManager(ctrl)
-
-			co, changefeedDB := newTestCoordinatorWithGCManager(t, backend, gcManager)
-
-			cfID := common.NewChangeFeedIDWithName("test", common.DefaultKeyspaceName)
-			info := &config.ChangeFeedInfo{
-				ChangefeedID: cfID,
-				StartTs:      100,
-				State:        state,
-				Config:       config.GetDefaultReplicaConfig(),
-				SinkURI:      "kafka://127.0.0.1:9092",
-				KeyspaceID:   1,
-			}
-
-			if kerneltype.IsClassic() {
-				gcManager.EXPECT().
-					TryUpdateServiceGCSafepoint(gomock.Any(), info.StartTs-1).
-					Return(nil).Times(1)
-			} else {
-				gcManager.EXPECT().
-					TryUpdateKeyspaceGCBarrier(gomock.Any(), gomock.Any(), gomock.Any(), info.StartTs-1).
-					Return(nil).Times(1)
-			}
-			gcManager.EXPECT().
-				CheckStaleCheckpointTs(info.KeyspaceID, cfID, info.StartTs).
-				Return(nil).Times(1)
-
-			cf := changefeed.NewChangefeed(cfID, info, info.StartTs, true)
-			if state == config.StateStopped {
-				changefeedDB.AddStoppedChangefeed(cf)
-			} else {
-				changefeedDB.AddAbsentChangefeed(cf)
-			}
-
-			require.NoError(t, co.updateGCSafepoint(context.Background()))
-
-			cf = changefeedDB.GetByID(cfID)
-			require.NotNil(t, cf)
-			require.Equal(t, state, cf.GetInfo().State)
-			require.Nil(t, cf.GetInfo().Error)
-		})
-	}
-}
-
-func TestUpdateGCSafepointChecksFailedChangefeedGCTTL(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	backend := mock_changefeed.NewMockBackend(ctrl)
-	gcManager := gc.NewMockManager(ctrl)
-
-	co, changefeedDB := newTestCoordinatorWithGCManager(t, backend, gcManager)
-	co.changefeedChangeCh = make(chan []*changefeedChange, 1)
-
-	cfID := common.NewChangeFeedIDWithName("test", common.DefaultKeyspaceName)
-	checkpointTs := common.Ts(100)
-	info := &config.ChangeFeedInfo{
-		ChangefeedID: cfID,
-		State:        config.StateFailed,
-		Error: &config.RunningError{
-			Code: string(errors.ErrTableRouteConflict.ID()),
-		},
-		Config:     config.GetDefaultReplicaConfig(),
-		SinkURI:    "kafka://127.0.0.1:9092",
-		KeyspaceID: 1,
-	}
-	changefeedDB.AddStoppedChangefeed(changefeed.NewChangefeed(cfID, info, checkpointTs, false))
-
-	if kerneltype.IsClassic() {
-		gcManager.EXPECT().
-			TryUpdateServiceGCSafepoint(gomock.Any(), checkpointTs-1).
-			Return(nil).Times(1)
-	} else {
-		gcManager.EXPECT().
-			TryUpdateKeyspaceGCBarrier(gomock.Any(), info.KeyspaceID, cfID.Keyspace(), checkpointTs-1).
-			Return(nil).Times(1)
-	}
-	ttlErr := errors.ErrGCTTLExceeded.GenWithStackByArgs(checkpointTs, cfID)
-	gcManager.EXPECT().
-		CheckStaleCheckpointTs(info.KeyspaceID, cfID, checkpointTs).
-		Return(ttlErr).Times(1)
-
-	require.NoError(t, co.updateGCSafepoint(context.Background()))
-
-	select {
-	case changes := <-co.changefeedChangeCh:
-		require.Len(t, changes, 1)
-		require.Equal(t, config.StateFailed, changes[0].state)
-		require.Equal(t, ChangeState, changes[0].changeType)
-		require.Equal(t, string(errors.ErrGCTTLExceeded.ID()), changes[0].err.Code)
-	default:
-		require.FailNow(t, "expected gc ttl state change")
-	}
-}
-
-func TestUpdateGCSafepointDeletesServiceSafepointWhenNoChangefeed(t *testing.T) {
-	if !kerneltype.IsClassic() {
-		t.Skip("classic mode only")
-	}
-
-	ctrl := gomock.NewController(t)
-	backend := mock_changefeed.NewMockBackend(ctrl)
-	gcManager := gc.NewMockManager(ctrl)
-
-	co, _ := newTestCoordinatorWithGCManager(t, backend, gcManager)
-
-	gcManager.EXPECT().
-		TryDeleteServiceGCSafepoint(gomock.Any()).
-		Return(nil).
-		Times(1)
-	gcManager.EXPECT().
-		TryUpdateServiceGCSafepoint(gomock.Any(), gomock.Any()).
-		Times(0)
-
-	require.NoError(t, co.updateGCSafepoint(context.Background()))
-}
-
-func TestRemoveLastChangefeedDeletesSafepoint(t *testing.T) {
-	// The operator finishes in milliseconds, do not wait a second for it.
-	defer func(original time.Duration) {
-		stopChangefeedWaitInterval = original
-	}(stopChangefeedWaitInterval)
-	stopChangefeedWaitInterval = 10 * time.Millisecond
-	if !kerneltype.IsClassic() {
-		t.Skip("classic mode only")
-	}
-
-	ctrl := gomock.NewController(t)
-	backend := mock_changefeed.NewMockBackend(ctrl)
-	gcManager := gc.NewMockManager(ctrl)
-
-	co, changefeedDB := newTestCoordinatorWithGCManager(t, backend, gcManager)
-
-	cfID := common.NewChangeFeedIDWithName("test", common.DefaultKeyspaceName)
-	cf := changefeed.NewChangefeed(cfID, &config.ChangeFeedInfo{
-		ChangefeedID: cfID,
-		Config:       config.GetDefaultReplicaConfig(),
-		State:        config.StateNormal,
-		SinkURI:      "mysql://127.0.0.1:3306",
-	}, 101, true)
-	changefeedDB.AddReplicatingMaintainer(cf, "node1")
-
-	backend.EXPECT().
-		SetChangefeedProgress(gomock.Any(), cfID, config.ProgressRemoving).
-		Return(nil).
-		Times(1)
-	gcManager.EXPECT().
-		TryDeleteServiceGCSafepoint(gomock.Any()).
-		Return(nil).
-		Times(1)
-
-	cpCh := make(chan uint64, 1)
-	errCh := make(chan error, 1)
-	go func() {
-		cp, err := co.RemoveChangefeed(context.Background(), cfID)
-		cpCh <- cp
-		errCh <- err
-	}()
-
-	var op interface{ OnTaskRemoved() }
-	require.Eventually(t, func() bool {
-		op = co.controller.operatorController.GetOperator(cfID)
-		return op != nil
-	}, 5*time.Second, 10*time.Millisecond)
-	op.OnTaskRemoved()
-
-	require.NoError(t, <-errCh)
-	require.Equal(t, uint64(101), <-cpCh)
-}
-
-func TestConcurrentChangefeedReplaceKeepsSafepoint(t *testing.T) {
-	// The operator finishes in milliseconds, do not wait a second for it.
-	defer func(original time.Duration) {
-		stopChangefeedWaitInterval = original
-	}(stopChangefeedWaitInterval)
-	stopChangefeedWaitInterval = 10 * time.Millisecond
-	if !kerneltype.IsClassic() {
-		t.Skip("classic mode only")
-	}
-
-	for i := 0; i < 5; i++ {
-		ctrl := gomock.NewController(t)
-		backend := mock_changefeed.NewMockBackend(ctrl)
-		gcManager := gc.NewMockManager(ctrl)
-
-		co, changefeedDB := newTestCoordinatorWithGCManager(t, backend, gcManager)
-
-		oldID := common.NewChangeFeedIDWithName("old", common.DefaultKeyspaceName)
-		oldCF := changefeed.NewChangefeed(oldID, &config.ChangeFeedInfo{
-			ChangefeedID: oldID,
-			Config:       config.GetDefaultReplicaConfig(),
-			State:        config.StateNormal,
-			SinkURI:      "mysql://127.0.0.1:3306",
-		}, 101, true)
-		changefeedDB.AddReplicatingMaintainer(oldCF, "node1")
-
-		newID := common.NewChangeFeedIDWithName("new", common.DefaultKeyspaceName)
-		newInfo := &config.ChangeFeedInfo{
-			ChangefeedID: newID,
-			StartTs:      205,
-			State:        config.StateNormal,
-			Config:       config.GetDefaultReplicaConfig(),
-			SinkURI:      "kafka://127.0.0.1:9092",
-			KeyspaceID:   1,
-		}
-
-		backend.EXPECT().
-			SetChangefeedProgress(gomock.Any(), oldID, config.ProgressRemoving).
-			Return(nil).
-			Times(1)
-		backend.EXPECT().
-			CreateChangefeed(gomock.Any(), gomock.Any()).
-			Return(nil).
-			Times(1)
-		gcManager.EXPECT().
-			TryDeleteServiceGCSafepoint(gomock.Any()).
-			Times(0)
-		gcManager.EXPECT().
-			TryUpdateServiceGCSafepoint(gomock.Any(), common.Ts(newInfo.StartTs-1)).
-			Return(nil).
-			Times(1)
-		gcManager.EXPECT().
-			CheckStaleCheckpointTs(newInfo.KeyspaceID, newID, newInfo.StartTs).
-			Return(nil).
-			Times(1)
-
-		cpCh := make(chan uint64, 1)
-		errCh := make(chan error, 1)
-		go func() {
-			cp, err := co.RemoveChangefeed(context.Background(), oldID)
-			cpCh <- cp
-			errCh <- err
-		}()
-
-		var op interface{ OnTaskRemoved() }
-		require.Eventually(t, func() bool {
-			op = co.controller.operatorController.GetOperator(oldID)
-			return op != nil
-		}, 5*time.Second, 10*time.Millisecond)
-
-		require.NoError(t, co.CreateChangefeed(context.Background(), newInfo))
-		op.OnTaskRemoved()
-
-		require.NoError(t, <-errCh)
-		require.Equalf(t, uint64(101), <-cpCh, "iteration %d", i)
-
-		require.NoError(t, co.updateGCSafepoint(context.Background()))
-	}
-}
-
 // TestPausedCreationFirstBootstrap verifies that resume, persistence round trips,
 // stale owners and failed acknowledgements cannot lose fresh-start semantics.
 func TestPausedCreationFirstBootstrap(t *testing.T) {
 	for _, restart := range []bool{false, true} {
 		t.Run(fmt.Sprintf("restart=%t", restart), func(t *testing.T) {
-			ctrl := gomock.NewController(t)
-			backend := mock_changefeed.NewMockBackend(ctrl)
-			co, db := newTestCoordinatorWithGCManager(t, backend, gc.NewMockManager(ctrl))
+			co, db, backend, _ := newGCTestCoordinator(t)
 			id := common.NewChangeFeedIDWithName("paused", common.DefaultKeyspaceName)
 			info := &config.ChangeFeedInfo{
 				ChangefeedID: id, State: config.StateStopped,
@@ -420,7 +93,7 @@ func TestPausedCreationFirstBootstrap(t *testing.T) {
 			}
 			db.AddStoppedChangefeed(cf)
 			expectResumeChangefeed(t, backend, id, cf, 100)
-			require.NoError(t, co.ResumeChangefeed(context.Background(), id, 0, false))
+			require.NoError(t, co.ResumeChangefeed(context.Background(), id, 100, false, "test-resume"))
 			request := func() *heartbeatpb.AddMaintainerRequest {
 				return cf.NewAddMaintainerMessage("owner").Message[0].(*heartbeatpb.AddMaintainerRequest)
 			}
