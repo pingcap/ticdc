@@ -1211,7 +1211,7 @@ func buildPersistedDDLEventForRenameTables(args buildPersistedDDLEventFuncArgs) 
 			zap.Error(err))
 	}
 	renameTableInfos := renameArgs.RenameTableInfos
-	multipleTableInfos := args.job.BinlogInfo.MultipleTableInfos
+	multipleTableInfos := slices.Clone(args.job.BinlogInfo.MultipleTableInfos)
 	if len(renameTableInfos) != len(multipleTableInfos) {
 		log.Panic("should not happen",
 			zap.Int("renameArgsLen", len(renameTableInfos)),
@@ -1275,21 +1275,19 @@ func buildPersistedDDLEventForRenameTables(args buildPersistedDDLEventFuncArgs) 
 
 	event.Query = strings.Join(querys, "")
 	event.MultipleTableInfos = multipleTableInfos
-	// we have to reverse MultipleTableInfos to get correct schema name
-	// see https://github.com/pingcap/tidb/issues/63710
-	//
-	// If renaming tables creates cycles, some tables may not be created, and their table IDs may coincide with the latest table.
-	// For example: renaming table 'a' to 'common.c', 'b' to 'a', and 'common.c' to 'b' results in table 'c' not being created,
-	// with its table ID equal to that of 'b'. This leads to incorrect table info in the function `extractTableInfoFuncForRenameTables`.
-	// To avoid this situation, we must use the latest table info and disregard previous entries when encountering duplicate table info.
-	// Therefore, we set the table ID of the previous table info to `InvalidTableID` to ensure that each table ID is unique.
-	visitTableIDs := make(map[int64]struct{})
+	// TiDB can repeat the final definition for every hop of a rename
+	// (pingcap/tidb#63710). Keep the SQL pairs, but move each physical
+	// table once, from the first source schema to the last target.
+	final := make(map[int64]int)
 	for i := len(event.MultipleTableInfos) - 1; i >= 0; i-- {
-		id := event.MultipleTableInfos[i].ID
-		if _, ok := visitTableIDs[id]; ok {
-			event.MultipleTableInfos[i].ID = InvalidTableID
+		info := event.MultipleTableInfos[i]
+		if last, ok := final[info.ID]; ok {
+			event.ExtraSchemaIDs[last] = event.ExtraSchemaIDs[i]
+			intermediate := *info
+			intermediate.ID = InvalidTableID
+			event.MultipleTableInfos[i] = &intermediate
 		} else {
-			visitTableIDs[id] = struct{}{}
+			final[info.ID] = i
 		}
 	}
 	return event, nil
@@ -1837,9 +1835,11 @@ func updateSchemaMetadataForRenameTables(args updateSchemaMetadataFuncArgs) {
 			updateSchemaMetadataForNewTableDDL(newTableArgs)
 			continue
 		}
-		if args.event.ExtraSchemaIDs[i] != args.event.SchemaIDs[i] {
+		// Older records can store an intermediate schema as the source.
+		oldSchemaID := args.tableMap[info.ID].SchemaID
+		if oldSchemaID != args.event.SchemaIDs[i] {
 			args.tableMap[info.ID].SchemaID = args.event.SchemaIDs[i]
-			args.removeTableFromDB(info.ID, args.event.ExtraSchemaIDs[i])
+			args.removeTableFromDB(info.ID, oldSchemaID)
 			args.addTableToDB(info.ID, args.event.SchemaIDs[i])
 		}
 		args.tableMap[info.ID].Name = info.Name.O
@@ -3286,6 +3286,15 @@ func buildDDLEventForRenameTables(rawEvent *PersistedDDLEvent, tableFilter filte
 			}
 			continue
 		}
+		// TiDB repeats the final table definition on intermediate hops.
+		// Only the last hop owns a live name. Keep all sources in DropName
+		// so GetEvents can still reconstruct each SQL pair.
+		if !ignorePrevTable && !ignoreCurrentTable && tableInfo.ID != InvalidTableID {
+			addNames = append(addNames, commonEvent.SchemaTableName{
+				SchemaName: rawEvent.SchemaNames[i],
+				TableName:  tableInfo.Name.O,
+			})
+		}
 		if isPartitionTable(tableInfo) {
 			allPhysicalIDs := getAllPartitionIDs(tableInfo)
 			if !ignorePrevTable {
@@ -3313,10 +3322,6 @@ func buildDDLEventForRenameTables(rawEvent *PersistedDDLEvent, tableFilter filte
 							})
 						}
 					}
-					addNames = append(addNames, commonEvent.SchemaTableName{
-						SchemaName: rawEvent.SchemaNames[i],
-						TableName:  tableInfo.Name.O,
-					})
 					dropNames = append(dropNames, commonEvent.SchemaTableName{
 						SchemaName: rawEvent.ExtraSchemaNames[i],
 						TableName:  rawEvent.ExtraTableNames[i],
@@ -3380,10 +3385,6 @@ func buildDDLEventForRenameTables(rawEvent *PersistedDDLEvent, tableFilter filte
 							NewSchemaID: rawEvent.SchemaIDs[i],
 						})
 					}
-					addNames = append(addNames, commonEvent.SchemaTableName{
-						SchemaName: rawEvent.SchemaNames[i],
-						TableName:  tableInfo.Name.O,
-					})
 					dropNames = append(dropNames, commonEvent.SchemaTableName{
 						SchemaName: rawEvent.ExtraSchemaNames[i],
 						TableName:  rawEvent.ExtraTableNames[i],

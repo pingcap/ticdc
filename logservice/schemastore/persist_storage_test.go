@@ -5304,3 +5304,121 @@ func TestBuildTableDDLEventTableStateChange(t *testing.T) {
 		})
 	}
 }
+
+func TestRenameTablesAcrossSchemasInOneStatement(t *testing.T) {
+	p := newPersistentStorageForTest(t.TempDir(), []mockDBInfo{{
+		dbInfo: &model.DBInfo{ID: 1, Name: ast.NewCIStr("shop")},
+		tables: []*model.TableInfo{newEligibleTableInfoForTest(20, "a")},
+	}, {dbInfo: &model.DBInfo{ID: 2, Name: ast.NewCIStr("archive")}}})
+	defer p.close()
+
+	// TiDB records the final table definition for both hops.
+	job := buildRenameTablesJobForTest(
+		[]int64{1, 2}, []int64{2, 2}, []int64{20, 20},
+		[]string{"shop", "archive"}, []string{"a", "tmp"}, []string{"tmp", "b"}, 100)
+	job.Query = "RENAME TABLE shop.a TO archive.tmp, archive.tmp TO archive.b"
+	job.SchemaID, job.SchemaName, job.TableID = 2, "archive", 20
+	job.BinlogInfo.MultipleTableInfos[0].Name = ast.NewCIStr("b")
+	require.NoError(t, p.handleDDLJob(job))
+	require.NoError(t, p.handleDDLJob(buildDropSchemaJobForTest(1, 110)))
+	require.NotNil(t, p.tableMap[20])
+	require.EqualValues(t, 2, p.tableMap[20].SchemaID)
+
+	trigger, err := p.fetchTableTriggerDDLEvents(nil, nil, 0, 110, 5)
+	require.NoError(t, err)
+	require.Len(t, trigger, 2)
+	require.Len(t, trigger[0].UpdatedSchemas, 1)
+	change := trigger[0].UpdatedSchemas[0]
+	require.EqualValues(t, 20, change.TableID)
+	require.EqualValues(t, 1, change.OldSchemaID)
+	require.EqualValues(t, 2, change.NewSchemaID)
+	require.Len(t, trigger[0].TableNameChange.AddName, 1)
+	require.Equal(t, "archive", trigger[0].TableNameChange.AddName[0].SchemaName)
+	require.Equal(t, "b", trigger[0].TableNameChange.AddName[0].TableName)
+	pairs := trigger[0].GetEvents()
+	require.Len(t, pairs, 2)
+	require.Equal(t, "a", pairs[0].ExtraTableName)
+	require.Equal(t, "tmp", pairs[1].ExtraTableName)
+
+	// The moved table will never report the subsequent DROP DATABASE shop.
+	events, err := p.fetchTableDDLEvents(common.NewDispatcherID(), 20, nil, nil, 0, 110)
+	require.NoError(t, err)
+	require.Len(t, events, 1)
+	require.Equal(t, trigger[0].UpdatedSchemas, events[0].UpdatedSchemas)
+}
+
+func TestRenameTablesAcrossSchemasSwap(t *testing.T) {
+	for _, partitioned := range []bool{false, true} {
+		a := newEligibleTableInfoForTest(20, "a")
+		ids := []int64{20}
+		if partitioned {
+			ids = []int64{201, 202}
+			a.Partition = buildPartitionDefinitionsForTest(ids)
+		}
+		p := newPersistentStorageForTest(t.TempDir(), []mockDBInfo{
+			{dbInfo: &model.DBInfo{ID: 1, Name: ast.NewCIStr("db1")}, tables: []*model.TableInfo{a}},
+			{dbInfo: &model.DBInfo{ID: 2, Name: ast.NewCIStr("db2")}, tables: []*model.TableInfo{newEligibleTableInfoForTest(30, "b")}},
+		})
+		t.Cleanup(func() { require.NoError(t, p.close()) })
+		job := buildRenameTablesJobForTest(
+			[]int64{1, 2, 2}, []int64{2, 1, 2}, []int64{20, 30, 20},
+			[]string{"db1", "db2", "db2"}, []string{"a", "b", "tmp"}, []string{"tmp", "a", "b"}, 100)
+		job.Query = "RENAME TABLE db1.a TO db2.tmp, db2.b TO db1.a, db2.tmp TO db2.b"
+		job.SchemaID, job.SchemaName, job.TableID = 2, "db2", 20
+		infos := job.BinlogInfo.MultipleTableInfos
+		infos[2].Partition = a.Partition
+		infos[0] = infos[2]
+		require.NoError(t, p.handleDDLJob(job))
+		require.EqualValues(t, 20, infos[0].ID)
+		require.EqualValues(t, 1, p.tableMap[30].SchemaID)
+		require.EqualValues(t, 2, p.tableMap[20].SchemaID)
+		events, err := p.fetchTableTriggerDDLEvents(nil, nil, 0, 100, 5)
+		require.NoError(t, err)
+		require.Len(t, events, 1)
+		require.Len(t, events[0].GetEvents(), 3)
+		require.Len(t, events[0].UpdatedSchemas, 1+len(ids))
+		for i, id := range append([]int64{30}, ids...) {
+			change := events[0].UpdatedSchemas[i]
+			require.Equal(t, id, change.TableID)
+			if id == 30 {
+				require.EqualValues(t, 2, change.OldSchemaID)
+				require.EqualValues(t, 1, change.NewSchemaID)
+			} else {
+				require.EqualValues(t, 1, change.OldSchemaID)
+				require.EqualValues(t, 2, change.NewSchemaID)
+			}
+		}
+		require.NoError(t, p.handleDDLJob(buildDropSchemaJobForTest(1, 110)))
+		require.Contains(t, p.tableMap, int64(20))
+		require.NotContains(t, p.tableMap, int64(30))
+		for _, id := range ids {
+			require.Equal(t, []uint64{100}, p.tablesDDLHistory[id])
+		}
+	}
+}
+
+func TestRenameTablesOriginalSchemaOnReplay(t *testing.T) {
+	for _, target := range []int64{3, 1} {
+		dbs := map[int64]*BasicDatabaseInfo{
+			1: {Name: "db1", Tables: map[int64]bool{20: true}},
+			2: {Name: "db2", Tables: map[int64]bool{}},
+			3: {Name: "db3", Tables: map[int64]bool{}},
+		}
+		job := buildRenameTablesJobForTest(
+			[]int64{1, 2}, []int64{2, target}, []int64{20, 20},
+			[]string{"db1", "db2"}, []string{"a", "tmp"}, []string{"tmp", "c"}, 100)
+		event, err := buildPersistedDDLEventForRenameTables(buildPersistedDDLEventFuncArgs{job: job, databaseMap: dbs})
+		require.NoError(t, err)
+		require.Equal(t, []int64{1, 1}, event.ExtraSchemaIDs)
+		// Pre-upgrade records kept the last hop's source schema.
+		event.ExtraSchemaIDs[1] = 2
+		tables := map[int64]*BasicTableInfo{20: {SchemaID: 1, Name: "a"}}
+		updateSchemaMetadataForRenameTables(updateSchemaMetadataFuncArgs{event: &event, databaseMap: dbs, tableMap: tables})
+		require.Equal(t, target, tables[20].SchemaID)
+		require.Equal(t, "c", tables[20].Name)
+		for id, db := range dbs {
+			_, present := db.Tables[20]
+			require.Equal(t, id == target, present)
+		}
+	}
+}
