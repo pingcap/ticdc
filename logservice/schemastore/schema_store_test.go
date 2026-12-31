@@ -716,3 +716,16 @@ func TestGetAllPhysicalTablesReturnsSnapshotLostByGCError(t *testing.T) {
 	require.Contains(t, err.Error(), "checkpoint-ts 99 is earlier than or equal to GC safepoint at 100")
 	require.NotContains(t, err.Error(), "%!d")
 }
+
+func TestRegistrationAfterLocalGCReportsSnapshotLoss(t *testing.T) {
+	p := newPersistentStorageForTest(t.TempDir(), nil)
+	defer p.close()
+	p.gcTs = 101
+	local := &keyspaceSchemaStore{ctx: t.Context(), dataStorage: p}
+	local.resolvedTs.Store(120)
+	s := &schemaStore{keyspaceSchemaStoreMap: map[uint32]*keyspaceSchemaStore{0: local}}
+	err := s.RegisterTable(t.Context(), common.DefaultKeyspace, 20, 100)
+	require.True(t, cerror.ErrSnapshotLostByGC.Equal(err))
+	require.True(t, cerror.ShouldFailChangefeed(err))
+	require.Empty(t, p.tableRegisteredCount)
+}

@@ -777,6 +777,7 @@ func TestAddDispatcherCountDuringRegistration(t *testing.T) {
 			broker.close()
 			service := &eventService{brokers: map[uint64]*eventBroker{broker.tidbClusterID: broker}}
 			info := newMockDispatcherInfoForTest(t)
+			info.epoch = 0
 			var original *dispatcherStat
 			if tc.replace {
 				require.NoError(t, broker.addDispatcher(info))
@@ -821,12 +822,18 @@ func TestAddDispatcherCountDuringRegistration(t *testing.T) {
 				require.Nil(t, broker.getDispatcher(info.GetID()))
 				require.Equal(t, 1, service.GetDispatcherCount())
 				require.NoError(t, es.AppendEvents(info.GetID(), info.GetStartTs()+1))
+				// No READY until both stores have registered. Workers are stopped.
+				for _, ch := range broker.messageCh {
+					require.Empty(t, ch)
+				}
 				require.Equal(t, 1, service.GetDispatcherCount())
 			}
 			releaseRegistration()
 			<-registered
 
 			if tc.eventStoreSuccess && tc.schemaStoreError == nil {
+				stat := broker.getDispatcher(info.GetID()).Load()
+				require.Len(t, broker.messageCh[stat.messageWorkerIndex], 1)
 				require.Equal(t, 1, service.GetDispatcherCount())
 				broker.removeDispatcher(info)
 			}
