@@ -531,20 +531,24 @@ func getSchemaID(tableMap map[int64]*BasicTableInfo, tableID int64) int64 {
 	return tableInfo.SchemaID
 }
 
-// schemaName should be "Name.O"
+// A statement such as CREATE TABLE t LIKE sales.orders can refer to a table
+// created as Sales.Orders. To resolve both spellings to the same schema and
+// table IDs, use strings.ToLower on the names in the DDL and the catalog,
+// as TiDB does when building CIStr.L.
 func findSchemaIDByName(databaseMap map[int64]*BasicDatabaseInfo, schemaName string) (int64, bool) {
+	lowerName := strings.ToLower(schemaName)
 	for id, info := range databaseMap {
-		if strings.EqualFold(info.Name, schemaName) {
+		if strings.ToLower(info.Name) == lowerName {
 			return id, true
 		}
 	}
 	return 0, false
 }
 
-// tableName should be "Name.O"
 func findTableIDByName(tableMap map[int64]*BasicTableInfo, schemaID int64, tableName string) (int64, bool) {
+	lowerName := strings.ToLower(tableName)
 	for id, info := range tableMap {
-		if info.SchemaID == schemaID && strings.EqualFold(info.Name, tableName) {
+		if info.SchemaID == schemaID && strings.ToLower(info.Name) == lowerName {
 			return id, true
 		}
 	}
@@ -743,13 +747,6 @@ func buildPersistedDDLEventForCreateTable(args buildPersistedDDLEventFuncArgs) (
 	return event, nil
 }
 
-type createTableLikeReferSchemaInfo struct {
-	schemaName string
-	schemaID   int64
-	// true when the source schema was inferred and should be written back to query.
-	qualifyQuery bool
-}
-
 func setReferTableForCreateTableLike(event *PersistedDDLEvent, args buildPersistedDDLEventFuncArgs) {
 	if event.Query == "" {
 		return
@@ -765,58 +762,58 @@ func setReferTableForCreateTableLike(event *PersistedDDLEvent, args buildPersist
 	if !ok || createStmt.ReferTable == nil {
 		return
 	}
-	refTable := createStmt.ReferTable.Name.O
-	// refSchema is the schema name of the table referenced by
-	// CREATE TABLE ... LIKE. It can be absent in the original query.
-	refSchemaInQuery := createStmt.ReferTable.Schema.O
-	referSchemaInfo, ok := resolveCreateTableLikeReferSchema(args, refSchemaInQuery, refTable)
+	ref := createStmt.ReferTable
+	refSchemaID, ok := resolveCreateTableLikeReferSchemaID(args, ref)
 	if !ok {
 		log.Warn("refer schema not found for create table like",
-			zap.String("schema", referSchemaInfo.schemaName),
-			zap.String("table", refTable),
+			zap.String("schema", ref.Schema.O),
+			zap.String("table", ref.Name.O),
 			zap.String("query", event.Query))
 		return
 	}
-	if referSchemaInfo.qualifyQuery {
-		createStmt.ReferTable.Schema = ast.NewCIStr(referSchemaInfo.schemaName)
-		query, err := commonEvent.Restore(createStmt)
-		if err != nil {
-			log.Warn("restore create table like ddl failed",
-				zap.String("schema", referSchemaInfo.schemaName),
-				zap.String("query", event.Query),
-				zap.Error(err))
-			return
-		}
-		event.Query = query
-	}
-	refTableID, ok := findTableIDByName(args.tableMap, referSchemaInfo.schemaID, refTable)
-	if !ok {
-		log.Warn("refer table not found for create table like",
-			zap.String("schema", referSchemaInfo.schemaName),
-			zap.String("table", refTable),
-			zap.String("query", event.Query))
-		return
-	}
-	event.ExtraTableID = refTableID
-	if partitions, ok := args.partitionMap[refTableID]; ok {
-		event.ReferTablePartitionIDs = event.ReferTablePartitionIDs[:0]
-		for id := range partitions {
+
+	// Use the source table's catalog name in Query. During replay, TiCDC
+	// parses Query to decide whether the source table participates in the
+	// DDL barrier. The ignore-sql rule matches OriginalQuery.
+	refSchemaName := getSchemaName(args.databaseMap, refSchemaID)
+	refTableName := ref.Name.O
+	if refTableID, found := findTableIDByName(args.tableMap, refSchemaID, refTableName); found {
+		refTableName = args.tableMap[refTableID].Name
+		event.ExtraTableID = refTableID
+		for id := range args.partitionMap[refTableID] {
 			event.ReferTablePartitionIDs = append(event.ReferTablePartitionIDs, id)
 		}
+	} else {
+		log.Warn("refer table not found for create table like",
+			zap.String("schema", refSchemaName),
+			zap.String("table", refTableName),
+			zap.String("query", event.Query))
 	}
+	if ref.Schema.O == "" && refSchemaID == event.SchemaID {
+		refSchemaName = ""
+	}
+	if ref.Schema.O == refSchemaName && ref.Name.O == refTableName {
+		return
+	}
+	ref.Schema = ast.NewCIStr(refSchemaName)
+	ref.Name = ast.NewCIStr(refTableName)
+	query, err := commonEvent.Restore(createStmt)
+	if err != nil {
+		log.Warn("restore create table like ddl failed",
+			zap.String("schema", refSchemaName),
+			zap.String("query", event.Query),
+			zap.Error(err))
+		return
+	}
+	event.Query = query
 }
 
-func resolveCreateTableLikeReferSchema(
+func resolveCreateTableLikeReferSchemaID(
 	args buildPersistedDDLEventFuncArgs,
-	refSchemaInQuery string,
-	refTable string,
-) (createTableLikeReferSchemaInfo, bool) {
-	if refSchemaInQuery != "" {
-		schemaID, ok := findSchemaIDByName(args.databaseMap, refSchemaInQuery)
-		return createTableLikeReferSchemaInfo{
-			schemaName: refSchemaInQuery,
-			schemaID:   schemaID,
-		}, ok
+	ref *ast.TableName,
+) (int64, bool) {
+	if ref.Schema.O != "" {
+		return findSchemaIDByName(args.databaseMap, ref.Schema.O)
 	}
 
 	for _, info := range args.job.InvolvingSchemaInfo {
@@ -827,27 +824,19 @@ func resolveCreateTableLikeReferSchema(
 		// https://github.com/pingcap/tidb/blob/8f2630e53d5d/pkg/ddl/executor.go#L1009-L1023
 		if info.Mode != model.SharedInvolving ||
 			info.Database == "" ||
-			!strings.EqualFold(info.Table, refTable) {
+			strings.ToLower(info.Table) != ref.Name.L {
 			continue
 		}
-		schemaID, ok := findSchemaIDByName(args.databaseMap, info.Database)
+		refSchemaID, ok := findSchemaIDByName(args.databaseMap, info.Database)
 		if !ok {
 			continue
 		}
-		refSchema := getSchemaName(args.databaseMap, schemaID)
-		return createTableLikeReferSchemaInfo{
-			schemaName:   refSchema,
-			schemaID:     schemaID,
-			qualifyQuery: !strings.EqualFold(refSchema, getSchemaName(args.databaseMap, args.job.SchemaID)),
-		}, true
+		return refSchemaID, true
 	}
 
 	// If TiDB does not provide the referenced schema, fall back to the schema
 	// that the CREATE TABLE event belongs to, matching MySQL/TiDB resolution.
-	return createTableLikeReferSchemaInfo{
-		schemaName: getSchemaName(args.databaseMap, args.job.SchemaID),
-		schemaID:   args.job.SchemaID,
-	}, true
+	return args.job.SchemaID, true
 }
 
 func buildPersistedDDLEventForDropTable(args buildPersistedDDLEventFuncArgs) (PersistedDDLEvent, error) {
