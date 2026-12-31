@@ -46,6 +46,20 @@ func TestCaptureInfoIncludesWriteLeaseState(t *testing.T) {
 	require.True(t, info.WriteStopped)
 }
 
+func TestCloseAfterPrepareFailure(t *testing.T) {
+	t.Parallel()
+
+	t.Run("before etcd client creation", func(t *testing.T) {
+		c := &server{}
+		require.NotPanics(t, c.Close)
+	})
+
+	t.Run("before session creation", func(t *testing.T) {
+		c := &server{EtcdClient: etcd.NewMockCDCEtcdClient(gomock.NewController(t))}
+		require.NotPanics(t, c.Close)
+	})
+}
+
 func TestMarkCaptureWriteStoppedUpdatesOnlyCurrentLease(t *testing.T) {
 	t.Parallel()
 

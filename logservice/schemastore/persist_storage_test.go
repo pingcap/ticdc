@@ -4014,6 +4014,31 @@ func TestBuildPersistedDDLEventEscapesIdentifiers(t *testing.T) {
 	})
 }
 
+func TestRenameSwapKeepsOnlyFinalTableNames(t *testing.T) {
+	job := buildRenameTablesJobForTest(
+		[]int64{1, 2, 1}, []int64{1, 1, 2}, []int64{20, 30, 20},
+		[]string{"shop", "archive", "shop"}, []string{"a", "b", "tmp"}, []string{"tmp", "a", "b"}, 100)
+	job.Query = "RENAME TABLE shop.a TO shop.tmp, archive.b TO shop.a, shop.tmp TO archive.b"
+	job.SchemaID, job.SchemaName, job.TableID = 2, "archive", 20
+	// TiDB can repeat the last definition for the intermediate pair.
+	job.BinlogInfo.MultipleTableInfos[0].Name = ast.NewCIStr("b")
+	raw, err := buildPersistedDDLEventForRenameTables(buildPersistedDDLEventFuncArgs{
+		job: job, databaseMap: map[int64]*BasicDatabaseInfo{1: {Name: "shop"}, 2: {Name: "archive"}},
+	})
+	require.NoError(t, err)
+	event, ok, err := buildDDLEventForRenameTables(&raw, nil, common.DDLSpanTableID)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Len(t, event.GetEvents(), 3)
+	store := commonEvent.NewTableSchemaStore(nil, common.KafkaSinkType, false)
+	store.AddEvent(&event)
+	store.GetAllTableNames(100, true)
+	require.ElementsMatch(t, []*commonEvent.SchemaTableName{
+		{SchemaName: "shop", TableName: "a"},
+		{SchemaName: "archive", TableName: "b"},
+	}, store.GetAllTableNames(101, false))
+}
+
 func TestBuildDDLEventForRenameTablesForPartitionTable(t *testing.T) {
 	normalInfo := newEligibleTableInfoForTest(200, "normal_new")
 	partitionInfo := newEligiblePartitionTableInfoForTest(300, "partition_new", []model.PartitionDefinition{
