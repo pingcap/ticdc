@@ -181,30 +181,29 @@ func (b *EtcdBackend) UpdateChangefeed(ctx context.Context, info *config.ChangeF
 	if err != nil {
 		return errors.Trace(err)
 	}
-	status := &config.ChangeFeedStatus{
-		CheckpointTs: checkpointTs,
-		Progress:     progress,
+	for range 20 {
+		status, revision, err := b.etcdClient.GetChangeFeedStatus(ctx, info.ChangefeedID)
+		if err != nil {
+			return errors.Trace(err)
+		}
+		status.CheckpointTs = checkpointTs
+		status.Progress = progress
+		statusStr, err := status.Marshal()
+		if err != nil {
+			return err
+		}
+		jobKey := etcd.GetEtcdKeyJob(b.etcdClient.GetClusterID(), info.ChangefeedID.DisplayName)
+		resp, err := b.etcdClient.GetEtcdClient().Txn(ctx,
+			[]clientv3.Cmp{clientv3.Compare(clientv3.ModRevision(jobKey), "=", revision)},
+			[]clientv3.Op{clientv3.OpPut(infoKey, newStr), clientv3.OpPut(jobKey, statusStr)}, nil)
+		if err != nil {
+			return errors.Trace(err)
+		}
+		if resp.Succeeded {
+			return nil
+		}
 	}
-	statusStr, err := status.Marshal()
-	if err != nil {
-		return errors.Trace(err)
-	}
-	jobKey := etcd.GetEtcdKeyJob(b.etcdClient.GetClusterID(), info.ChangefeedID.DisplayName)
-	opsThen := []clientv3.Op{}
-	opsThen = append(opsThen,
-		clientv3.OpPut(infoKey, newStr),
-		clientv3.OpPut(jobKey, statusStr),
-	)
-
-	putResp, err := b.etcdClient.GetEtcdClient().Txn(ctx, []clientv3.Cmp{}, opsThen, []clientv3.Op{})
-	if err != nil {
-		return errors.Trace(err)
-	}
-	if !putResp.Succeeded {
-		err = cerror.ErrMetaOpFailed.GenWithStackByArgs(fmt.Sprintf("update changefeed %s failed", info.ChangefeedID.Name()))
-		return errors.Trace(err)
-	}
-	return nil
+	return cerror.ErrMetaOpFailed.GenWithStackByArgs("update changefeed status contention")
 }
 
 // FinishInit acknowledges initialization without overwriting status
@@ -382,40 +381,50 @@ func (b *EtcdBackend) ResumeChangefeed(
 }
 
 func (b *EtcdBackend) PauseChangefeed(ctx context.Context, id common.ChangeFeedID) error {
-	info, err := b.etcdClient.GetChangeFeedInfo(ctx, id.DisplayName)
-	if err != nil {
-		return errors.Trace(err)
-	}
-	info.State = config.StateStopped
 	infoKey := etcd.GetEtcdKeyChangeFeedInfo(b.etcdClient.GetClusterID(), id.DisplayName)
-	inforValue, err := info.Marshal()
-	if err != nil {
-		return errors.Trace(err)
-	}
-	status, _, err := b.etcdClient.GetChangeFeedStatus(ctx, id)
-	if err != nil {
-		return errors.Trace(err)
-	}
-	status.Progress = config.ProgressStopping
-	jobValue, err := status.Marshal()
-	if err != nil {
-		return errors.Trace(err)
-	}
 	jobKey := etcd.GetEtcdKeyJob(b.etcdClient.GetClusterID(), id.DisplayName)
-	putResp, err := b.etcdClient.GetEtcdClient().Txn(ctx, nil,
-		[]clientv3.Op{
-			clientv3.OpPut(jobKey, jobValue),
-			clientv3.OpPut(infoKey, inforValue),
-		},
-		[]clientv3.Op{})
-	if err != nil {
-		return errors.Trace(err)
+	client := b.etcdClient.GetEtcdClient()
+	for range 20 {
+		ir, err := client.Get(ctx, infoKey)
+		if err != nil {
+			return errors.Trace(err)
+		}
+		if len(ir.Kvs) != 1 {
+			return cerror.ErrChangeFeedNotExists.GenWithStackByArgs(id.Name())
+		}
+		var info config.ChangeFeedInfo
+		if err = info.Unmarshal(ir.Kvs[0].Value); err != nil {
+			return err
+		}
+		if info.ChangefeedID != id {
+			return cerror.ErrChangeFeedNotExists.GenWithStackByArgs(id.Name())
+		}
+		status, revision, err := b.etcdClient.GetChangeFeedStatus(ctx, id)
+		if err != nil {
+			return errors.Trace(err)
+		}
+		info.State = config.StateStopped
+		status.Progress = config.ProgressStopping
+		iv, err := info.Marshal()
+		if err != nil {
+			return err
+		}
+		sv, err := status.Marshal()
+		if err != nil {
+			return err
+		}
+		resp, err := client.Txn(ctx, []clientv3.Cmp{
+			clientv3.Compare(clientv3.ModRevision(infoKey), "=", ir.Kvs[0].ModRevision),
+			clientv3.Compare(clientv3.ModRevision(jobKey), "=", revision),
+		}, []clientv3.Op{clientv3.OpPut(infoKey, iv), clientv3.OpPut(jobKey, sv)}, nil)
+		if err != nil {
+			return errors.Trace(err)
+		}
+		if resp.Succeeded {
+			return nil
+		}
 	}
-	if !putResp.Succeeded {
-		err = cerror.ErrMetaOpFailed.GenWithStackByArgs(fmt.Sprintf("pause changefeed %s failed", id.DisplayName))
-		return errors.Trace(err)
-	}
-	return nil
+	return cerror.ErrMetaOpFailed.GenWithStackByArgs("pause changefeed contention")
 }
 
 func (b *EtcdBackend) DeleteChangefeed(ctx context.Context,
@@ -492,40 +501,59 @@ func (b *EtcdBackend) SetChangefeedProgress(ctx context.Context, id common.Chang
 }
 
 func (b *EtcdBackend) UpdateChangefeedCheckpointTs(ctx context.Context, cps map[common.ChangeFeedID]uint64) error {
-	opsThen := make([]clientv3.Op, 0, 128)
-	batchSize := 0
-
-	txnFunc := func() error {
-		putResp, err := b.etcdClient.GetEtcdClient().Txn(ctx, []clientv3.Cmp{}, opsThen, []clientv3.Op{})
-		if err != nil {
-			return errors.Trace(err)
-		}
-		logEtcdOps(opsThen, putResp.Succeeded)
-		if !putResp.Succeeded {
-			return errors.New("commit failed")
-		}
-		return err
+	ids := make([]common.ChangeFeedID, 0, len(cps))
+	for id := range cps {
+		ids = append(ids, id)
 	}
-	for cfID, checkpointTs := range cps {
-		status := &config.ChangeFeedStatus{CheckpointTs: checkpointTs, Progress: config.ProgressNone}
-		jobValue, err := status.Marshal()
-		if err != nil {
-			return errors.Trace(err)
+	client := b.etcdClient.GetEtcdClient()
+	cluster := b.etcdClient.GetClusterID()
+	for start := 0; start < len(ids); start += 128 {
+		batch := ids[start:min(start+128, len(ids))]
+		reads := make([]clientv3.Op, len(batch))
+		for i, id := range batch {
+			reads[i] = clientv3.OpGet(etcd.GetEtcdKeyJob(cluster, id.DisplayName))
 		}
-		jobKey := etcd.GetEtcdKeyJob(b.etcdClient.GetClusterID(), cfID.DisplayName)
-		opsThen = append(opsThen, clientv3.OpPut(jobKey, jobValue))
-		batchSize++
-		if batchSize >= 128 {
-			if err = txnFunc(); err != nil {
-				return errors.Trace(err)
+		saved := false
+		for range 20 {
+			// Read the whole batch at one revision, including on CAS retries.
+			current, err := client.Txn(ctx, nil, reads, nil)
+			if err != nil {
+				return cerror.WrapError(cerror.ErrPDEtcdAPIError, err)
 			}
-			opsThen = opsThen[:0]
-			batchSize = 0
+			if len(current.Responses) != len(batch) {
+				return cerror.ErrMetaOpFailed.GenWithStackByArgs("incomplete checkpoint batch")
+			}
+			ops := make([]clientv3.Op, 0, len(batch))
+			comparisons := make([]clientv3.Cmp, 0, len(batch))
+			for i, id := range batch {
+				kvs := current.Responses[i].GetResponseRange().GetKvs()
+				if len(kvs) != 1 {
+					return cerror.ErrChangeFeedNotExists.GenWithStackByArgs(id.Name())
+				}
+				var status config.ChangeFeedStatus
+				if err := status.Unmarshal(kvs[0].Value); err != nil {
+					return err
+				}
+				status.CheckpointTs = max(status.CheckpointTs, cps[id])
+				value, err := status.Marshal()
+				if err != nil {
+					return err
+				}
+				key := string(reads[i].KeyBytes())
+				comparisons = append(comparisons, clientv3.Compare(clientv3.ModRevision(key), "=", kvs[0].ModRevision))
+				ops = append(ops, clientv3.OpPut(key, value))
+			}
+			response, err := client.Txn(ctx, comparisons, ops, nil)
+			if err != nil {
+				return cerror.WrapError(cerror.ErrPDEtcdAPIError, err)
+			}
+			if response.Succeeded {
+				saved = true
+				break
+			}
 		}
-	}
-	if batchSize > 0 {
-		if err := txnFunc(); err != nil {
-			return errors.Trace(err)
+		if !saved {
+			return cerror.ErrMetaOpFailed.GenWithStackByArgs("checkpoint CAS contention")
 		}
 	}
 	return nil

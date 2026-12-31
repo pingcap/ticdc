@@ -27,6 +27,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/common"
 	"github.com/pingcap/ticdc/pkg/config"
 	"github.com/pingcap/ticdc/pkg/errors"
+	"github.com/pingcap/ticdc/pkg/snapshot/protocol"
 	"github.com/pingcap/ticdc/pkg/txnutil/gc"
 	"github.com/stretchr/testify/require"
 	pdgc "github.com/tikv/pd/client/clients/gc"
@@ -131,6 +132,24 @@ func TestCreateWaitingForRemovalDoesNotBlockHeartbeats(t *testing.T) {
 		c.operatorController.Execute()
 		require.NoError(t, <-created)
 	})
+}
+
+func TestSnapshotWarningRetriesOncePerEpoch(t *testing.T) {
+	co, cf, backend, _ := newHeartbeatCoordinator(t, config.StateWarning)
+	info := cf.GetInfo()
+	info.Config.Snapshot = &protocol.Config{}
+	info.Error = &config.RunningError{Code: string(errors.ErrSnapshotBootstrap.RFCCode()), Message: "dumper stopped"}
+	mockBumpChangefeedEpoch(backend, map[common.ChangeFeedID]*changefeed.ChangefeedMetaWrapper{cf.ID: {Info: info}})
+
+	// A fresh maintainer may fail with the same error as its predecessor.
+	warning := newChangefeedChange(cf, config.StateWarning, ChangeStateAndTs, info.Error)
+	warning.heartbeatEpoch = info.Epoch
+	require.NoError(t, co.handleStateChange(t.Context(), warning))
+	next := cf.GetInfo().Epoch
+	require.Greater(t, next, warning.heartbeatEpoch)
+	// A second heartbeat already queued by the previous owner must not stop the new owner.
+	require.NoError(t, co.handleStateChange(t.Context(), warning))
+	require.Equal(t, next, cf.GetInfo().Epoch)
 }
 
 func TestQueuedHeartbeatSurvivesWarningEpochBump(t *testing.T) {

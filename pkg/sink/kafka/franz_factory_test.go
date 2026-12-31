@@ -76,3 +76,50 @@ func TestSharedClientLifecycle(t *testing.T) {
 	require.ErrorIs(t, asyncProducer.client.Context().Err(), context.Canceled)
 	factory.Close()
 }
+
+// The snapshot API must isolate real clients, not just producer wrappers.
+func TestSnapshotFactoriesOwnClientsAndMetrics(t *testing.T) {
+	for _, client := range []string{KafkaClientSarama, KafkaClientFranz} {
+		t.Run(client, func(t *testing.T) {
+			const topic = "snapshot-clients"
+			cluster := kfake.MustCluster(kfake.NumBrokers(1), kfake.SeedTopics(1, topic))
+			defer cluster.Close()
+			o := testOptions(cluster.ListenAddrs())
+			o.Client = client
+			o.Topic = topic
+			id := common.NewChangefeedID4Test(common.DefaultKeyspaceName, "snapshot-"+client)
+			first, err := NewSnapshotFactory(t.Context(), o, id, "0")
+			require.NoError(t, err)
+			defer first.Close()
+			second, err := NewSnapshotFactory(t.Context(), o, id, "1")
+			require.NoError(t, err)
+			defer second.Close()
+			p1, err := first.AsyncProducer(t.Context())
+			require.NoError(t, err)
+			defer CloseSnapshotProducer(p1)
+			p2, err := second.AsyncProducer(t.Context())
+			require.NoError(t, err)
+			defer CloseSnapshotProducer(p2)
+			if client == KafkaClientFranz {
+				require.NotSame(t, p1.(*asyncProducer).client, p2.(*asyncProducer).client)
+			} else {
+				require.NotSame(t, p1.(*saramaAsyncProducer).client, p2.(*saramaAsyncProducer).client)
+				require.NotSame(t, first.(*saramaFactory).metricRegistry, second.(*saramaFactory).metricRegistry)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			done := make(chan error, 1)
+			go func() { done <- p2.AsyncRunCallback(ctx) }()
+			CloseSnapshotProducer(p1)
+			first.Close()
+			ack := make(chan struct{})
+			require.NoError(t, p2.AsyncSend(ctx, topic, 0, &codecCommon.Message{Value: []byte("still alive"), Callback: func() { close(ack) }}))
+			select {
+			case <-ack:
+			case <-time.After(5 * time.Second):
+				t.Fatal("closing another worker stopped this producer")
+			}
+			cancel()
+			<-done
+		})
+	}
+}

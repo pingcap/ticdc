@@ -98,7 +98,8 @@ type Writer struct {
 	// Tests lower it to avoid paying the production poll interval.
 	ddlPollInterval time.Duration
 
-	writeGate *writelease.Gate
+	writeGate   *writelease.Gate
+	snapshotSQL *snapshotSQL
 
 	// batchScratch holds reused scratch buffers for single-goroutine DML batch generation.
 	batchScratch dmlBatchScratch
@@ -257,7 +258,14 @@ func (w *Writer) FlushSyncPointEvent(event *commonEvent.SyncPointEvent) error {
 func (w *Writer) Flush(events []*commonEvent.DMLEvent) error {
 	w.updateIsInErrorCausedSafeMode()
 
+	var buildStarted time.Time
+	if w.snapshotSQL != nil {
+		buildStarted = time.Now()
+	}
 	dmls, err := w.prepareDMLs(events)
+	if w.snapshotSQL != nil {
+		w.snapshotSQL.observe("sql_build", buildStarted)
+	}
 	defer func() {
 		putPreparedDMLs(dmls)
 	}()
@@ -350,6 +358,9 @@ func (w *Writer) tryDryRunBlock() {
 }
 
 func (w *Writer) Close() {
+	if w.snapshotSQL != nil {
+		w.snapshotSQL.close()
+	}
 	if w.stmtCache != nil {
 		w.stmtCache.Purge()
 	}

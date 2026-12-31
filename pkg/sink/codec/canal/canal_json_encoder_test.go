@@ -14,11 +14,13 @@
 package canal
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"testing"
 
+	"github.com/mailru/easyjson/jwriter"
 	"github.com/pingcap/ticdc/downstreamadapter/sink/columnselector"
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/compression"
@@ -933,4 +935,36 @@ func TestE2EPartitionTable(t *testing.T) {
 
 		require.NotZero(t, decodedEvent.GetTableID())
 	}
+}
+
+func TestBinaryColumnJSON(t *testing.T) {
+	all := make([]byte, 256)
+	for i := range all {
+		all[i] = byte(i)
+	}
+	for _, raw := range [][]byte{nil, all, bytes.Repeat(all, 64), bytes.Repeat([]byte{0}, 4097), bytes.Repeat([]byte("a"), 2048)} {
+		decoded, err := bytesDecoder.Bytes(raw)
+		require.NoError(t, err)
+		var want, got jwriter.Writer
+		want.String(string(decoded))
+		optionalString{value: string(raw), isBinary: true}.writeJSON(&got)
+		require.Equal(t, want.Buffer.BuildBytes(), got.Buffer.BuildBytes())
+	}
+}
+
+func TestBinaryColumnsInUpdate(t *testing.T) {
+	h := commonEvent.NewEventTestHelper(t)
+	defer h.Close()
+	h.DDL2Job("CREATE TABLE test.binary_update(id INT PRIMARY KEY, a BLOB, b BLOB, c BLOB, d VARBINARY(4))")
+	update, _ := h.DML2UpdateEvent("test", "binary_update",
+		"INSERT INTO test.binary_update VALUES (1, NULL, x'', x'ff00', x'fe')",
+		"UPDATE test.binary_update SET a = x'', b = NULL, c = x'800a' WHERE id = 1")
+	cfg := common.NewConfig(config.ProtocolCanalJSON)
+	cfg.OnlyOutputUpdatedColumns = true
+	data, err := newJSONMessageForDML(dml2rowEvent(t, update), cfg, false, "")
+	require.NoError(t, err)
+	var msg JSONMessage
+	require.NoError(t, json.Unmarshal(data, &msg))
+	require.Equal(t, []map[string]any{{"a": nil, "b": "", "c": "\u00ff\x00"}}, msg.Old)
+	require.Equal(t, []map[string]any{{"id": "1", "a": "", "b": nil, "c": "\u0080\n", "d": "\u00fe"}}, msg.Data)
 }

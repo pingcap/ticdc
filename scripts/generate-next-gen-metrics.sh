@@ -79,6 +79,8 @@ require_file_contains "$NEXT_GEN_USER_FILE" "-KeyspaceName"
 echo "Userscope dashboard created at '$NEXT_GEN_USER_FILE'"
 
 "$SED_CMD" "${SED_INPLACE_ARGS[@]}" 's/\([^$]\)tidb_cluster/\1sharedpool_id/g' "$NEXT_GEN_SHARED_FILE"
+# Snapshot panels use the shared pool selector in this dashboard.
+"$SED_CMD" "${SED_INPLACE_ARGS[@]}" '/ticdc_snapshot_/s/\$tidb_cluster/$sharedpool_id/g' "$NEXT_GEN_SHARED_FILE"
 require_file_contains "$NEXT_GEN_SHARED_FILE" "sharedpool_id"
 
 echo "Sharedscope dashboard created at '$NEXT_GEN_SHARED_FILE'"

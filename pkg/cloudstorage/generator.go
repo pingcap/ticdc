@@ -356,7 +356,17 @@ func (f *FilePathGenerator) CheckOrWriteSchema(
 		return 0, err
 	}
 	if err := f.storage.WriteFile(ctx, schemaFilePath, encodedSchemaFile); err != nil {
-		return 0, err
+		// Another local writer may have created the missing parent between
+		// WriteFile's first open and its directory check. Schema writes are idempotent.
+		if !errors.Is(err, os.ErrNotExist) {
+			return 0, err
+		}
+		if err := writelease.WaitForWrite(ctx, f.writeGate); err != nil {
+			return 0, err
+		}
+		if err := f.storage.WriteFile(ctx, schemaFilePath, encodedSchemaFile); err != nil {
+			return 0, err
+		}
 	}
 	f.versionMap[table] = table.TableInfoVersion
 	return table.TableInfoVersion, nil

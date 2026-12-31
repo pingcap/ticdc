@@ -36,6 +36,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/messaging"
 	"github.com/pingcap/ticdc/pkg/node"
 	"github.com/pingcap/ticdc/pkg/pdutil"
+	"github.com/pingcap/ticdc/pkg/snapshot/protocol"
 	"github.com/pingcap/ticdc/pkg/util"
 	"github.com/pingcap/ticdc/server/watcher"
 	"github.com/pingcap/ticdc/utils/threadpool"
@@ -521,6 +522,19 @@ func TestMaintainer_GetMaintainerStatusUsesCommittedCheckpoint(t *testing.T) {
 	require.Equal(t, uint64(20), status.CheckpointTs)
 	require.Equal(t, uint64(50), status.LastSyncedTs)
 	require.Equal(t, uint64(3), status.MaintainerEpoch)
+
+	t.Run("snapshot failure survives a lost heartbeat", func(t *testing.T) {
+		m.selfNode = &node.Info{ID: "self"}
+		m.reportError(protocol.Invalid("dumper stopped"), true)
+		first := m.GetMaintainerStatus()
+		require.Len(t, first.Err, 1)
+		second := m.GetMaintainerStatus()
+		require.Equal(t, first.Err, second.Err)
+		require.NotSame(t, first.Err[0], second.Err[0])
+		require.Equal(t, first.MaintainerEpoch, second.MaintainerEpoch)
+		m.removing.Store(true)
+		require.Empty(t, m.GetMaintainerStatus().Err)
+	})
 }
 
 func TestMaintainerHeartbeatDuringRemovingSkipsFailoverRecovery(t *testing.T) {

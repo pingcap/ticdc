@@ -265,11 +265,11 @@ func (o *createChangefeedOptions) run(ctx context.Context, cmd *cobra.Command) e
 		return err
 	}
 
-	if o.startTs == 0 {
+	if o.startTs == 0 && o.cfg.Snapshot == nil {
 		o.startTs = oracle.ComposeTS(tso.Timestamp, tso.LogicTime)
 	}
 
-	if !o.commonChangefeedOptions.noConfirm {
+	if o.startTs != 0 && !o.commonChangefeedOptions.noConfirm {
 		if err = confirmLargeDataGap(cmd, tso.Timestamp, o.startTs, "create"); err != nil {
 			return err
 		}

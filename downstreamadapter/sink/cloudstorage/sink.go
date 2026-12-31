@@ -310,13 +310,34 @@ func (s *sink) writeFile(v *commonEvent.DDLEvent, schemaFile cloudstorage.Schema
 	if s.cfg.UseTableIDAsPath && schemaFile.Table == "" {
 		return nil
 	}
+	return s.writeSchemaFile(s.ctx, v, schemaFile, v.GetTableID())
+}
+
+// WriteSnapshotDDL writes the same schema files as incremental replication,
+// including tables with no rows. Only one file per logical table replays SQL.
+func (s *sink) WriteSnapshotDDL(ctx context.Context, event *commonEvent.DDLEvent, physicalIDs []int64) error {
+	var file cloudstorage.SchemaFile
+	file.Build(event, s.cfg.OutputColumnID)
+	if !s.cfg.UseTableIDAsPath || event.GetDDLType() == model.ActionCreateSchema {
+		return s.writeSchemaFile(ctx, event, file, event.GetTableID())
+	}
+	for _, id := range physicalIDs {
+		if err := s.writeSchemaFile(ctx, event, file, id); err != nil {
+			return err
+		}
+		file.Query = ""
+	}
+	return nil
+}
+
+func (s *sink) writeSchemaFile(ctx context.Context, v *commonEvent.DDLEvent, schemaFile cloudstorage.SchemaFile, tableID int64) error {
 	encodedSchemaFile := schemaFile.Marshal()
-	path := schemaFile.Path(s.cfg.UseTableIDAsPath, v.GetTableID())
-	if err := writelease.WaitForWrite(s.ctx, s.writeGate); err != nil {
+	path := schemaFile.Path(s.cfg.UseTableIDAsPath, tableID)
+	if err := writelease.WaitForWrite(ctx, s.writeGate); err != nil {
 		return err
 	}
 	return s.statistics.RecordDDLExecution(v.GetDDLType().String(), func() error {
-		return s.storage.WriteFile(s.ctx, path, encodedSchemaFile)
+		return s.storage.WriteFile(ctx, path, encodedSchemaFile)
 	})
 }
 

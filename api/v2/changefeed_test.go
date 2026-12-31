@@ -44,6 +44,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/keyspace"
 	"github.com/pingcap/ticdc/pkg/server"
 	"github.com/pingcap/ticdc/pkg/server/mock"
+	"github.com/pingcap/ticdc/pkg/snapshot/protocol"
 	"github.com/pingcap/ticdc/pkg/txnutil/gc"
 	"github.com/pingcap/ticdc/pkg/util"
 	timodel "github.com/pingcap/tidb/pkg/meta/model"
@@ -53,6 +54,7 @@ import (
 	"github.com/pingcap/tidb/pkg/store/mockstore/unistore/tikv"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/stretchr/testify/require"
+	"github.com/tikv/client-go/v2/oracle"
 	pdgc "github.com/tikv/pd/client/clients/gc"
 	"github.com/twmb/franz-go/pkg/kfake"
 	clientv3 "go.etcd.io/etcd/client/v3"
@@ -1063,4 +1065,127 @@ func newTableInfoWithPrimaryKeyForTest() *common.TableInfo {
 			},
 		},
 	})
+}
+
+type syncedCoordinator struct{ resumeNormalCoordinator }
+
+func (*syncedCoordinator) RequestResolvedTsFromLogCoordinator(context.Context, common.ChangeFeedDisplayName) {
+}
+
+// The runtime-only lookup deliberately omits the persisted bootstrap state.
+func (c *syncedCoordinator) GetRuntimeChangefeed(context.Context, common.ChangeFeedDisplayName) (*config.ChangeFeedInfo, *config.ChangeFeedStatus, error) {
+	status := *c.status
+	status.Snapshot = nil
+	return c.info, &status, nil
+}
+
+func TestSnapshotSyncedRequiresCommit(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		state      *protocol.State
+		wantSynced bool
+	}{
+		{"uninitialized", nil, false},
+		{"applying", &protocol.State{Phase: "APPLYING"}, false},
+		{"draining", &protocol.State{Phase: "DRAINING"}, false},
+		{"committed", &protocol.State{Phase: "SNAPSHOT_COMMITTED"}, true},
+		{"incremental", nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := config.GetDefaultReplicaConfig()
+			if tc.name != "incremental" {
+				cfg.Snapshot = &protocol.Config{BackupURI: "s3://bucket/data.packed.meta"}
+			}
+			ts := oracle.GoTimeToTS(time.Now().Add(-5 * time.Second))
+			co := &syncedCoordinator{}
+			co.info = &config.ChangeFeedInfo{Config: cfg, StartTs: ts, State: config.StateNormal}
+			co.status = &config.ChangeFeedStatus{CheckpointTs: ts, Snapshot: tc.state}
+			srv := mock.NewMockServer(gomock.NewController(t))
+			srv.EXPECT().GetCoordinator().Return(co, nil)
+			srv.EXPECT().GetPdClient().Return(&gc.MockPDClient{})
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(http.MethodGet, "/changefeeds/test/synced", nil)
+			h := OpenAPIV2{server: srv}
+			h.synced(c)
+			require.Empty(t, c.Errors)
+			require.Equal(t, http.StatusOK, w.Code)
+			var result SyncedStatus
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &result))
+			require.Equal(t, tc.wantSynced, result.Synced)
+			require.Equal(t, tc.wantSynced, CfInfoToAPIModel(co.info, co.status, nil).BootstrapComplete)
+		})
+	}
+}
+
+func TestSnapshotConfigValidationByPhase(t *testing.T) {
+	cfg := config.GetDefaultReplicaConfig()
+	cfg.Snapshot = &protocol.Config{BackupURI: "s3://bucket/data.packed.meta"}
+	cfg.Filter.IgnoreTxnStartTs = []uint64{101}
+	uri, err := url.Parse("tidb://db")
+	require.NoError(t, err)
+	info := &config.ChangeFeedInfo{Config: cfg, SinkURI: uri.String()}
+	require.ErrorContains(t, validateReplicaConfig(info, nil, uri), "ignore-txn-start-ts")
+	status := &config.ChangeFeedStatus{Snapshot: &protocol.State{Phase: "APPLYING"}}
+	require.ErrorContains(t, validateReplicaConfig(info, status, uri), "ignore-txn-start-ts")
+	status.Snapshot.Phase = "SNAPSHOT_COMMITTED"
+	require.NoError(t, validateReplicaConfig(info, status, uri))
+}
+
+func TestSnapshotUpdateRejectsInvalidWorkersBeforePersistence(t *testing.T) {
+	cfg := config.GetDefaultReplicaConfig()
+	cfg.Snapshot = &protocol.Config{BackupURI: "s3://bucket/data.packed.meta", BackupDigest: protocol.Digest(nil)}
+	co := &resumeNormalCoordinator{
+		info: &config.ChangeFeedInfo{
+			ChangefeedID: common.NewChangeFeedIDWithName("test", common.DefaultKeyspaceName),
+			State:        config.StateStopped, Config: cfg, SinkURI: "tidb://db",
+		},
+		status: &config.ChangeFeedStatus{Snapshot: &protocol.State{Phase: "APPLYING"}},
+	}
+	srv := mock.NewMockServer(gomock.NewController(t))
+	srv.EXPECT().GetCoordinator().Return(co, nil)
+	h := OpenAPIV2{server: srv}
+	router := gin.New()
+	router.Use(middleware.ErrorHandleMiddleware())
+	router.PUT("/changefeeds/:changefeed_id", func(c *gin.Context) {
+		middleware.SetKeyspaceInContext(c, &keyspacepb.KeyspaceMeta{State: keyspacepb.KeyspaceState_ENABLED})
+		h.UpdateChangefeed(c)
+	})
+	w := httptest.NewRecorder()
+	body := strings.NewReader(`{"replica_config":{"snapshot":{"export-workers":1,"apply-workers":33}}}`)
+	router.ServeHTTP(w, httptest.NewRequest(http.MethodPut, "/changefeeds/test", body))
+	require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+	require.Contains(t, w.Body.String(), "apply-workers")
+	require.Nil(t, co.updated)
+}
+
+func TestResolveSnapshotBeforeDefaultStartTS(t *testing.T) {
+	srv := mock.NewMockServer(gomock.NewController(t))
+	srv.EXPECT().GetPdClient().Return(&gc.MockPDClient{ClusterID: 123}).Times(2)
+	h := OpenAPIV2{server: srv}
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/changefeeds?keyspace=tenant", nil)
+	middleware.SetKeyspaceInContext(c, &keyspacepb.KeyspaceMeta{Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: 7}, Name: "tenant", State: keyspacepb.KeyspaceState_ENABLED})
+	previous := config.GetGlobalServerConfig()
+	server := *previous
+	server.SnapshotCSEBinary = "cse-ctl"
+	// PackedBackup{cluster_id:123,backup_ts:42,keyspace_id:7}
+	store := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte{0x10, 123, 0x18, 42, 0x28, 7})
+	}))
+	defer store.Close()
+	t.Setenv("DFS_S3_ENDPOINT", store.URL)
+	t.Setenv("DFS_S3_KEY_ID", "test")
+	t.Setenv("DFS_S3_SECRET_KEY", "test")
+	config.StoreGlobalServerConfig(&server)
+	t.Cleanup(func() { config.StoreGlobalServerConfig(previous) })
+	cfg := &ChangefeedConfig{ReplicaConfig: GetDefaultReplicaConfig()}
+	require.NoError(t, h.resolveSnapshot(c, cfg))
+	require.Zero(t, cfg.StartTs)
+	require.NoError(t, json.Unmarshal([]byte(`{"snapshot":{"backup-uri":"s3://bucket/100000.packed.meta"}}`), cfg.ReplicaConfig))
+	require.NoError(t, h.resolveSnapshot(c, cfg))
+	require.EqualValues(t, 42, cfg.StartTs)
+	require.NotEmpty(t, cfg.ReplicaConfig.Snapshot.BackupDigest)
+	cfg.StartTs = 43
+	require.ErrorContains(t, h.resolveSnapshot(c, cfg), "start-ts")
 }

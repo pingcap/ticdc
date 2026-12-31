@@ -120,3 +120,24 @@ func TestMetricsHook(t *testing.T) {
 	require.False(t, recordsPerBatch.DeleteLabelValues(keyspace, changefeed))
 	require.False(t, compressionRatio.DeleteLabelValues(keyspace, changefeed))
 }
+
+func TestSnapshotMetricCleanupIsScopedToWorker(t *testing.T) {
+	id := common.NewChangefeedID4Test(common.DefaultKeyspaceName, "snapshot-hook")
+	normal := newMetricsHook(id)
+	first, second := newSnapshotMetricsHook(id, "0"), newSnapshotMetricsHook(id, "1")
+	t.Cleanup(func() {
+		cleanupMetrics(id)
+		cleanSnapshotProducerMetrics(id, "0")
+		cleanSnapshotProducerMetrics(id, "1")
+	})
+	meta := kgo.BrokerMetadata{NodeID: 1}
+	for _, hook := range []*metricsHook{normal, first, second} {
+		hook.OnBrokerWrite(meta, 0, 12, 0, 0, nil)
+	}
+	cleanSnapshotProducerMetrics(id, "0")
+	require.False(t, snapshotRequestsInFlight.DeleteLabelValues(id.Keyspace(), id.Name(), "0", "1"))
+	require.Equal(t, float64(1), testutil.ToFloat64(second.broker(1).requestsInFlight))
+	require.Equal(t, float64(1), testutil.ToFloat64(normal.broker(1).requestsInFlight))
+	require.True(t, snapshotRequestsInFlight.DeleteLabelValues(id.Keyspace(), id.Name(), "1", "1"))
+	require.True(t, requestsInFlightGauge.DeleteLabelValues(id.Keyspace(), id.Name(), "1"))
+}

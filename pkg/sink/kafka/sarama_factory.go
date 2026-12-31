@@ -179,12 +179,16 @@ func (f *saramaFactory) AsyncProducer(ctx context.Context) (AsyncProducer, error
 		client:       client,
 		statistics:   f.statistics,
 		producer:     p,
+		closeDone:    make(chan struct{}),
 		changefeedID: f.changefeedID,
 		closed:       atomic.NewBool(false),
 	}, nil
 }
 
 func (f *saramaFactory) MetricsCollector(adminClient AdminClient) MetricsCollector {
+	if f.option.snapshotWorker != "" {
+		return &snapshotSaramaCollector{factory: f, admin: adminClient}
+	}
 	return &saramaMetricsCollector{
 		changefeedID: f.changefeedID,
 		adminClient:  adminClient,
