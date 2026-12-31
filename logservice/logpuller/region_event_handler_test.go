@@ -17,6 +17,7 @@ import (
 	"context"
 	"math"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/pingcap/kvproto/pkg/cdcpb"
@@ -25,6 +26,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/common"
 	"github.com/pingcap/ticdc/utils/dynstream"
 	"github.com/stretchr/testify/require"
+	"github.com/tikv/client-go/v2/oracle"
 	"github.com/tikv/client-go/v2/tikv"
 )
 
@@ -374,3 +376,222 @@ func TestHandleResolvedTsThrottled(t *testing.T) {
 
 	require.Equal(t, uint64(200), handleResolvedTs(span, state, 300))
 }
+<<<<<<< HEAD
+=======
+
+func TestRepeatedStartTsDoesNotPostponeLockResolution(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		startTs := oracle.GoTimeToTS(time.Now().Add(-time.Minute))
+		tasks := make(chan resolveLockTask, 2)
+		span := newSubscribedSpan(t.Context(), newResolveLockRateLimiter(), tasks, 1,
+			heartbeatpb.TableSpan{TableID: 1, StartKey: []byte("a"), EndKey: []byte("z")},
+			startTs, nil, nil, 100, false, pdutil.NewClock4Test(), 30*time.Minute)
+		newRegion := func(id uint64, start, end string) *regionFeedState {
+			r := span.rangeLock.LockRange(t.Context(), []byte(start), []byte(end), id, 1)
+			require.Equal(t, regionlock.LockRangeStatusSuccess, r.Status)
+			state := newRegionFeedState(regionInfo{
+				verID:            tikv.NewRegionVerID(id, 1, 1),
+				span:             heartbeatpb.TableSpan{StartKey: []byte(start), EndKey: []byte(end)},
+				subscribedSpan:   span,
+				lockedRangeState: r.LockedRangeState,
+			}, uint64(span.subID), nil, nil, nil)
+			span.markRegionInitialized(state)
+			return state
+		}
+		slow := newRegion(1, "a", "m")
+		fast := newRegion(2, "m", "z")
+
+		// One Region is stuck at startTs. Updates from the other Region keep
+		// reporting the same initial timestamp past the lock resolution fence.
+		for range resolveLockFence/time.Second + 1 {
+			time.Sleep(time.Second)
+			require.Equal(t, startTs, handleResolvedTs(span, fast, oracle.GoTimeToTS(time.Now())))
+		}
+		require.True(t, span.priorityPolicy.everCaughtUp.Load())
+		now := time.Now()
+		target := getResolvedTargetTs(span, now, oracle.GoTimeToTS(now))
+		require.Greater(t, target, startTs)
+		span.resolveStaleLocks(target)
+		require.Len(t, tasks, 1)
+		require.Equal(t, slow.getRegionID(), (<-tasks).regionID)
+
+		// Actual progress restarts the timer even while the span is still behind.
+		time.Sleep(time.Second)
+		now = time.Now()
+		next := oracle.GoTimeToTS(now.Add(-30 * time.Second))
+		require.Equal(t, next, handleResolvedTs(span, slow, next))
+		require.Zero(t, getResolvedTargetTs(span, now, oracle.GoTimeToTS(now)))
+	})
+}
+
+func TestHandleEntriesReleasesMemoryAfterDownstreamCallback(t *testing.T) {
+	quota := newMemoryQuotaController(1024, 8)
+	span := newTestQuotaSpan(1)
+	callbackCh := make(chan func(), 1)
+	span.consumeKVEvents = func(_ []common.RawKVEntry, callback func()) bool {
+		callbackCh <- callback
+		return true
+	}
+	span.advanceResolvedTs = func(uint64) {}
+
+	lockedState := &regionlock.LockedRangeState{}
+	lockedState.ResolvedTs.Store(100)
+	state := &regionFeedState{
+		region: regionInfo{
+			verID:            tikv.NewRegionVerID(1, 1, 1),
+			rpcCtx:           &tikv.RPCContext{},
+			subscribedSpan:   span,
+			lockedRangeState: lockedState,
+		},
+	}
+	require.True(t, quota.AcquireEvent(context.Background(), span, 10))
+	handler := &regionEventHandler{eventSink: &regionEventSink{
+		ds:          newMockRegionEventSinkStream(),
+		memoryQuota: quota,
+	}}
+
+	await := handler.Handle(span, regionEvent{
+		states:      []*regionFeedState{state},
+		memoryBytes: 10,
+		entries: &cdcpb.Event_Entries_{Entries: &cdcpb.Event_Entries{
+			Entries: []*cdcpb.Event_Row{{
+				Type:     cdcpb.Event_COMMITTED,
+				OpType:   cdcpb.Event_Row_PUT,
+				CommitTs: 101,
+			}},
+		}},
+	})
+	require.True(t, await)
+	quotaState := getMemoryQuotaTestState(quota)
+	require.Equal(t, uint64(10), quotaState.used)
+
+	callback := <-callbackCh
+	callback()
+	quotaState = getMemoryQuotaTestState(quota)
+	require.Zero(t, quotaState.used)
+}
+
+func TestRegionEventHandlerInitializedResetsRecoveryState(t *testing.T) {
+	span := &subscribedSpan{
+		subID:             1,
+		span:              heartbeatpb.TableSpan{TableID: 1},
+		advanceResolvedTs: func(uint64) {},
+	}
+	failureHandler := newRegionFailureHandler(nil, func(*subscribedSpan) {}, func(context.Context, regionInfo) {}, func(context.Context, rangeTask) {})
+	key := newRegionRecoveryKey(span.subID, span.span)
+	failureHandler.recovery.states[key] = &regionRecoveryState{}
+
+	region := newRegionInfo(tikv.NewRegionVerID(1, 1, 1), span.span, nil, span, false)
+	region.lockedRangeState = &regionlock.LockedRangeState{}
+	region.rpcCtx = &tikv.RPCContext{Addr: "store-1"}
+	state := newRegionFeedState(region, uint64(span.subID), &regionRequestWorker{tracker: newRegionTracker()}, nil, func(state *regionFeedState) {
+		failureHandler.resetRegionRecovery(state.region)
+	})
+
+	handler := &regionEventHandler{
+		eventSink:      &regionEventSink{memoryQuota: newMemoryQuotaController(0, 0)},
+		failureHandler: failureHandler,
+	}
+	handler.Handle(span, regionEvent{
+		states: []*regionFeedState{state},
+		entries: &cdcpb.Event_Entries_{
+			Entries: &cdcpb.Event_Entries{
+				Entries: []*cdcpb.Event_Row{{Type: cdcpb.Event_INITIALIZED}},
+			},
+		},
+	})
+
+	failureHandler.recovery.Lock()
+	_, ok := failureHandler.recovery.states[key]
+	failureHandler.recovery.Unlock()
+	require.False(t, ok)
+}
+
+func TestOnDropInvalidEventReleasesMemory(t *testing.T) {
+	testCases := []struct {
+		name   string
+		states []*regionFeedState
+	}{
+		{name: "empty states"},
+		{name: "nil state", states: []*regionFeedState{nil}},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			quota := newMemoryQuotaController(1024, 8)
+			span := newTestQuotaSpan(1)
+			require.True(t, quota.AcquireEvent(context.Background(), span, 10))
+			handler := &regionEventHandler{eventSink: &regionEventSink{memoryQuota: quota}}
+
+			require.NotPanics(t, func() {
+				handler.OnDrop(regionEvent{states: testCase.states, memoryBytes: 10})
+			})
+			require.Zero(t, getMemoryQuotaTestState(quota).used)
+		})
+	}
+}
+
+func TestOnDropLogsOnlyForActiveSubscription(t *testing.T) {
+	core, observedLogs := observer.New(zapcore.WarnLevel)
+	restore := log.ReplaceGlobals(zap.New(core), nil)
+	t.Cleanup(restore)
+
+	quota := newMemoryQuotaController(1024, 8)
+	span := newTestQuotaSpan(1)
+	state := &regionFeedState{
+		region: regionInfo{
+			verID:          tikv.NewRegionVerID(2, 1, 1),
+			subscribedSpan: span,
+		},
+		requestID: uint64(span.subID),
+		worker:    &regionRequestWorker{workerID: 3},
+	}
+	handler := &regionEventHandler{eventSink: &regionEventSink{memoryQuota: quota}}
+
+	span.stopped.Store(true)
+	handler.OnDrop(regionEvent{states: []*regionFeedState{state}})
+	require.Zero(t, observedLogs.FilterMessage("drop region event").Len())
+
+	span.stopped.Store(false)
+	handler.OnDrop(regionEvent{states: []*regionFeedState{state}})
+	entries := observedLogs.FilterMessage("drop region event").All()
+	require.Len(t, entries, 1)
+	require.Equal(t, uint64(span.subID), entries[0].ContextMap()["subscriptionID"])
+}
+
+func TestSpanInitializedAfterFullRangeCoverage(t *testing.T) {
+	const startTs = 100
+	span := &subscribedSpan{
+		subID:   1,
+		startTs: startTs,
+		span: heartbeatpb.TableSpan{
+			StartKey: []byte("a"),
+			EndKey:   []byte("z"),
+		},
+	}
+	firstState := newRegionFeedState(regionInfo{
+		verID: tikv.NewRegionVerID(1, 1, 1),
+		span: heartbeatpb.TableSpan{
+			StartKey: []byte("a"),
+			EndKey:   []byte("m"),
+		},
+		subscribedSpan:   span,
+		lockedRangeState: &regionlock.LockedRangeState{},
+	}, uint64(span.subID), &regionRequestWorker{}, nil, nil)
+	secondState := newRegionFeedState(regionInfo{
+		verID: tikv.NewRegionVerID(2, 1, 1),
+		span: heartbeatpb.TableSpan{
+			StartKey: []byte("m"),
+			EndKey:   []byte("z"),
+		},
+		subscribedSpan:   span,
+		lockedRangeState: &regionlock.LockedRangeState{},
+	}, uint64(span.subID), &regionRequestWorker{}, nil, nil)
+
+	span.markRegionInitialized(firstState)
+	require.False(t, span.initialized.Load())
+
+	span.markRegionInitialized(secondState)
+	require.True(t, span.initialized.Load())
+}
+>>>>>>> c8800a677 (logpuller: resolve stale locks when progress stalls at startTs (#7244))
