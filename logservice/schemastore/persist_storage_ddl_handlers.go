@@ -1241,11 +1241,28 @@ func buildPersistedDDLEventForRenameTables(args buildPersistedDDLEventFuncArgs) 
 	}
 
 	var querys []string
+	retained := make([]*model.TableInfo, 0, len(multipleTableInfos))
 	for i, info := range renameTableInfos {
+		if multipleTableInfos[i].IsSequence() {
+			continue
+		}
+		// A mixed job admitted because of a trailing system sequence may
+		// also rename ordinary tables within a system database. Those
+		// tables are absent from the catalog as well.
+		target := args.databaseMap[info.NewSchemaID]
+		if target == nil {
+			if filter.IsSysSchema(info.OldSchemaName.O) && (info.OldSchemaID == info.NewSchemaID ||
+				(info.NewSchemaID == args.job.SchemaID && filter.IsSysSchema(args.job.SchemaName)) ||
+				(queryParsed && filter.IsSysSchema(queryInfos[i].newSchemaName))) {
+				continue
+			}
+			return PersistedDDLEvent{}, cerror.ErrSnapshotSchemaNotFound.GenWithStackByArgs(info.NewSchemaID)
+		}
+		retained = append(retained, multipleTableInfos[i])
 		oldSchemaID := info.OldSchemaID
 		oldSchemaName := info.OldSchemaName.O
 		oldTableName := info.OldTableName.O
-		newSchemaName := getSchemaName(args.databaseMap, info.NewSchemaID)
+		newSchemaName := target.Name
 		newTableName := info.NewTableName.O
 		if queryParsed {
 			queryInfo := queryInfos[i]
@@ -1273,6 +1290,18 @@ func buildPersistedDDLEventForRenameTables(args buildPersistedDDLEventFuncArgs) 
 			common.QuoteSchema(newSchemaName, newTableName)))
 	}
 
+	if len(retained) == 0 {
+		return event, nil
+	}
+	if n := len(retained); n != len(multipleTableInfos) {
+		// TiDB takes the table ID from the first pair and the definition
+		// and schema from the last pair. Both may refer to a sequence.
+		multipleTableInfos = retained
+		event.TableID = retained[0].ID
+		event.TableInfo = retained[n-1]
+		event.SchemaID = event.SchemaIDs[n-1]
+		event.SchemaName = event.SchemaNames[n-1]
+	}
 	event.Query = strings.Join(querys, "")
 	event.MultipleTableInfos = multipleTableInfos
 	// we have to reverse MultipleTableInfos to get correct schema name

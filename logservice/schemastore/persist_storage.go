@@ -835,6 +835,10 @@ func (p *persistentStorage) handleDDLJob(job *model.Job) error {
 
 	p.mu.Unlock()
 
+	if job.Type == model.ActionRenameTables && len(ddlEvent.MultipleTableInfos) == 0 {
+		return nil
+	}
+
 	// Bind view dependencies to the catalog at this DDL's commit, before storing
 	// the SQL. Current in-memory metadata omits newly created views, and replay
 	// must not depend on the latest catalog or on a changefeed's route rules.
@@ -946,6 +950,10 @@ func shouldSkipDDL(job *model.Job, tableMap map[int64]*BasicTableInfo) bool {
 				zap.Uint64("finishedTs", job.BinlogInfo.FinishedTS))
 			return true
 		}
+	// Sequences are absent from the table catalog. Mixed statements
+	// still need to apply the other rename pairs.
+	case model.ActionRenameTable:
+		return job.BinlogInfo.TableInfo != nil && job.BinlogInfo.TableInfo.IsSequence()
 	// DDLs ignored
 	case model.ActionLockTable,
 		model.ActionUnlockTable,

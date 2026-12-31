@@ -33,6 +33,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/ordering"
 	"github.com/pingcap/ticdc/pkg/pdutil"
 	"github.com/pingcap/ticdc/pkg/txnutil/gc"
+	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/tikv/client-go/v2/oracle"
 	pd "github.com/tikv/pd/client"
 	"go.uber.org/zap"
@@ -276,8 +277,22 @@ func (s *keyspaceSchemaStore) writeDDLEvent(ddlEvent DDLJobWithCommitTs) {
 		}
 	}
 
-	if !filter.IsSysSchema(ddlEvent.Job.SchemaName) {
+	job := ddlEvent.Job
+	if !filter.IsSysSchema(job.SchemaName) {
 		s.unsortedCache.addDDLEvent(ddlEvent)
+		return
+	}
+	// A trailing sequence can give a mixed rename a system schema.
+	if job.Type == model.ActionRenameTables && job.BinlogInfo != nil {
+		infos := job.BinlogInfo.MultipleTableInfos
+		if len(infos) > 1 && infos[len(infos)-1].IsSequence() {
+			for _, involved := range job.InvolvingSchemaInfo {
+				if !filter.IsSysSchema(involved.Database) {
+					s.unsortedCache.addDDLEvent(ddlEvent)
+					return
+				}
+			}
+		}
 	}
 }
 

@@ -716,3 +716,62 @@ func TestGetAllPhysicalTablesReturnsSnapshotLostByGCError(t *testing.T) {
 	require.Contains(t, err.Error(), "checkpoint-ts 99 is earlier than or equal to GC safepoint at 100")
 	require.NotContains(t, err.Error(), "%!d")
 }
+
+func TestRenameSkipsSequences(t *testing.T) {
+	p := newPersistentStorageForTest(t.TempDir(), []mockDBInfo{{
+		dbInfo: &model.DBInfo{ID: 1, Name: ast.NewCIStr("shop")},
+		tables: []*model.TableInfo{newEligibleTableInfoForTest(20, "t")},
+	}, {dbInfo: &model.DBInfo{ID: 2, Name: ast.NewCIStr("archive")}}})
+	defer p.close()
+
+	single := buildRenameTableJobForTest(1, 21, "s2", 100, &model.InvolvingSchemaInfo{Database: "shop", Table: "s"})
+	single.Query = "RENAME TABLE s TO s2"
+	single.BinlogInfo.TableInfo.Sequence = &model.SequenceInfo{}
+	require.NoError(t, p.handleDDLJob(single))
+
+	sequences := buildRenameTablesJobForTest(
+		[]int64{1, 1}, []int64{1, 1}, []int64{21, 22},
+		[]string{"shop", "shop"}, []string{"s2", "u"}, []string{"s3", "u2"}, 110)
+	sequences.Query = "RENAME TABLE s2 TO s3, u TO u2"
+	for _, info := range sequences.BinlogInfo.MultipleTableInfos {
+		info.Sequence = &model.SequenceInfo{}
+	}
+	require.NoError(t, p.handleDDLJob(sequences))
+	require.Empty(t, p.tableTriggerDDLHistory)
+
+	mixed := buildRenameTablesJobForTest(
+		[]int64{1, 1, 1, 3, 3}, []int64{1, 1, 2, 3, 3}, []int64{21, 23, 20, 24, 22},
+		[]string{"shop", "shop", "shop", "mysql", "mysql"}, []string{"s3", "v", "t", "a", "u2"}, []string{"s4", "v2", "t2", "b", "u3"}, 120)
+	mixed.Query = "RENAME TABLE s3 TO s4, v TO v2, t TO archive.t2, mysql.a TO mysql.b, mysql.u2 TO mysql.u3"
+	// TiDB takes the table ID from the first pair and schema from the last.
+	mixed.SchemaID, mixed.SchemaName, mixed.TableID = 3, "mysql", 21
+	mixed.InvolvingSchemaInfo = []model.InvolvingSchemaInfo{{Database: "shop"}, {Database: "archive"}, {Database: "mysql"}}
+	infos := mixed.BinlogInfo.MultipleTableInfos
+	infos[0].Sequence, infos[4].Sequence = &model.SequenceInfo{}, &model.SequenceInfo{}
+	infos[1].View = &model.ViewInfo{}
+	mixed.FinishMultipleTableJob(model.JobStateDone, model.StatePublic, 3, infos)
+	store := &keyspaceSchemaStore{ctx: t.Context(), pdClock: pdutil.NewClock4Test(), dataStorage: p, unsortedCache: newDDLCache()}
+	store.writeDDLEvent(DDLJobWithCommitTs{Job: mixed, CommitTs: 120})
+	store.pendingResolvedTs.Store(120)
+	store.tryUpdateResolvedTs()
+	require.Len(t, p.tableMap, 1)
+	require.Equal(t, "t2", p.tableMap[20].Name)
+	require.EqualValues(t, 2, p.tableMap[20].SchemaID)
+	require.Len(t, p.tablesDDLHistory, 1)
+	require.Equal(t, []uint64{120}, p.tablesDDLHistory[20])
+
+	events, err := p.fetchTableTriggerDDLEvents(nil, nil, 0, 120, 5)
+	require.NoError(t, err)
+	require.Len(t, events, 1)
+	event := events[0]
+	require.EqualValues(t, 2, event.SchemaID)
+	require.EqualValues(t, 20, event.TableInfo.TableName.TableID)
+	require.Equal(t, []int64{common.DDLSpanTableID, 20}, event.BlockedTables.TableIDs)
+	require.Equal(t, "RENAME TABLE `shop`.`v` TO `shop`.`v2`;RENAME TABLE `shop`.`t` TO `archive`.`t2`;", event.Query)
+	split := event.GetEvents()
+	require.Len(t, split, 2)
+	require.Equal(t, "v", split[0].ExtraTableName)
+	require.Equal(t, "v2", split[0].TableName)
+	require.Equal(t, "t", split[1].ExtraTableName)
+	require.Equal(t, "t2", split[1].TableName)
+}
