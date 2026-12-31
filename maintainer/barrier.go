@@ -257,7 +257,10 @@ func (b *Barrier) handleBootstrapResponse(bootstrapRespMap map[node.ID]*heartbea
 				// only the trigger can write, so a table is already passing.
 				event.selected.Store(true)
 				id := common.NewDispatcherIDFromPB(span.ID)
-				if !b.spanController.IsDDLDispatcher(id) && slices.Contains(blockState.BlockTables.GetTableIDs(), common.DDLSpanTableID) {
+				tables := blockState.BlockTables
+				triggerWrites := tables != nil && (tables.InfluenceType == heartbeatpb.InfluenceType_DB ||
+					tables.InfluenceType == heartbeatpb.InfluenceType_All || slices.Contains(tables.TableIDs, common.DDLSpanTableID))
+				if triggerWrites && !b.spanController.IsDDLDispatcher(id) {
 					event.writerDispatcherAdvanced = true
 				} else {
 					event.writerDispatcher = id

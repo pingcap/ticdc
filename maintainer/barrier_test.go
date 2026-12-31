@@ -2412,3 +2412,31 @@ func TestBootstrapPassInFlight(t *testing.T) {
 		})
 	}
 }
+
+func TestBootstrapFanoutPassInFlight(t *testing.T) {
+	for _, scope := range []heartbeatpb.InfluenceType{heartbeatpb.InfluenceType_DB, heartbeatpb.InfluenceType_All} {
+		t.Run(scope.String(), func(t *testing.T) {
+			b, _, cf, _, table, _ := newBarrierRoutePrecheckTestFixture(t, nil)
+			state := &heartbeatpb.State{
+				IsBlocked: true, BlockTs: 100, Stage: heartbeatpb.BlockStage_WRITING,
+				BlockTables: &heartbeatpb.InfluencedTables{InfluenceType: scope, SchemaID: 1},
+			}
+			if scope == heartbeatpb.InfluenceType_DB {
+				state.NeedDroppedTables = state.BlockTables
+			}
+			b = NewBarrier(b.spanController, b.operatorController, true, map[node.ID]*heartbeatpb.MaintainerBootstrapResponse{
+				"node1": {ChangefeedID: cf.ToPB(), Spans: []*heartbeatpb.BootstrapTableSpan{{ID: table.ToPB(), BlockState: state}}},
+			}, common.DefaultMode, nil)
+			event, ok := b.blockedEvents.Get(getEventKey(100, false))
+			require.True(t, ok)
+			require.True(t, event.writerDispatcherAdvanced)
+			require.NotEqual(t, table, event.writerDispatcher)
+			if scope == heartbeatpb.InfluenceType_DB {
+				msgs := b.Resend()
+				require.Len(t, msgs, 1)
+				status := msgs[0].Message[0].(*heartbeatpb.HeartBeatResponse).DispatcherStatuses[0]
+				require.Equal(t, heartbeatpb.Action_Pass, status.Action.Action)
+			}
+		})
+	}
+}
