@@ -85,6 +85,8 @@ type Maintainer struct {
 		*heartbeatpb.Watermark
 	}
 
+	// checkpointAdmissionMu protects sampling/publication from DDL admission.
+	checkpointAdmissionMu sync.Mutex
 	checkpointTsByCapture *WatermarkCaptureMap
 
 	scheduleState atomic.Int32
@@ -682,12 +684,14 @@ func (m *Maintainer) handleRedoMetaTsMessage(ctx context.Context) {
 				break
 			}
 			needUpdate := false
+			m.checkpointAdmissionMu.Lock()
 			redoWatermark, canUpdate := m.calculateNewRedoCheckpointTs()
 			if canUpdate {
 				// Keep the redo scheduling baseline aligned with the redo pipeline checkpoint.
 				// Recreated redo dispatchers clamp their startTs to this controller owned value.
 				m.controller.redoSpanController.AdvanceMaintainerCommittedCheckpointTs(redoWatermark.CheckpointTs)
 			}
+			m.checkpointAdmissionMu.Unlock()
 			if canUpdate && m.redoMetaTs.ResolvedTs < redoWatermark.CheckpointTs {
 				m.redoMetaTs.ResolvedTs = redoWatermark.CheckpointTs
 				needUpdate = true
@@ -752,6 +756,7 @@ func (m *Maintainer) calCheckpointTs(ctx context.Context) {
 		m.checkNodeChanged()
 
 		// CRITICAL SECTION: Calculate checkpointTs with proper ordering to prevent race condition
+		m.checkpointAdmissionMu.Lock()
 		newWatermark, canUpdate := m.calculateNewCheckpointTs()
 		if canUpdate {
 			m.controller.spanController.AdvanceMaintainerCommittedCheckpointTs(newWatermark.CheckpointTs)
@@ -761,6 +766,7 @@ func (m *Maintainer) calCheckpointTs(ctx context.Context) {
 			}
 			m.updateMetrics()
 		}
+		m.checkpointAdmissionMu.Unlock()
 	}
 }
 
@@ -790,6 +796,9 @@ func (m *Maintainer) calculateNewCheckpointTs() (*heartbeatpb.Watermark, bool) {
 	// Step 1: Get current operator and barrier constraints first
 	newWatermark := heartbeatpb.NewMaxWatermark()
 	minCheckpointTsForScheduler := m.controller.GetMinCheckpointTs(newWatermark.CheckpointTs)
+	failpoint.Inject("afterCheckpointSchedulerConstraint", func() {
+		failpoint.Call("github.com/pingcap/ticdc/maintainer/afterCheckpointSchedulerConstraint", m)
+	})
 	minCheckpointTsForBarrier := m.controller.barrier.GetMinBlockedCheckpointTsForNewTables(newWatermark.CheckpointTs)
 
 	// Step 2: Apply heartbeat constraints from all nodes
@@ -1071,6 +1080,8 @@ func (m *Maintainer) onBlockStateRequest(msg *messaging.TargetMessage) {
 		return
 	}
 
+	m.checkpointAdmissionMu.Lock()
+	defer m.checkpointAdmissionMu.Unlock()
 	var ackMsg []*messaging.TargetMessage
 	if common.IsDefaultMode(req.Mode) {
 		ackMsg = m.controller.barrier.HandleStatus(msg.From, req)
@@ -1256,6 +1267,8 @@ func (m *Maintainer) onMaintainerCloseResponse(from node.ID, response *heartbeat
 }
 
 func (m *Maintainer) handleResendMessage() {
+	m.checkpointAdmissionMu.Lock()
+	defer m.checkpointAdmissionMu.Unlock()
 	// resend closing message
 	if m.removing.Load() {
 		// After RemoveMaintainer starts, the old maintainer must stop resending bootstrap/barrier

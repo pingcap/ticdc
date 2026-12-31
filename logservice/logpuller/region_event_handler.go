@@ -320,10 +320,16 @@ func handleEventEntries(span *subscribedSpan, state *regionFeedState, entries *c
 				zap.Uint64("regionID", regionID),
 				zap.Uint64("requestID", state.requestID))
 			for _, cachedEvent := range state.matcher.matchCachedRow(true) {
+				if cachedEvent.CommitTs <= span.startTs {
+					continue
+				}
 				span.kvEventsCache = append(span.kvEventsCache, assembleRowEvent(regionID, cachedEvent))
 			}
 			state.matcher.matchCachedRollbackRow(true)
 		case cdcpb.Event_COMMITTED:
+			if entry.CommitTs <= span.startTs {
+				continue
+			}
 			resolvedTs := state.getLastResolvedTs()
 			if entry.CommitTs <= resolvedTs {
 				log.Panic("commit ts must be greater than resolved ts",
@@ -339,10 +345,23 @@ func handleEventEntries(span *subscribedSpan, state *regionFeedState, entries *c
 		case cdcpb.Event_PREWRITE:
 			state.matcher.putPrewriteRow(entry)
 		case cdcpb.Event_COMMIT:
-			// NOTE: matchRow should always be called even if the event is stale.
-			if !state.matcher.matchRow(entry, state.isInitialized()) {
-				if !state.isInitialized() {
-					state.matcher.cacheCommitRow(entry)
+			// Match even historical commits to release prewrites. During the
+			// initial scan a prewrite may arrive after its commit.
+			initialized := state.isInitialized()
+			matched := state.matcher.matchRow(entry, initialized)
+			if !matched && !initialized {
+				state.matcher.cacheCommitRow(entry)
+				continue
+			}
+			if entry.CommitTs <= span.startTs {
+				continue
+			}
+			resolvedTs := state.getLastResolvedTs()
+			if !matched {
+				// BR can import historical writes without a prewrite even
+				// after subscription. They cannot be new transactions in
+				// a range TiKV has already resolved for this region.
+				if entry.CommitTs <= resolvedTs {
 					continue
 				}
 				log.Fatal("prewrite not match",
@@ -354,14 +373,6 @@ func handleEventEntries(span *subscribedSpan, state *regionFeedState, entries *c
 					zap.String("key", util.RedactKey(entry.GetKey())))
 			}
 
-			// TiKV can send events with StartTs/CommitTs less than startTs.
-			isStaleEvent := entry.CommitTs <= span.startTs
-			if isStaleEvent {
-				continue
-			}
-
-			// NOTE: state.getLastResolvedTs() will never less than startTs.
-			resolvedTs := state.getLastResolvedTs()
 			if entry.CommitTs <= resolvedTs {
 				log.Panic("commit ts must be greater than resolved ts",
 					zap.Int64("tableID", span.span.TableID),

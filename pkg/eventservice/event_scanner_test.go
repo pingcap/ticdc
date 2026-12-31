@@ -1293,6 +1293,61 @@ func TestEventScannerRetriesLargeTxnDrainAfterDecodeError(t *testing.T) {
 	require.Nil(t, disp.getLargeTxnState())
 }
 
+func TestPitrScanAcrossReadmission(t *testing.T) {
+	helper := event.NewEventTestHelper(t)
+	defer helper.Close()
+	create, rows := genEvents(helper, "create table test.pitr(id int primary key)",
+		"insert into test.pitr values (1)", "insert into test.pitr values (2)")
+	require.Len(t, rows, 2)
+	remove := rows[0].CRTs + 1
+	admit := remove + 10
+	unlock := admit + 10
+	rows[1].StartTs, rows[1].CRTs = unlock, unlock+1
+
+	// The old write is still buffered when the refresh arrives. Registration
+	// of the replacement can lag the first post-unlock write. In both cases
+	// the event store already contains both writes when scanning begins.
+	for _, tc := range []struct {
+		start, end, want uint64
+	}{
+		{create.FinishedTs, remove, rows[0].CRTs},
+		{admit, unlock + 2, rows[1].CRTs},
+		{unlock, unlock + 2, rows[1].CRTs},
+	} {
+		broker, _, _, _ := newEventBrokerForTest()
+		broker.close()
+		info := newMockDispatcherInfoForTest(t)
+		info.startTs = tc.start
+		info.span.TableID = create.GetTableID()
+		id := info.GetTableSpan().TableID
+		schemas := broker.schemaStore.(*mockSchemaStore)
+		schemas.AppendDDLEvent(id, create)
+		if tc.end == remove {
+			schemas.DeleteTable(id, remove)
+		}
+		disp := newDispatcherStat(info, 1, 1, nil, broker.getOrSetChangefeedStatus(info))
+		makeDispatcherReady(disp)
+		require.NoError(t, broker.addDispatcher(info))
+		require.NoError(t, broker.eventStore.(*mockEventStore).AppendEvents(info.GetID(), unlock+2, rows...))
+		disp.receivedResolvedTs.Store(tc.end)
+		ok, request := broker.getScanTaskRequest(disp)
+		require.True(t, ok)
+		scanner := newEventScanner(broker.eventStore, schemas, event.NewMounter(time.UTC, &integrity.Config{}), 0)
+		_, events, _, interrupted, err := scanner.scan(t.Context(), disp, request, scanLimit{maxDMLBytes: 10000})
+		require.NoError(t, err)
+		require.False(t, interrupted)
+		var commits []uint64
+		for _, e := range events {
+			if batch, ok := e.(*event.BatchDMLEvent); ok {
+				for _, dml := range batch.DMLEvents {
+					commits = append(commits, dml.GetCommitTs())
+				}
+			}
+		}
+		require.Equal(t, []uint64{tc.want}, commits)
+	}
+}
+
 // Test the case where some DMLs have commit timestamps newer than the table's delete version
 func TestEventScannerWithDeleteTable(t *testing.T) {
 	broker, _, _, _ := newEventBrokerForTest()

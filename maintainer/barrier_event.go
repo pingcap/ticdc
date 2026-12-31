@@ -14,6 +14,7 @@
 package maintainer
 
 import (
+	"slices"
 	"time"
 
 	"github.com/pingcap/log"
@@ -53,6 +54,9 @@ type BarrierEvent struct {
 	tableTriggerDispatcherRelated bool
 	writerDispatcher              common.DispatcherID
 	writerDispatcherAdvanced      bool
+	// A surviving dispatcher can prove the write completed before the
+	// restarted trigger replays the corresponding table admissions.
+	restorePending bool
 
 	blockedDispatchers *heartbeatpb.InfluencedTables
 	dropDispatchers    *heartbeatpb.InfluencedTables
@@ -336,17 +340,7 @@ func (be *BarrierEvent) scheduleBlockEvent() {
 		}
 	}
 	for _, add := range be.newTables {
-		log.Info("add new table",
-			zap.Uint64("commitTs", be.commitTs),
-			zap.String("changefeed", be.cfID.Name()),
-			zap.Int64("schema", add.SchemaID),
-			zap.Int64("table", add.TableID),
-			zap.Int64("mode", be.mode))
-		be.spanController.AddNewTable(commonEvent.Table{
-			SchemaID:  add.SchemaID,
-			TableID:   add.TableID,
-			Splitable: add.Splitable,
-		}, be.commitTs)
+		be.addNewTable(add)
 	}
 
 	for _, change := range be.schemaIDChange {
@@ -359,6 +353,38 @@ func (be *BarrierEvent) scheduleBlockEvent() {
 			zap.Int64("mode", be.mode))
 		be.spanController.UpdateSchemaID(change.TableID, change.NewSchemaID)
 	}
+}
+
+// Replaying the entire schedule could remove current spans or undo later
+// schema changes. Only replace restored tables missing after bootstrap.
+func (be *BarrierEvent) restoreMissingTables() bool {
+	for _, table := range be.newTables {
+		if !table.Restored || be.spanController.IsTableExists(table.TableID) {
+			continue
+		}
+		be.addNewTable(table)
+		if !be.spanController.IsTableExists(table.TableID) {
+			// Admission rejected the start timestamp. Retain the checkpoint fence.
+			return false
+		}
+	}
+	be.restorePending = false
+	return true
+}
+
+func (be *BarrierEvent) addNewTable(add *heartbeatpb.Table) {
+	log.Info("add new table",
+		zap.Uint64("commitTs", be.commitTs),
+		zap.String("changefeed", be.cfID.Name()),
+		zap.Int64("schema", add.SchemaID),
+		zap.Int64("table", add.TableID),
+		zap.Int64("mode", be.mode))
+	be.spanController.AddNewTable(commonEvent.Table{
+		SchemaID:  add.SchemaID,
+		TableID:   add.TableID,
+		Splitable: add.Splitable,
+		Restored:  add.Restored,
+	}, be.commitTs)
 }
 
 func (be *BarrierEvent) markTableDone(tableID int64) {
@@ -569,6 +595,7 @@ func (be *BarrierEvent) recoverFromDDLCompletion(replication *replica.SpanReplic
 		return false
 	}
 	if !be.selected.Load() {
+		be.restorePending = slices.ContainsFunc(be.newTables, (*heartbeatpb.Table).GetRestored)
 		// WAITING coverage proves readiness to write, not completion of PASS.
 		// Rebuild completion coverage so surviving WAITING dispatchers cannot
 		// make checkEventFinish remove the barrier before they receive PASS.

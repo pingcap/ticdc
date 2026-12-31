@@ -1244,3 +1244,19 @@ func TestViewCTECorrelatedScope(t *testing.T) {
 		})
 	}
 }
+
+func TestRouteMetadataOnlyRefresh(t *testing.T) {
+	router := newTestRouter(t, false, []*config.DispatchRule{{Matcher: []string{"shop.orders"}, TargetSchema: "archive", TargetTable: "history"}})
+	refresh := &event.DDLEvent{Type: byte(model.ActionRefreshMeta), NotSync: true, FinishedTs: 100, SchemaName: "shop", TableName: "orders"}
+	routed, err := router.ApplyToDDLEvent(refresh)
+	require.NoError(t, err)
+	require.Empty(t, routed.Query)
+	require.True(t, routed.NotSync)
+	require.Equal(t, "archive", routed.GetTargetSchemaName())
+	require.Equal(t, "history", routed.GetTargetTableName())
+	require.Equal(t, "orders", refresh.GetTargetTableName())
+	trigger := &event.DDLEvent{Type: byte(model.ActionRefreshMeta), NotSync: true, FinishedTs: 100}
+	routed, err = router.ApplyToDDLEvent(trigger)
+	require.NoError(t, err)
+	require.Same(t, trigger, routed)
+}

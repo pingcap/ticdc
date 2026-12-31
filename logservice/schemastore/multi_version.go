@@ -128,6 +128,9 @@ func (v *versionedTableInfoStore) getTableInfo(ts uint64) (*common.TableInfo, er
 			zap.Any("infos", v.infos))
 		return nil, errors.New("no version found")
 	}
+	if v.infos[target-1].Info == nil {
+		return nil, &TableDeletedError{}
+	}
 	return v.infos[target-1].Info, nil
 }
 
@@ -207,7 +210,13 @@ func (v *versionedTableInfoStore) doApplyDDL(event *PersistedDDLEvent) {
 	tableInfo, deleted := handler.extractTableInfoFunc(event, v.tableID)
 	if tableInfo != nil {
 		switch ddlType {
-		case model.ActionRecoverTable, model.ActionRecoverSchema:
+		case model.ActionRecoverTable, model.ActionRecoverSchema, model.ActionRefreshMeta,
+			model.ActionRenameTable, model.ActionRenameTables:
+			// Preserve the deleted interval on recovery or when an ID
+			// returns from a system schema under a new name.
+			if v.deleteVersion < event.FinishedTs {
+				v.infos = append(v.infos, &tableInfoItem{Version: v.deleteVersion})
+			}
 			v.deleteVersion = math.MaxUint64
 		default:
 			assertNonDeleted(v)

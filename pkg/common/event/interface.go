@@ -170,6 +170,7 @@ func ToTablesPB(tables []Table) []*heartbeatpb.Table {
 			TableID:   t.TableID,
 			SchemaID:  t.SchemaID,
 			Splitable: t.Splitable,
+			Restored:  t.Restored,
 		}
 	}
 	return res
@@ -181,10 +182,14 @@ type SchemaTableName struct {
 }
 
 type Table struct {
+	Restored         bool  `msg:"-"`
 	SchemaID         int64 `msg:"-"`
 	TableID          int64 `msg:"table"`
 	Splitable        bool  `msg:"-"` // whether the table is eligible for split
 	*SchemaTableName `msg:"-"`
+
+	// RestoreTs is the PiTR admission boundary for a physical table in a bootstrap snapshot.
+	RestoreTs uint64 `msg:"-"`
 }
 
 //msgp:ignore SchemaIDChange

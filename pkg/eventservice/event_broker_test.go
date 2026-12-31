@@ -15,7 +15,6 @@ package eventservice
 
 import (
 	"context"
-	"errors"
 	"os"
 	"path/filepath"
 	"sync"
@@ -27,6 +26,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/common"
 	appcontext "github.com/pingcap/ticdc/pkg/common/context"
 	"github.com/pingcap/ticdc/pkg/common/event"
+	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/filter"
 	"github.com/pingcap/ticdc/pkg/integrity"
 	"github.com/pingcap/ticdc/pkg/messaging"
@@ -646,6 +646,33 @@ func TestLowLatencySchemaBlockedRetriesWithoutNotify(t *testing.T) {
 	resolvedEvent = <-broker.messageCh[disp.messageWorkerIndex]
 	require.Equal(t, uint64(300), resolvedEvent.resolvedTsEvent.GetCommitTs())
 	require.Empty(t, broker.messageCh[disp.messageWorkerIndex])
+}
+
+func TestParkedDispatcherObservesTerminalSchemaError(t *testing.T) {
+	broker, _, store, _ := newEventBrokerForTest()
+	broker.close()
+	// Stop background workers, but keep sendDDL live for the manual scan.
+	broker.ctx = t.Context()
+	info := newMockDispatcherInfoForTest(t)
+	info.lowLatencyMode, info.epoch, info.startTs = true, 1, 100
+	disp := newDispatcherStat(info, uint64(len(broker.scanTaskQueues)), 1, nil, broker.getOrSetChangefeedStatus(info))
+	disp.setHandshaked()
+	store.resolvedTs = 100
+	broker.onNotify(disp, 300, 0)
+	last := make(map[common.KeyspaceMeta]uint64)
+	broker.scanSchemaBlockedDispatchers(last)
+	require.Equal(t, dispatcherScanSchemaBlocked, disp.scanState)
+
+	// A lost snapshot at 101 leaves the frontier at 100. No notification
+	// or higher resolved timestamp is available to wake this dispatcher.
+	store.ddlStateError = errors.ErrChangefeedUnretryable.GenWithStack("snapshot lost")
+	broker.scanSchemaBlockedDispatchers(last)
+	require.Equal(t, dispatcherScanQueued, disp.scanState)
+	broker.doScan(t.Context(), popScanTask(t, broker, disp.scanWorkerIndex))
+	require.EqualValues(t, 100, disp.sentResolvedTs.Load())
+	require.Len(t, broker.messageCh[disp.messageWorkerIndex], 1)
+	msg := <-broker.messageCh[disp.messageWorkerIndex]
+	require.NotEmpty(t, msg.e.(*event.DDLEvent).Err)
 }
 
 func TestThroughputModeDoesNotParkSchemaBlockedDispatcher(t *testing.T) {

@@ -30,6 +30,15 @@ func TestIsSchema(t *testing.T) {
 	}{
 		{"", false},
 		{"test", false},
+		{"__TiDB_BR_Temporary_Snapshot_Restore_Checkpoint_1", true},
+		{"__tidb_br_temporary_mysql", true},
+		{"__TiDB_BR_Temporary_sys", true},
+		{"__TiDB_BR_Temporary_workload_schema", true},
+		{"__TiDB_BR_Temporary_Log_Restore_Checkpoint", true},
+		{"__TiDB_BR_Temporary_Custom_SST_Restore_Checkpoint_42", true},
+		{"__tidb_br_temporary_log_restore_checkpoint_archive", false},
+		{"__tidb_br_temporary_test", false},
+		{"business_br_temporary_records", false},
 		{"SYS", true},
 		{"MYSQL", true},
 		{metadef.InformationSchemaName.O, true},
@@ -43,6 +52,15 @@ func TestIsSchema(t *testing.T) {
 	}
 	for _, c := range cases {
 		require.Equal(t, c.result, IsSysSchema(c.schema), "case +%v", c)
+	}
+}
+
+func TestBRTemporarySchemaFilter(t *testing.T) {
+	for _, rule := range []string{"*.*", "__tidb_br_temporary_*.*"} {
+		f, err := NewFilter(&config.FilterConfig{Rules: []string{rule}}, "", false, false)
+		require.NoError(t, err)
+		require.False(t, f.ShouldIgnoreTable("__tidb_br_temporary_test", "t"))
+		require.True(t, f.ShouldIgnoreTable("__tidb_br_temporary_log_restore_checkpoint_12", "t"))
 	}
 }
 

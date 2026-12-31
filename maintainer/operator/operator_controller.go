@@ -196,17 +196,20 @@ func (oc *Controller) scheduleOperator(op operator.Operator[common.DispatcherID,
 	}
 }
 
+// RemoveDispatcher stops a runtime dispatcher without rescheduling it.
+// The caller owns removal of any associated span from the scheduler.
+func (oc *Controller) RemoveDispatcher(task *replica.SpanReplication) {
+	oc.removeReplicaSet(newRemoveDispatcherOperator(
+		oc.spanController, task, heartbeatpb.OperatorType_O_Remove, oc.MaintainerEpoch(),
+	))
+}
+
 // RemoveTasksBySchemaID remove all tasks by schema id.
 // it is only by the barrier when the schema is dropped by ddl
 func (oc *Controller) RemoveTasksBySchemaID(schemaID int64) {
 	tasks := oc.spanController.GetRemoveTasksBySchemaID(schemaID)
 	for _, task := range tasks {
-		oc.removeReplicaSet(newRemoveDispatcherOperator(
-			oc.spanController,
-			task,
-			heartbeatpb.OperatorType_O_Remove,
-			oc.MaintainerEpoch(),
-		))
+		oc.RemoveDispatcher(task)
 	}
 	oc.spanController.RemoveBySchemaID(schemaID)
 }
@@ -224,12 +227,7 @@ func (oc *Controller) RemoveTasksBySchemaID(schemaID int64) {
 func (oc *Controller) RemoveTasksByTableIDs(tables ...int64) {
 	tasks := oc.spanController.GetRemoveTasksByTableIDs(tables...)
 	for _, task := range tasks {
-		oc.removeReplicaSet(newRemoveDispatcherOperator(
-			oc.spanController,
-			task,
-			heartbeatpb.OperatorType_O_Remove,
-			oc.MaintainerEpoch(),
-		))
+		oc.RemoveDispatcher(task)
 	}
 	oc.spanController.RemoveByTableIDs(tables...)
 }
