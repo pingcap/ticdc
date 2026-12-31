@@ -251,6 +251,19 @@ func TestMaskSensitiveDataInURIForError(t *testing.T) {
 	require.Equal(t, "<invalid uri>", MaskSensitiveDataInURIForError("mysql://root:verysecure@127.0.0.1/%zz"))
 }
 
+func TestMaskSensitiveDataInEndpoint(t *testing.T) {
+	require.Equal(t, "alice:xxxxx@cos.example.com", MaskSensitiveDataInEndpoint("alice:password@cos.example.com"))
+	require.Equal(t,
+		"alice:xxxxx@cos.example.com?region=https%3A%2F%2Fexample.org",
+		MaskSensitiveDataInEndpoint("alice:sample-password@cos.example.com?region=https://example.org"))
+	require.Equal(t,
+		"//alice:xxxxx@cos.example.com?token=xxxxx",
+		MaskSensitiveDataInEndpoint("//alice:sample-password@cos.example.com?token=sample-token"))
+	require.Equal(t,
+		"https://alice:xxxxx@s3.example.com?token=xxxxx",
+		MaskSensitiveDataInEndpoint("https://alice:password@s3.example.com?token=secret"))
+}
+
 func TestMaskSensitiveDataInURLError(t *testing.T) {
 	emptyURLErr := fmt.Errorf("request failed: %w", &url.Error{Op: "GET", Err: errors.New("missing URL")})
 	require.Same(t, emptyURLErr, MaskSensitiveDataInURLError(emptyURLErr))
