@@ -348,7 +348,7 @@ var allDDLHandlers = map[model.ActionType]*persistStorageDDLHandler{
 		updateSchemaMetadataFunc:   updateSchemaMetadataForCreateView,
 		iterateEventTablesFunc:     iterateEventTablesIgnore,
 		extractTableInfoFunc:       extractTableInfoFuncIgnore,
-		buildDDLEventFunc:          buildDDLEventForCreateView,
+		buildDDLEventFunc:          buildDDLEventForView,
 	},
 	model.ActionModifyTableCharsetAndCollate: {
 		buildPersistedDDLEventFunc: buildPersistedDDLEventForNormalDDLOnSingleTable,
@@ -375,7 +375,7 @@ var allDDLHandlers = map[model.ActionType]*persistStorageDDLHandler{
 		updateSchemaMetadataFunc:   updateSchemaMetadataForDropTable,
 		iterateEventTablesFunc:     iterateEventTablesIgnore,
 		extractTableInfoFunc:       extractTableInfoFuncIgnore,
-		buildDDLEventFunc:          buildDDLEventForDropView,
+		buildDDLEventFunc:          buildDDLEventForView,
 	},
 	model.ActionRecoverTable: {
 		buildPersistedDDLEventFunc: buildPersistedDDLEventForCreateTable,
@@ -741,14 +741,34 @@ func buildPersistedDDLEventForRecoverSchema(args buildPersistedDDLEventFuncArgs)
 	return event, nil
 }
 
+// resolveViewName tries to preserve the view name's original capitalization
+// so case-sensitive filters can match CREATE VIEW and DROP VIEW events.
+//
+// It first reads the name from the job's TableInfo. If the name is missing,
+// it looks up the view by ID in tableMap. If that lookup also fails, it uses
+// Job.TableName, which TiDB stores in lowercase. For a view named OpenOrders,
+// this means the event carries "openorders" and no longer matches a
+// case-sensitive rule for OpenOrders.
+func resolveViewName(args buildPersistedDDLEventFuncArgs) string {
+	if info := args.job.BinlogInfo.TableInfo; info != nil && info.Name.O != "" {
+		return info.Name.O
+	}
+	if info := args.tableMap[args.job.TableID]; info != nil {
+		return info.Name
+	}
+	return args.job.TableName
+}
+
 func buildPersistedDDLEventForCreateView(args buildPersistedDDLEventFuncArgs) (PersistedDDLEvent, error) {
 	event := buildPersistedDDLEventCommon(args)
 	event.SchemaName = getSchemaName(args.databaseMap, event.SchemaID)
-	event.TableName = args.job.TableName
-	// CREATE OR REPLACE VIEW invalidates the old ID. Snapshot views may still
-	// have catalog entries even though incremental views are not registered.
-	if oldID, ok := findTableIDByName(args.tableMap, event.SchemaID, event.TableName); ok {
+	event.TableName = resolveViewName(args)
+	// CREATE OR REPLACE VIEW removes the old view in the same job. Keep its
+	// spelling because a case-sensitive rule can match only the old name.
+	oldID, found := findTableIDByName(args.tableMap, event.SchemaID, event.TableName)
+	if found && oldID != event.TableID && args.tableMap[oldID].NonPhysical {
 		event.ExtraTableID = oldID
+		event.ExtraTableName = args.tableMap[oldID].Name
 	}
 	return event, nil
 }
@@ -756,8 +776,7 @@ func buildPersistedDDLEventForCreateView(args buildPersistedDDLEventFuncArgs) (P
 func buildPersistedDDLEventForDropView(args buildPersistedDDLEventFuncArgs) (PersistedDDLEvent, error) {
 	event := buildPersistedDDLEventCommon(args)
 	event.SchemaName = getSchemaName(args.databaseMap, event.SchemaID)
-	// Incremental views are absent from tableMap; the job carries their name.
-	event.TableName = args.job.TableName
+	event.TableName = resolveViewName(args)
 	// The query in job maybe "DROP VIEW test1.view1, test2.view2", we need rebuild it here.
 	event.Query = fmt.Sprintf("DROP VIEW %s", common.QuoteSchema(event.SchemaName, event.TableName))
 	return event, nil
@@ -1636,7 +1655,10 @@ func updateDDLHistoryForDropPartition(args updateDDLHistoryFuncArgs) []uint64 {
 
 func updateDDLHistoryForCreateView(args updateDDLHistoryFuncArgs) []uint64 {
 	args.appendTableTriggerDDLHistory(args.ddlEvent.FinishedTs)
-	for tableID := range args.tableMap {
+	for tableID, table := range args.tableMap {
+		if table.NonPhysical {
+			continue
+		}
 		if partitionInfo, ok := args.partitionMap[tableID]; ok {
 			for id := range partitionInfo {
 				args.appendTablesDDLHistory(args.ddlEvent.FinishedTs, id)
@@ -1892,6 +1914,11 @@ func updateSchemaMetadataForCreateView(args updateSchemaMetadataFuncArgs) {
 	if args.event.ExtraTableID != 0 {
 		args.dropTable(args.event.SchemaID, args.event.ExtraTableID)
 	}
+	// A later CREATE OR REPLACE VIEW carries only the new definition.
+	// Keep this view's name so we can check whether it leaves the filter.
+	if args.event.TableInfo != nil {
+		args.addTable(args.event.SchemaID, args.event.TableInfo)
+	}
 }
 
 func updateSchemaMetadataForTruncateTable(args updateSchemaMetadataFuncArgs) {
@@ -1900,8 +1927,6 @@ func updateSchemaMetadataForTruncateTable(args updateSchemaMetadataFuncArgs) {
 }
 
 func (args *updateSchemaMetadataFuncArgs) renameTable(schemaID int64, schemaName, oldSchemaName string, info *model.TableInfo) {
-	// Incrementally created views are absent from tableMap. Snapshot views
-	// still need their existing metadata updated.
 	table := args.tableMap[info.ID]
 	if filter.IsSysSchema(schemaName) {
 		if table != nil {
@@ -3100,33 +3125,49 @@ func buildDDLEventForDropPartition(rawEvent *PersistedDDLEvent, tableFilter filt
 	return ddlEvent, true, err
 }
 
-func buildDDLEventForCreateView(rawEvent *PersistedDDLEvent, tableFilter filter.Filter, tableID int64) (commonEvent.DDLEvent, bool, error) {
-	ddlEvent, ok, err := buildDDLEventCommon(rawEvent, tableFilter, WithoutTiDBOnly)
-	if err != nil {
-		return commonEvent.DDLEvent{}, false, err
+func buildDDLEventForView(rawEvent *PersistedDDLEvent, tableFilter filter.Filter, tableID int64) (commonEvent.DDLEvent, bool, error) {
+	dropReplacedView := rawEvent.ExtraTableName != "" && tableFilter != nil &&
+		tableFilter.ShouldIgnoreTable(rawEvent.SchemaName, rawEvent.TableName)
+	if dropReplacedView {
+		// CREATE VIEW appears in every table's history, but only the DDL
+		// dispatcher should execute the DROP when the view leaves the filter.
+		if tableID != common.DDLSpanTableID {
+			return commonEvent.DDLEvent{}, false, nil
+		}
+		// Apply table rules to the old name. Event filters still need the
+		// original CREATE OR REPLACE VIEW statement and its DDL type.
+		oldView := *rawEvent
+		oldView.TableID = rawEvent.ExtraTableID
+		oldView.TableName = rawEvent.ExtraTableName
+		oldView.TableInfo = &model.TableInfo{
+			ID:   oldView.TableID,
+			Name: ast.NewCIStr(oldView.TableName),
+			View: &model.ViewInfo{},
+		}
+		rawEvent = &oldView
 	}
-	if !ok {
-		return ddlEvent, false, err
-	}
-	ddlEvent.BlockedTables = &commonEvent.InfluencedTables{
-		InfluenceType: commonEvent.InfluenceTypeAll,
-	}
-	return ddlEvent, true, err
-}
 
-func buildDDLEventForDropView(rawEvent *PersistedDDLEvent, tableFilter filter.Filter, tableID int64) (commonEvent.DDLEvent, bool, error) {
 	ddlEvent, ok, err := buildDDLEventCommon(rawEvent, tableFilter, WithoutTiDBOnly)
-	if err != nil {
-		return commonEvent.DDLEvent{}, false, err
-	}
-	if !ok {
+	if err != nil || !ok {
 		return ddlEvent, false, err
 	}
-	ddlEvent.BlockedTables = &commonEvent.InfluencedTables{
-		InfluenceType: commonEvent.InfluenceTypeNormal,
-		TableIDs:      []int64{common.DDLSpanTableID},
+	if dropReplacedView {
+		ddlEvent.Type = byte(model.ActionDropView)
+		ddlEvent.Query = fmt.Sprintf("DROP VIEW %s", common.QuoteSchema(ddlEvent.SchemaName, ddlEvent.TableName))
 	}
-	return ddlEvent, true, err
+	if ddlEvent.GetDDLType() == model.ActionDropView {
+		ddlEvent.BlockedTables = &commonEvent.InfluencedTables{
+			InfluenceType: commonEvent.InfluenceTypeNormal,
+			TableIDs:      []int64{common.DDLSpanTableID},
+		}
+	} else {
+		if oldName := rawEvent.ExtraTableName; oldName != "" && oldName != ddlEvent.TableName &&
+			(tableFilter == nil || !tableFilter.ShouldIgnoreTable(ddlEvent.SchemaName, oldName)) {
+			ddlEvent.ReplacedViewName = oldName
+		}
+		ddlEvent.BlockedTables = &commonEvent.InfluencedTables{InfluenceType: commonEvent.InfluenceTypeAll}
+	}
+	return ddlEvent, true, nil
 }
 
 func buildDDLEventForTruncateAndReorganizePartition(rawEvent *PersistedDDLEvent, tableFilter filter.Filter, tableID int64) (commonEvent.DDLEvent, bool, error) {
