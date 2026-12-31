@@ -59,6 +59,8 @@ const (
 	dispatcherScanRunning
 	dispatcherScanRunningPending
 	dispatcherScanSchemaBlocked
+	// The notifier can advance resolved ts before both registrations finish.
+	dispatcherScanRegistering
 )
 
 // Store the progress of the dispatcher, and the incremental events stats.

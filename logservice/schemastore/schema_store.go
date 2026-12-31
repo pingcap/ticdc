@@ -532,13 +532,16 @@ func (s *schemaStore) RegisterTable(ctx context.Context, keyspaceMeta common.Key
 	if err := store.waitResolvedTs(ctx, tableID, startTs, 5*time.Second); err != nil {
 		return err
 	}
+	if err = store.dataStorage.registerTable(tableID, startTs); err != nil {
+		return err
+	}
 	schemaStoreResolvedRegisterTableGauge.Inc()
 	log.Info("register table",
 		zap.Any("keyspace", keyspaceMeta),
 		zap.Int64("tableID", tableID),
 		zap.Uint64("startTs", startTs),
 		zap.Uint64("resolvedTs", store.resolvedTs.Load()))
-	return store.dataStorage.registerTable(tableID, startTs)
+	return nil
 }
 
 func (s *schemaStore) UnregisterTable(keyspaceMeta common.KeyspaceMeta, tableID int64) error {

@@ -15,6 +15,7 @@ package eventservice
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"time"
 
@@ -28,6 +29,7 @@ import (
 	appcontext "github.com/pingcap/ticdc/pkg/common/context"
 	"github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/config"
+	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/integrity"
 	"github.com/pingcap/ticdc/pkg/liveness"
 	"github.com/pingcap/ticdc/pkg/messaging"
@@ -319,10 +321,37 @@ func (s *eventService) registerDispatcher(ctx context.Context, info DispatcherIn
 	s.brokersMu.Unlock()
 	defer s.registering.Dec()
 
-	// FIXME: Send message to the dispatcherManager to handle the error.
 	err := c.addDispatcher(info)
+	if errors.ShouldFailChangefeed(err) {
+		topic := messaging.EventCollectorTopic
+		if common.IsRedoMode(info.GetMode()) {
+			topic = messaging.RedoEventCollectorTopic
+		}
+		// REGISTER precedes READY and the first sequenced handshake. A failed
+		// remote reuse probe must not abort an independent local registration.
+		var reply messaging.IOTypeT
+		if info.IsOnlyReuse() {
+			rejected := event.NewNotReusableEvent(info.GetID())
+			reply = &rejected
+		} else {
+			// A wrapped ingestion error may include private source details.
+			// Only a top-level snapshot loss permits a retry at a newer TS.
+			code, _ := errors.RFCCode(err)
+			if code != errors.ErrSnapshotLostByGC.RFCCode() {
+				code = errors.ErrChangefeedUnretryable.RFCCode()
+			}
+			reply = &event.DDLEvent{
+				Version: event.DDLEventVersion1, DispatcherID: info.GetID(),
+				FinishedTs: info.GetStartTs(),
+				Err:        fmt.Sprintf("[%s]dispatcher registration failed at startTs %d", code, info.GetStartTs()),
+			}
+		}
+		c.sendMsg(ctx, messaging.NewSingleTargetMessage(node.ID(info.GetServerID()), topic, reply), nil)
+		return
+	}
 	if err != nil {
-		log.Error("add dispatcher to eventBroker failed", zap.Stringer("dispatcherID", info.GetID()), zap.Error(err))
+		code, _ := errors.RFCCode(err)
+		log.Error("add dispatcher to eventBroker failed", zap.Stringer("dispatcherID", info.GetID()), zap.String("errorCode", string(code)))
 	}
 }
 

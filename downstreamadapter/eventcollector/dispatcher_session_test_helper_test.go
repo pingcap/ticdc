@@ -39,7 +39,7 @@ func setSessionReadyCallback(session *dispatcherSession, readyCallback func()) {
 }
 
 func markSessionRegistering(session *dispatcherSession, serverID node.ID) {
-	session.beginRegister(serverID)
+	session.connState.beginRegister(serverID, session.localServerID, session.target.GetStartTs())
 }
 
 func markSessionReceiving(session *dispatcherSession, serverID node.ID) {

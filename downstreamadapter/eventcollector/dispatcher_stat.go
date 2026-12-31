@@ -412,6 +412,14 @@ func (d *dispatcherStat) handleSingleDataEvents(events []dispatcher.DispatcherEv
 		log.Panic("should not happen: only one event should be sent for DDL/SyncPoint/Handshake event")
 	}
 	from := events[0].From
+	// REGISTER always uses epoch zero, even after a heartbeat triggers
+	// re-registration of a previously reset stream.
+	// An unsuccessful local REGISTER has no stream yet. Only accept its
+	// unsequenced failure while the matching registration is still pending.
+	if ddl, ok := events[0].Event.(*commonEvent.DDLEvent); ok && ddl.Err != "" && ddl.Seq == 0 && ddl.Epoch == 0 {
+		d.session.handleRegistrationFailure(*from, ddl)
+		return false
+	}
 	state := d.loadCurrentEpochState()
 	if !d.isFromCurrentEpoch(events[0], state) {
 		log.Info("receive DDL/SyncPoint/Handshake event from a stale epoch, ignore it",

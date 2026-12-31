@@ -700,6 +700,19 @@ func TestRegisterTableDecryptsEncryptedDDLEvents(t *testing.T) {
 	require.NotNil(t, tableInfo)
 }
 
+func TestRegistrationAfterLocalGCReportsSnapshotLoss(t *testing.T) {
+	p := newPersistentStorageForTest(t.TempDir(), nil)
+	defer p.close()
+	p.gcTs = 101
+	local := &keyspaceSchemaStore{ctx: t.Context(), dataStorage: p}
+	local.resolvedTs.Store(120)
+	s := &schemaStore{keyspaceSchemaStoreMap: map[uint32]*keyspaceSchemaStore{0: local}}
+	err := s.RegisterTable(t.Context(), common.DefaultKeyspace, 20, 100)
+	require.True(t, cerror.ErrSnapshotLostByGC.Equal(err))
+	require.True(t, cerror.ShouldFailChangefeed(err))
+	require.Empty(t, p.tableRegisteredCount)
+}
+
 func TestGetAllPhysicalTablesReturnsSnapshotLostByGCError(t *testing.T) {
 	dir := t.TempDir()
 	pstorage := newPersistentStorageForTest(dir, nil)

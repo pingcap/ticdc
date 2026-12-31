@@ -1176,10 +1176,12 @@ func (c *eventBroker) close() {
 }
 
 func (c *eventBroker) onNotify(d *dispatcherStat, resolvedTs uint64, commitTs uint64) {
+	// Registration replay and RESET can read the watermark immediately.
+	// Publish the commit bound first so a new resolved TS cannot hide DML.
+	d.onLatestCommitTs(commitTs)
 	if d.onResolvedTs(resolvedTs) {
 		d.lastReceivedResolvedTsTime.Store(time.Now())
 		updateMetricEventStoreOutputResolved(d.info.GetMode())
-		d.onLatestCommitTs(commitTs)
 		c.requestScanFromNotify(d)
 	}
 }
@@ -1453,6 +1455,9 @@ func (c *eventBroker) addDispatcher(info DispatcherInfo) error {
 	dispatcher := newDispatcherStat(info, uint64(len(c.scanTaskQueues)), uint64(len(c.messageCh)), nil, status)
 	dispatcherPtr := &atomic.Pointer[dispatcherStat]{}
 	dispatcherPtr.Store(dispatcher)
+	if !span.Equal(common.KeyspaceDDLSpan(span.KeyspaceID)) {
+		dispatcher.scanState = dispatcherScanRegistering
+	}
 	status.addDispatcher(id, dispatcherPtr)
 	if span.Equal(common.KeyspaceDDLSpan(span.KeyspaceID)) {
 		if _, loaded := c.tableTriggerDispatchers.Swap(id, dispatcherPtr); !loaded {
@@ -1509,11 +1514,12 @@ func (c *eventBroker) addDispatcher(info DispatcherInfo) error {
 	}
 	err = c.schemaStore.RegisterTable(c.ctx, keyspaceMeta, span.GetTableID(), info.GetStartTs())
 	if err != nil {
+		code, _ := errors.RFCCode(err)
 		log.Error("register table to schemaStore failed",
 			zap.Uint32("keyspaceID", span.KeyspaceID),
 			zap.Stringer("dispatcherID", id), zap.Int64("tableID", span.GetTableID()),
 			zap.Uint64("startTs", info.GetStartTs()),
-			zap.Error(err),
+			zap.String("errorCode", string(code)),
 		)
 		// Mark removed to avoid processing notifications before unregister completes.
 		dispatcher.markRemoved()
@@ -1527,6 +1533,14 @@ func (c *eventBroker) addDispatcher(info DispatcherInfo) error {
 	if _, loaded := c.dispatchers.Swap(id, dispatcherPtr); !loaded {
 		c.dispatcherCount.Inc()
 		c.metricsCollector.metricDispatcherCount.Inc()
+	}
+	// Publish READY only after SchemaStore has accepted the start timestamp.
+	// Replay a notification that arrived during registration.
+	dispatcher.scanMu.Lock()
+	dispatcher.scanState = dispatcherScanIdle
+	dispatcher.scanMu.Unlock()
+	if dispatcher.receivedResolvedTs.Load() > info.GetStartTs() {
+		c.requestScanFromNotify(dispatcher)
 	}
 	log.Info("register dispatcher",
 		zap.Uint64("clusterID", c.tidbClusterID),
