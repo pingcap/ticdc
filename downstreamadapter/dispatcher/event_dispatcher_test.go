@@ -1711,39 +1711,6 @@ func TestAddTableCheckpointBlockerControlsTryClose(t *testing.T) {
 	require.Equal(t, uint64(200), watermark.ResolvedTs)
 }
 
-func TestExchangePartitionDispatcherMembership(t *testing.T) {
-	for _, order := range [][]int64{{22, 30}, {30, 22}} {
-		index := NewSchemaIDToDispatchers()
-		dispatchers := make(map[int64]*EventDispatcher)
-		for _, id := range []int64{21, 22, 30, 31} {
-			d := newDispatcherForTest(newDispatcherTestSink(t, common.MysqlSinkType).Sink(), &heartbeatpb.TableSpan{TableID: id})
-			d.schemaIDToDispatchers = index
-			d.schemaID = 10
-			if id >= 30 {
-				d.schemaID = 11
-			}
-			index.Set(d.schemaID, d.id)
-			dispatchers[id] = d
-		}
-		for _, id := range order {
-			d := dispatchers[id]
-			d.DealWithBlockEvent(&commonEvent.DDLEvent{
-				FinishedTs: 100, NotSync: true,
-				BlockedTables: &commonEvent.InfluencedTables{InfluenceType: commonEvent.InfluenceTypeNormal, TableIDs: []int64{0, 22, 30}},
-				UpdatedSchemas: []commonEvent.SchemaIDChange{
-					{TableID: 22, OldSchemaID: 10, NewSchemaID: 11},
-					{TableID: 30, OldSchemaID: 11, NewSchemaID: 10},
-				},
-			})
-			status, ok := takeBlockStatusWithTimeout(t, d, time.Second)
-			require.True(t, ok)
-			require.Equal(t, heartbeatpb.BlockStage_WAITING, status.State.Stage)
-		}
-		require.ElementsMatch(t, []common.DispatcherID{dispatchers[21].id, dispatchers[30].id}, index.GetDispatcherIDs(10))
-		require.ElementsMatch(t, []common.DispatcherID{dispatchers[22].id, dispatchers[31].id}, index.GetDispatcherIDs(11))
-	}
-}
-
 func TestPitrRestoreAfterFilterChange(t *testing.T) {
 	for _, kind := range []common.SinkType{common.MysqlSinkType, common.KafkaSinkType} {
 		sink := newDispatcherTestSink(t, kind)

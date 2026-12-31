@@ -132,40 +132,6 @@ func TestTableSchemaStoreActiveActiveMetadata(t *testing.T) {
 	require.Equal(t, "t1", names[0].TableName)
 }
 
-func TestTableNamesAcrossRestoreAndUnlock(t *testing.T) {
-	name := SchemaTableName{SchemaName: "shop", TableName: "orders"}
-	for _, sink := range []common.SinkType{common.KafkaSinkType, common.MysqlSinkType} {
-		store := NewTableSchemaStore(nil, sink, true)
-		add := &TableNameChange{AddName: []SchemaTableName{name}}
-		drop := &TableNameChange{DropName: []SchemaTableName{name}}
-		store.AddEvent(&DDLEvent{FinishedTs: 10, TableNameChange: add})
-		require.Equal(t, []*SchemaTableName{&name}, store.GetAllTableNames(10, false))
-
-		// Both transitions are pending when the next checkpoint arrives.
-		store.AddEvent(&DDLEvent{FinishedTs: 30, TableNameChange: add})
-		store.AddEvent(&DDLEvent{FinishedTs: 20, TableNameChange: drop})
-		store.AddEvent(&DDLEvent{FinishedTs: 40, TableNameChange: drop})
-		store.GetAllTableNames(30, sink == common.KafkaSinkType)
-		require.Equal(t, []*SchemaTableName{&name}, store.GetAllTableNames(31, false))
-		require.Empty(t, store.GetAllTableNames(40, false))
-	}
-}
-
-func TestTableNamesAcrossSwap(t *testing.T) {
-	a := SchemaTableName{SchemaName: "shop", TableName: "a"}
-	b := SchemaTableName{SchemaName: "archive", TableName: "b"}
-	tmp := SchemaTableName{SchemaName: "shop", TableName: "tmp"}
-	store := NewTableSchemaStore(nil, common.KafkaSinkType, false)
-	store.AddEvent(&DDLEvent{FinishedTs: 10, TableNameChange: &TableNameChange{AddName: []SchemaTableName{a, b}}})
-	// RENAME TABLE shop.a TO shop.tmp, archive.b TO shop.a, shop.tmp TO archive.b
-	store.AddEvent(&DDLEvent{FinishedTs: 20, TableNameChange: &TableNameChange{
-		DropName: []SchemaTableName{a, b, tmp},
-		AddName:  []SchemaTableName{a, b},
-	}})
-	store.GetAllTableNames(20, true)
-	require.ElementsMatch(t, []*SchemaTableName{&a, &b}, store.GetAllTableNames(21, false))
-}
-
 func TestTableSchemaStoreWhenNonMysqlSink(t *testing.T) {
 	schemaInfos := make([]*heartbeatpb.SchemaInfo, 0)
 	schemaInfos = append(schemaInfos, &heartbeatpb.SchemaInfo{

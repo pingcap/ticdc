@@ -2485,7 +2485,7 @@ func TestPitrCatalogBarrierReports(t *testing.T) {
 		return &heartbeatpb.InfluencedTables{InfluenceType: heartbeatpb.InfluenceType_Normal, TableIDs: ids}
 	}
 	const ts = uint64(100)
-	for _, tc := range []string{"tables first", "trigger first", "bootstrap", "recovered trigger", "pass in flight"} {
+	for _, tc := range []string{"tables first", "trigger first", "bootstrap", "recovered trigger"} {
 		t.Run(tc, func(t *testing.T) {
 			b, _, cf, trigger, first, _ := newBarrierRoutePrecheckTestFixture(t, nil)
 			c := b.spanController
@@ -2521,7 +2521,7 @@ func TestPitrCatalogBarrierReports(t *testing.T) {
 				require.Nil(t, report(trigger, full))
 				require.Nil(t, report(first, full))
 				require.Nil(t, report(second, full))
-			case "bootstrap", "recovered trigger", "pass in flight":
+			case "bootstrap", "recovered trigger":
 				spans := []*heartbeatpb.BootstrapTableSpan{
 					{ID: first.ToPB(), BlockState: full},
 					{ID: second.ToPB(), BlockState: full},
@@ -2529,10 +2529,6 @@ func TestPitrCatalogBarrierReports(t *testing.T) {
 				switch tc {
 				case "bootstrap":
 					spans = append(spans, &heartbeatpb.BootstrapTableSpan{ID: trigger.ToPB(), BlockState: full})
-				case "pass in flight":
-					writing := *full
-					writing.Stage = heartbeatpb.BlockStage_WRITING
-					spans[0].BlockState = &writing
 				case "recovered trigger":
 					c.GetDDLDispatcher().UpdateStatus(&heartbeatpb.TableSpanStatus{
 						ID: trigger.ToPB(), ComponentStatus: heartbeatpb.ComponentState_Working, CheckpointTs: ts,
@@ -2553,9 +2549,6 @@ func TestPitrCatalogBarrierReports(t *testing.T) {
 					report(second, done)
 					require.Equal(t, 1, b.blockedEvents.Len())
 					report(third, done)
-					if tc == "pass in flight" {
-						report(trigger, done)
-					}
 					require.Zero(t, b.blockedEvents.Len())
 					return
 				}

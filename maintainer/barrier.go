@@ -260,14 +260,10 @@ func (b *Barrier) handleBootstrapResponse(bootstrapRespMap map[node.ID]*heartbea
 			case heartbeatpb.BlockStage_WAITING:
 				// it's the dispatcher's responsibility to resend the block event
 			case heartbeatpb.BlockStage_WRITING:
-				// Dispatchers use WRITING while processing PASS too. A table
-				// waiting on the trigger cannot be the writer of this DDL.
+				// it's in writing stage, must be the writer dispatcher
+				// it's the maintainer's responsibility to resend the write action
 				event.selected.Store(true)
-				if !b.spanController.IsDDLDispatcher(id) && slices.Contains(blockState.BlockTables.GetTableIDs(), common.DDLSpanTableID) {
-					event.writerDispatcherAdvanced = true
-				} else {
-					event.writerDispatcher = id
-				}
+				event.writerDispatcher = common.NewDispatcherIDFromPB(span.ID)
 			case heartbeatpb.BlockStage_DONE:
 				// it's the maintainer's responsibility to resend the pass action
 				event.selected.Store(true)

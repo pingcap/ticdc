@@ -1331,9 +1331,6 @@ func buildPersistedDDLEventForRenameTables(args buildPersistedDDLEventFuncArgs) 
 	origins := make(map[int64]source)
 	var querys []string
 	for i, info := range renameTableInfos {
-		if multipleTableInfos[i].IsSequence() {
-			continue
-		}
 		oldSchemaID := info.OldSchemaID
 		oldSchemaName := info.OldSchemaName.O
 		oldTableName := info.OldTableName.O

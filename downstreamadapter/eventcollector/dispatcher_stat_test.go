@@ -28,7 +28,6 @@ import (
 	appcontext "github.com/pingcap/ticdc/pkg/common/context"
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/config"
-	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/messaging"
 	"github.com/pingcap/ticdc/pkg/node"
 	"github.com/pingcap/ticdc/pkg/routing"
@@ -1852,8 +1851,6 @@ func TestNewDispatcherResetRequest(t *testing.T) {
 			stat := newDispatcherStatForTest(mockDisp, nil)
 			resetReq := stat.session.newDispatcherResetRequest("local", tc.resetTs, 1)
 			require.Equal(t, tc.expectedSyncPointTs, resetReq.SyncPointTs)
-			registerReq := stat.session.newDispatcherRegisterRequest("local", false, tc.resetTs)
-			require.Equal(t, tc.expectedSyncPointTs, registerReq.SyncPointTs)
 		})
 	}
 }
@@ -1863,7 +1860,7 @@ func TestDispatcherRequestsCarryLowLatencyMode(t *testing.T) {
 	mockDisp.lowLatencyMode = true
 	stat := newDispatcherStatForTest(mockDisp, nil)
 
-	require.True(t, stat.session.newDispatcherRegisterRequest("local", false, 100).LowLatencyMode)
+	require.True(t, stat.session.newDispatcherRegisterRequest("local", false).LowLatencyMode)
 	require.True(t, stat.session.newDispatcherResetRequest("local", 100, 1).LowLatencyMode)
 }
 
@@ -1872,8 +1869,8 @@ func TestDispatcherRequestsCarryTargetTs(t *testing.T) {
 	mock.targetTs = 100
 	stat := newDispatcherStatForTest(mock, nil)
 	for _, request := range []*messaging.DispatcherRequest{
-		stat.session.newDispatcherRegisterRequest("local", false, 80),
-		stat.session.newDispatcherRegisterRequest("remote", true, 80),
+		stat.session.newDispatcherRegisterRequest("local", false),
+		stat.session.newDispatcherRegisterRequest("remote", true),
 		stat.session.newDispatcherResetRequest("remote", 90, 2),
 	} {
 		encoded, err := request.Marshal()
@@ -1947,8 +1944,7 @@ func TestRegistrationEntrypoints(t *testing.T) {
 	dispatcherID := common.NewDispatcherID()
 
 	// Create a mock dispatcher and event collector
-	mockDisp := newMockDispatcher(dispatcherID, 100)
-	mockDisp.checkPointTs = 300
+	mockDisp := newMockDispatcher(dispatcherID, 0)
 	mockDisp.enableIgnoreUpdateOnlyColumns = true
 	mockEventCollector := newTestEventCollector(localServerID)
 	stat := newDispatcherStat(mockDisp, mockEventCollector, nil)
@@ -1963,7 +1959,6 @@ func TestRegistrationEntrypoints(t *testing.T) {
 			require.True(t, ok)
 			require.Equal(t, eventpb.ActionType_ACTION_TYPE_REGISTER, req.ActionType)
 			require.False(t, req.OnlyReuse, "OnlyReuse should be false for local registration")
-			require.Equal(t, mockDisp.GetStartTs(), req.StartTs)
 			require.Equal(t, dispatcherID.ToPB(), req.DispatcherId)
 			require.True(t, req.EnableIgnoreUpdateOnlyColumns())
 		case <-time.After(1 * time.Second):
@@ -1981,7 +1976,6 @@ func TestRegistrationEntrypoints(t *testing.T) {
 			require.True(t, ok)
 			require.Equal(t, eventpb.ActionType_ACTION_TYPE_REGISTER, req.ActionType)
 			require.True(t, req.OnlyReuse, "OnlyReuse should be true for remote registration")
-			require.Equal(t, mockDisp.GetStartTs(), req.StartTs)
 			require.Equal(t, dispatcherID.ToPB(), req.DispatcherId)
 			require.True(t, req.EnableIgnoreUpdateOnlyColumns())
 		case <-time.After(1 * time.Second):
@@ -2001,7 +1995,6 @@ func TestRegistrationEntrypoints(t *testing.T) {
 			require.True(t, ok)
 			require.Equal(t, eventpb.ActionType_ACTION_TYPE_REGISTER, req.ActionType)
 			require.True(t, req.OnlyReuse, "OnlyReuse should be true for remote registration retry")
-			require.Equal(t, mockDisp.GetCheckpointTs(), req.StartTs)
 			require.Equal(t, dispatcherID.ToPB(), req.DispatcherId)
 		case <-time.After(1 * time.Second):
 			require.Fail(t, "timed out waiting for message")
@@ -2509,104 +2502,3 @@ func TestUpdateTableInfoByDDLStateChange(t *testing.T) {
 }
 
 func (m *mockDispatcher) ShouldPauseScan() bool { return false }
-
-func TestRegistrationFailureBeforeHandshake(t *testing.T) {
-	mock := newMockDispatcher(common.NewDispatcherID(), 100)
-	var reported []string
-	mock.handleError = func(err error) { reported = append(reported, err.Error()) }
-	stat := newDispatcherStatInternal(mock, nil, node.ID("B"), func(*messaging.TargetMessage) {}, nil)
-	stat.run()
-	failure := &commonEvent.DDLEvent{DispatcherID: mock.GetId(), FinishedTs: mock.GetStartTs(), Err: "snapshot lost"}
-	send := func(from string) { stat.handleDataEvents(dispatcher.NewDispatcherEvent(createNodeID(from), failure)) }
-	send("A")
-	require.Empty(t, reported)
-	send("B")
-	require.Equal(t, []string{"snapshot lost"}, reported)
-	stat.session.remove()
-	send("B")
-	require.Len(t, reported, 1)
-}
-
-func TestLocalRegistrationFailureFromSchemaIngestion(t *testing.T) {
-	local := node.ID("local")
-	mock := newMockDispatcher(common.NewDispatcherID(), 100)
-	var reported error
-	mock.handleError = func(err error) { reported = err }
-	stat := newDispatcherStatInternal(mock, nil, local, func(*messaging.TargetMessage) {}, nil)
-	stat.run()
-	stat.session.handleReadyEvent(local, 100)
-	mock.checkPointTs = 300
-	require.True(t, stat.session.retryCurrentRegistrationIfRemovedFrom(local))
-	mock.checkPointTs = 400
-	// Skipping the failed snapshot cannot repair a permanently fenced catalog.
-	err := errors.WrapChangefeedUnretryableErr(errors.ErrSnapshotLostByGC.GenWithStackByArgs(150, 200))
-	failure := &commonEvent.DDLEvent{DispatcherID: mock.GetId(), FinishedTs: 300, Err: err.Error()}
-	stat.handleDataEvents(dispatcher.NewDispatcherEvent(&local, failure))
-	require.EqualError(t, reported, err.Error())
-}
-
-func TestLocalReregistrationFailureAfterReset(t *testing.T) {
-	local := node.ID("B")
-	id := common.NewDispatcherID()
-	mock := newMockDispatcher(id, 100)
-	var reported []string
-	mock.handleError = func(err error) { reported = append(reported, err.Error()) }
-	ec := &EventCollector{serverId: local}
-	var requests []*messaging.DispatcherRequest
-	stat := newDispatcherStatInternal(mock, ec, local, func(msg *messaging.TargetMessage) {
-		require.Equal(t, local, msg.To)
-		requests = append(requests, msg.Message[0].(*messaging.DispatcherRequest))
-	}, nil)
-	ec.dispatcherMap.Store(id, stat)
-	stat.run()
-	stat.session.handleReadyEvent(local, 110)
-	require.Len(t, requests, 2)
-	require.Equal(t, eventpb.ActionType_ACTION_TYPE_REGISTER, requests[0].ActionType)
-	require.Equal(t, mock.GetStartTs(), requests[0].StartTs)
-	require.Equal(t, eventpb.ActionType_ACTION_TYPE_RESET, requests[1].ActionType)
-	require.Positive(t, stat.loadCurrentEpochState().epoch)
-
-	// The original snapshot at 100 is gone, but replay from 300 is safe.
-	mock.checkPointTs = 300
-	response := commonEvent.NewDispatcherHeartbeatResponse()
-	response.Append(commonEvent.NewDispatcherState(id, commonEvent.DSStateRemoved))
-	ec.handleDispatcherHeartbeatResponse(local, response)
-	require.Len(t, requests, 3)
-	require.Equal(t, eventpb.ActionType_ACTION_TYPE_REGISTER, requests[2].ActionType)
-	require.Equal(t, uint64(300), requests[2].StartTs)
-	require.Zero(t, requests[2].Epoch)
-	require.False(t, requests[2].OnlyReuse)
-
-	fail := func(from node.ID, startTs, gcTs uint64) string {
-		err := errors.ErrSnapshotLostByGC.GenWithStackByArgs(startTs, gcTs)
-		failure := &commonEvent.DDLEvent{DispatcherID: id, FinishedTs: startTs, Err: err.Error()}
-		stat.handleDataEvents(dispatcher.NewDispatcherEvent(&from, failure))
-		return failure.Err
-	}
-	fail(local, 100, 200)
-	fail("A", 300, 350)
-	require.Empty(t, reported)
-	require.Len(t, requests, 3)
-
-	// In-flight writes finish while REGISTER is outstanding. Retry at the
-	// newer checkpoint and ignore late failures for the old request.
-	mock.checkPointTs = 400
-	fail(local, 300, 350)
-	require.Len(t, requests, 4)
-	require.Equal(t, eventpb.ActionType_ACTION_TYPE_REGISTER, requests[3].ActionType)
-	require.Equal(t, uint64(400), requests[3].StartTs)
-	fail(local, 300, 350)
-	require.Empty(t, reported)
-	require.Len(t, requests, 4)
-
-	// A heartbeat can supersede that retry before its response arrives.
-	mock.checkPointTs = 500
-	ec.handleDispatcherHeartbeatResponse(local, response)
-	require.Len(t, requests, 5)
-	require.Equal(t, uint64(500), requests[4].StartTs)
-	fail(local, 400, 450)
-	require.Empty(t, reported)
-	lost := fail(local, 500, 550)
-	require.Equal(t, []string{lost}, reported)
-	require.Len(t, requests, 5)
-}

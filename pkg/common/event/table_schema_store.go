@@ -14,8 +14,6 @@
 package event
 
 import (
-	"maps"
-	"slices"
 	"sync"
 
 	"github.com/pingcap/log"
@@ -278,10 +276,9 @@ func (s *TableNameStore) GetAllTableNames(ts uint64, needDroppedTableName bool) 
 	tableNames := make([]*SchemaTableName, 0)
 	s.latestTableNameChanges.mutex.Lock()
 	if len(s.latestTableNameChanges.m) > 0 {
-		// A restore can retire and then re-admit the same name between checkpoints.
-		for _, commitTs := range slices.Sorted(maps.Keys(s.latestTableNameChanges.m)) {
+		// update the existingTables with the latest table changes <= ts
+		for commitTs, tableNameChange := range s.latestTableNameChanges.m {
 			if commitTs <= ts {
-				tableNameChange := s.latestTableNameChanges.m[commitTs]
 				if tableNameChange.DropDatabaseName != "" {
 					if needDroppedTableName {
 						tableNames = append(tableNames, &SchemaTableName{
@@ -290,8 +287,12 @@ func (s *TableNameStore) GetAllTableNames(ts uint64, needDroppedTableName bool) 
 					}
 					delete(s.existingTables, tableNameChange.DropDatabaseName)
 				} else {
-					// A single RENAME TABLE can reuse a source name for another
-					// table. Remove the old owners before adding the final names.
+					for _, addName := range tableNameChange.AddName {
+						if s.existingTables[addName.SchemaName] == nil {
+							s.existingTables[addName.SchemaName] = make(map[string]*SchemaTableName, 0)
+						}
+						s.existingTables[addName.SchemaName][addName.TableName] = &addName
+					}
 					for _, dropName := range tableNameChange.DropName {
 						if needDroppedTableName {
 							tableNames = append(tableNames, &dropName)
@@ -300,12 +301,6 @@ func (s *TableNameStore) GetAllTableNames(ts uint64, needDroppedTableName bool) 
 						if len(s.existingTables[dropName.SchemaName]) == 0 {
 							delete(s.existingTables, dropName.SchemaName)
 						}
-					}
-					for _, addName := range tableNameChange.AddName {
-						if s.existingTables[addName.SchemaName] == nil {
-							s.existingTables[addName.SchemaName] = make(map[string]*SchemaTableName, 0)
-						}
-						s.existingTables[addName.SchemaName][addName.TableName] = &addName
 					}
 				}
 				delete(s.latestTableNameChanges.m, commitTs)

@@ -410,20 +410,6 @@ func BenchmarkCatalogDispatcherLookup(b *testing.B) {
 	}
 }
 
-func TestRegistrationAfterLocalGCReportsSnapshotLoss(t *testing.T) {
-	p := newPersistentStorageForTest(t.TempDir(), nil)
-	defer p.close()
-	p.gcTs = 101
-	local := &keyspaceSchemaStore{ctx: t.Context(), dataStorage: p}
-	local.resolvedTs.Store(120)
-	s := &schemaStore{keyspaceSchemaStoreMap: map[uint32]*keyspaceSchemaStore{0: local}}
-	err := s.RegisterTable(t.Context(), common.DefaultKeyspace, 20, 100)
-	require.True(t, errors.ErrSnapshotLostByGC.Equal(err))
-	require.True(t, errors.ShouldFailChangefeed(err))
-	require.Empty(t, p.tableRegisteredCount)
-	require.Nil(t, local.failure.Load())
-}
-
 // BR can publish the destination first. Without its snapshot we cannot tell
 // whether a source table or one of its partitions has moved into that schema.
 func TestFailedDestinationRefreshFencesPreviousOwners(t *testing.T) {

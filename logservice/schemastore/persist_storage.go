@@ -339,9 +339,8 @@ func (p *persistentStorage) getAllPhysicalTables(snapTs uint64, tableFilter filt
 func (p *persistentStorage) registerTable(tableID int64, startTs uint64) error {
 	p.mu.Lock()
 	if startTs < p.gcTs {
-		gcTs := p.gcTs
 		p.mu.Unlock()
-		return errors.ErrSnapshotLostByGC.GenWithStackByArgs(startTs, gcTs)
+		return fmt.Errorf("startTs %d is smaller than gcTs %d", startTs, p.gcTs)
 	}
 	p.tableRegisteredCount[tableID] += 1
 	store, ok := p.tableInfoStoreMap[tableID]
@@ -1074,17 +1073,8 @@ func shouldSkipDDL(job *model.Job, tableMap map[int64]*BasicTableInfo) bool {
 				zap.Uint64("finishedTs", job.BinlogInfo.FinishedTS))
 			return true
 		}
-	// Sequences are omitted from snapshots and their other DDLs are ignored.
 	case model.ActionRenameTable:
-		return (job.BinlogInfo.TableInfo != nil && job.BinlogInfo.TableInfo.IsSequence()) ||
-			(filter.IsSysSchema(job.SchemaName) && tableMap[job.TableID] == nil)
-	case model.ActionRenameTables:
-		for _, info := range job.BinlogInfo.MultipleTableInfos {
-			if !info.IsSequence() {
-				return false
-			}
-		}
-		return true
+		return filter.IsSysSchema(job.SchemaName) && tableMap[job.TableID] == nil
 	// DDLs ignored
 	case model.ActionLockTable,
 		model.ActionUnlockTable,
