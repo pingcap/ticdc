@@ -946,6 +946,17 @@ func shouldSkipDDL(job *model.Job, tableMap map[int64]*BasicTableInfo) bool {
 				zap.Uint64("finishedTs", job.BinlogInfo.FinishedTS))
 			return true
 		}
+	// Sequences are absent from the table catalog. Mixed statements
+	// still need to apply the other rename pairs.
+	case model.ActionRenameTable:
+		return job.BinlogInfo.TableInfo != nil && job.BinlogInfo.TableInfo.IsSequence()
+	case model.ActionRenameTables:
+		for _, info := range job.BinlogInfo.MultipleTableInfos {
+			if !info.IsSequence() {
+				return false
+			}
+		}
+		return true
 	// DDLs ignored
 	case model.ActionLockTable,
 		model.ActionUnlockTable,

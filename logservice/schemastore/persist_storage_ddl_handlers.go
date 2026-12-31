@@ -1241,7 +1241,12 @@ func buildPersistedDDLEventForRenameTables(args buildPersistedDDLEventFuncArgs) 
 	}
 
 	var querys []string
+	retained := make([]*model.TableInfo, 0, len(multipleTableInfos))
 	for i, info := range renameTableInfos {
+		if multipleTableInfos[i].IsSequence() {
+			continue
+		}
+		retained = append(retained, multipleTableInfos[i])
 		oldSchemaID := info.OldSchemaID
 		oldSchemaName := info.OldSchemaName.O
 		oldTableName := info.OldTableName.O
@@ -1273,6 +1278,15 @@ func buildPersistedDDLEventForRenameTables(args buildPersistedDDLEventFuncArgs) 
 			common.QuoteSchema(newSchemaName, newTableName)))
 	}
 
+	if n := len(retained); n > 0 && n != len(multipleTableInfos) {
+		// TiDB takes the table ID from the first pair and the definition
+		// and schema from the last pair. Both may refer to a sequence.
+		multipleTableInfos = retained
+		event.TableID = retained[0].ID
+		event.TableInfo = retained[n-1]
+		event.SchemaID = event.SchemaIDs[n-1]
+		event.SchemaName = event.SchemaNames[n-1]
+	}
 	event.Query = strings.Join(querys, "")
 	event.MultipleTableInfos = multipleTableInfos
 	// we have to reverse MultipleTableInfos to get correct schema name
