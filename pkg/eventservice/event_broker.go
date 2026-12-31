@@ -1169,10 +1169,12 @@ func (c *eventBroker) close() {
 }
 
 func (c *eventBroker) onNotify(d *dispatcherStat, resolvedTs uint64, commitTs uint64) {
+	// Registration replay and RESET can read the watermark immediately.
+	// Publish the commit bound first so a new resolved TS cannot hide DML.
+	d.onLatestCommitTs(commitTs)
 	if d.onResolvedTs(resolvedTs) {
 		d.lastReceivedResolvedTsTime.Store(time.Now())
 		updateMetricEventStoreOutputResolved(d.info.GetMode())
-		d.onLatestCommitTs(commitTs)
 		c.requestScanFromNotify(d)
 	}
 }
