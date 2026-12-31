@@ -118,6 +118,20 @@ func (mr *MockRedoDMLWriterMockRecorder) Close() *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Close", reflect.TypeOf((*MockRedoDMLWriter)(nil).Close))
 }
 
+// FlushPendingEvents mocks base method.
+func (m *MockRedoDMLWriter) FlushPendingEvents(ctx context.Context) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "FlushPendingEvents", ctx)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// FlushPendingEvents indicates an expected call of FlushPendingEvents.
+func (mr *MockRedoDMLWriterMockRecorder) FlushPendingEvents(ctx interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "FlushPendingEvents", reflect.TypeOf((*MockRedoDMLWriter)(nil).FlushPendingEvents), ctx)
+}
+
 // Run mocks base method.
 func (m *MockRedoDMLWriter) Run(ctx context.Context) error {
 	m.ctrl.T.Helper()

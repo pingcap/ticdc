@@ -67,11 +67,21 @@ func toPolymorphicDMLEvent(
 	}, nil
 }
 
+type encodingTask struct {
+	row     *commonEvent.RedoRowEvent
+	barrier *encodingBarrier
+}
+
+type encodingBarrier struct {
+	remaining atomic.Int64
+	done      chan error
+}
+
 type encodingWorkerGroup struct {
 	changefeed common.ChangeFeedID
 
 	outputCh  chan *polymorphicRedoEvent
-	inputChs  []chan *commonEvent.RedoRowEvent
+	inputChs  []chan encodingTask
 	workerNum int
 
 	nextWorker atomic.Uint64
@@ -83,9 +93,9 @@ func newEncodingWorkerGroup(cfg *Config) *encodingWorkerGroup {
 	if workerNum <= 0 {
 		workerNum = redo.DefaultEncodingWorkerNum
 	}
-	inputChs := make([]chan *commonEvent.RedoRowEvent, workerNum)
+	inputChs := make([]chan encodingTask, workerNum)
 	for i := 0; i < workerNum; i++ {
-		inputChs[i] = make(chan *commonEvent.RedoRowEvent, redo.DefaultEncodingInputChanSize)
+		inputChs[i] = make(chan encodingTask, redo.DefaultEncodingInputChanSize)
 	}
 	return &encodingWorkerGroup{
 		changefeed: cfg.ChangeFeedID(),
@@ -126,19 +136,43 @@ func (e *encodingWorkerGroup) Run(ctx context.Context) (err error) {
 
 func (e *encodingWorkerGroup) AddEvent(ctx context.Context, event *commonEvent.RedoRowEvent) error {
 	idx := int((e.nextWorker.Inc() - 1) % uint64(e.workerNum))
-	select {
-	case <-ctx.Done():
-		return errors.Trace(context.Cause(ctx))
-	case err := <-e.closed:
-		// ctx.Done and e.closed can become ready together when the caller cancels
-		// the writer, so prefer the cancellation over the stopped-worker error.
-		if ctxErr := context.Cause(ctx); ctxErr != nil {
-			return errors.Trace(ctxErr)
+	return e.addTask(ctx, idx, encodingTask{row: event})
+}
+
+// Flush puts a marker behind the rows in each encoder's FIFO. Only the last
+// encoder to reach it forwards the barrier, after all prior rows are on outputCh.
+func (e *encodingWorkerGroup) Flush(ctx context.Context, done chan error) error {
+	barrier := &encodingBarrier{done: done}
+	barrier.remaining.Store(int64(len(e.inputChs)))
+	for idx := range e.inputChs {
+		if err := e.addTask(ctx, idx, encodingTask{barrier: barrier}); err != nil {
+			return err
 		}
-		return errors.WrapError(errors.ErrRedoWriterStopped, err)
-	case e.inputChs[idx] <- event:
 	}
 	return nil
+}
+
+func (e *encodingWorkerGroup) addTask(ctx context.Context, idx int, task encodingTask) error {
+	select {
+	case <-ctx.Done():
+		return context.Cause(ctx)
+	case err := <-e.closed:
+		return encodingStoppedError(ctx, err)
+	case e.inputChs[idx] <- task:
+	}
+	return nil
+}
+
+func encodingStoppedError(ctx context.Context, err error) error {
+	// Cancellation and shutdown can race. A closed channel can also yield nil
+	// after the first waiter has consumed the worker error.
+	if ctxErr := context.Cause(ctx); ctxErr != nil {
+		return ctxErr
+	}
+	if err == nil {
+		return errors.ErrRedoWriterStopped.GenWithStackByArgs()
+	}
+	return errors.WrapError(errors.ErrRedoWriterStopped, err)
 }
 
 func (e *encodingWorkerGroup) runWorker(ctx context.Context, idx int) error {
@@ -146,26 +180,31 @@ func (e *encodingWorkerGroup) runWorker(ctx context.Context, idx int) error {
 		select {
 		case <-ctx.Done():
 			return errors.Trace(context.Cause(ctx))
-		case event := <-e.inputChs[idx]:
-			if event == nil {
+		case task := <-e.inputChs[idx]:
+			var redoLogEvent *polymorphicRedoEvent
+			switch {
+			case task.barrier != nil:
+				if task.barrier.remaining.Dec() != 0 {
+					continue
+				}
+				redoLogEvent = &polymorphicRedoEvent{flushBarrier: task.barrier.done}
+			case task.row == nil:
 				log.Warn("received nil event in redo encoding worker",
 					zap.String("keyspace", e.changefeed.Keyspace()),
 					zap.String("changefeed", e.changefeed.Name()))
 				continue
-			}
-			redoLogEvent, err := toPolymorphicDMLEvent(event)
-			if err != nil {
-				return err
+			default:
+				var err error
+				redoLogEvent, err = toPolymorphicDMLEvent(task.row)
+				if err != nil {
+					return err
+				}
 			}
 			select {
 			case <-ctx.Done():
 				return errors.Trace(context.Cause(ctx))
 			case err := <-e.closed:
-				// Prefer the cancellation when both cases fire, see AddEvent.
-				if ctxErr := context.Cause(ctx); ctxErr != nil {
-					return errors.Trace(ctxErr)
-				}
-				return errors.WrapError(errors.ErrRedoWriterStopped, err)
+				return encodingStoppedError(ctx, err)
 			case e.outputCh <- redoLogEvent:
 			}
 		}

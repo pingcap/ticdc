@@ -186,6 +186,10 @@ func (l *dmlWriter) writeEncodedEventsToSpool(ctx context.Context) error {
 		if first == nil {
 			return errors.ErrUnexpected.FastGenByArgs("encoded redo event is nil")
 		}
+		if first.flushBarrier != nil {
+			l.spoolEntries.Push(&redoSpoolEntry{flushBarrier: first.flushBarrier})
+			continue
+		}
 
 		events := make([]*polymorphicRedoEvent, 0, redoSpoolInitialBatchCapacity)
 		events = append(events, first)
@@ -199,7 +203,7 @@ func (l *dmlWriter) writeEncodedEventsToSpool(ctx context.Context) error {
 				if event == nil {
 					return errors.ErrUnexpected.FastGenByArgs("encoded redo event is nil")
 				}
-				if batchBytes+len(event.data) > redoSpoolBatchBytes {
+				if event.flushBarrier != nil || batchBytes+len(event.data) > redoSpoolBatchBytes {
 					pending = event
 					break drain
 				}
@@ -259,6 +263,8 @@ func (l *dmlWriter) writeEncodedEventsToSpool(ctx context.Context) error {
 	}
 }
 
+// flushPendingEvents is called by the spool writer itself to free disk quota.
+// It must only flush entries already in the spool, bypassing the encoders.
 func (l *dmlWriter) flushPendingEvents(ctx context.Context) error {
 	flushBarrier := make(chan error, 1)
 	l.spoolEntries.Push(&redoSpoolEntry{flushBarrier: flushBarrier})
@@ -360,6 +366,27 @@ func (l *dmlWriter) AddDMLEvents(ctx context.Context, events ...*commonEvent.Red
 	return nil
 }
 
+func (l *dmlWriter) FlushPendingEvents(ctx context.Context) error {
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
+	if l.closed.Load() {
+		return errors.ErrRedoWriterStopped.GenWithStackByArgs()
+	}
+	done := make(chan error, 1)
+	if err := l.encodeWorkers.Flush(ctx, done); err != nil {
+		return err
+	}
+	select {
+	case <-ctx.Done():
+		return context.Cause(ctx)
+	case err := <-l.encodeWorkers.closed:
+		return encodingStoppedError(ctx, err)
+	case err := <-done:
+		return err
+	}
+}
+
 func (l *dmlWriter) SetWriteGate(gate *writelease.Gate) {
 	l.fileWorkers.setWriteGate(gate)
 }
@@ -378,6 +405,9 @@ func (l *dmlWriter) Close() error {
 		}
 		if runStarted {
 			<-l.runDone
+		} else {
+			// Run will never start the encoders to wake outstanding flushes.
+			close(l.encodeWorkers.closed)
 		}
 
 		l.extStorage.Close()
