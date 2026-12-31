@@ -156,8 +156,12 @@ func newSubscribedSpan(
 
 // recordResolvedTs updates span progress and its priority policy together.
 func (span *subscribedSpan) recordResolvedTs(resolvedTs uint64) {
-	span.resolvedTs.Store(resolvedTs)
-	span.resolvedTsUpdated.Store(time.Now().Unix())
+	// Once initialized, a span can report startTs repeatedly while a lock
+	// holds back the minimum. Only real progress resets the lock repair timer.
+	if resolvedTs > span.resolvedTs.Load() {
+		span.resolvedTs.Store(resolvedTs)
+		span.resolvedTsUpdated.Store(time.Now().Unix())
+	}
 	if span.priorityPolicy.observeSpanResolved(resolvedTs) {
 		log.Info("subscription catches up for the first time",
 			zap.Uint64("subscriptionID", uint64(span.subID)),
