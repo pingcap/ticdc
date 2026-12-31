@@ -770,39 +770,26 @@ func (m *Maintainer) calCheckpointTs(ctx context.Context) {
 	}
 }
 
-// calculateNewCheckpointTs calculates the new checkpoint with proper ordering to prevent race condition.
+// calculateNewCheckpointTs follows the handoff of checkpoint constraints in both
+// directions, even when the caller does not serialize DDL admission.
 //
-// Race Condition Problem:
-// 1. DDL creates operator_add for new dispatcher (startTs=150)
-// 2. Old heartbeat (calculated before dispatcher creation) sent with checkpointTs=200
-// 3. New heartbeat (with new dispatcher status) sent with checkpointTs=200
-// 4. onHeartBeatRequest processes old heartbeat first -> updates checkpointTsByCapture to 200
-// 5. onHeartBeatRequest processes new heartbeat -> operator_add completes -> no longer blocks
-// 6. calCheckpointTs uses checkpointTsByCapture=200 but operator no longer blocks
-// 7. RESULT: checkpointTs advances to 200 > newDispatcherStartTs=150 -> DATA LOSS on crash
+// The local table trigger caps its checkpoint until the maintainer ACKs the
+// addition. Read its watermark before the barrier and the scheduler so that
+// an ACK during sampling cannot hide both the cap and the new span.
 //
-// Solution: Two-part atomic fix in onHeartBeatRequest + calculateNewCheckpointTs:
-//
-// Part 1 (onHeartBeatRequest): Update checkpointTsByCapture BEFORE processing operator status
-//   - This ensures when operator completes, checkpointTsByCapture contains complete heartbeat
-//   - Eliminates the window where old heartbeat data exists with completed operator
-//
-// Part 2 (calculateNewCheckpointTs): Calculate operator constraints first, then apply heartbeat constraints
-//   - Operator constraints represent current safe limits regardless of heartbeat timing
-//   - Heartbeat constraints can only further restrict, never relax operator limits
-//
-// Returns: (newWatermark, canUpdate)
+// Read all active captures, including the local one, after the scheduler.
+// onHeartbeatRequest installs the new dispatcher's potentially lower watermark
+// before completing the add operator and releasing its constraint.
 func (m *Maintainer) calculateNewCheckpointTs() (*heartbeatpb.Watermark, bool) {
-	// Step 1: Get current operator and barrier constraints first
+	selfWatermark, updateCheckpointTs := m.checkpointTsByCapture.Get(m.selfNode.ID)
 	newWatermark := heartbeatpb.NewMaxWatermark()
+	minCheckpointTsForBarrier := m.controller.barrier.GetMinBlockedCheckpointTsForNewTables(newWatermark.CheckpointTs)
 	minCheckpointTsForScheduler := m.controller.GetMinCheckpointTs(newWatermark.CheckpointTs)
 	failpoint.Inject("afterCheckpointSchedulerConstraint", func() {
 		failpoint.Call("github.com/pingcap/ticdc/maintainer/afterCheckpointSchedulerConstraint", m)
 	})
-	minCheckpointTsForBarrier := m.controller.barrier.GetMinBlockedCheckpointTsForNewTables(newWatermark.CheckpointTs)
 
-	// Step 2: Apply heartbeat constraints from all nodes
-	updateCheckpointTs := true
+	newWatermark.UpdateMin(selfWatermark)
 	for _, id := range m.bootstrapper.GetAllNodeIDs() {
 		// maintainer node has the table trigger event dispatcher
 		if id != m.selfNode.ID && m.controller.spanController.GetTaskSizeByNodeID(id) <= 0 {
@@ -857,11 +844,16 @@ func (m *Maintainer) calculateNewRedoCheckpointTs() (*heartbeatpb.Watermark, boo
 		return nil, false
 	}
 
+	// The redo table trigger follows the same handoff as calculateNewCheckpointTs.
+	selfWatermark, updateCheckpointTs := m.redoTsByCapture.Get(m.selfNode.ID)
 	newWatermark := heartbeatpb.NewMaxWatermark()
-	minRedoCheckpointTsForScheduler := m.controller.GetMinRedoCheckpointTs(newWatermark.CheckpointTs)
 	minRedoCheckpointTsForBarrier := m.controller.redoBarrier.GetMinBlockedCheckpointTsForNewTables(newWatermark.CheckpointTs)
+	minRedoCheckpointTsForScheduler := m.controller.GetMinRedoCheckpointTs(newWatermark.CheckpointTs)
+	failpoint.Inject("afterCheckpointSchedulerConstraint", func() {
+		failpoint.Call("github.com/pingcap/ticdc/maintainer/afterCheckpointSchedulerConstraint", m)
+	})
 
-	updateCheckpointTs := true
+	newWatermark.UpdateMin(selfWatermark)
 	for _, id := range m.bootstrapper.GetAllNodeIDs() {
 		// The maintainer node hosts the table trigger redo dispatcher.
 		if id != m.selfNode.ID && m.controller.redoSpanController.GetTaskSizeByNodeID(id) <= 0 {
