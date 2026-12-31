@@ -14,7 +14,6 @@
 package server
 
 import (
-	"github.com/pingcap/ticdc/api/middleware"
 	"github.com/pingcap/ticdc/coordinator"
 	"github.com/pingcap/ticdc/coordinator/changefeed"
 	"github.com/pingcap/ticdc/coordinator/operator"
@@ -60,7 +59,6 @@ var registry = prometheus.NewRegistry()
 func registerMetrics() {
 	RegisterMetrics(registry)
 	watcher.RegisterMetrics(registry)
-	middleware.RegisterMetrics(registry)
 	coordinator.RegisterMetrics(registry)
 	changefeed.RegisterMetrics(registry)
 	operator.RegisterMetrics(registry)
