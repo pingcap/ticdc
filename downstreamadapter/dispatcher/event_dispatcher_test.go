@@ -1683,34 +1683,6 @@ func TestEmptyAddDropPayloadsDoNotNeedScheduleACK(t *testing.T) {
 	require.False(t, ok, "unexpected empty add/drop block status: %v", msg)
 }
 
-func TestAddTableCheckpointBlockerControlsTryClose(t *testing.T) {
-	keyspaceID := getTestingKeyspaceID()
-	ddlTableSpan := common.KeyspaceDDLSpan(keyspaceID)
-	mockSink := newDispatcherTestSink(t, common.MysqlSinkType)
-	dispatcher := newDispatcherForTest(mockSink.Sink(), ddlTableSpan)
-
-	nodeID := node.NewID()
-	addTableDDL := newAddTableDDL(100, 101)
-	block := dispatcher.HandleEvents([]DispatcherEvent{NewDispatcherEvent(&nodeID, addTableDDL)}, func() {})
-	require.True(t, block)
-	_, ok := takeBlockStatusWithTimeout(t, dispatcher, time.Second)
-	require.True(t, ok, "expected add-table block status")
-
-	resolvedEvent := commonEvent.NewResolvedEvent(200, dispatcher.GetId(), 0)
-	block = dispatcher.HandleEvents([]DispatcherEvent{NewDispatcherEvent(&nodeID, resolvedEvent)}, func() {})
-	require.False(t, block)
-	require.Equal(t, uint64(99), dispatcher.GetCheckpointTs())
-
-	_, ok = dispatcher.TryClose()
-	require.False(t, ok)
-
-	mockSink.SetIsNormal(false)
-	watermark, ok := dispatcher.TryClose()
-	require.True(t, ok)
-	require.Equal(t, uint64(99), watermark.CheckpointTs)
-	require.Equal(t, uint64(200), watermark.ResolvedTs)
-}
-
 func TestPitrRestoreAfterFilterChange(t *testing.T) {
 	for _, kind := range []common.SinkType{common.MysqlSinkType, common.KafkaSinkType} {
 		sink := newDispatcherTestSink(t, kind)
@@ -1833,4 +1805,32 @@ func TestPitrSplitSpanRetirement(t *testing.T) {
 		require.Equal(t, []int64{1}, status.State.NeedDroppedTables.TableIDs)
 		ackBlockEvent(d, 100)
 	}
+}
+
+func TestAddTableCheckpointBlockerControlsTryClose(t *testing.T) {
+	keyspaceID := getTestingKeyspaceID()
+	ddlTableSpan := common.KeyspaceDDLSpan(keyspaceID)
+	mockSink := newDispatcherTestSink(t, common.MysqlSinkType)
+	dispatcher := newDispatcherForTest(mockSink.Sink(), ddlTableSpan)
+
+	nodeID := node.NewID()
+	addTableDDL := newAddTableDDL(100, 101)
+	block := dispatcher.HandleEvents([]DispatcherEvent{NewDispatcherEvent(&nodeID, addTableDDL)}, func() {})
+	require.True(t, block)
+	_, ok := takeBlockStatusWithTimeout(t, dispatcher, time.Second)
+	require.True(t, ok, "expected add-table block status")
+
+	resolvedEvent := commonEvent.NewResolvedEvent(200, dispatcher.GetId(), 0)
+	block = dispatcher.HandleEvents([]DispatcherEvent{NewDispatcherEvent(&nodeID, resolvedEvent)}, func() {})
+	require.False(t, block)
+	require.Equal(t, uint64(99), dispatcher.GetCheckpointTs())
+
+	_, ok = dispatcher.TryClose()
+	require.False(t, ok)
+
+	mockSink.SetIsNormal(false)
+	watermark, ok := dispatcher.TryClose()
+	require.True(t, ok)
+	require.Equal(t, uint64(99), watermark.CheckpointTs)
+	require.Equal(t, uint64(200), watermark.ResolvedTs)
 }
