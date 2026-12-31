@@ -29,7 +29,7 @@ import (
 	"github.com/tikv/client-go/v2/tikv"
 )
 
-func newTwoRegionCache(t *testing.T) (*tikv.RegionCache, *testutils.MockCluster) {
+func newSingleRegionCache(t *testing.T) (*tikv.RegionCache, *testutils.MockCluster) {
 	t.Helper()
 	rpcClient, cluster, pd, err := testutils.NewMockTiKV("", nil)
 	require.NoError(t, err)
@@ -39,9 +39,15 @@ func newTwoRegionCache(t *testing.T) (*tikv.RegionCache, *testutils.MockCluster)
 	t.Cleanup(pd.Close)
 	cluster.AddStore(1, "store-1")
 	cluster.Bootstrap(11, []uint64{1}, []uint64{2}, 2)
-	cluster.Split(11, 12, []byte("m"), []uint64{3}, 3)
 	cache := tikv.NewRegionCache(pd)
 	t.Cleanup(cache.Close)
+	return cache, cluster
+}
+
+func newTwoRegionCache(t *testing.T) (*tikv.RegionCache, *testutils.MockCluster) {
+	t.Helper()
+	cache, cluster := newSingleRegionCache(t)
+	cluster.Split(11, 12, []byte("m"), []uint64{3}, 3)
 	return cache, cluster
 }
 
