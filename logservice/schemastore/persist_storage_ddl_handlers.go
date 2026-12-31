@@ -3356,7 +3356,8 @@ func buildDDLEventForRenameTables(rawEvent *PersistedDDLEvent, tableFilter filte
 			hop.Name = ast.NewCIStr(pair.newTableName)
 			info = &hop
 		}
-		ignorePrev, notSync, err := filterDDL(tableFilter, old.SchemaName, old.TableName, query, model.ActionRenameTables, info, rawEvent.StartTs)
+		ignorePrev, notSync, err := filterDDL(tableFilter, old.SchemaName, old.TableName,
+			query, model.ActionRenameTables, info, rawEvent.StartTs)
 		if err != nil {
 			return commonEvent.DDLEvent{}, false, err
 		}
