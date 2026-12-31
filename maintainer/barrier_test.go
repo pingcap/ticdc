@@ -2371,3 +2371,44 @@ func TestDBBarrierRecoversIgnoredWaitingStatusAfterDispatcherMove(t *testing.T) 
 	require.Len(t, resp.DispatcherStatuses, 2)
 	require.Equal(t, heartbeatpb.Action_Write, resp.DispatcherStatuses[1].Action.Action)
 }
+
+func TestBootstrapPassInFlight(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		stage   heartbeatpb.BlockStage
+		trigger bool
+		want    heartbeatpb.Action
+	}{
+		{"table waiting", heartbeatpb.BlockStage_WAITING, false, 0},
+		{"table passing", heartbeatpb.BlockStage_WRITING, false, heartbeatpb.Action_Pass},
+		{"table done", heartbeatpb.BlockStage_DONE, false, heartbeatpb.Action_Pass},
+		{"trigger writing", heartbeatpb.BlockStage_WRITING, true, heartbeatpb.Action_Write},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, _, cf, trigger, table, blocked := newBarrierRoutePrecheckTestFixture(t, nil)
+			id := table
+			if tc.trigger {
+				id = trigger
+			}
+			// ADD PARTITION blocks the table and trigger, and adds a physical table.
+			state := &heartbeatpb.State{
+				IsBlocked: true, BlockTs: 100, Stage: tc.stage, BlockTables: blocked,
+				NeedAddedTables: []*heartbeatpb.Table{{TableID: 2, SchemaID: 1}},
+			}
+			b = NewBarrier(b.spanController, b.operatorController, true, map[node.ID]*heartbeatpb.MaintainerBootstrapResponse{
+				"node1": {ChangefeedID: cf.ToPB(), Spans: []*heartbeatpb.BootstrapTableSpan{{ID: id.ToPB(), BlockState: state}}},
+			}, common.DefaultMode, nil)
+			msgs := b.Resend()
+			if tc.stage == heartbeatpb.BlockStage_WAITING {
+				require.Empty(t, msgs)
+				return
+			}
+			require.Len(t, msgs, 1)
+			status := msgs[0].Message[0].(*heartbeatpb.HeartBeatResponse).DispatcherStatuses[0]
+			require.Equal(t, tc.want, status.Action.Action)
+			if tc.trigger {
+				require.Equal(t, []*heartbeatpb.DispatcherID{trigger.ToPB()}, status.InfluencedDispatchers.DispatcherIDs)
+			}
+		})
+	}
+}
