@@ -904,7 +904,9 @@ func (p *persistentStorage) handleDDLJob(job *model.Job) error {
 	// Bind view dependencies to the catalog at this DDL's commit, before storing
 	// the SQL. Current in-memory metadata omits newly created views, and replay
 	// must not depend on the latest catalog or on a changefeed's route rules.
-	if job.Type == model.ActionCreateView && ddlEvent.TableInfo != nil && ddlEvent.TableInfo.View != nil {
+	// A marked BR view is never sent to the sink. Its sources may be restored later.
+	if job.Type == model.ActionCreateView && !ddlEvent.BRMetadataOnly &&
+		ddlEvent.TableInfo != nil && ddlEvent.TableInfo.View != nil {
 		resolve := newViewTableResolver(getSnapshotMeta(p.kvStorage, ddlEvent.FinishedTs))
 		if err := normalizeCreateViewQueryWithStoredSelect(&ddlEvent, resolve); err != nil {
 			return err

@@ -21,6 +21,7 @@ import (
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/config"
 	"github.com/pingcap/ticdc/pkg/filter"
+	"github.com/pingcap/tidb/pkg/executor"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/stretchr/testify/require"
@@ -122,6 +123,38 @@ func TestPitrSnapshotCreateIsMetadataOnly(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, ok)
 	require.False(t, ddl.NotSync)
+}
+
+func TestPitrSnapshotSingleView(t *testing.T) {
+	h := commonEvent.NewEventTestHelperWithPrivateStore(t)
+	defer h.Close()
+	path := t.TempDir()
+	p := newPersistentStorageForTest(path, nil)
+	p.kvStorage = h.Storage()
+	exec := catalogDDLExecutor(t, h, p)
+	exec("CREATE DATABASE shop")
+	ordinary := exec("CREATE VIEW shop.ordinary AS SELECT 1 AS n")
+
+	// BR falls back to individual CREATE jobs when it cannot use a batch.
+	view := ordinary.BinlogInfo.TableInfo.Clone()
+	view.ID, view.Name = 0, ast.NewCIStr("restored")
+	// A BR snapshot may create the view before the table it references.
+	view.View.SelectStmt = "SELECT n FROM shop.not_yet_restored"
+	require.NoError(t, executor.BRIECreateTable(h.Tk().Session(), ast.NewCIStr("shop"), view, "/*from(br)*/"))
+	job := lastCatalogJob(t, h, &ddlJobFetcher{ctx: t.Context(), kvStorage: h.Storage()})
+	require.Equal(t, model.ActionCreateView, job.Type)
+	require.NoError(t, p.handleDDLJob(job))
+	require.NoError(t, p.close())
+
+	ts := job.BinlogInfo.FinishedTS
+	p = loadPersistentStorageFromPathForTest(path, ts+1)
+	defer p.close()
+	events, err := p.fetchTableTriggerDDLEvents(nil, nil, ordinary.BinlogInfo.FinishedTS-1, ts, 10)
+	require.NoError(t, err)
+	require.Len(t, events, 2)
+	require.False(t, events[0].NotSync)
+	require.True(t, events[1].NotSync)
+	require.Empty(t, events[1].NeedAddedTables)
 }
 
 func TestPitrTableModeDoesNotChangeReplication(t *testing.T) {

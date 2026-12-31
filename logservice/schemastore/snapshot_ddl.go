@@ -71,12 +71,17 @@ func isBRMetadataOnlyDDL(job *model.Job) bool {
 	case model.ActionAddIndex, filter.ActionAddFullTextIndex, model.ActionDropIndex, model.ActionAddPrimaryKey,
 		model.ActionDropPrimaryKey, model.ActionAddForeignKey, model.ActionDropForeignKey:
 		return strings.HasPrefix(strings.TrimSpace(job.Query), "/*br:repair-index*/")
-	case model.ActionCreateSchema, model.ActionCreateTable:
+	case model.ActionCreateSchema, model.ActionCreateTable, model.ActionCreateView:
+		// BR creates individual views through the table entry point.
+		// shouldSkipDDL already filters out CREATE SEQUENCE.
 	default:
 		return false
 	}
 	info := job.BinlogInfo
-	if info == nil || !hasBRCreateMarker(job.Query) || job.Type == model.ActionCreateTable && info.TableInfo == nil {
+	if info == nil || !hasBRCreateMarker(job.Query) {
+		return false
+	}
+	if job.Type != model.ActionCreateSchema && info.TableInfo == nil {
 		return false
 	}
 	return job.SchemaName != "" || info.DBInfo != nil && info.DBInfo.Name.O != ""

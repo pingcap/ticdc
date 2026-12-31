@@ -222,11 +222,15 @@ these single-action jobs:
 - Add or drop a nonclustered primary key.
 - Add or drop a foreign key.
 
-Snapshot CREATE jobs retain their separate `/*from(br)*/` marker. SchemaStore
-persists the metadata-only decision for replay. A retry can retain the
-entire batch SQL even when TiDB omits existing tables from the job. For
-a fully marked batch, match the newly created tables by name in their
-original order. Ignore views and sequences in this batch. Neither has physical rows to schedule.
+BR marks snapshot database, table, view and sequence creation with
+`/*from(br)*/`. SchemaStore skips sequences and persists the metadata-only
+decision for individual databases, tables and views. BR may create a view
+before its source tables, so only ordinary views need source resolution
+for downstream SQL. A retry can retain the entire batch SQL even when
+TiDB omits existing tables from the job. For a fully marked batch,
+SchemaStore matches the newly created tables by name in their original
+order. It ignores views and sequences because they have no physical rows
+to schedule.
 Protected tables need only their metadata until U. BR can change the table
 to Normal before it drops and rebuilds an index. With force replication
 disabled, dropping the last replication key retires the table. Adding the
