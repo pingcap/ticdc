@@ -820,6 +820,89 @@ func TestMaintainerCalCheckpointTsSkipsInvalidGlobalCheckpoint(t *testing.T) {
 	wg.Wait()
 }
 
+func TestMaintainerCheckpointDuringAddTable(t *testing.T) {
+	for _, mode := range []int64{common.DefaultMode, common.RedoMode} {
+		t.Run(common.StringMode(mode), func(t *testing.T) {
+			m, self := newMaintainerForRedoCheckpointCalculationTest(t)
+			m.initialized.Store(true)
+			m.mc = messaging.NewMockMessageCenter()
+			spans := m.controller.getSpanController(mode)
+			watermarks := m.checkpointTsByCapture
+			calculate := m.calculateNewCheckpointTs
+			if common.IsRedoMode(mode) {
+				watermarks = m.redoTsByCapture
+				calculate = m.calculateNewRedoCheckpointTs
+			}
+
+			// Exercise the calculation independently of the outer PiTR admission lock.
+			// Run the handoff after sampling the scheduler, before reading all captures.
+			calculateDuring := func(handoff func()) (*heartbeatpb.Watermark, bool) {
+				t.Helper()
+				const hook = "github.com/pingcap/ticdc/maintainer/afterCheckpointSchedulerConstraint"
+				observed := false
+				require.NoError(t, failpoint.EnableCall(hook, func(current *Maintainer) {
+					if current == m {
+						observed = true
+						handoff()
+					}
+				}))
+				defer func() { require.NoError(t, failpoint.Disable(hook)) }()
+				watermark, ok := calculate()
+				if !observed {
+					t.Skip("requires failpoint instrumentation")
+				}
+				return watermark, ok
+			}
+
+			// A first heartbeat arriving mid-calculation cannot protect the earlier reads.
+			_, ok := calculateDuring(func() {
+				watermarks.Set(self, heartbeatpb.Watermark{Seq: 1, CheckpointTs: 90, ResolvedTs: 90})
+			})
+			require.False(t, ok)
+
+			// A newer generation can report a lower watermark after an add.
+			watermark, ok := calculateDuring(func() {
+				watermarks.Set(self, heartbeatpb.Watermark{Seq: 2, CheckpointTs: 80, ResolvedTs: 85})
+			})
+			require.True(t, ok)
+			require.EqualValues(t, 80, watermark.CheckpointTs)
+			require.EqualValues(t, 85, watermark.ResolvedTs)
+
+			// The trigger is capped at DDL commitTs - 1 until it receives the ACK.
+			const ddlTs uint64 = 100
+			watermarks.Set(self, heartbeatpb.Watermark{Seq: 2, CheckpointTs: ddlTs - 1, ResolvedTs: 200})
+			watermark, ok = calculateDuring(func() {
+				req := &heartbeatpb.BlockStatusRequest{
+					ChangefeedID: m.changefeedID.ToPB(),
+					Mode:         mode,
+					BlockStatuses: []*heartbeatpb.TableSpanBlockStatus{{
+						ID:   spans.GetDDLDispatcherID().ToPB(),
+						Mode: mode,
+						State: &heartbeatpb.State{
+							BlockTs:         ddlTs,
+							NeedAddedTables: []*heartbeatpb.Table{{SchemaID: 1, TableID: 20}},
+						},
+					}},
+				}
+				m.onBlockStateRequest(&messaging.TargetMessage{From: self, Message: []messaging.IOTypeT{req}})
+				watermarks.Set(self, heartbeatpb.Watermark{Seq: 2, CheckpointTs: 200, ResolvedTs: 200})
+			})
+			require.True(t, ok)
+			spans.AdvanceMaintainerCommittedCheckpointTs(watermark.CheckpointTs)
+			tasks := spans.GetTasksByTableID(20)
+			require.Len(t, tasks, 1)
+			msg := tasks[0].NewAddDispatcherMessage(self, heartbeatpb.OperatorType_O_Add, 1)
+			require.Equal(t, ddlTs, msg.Message[0].(*heartbeatpb.ScheduleDispatcherRequest).Config.StartTs)
+			require.Equal(t, ddlTs-1, watermark.CheckpointTs)
+
+			// The new span takes over the constraint on the next calculation.
+			watermark, ok = calculate()
+			require.True(t, ok)
+			require.Equal(t, ddlTs, watermark.CheckpointTs)
+		})
+	}
+}
+
 func TestMaintainerHeartbeatWatermarkGenerationOrdering(t *testing.T) {
 	for _, mode := range []int64{common.DefaultMode, common.RedoMode} {
 		t.Run(common.StringMode(mode), func(t *testing.T) {
