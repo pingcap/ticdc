@@ -991,3 +991,133 @@ func newMaintainerForRedoCheckpointCalculationTest(t testing.TB) (*Maintainer, n
 	m.watermark.Watermark = heartbeatpb.NewMaxWatermark()
 	return m, selfNode.ID
 }
+<<<<<<< HEAD
+=======
+
+func TestUpdateMetricsSyncPoint(t *testing.T) {
+	cfID := common.NewChangeFeedIDWithName("test-syncpoint-metrics", common.DefaultKeyspaceName)
+	newGauge := func(name string) prometheus.Gauge {
+		return prometheus.NewGauge(prometheus.GaugeOpts{Name: name})
+	}
+	barrier := &Barrier{}
+	m := &Maintainer{
+		changefeedID:         cfID,
+		controller:           &Controller{barrier: barrier},
+		pdClock:              pdutil.NewClock4Test(),
+		checkpointTsGauge:    newGauge("test_syncpoint_checkpoint_ts"),
+		checkpointTsLagGauge: newGauge("test_syncpoint_checkpoint_ts_lag"),
+		resolvedTsGauge:      newGauge("test_syncpoint_resolved_ts"),
+		resolvedTsLagGauge:   newGauge("test_syncpoint_resolved_ts_lag"),
+	}
+	m.watermark.Watermark = &heartbeatpb.Watermark{CheckpointTs: 1, ResolvedTs: 1}
+
+	// The vecs are global, so compare against the series count left by other tests.
+	tsSeries := func() int { return promtestutil.CollectAndCount(maintainerSyncPointTsGauge) }
+	lagSeries := func() int { return promtestutil.CollectAndCount(maintainerSyncPointTsLagGauge) }
+	baseTs, baseLag := tsSeries(), lagSeries()
+
+	// no syncpoint written by this maintainer yet: no series
+	m.updateMetrics()
+	require.Nil(t, m.syncPointTsGauge)
+	require.Nil(t, m.syncPointTsLagGauge)
+	require.Equal(t, baseTs, tsSeries())
+	require.Equal(t, baseLag, lagSeries())
+
+	physical := time.Now().Add(-time.Minute)
+	barrier.updateLastSyncPointTs(oracle.GoTimeToTS(physical))
+	m.updateMetrics()
+	require.Equal(t, baseTs+1, tsSeries())
+	require.Equal(t, baseLag+1, lagSeries())
+	require.Equal(t, float64(physical.UnixMilli()), promtestutil.ToFloat64(m.syncPointTsGauge))
+	lag := promtestutil.ToFloat64(m.syncPointTsLagGauge)
+	require.GreaterOrEqual(t, lag, 59.0)
+	require.Less(t, lag, 70.0)
+
+	// cleanup must delete the same labels updateMetrics created, otherwise the series leaks
+	m.cleanupMetrics()
+	require.Equal(t, baseTs, tsSeries())
+	require.Equal(t, baseLag, lagSeries())
+	require.False(t, maintainerSyncPointTsGauge.DeleteLabelValues(cfID.Keyspace(), cfID.Name()))
+	require.False(t, maintainerSyncPointTsLagGauge.DeleteLabelValues(cfID.Keyspace(), cfID.Name()))
+}
+
+func TestMaintainerGetDispatcherCountAndTablesWithNilRedoController(t *testing.T) {
+	t.Parallel()
+
+	m := &Maintainer{
+		controller: &Controller{},
+	}
+	require.Equal(t, 0, m.GetDispatcherCount(common.RedoMode))
+	require.Nil(t, m.GetTables(common.RedoMode))
+	require.Equal(t, 0, m.GetDispatcherCount(common.DefaultMode))
+	require.Nil(t, m.GetTables(common.DefaultMode))
+
+	mNil := &Maintainer{}
+	require.Equal(t, 0, mNil.GetDispatcherCount(common.RedoMode))
+	require.Nil(t, mNil.GetTables(common.RedoMode))
+}
+
+func TestPitrCheckpointSamplingSerializedWithAdmission(t *testing.T) {
+	m, self := newMaintainerForCheckpointCalculationTest(t)
+	m.initialized.Store(true)
+	m.mc = messaging.NewMockMessageCenter()
+	m.checkpointTsByCapture.Set(self, heartbeatpb.Watermark{CheckpointTs: 90, ResolvedTs: 90})
+	m.controller.spanController.AdvanceMaintainerCommittedCheckpointTs(90)
+	m.checkpointUpdateCh = make(chan struct{}, 1)
+	sampled := make(chan bool, 1)
+	release := make(chan struct{})
+	var once, releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	defer unblock()
+	const hook = "github.com/pingcap/ticdc/maintainer/afterCheckpointSchedulerConstraint"
+	require.NoError(t, failpoint.EnableCall(hook, func(current *Maintainer) {
+		if current != m {
+			return
+		}
+		once.Do(func() {
+			protected := !m.checkpointAdmissionMu.TryLock()
+			if !protected {
+				m.checkpointAdmissionMu.Unlock()
+			}
+			sampled <- protected
+			<-release
+		})
+	}))
+	defer func() { require.NoError(t, failpoint.Disable(hook)) }()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); m.calCheckpointTs(ctx) }()
+	defer func() { unblock(); cancel(); <-done }()
+	select {
+	case protected := <-sampled:
+		require.True(t, protected, "admission must not run between constraint sampling and checkpoint publication")
+	case <-time.After(5 * time.Second):
+		t.Fatal("checkpoint hook was not reached")
+	}
+	admitted := make(chan struct{})
+	go func() {
+		defer close(admitted)
+		m.onBlockStateRequest(&messaging.TargetMessage{From: self, Message: []messaging.IOTypeT{&heartbeatpb.BlockStatusRequest{
+			ChangefeedID: m.changefeedID.ToPB(), Mode: common.DefaultMode,
+			BlockStatuses: []*heartbeatpb.TableSpanBlockStatus{{ID: m.ddlSpan.ID.ToPB(), State: &heartbeatpb.State{
+				BlockTs: 100, NeedAddedTables: []*heartbeatpb.Table{{SchemaID: 1, TableID: 20, Restored: true}},
+			}}},
+		}}})
+	}()
+	unblock()
+	select {
+	case <-admitted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("restored admission did not finish")
+	}
+	require.True(t, m.controller.spanController.IsTableExists(20))
+	m.checkpointTsByCapture.Set(self, heartbeatpb.Watermark{CheckpointTs: 200, ResolvedTs: 200})
+	m.checkpointUpdateCh <- struct{}{}
+	require.Eventually(t, func() bool { return m.getWatermark().CheckpointTs == 100 }, 5*time.Second, time.Millisecond)
+	require.Equal(t, uint64(100), m.controller.spanController.GetMaintainerCommittedCheckpointTs())
+	tasks := m.controller.spanController.GetTasksByTableID(20)
+	require.Len(t, tasks, 1)
+	message := tasks[0].NewAddDispatcherMessage(self, heartbeatpb.OperatorType_O_Add, 1)
+	require.Equal(t, uint64(100), message.Message[0].(*heartbeatpb.ScheduleDispatcherRequest).Config.StartTs)
+}
+>>>>>>> 8297c29ef (schemastore,maintainer: support PiTR schema recovery (#7036))

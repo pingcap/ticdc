@@ -32,7 +32,11 @@ group_num=${group#G}
 # 4 CPU, 16 Gi memory.
 mysql_groups=(
 	# G00
+<<<<<<< HEAD
 	'event_filter charset_gbk changefeed_finish sql_mode changefeed_reconstruct fail_over_ddl_A'
+=======
+	'tidb_shared_schema_guard pitr_restore event_filter charset_gbk changefeed_finish sql_mode changefeed_reconstruct fail_over_ddl_A'
+>>>>>>> 8297c29ef (schemastore,maintainer: support PiTR schema recovery (#7036))
 	# G01
 	'common_1 large_txn large_txn_split foreign_key changefeed_pause_resume fail_over_ddl_B'
 	# G02

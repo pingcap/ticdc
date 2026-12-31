@@ -16,6 +16,7 @@ package maintainer
 import (
 	"bytes"
 	"context"
+	"slices"
 	"sort"
 	"strconv"
 	"time"
@@ -273,10 +274,16 @@ func (c *Controller) buildWorkingTaskMap(
 			if dispatcherID.IsZero() || spanController.IsDDLDispatcher(dispatcherID) {
 				continue
 			}
-			if _, added := c.bootstrapAddedTables[mode][spanInfo.Span.TableID]; added &&
-				(spanInfo.ComponentStatus == heartbeatpb.ComponentState_Stopped || spanInfo.ComponentStatus == heartbeatpb.ComponentState_Removed) {
-				// A completed dispatcher is not live coverage. Remove restoration can
-				// still use the raw snapshot; otherwise repair its range from the add DDL.
+			if spanInfo.ComponentStatus == heartbeatpb.ComponentState_Stopped ||
+				spanInfo.ComponentStatus == heartbeatpb.ComponentState_Removed {
+				if _, added := c.bootstrapAddedTables[mode][spanInfo.Span.TableID]; added {
+					continue
+				}
+			}
+			if c.retiredBootstrapSpan(spanInfo) {
+				// As in a normal drop, only the removal survives. The new
+				// owner must participate in DB barriers and cap the checkpoint.
+				c.getOperatorController(mode).RemoveDispatcher(c.createSpanReplication(spanInfo, node, false))
 				continue
 			}
 			splitEnabled := spanController.ShouldEnableSplit(tableSplitMap[spanInfo.Span.TableID])
@@ -287,6 +294,47 @@ func (c *Controller) buildWorkingTaskMap(
 	return workingTaskMap
 }
 
+<<<<<<< HEAD
+=======
+// An older dispatcher can survive in both the runtime snapshot and an
+// unfinished scheduling journal after the trigger has readmitted this ID.
+func (c *Controller) retiredBootstrapSpan(info *heartbeatpb.BootstrapTableSpan) bool {
+	if info == nil || info.Span == nil {
+		return false
+	}
+	added, ok := c.bootstrapAddedTables[info.Mode][info.Span.TableID]
+	return ok && info.CheckpointTs < added.startTs
+}
+
+func validBootstrapSpanInfo(
+	spanInfo *heartbeatpb.BootstrapTableSpan,
+	tableSplitMap map[int64]bool,
+	mode int64,
+	keyspaceID uint32,
+) bool {
+	if spanInfo == nil || spanInfo.ID == nil || spanInfo.Span == nil ||
+		spanInfo.Mode != mode || spanInfo.CheckpointTs == 0 {
+		return false
+	}
+	if common.NewDispatcherIDFromPB(spanInfo.ID).IsZero() {
+		return false
+	}
+	span := spanInfo.Span
+	if span.KeyspaceID != keyspaceID {
+		return false
+	}
+	if _, ok := tableSplitMap[span.TableID]; !ok {
+		return false
+	}
+	if bytes.Compare(span.StartKey, span.EndKey) >= 0 {
+		return false
+	}
+	totalSpan := common.TableIDToComparableSpan(keyspaceID, span.TableID)
+	return common.StartCompare(totalSpan.StartKey, span.StartKey) <= 0 &&
+		common.EndCompare(span.EndKey, totalSpan.EndKey) <= 0
+}
+
+>>>>>>> 8297c29ef (schemastore,maintainer: support PiTR schema recovery (#7036))
 func (c *Controller) processTablesAndBuildSchemaInfo(
 	tables []commonEvent.Table,
 	workingTaskMap map[int64]utils.Map[*heartbeatpb.TableSpan, *replica.SpanReplication],
@@ -307,7 +355,10 @@ func (c *Controller) processTablesAndBuildSchemaInfo(
 		tableInfo := getTableInfo(table, isMysqlCompatibleBackend, util.GetOrZero(c.replicaConfig.EnableActiveActive))
 		schemaInfos[schemaID].Tables = append(schemaInfos[schemaID].Tables, tableInfo)
 
-		c.processTableSpans(table, workingTaskMap, mode, c.startTs)
+		// Tables with a recovered start timestamp are scheduled in buildTaskInfo.
+		if _, added := c.bootstrapAddedTables[mode][table.TableID]; !added {
+			c.processTableSpans(table, workingTaskMap, mode, c.startTs)
+		}
 	}
 
 	return schemaInfos
@@ -416,10 +467,10 @@ func (c *Controller) buildTaskInfo(
 	}
 	c.removeUnexpectedBootstrapOverlaps(workingTaskMap, allNodesResp, mode)
 	schemaInfos := c.processTablesAndBuildSchemaInfo(tables, workingTaskMap, isMysqlCompatibleBackend, mode)
-	// Restore only runtime topology here. Schema/name and route admission metadata
-	// must still follow the DDL replay from the original bootstrap snapshot.
+	// Only snapshot tables contribute schema and routing metadata. Additions
+	// after the snapshot are adopted here for runtime coverage only.
 	for _, added := range addedTables {
-		c.processTableSpans(added.table, workingTaskMap, mode, added.startTs)
+		c.processTableSpans(added.table, workingTaskMap, mode, max(c.startTs, added.startTs))
 	}
 	return workingTaskMap, schemaInfos, nil
 }
@@ -455,20 +506,16 @@ func (c *Controller) handleRemainingWorkingTasks(
 	}
 }
 
-// bootstrapAddedTable is a table admitted by a DDL after the bootstrap snapshot.
-// Its DDL timestamp, rather than the changefeed checkpoint, is the earliest safe
-// start timestamp for any missing ranges.
+// The DDL boundary identifies retired dispatchers even after the changefeed
+// passes it. Only missing ranges start at the later of it and the checkpoint.
 type bootstrapAddedTable struct {
 	table   commonEvent.Table
 	startTs uint64
 }
 
-// loadBootstrapAddedTables distinguishes newly admitted tables from dropped-table
-// leftovers using filtered DDL history. A runtime span alone is not evidence of
-// an add: DROP may have completed before its remove reached the node.
-//
-// Only inspect history up to timestamps reported for missing tables, and only
-// recover tables that are still admitted at their runtime timestamp.
+// Snapshot tables carry their PiTR admission timestamps. Only scan later
+// history for runtime tables missing from the snapshot, up to the timestamp
+// reported by a span or operator. A reported span may already have been dropped.
 func (c *Controller) loadBootstrapAddedTables(
 	allNodesResp map[node.ID]*heartbeatpb.MaintainerBootstrapResponse,
 	tables []commonEvent.Table,
@@ -478,14 +525,21 @@ func (c *Controller) loadBootstrapAddedTables(
 	f filter.Filter,
 	txnOrderMatcher *ordering.TxnOrderMatcher,
 ) (map[int64]bootstrapAddedTable, error) {
-	knownTables := buildTableSplitMap(tables)
+	snapshot := make(map[int64]*commonEvent.Table, len(tables))
+	addedTables := make(map[int64]bootstrapAddedTable)
+	for i, table := range tables {
+		snapshot[table.TableID] = &tables[i]
+		if table.RestoreTs > c.startTs {
+			addedTables[table.TableID] = bootstrapAddedTable{table: table, startTs: table.RestoreTs}
+		}
+	}
 	candidates := make(map[int64]uint64)
-	var endTs uint64
+	endTs := startTs
 	recordCandidate := func(span *heartbeatpb.TableSpan, ts uint64) {
 		if span == nil || span.TableID == common.DDLSpanTableID || ts <= startTs {
 			return
 		}
-		if _, ok := knownTables[span.TableID]; ok {
+		if _, ok := snapshot[span.TableID]; ok {
 			return
 		}
 		candidates[span.TableID] = max(candidates[span.TableID], ts)
@@ -493,8 +547,28 @@ func (c *Controller) loadBootstrapAddedTables(
 	}
 	for _, resp := range allNodesResp {
 		for _, spanInfo := range resp.Spans {
-			if spanInfo != nil && spanInfo.Mode == mode {
-				recordCandidate(spanInfo.Span, spanInfo.CheckpointTs)
+			if spanInfo == nil || spanInfo.Mode != mode || spanInfo.Span == nil {
+				continue
+			}
+			recordCandidate(spanInfo.Span, spanInfo.CheckpointTs)
+			// A delayed REMOVE can outlive the admission, even its GC history.
+			// Keep older boundaries only when stale coverage is actually reported.
+			if spanInfo.CheckpointTs >= c.startTs {
+				continue
+			}
+			table := snapshot[spanInfo.Span.TableID]
+			if table == nil {
+				continue
+			}
+			boundary := table.RestoreTs
+			if state := spanInfo.BlockState; boundary == 0 && state.GetIsBlocked() && state.BlockTs <= c.startTs {
+				drop := state.NeedDroppedTables
+				if drop != nil && drop.InfluenceType == heartbeatpb.InfluenceType_Normal && slices.Contains(drop.TableIDs, table.TableID) {
+					boundary = state.BlockTs
+				}
+			}
+			if boundary > spanInfo.CheckpointTs && boundary > addedTables[table.TableID].startTs {
+				addedTables[table.TableID] = bootstrapAddedTable{table: *table, startTs: boundary}
 			}
 		}
 		for _, req := range resp.Operators {
@@ -503,12 +577,11 @@ func (c *Controller) loadBootstrapAddedTables(
 			}
 		}
 	}
-	if len(candidates) == 0 {
-		return nil, nil
+	if startTs == endTs {
+		return addedTables, nil
 	}
 
 	dispatcherID := c.getSpanController(mode).GetDDLDispatcherID()
-	addedTables := make(map[int64]bootstrapAddedTable)
 	// Keep tracking each candidate after an add: a later drop can invalidate it.
 	for cursor := startTs; cursor < endTs; {
 		events, resolvedTs, err := schemaStore.FetchTableTriggerDDLEvents(c.keyspaceMeta, dispatcherID, f, txnOrderMatcher, cursor, 100)
@@ -1003,12 +1076,12 @@ func (c *Controller) repairBootstrapTableCoverage(removedReplicaSet *replica.Spa
 		EndKey:     totalSpan.EndKey,
 		KeyspaceID: removedReplicaSet.Span.KeyspaceID,
 	})
-	startTs := c.startTs
+	schemaID, startTs := removedReplicaSet.GetSchemaID(), c.startTs
 	if added, ok := c.bootstrapAddedTables[removedReplicaSet.GetMode()][removedReplicaSet.Span.TableID]; ok {
-		startTs = added.startTs
+		schemaID, startTs = added.table.SchemaID, max(c.startTs, added.startTs)
 	}
 	spanController.AddNewSpans(
-		removedReplicaSet.GetSchemaID(),
+		schemaID,
 		holes,
 		startTs,
 		removedReplicaSet.IsSplitEnabled(),
@@ -1220,8 +1293,10 @@ func (c *Controller) restoreCurrentWorkingOperatorForRequest(
 	if !ok {
 		return nil
 	}
-
 	spanInfo := spanInfoByID[dispatcherID]
+	if c.retiredBootstrapSpan(spanInfo) {
+		return nil
+	}
 	span, schemaID, ok := normalizeBootstrapOperatorSpanAndSchemaID(nodeID, resp, req, dispatcherID, spanInfo)
 	if !ok {
 		return nil
@@ -1544,6 +1619,10 @@ func (c *Controller) restoreCurrentMergeOperators(
 				continue
 			}
 
+			mergedSpanInfo := spanInfoByID[mergedDispatcherID]
+			if c.retiredBootstrapSpan(mergedSpanInfo) {
+				continue
+			}
 			sourceReplicaSets := make([]*replica.SpanReplication, 0, len(mergeReq.DispatcherIDs))
 			createdSourceReplicaSets := make([]*replica.SpanReplication, 0, len(mergeReq.DispatcherIDs))
 			cleanupCreatedSourceReplicaSets := func() {
@@ -1572,6 +1651,10 @@ func (c *Controller) restoreCurrentMergeOperators(
 				replicaSet := spanController.GetTaskByID(dispatcherID)
 				if replicaSet == nil {
 					spanInfo := spanInfoByID[dispatcherID]
+					if c.retiredBootstrapSpan(spanInfo) {
+						skipMerge = true
+						break
+					}
 					if spanInfo == nil || spanInfo.Span == nil {
 						sourceComplete = false
 						break
@@ -1611,7 +1694,6 @@ func (c *Controller) restoreCurrentMergeOperators(
 				continue
 			}
 
-			mergedSpanInfo := spanInfoByID[mergedDispatcherID]
 			mergedReplicaSet := spanController.GetTaskByID(mergedDispatcherID)
 			if mergedSpanInfo != nil {
 				if mergedSpanInfo.Span == nil {
