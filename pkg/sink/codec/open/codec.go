@@ -322,7 +322,9 @@ func writeColumnFieldValueIfUpdated(
 		return
 	}
 	if !preRow.IsNull(idx) && row.IsNull(idx) {
-		writeColumnFieldValue(writer, col, preRow, idx, isHandle, columnFlag)
+		writer.WriteObjectField(col.Name.O, func() {
+			writeColumnFieldValue(writer, col, preRow, idx, isHandle, columnFlag)
+		})
 		return
 	}
 

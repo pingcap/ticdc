@@ -14,6 +14,7 @@
 package open
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/pingcap/ticdc/downstreamadapter/sink/columnselector"
@@ -54,6 +55,53 @@ func TestOnlyOutputUpdatedColumn(t *testing.T) {
 	require.NoError(t, err)
 	require.NotContains(t, string(value), "d")
 	require.NotContains(t, string(value), "p")
+}
+
+func TestEncodeUpdatedColumnsToNull(t *testing.T) {
+	helper := commonEvent.NewEventTestHelper(t)
+	defer helper.Close()
+	helper.Tk().MustExec("use test")
+	helper.DDL2Job("create table t(id int primary key, a int, b varchar(16), c int, d int)")
+	event, _ := helper.DML2UpdateEvent("test", "t",
+		"insert into t values (1, 100, 'hello', null, null)",
+		"update t set a = null, b = null, c = 200 where id = 1")
+	cfg := common.NewConfig(config.ProtocolOpen)
+	cfg.OnlyOutputUpdatedColumns = true
+	cfg.OpenOutputOldValue = true
+
+	row, ok := event.GetNextRow()
+	require.True(t, ok)
+	key, value, _, err := encodeRowChangedEvent(&commonEvent.RowEvent{
+		TableInfo:      event.TableInfo,
+		Event:          row,
+		CommitTs:       event.CommitTs,
+		ColumnSelector: columnselector.NewDefaultColumnSelector(),
+	}, initColumnFlags(event.TableInfo), cfg, false, "")
+	require.NoError(t, err)
+
+	var msg messageRow
+	require.NoError(t, json.Unmarshal(value, &msg))
+	require.Len(t, msg.PreColumns, 3)
+	require.Equal(t, float64(100), msg.PreColumns["a"].Value)
+	require.Equal(t, "hello", msg.PreColumns["b"].Value)
+	require.Contains(t, msg.PreColumns, "c")
+	require.Nil(t, msg.PreColumns["c"].Value)
+	require.Contains(t, msg.Update, "a")
+	require.Nil(t, msg.Update["a"].Value)
+	require.Contains(t, msg.Update, "b")
+	require.Nil(t, msg.Update["b"].Value)
+	require.Equal(t, float64(200), msg.Update["c"].Value)
+
+	decoder, err := NewDecoder(t.Context(), cfg, nil, nil)
+	require.NoError(t, err)
+	decoder.AddKeyValue(packOpenSingleMessage(key, value))
+	kind, ok := decoder.HasNext()
+	require.True(t, ok)
+	require.Equal(t, common.MessageTypeRow, kind)
+	decoded := decoder.NextDMLEvent()
+	change, ok := decoded.GetNextRow()
+	require.True(t, ok)
+	common.CompareRow(t, row, event.TableInfo, change, decoded.TableInfo)
 }
 
 func TestRowChanged2MsgOnlyHandleKeyColumns(t *testing.T) {
