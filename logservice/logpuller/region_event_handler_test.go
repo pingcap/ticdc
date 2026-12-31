@@ -17,6 +17,7 @@ import (
 	"context"
 	"math"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/pingcap/kvproto/pkg/cdcpb"
@@ -27,6 +28,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/pdutil"
 	"github.com/pingcap/ticdc/utils/dynstream"
 	"github.com/stretchr/testify/require"
+	"github.com/tikv/client-go/v2/oracle"
 	"github.com/tikv/client-go/v2/tikv"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -386,6 +388,51 @@ func TestHandleResolvedTsThrottled(t *testing.T) {
 	)
 
 	require.Equal(t, uint64(200), handleResolvedTs(span, state, 300))
+}
+
+func TestRepeatedStartTsDoesNotPostponeLockResolution(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		startTs := oracle.GoTimeToTS(time.Now().Add(-time.Minute))
+		tasks := make(chan resolveLockTask, 2)
+		span := newSubscribedSpan(t.Context(), newResolveLockRateLimiter(), tasks, 1,
+			heartbeatpb.TableSpan{TableID: 1, StartKey: []byte("a"), EndKey: []byte("z")},
+			startTs, nil, nil, 100, false, pdutil.NewClock4Test(), 30*time.Minute)
+		newRegion := func(id uint64, start, end string) *regionFeedState {
+			r := span.rangeLock.LockRange(t.Context(), []byte(start), []byte(end), id, 1)
+			require.Equal(t, regionlock.LockRangeStatusSuccess, r.Status)
+			state := newRegionFeedState(regionInfo{
+				verID:            tikv.NewRegionVerID(id, 1, 1),
+				span:             heartbeatpb.TableSpan{StartKey: []byte(start), EndKey: []byte(end)},
+				subscribedSpan:   span,
+				lockedRangeState: r.LockedRangeState,
+			}, uint64(span.subID), nil, nil, nil)
+			span.markRegionInitialized(state)
+			return state
+		}
+		slow := newRegion(1, "a", "m")
+		fast := newRegion(2, "m", "z")
+
+		// One Region is stuck at startTs. Updates from the other Region keep
+		// reporting the same initial timestamp past the lock resolution fence.
+		for range resolveLockFence/time.Second + 1 {
+			time.Sleep(time.Second)
+			require.Equal(t, startTs, handleResolvedTs(span, fast, oracle.GoTimeToTS(time.Now())))
+		}
+		require.True(t, span.priorityPolicy.everCaughtUp.Load())
+		now := time.Now()
+		target := getResolvedTargetTs(span, now, oracle.GoTimeToTS(now))
+		require.Greater(t, target, startTs)
+		span.resolveStaleLocks(target)
+		require.Len(t, tasks, 1)
+		require.Equal(t, slow.getRegionID(), (<-tasks).regionID)
+
+		// Actual progress restarts the timer even while the span is still behind.
+		time.Sleep(time.Second)
+		now = time.Now()
+		next := oracle.GoTimeToTS(now.Add(-30 * time.Second))
+		require.Equal(t, next, handleResolvedTs(span, slow, next))
+		require.Zero(t, getResolvedTargetTs(span, now, oracle.GoTimeToTS(now)))
+	})
 }
 
 func TestHandleEntriesReleasesMemoryAfterDownstreamCallback(t *testing.T) {
