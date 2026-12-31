@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -32,6 +33,8 @@ import (
 	"github.com/pingcap/ticdc/pkg/config"
 	misc "github.com/pingcap/ticdc/pkg/redo/common"
 	"github.com/pingcap/ticdc/pkg/redo/reader"
+	"github.com/pingcap/ticdc/pkg/redo/testutil"
+	"github.com/pingcap/ticdc/pkg/redo/writer"
 	pkgMysql "github.com/pingcap/ticdc/pkg/sink/mysql"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
@@ -361,6 +364,151 @@ func TestApplyReplicationKeyLossRecovery(t *testing.T) {
 				require.Equal(t, uint64(1), ap.appliedDDLCount, "unfinished ALTER must still be replayed")
 			}
 			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
+}
+
+func newDDLTestApplier(t *testing.T) (*RedoApplier, sqlmock.Sqlmock) {
+	t.Helper()
+	ctx := t.Context()
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherEqual))
+	require.NoError(t, err)
+	cfg := pkgMysql.New()
+	cfg.WorkerCount = 1
+	cfg.EnableDDLTs = false
+	ap := NewRedoApplier(&RedoApplierConfig{})
+	ap.tableDDLTs[common.DDLSpanTableID] = ddlTs{ts: 100}
+	ap.mysqlSink = dmysql.NewMySQLSink(ctx, common.NewChangefeedID4Test("default", "test"),
+		cfg, db, false, false, time.Second, common.DefaultKeyspaceID)
+	t.Cleanup(func() {
+		mock.ExpectClose()
+		ap.mysqlSink.Close()
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	return ap, mock
+}
+
+func expectDDL(mock sqlmock.Sqlmock, query string) {
+	mock.ExpectBegin()
+	mock.ExpectExec("USE `test`;").WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectExec("SET TIMESTAMP = DEFAULT").WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectExec(query).WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectCommit()
+}
+
+func TestApplyDuplicateNonIdempotentDDLs(t *testing.T) {
+	ctx := t.Context()
+	ap, mock := newDDLTestApplier(t)
+	apply := func(ddlType model.ActionType, commitTs uint64, query string) error {
+		return ap.applyDDL(ctx, &commonEvent.RedoDDLEvent{
+			Type:      byte(ddlType),
+			TableName: common.TableName{Schema: "test"},
+			DDL:       &commonEvent.DDLEventInRedoLog{StartTs: commitTs - 1, CommitTs: commitTs, Query: query},
+		}, 100)
+	}
+
+	const swap = "RENAME TABLE `a` TO `tmp`, `b` TO `a`, `tmp` TO `b`"
+	const exchange = "ALTER TABLE pt EXCHANGE PARTITION p0 WITH TABLE x"
+	// A failed write must leave the swap eligible for retry.
+	mock.ExpectBegin().WillReturnError(sql.ErrTxDone)
+	require.ErrorIs(t, apply(model.ActionRenameTables, 120, swap), sql.ErrTxDone)
+	require.Zero(t, ap.appliedDDLCount)
+
+	// Copies of the two DDL types can be interleaved at the same commit ts.
+	expectDDL(mock, swap)
+	expectDDL(mock, exchange)
+	for range 2 {
+		require.NoError(t, apply(model.ActionRenameTables, 120, swap))
+		require.NoError(t, apply(model.ActionExchangeTablePartition, 120, exchange))
+	}
+	require.Equal(t, uint64(2), ap.appliedDDLCount)
+
+	// Legacy logs also need deduplication for exchanges at a later commit ts.
+	ap.needRecoveryInfo = false
+	expectDDL(mock, exchange)
+	for range 2 {
+		require.NoError(t, apply(model.ActionExchangeTablePartition, 130, exchange))
+	}
+	require.Equal(t, uint64(3), ap.appliedDDLCount)
+
+	// Legacy multi-table renames are split into single-table events. Pass all
+	// of them through to the sink, including copies from another redo file.
+	const renameA = "RENAME TABLE a TO a1"
+	const renameB = "RENAME TABLE b TO b1"
+	for _, query := range []string{renameA, renameB, renameA, renameB} {
+		expectDDL(mock, query)
+		require.NoError(t, apply(model.ActionRenameTable, 140, query))
+	}
+	require.Equal(t, uint64(7), ap.appliedDDLCount)
+}
+
+func TestApplyInterleavedDuplicateDDLs(t *testing.T) {
+	for _, tc := range []struct {
+		ddlType model.ActionType
+		queryA  string
+		queryB  string
+	}{
+		{
+			ddlType: model.ActionRenameTables,
+			queryA:  "RENAME TABLE `a` TO `tmp`, `b` TO `a`, `tmp` TO `b`",
+			queryB:  "RENAME TABLE `c` TO `tmp`, `d` TO `c`, `tmp` TO `d`",
+		},
+		{
+			ddlType: model.ActionExchangeTablePartition,
+			queryA:  "ALTER TABLE pt EXCHANGE PARTITION p0 WITH TABLE x",
+			queryB:  "ALTER TABLE pt EXCHANGE PARTITION p1 WITH TABLE y",
+		},
+	} {
+		t.Run(tc.ddlType.String(), func(t *testing.T) {
+			ctx := t.Context()
+			dir := t.TempDir()
+			storage := "file://" + dir
+			meta := misc.NewMeta(100, 200)
+			data, err := meta.MarshalMsg(nil)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "capture_default_test_meta_1.meta"), data, 0o600))
+
+			cfg, err := writer.NewConfig(common.NewChangefeedID4Test("default", "test"), testutil.NewConsistentConfig(storage))
+			require.NoError(t, err)
+			var filename string
+			w, err := writer.NewDDLWriter(ctx, cfg, writer.WithLogFileName(func() string { return filename }))
+			require.NoError(t, err)
+			defer func() { require.NoError(t, w.Close()) }()
+
+			a := &commonEvent.DDLEvent{Type: byte(tc.ddlType), SchemaName: "test", FinishedTs: 120, Query: tc.queryA}
+			b := &commonEvent.DDLEvent{Type: byte(tc.ddlType), SchemaName: "test", FinishedTs: 150, Query: tc.queryB}
+			// Use a different capture after restart so even filename order is A, B, A, B.
+			for capture := range 2 {
+				for _, ddl := range []*commonEvent.DDLEvent{a, b} {
+					filename = fmt.Sprintf("capture%d_test_ddl_%d_1.log", capture, ddl.FinishedTs)
+					require.NoError(t, w.WriteDDLEvent(ctx, ddl))
+				}
+			}
+
+			rd, err := createRedoReaderImpl(ctx, &RedoApplierConfig{Storage: storage, Dir: t.TempDir()})
+			require.NoError(t, err)
+			done := make(chan error, 1)
+			go func() { done <- rd.Run(ctx) }()
+
+			ap, mock := newDDLTestApplier(t)
+			expectDDL(mock, tc.queryA)
+			expectDDL(mock, tc.queryB)
+			// The applier retains only the last successful commit ts for this type.
+			for _, want := range []*commonEvent.DDLEvent{a, a, b, b} {
+				ddl, err := rd.ReadNextDDL(ctx)
+				require.NoError(t, err)
+				require.NotNil(t, ddl)
+				require.Equal(t, want.Type, ddl.Type)
+				require.Equal(t, want.FinishedTs, ddl.DDL.CommitTs)
+				require.Equal(t, want.Query, ddl.DDL.Query)
+				require.NoError(t, ap.applyDDL(ctx, ddl, meta.CheckpointTs))
+			}
+			require.NoError(t, <-done)
+			ddl, err := rd.ReadNextDDL(ctx)
+			require.NoError(t, err)
+			require.Nil(t, ddl)
+			require.Equal(t, uint64(2), ap.appliedDDLCount)
 		})
 	}
 }
