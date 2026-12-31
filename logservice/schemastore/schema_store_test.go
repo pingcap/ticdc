@@ -740,14 +740,14 @@ func TestRenameSkipsSequences(t *testing.T) {
 	require.Empty(t, p.tableTriggerDDLHistory)
 
 	mixed := buildRenameTablesJobForTest(
-		[]int64{1, 1, 1, 3}, []int64{1, 1, 2, 3}, []int64{21, 23, 20, 22},
-		[]string{"shop", "shop", "shop", "mysql"}, []string{"s3", "v", "t", "u2"}, []string{"s4", "v2", "t2", "u3"}, 120)
-	mixed.Query = "RENAME TABLE s3 TO s4, v TO v2, t TO archive.t2, mysql.u2 TO mysql.u3"
+		[]int64{1, 1, 1, 3, 3}, []int64{1, 1, 2, 3, 3}, []int64{21, 23, 20, 24, 22},
+		[]string{"shop", "shop", "shop", "mysql", "mysql"}, []string{"s3", "v", "t", "a", "u2"}, []string{"s4", "v2", "t2", "b", "u3"}, 120)
+	mixed.Query = "RENAME TABLE s3 TO s4, v TO v2, t TO archive.t2, mysql.a TO mysql.b, mysql.u2 TO mysql.u3"
 	// TiDB takes the table ID from the first pair and schema from the last.
 	mixed.SchemaID, mixed.SchemaName, mixed.TableID = 3, "mysql", 21
 	mixed.InvolvingSchemaInfo = []model.InvolvingSchemaInfo{{Database: "shop"}, {Database: "archive"}, {Database: "mysql"}}
 	infos := mixed.BinlogInfo.MultipleTableInfos
-	infos[0].Sequence, infos[3].Sequence = &model.SequenceInfo{}, &model.SequenceInfo{}
+	infos[0].Sequence, infos[4].Sequence = &model.SequenceInfo{}, &model.SequenceInfo{}
 	infos[1].View = &model.ViewInfo{}
 	mixed.FinishMultipleTableJob(model.JobStateDone, model.StatePublic, 3, infos)
 	store := &keyspaceSchemaStore{ctx: t.Context(), pdClock: pdutil.NewClock4Test(), dataStorage: p, unsortedCache: newDDLCache()}
