@@ -327,7 +327,7 @@ func (b *Barrier) Resend() []*messaging.TargetMessage {
 		sortBarrierEventsByKey(eventList)
 	}
 	for _, barrierEvent := range eventList {
-		if !b.prepareRouteEventForResend(barrierEvent) {
+		if !b.prepareEventForResend(barrierEvent) {
 			continue
 		}
 		// todo: we can limit the number of messages to send in one round here
@@ -352,8 +352,8 @@ func sortBarrierEventsByKey(eventList []*BarrierEvent) {
 	})
 }
 
-func (b *Barrier) prepareRouteEventForResend(event *BarrierEvent) bool {
-	if b.routeAdmin == nil {
+func (b *Barrier) prepareEventForResend(event *BarrierEvent) bool {
+	if b.routeAdmin == nil && !event.restorePending {
 		return true
 	}
 	if !event.selected.Load() {
@@ -364,13 +364,30 @@ func (b *Barrier) prepareRouteEventForResend(event *BarrierEvent) bool {
 	if !event.selected.Load() {
 		return true
 	}
+	if event.restorePending {
+		trigger := b.spanController.GetDDLDispatcher()
+		if trigger == nil {
+			return false
+		}
+		if event.commitTs < b.addsAckedBefore || forwardBarrierEvent(trigger, event) {
+			// The trigger has a newer catalog. Replaying an old addition here
+			// could resurrect a table removed by a later refresh.
+			event.restorePending = false
+		} else if !event.tableTriggerDispatcherRelated {
+			// Wait for the trigger's own report, including its route changes.
+			return false
+		}
+	}
 	if !b.precheckRouteEvent(event) {
 		return false
 	}
 	if !event.writerDispatcherAdvanced {
 		return true
 	}
-	return b.applyRouteEvent(event)
+	if !b.applyRouteEvent(event) {
+		return false
+	}
+	return !event.restorePending || event.restoreMissingTables()
 }
 
 // ShouldBlockCheckpointTs returns ture if there is a block event need block the checkpoint ts forwarding
@@ -657,7 +674,7 @@ func (b *Barrier) getOrInsertNewEvent(changefeedID common.ChangeFeedID, dispatch
 // check whether the event is get all the done message from dispatchers
 // if so, remove the event from blockedTs, not need to resend message anymore
 func (b *Barrier) checkEventFinish(be *BarrierEvent) {
-	if !be.allDispatcherReported() {
+	if be.restorePending || !be.allDispatcherReported() {
 		return
 	}
 	if be.selected.Load() {

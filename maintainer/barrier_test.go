@@ -2180,7 +2180,7 @@ func TestPitrCatalogBarrierReports(t *testing.T) {
 		return &heartbeatpb.InfluencedTables{InfluenceType: heartbeatpb.InfluenceType_Normal, TableIDs: ids}
 	}
 	const ts = uint64(100)
-	for _, tc := range []string{"tables first", "trigger first", "bootstrap", "recovered trigger"} {
+	for _, tc := range []string{"tables first", "trigger first", "bootstrap", "recovered trigger", "late trigger"} {
 		t.Run(tc, func(t *testing.T) {
 			b, _, cf, trigger, first, _ := newBarrierRoutePrecheckTestFixture(t, nil)
 			c := b.spanController
@@ -2216,6 +2216,25 @@ func TestPitrCatalogBarrierReports(t *testing.T) {
 				require.Nil(t, report(trigger, full))
 				require.Nil(t, report(first, full))
 				require.Nil(t, report(second, full))
+			case "late trigger":
+				c.GetTaskByID(first).UpdateStatus(&heartbeatpb.TableSpanStatus{
+					ID: first.ToPB(), ComponentStatus: heartbeatpb.ComponentState_Working, CheckpointTs: ts + 10,
+				})
+				existing := add(5)
+				full.NeedAddedTables = append(full.NeedAddedTables, &heartbeatpb.Table{TableID: 5, SchemaID: 1, Restored: true})
+				require.Nil(t, report(second, full))
+				require.Empty(t, b.Resend())
+				require.Empty(t, b.Resend())
+				require.Empty(t, c.GetTasksByTableID(4))
+				require.Nil(t, report(trigger, full))
+				require.NotEmpty(t, b.Resend())
+				require.Len(t, c.GetTasksByTableID(4), 1)
+				require.Len(t, c.GetTasksByTableID(5), 1)
+				require.Equal(t, existing, c.GetTasksByTableID(5)[0].ID)
+				// Recover only missing spans. Do not replay the drop or schema move.
+				require.NotNil(t, c.GetTaskByID(third))
+				require.EqualValues(t, 1, c.GetTaskByID(second).GetSchemaID())
+				return
 			case "bootstrap", "recovered trigger":
 				spans := []*heartbeatpb.BootstrapTableSpan{
 					{ID: first.ToPB(), BlockState: full},
@@ -2240,6 +2259,8 @@ func TestPitrCatalogBarrierReports(t *testing.T) {
 					status := msgs[0].Message[0].(*heartbeatpb.HeartBeatResponse).DispatcherStatuses[0]
 					require.Equal(t, heartbeatpb.Action_Pass, status.Action.Action)
 					require.ElementsMatch(t, []*heartbeatpb.DispatcherID{trigger.ToPB(), first.ToPB(), second.ToPB(), third.ToPB()}, status.InfluencedDispatchers.DispatcherIDs)
+					// The trigger's newer snapshot may already have dropped table 4.
+					require.Empty(t, c.GetTasksByTableID(4))
 					report(first, done)
 					report(second, done)
 					require.Equal(t, 1, b.blockedEvents.Len())
@@ -2262,6 +2283,69 @@ func TestPitrCatalogBarrierReports(t *testing.T) {
 			require.Equal(t, ts, c.GetTasksByTableID(4)[0].GetStatus().CheckpointTs)
 		})
 	}
+}
+
+func TestPitrRecoverTablesBeforePass(t *testing.T) {
+	b, _, cf, trigger, first, blocked := newBarrierRoutePrecheckTestFixture(t, nil)
+	c := b.spanController
+	// The trigger restarted at 90 without a DDL TS record. Only the renamed
+	// table survived the refresh at 100. Its peer has no span or operator.
+	c.GetDDLDispatcher().UpdateStatus(&heartbeatpb.TableSpanStatus{
+		ID: trigger.ToPB(), ComponentStatus: heartbeatpb.ComponentState_Working, CheckpointTs: 90,
+	})
+	c.GetTaskByID(first).UpdateStatus(&heartbeatpb.TableSpanStatus{
+		ID: first.ToPB(), ComponentStatus: heartbeatpb.ComponentState_Working, CheckpointTs: 110,
+	})
+	waiting := &heartbeatpb.State{
+		IsBlocked: true, Stage: heartbeatpb.BlockStage_WAITING, BlockTs: 100, BlockTables: blocked,
+		NeedAddedTables: []*heartbeatpb.Table{{TableID: 2, SchemaID: 1, Restored: true}},
+	}
+	report := func(state *heartbeatpb.State) {
+		t.Helper()
+		_, action, _, ack := b.handleOneStatus(cf.ToPB(), &heartbeatpb.TableSpanBlockStatus{ID: trigger.ToPB(), State: state})
+		require.True(t, ack)
+		require.Nil(t, action)
+	}
+	report(waiting)
+	require.EqualValues(t, 100, b.GetMinBlockedCheckpointTsForNewTables(120))
+	require.Empty(t, b.Resend()) // Infer completion from the surviving table.
+	msgs := b.Resend()
+	require.Len(t, msgs, 1)
+	status := msgs[0].Message[0].(*heartbeatpb.HeartBeatResponse).DispatcherStatuses[0]
+	require.Equal(t, heartbeatpb.Action_Pass, status.Action.Action)
+	tasks := c.GetTasksByTableID(2)
+	require.Len(t, tasks, 1)
+	require.EqualValues(t, 100, tasks[0].GetStatus().CheckpointTs)
+	report(waiting)
+	event, ok := b.blockedEvents.Get(getEventKey(100, false))
+	require.True(t, ok)
+	event.lastResendTime = time.Time{}
+	require.NotEmpty(t, b.Resend())
+	report(&heartbeatpb.State{IsBlocked: true, Stage: heartbeatpb.BlockStage_DONE, BlockTs: 100})
+	require.Zero(t, b.blockedEvents.Len())
+	require.Len(t, c.GetTasksByTableID(2), 1)
+	require.Same(t, tasks[0], c.GetTasksByTableID(2)[0])
+	require.EqualValues(t, 100, c.GetMinCheckpointTsForNonReplicatingSpans(120))
+}
+
+func TestPitrRejectedRecoveryKeepsBarrier(t *testing.T) {
+	b, _, cf, trigger, first, blocked := newBarrierRoutePrecheckTestFixture(t, routeBySource())
+	c := b.spanController
+	var reported error
+	c.SetErrorReporter(func(err error) { reported = err })
+	c.AdvanceMaintainerCommittedCheckpointTs(105)
+	c.GetTaskByID(first).UpdateStatus(&heartbeatpb.TableSpanStatus{
+		ID: first.ToPB(), ComponentStatus: heartbeatpb.ComponentState_Working, CheckpointTs: 110,
+	})
+	waiting := &heartbeatpb.State{
+		IsBlocked: true, Stage: heartbeatpb.BlockStage_WAITING, BlockTs: 100, BlockTables: blocked,
+		NeedAddedTables: []*heartbeatpb.Table{{TableID: 2, SchemaID: 1, Restored: true}},
+	}
+	b.handleOneStatus(cf.ToPB(), &heartbeatpb.TableSpanBlockStatus{ID: trigger.ToPB(), State: waiting})
+	require.Empty(t, b.Resend())
+	require.Error(t, reported)
+	require.Empty(t, c.GetTasksByTableID(2))
+	require.EqualValues(t, 100, b.GetMinBlockedCheckpointTsForNewTables(120))
 }
 
 func TestPitrRetryAfterRemoval(t *testing.T) {

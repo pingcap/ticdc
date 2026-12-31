@@ -168,6 +168,11 @@ additions, removals and schema changes as the Table Trigger. The Maintainer
 can check coverage from the first report and waits for all participants
 before issuing WRITE. If the Table Trigger has already advanced past the
 DDL on recovery, the Maintainer can resend PASS to the remaining waiters.
+For a refresh that adds tables, a surviving table Dispatcher may have
+passed the refresh while the restarted Table Trigger is still behind. The
+Maintainer waits for the trigger's report and recreates missing restored
+spans at the refresh timestamp before sending PASS. Existing spans keep
+their progress. New spans constrain the checkpoint after the barrier clears.
 
 ### Protecting the checkpoint
 
