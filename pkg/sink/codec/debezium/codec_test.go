@@ -127,6 +127,43 @@ func TestTableRouteDDLRenameUsesTargetNames(t *testing.T) {
 	require.Contains(t, valueBuf.String(), "\"id\":\"\\\"target_db\\\".\\\"old_target_table\\\",\\\"target_db\\\".\\\"new_target_table\\\"\"")
 }
 
+func TestDropIndexTableChange(t *testing.T) {
+	encoder := NewBatchEncoder(common.NewConfig(config.ProtocolDebezium), "test_cluster")
+	for _, query := range []string{
+		"DROP INDEX idx ON target_db.target_table",
+		"ALTER TABLE target_db.target_table DROP INDEX idx",
+		"ALTER TABLE target_db.target_table DROP KEY idx",
+	} {
+		t.Run(query, func(t *testing.T) {
+			event := common.NewRoutedDDLEvent4Test()
+			event.Type = byte(timodel.ActionDropIndex)
+			event.Query = query
+			msg, err := encoder.EncodeDDLEvent(event)
+			require.NoError(t, err)
+			require.NotNil(t, msg)
+
+			var result struct {
+				Payload struct {
+					DDL          string
+					TableChanges []struct {
+						Type  string
+						ID    string
+						Table *struct{ Columns []json.RawMessage }
+					}
+				}
+			}
+			require.NoError(t, json.Unmarshal(msg.Value, &result))
+			require.Equal(t, query, result.Payload.DDL)
+			require.Len(t, result.Payload.TableChanges, 1)
+			change := result.Payload.TableChanges[0]
+			require.Equal(t, "ALTER", change.Type)
+			require.Equal(t, `"target_db"."target_table"`, change.ID)
+			require.NotNil(t, change.Table)
+			require.Len(t, change.Table.Columns, len(event.TableInfo.GetColumns()))
+		})
+	}
+}
+
 func TestDDLEvent(t *testing.T) {
 	codec := &dbzCodec{
 		config:    common.NewConfig(config.ProtocolDebezium),
