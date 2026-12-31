@@ -35,6 +35,8 @@ type RedoEvent interface {
 // RedoDMLWriter writes row redo events, all operations are thread-safe.
 type RedoDMLWriter interface {
 	AddDMLEvents(ctx context.Context, events ...*commonEvent.RedoRowEvent) error
+	// FlushPendingEvents waits for all previously added rows to reach storage.
+	FlushPendingEvents(ctx context.Context) error
 	SetWriteGate(gate *writelease.Gate)
 	Run(ctx context.Context) error
 	Close() error

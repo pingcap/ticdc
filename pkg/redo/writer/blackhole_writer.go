@@ -81,6 +81,11 @@ func (bs *blackHoleDMLWriter) AddDMLEvents(_ context.Context, events ...*event.R
 	return
 }
 
+func (bs *blackHoleDMLWriter) FlushPendingEvents(ctx context.Context) error {
+	// AddDMLEvents completes both callbacks synchronously.
+	return context.Cause(ctx)
+}
+
 func (bs *blackHoleDMLWriter) SetWriteGate(_ *writelease.Gate) {
 }
 

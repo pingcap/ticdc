@@ -35,11 +35,12 @@ import (
 // redo log resolved ts. It implements Sink interface.
 type Sink struct {
 	ctx          context.Context
+	cancel       context.CancelCauseFunc
 	changefeedID common.ChangeFeedID
 	ddlWriter    writer.RedoDDLWriter
 	dmlWriter    writer.RedoDMLWriter
 
-	logBuffer         *chann.UnlimitedChannel[*commonEvent.RedoRowEvent, any]
+	logBuffer         *chann.UnlimitedChannel[logMessage, any]
 	maxLogSizeInBytes int
 
 	// isNormal indicate whether the sink is in the normal state.
@@ -47,6 +48,11 @@ type Sink struct {
 	isClosed *atomic.Bool
 
 	metricCollector *metricCollector
+}
+
+type logMessage struct {
+	row          *commonEvent.RedoRowEvent
+	flushBarrier chan error
 }
 
 // New creates a new redo sink.
@@ -59,9 +65,8 @@ func New(ctx context.Context, changefeedID common.ChangeFeedID,
 		return nil, err
 	}
 	s := &Sink{
-		ctx:               ctx,
 		changefeedID:      changefeedID,
-		logBuffer:         chann.NewUnlimitedChannelDefault[*commonEvent.RedoRowEvent](),
+		logBuffer:         chann.NewUnlimitedChannelDefault[logMessage](),
 		maxLogSizeInBytes: int(config.MaxLogSizeInBytes()),
 		isNormal:          atomic.NewBool(true),
 		isClosed:          atomic.NewBool(false),
@@ -112,6 +117,7 @@ func New(ctx context.Context, changefeedID common.ChangeFeedID,
 			zap.Error(err))
 		return nil, err
 	}
+	s.ctx, s.cancel = context.WithCancelCause(ctx)
 	s.ddlWriter = ddlWriter
 	s.dmlWriter = dmlWriter
 	s.metricCollector = newMetricCollector(changefeedID)
@@ -129,11 +135,27 @@ func (s *Sink) Run(ctx context.Context) error {
 	})
 	err := g.Wait()
 	s.isNormal.Store(false)
+	s.cancel(err)
 	return err
 }
 
 func (s *Sink) FlushDMLBeforeBlock(_ commonEvent.BlockEvent) error {
-	return nil
+	if s.isClosed.Load() || !s.isNormal.Load() {
+		return errors.ErrRedoWriterStopped.GenWithStackByArgs()
+	}
+	// The writer may not have seen all rows in logBuffer yet. Queue the
+	// barrier with them so the dispatcher cannot report WAITING too early.
+	done := make(chan error, 1)
+	s.logBuffer.Push(logMessage{flushBarrier: done})
+	select {
+	case <-s.ctx.Done():
+		return context.Cause(s.ctx)
+	case err := <-done:
+		if err != nil {
+			s.isNormal.Store(false)
+		}
+		return err
+	}
 }
 
 func (s *Sink) WriteBlockEvent(event commonEvent.BlockEvent) error {
@@ -158,7 +180,7 @@ func (s *Sink) WriteBlockEvent(event commonEvent.BlockEvent) error {
 
 func (s *Sink) AddDMLEvent(event *commonEvent.DMLEvent) {
 	rowsCount := event.Len()
-	events := make([]*commonEvent.RedoRowEvent, 0, rowsCount)
+	events := make([]logMessage, 0, rowsCount)
 	postEnqueue, postFlush := event.DetachPostCallbacks()
 	rowPostEnqueue := helper.NewRowCallback(uint64(rowsCount), postEnqueue)
 	rowPostFlush := helper.NewRowCallback(uint64(rowsCount), postFlush)
@@ -174,7 +196,7 @@ func (s *Sink) AddDMLEvent(event *commonEvent.DMLEvent) {
 			event.Rewind()
 			break
 		}
-		events = append(events, &commonEvent.RedoRowEvent{
+		events = append(events, logMessage{row: &commonEvent.RedoRowEvent{
 			StartTs:         startTs,
 			CommitTs:        commitTs,
 			Event:           row,
@@ -182,7 +204,7 @@ func (s *Sink) AddDMLEvent(event *commonEvent.DMLEvent) {
 			TableInfo:       event.TableInfo,
 			Callback:        rowPostFlush,
 			EnqueueCallback: rowPostEnqueue,
-		})
+		}})
 	}
 	s.logBuffer.Push(events...)
 }
@@ -209,6 +231,7 @@ func (s *Sink) Close() {
 		return
 	}
 	start := time.Now()
+	s.cancel(errors.ErrRedoWriterStopped.FastGenByArgs())
 	s.logBuffer.Close()
 	if s.ddlWriter != nil {
 		if err := s.ddlWriter.Close(); err != nil && !errors.Is(err, context.Canceled) {
@@ -244,9 +267,17 @@ func (s *Sink) sendMessages(ctx context.Context) error {
 		if !ok {
 			return nil
 		}
+		if event.flushBarrier != nil {
+			err := s.dmlWriter.FlushPendingEvents(ctx)
+			event.flushBarrier <- err
+			if err != nil {
+				return err
+			}
+			continue
+		}
 
 		start := time.Now()
-		if err := s.dmlWriter.AddDMLEvents(ctx, event); err != nil {
+		if err := s.dmlWriter.AddDMLEvents(ctx, event.row); err != nil {
 			return err
 		}
 		if s.metricCollector != nil {

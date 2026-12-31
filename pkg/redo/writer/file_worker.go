@@ -405,7 +405,9 @@ func (f *fileWorkerGroup) flushAll(egCtx context.Context) error {
 	for len(f.files) > 0 {
 		select {
 		case <-egCtx.Done():
-			return errors.Trace(egCtx.Err())
+			// A failed upload cancels the group. Report the upload error to
+			// the barrier waiter before it can mask the failure as cancellation.
+			return context.Cause(egCtx)
 		case completed := <-f.completeCh:
 			f.completeFile(completed)
 		}
@@ -425,7 +427,7 @@ func (f *fileWorkerGroup) sendFileToFlush(ctx context.Context, file *fileCache) 
 	for {
 		select {
 		case <-ctx.Done():
-			return errors.Trace(ctx.Err())
+			return context.Cause(ctx)
 		case completed := <-f.completeCh:
 			f.completeFile(completed)
 		case f.flushCh <- file:

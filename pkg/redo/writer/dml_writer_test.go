@@ -25,6 +25,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/common"
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/config"
+	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/redo/testutil"
 	"github.com/pingcap/ticdc/pkg/sink/spool"
 	"github.com/pingcap/ticdc/pkg/util"
@@ -68,6 +69,7 @@ func TestNewDMLWriter(t *testing.T) {
 	require.NoError(t, lw.Close())
 	require.NoDirExists(t, spoolDir)
 	require.Error(t, lw.Run(ctx))
+	require.ErrorIs(t, lw.FlushPendingEvents(ctx), errors.ErrRedoWriterStopped)
 	require.NoError(t, lw.Close())
 }
 
@@ -173,6 +175,7 @@ func TestDMLWriterCancelReportsCanceled(t *testing.T) {
 		require.FailNow(t, "dml writer did not stop after context cancellation")
 	}
 	require.ErrorIs(t, lw.AddDMLEvents(ctx, &commonEvent.RedoRowEvent{}), context.Canceled)
+	require.ErrorIs(t, lw.FlushPendingEvents(ctx), context.Canceled)
 }
 
 func TestRedoSpoolMemoryRatio(t *testing.T) {
@@ -272,7 +275,7 @@ func TestDMLWriterBatchesSpoolEntriesAndReleasesAfterAllFlushes(t *testing.T) {
 	require.NoError(t, err)
 	defer spoolBuffer.Close()
 
-	encodedCh := make(chan *polymorphicRedoEvent, 3)
+	encodedCh := make(chan *polymorphicRedoEvent, 4)
 	spoolEntries := chann.NewUnlimitedChannelDefault[*redoSpoolEntry]()
 	dmlWriter := &dmlWriter{
 		encodeWorkers: &encodingWorkerGroup{outputCh: encodedCh},
@@ -291,6 +294,11 @@ func TestDMLWriterBatchesSpoolEntriesAndReleasesAfterAllFlushes(t *testing.T) {
 		}
 	}
 
+	// A marker encountered while draining the batch must follow its rows
+	// through the spool without being serialized as an empty row.
+	barrier := make(chan error, 1)
+	encodedCh <- &polymorphicRedoEvent{flushBarrier: barrier}
+
 	writeCtx, cancelWrite := context.WithCancel(context.Background())
 	writeDone := make(chan error, 1)
 	go func() {
@@ -304,6 +312,10 @@ func TestDMLWriterBatchesSpoolEntriesAndReleasesAfterAllFlushes(t *testing.T) {
 	require.True(t, ok)
 	require.True(t, spooled.entry.IsSpilled())
 	require.Equal(t, int64(3), enqueued.Load())
+	marker, ok, err := spoolEntries.GetWithContext(readCtx)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, barrier, marker.flushBarrier)
 
 	cancelWrite()
 	require.ErrorIs(t, <-writeDone, context.Canceled)

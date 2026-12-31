@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -29,6 +30,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/common"
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/config"
+	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/redo"
 	"github.com/pingcap/ticdc/pkg/redo/testutil"
 	"github.com/pingcap/ticdc/pkg/redo/writer"
@@ -184,31 +186,127 @@ func TestRedoSinkTwoStageAck(t *testing.T) {
 
 	sink := &Sink{
 		ctx:       context.Background(),
-		logBuffer: chann.NewUnlimitedChannelDefault[*commonEvent.RedoRowEvent](),
+		logBuffer: chann.NewUnlimitedChannelDefault[logMessage](),
 	}
 	sink.AddDMLEvent(event)
 	require.Empty(t, callbacks)
 
 	sink.logBuffer.Close()
 	rowEvents, ok := sink.logBuffer.GetMultipleNoGroup(
-		make([]*commonEvent.RedoRowEvent, 0, event.Len()))
+		make([]logMessage, 0, event.Len()))
 	require.True(t, ok)
 	require.Len(t, rowEvents, int(event.Len()))
 
 	for _, rowEvent := range rowEvents[:len(rowEvents)-1] {
-		rowEvent.PostEnqueue()
+		rowEvent.row.PostEnqueue()
 	}
 	require.Empty(t, callbacks)
-	rowEvents[len(rowEvents)-1].PostEnqueue()
+	rowEvents[len(rowEvents)-1].row.PostEnqueue()
 	require.Equal(t, []string{"enqueue"}, callbacks)
 
 	for _, rowEvent := range rowEvents[:len(rowEvents)-1] {
-		rowEvent.PostFlush()
+		rowEvent.row.PostFlush()
 	}
 	require.Equal(t, []string{"enqueue"}, callbacks)
 
-	rowEvents[len(rowEvents)-1].PostFlush()
+	rowEvents[len(rowEvents)-1].row.PostFlush()
 	require.Equal(t, []string{"enqueue", "flush"}, callbacks)
+}
+
+func TestRedoSinkFlushDMLBeforeBlock(t *testing.T) {
+	helper := commonEvent.NewEventTestHelper(t)
+	defer helper.Close()
+	helper.Tk().MustExec("use test")
+	helper.DDL2Job("create table t (id int primary key)")
+	event := helper.DML2Event("test", "t", "insert into t values (1), (2), (3)")
+	var enqueued, flushed atomic.Bool
+	event.AddPostEnqueueFunc(func() { enqueued.Store(true) })
+	event.AddPostFlushFunc(func() { flushed.Store(true) })
+
+	uploadStarted, releaseUpload := make(chan struct{}), make(chan struct{})
+	storage := mockobjstore.NewMockStorage(ubergomock.NewController(t))
+	storage.EXPECT().Close().Times(2)
+	storage.EXPECT().WriteFile(ubergomock.Any(), ubergomock.Any(), ubergomock.Any()).
+		DoAndReturn(func(ctx context.Context, _ string, _ []byte) error {
+			close(uploadStarted)
+			select {
+			case <-releaseUpload:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		})
+	oldInit := redo.InitExternalStorage
+	redo.InitExternalStorage = func(context.Context, url.URL) (storeapi.Storage, error) {
+		return storage, nil
+	}
+	defer func() { redo.InitExternalStorage = oldInit }()
+
+	// Only the block event can trigger a flush during this test.
+	cfg := newTestConsistentConfig("file://" + t.TempDir())
+	cfg.FlushIntervalInMs = util.AddressOf(time.Hour.Milliseconds())
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	s, err := New(ctx, common.NewChangeFeedIDWithName(t.Name(), common.DefaultKeyspaceName), cfg)
+	require.NoError(t, err)
+	runDone := make(chan error, 1)
+	go func() { runDone <- s.Run(ctx) }()
+	defer func() {
+		cancel()
+		<-runDone
+		s.Close()
+	}()
+
+	s.AddDMLEvent(event)
+	done := make(chan error, 1)
+	go func() { done <- s.FlushDMLBeforeBlock(&commonEvent.DDLEvent{}) }()
+	select {
+	case err := <-done:
+		t.Fatalf("flush returned before the row upload started: %v", err)
+	case <-ctx.Done():
+		t.Fatal("row upload did not start")
+	case <-uploadStarted:
+	}
+	require.True(t, enqueued.Load())
+	require.False(t, flushed.Load())
+	select {
+	case err := <-done:
+		t.Fatalf("flush returned while the row upload was blocked: %v", err)
+	default:
+	}
+	close(releaseUpload)
+	require.NoError(t, <-done)
+	require.True(t, flushed.Load())
+
+	// A failed upload must stop the dispatcher before it reports WAITING.
+	uploadErr := errors.ErrRedoFileOp.GenWithStackByArgs()
+	storage.EXPECT().WriteFile(ubergomock.Any(), ubergomock.Any(), ubergomock.Any()).Return(uploadErr)
+	event = helper.DML2Event("test", "t", "insert into t values (4)")
+	flushed.Store(false)
+	event.AddPostFlushFunc(func() { flushed.Store(true) })
+	s.AddDMLEvent(event)
+	require.ErrorIs(t, s.FlushDMLBeforeBlock(&commonEvent.DDLEvent{}), uploadErr)
+	require.False(t, flushed.Load())
+	require.False(t, s.IsNormal())
+	require.ErrorIs(t, s.FlushDMLBeforeBlock(nil), errors.ErrRedoWriterStopped)
+}
+
+func TestRedoSinkCloseUnblocksFlush(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	s, err := New(ctx, common.NewChangeFeedIDWithName(t.Name(), common.DefaultKeyspaceName),
+		newTestConsistentConfig("blackhole://"))
+	require.NoError(t, err)
+	defer s.Close()
+
+	// Leave the barrier queued to exercise Close racing with a pending caller.
+	done := make(chan error, 1)
+	go func() { done <- s.FlushDMLBeforeBlock(nil) }()
+	_, ok, err := s.logBuffer.GetWithContext(ctx)
+	require.NoError(t, err)
+	require.True(t, ok)
+	s.Close()
+	require.ErrorIs(t, <-done, errors.ErrRedoWriterStopped)
+	require.ErrorIs(t, s.FlushDMLBeforeBlock(nil), errors.ErrRedoWriterStopped)
 }
 
 // TestRedoSinkInProcessor tests how redo log manager is used in processor.
@@ -452,7 +550,7 @@ func TestRedoSinkSendMessages(t *testing.T) {
 
 	s := &Sink{
 		dmlWriter: mockWriter,
-		logBuffer: chann.NewUnlimitedChannelDefault[*commonEvent.RedoRowEvent](),
+		logBuffer: chann.NewUnlimitedChannelDefault[logMessage](),
 	}
 
 	doneCh := make(chan error, 1)
@@ -460,9 +558,9 @@ func TestRedoSinkSendMessages(t *testing.T) {
 		doneCh <- s.sendMessages(ctx)
 	}()
 
-	events := make([]*commonEvent.RedoRowEvent, 0, 3)
+	events := make([]logMessage, 0, 3)
 	for range 3 {
-		events = append(events, &commonEvent.RedoRowEvent{})
+		events = append(events, logMessage{row: &commonEvent.RedoRowEvent{}})
 	}
 	s.logBuffer.Push(events...)
 	s.logBuffer.Close()
