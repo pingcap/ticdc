@@ -248,7 +248,7 @@ func (s *bootstrapSchemaStoreForTest) GetTableInfoAtTs(ctx context.Context, keys
 
 func (s *bootstrapSchemaStoreForTest) GetTableDDLEventState(
 	keyspaceMeta common.KeyspaceMeta,
-	tableID int64,
+	tableID int64, targetTs uint64,
 ) (schemastore.DDLEventState, error) {
 	return schemastore.DDLEventState{}, nil
 }

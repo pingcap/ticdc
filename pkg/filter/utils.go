@@ -14,16 +14,27 @@
 package filter
 
 import (
+<<<<<<< HEAD
 	"fmt"
+=======
+	"strconv"
+>>>>>>> 8297c29ef (schemastore,maintainer: support PiTR schema recovery (#7036))
 	"strings"
 
 	bf "github.com/pingcap/ticdc/pkg/binlog-filter"
 	"github.com/pingcap/ticdc/pkg/config"
+<<<<<<< HEAD
 	cerror "github.com/pingcap/ticdc/pkg/errors"
+=======
+	"github.com/pingcap/ticdc/pkg/errors"
+	"github.com/pingcap/tidb/pkg/meta/metadef"
+>>>>>>> 8297c29ef (schemastore,maintainer: support PiTR schema recovery (#7036))
 	timodel "github.com/pingcap/tidb/pkg/meta/model"
 	tifilter "github.com/pingcap/tidb/pkg/util/filter"
 	tfilter "github.com/pingcap/tidb/pkg/util/table-filter"
 )
+
+const brTemporarySchemaPrefix = "__tidb_br_temporary_"
 
 // IsSysSchema returns true if the given schema is a system schema
 func IsSysSchema(db string) bool {
@@ -31,6 +42,21 @@ func IsSysSchema(db string) bool {
 	// string only in this PR: https://github.com/pingcap/tidb/pull/62657 .
 	// So we should convert the db parameter to lowercase here
 	db = strings.ToLower(db)
+	if name, ok := strings.CutPrefix(db, brTemporarySchemaPrefix); ok {
+		if metadef.IsSystemRelatedDB(name) {
+			return true
+		}
+		// BR appends a numeric restore ID to its checkpoint schemas.
+		if i := strings.LastIndexByte(name, '_'); i >= 0 {
+			if _, err := strconv.ParseUint(name[i+1:], 10, 64); err == nil {
+				name = name[:i]
+			}
+		}
+		switch name {
+		case "log_restore_checkpoint", "snapshot_restore_checkpoint", "custom_sst_restore_checkpoint":
+			return true
+		}
+	}
 
 	switch db {
 	// TiCDCSystemSchema is used by TiCDC only.
