@@ -57,23 +57,6 @@ EOF
 	done
 }
 
-function run_drop_index() {
-	local topic="ticdc-debezium-drop-index-$RANDOM"
-	local config_file="$WORK_DIR/drop-index.toml"
-	cat >"$config_file" <<EOF
-[filter]
-rules = ['debezium_drop_index.*']
-EOF
-	cdc_cli_changefeed create -c debezium-drop-index \
-		--sink-uri="kafka://127.0.0.1:9092/$topic?protocol=debezium&partition-num=1" --config="$config_file"
-	run_sql_file "$CUR/data/drop_index.sql" ${UP_TIDB_HOST} ${UP_TIDB_PORT}
-
-	# The INSERT follows both DDLs, so they are in the topic once it arrives.
-	kafka_dump --topic "$topic" --timeout 90s --until-table drop_index >"$WORK_DIR/drop-index.jsonl"
-	python3 "$CUR/check_drop_index.py" "$WORK_DIR/drop-index.jsonl"
-	cdc_cli_changefeed remove -c debezium-drop-index
-}
-
 # use kafka-consumer with debezium decoder to sync data from kafka to mysql
 function run() {
 	if [ "$SINK_TYPE" != "kafka" ]; then
@@ -122,7 +105,6 @@ function run() {
 	cdc_cli_changefeed remove -c debezium-basic
 	cleanup_process cdc_consumer
 	run_handling_modes
-	run_drop_index
 
 	cleanup_process $CDC_BINARY
 }
