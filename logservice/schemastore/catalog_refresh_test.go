@@ -20,19 +20,14 @@ import (
 
 	"github.com/pingcap/ticdc/pkg/common"
 	"github.com/pingcap/ticdc/pkg/config"
-	"github.com/pingcap/ticdc/pkg/config/kerneltype"
 	"github.com/pingcap/ticdc/pkg/errors"
-	"github.com/pingcap/ticdc/pkg/filter"
 	"github.com/pingcap/ticdc/pkg/pdutil"
-	"github.com/pingcap/ticdc/pkg/txnutil/gc"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/stretchr/testify/require"
-	pd "github.com/tikv/pd/client"
-	pdgc "github.com/tikv/pd/client/clients/gc"
 )
 
 func (p *persistentStorage) reloadCatalog(ctx context.Context, ts uint64, version, schemaID, tableID int64) (*PersistedDDLEvent, error) {
@@ -187,87 +182,27 @@ func TestPitrExistingTableReceivesCatalogRefresh(t *testing.T) {
 	require.NoError(t, err)
 }
 
-type restoreTestStorage struct {
-	kv.Storage
-	kv.StorageWithPD
-	client pd.Client
-}
-
-func (s restoreTestStorage) GetPDClient() pd.Client { return s.client }
-
-func TestPitrRegisterChecksUpstreamGC(t *testing.T) {
-	if kerneltype.IsClassic() {
-		testRestoreRegistration(t, false)
-		return
-	}
-	t.Run("gc-state", func(t *testing.T) { testRestoreRegistration(t, false) })
-	t.Run("legacy", func(t *testing.T) { testRestoreRegistration(t, true) })
-}
-
-func testRestoreRegistration(t *testing.T, legacy bool) {
+func TestPitrRegisterPartitionsWithoutPD(t *testing.T) {
 	ctx := t.Context()
-	original := config.GetGlobalServerConfig()
-	cfg := original.Clone()
-	cfg.EnableLegacySafePoint = legacy
-	config.StoreGlobalServerConfig(cfg)
-	defer config.StoreGlobalServerConfig(original)
 	p := newPersistentStorageForTest(t.TempDir(), nil)
 	defer p.close()
+	info := newEligiblePartitionTableInfoForTest(20, "t", []model.PartitionDefinition{{ID: 21}, {ID: 22}})
 	raw := &PersistedDDLEvent{
 		Type: byte(model.ActionRefreshMeta), StartTs: 100, FinishedTs: 100,
-		Catalog: []SchemaCatalog{{SchemaID: 10, SchemaName: "db", Tables: []*model.TableInfo{newEligibleTableInfoForTest(20, "t")}}},
+		Catalog: []SchemaCatalog{{SchemaID: 10, SchemaName: "db", Tables: []*model.TableInfo{info}}},
 	}
-	require.NoError(t, writePersistedDDLEvent(p.db, raw))
-	p.tableTriggerDDLHistory = updateDDLHistoryForCatalog(updateDDLHistoryFuncArgs{ddlEvent: raw, tablesDDLHistory: p.tablesDDLHistory})
-	updateSchemaMetadataForCatalog(updateSchemaMetadataFuncArgs{event: raw, databaseMap: p.databaseMap, tableMap: p.tableMap, partitionMap: p.partitionMap})
+	require.NoError(t, p.applyCatalog(raw))
 	local := &keyspaceSchemaStore{ctx: ctx, dataStorage: p}
-	local.resolvedTs.Store(1000)
+	local.resolvedTs.Store(100)
 	store := &schemaStore{keyspaceSchemaStoreMap: map[uint32]*keyspaceSchemaStore{0: local}}
-	pdClient, state := newMockGCServiceClientForSchemaStoreGC(t)
-	state.txnSafePoint = 101
-	p.pdCli = pdClient
-	var readErr error
-	getPoint := func(_ context.Context, point uint64) (uint64, error) {
-		require.Zero(t, point)
-		return state.txnSafePoint, readErr
-	}
-	switch {
-	case kerneltype.IsClassic():
-		pdClient.UpdateGCSafePointFunc = getPoint
-	case legacy:
-		// The multi-tenant client must never be used for a legacy GC read.
-		p.pdCli = nil
-		p.kvStorage = restoreTestStorage{client: &gc.MockPDClient{UpdateGCSafePointFunc: getPoint}}
-	default:
-		p.keyspaceID = 42
-		pdClient.GetGCStatesClientFunc = func(id uint32) pdgc.GCStatesClient {
-			require.Equal(t, p.keyspaceID, id)
-			return &mockSchemaStoreGCStatesClient{state: state}
-		}
-	}
-	err := store.RegisterTable(ctx, common.DefaultKeyspace, 20, 100)
-	require.True(t, errors.ErrSnapshotLostByGC.Equal(errors.Cause(err)))
-	require.Empty(t, p.tableRegisteredCount)
-	affected, err := filter.NewFilter(&config.FilterConfig{Rules: []string{"db.*"}}, "", false, false)
-	require.NoError(t, err)
-	events, end, err := store.FetchTableTriggerDDLEvents(common.DefaultKeyspace, common.NewDispatcherID(), affected, nil, 100, 0, 100)
-	require.NoError(t, err)
-	require.Equal(t, uint64(1000), end)
-	require.Empty(t, events)
-	require.Nil(t, local.failure.Load())
-	require.NoError(t, local.waitResolvedTs(ctx, 0, 500, 0))
-	require.NoError(t, store.RegisterTable(ctx, common.DefaultKeyspace, 20, 500))
-	require.NoError(t, p.unregisterTable(20))
-	if legacy || kerneltype.IsClassic() {
-		readErr = context.DeadlineExceeded
-		require.ErrorIs(t, store.RegisterTable(ctx, common.DefaultKeyspace, 20, 100), errors.ErrPDEtcdAPIError)
-		require.Zero(t, p.tableRegisteredCount[20])
-		readErr = nil
-	}
-	for _, point := range []uint64{99, 100} {
-		state.txnSafePoint = point
-		require.NoError(t, store.RegisterTable(ctx, common.DefaultKeyspace, 20, 100))
-		require.NoError(t, p.unregisterTable(20))
+	// The changefeed checkpoint protects both partitions. Registration
+	// must work with just the local schema history and no PD client.
+	for _, id := range []int64{21, 22} {
+		require.NoError(t, store.RegisterTable(ctx, common.DefaultKeyspace, id, 100))
+		table, err := store.GetTableInfo(ctx, common.DefaultKeyspace, id, 100)
+		require.NoError(t, err)
+		require.Equal(t, "t", table.GetTableName())
+		require.NoError(t, store.UnregisterTable(common.DefaultKeyspace, id))
 	}
 }
 

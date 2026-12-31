@@ -383,7 +383,7 @@ func (b *Barrier) prepareRouteEventForResend(event *BarrierEvent) bool {
 func (b *Barrier) ShouldBlockCheckpointTs() bool {
 	flag := false
 	b.blockedEvents.RangeWithoutLock(func(key eventKey, barrierEvent *BarrierEvent) bool {
-		if barrierEvent.hasNewTable.Load() {
+		if barrierEvent.hasNewTable {
 			flag = true
 			return false
 		}
@@ -395,7 +395,7 @@ func (b *Barrier) ShouldBlockCheckpointTs() bool {
 // GetMinBlockedCheckpointTsForNewTables returns the minimum checkpoint ts for the new tables
 func (b *Barrier) GetMinBlockedCheckpointTsForNewTables(minCheckpointTs uint64) uint64 {
 	b.blockedEvents.Range(func(key eventKey, barrierEvent *BarrierEvent) bool {
-		if barrierEvent.hasNewTable.Load() && minCheckpointTs > barrierEvent.commitTs {
+		if barrierEvent.hasNewTable && minCheckpointTs > barrierEvent.commitTs {
 			minCheckpointTs = barrierEvent.commitTs
 		}
 		return true
@@ -651,12 +651,6 @@ func (b *Barrier) getOrInsertNewEvent(changefeedID common.ChangeFeedID, dispatch
 	if !ok {
 		event = NewBlockEvent(changefeedID, dispatcherID, b.spanController, b.operatorController, blockState, b.splitTableEnabled, b.mode)
 		b.blockedEvents.Set(key, event)
-	} else if event.participantTables != nil {
-		if b.spanController.IsDDLDispatcher(dispatcherID) {
-			event.setSchedule(blockState)
-		} else {
-			event.addParticipantTables(blockState.BlockTables)
-		}
 	}
 	if b.spanController.IsDDLDispatcher(dispatcherID) {
 		event.tableTriggerDispatcherRelated = true

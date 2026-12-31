@@ -532,16 +532,6 @@ func (s *schemaStore) RegisterTable(ctx context.Context, keyspaceMeta common.Key
 	if err := store.waitResolvedTs(ctx, tableID, startTs, 5*time.Second); err != nil {
 		return err
 	}
-	if store.dataStorage.isRestoreDDLAt(tableID, startTs) {
-		safePoint, err := store.dataStorage.restoreSafePoint(ctx)
-		if err != nil {
-			return err
-		}
-		if startTs < safePoint {
-			// GC loss belongs to this registration, not to shared schema ingestion.
-			return errors.ErrSnapshotLostByGC.GenWithStackByArgs(startTs, safePoint)
-		}
-	}
 	if err = store.dataStorage.registerTable(tableID, startTs); err != nil {
 		return err
 	}

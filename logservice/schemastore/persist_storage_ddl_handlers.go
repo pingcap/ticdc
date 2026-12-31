@@ -3333,99 +3333,79 @@ func buildDDLEventForRenameTables(rawEvent *PersistedDDLEvent, tableFilter filte
 	if len(querys) != len(rawEvent.MultipleTableInfos) {
 		log.Panic("rename tables length is not equal table infos", zap.Any("querys", querys), zap.Any("tableInfos", rawEvent.MultipleTableInfos))
 	}
-	// The persisted SQL retains every hop, but only the final TableInfo
-	// carries the physical ID. Follow temporary names in statement order
-	// so an interleaved swap inherits the original source's filter decision.
-	type renameSource struct {
-		first, previous  int
-		ignored, notSync bool
-	}
+	// Filter every pair independently. A temporary name outside the filter
+	// can already be occupied downstream, even when both final names match.
+	// Track the original owner for scheduling and whether any SQL from
+	// its chain needs a downstream user table.
 	key := func(schema, table string) [2]string {
 		return [2]string{strings.ToLower(schema), strings.ToLower(table)}
 	}
-	pending := make(map[[2]string]renameSource)
+	type renameOrigin struct {
+		first   int
+		emitted bool
+	}
+	pending := make(map[[2]string]renameOrigin)
 	for i, info := range rawEvent.MultipleTableInfos {
 		old := commonEvent.SchemaTableName{SchemaName: rawEvent.ExtraSchemaNames[i], TableName: rawEvent.ExtraTableNames[i]}
-		oldKey := key(old.SchemaName, old.TableName)
-		source, continued := pending[oldKey]
-		if continued {
-			delete(pending, oldKey)
-		} else {
-			source.first = i
-			source.ignored, source.notSync, err = filterDDL(tableFilter, old.SchemaName, old.TableName,
-				strings.TrimSuffix(querys[i], ";"), model.ActionRenameTables, info, rawEvent.StartTs)
-			if err != nil {
-				return commonEvent.DDLEvent{}, false, err
-			}
-		}
-
 		schema := rawEvent.SchemaNames[i]
-		if info.ID == InvalidTableID {
-			// TiDB repeats the final definition even on earlier hops. Use
-			// the SQL destination for both chaining and split DDL events.
-			// Older records kept the final name even on intermediate hops.
-			if !strings.HasSuffix(querys[i], common.QuoteSchema(schema, info.Name.O)+";") {
-				pair, ok := parseRenameTableQueryInfo(querys[i])
-				if !ok {
-					return commonEvent.DDLEvent{}, false, cerror.ErrTiDBUnexpectedJobMeta.GenWithStackByArgs()
-				}
-				hop := *info
-				hop.Name = ast.NewCIStr(pair.newTableName)
-				info = &hop
+		query := strings.TrimSuffix(querys[i], ";")
+		if info.ID == InvalidTableID && !strings.HasSuffix(querys[i], common.QuoteSchema(schema, info.Name.O)+";") {
+			// Older records repeated the final name on intermediate hops.
+			pair, ok := parseRenameTableQueryInfo(querys[i])
+			if !ok {
+				return commonEvent.DDLEvent{}, false, cerror.ErrTiDBUnexpectedJobMeta.GenWithStackByArgs()
 			}
-			next := source
-			next.previous = i
-			pending[key(schema, info.Name.O)] = next
+			hop := *info
+			hop.Name = ast.NewCIStr(pair.newTableName)
+			info = &hop
 		}
-		if !source.ignored && !source.notSync {
-			// A temporary database may not exist downstream. Only fold
-			// adjacent steps: an intervening rename can reuse the old name.
-			if continued && source.previous+1 == i && (filter.IsSysSchema(old.SchemaName) ||
-				(tableFilter != nil && tableFilter.ShouldIgnoreSchema(old.SchemaName))) {
-				last := len(resultQuerys) - 1
-				from := dropNames[last]
-				resultQuerys[last] = fmt.Sprintf("RENAME TABLE %s TO %s;",
-					common.QuoteSchema(from.SchemaName, from.TableName), common.QuoteSchema(schema, info.Name.O))
-				tableInfos[last] = common.WrapTableInfo(schema, info)
-			} else {
-				resultQuerys = append(resultQuerys, querys[i])
-				tableInfos = append(tableInfos, common.WrapTableInfo(schema, info))
-				// GetEvents indexes DropName in emitted SQL order.
-				dropNames = append(dropNames, old)
-			}
-		}
-		if info.ID == InvalidTableID {
-			continue
-		}
-
-		ignored, _, err := filterDDL(tableFilter, schema, info.Name.O,
-			strings.TrimSuffix(querys[i], ";"), model.ActionRenameTables, info, rawEvent.StartTs)
+		ignorePrev, notSync, err := filterDDL(tableFilter, old.SchemaName, old.TableName, query, model.ActionRenameTables, info, rawEvent.StartTs)
 		if err != nil {
 			return commonEvent.DDLEvent{}, false, err
 		}
-		if source.ignored && ignored {
+		ignored, _, err := filterDDL(tableFilter, schema, info.Name.O, query, model.ActionRenameTables, info, rawEvent.StartTs)
+		if err != nil {
+			return commonEvent.DDLEvent{}, false, err
+		}
+		systemTarget := filter.IsSysSchema(schema)
+		ignored = ignored || systemTarget
+		oldKey := key(old.SchemaName, old.TableName)
+		origin, continued := pending[oldKey]
+		delete(pending, oldKey)
+		if ignorePrev && !ignored {
+			ddlEvent.Err = cerror.ErrSyncRenameTableFailed.GenWithStackByArgs(rawEvent.TableID, rawEvent.Query).Error()
+			allFiltered = false
 			continue
+		}
+		if !continued && ignorePrev {
+			continue
+		}
+		if !continued {
+			origin.first = i
 		}
 		allFiltered = false
-		if source.ignored {
-			// A rename cannot introduce a previously unreplicated table.
-			ddlEvent.Err = cerror.ErrSyncRenameTableFailed.GenWithStackByArgs(info.ID, rawEvent.Query).Error()
+		if !ignorePrev && !notSync {
+			resultQuerys = append(resultQuerys, querys[i])
+			tableInfos = append(tableInfos, common.WrapTableInfo(schema, info))
+			// GetEvents indexes DropName in emitted SQL order.
+			dropNames = append(dropNames, old)
+			origin.emitted = true
+		} else if !ignorePrev && !info.IsView() {
+			notSyncDropNames = append(notSyncDropNames, old)
+		}
+		if info.ID == InvalidTableID {
+			pending[key(schema, info.Name.O)] = origin
 			continue
 		}
-		if filter.IsSysSchema(schema) {
-			ignored = true
-		} else if !source.notSync {
+		if !systemTarget && origin.emitted {
 			hasUserTarget = true
 		}
 		if info.IsView() {
 			continue
 		}
-		first := source.first
+		first := origin.first
 		original := commonEvent.SchemaTableName{SchemaName: rawEvent.ExtraSchemaNames[first], TableName: rawEvent.ExtraTableNames[first]}
 		blockedTableNames = append(blockedTableNames, original)
-		if source.notSync {
-			notSyncDropNames = append(notSyncDropNames, original)
-		}
 		ids := catalogPhysicalIDs(info)
 		ddlEvent.BlockedTables.TableIDs = append(ddlEvent.BlockedTables.TableIDs, ids...)
 		if tableID != common.DDLSpanTableID && slices.Contains(ids, tableID) {

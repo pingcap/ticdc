@@ -162,14 +162,12 @@ progress and receives the new schema. Partition 23 starts at R.
 [SchemaStore](../../logservice/schemastore/catalog_refresh.go) shares a
 single index of previous and final owners by physical ID for multi-table or
 partitioned refreshes. Single-table events without partitions use the decoded
-record directly. Only the Table Trigger carries the full scheduling changes.
-Each participating Dispatcher reports the Table Trigger and its own physical
-ID, together with any removal or schema change for that ID.
-
-The Maintainer keeps early reports until the Table Trigger supplies the full
-list of participants. It checks coverage against that list before issuing
-WRITE. If the Table Trigger has already advanced past the DDL on recovery,
-the Maintainer can resend PASS to the remaining waiters.
+record directly. All Dispatchers participating in the barrier report
+the same set of blocked tables,
+additions, removals and schema changes as the Table Trigger. The Maintainer
+can check coverage from the first report and waits for all participants
+before issuing WRITE. If the Table Trigger has already advanced past the
+DDL on recovery, the Maintainer can resend PASS to the remaining waiters.
 
 ### Protecting the checkpoint
 
@@ -187,9 +185,10 @@ The same rules apply at R and U. In the example above, a checkpoint of
    and checkpoint publication share a lock so a concurrent calculation cannot
    miss both the request and the span.
 3. The [Span Controller](../../maintainer/span/span_controller.go) rejects
-   a restored start timestamp behind the committed checkpoint. Registration
-   also checks the upstream GC safepoint. EventService reports missing history
-   to the local EventCollector before the handshake.
+   a restored start timestamp behind the committed checkpoint. The Coordinator
+   protects upstream history using the changefeed checkpoint, as for ordinary
+   table creation. If local schema history has expired, EventService reports
+   the failure to the local EventCollector before the handshake.
 
 Refreshes carry `NotSync` so the sink skips SQL. When MySQL DDL timestamps
 are enabled, the writer records the Table Trigger and newly added physical
@@ -227,7 +226,7 @@ Protected tables need only their metadata until U. BR can change the table
 to Normal before it drops and rebuilds an index. With force replication
 disabled, dropping the last replication key retires the table. Adding the
 key admits the table again from the ADD commit with the same checkpoint
-and upstream GC checks as a refresh. A write in between can
+protection as a refresh. A write in between can
 succeed upstream and never reach the downstream, even after restart.
 The repair events carry `NotSync` so the sink skips the SQL.
 
@@ -293,7 +292,7 @@ Use a marker-aware BR and TiCDC together for this workflow.
   cover table replacement under the same name, partition changes, moves
   between databases, and filtering.
   [Version history tests](../../logservice/schemastore/catalog_refresh_test.go)
-  cover restoring a dropped ID and checking the GC safepoint.
+  cover restoring a dropped ID and registering partitions without PD reads.
 - [Scheduling and checkpoint tests](../../maintainer/maintainer_test.go)
   introduce a table addition during checkpoint sampling and verify that the
   Maintainer serializes both operations.

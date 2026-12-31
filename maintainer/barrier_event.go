@@ -48,22 +48,19 @@ type BarrierEvent struct {
 	operatorController *operator.Controller
 	nodeManager        *watcher.NodeManager
 	selected           atomic.Bool
-	hasNewTable        atomic.Bool
+	hasNewTable        bool
 	// table trigger dispatcher reported the block event, we should use it as the writer
 	tableTriggerDispatcherRelated bool
 	writerDispatcher              common.DispatcherID
 	writerDispatcherAdvanced      bool
 
 	blockedDispatchers *heartbeatpb.InfluencedTables
-	// Before the trigger reports, each catalog participant knows only its
-	// own table. Keep the union for PASS recovery if the trigger has advanced.
-	participantTables map[int64]struct{}
-	dropDispatchers   *heartbeatpb.InfluencedTables
-	newTables         []*heartbeatpb.Table
-	routeAdmissions   []routing.Admission
-	schemaIDChange    []*heartbeatpb.SchemaIDChange
-	isSyncPoint       bool
-	needSchedule      bool
+	dropDispatchers    *heartbeatpb.InfluencedTables
+	newTables          []*heartbeatpb.Table
+	routeAdmissions    []routing.Admission
+	schemaIDChange     []*heartbeatpb.SchemaIDChange
+	isSyncPoint        bool
+	needSchedule       bool
 	// mode is inherited from the owning Barrier and keeps this event's
 	// scheduling, resend messages, and logs within the same replication pipeline
 	// (common.DefaultMode or common.RedoMode).
@@ -110,28 +107,24 @@ func NewBlockEvent(cfID common.ChangeFeedID,
 		operatorController: operatorController,
 		nodeManager:        appcontext.GetService[*watcher.NodeManager](watcher.NodeManagerName),
 		selected:           atomic.Bool{},
+		hasNewTable:        len(status.NeedAddedTables) > 0,
+
+		blockedDispatchers: status.BlockTables,
+		dropDispatchers:    status.NeedDroppedTables,
+		newTables:          status.NeedAddedTables,
+		routeAdmissions:    routeTableAdmissionsFromPB(status.RouteTableAdmissions),
+		schemaIDChange:     status.UpdatedSchemas,
 		isSyncPoint:        status.IsSyncPoint,
+		needSchedule:       needSchedule(status),
 		mode:               mode,
 		// if the split table is enable for this changefeed, if not we can use tableID to check coverage
 		dynamicSplitEnabled: dynamicSplitEnabled,
+		rangeChecker:        newRangeCheck(status, dynamicSplitEnabled, spanController.GetkeyspaceID()),
 		reportedDispatchers: make(map[common.DispatcherID]struct{}),
 		lastResendTime:      time.Time{},
 
 		lastStatusReceivedTime: time.Now(),
 		lastWarningLogTime:     time.Now(),
-	}
-	// A table reporting [trigger, self] cannot tell us whether other tables
-	// participate. Even a two-party DDL must wait for the trigger's scope.
-	if tables := status.BlockTables; !spanController.IsDDLDispatcher(dispatcherID) &&
-		tables.GetInfluenceType() == heartbeatpb.InfluenceType_Normal &&
-		len(tables.TableIDs) == 2 && tables.TableIDs[0] == common.DDLSpanTableID {
-		event.participantTables = make(map[int64]struct{})
-		event.blockedDispatchers = &heartbeatpb.InfluencedTables{InfluenceType: heartbeatpb.InfluenceType_Normal}
-		event.addParticipantTables(tables)
-		// Until the trigger reports, the schedule may include additions.
-		event.hasNewTable.Store(true)
-	} else {
-		event.setSchedule(status)
 	}
 
 	log.Info("new block event is created",
@@ -154,40 +147,20 @@ func NewBlockEvent(cfID common.ChangeFeedID,
 	return event
 }
 
-// setSchedule installs the full schedule before counting earlier reports.
-func (be *BarrierEvent) setSchedule(status *heartbeatpb.State) {
-	be.participantTables = nil
-	be.blockedDispatchers = status.BlockTables
-	be.dropDispatchers = status.NeedDroppedTables
-	be.newTables = status.NeedAddedTables
-	be.hasNewTable.Store(len(status.NeedAddedTables) > 0)
-	be.schemaIDChange = status.UpdatedSchemas
-	be.routeAdmissions = routeTableAdmissionsFromPB(status.RouteTableAdmissions)
-	be.needSchedule = needSchedule(status)
-	if be.blockedDispatchers.GetInfluenceType() == heartbeatpb.InfluenceType_Normal {
-		be.createRangeCheckerForTypeNormal()
-		be.addDispatchersToRangeChecker()
+func newRangeCheck(status *heartbeatpb.State, dynamicSplitEnabled bool, keyspaceID uint32) range_checker.RangeChecker {
+	if status.BlockTables == nil {
+		return nil
 	}
-}
 
-func (be *BarrierEvent) addParticipantTables(tables *heartbeatpb.InfluencedTables) {
-	for _, id := range tables.GetTableIDs() {
-		if _, seen := be.participantTables[id]; seen {
-			continue
-		}
-		be.participantTables[id] = struct{}{}
-		be.blockedDispatchers.TableIDs = append(be.blockedDispatchers.TableIDs, id)
-		// Build coverage once the trigger reports or recovery proves completion.
-		be.rangeChecker = nil
+	if status.BlockTables.InfluenceType != heartbeatpb.InfluenceType_Normal {
+		return nil
 	}
-}
 
-func (be *BarrierEvent) createRangeCheckerForTypeNormal() {
-	if be.dynamicSplitEnabled {
-		be.rangeChecker = range_checker.NewTableSpanRangeChecker(be.spanController.GetkeyspaceID(), be.blockedDispatchers.TableIDs)
-	} else {
-		be.rangeChecker = range_checker.NewTableCountChecker(be.blockedDispatchers.TableIDs)
+	if dynamicSplitEnabled {
+		return range_checker.NewTableSpanRangeChecker(keyspaceID, status.BlockTables.TableIDs)
 	}
+
+	return range_checker.NewTableCountChecker(status.BlockTables.TableIDs)
 }
 
 func routeTableAdmissionsFromPB(admissions []*heartbeatpb.RouteTableAdmission) []routing.Admission {
@@ -427,9 +400,6 @@ func (be *BarrierEvent) markDispatcherEventDone(dispatcherID common.DispatcherID
 	}
 
 	be.reportedDispatchers[dispatcherID] = struct{}{}
-	if be.rangeChecker == nil && be.participantTables != nil {
-		return
-	}
 	if be.rangeChecker == nil {
 		// rangeChecker is not created
 		if be.spanController.IsDDLDispatcher(dispatcherID) {
@@ -508,7 +478,11 @@ func (be *BarrierEvent) allDispatcherReported() bool {
 		if ddlDispatcherExist {
 			switch be.blockedDispatchers.InfluenceType {
 			case heartbeatpb.InfluenceType_Normal:
-				be.createRangeCheckerForTypeNormal()
+				if be.dynamicSplitEnabled {
+					be.rangeChecker = range_checker.NewTableSpanRangeChecker(be.spanController.GetkeyspaceID(), be.blockedDispatchers.TableIDs)
+				} else {
+					be.rangeChecker = range_checker.NewTableCountChecker(be.blockedDispatchers.TableIDs)
+				}
 			case heartbeatpb.InfluenceType_DB:
 				be.createRangeCheckerForTypeDB()
 			case heartbeatpb.InfluenceType_All:
@@ -605,9 +579,7 @@ func (be *BarrierEvent) recoverFromDDLCompletion(replication *replica.SpanReplic
 		}
 	}
 	if be.rangeChecker == nil {
-		if be.participantTables != nil {
-			be.createRangeCheckerForTypeNormal()
-		} else if be.blockedDispatchers.InfluenceType == heartbeatpb.InfluenceType_DB {
+		if be.blockedDispatchers.InfluenceType == heartbeatpb.InfluenceType_DB {
 			be.createRangeCheckerForTypeDB()
 		} else {
 			be.createRangeCheckerForTypeAll()
@@ -850,11 +822,6 @@ func (be *BarrierEvent) resend(mode int64) []*messaging.TargetMessage {
 			// that progress to settle before broadcasting another identical wave.
 			now.Sub(be.lastStatusReceivedTime) < fanoutPassResendQuietInterval {
 			return nil
-		}
-		// More waiting tables can report after recovery but before PASS.
-		if be.participantTables != nil && be.rangeChecker == nil {
-			be.createRangeCheckerForTypeNormal()
-			be.addDispatchersToRangeChecker()
 		}
 		be.passActionSent = true
 		be.lastResendTime = now

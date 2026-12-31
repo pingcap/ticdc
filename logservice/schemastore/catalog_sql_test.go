@@ -23,6 +23,8 @@ import (
 
 	"github.com/pingcap/ticdc/pkg/common"
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
+	"github.com/pingcap/ticdc/pkg/config"
+	"github.com/pingcap/ticdc/pkg/filter"
 	"github.com/pingcap/ticdc/pkg/pdutil"
 	tiddl "github.com/pingcap/tidb/pkg/ddl"
 	"github.com/pingcap/tidb/pkg/domain"
@@ -110,7 +112,7 @@ func lastCatalogJob(t *testing.T, h *commonEvent.EventTestHelper, fetcher *ddlJo
 }
 
 // Apply the Table Trigger's schedule and check the individual dispatchers
-// that must move with it. Only the trigger has the full catalog schedule.
+// that must move with it. Each participant reports the same schedule.
 func replayCatalogSchedule(t *testing.T, p *persistentStorage, sink *commonEvent.TableSchemaStore, ts uint64) {
 	t.Helper()
 	events, err := p.fetchTableTriggerDDLEvents(nil, nil, ts-1, ts, 2)
@@ -451,25 +453,45 @@ func FuzzPitrRenameDDL(f *testing.F) {
 			require.Equal(t, want, got)
 			events, err := p.fetchTableTriggerDDLEvents(filter, nil, ts-1, ts, 2)
 			require.NoError(t, err)
-			if !oldVisible && !newVisible {
+			// A filtered source cannot enter the replication set, even via
+			// a temporary name. System sources only expose their final hop.
+			visible := oldVisible
+			reentered := false
+			emitted := 0
+			for i, step := range path[1:] {
+				if src == br && i < len(path)-2 {
+					continue
+				}
+				next := newVisible
+				if i < len(path)-2 {
+					next = !filter.ShouldIgnoreTable(dbs[int(step)%3], fmt.Sprintf("tmp%d", i))
+				}
+				if visible {
+					emitted++
+				} else if next {
+					reentered = true
+				}
+				visible = next
+			}
+			if reentered {
+				require.Len(t, events, 1)
+				require.Contains(t, events[0].Err, "ErrSyncRenameTableFailed")
+				continue
+			}
+			if !oldVisible {
 				require.Empty(t, events)
 				continue
 			}
 			require.Len(t, events, 1)
 			e := &events[0]
-			if !oldVisible {
-				require.Contains(t, e.Err, "ErrSyncRenameTableFailed")
-				continue
-			}
 			require.NoError(t, e.GetError())
 			require.Equal(t, dst == br, e.NotSync)
-			if dst != br {
-				require.NotContains(t, e.Query, br)
-			}
 			pairs := e.GetEvents()
-			require.NotEmpty(t, pairs)
+			require.Len(t, pairs, emitted)
 			require.Equal(t, "a", pairs[0].ExtraTableName)
-			require.Equal(t, "b", pairs[len(pairs)-1].TableName)
+			if emitted == len(path)-1 {
+				require.Equal(t, "b", pairs[len(pairs)-1].TableName)
+			}
 			for i := 1; i < len(pairs); i++ {
 				require.Equal(t, pairs[i-1].SchemaName, pairs[i].ExtraSchemaName)
 				require.Equal(t, pairs[i-1].TableName, pairs[i].ExtraTableName)
@@ -500,9 +522,7 @@ func FuzzPitrRenameDDL(f *testing.F) {
 	})
 }
 
-// A swap needs all three pairs, even when the temporary name is filtered.
-// Executing the emitted SQL a second time must restore the original owners.
-func TestRenameSwapThroughFilteredSchema(t *testing.T) {
+func TestRenameSwapThroughFilteredName(t *testing.T) {
 	h := commonEvent.NewEventTestHelperWithPrivateStore(t)
 	defer h.Close()
 	p := newPersistentStorageForTest(t.TempDir(), nil)
@@ -511,28 +531,43 @@ func TestRenameSwapThroughFilteredSchema(t *testing.T) {
 	exec("CREATE DATABASE shop")
 	exec("CREATE TABLE shop.a (id BIGINT PRIMARY KEY)")
 	exec("CREATE TABLE shop.b (id BIGINT PRIMARY KEY)")
+	exec("CREATE TABLE shop.retired (id BIGINT PRIMARY KEY)")
 	h.Tk().MustExec("INSERT INTO shop.a VALUES (1)")
 	h.Tk().MustExec("INSERT INTO shop.b VALUES (2)")
-	for _, db := range []string{"archive", "__tidb_br_temporary_mysql"} {
-		exec("CREATE DATABASE " + db)
-		ts := exec(fmt.Sprintf("RENAME TABLE shop.a TO %s.Tmp, shop.b TO shop.a, %s.tmp TO shop.b", db, strings.ToUpper(db))).BinlogInfo.FinishedTS
-		events, err := p.fetchTableTriggerDDLEvents(buildTableFilterByNameForTest("shop", "*"), nil, ts-1, ts, 2)
+	f, err := filter.NewFilter(&config.FilterConfig{Rules: []string{"shop.*", "!shop.tmp"}}, "", false, false)
+	require.NoError(t, err)
+	run := func(sql string) []commonEvent.DDLEvent {
+		t.Helper()
+		ts := exec(sql).BinlogInfo.FinishedTS
+		events, err := p.fetchTableTriggerDDLEvents(f, nil, ts-1, ts, 2)
 		require.NoError(t, err)
-		require.Len(t, events, 1)
-		event := &events[0]
-		require.NoError(t, event.GetError())
-		require.Nil(t, event.NeedDroppedTables)
-		require.Empty(t, event.UpdatedSchemas)
-		require.Len(t, event.BlockedTables.TableIDs, 3)
-		pairs := event.GetEvents()
-		require.Len(t, pairs, 3)
-		require.Equal(t, pairs[0].SchemaName, pairs[2].ExtraSchemaName)
-		require.Equal(t, pairs[0].TableName, pairs[2].ExtraTableName)
-		query, skip, err := commonEvent.BuildAtomicRenameTablesQuery(event)
-		require.NoError(t, err)
-		require.False(t, skip)
-		exec(query)
-		h.Tk().MustQuery("SELECT id FROM shop.a").Check(testkit.Rows("1"))
-		h.Tk().MustQuery("SELECT id FROM shop.b").Check(testkit.Rows("2"))
+		return events
 	}
+	// The first rename leaves shop.tmp downstream because its DROP is filtered.
+	events := run("RENAME TABLE shop.retired TO shop.tmp")
+	require.Len(t, events, 1)
+	require.NoError(t, events[0].GetError())
+	require.False(t, events[0].NotSync)
+	require.Empty(t, run("DROP TABLE shop.tmp"))
+	events = run("RENAME TABLE shop.a TO shop.tmp, shop.b TO shop.a, shop.tmp TO shop.b")
+	require.Len(t, events, 1)
+	require.ErrorContains(t, events[0].GetError(), "ErrSyncRenameTableFailed")
+
+	// The same swap is safe when every name is included.
+	ts := events[0].FinishedTs
+	events, err = p.fetchTableTriggerDDLEvents(buildTableFilterByNameForTest("shop", "*"), nil, ts-1, ts, 2)
+	require.NoError(t, err)
+	require.Len(t, events, 1)
+	event := &events[0]
+	require.NoError(t, event.GetError())
+	require.Nil(t, event.NeedDroppedTables)
+	require.Empty(t, event.UpdatedSchemas)
+	require.Len(t, event.BlockedTables.TableIDs, 3)
+	require.Len(t, event.GetEvents(), 3)
+	query, skip, err := commonEvent.BuildAtomicRenameTablesQuery(event)
+	require.NoError(t, err)
+	require.False(t, skip)
+	exec(query)
+	h.Tk().MustQuery("SELECT id FROM shop.a").Check(testkit.Rows("1"))
+	h.Tk().MustQuery("SELECT id FROM shop.b").Check(testkit.Rows("2"))
 }

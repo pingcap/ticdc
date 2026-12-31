@@ -152,15 +152,6 @@ func (p *persistentStorage) captureCatalogBefore(raw *PersistedDDLEvent, schemaI
 	return nil
 }
 
-// The trigger and each physical dispatcher must agree on barrier membership.
-func (t BasicTableInfo) includedInCatalog(schemaName string, f filter.Filter) bool {
-	return t.eligible(f) && (f == nil || !f.ShouldIgnoreTable(schemaName, t.Name))
-}
-
-func (old *previousTable) movedOrRenamed(db *SchemaCatalog, info *model.TableInfo) bool {
-	return old.SchemaID != db.SchemaID || old.SchemaName != db.SchemaName || old.Name != info.Name.O
-}
-
 // applyCatalogScheduling blocks retiring, moving and renamed spans until the
 // table trigger has submitted the source name changes for route validation.
 // New spans join at refresh or unlock through the usual add-table ACK.
@@ -169,7 +160,7 @@ func applyCatalogScheduling(raw *PersistedDDLEvent, f filter.Filter, ddl *common
 	beforeNames := make(map[commonEvent.SchemaTableName]bool)
 	for i := range raw.CatalogBefore {
 		old := &raw.CatalogBefore[i]
-		if !old.includedInCatalog(old.SchemaName, f) {
+		if !old.eligible(f) || f != nil && f.ShouldIgnoreTable(old.SchemaName, old.Name) {
 			continue
 		}
 		beforeNames[commonEvent.SchemaTableName{SchemaName: old.SchemaName, TableName: old.Name}] = true
@@ -183,7 +174,7 @@ func applyCatalogScheduling(raw *PersistedDDLEvent, f filter.Filter, ddl *common
 	for _, db := range raw.Catalog {
 		for _, info := range db.Tables {
 			table := basicTableInfo(db.SchemaID, info)
-			if !table.includedInCatalog(db.SchemaName, f) {
+			if !table.eligible(f) || f != nil && f.ShouldIgnoreTable(db.SchemaName, table.Name) {
 				continue
 			}
 			name := commonEvent.SchemaTableName{SchemaName: db.SchemaName, TableName: table.Name}
@@ -205,13 +196,13 @@ func applyCatalogScheduling(raw *PersistedDDLEvent, f filter.Filter, ddl *common
 						TableID: id, OldSchemaID: old.SchemaID, NewSchemaID: db.SchemaID,
 					})
 				}
-				if old.movedOrRenamed(&db, info) {
+				if old.SchemaID != db.SchemaID || old.SchemaName != db.SchemaName || old.Name != table.Name {
 					blocked = append(blocked, id)
 				}
 			}
 		}
 	}
-	// Emit removals in catalog order.
+	// Emit removals in the same order for the trigger and every dispatcher.
 	for _, old := range raw.CatalogBefore {
 		name := commonEvent.SchemaTableName{SchemaName: old.SchemaName, TableName: old.Name}
 		if beforeNames[name] {

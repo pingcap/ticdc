@@ -2485,9 +2485,6 @@ func TestPitrCatalogBarrierReports(t *testing.T) {
 		return &heartbeatpb.InfluencedTables{InfluenceType: heartbeatpb.InfluenceType_Normal, TableIDs: ids}
 	}
 	const ts = uint64(100)
-	wait := func(ids ...int64) *heartbeatpb.State {
-		return &heartbeatpb.State{IsBlocked: true, BlockTs: ts, Stage: heartbeatpb.BlockStage_WAITING, BlockTables: tables(ids...)}
-	}
 	for _, tc := range []string{"tables first", "trigger first", "bootstrap", "recovered trigger", "pass in flight"} {
 		t.Run(tc, func(t *testing.T) {
 			b, _, cf, trigger, first, _ := newBarrierRoutePrecheckTestFixture(t, nil)
@@ -2500,7 +2497,9 @@ func TestPitrCatalogBarrierReports(t *testing.T) {
 				return task.ID
 			}
 			second, third := add(2), add(3)
-			full := wait(0, 1, 2, 3)
+			full := &heartbeatpb.State{
+				IsBlocked: true, BlockTs: ts, Stage: heartbeatpb.BlockStage_WAITING, BlockTables: tables(0, 1, 2, 3),
+			}
 			full.NeedDroppedTables = tables(3)
 			full.NeedAddedTables = []*heartbeatpb.Table{{TableID: 4, SchemaID: 2, Restored: true}}
 			full.UpdatedSchemas = []*heartbeatpb.SchemaIDChange{{TableID: 2, OldSchemaID: 1, NewSchemaID: 2}}
@@ -2513,25 +2512,27 @@ func TestPitrCatalogBarrierReports(t *testing.T) {
 			done := &heartbeatpb.State{IsBlocked: true, BlockTs: ts, Stage: heartbeatpb.BlockStage_DONE}
 			switch tc {
 			case "tables first":
-				require.Nil(t, report(first, wait(0, 1)))
-				require.Nil(t, report(second, wait(0, 2)))
-				require.Nil(t, report(first, wait(0, 1)))
+				require.Nil(t, report(first, full))
+				require.Nil(t, report(second, full))
+				require.Nil(t, report(first, full))
 				require.Empty(t, b.Resend())
 				require.Nil(t, report(trigger, full))
 			case "trigger first":
 				require.Nil(t, report(trigger, full))
-				require.Nil(t, report(first, wait(0, 1)))
-				require.Nil(t, report(second, wait(0, 2)))
+				require.Nil(t, report(first, full))
+				require.Nil(t, report(second, full))
 			case "bootstrap", "recovered trigger", "pass in flight":
 				spans := []*heartbeatpb.BootstrapTableSpan{
-					{ID: first.ToPB(), BlockState: wait(0, 1)},
-					{ID: second.ToPB(), BlockState: wait(0, 2)},
+					{ID: first.ToPB(), BlockState: full},
+					{ID: second.ToPB(), BlockState: full},
 				}
 				switch tc {
 				case "bootstrap":
 					spans = append(spans, &heartbeatpb.BootstrapTableSpan{ID: trigger.ToPB(), BlockState: full})
 				case "pass in flight":
-					spans[0].BlockState.Stage = heartbeatpb.BlockStage_WRITING
+					writing := *full
+					writing.Stage = heartbeatpb.BlockStage_WRITING
+					spans[0].BlockState = &writing
 				case "recovered trigger":
 					c.GetDDLDispatcher().UpdateStatus(&heartbeatpb.TableSpanStatus{
 						ID: trigger.ToPB(), ComponentStatus: heartbeatpb.ComponentState_Working, CheckpointTs: ts,
@@ -2542,7 +2543,7 @@ func TestPitrCatalogBarrierReports(t *testing.T) {
 				}, common.DefaultMode, nil)
 				if tc != "bootstrap" {
 					// A third waiter can arrive after the writer has finished.
-					require.Nil(t, report(third, wait(0, 3)))
+					require.Nil(t, report(third, full))
 					msgs := b.Resend()
 					require.Len(t, msgs, 1)
 					status := msgs[0].Message[0].(*heartbeatpb.HeartBeatResponse).DispatcherStatuses[0]
@@ -2561,7 +2562,7 @@ func TestPitrCatalogBarrierReports(t *testing.T) {
 			}
 			require.Equal(t, ts, b.GetMinBlockedCheckpointTsForNewTables(ts+10))
 			require.Zero(t, b.pendingEvents.Len())
-			action := report(third, wait(0, 3))
+			action := report(third, full)
 			require.NotNil(t, action)
 			require.Equal(t, heartbeatpb.Action_Write, action.Action.Action)
 			require.Equal(t, trigger.ToPB(), action.InfluencedDispatchers.DispatcherIDs[0])
