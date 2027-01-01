@@ -28,7 +28,7 @@ import (
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
-	"github.com/pingcap/tidb/pkg/parser/ast"
+	parser_model "github.com/pingcap/tidb/pkg/parser/model"
 	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/stretchr/testify/require"
 )
@@ -66,7 +66,7 @@ func TestPitrCatalogPointReads(t *testing.T) {
 	txn, err := store.Begin()
 	require.NoError(t, err)
 	m := meta.NewMutator(txn)
-	require.NoError(t, m.CreateDatabase(&model.DBInfo{ID: 100, Name: ast.NewCIStr("shop")}))
+	require.NoError(t, m.CreateDatabase(&model.DBInfo{ID: 100, Name: parser_model.NewCIStr("shop")}))
 	for id := int64(101); id < 201; id++ {
 		require.NoError(t, m.CreateTableOrView(100, newEligibleTableInfoForTest(id, fmt.Sprintf("t%d", id))))
 	}
@@ -264,7 +264,7 @@ func TestPitrSnapshotReadRetryKeepsBoundary(t *testing.T) {
 	txn, err := kvStore.Begin()
 	require.NoError(t, err)
 	m := meta.NewMutator(txn)
-	require.NoError(t, m.CreateDatabase(&model.DBInfo{ID: 100, Name: ast.NewCIStr("shop")}))
+	require.NoError(t, m.CreateDatabase(&model.DBInfo{ID: 100, Name: parser_model.NewCIStr("shop")}))
 	require.NoError(t, m.CreateTableOrView(100, newEligibleTableInfoForTest(101, "late")))
 	require.NoError(t, txn.Commit(ctx))
 	boundary, err := kvStore.CurrentVersion(kv.GlobalTxnScope)
@@ -303,13 +303,13 @@ func TestPitrSnapshotReadRetryKeepsBoundary(t *testing.T) {
 func TestPitrLookupAcrossOrdinaryDDL(t *testing.T) {
 	path := t.TempDir()
 	p := newPersistentStorageForTest(path, []mockDBInfo{{
-		dbInfo: &model.DBInfo{ID: 10, Name: ast.NewCIStr("shop")},
+		dbInfo: &model.DBInfo{ID: 10, Name: parser_model.NewCIStr("shop")},
 		tables: []*model.TableInfo{
 			newEligibleTableInfoForTest(11, "A"),
 			newEligibleTableInfoForTest(12, "B"),
 			newEligiblePartitionTableInfoForTest(20, "p", []model.PartitionDefinition{{ID: 21}, {ID: 22}}),
 		},
-	}, {dbInfo: &model.DBInfo{ID: 30, Name: ast.NewCIStr("tmp")}}})
+	}, {dbInfo: &model.DBInfo{ID: 30, Name: parser_model.NewCIStr("tmp")}}})
 	defer func() { require.NoError(t, p.close()) }()
 	check := func(id int64, name string, want ...int64) {
 		raw := &PersistedDDLEvent{Catalog: []SchemaCatalog{{
@@ -416,11 +416,11 @@ func TestFailedDestinationRefreshFencesPreviousOwners(t *testing.T) {
 	for _, id := range []int64{0, 20, 21, 40} {
 		t.Run(fmt.Sprint(id), func(t *testing.T) {
 			p := newPersistentStorageForTest(t.TempDir(), []mockDBInfo{
-				{dbInfo: &model.DBInfo{ID: 1, Name: ast.NewCIStr("src")}, tables: []*model.TableInfo{
+				{dbInfo: &model.DBInfo{ID: 1, Name: parser_model.NewCIStr("src")}, tables: []*model.TableInfo{
 					newEligiblePartitionTableInfoForTest(20, "p", []model.PartitionDefinition{{ID: 21}, {ID: 22}}),
 					newEligibleTableInfoForTest(40, "old"),
 				}},
-				{dbInfo: &model.DBInfo{ID: 2, Name: ast.NewCIStr("dst")}},
+				{dbInfo: &model.DBInfo{ID: 2, Name: parser_model.NewCIStr("dst")}},
 			})
 			defer p.close()
 			s := &keyspaceSchemaStore{ctx: t.Context(), pdClock: pdutil.NewClock4Test(), dataStorage: p, unsortedCache: newDDLCache()}

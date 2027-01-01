@@ -22,15 +22,13 @@ import (
 	"testing"
 
 	"github.com/pingcap/ticdc/heartbeatpb"
-	"github.com/pingcap/ticdc/pkg/common"
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/config"
 	"github.com/pingcap/ticdc/pkg/pdutil"
-	tiddl "github.com/pingcap/tidb/pkg/ddl"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
-	"github.com/pingcap/tidb/pkg/parser/ast"
+	parser_model "github.com/pingcap/tidb/pkg/parser/model"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/stretchr/testify/require"
 )
@@ -74,12 +72,12 @@ func runRecoveryHistory(t *testing.T, steps []byte, seed uint64) {
 	defer live.close()
 	require.NoError(t, live.initialize(t.Context(), initial.Ver))
 	stream := &keyspaceSchemaStore{ctx: t.Context(), pdClock: pdutil.NewClock4Test(), dataStorage: live, unsortedCache: newDDLCache()}
-	liveSink := commonEvent.NewTableSchemaStore(nil, common.MysqlSinkType, true)
+	liveSink := newCatalogTestSink(nil)
 	path := t.TempDir()
 	markers := newPersistentStorageForTest(path, nil)
 	defer func() { require.NoError(t, markers.close()) }()
 	markers.kvStorage = h.Storage()
-	markerSink := commonEvent.NewTableSchemaStore(nil, common.MysqlSinkType, true)
+	markerSink := newCatalogTestSink(nil)
 	var history []recoveryJob
 	var lastMarker uint64
 
@@ -131,11 +129,11 @@ func runRecoveryHistory(t *testing.T, steps []byte, seed uint64) {
 		t.Log("mode", name, mode)
 		db, tbl, _ := strings.Cut(name, ".")
 		dom := domain.GetDomain(session)
-		info, err := dom.InfoSchema().TableByName(t.Context(), ast.NewCIStr(db), ast.NewCIStr(tbl))
+		info, err := dom.InfoSchema().TableByName(t.Context(), parser_model.NewCIStr(db), parser_model.NewCIStr(tbl))
 		require.NoError(t, err)
-		database, ok := dom.InfoSchema().SchemaByName(ast.NewCIStr(db))
+		database, ok := dom.InfoSchema().SchemaByName(parser_model.NewCIStr(db))
 		require.True(t, ok)
-		require.NoError(t, tiddl.AlterTableMode(dom.DDLExecutor(), session, mode, database.ID, info.Meta().ID))
+		require.NoError(t, dom.DDLExecutor().AlterTableMode(session, &model.AlterTableModeArgs{TableMode: mode, SchemaID: database.ID, TableID: info.Meta().ID}))
 		job := lastCatalogJob(t, h, fetcher)
 		require.Equal(t, model.ActionAlterTableMode, job.Type)
 		if mode == model.TableModeRestore {
@@ -267,7 +265,7 @@ func replayRecovery(t *testing.T, h *commonEvent.EventTestHelper, live *persiste
 			Tables: []*heartbeatpb.TableInfo{{TableID: table.TableID, TableName: table.TableName}},
 		})
 	}
-	sink := commonEvent.NewTableSchemaStore(schemas, common.MysqlSinkType, true)
+	sink := newCatalogTestSink(schemas)
 	for _, record := range slices.Backward(history) {
 		job := &model.Job{}
 		require.NoError(t, job.Decode(record.data))

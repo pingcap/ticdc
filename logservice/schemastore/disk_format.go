@@ -18,11 +18,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
-<<<<<<< HEAD
-=======
-	"io"
 	"iter"
->>>>>>> 8297c29ef (schemastore,maintainer: support PiTR schema recovery (#7036))
 	"math"
 	"strings"
 	"time"
@@ -211,18 +207,6 @@ func loadTablesInKVSnap(
 	gcTs uint64,
 	databaseMap map[int64]*BasicDatabaseInfo,
 ) (map[int64]*BasicTableInfo, map[int64]BasicPartitionInfo, error) {
-<<<<<<< HEAD
-	return loadTablesInKVSnapWithCallback(snap, gcTs, databaseMap, nil)
-}
-
-func loadTablesInKVSnapWithCallback(
-	snap *pebble.Snapshot,
-	gcTs uint64,
-	databaseMap map[int64]*BasicDatabaseInfo,
-	onTable func(*model.TableInfo),
-) (map[int64]*BasicTableInfo, map[int64]BasicPartitionInfo, error) {
-=======
->>>>>>> 8297c29ef (schemastore,maintainer: support PiTR schema recovery (#7036))
 	tablesInKVSnap := make(map[int64]*BasicTableInfo)
 	partitionsInKVSnap := make(map[int64]BasicPartitionInfo)
 
@@ -264,18 +248,8 @@ func loadTablesInKVSnapWithCallback(
 		}
 		// TODO: add a unit test for this case
 		databaseInfo.Tables[tableInfo.ID] = true
-<<<<<<< HEAD
-		tablesInKVSnap[tableInfo.ID] = &BasicTableInfo{
-			SchemaID: table_info_entry.SchemaID,
-			Name:     tableInfo.Name.O,
-		}
-		if onTable != nil {
-			onTable(&tableInfo)
-		}
-=======
 		table := basicTableInfo(table_info_entry.SchemaID, &tableInfo)
 		tablesInKVSnap[tableInfo.ID] = &table
->>>>>>> 8297c29ef (schemastore,maintainer: support PiTR schema recovery (#7036))
 		if tableInfo.Partition != nil {
 			partitionInfo := make(BasicPartitionInfo)
 			for _, partition := range tableInfo.Partition.Definitions {
@@ -287,53 +261,17 @@ func loadTablesInKVSnapWithCallback(
 	return tablesInKVSnap, partitionsInKVSnap, nil
 }
 
-<<<<<<< HEAD
-type physicalTableTraits struct {
-	isView    bool
-	eligible  bool
-	splitable bool
-}
-
-func physicalTableTraitsFromTiDBTableInfo(tableInfo *model.TableInfo, tableFilter filter.Filter) physicalTableTraits {
-	eligible := true
-	if tableFilter != nil {
-		compactTableInfo := &common.TableInfo{
-			HasPKOrNotNullUK: common.OriginalHasPKOrNotNullUK(tableInfo),
-			View:             tableInfo.View,
-			Sequence:         tableInfo.Sequence,
-		}
-		eligible = tableFilter.IsEligibleTable(compactTableInfo)
-	}
-	return physicalTableTraits{
-		isView:    tableInfo.View != nil,
-		eligible:  eligible,
-		splitable: isSplitable(tableInfo),
-	}
-}
-
-func physicalTableTraitsFromCommonTableInfo(tableInfo *common.TableInfo, tableFilter filter.Filter) physicalTableTraits {
-	eligible := true
-	if tableFilter != nil {
-		eligible = tableFilter.IsEligibleTable(tableInfo)
-	}
-	return physicalTableTraits{
-		isView:    tableInfo.IsView(),
-		eligible:  eligible,
-		splitable: commonEvent.IsSplitable(tableInfo),
-=======
 // Both recovery and changefeed bootstrap consume the same ordered DDL records
 // in (gcTs, maxFinishedDDLTs]. Only recovery needs per-table history.
 func readDDLHistory(
 	snap *pebble.Snapshot, gcTs, maxFinishedDDLTs uint64,
-	encMgr encryption.EncryptionManager, keyspaceID uint32,
 ) iter.Seq2[*PersistedDDLEvent, error] {
 	return func(yield func(*PersistedDDLEvent, error) bool) {
 		startKey, err := ddlJobKey(gcTs + 1)
 		if err != nil {
 			log.Fatal("generate lower bound failed", zap.Error(err))
 		}
-		// FinishedDDLTs is inclusive. Pebble's upper bound excludes the key
-		// and every version with its encryption mask suffix.
+		// FinishedDDLTs is inclusive, but Pebble excludes the upper bound.
 		upper := maxFinishedDDLTs
 		if upper < math.MaxUint64 {
 			upper++
@@ -352,11 +290,6 @@ func readDDLHistory(
 		defer func() { _ = snapIter.Close() }()
 		for snapIter.First(); snapIter.Valid(); snapIter.Next() {
 			ddlValue := snapIter.Value()
-			ddlValue, err = decryptValueIfNeeded(snapIter.Key(), ddlValue, encMgr, keyspaceID)
-			if err != nil {
-				yield(nil, errors.WrapError(errors.ErrDecryptionFailed, err, "DDL history"))
-				return
-			}
 			ddlEvent := unmarshalPersistedDDLEvent(ddlValue)
 			if !yield(&ddlEvent, nil) {
 				return
@@ -365,7 +298,6 @@ func readDDLHistory(
 		if err := snapIter.Error(); err != nil {
 			yield(nil, errors.WrapError(errors.ErrUnexpected, err, "read DDL history"))
 		}
->>>>>>> 8297c29ef (schemastore,maintainer: support PiTR schema recovery (#7036))
 	}
 }
 
@@ -381,37 +313,9 @@ func loadAndApplyDDLHistory(
 	tablesDDLHistory := make(map[int64][]uint64)
 	tableTriggerDDLHistory := make([]uint64, 0)
 
-<<<<<<< HEAD
-	// apply ddl jobs
-	startKey, err := ddlJobKey(gcTs + 1)
-	if err != nil {
-		log.Fatal("generate lower bound failed", zap.Error(err))
-	}
-	endKey, err := ddlJobKey(maxFinishedDDLTs)
-	if err != nil {
-		log.Fatal("generate upper bound failed", zap.Error(err))
-	}
-	snapIter, err := snap.NewIter(&pebble.IterOptions{
-		LowerBound: startKey,
-		UpperBound: endKey,
-	})
-	if err != nil {
-		log.Fatal("new iterator failed", zap.Error(err))
-	}
-	defer snapIter.Close()
-	for snapIter.First(); snapIter.Valid(); snapIter.Next() {
-		ddlEvent := unmarshalPersistedDDLEvent(snapIter.Value())
-		// Note: no need to skip ddl here
-		// 1. for create table and create tables, we always store the ddl with smaller commit ts, so the ddl won't conflict with the tables in the gc snapshot.
-		// 2. for other ddls to be ignored, they are already filtered before write to disk.
-		handler, ok := allDDLHandlers[model.ActionType(ddlEvent.Type)]
-		if !ok {
-			log.Panic("unknown ddl type", zap.Any("ddlType", ddlEvent.Type), zap.String("query", ddlEvent.Query))
-=======
-	for ddlEvent, err := range readDDLHistory(snap, gcTs, maxFinishedDDLTs, encMgr, keyspaceID) {
+	for ddlEvent, err := range readDDLHistory(snap, gcTs, maxFinishedDDLTs) {
 		if err != nil {
 			return nil, nil, err
->>>>>>> 8297c29ef (schemastore,maintainer: support PiTR schema recovery (#7036))
 		}
 		handler := getDDLHandler(ddlEvent)
 		tableTriggerDDLHistory = handler.updateDDLHistoryFunc(updateDDLHistoryFuncArgs{
@@ -545,57 +449,35 @@ func unmarshalPersistedDDLEvent(value []byte) PersistedDDLEvent {
 }
 
 func readPersistedDDLEvent(snap *pebble.Snapshot, version uint64) PersistedDDLEvent {
-<<<<<<< HEAD
-	ddlKey, err := ddlJobKey(version)
-=======
-	return readPersistedDDLEventWithEncryption(snap, version, nil, 0)
-}
-
-// readPersistedDDLEventWithEncryption reads a DDL event and decrypts it when
-// its persisted key says the value passed through the encryption layer.
-func readPersistedDDLEventWithEncryption(snap *pebble.Snapshot, version uint64, encMgr encryption.EncryptionManager, keyspaceID uint32) PersistedDDLEvent {
-	raw, err := lookupPersistedDDLEvent(snap, version, encMgr, keyspaceID)
+	raw, err := lookupPersistedDDLEvent(snap, version)
 	if err != nil {
 		log.Fatal("read persisted ddl event failed", zap.Uint64("version", version),
-			zap.Uint32("keyspaceID", keyspaceID), zap.String("errorCode", string(errors.ErrorCode(err))))
+			zap.String("errorCode", string(errors.ErrorCode(err))))
 	}
 	if raw == nil {
-		log.Fatal("missing persisted ddl event", zap.Uint64("version", version), zap.Uint32("keyspaceID", keyspaceID))
+		log.Fatal("missing persisted ddl event", zap.Uint64("version", version))
 	}
 	return *raw
 }
 
 // lookupPersistedDDLEvent returns nil when a refresh has not been recorded yet.
 func lookupPersistedDDLEvent(
-	snap *pebble.Snapshot, version uint64, encMgr encryption.EncryptionManager, keyspaceID uint32,
+	snap *pebble.Snapshot, version uint64,
 ) (*PersistedDDLEvent, error) {
 	plainKey, err := ddlJobKey(version)
->>>>>>> 8297c29ef (schemastore,maintainer: support PiTR schema recovery (#7036))
 	if err != nil {
 		return nil, errors.WrapError(errors.ErrMarshalFailed, err)
 	}
-	value, closer, key, err := getValueWithMaskKey(snap, plainKey)
+	value, closer, err := snap.Get(plainKey)
 	if errors.Is(err, pebble.ErrNotFound) {
 		return nil, nil
 	}
-<<<<<<< HEAD
-	ddlValue, closer, err := snap.Get(ddlKey)
-=======
->>>>>>> 8297c29ef (schemastore,maintainer: support PiTR schema recovery (#7036))
 	if err != nil {
 		return nil, errors.WrapError(errors.ErrMetaOpFailed, err)
 	}
 	defer closer.Close()
-<<<<<<< HEAD
-	return unmarshalPersistedDDLEvent(ddlValue)
-=======
-	value, err = decryptValueIfNeeded(key, value, encMgr, keyspaceID)
-	if err != nil {
-		return nil, errors.WrapError(errors.ErrDecryptionFailed, err, "persisted DDL")
-	}
 	raw := unmarshalPersistedDDLEvent(value)
 	return &raw, nil
->>>>>>> 8297c29ef (schemastore,maintainer: support PiTR schema recovery (#7036))
 }
 
 func writePersistedDDLEvent(db *pebble.DB, ddlEvent *PersistedDDLEvent) error {
@@ -772,30 +654,20 @@ func persistSchemaSnapshot(
 						callbackErr = err
 						return err
 					}
-<<<<<<< HEAD
-					tableID, tableName, partitionIDs, marshalBuf, err := addTableInfoToBatch(
-						batch, snapTs, dbInfo, tableInfo, tableInfoEntryMarshalBuf)
-=======
 					// Sequence DDLs are ignored by the incremental schema history.
 					if tableInfo.IsSequence() {
 						return nil
 					}
-					tableID, _, partitionIDs, marshalBuf, err := addTableInfoToBatchWithEncryption(
-						ctx, batch, snapTs, dbInfo, tableInfo, encMgr, keyspaceID,
-						tableInfoEntryMarshalBuf)
->>>>>>> 8297c29ef (schemastore,maintainer: support PiTR schema recovery (#7036))
+					tableID, _, partitionIDs, marshalBuf, err := addTableInfoToBatch(
+						batch, snapTs, dbInfo, tableInfo, tableInfoEntryMarshalBuf)
 					tableInfoEntryMarshalBuf = marshalBuf
 					if err != nil {
 						callbackErr = err
 						return err
 					}
 					if collectMetaInfo {
-<<<<<<< HEAD
-						tableMap[tableID] = &BasicTableInfo{SchemaID: dbInfo.ID, Name: tableName}
-=======
 						table := basicTableInfo(dbInfo.ID, tableInfo)
 						tableMap[tableID] = &table
->>>>>>> 8297c29ef (schemastore,maintainer: support PiTR schema recovery (#7036))
 						tablesInDB[tableID] = true
 						if len(partitionIDs) > 0 {
 							partitionMap[tableID] = make(BasicPartitionInfo)
@@ -919,34 +791,6 @@ func cleanObsoleteData(db *pebble.DB, oldGcTs uint64, gcTs uint64) {
 	}
 }
 
-<<<<<<< HEAD
-// loadPhysicalTableTraitsAtTs rebuilds one table's traits from its DDL history.
-func loadPhysicalTableTraitsAtTs(
-	storageSnap *pebble.Snapshot,
-	gcTs uint64,
-	snapVersion uint64,
-	physicalTableID int64,
-	ddlHistory []uint64,
-	tableFilter filter.Filter,
-) (physicalTableTraits, error) {
-	store := newEmptyVersionedTableInfoStore(physicalTableID)
-	if err := addTableInfoFromKVSnap(store, gcTs, storageSnap); err != nil {
-		return physicalTableTraits{}, err
-	}
-	for _, version := range ddlHistory {
-		ddlEvent := readPersistedDDLEvent(storageSnap, version)
-		store.applyDDLFromPersistStorage(&ddlEvent)
-	}
-	store.setTableInfoInitialized()
-	tableInfo, err := store.getTableInfo(snapVersion)
-	if err != nil {
-		return physicalTableTraits{}, err
-	}
-	return physicalTableTraitsFromCommonTableInfo(tableInfo, tableFilter), nil
-}
-
-=======
->>>>>>> 8297c29ef (schemastore,maintainer: support PiTR schema recovery (#7036))
 func loadAllPhysicalTablesAtTs(
 	storageSnap *pebble.Snapshot,
 	gcTs uint64,
@@ -960,53 +804,14 @@ func loadAllPhysicalTablesAtTs(
 		return nil, err
 	}
 
-<<<<<<< HEAD
-	tableTraits := make(map[int64]physicalTableTraits)
-	tableMap, partitionMap, err := loadTablesInKVSnapWithCallback(
-		storageSnap, gcTs, databaseMap, func(tableInfo *model.TableInfo) {
-			tableTraits[tableInfo.ID] = physicalTableTraitsFromTiDBTableInfo(tableInfo, tableFilter)
-		})
-	if err != nil {
-		return nil, err
-	}
-	log.Info("after load tables in kv snap",
-		zap.Int("tableTraitsLen", len(tableTraits)),
-		zap.Int("tableMapLen", len(tableMap)),
-		zap.Int("partitionMapLen", len(partitionMap)))
-
-	// apply ddl jobs in range (gcTs, snapVersion]
-	startKey, err := ddlJobKey(gcTs + 1)
-	if err != nil {
-		log.Fatal("generate lower bound failed", zap.Error(err))
-	}
-	endKey, err := ddlJobKey(snapVersion + 1)
-	if err != nil {
-		log.Fatal("generate upper bound failed", zap.Error(err))
-	}
-	snapIter, err := storageSnap.NewIter(&pebble.IterOptions{
-		LowerBound: startKey,
-		UpperBound: endKey,
-	})
-	if err != nil {
-		log.Fatal("new iterator failed", zap.Error(err))
-	}
-	defer snapIter.Close()
-	tablesDDLHistory := make(map[int64][]uint64)
-	tableTriggerDDLHistory := make([]uint64, 0)
-	for snapIter.First(); snapIter.Valid(); snapIter.Next() {
-		ddlEvent := unmarshalPersistedDDLEvent(snapIter.Value())
-		handler, ok := allDDLHandlers[model.ActionType(ddlEvent.Type)]
-		if !ok {
-			log.Panic("unknown ddl type", zap.Any("ddlType", ddlEvent.Type), zap.String("query", ddlEvent.Query))
-=======
-	tableMap, partitionMap, err := loadTablesInKVSnapWithEncryption(storageSnap, gcTs, databaseMap, encMgr, keyspaceID)
+	tableMap, partitionMap, err := loadTablesInKVSnap(storageSnap, gcTs, databaseMap)
 	if err != nil {
 		return nil, err
 	}
 	// The ordinary DDL handlers keep the table traits current. No second
 	// per-table replay is needed to decide eligibility or splitting.
 	restoreTs := make(map[int64]uint64)
-	for ddlEvent, err := range readDDLHistory(storageSnap, gcTs, snapVersion, encMgr, keyspaceID) {
+	for ddlEvent, err := range readDDLHistory(storageSnap, gcTs, snapVersion) {
 		if err != nil {
 			return nil, err
 		}
@@ -1022,7 +827,6 @@ func loadAllPhysicalTablesAtTs(
 					restoreTs[table.TableID] = ddlEvent.FinishedTs
 				}
 			}
->>>>>>> 8297c29ef (schemastore,maintainer: support PiTR schema recovery (#7036))
 		}
 		getDDLHandler(ddlEvent).updateSchemaMetadataFunc(updateSchemaMetadataFuncArgs{
 			event:        ddlEvent,
@@ -1044,31 +848,6 @@ func loadAllPhysicalTablesAtTs(
 				zap.Any("databaseMapLen", len(databaseMap)))
 		}
 		schemaName := databaseMap[tableInfo.SchemaID].Name
-<<<<<<< HEAD
-		physicalTableID := tableID
-		if partitionInfo, ok := partitionMap[tableID]; ok {
-			for partitionID := range partitionInfo {
-				physicalTableID = partitionID
-				break
-			}
-		}
-		traits, ok := tableTraits[tableID]
-		ddlHistory := tablesDDLHistory[physicalTableID]
-		if !ok || len(ddlHistory) > 0 {
-			traits, err = loadPhysicalTableTraitsAtTs(
-				storageSnap, gcTs, snapVersion, physicalTableID, ddlHistory, tableFilter)
-			if err != nil {
-				return nil, err
-			}
-		}
-		// Views have no physical KV events. Their DDLs are replicated by the
-		// table-trigger dispatcher, so creating a table dispatcher for a view can
-		// only leave an orphan after the view is dropped.
-		if traits.isView {
-			continue
-		}
-=======
->>>>>>> 8297c29ef (schemastore,maintainer: support PiTR schema recovery (#7036))
 		if tableFilter != nil && tableFilter.ShouldIgnoreTable(schemaName, tableInfo.Name) {
 			continue
 		}

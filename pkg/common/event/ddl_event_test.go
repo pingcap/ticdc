@@ -560,7 +560,6 @@ CREATE TABLE test2 (id INT);
 	}
 }
 
-<<<<<<< HEAD
 // TestNewRoutedDDLEvent ensures routed DDL construction preserves the origin event
 // while producing an independent routed event for downstream use.
 func TestNewRoutedDDLEvent(t *testing.T) {
@@ -753,7 +752,8 @@ func TestGetEventsForRenameTablesPreservesSourceAndTargetNames(t *testing.T) {
 	require.Equal(t, "old_table2", events[1].ExtraTableName)
 	require.Equal(t, "old_target_db2", events[1].GetTargetExtraSchemaName())
 	require.Equal(t, "old_target_table2", events[1].GetTargetExtraTableName())
-=======
+}
+
 func TestPitrRestoredAdmissionRoundTrip(t *testing.T) {
 	original := DDLEvent{Version: DDLEventVersion1, NotSync: true, NeedAddedTables: []Table{{SchemaID: 1, TableID: 2, Restored: true}}}
 	value, err := original.Marshal()
@@ -768,5 +768,4 @@ func TestPitrRestoredAdmissionRoundTrip(t *testing.T) {
 	var received heartbeatpb.Table
 	require.NoError(t, received.Unmarshal(value))
 	require.True(t, received.Restored)
->>>>>>> 8297c29ef (schemastore,maintainer: support PiTR schema recovery (#7036))
 }

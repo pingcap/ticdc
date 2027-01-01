@@ -328,21 +328,21 @@ func (z *PersistedDDLEvent) DecodeMsg(dc *msgp.Reader) (err error) {
 				return
 			}
 		case "catalog_dropped_schemas":
-			var zb0012 uint32
-			zb0012, err = dc.ReadArrayHeader()
+			var zb0011 uint32
+			zb0011, err = dc.ReadArrayHeader()
 			if err != nil {
 				err = msgp.WrapError(err, "CatalogDroppedSchemas")
 				return
 			}
-			if cap(z.CatalogDroppedSchemas) >= int(zb0012) {
-				z.CatalogDroppedSchemas = (z.CatalogDroppedSchemas)[:zb0012]
+			if cap(z.CatalogDroppedSchemas) >= int(zb0011) {
+				z.CatalogDroppedSchemas = (z.CatalogDroppedSchemas)[:zb0011]
 			} else {
-				z.CatalogDroppedSchemas = make([]int64, zb0012)
+				z.CatalogDroppedSchemas = make([]int64, zb0011)
 			}
-			for za0011 := range z.CatalogDroppedSchemas {
-				z.CatalogDroppedSchemas[za0011], err = dc.ReadInt64()
+			for za0010 := range z.CatalogDroppedSchemas {
+				z.CatalogDroppedSchemas[za0010], err = dc.ReadInt64()
 				if err != nil {
-					err = msgp.WrapError(err, "CatalogDroppedSchemas", za0011)
+					err = msgp.WrapError(err, "CatalogDroppedSchemas", za0010)
 					return
 				}
 			}
@@ -365,15 +365,9 @@ func (z *PersistedDDLEvent) DecodeMsg(dc *msgp.Reader) (err error) {
 
 // EncodeMsg implements msgp.Encodable
 func (z *PersistedDDLEvent) EncodeMsg(en *msgp.Writer) (err error) {
-<<<<<<< HEAD
-	// map header, size 29
+	// map header, size 33
 	// write "id"
-	err = en.Append(0xde, 0x0, 0x1d, 0xa2, 0x69, 0x64)
-=======
-	// map header, size 35
-	// write "id"
-	err = en.Append(0xde, 0x0, 0x23, 0xa2, 0x69, 0x64)
->>>>>>> 8297c29ef (schemastore,maintainer: support PiTR schema recovery (#7036))
+	err = en.Append(0xde, 0x0, 0x21, 0xa2, 0x69, 0x64)
 	if err != nil {
 		return
 	}
@@ -755,10 +749,10 @@ func (z *PersistedDDLEvent) EncodeMsg(en *msgp.Writer) (err error) {
 		err = msgp.WrapError(err, "CatalogDroppedSchemas")
 		return
 	}
-	for za0011 := range z.CatalogDroppedSchemas {
-		err = en.WriteInt64(z.CatalogDroppedSchemas[za0011])
+	for za0010 := range z.CatalogDroppedSchemas {
+		err = en.WriteInt64(z.CatalogDroppedSchemas[za0010])
 		if err != nil {
-			err = msgp.WrapError(err, "CatalogDroppedSchemas", za0011)
+			err = msgp.WrapError(err, "CatalogDroppedSchemas", za0010)
 			return
 		}
 	}
@@ -778,15 +772,9 @@ func (z *PersistedDDLEvent) EncodeMsg(en *msgp.Writer) (err error) {
 // MarshalMsg implements msgp.Marshaler
 func (z *PersistedDDLEvent) MarshalMsg(b []byte) (o []byte, err error) {
 	o = msgp.Require(b, z.Msgsize())
-<<<<<<< HEAD
-	// map header, size 29
+	// map header, size 33
 	// string "id"
-	o = append(o, 0xde, 0x0, 0x1d, 0xa2, 0x69, 0x64)
-=======
-	// map header, size 35
-	// string "id"
-	o = append(o, 0xde, 0x0, 0x23, 0xa2, 0x69, 0x64)
->>>>>>> 8297c29ef (schemastore,maintainer: support PiTR schema recovery (#7036))
+	o = append(o, 0xde, 0x0, 0x21, 0xa2, 0x69, 0x64)
 	o = msgp.AppendInt64(o, z.ID)
 	// string "type"
 	o = append(o, 0xa4, 0x74, 0x79, 0x70, 0x65)
@@ -908,8 +896,8 @@ func (z *PersistedDDLEvent) MarshalMsg(b []byte) (o []byte, err error) {
 	// string "catalog_dropped_schemas"
 	o = append(o, 0xb7, 0x63, 0x61, 0x74, 0x61, 0x6c, 0x6f, 0x67, 0x5f, 0x64, 0x72, 0x6f, 0x70, 0x70, 0x65, 0x64, 0x5f, 0x73, 0x63, 0x68, 0x65, 0x6d, 0x61, 0x73)
 	o = msgp.AppendArrayHeader(o, uint32(len(z.CatalogDroppedSchemas)))
-	for za0011 := range z.CatalogDroppedSchemas {
-		o = msgp.AppendInt64(o, z.CatalogDroppedSchemas[za0011])
+	for za0010 := range z.CatalogDroppedSchemas {
+		o = msgp.AppendInt64(o, z.CatalogDroppedSchemas[za0010])
 	}
 	// string "restore_snapshot_ddl"
 	o = append(o, 0xb4, 0x72, 0x65, 0x73, 0x74, 0x6f, 0x72, 0x65, 0x5f, 0x73, 0x6e, 0x61, 0x70, 0x73, 0x68, 0x6f, 0x74, 0x5f, 0x64, 0x64, 0x6c)
@@ -1239,21 +1227,21 @@ func (z *PersistedDDLEvent) UnmarshalMsg(bts []byte) (o []byte, err error) {
 				return
 			}
 		case "catalog_dropped_schemas":
-			var zb0012 uint32
-			zb0012, bts, err = msgp.ReadArrayHeaderBytes(bts)
+			var zb0011 uint32
+			zb0011, bts, err = msgp.ReadArrayHeaderBytes(bts)
 			if err != nil {
 				err = msgp.WrapError(err, "CatalogDroppedSchemas")
 				return
 			}
-			if cap(z.CatalogDroppedSchemas) >= int(zb0012) {
-				z.CatalogDroppedSchemas = (z.CatalogDroppedSchemas)[:zb0012]
+			if cap(z.CatalogDroppedSchemas) >= int(zb0011) {
+				z.CatalogDroppedSchemas = (z.CatalogDroppedSchemas)[:zb0011]
 			} else {
-				z.CatalogDroppedSchemas = make([]int64, zb0012)
+				z.CatalogDroppedSchemas = make([]int64, zb0011)
 			}
-			for za0011 := range z.CatalogDroppedSchemas {
-				z.CatalogDroppedSchemas[za0011], bts, err = msgp.ReadInt64Bytes(bts)
+			for za0010 := range z.CatalogDroppedSchemas {
+				z.CatalogDroppedSchemas[za0010], bts, err = msgp.ReadInt64Bytes(bts)
 				if err != nil {
-					err = msgp.WrapError(err, "CatalogDroppedSchemas", za0011)
+					err = msgp.WrapError(err, "CatalogDroppedSchemas", za0010)
 					return
 				}
 			}

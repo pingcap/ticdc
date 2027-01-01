@@ -14,21 +14,14 @@
 package filter
 
 import (
-<<<<<<< HEAD
 	"fmt"
-=======
 	"strconv"
->>>>>>> 8297c29ef (schemastore,maintainer: support PiTR schema recovery (#7036))
 	"strings"
 
 	bf "github.com/pingcap/ticdc/pkg/binlog-filter"
 	"github.com/pingcap/ticdc/pkg/config"
-<<<<<<< HEAD
 	cerror "github.com/pingcap/ticdc/pkg/errors"
-=======
-	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/tidb/pkg/meta/metadef"
->>>>>>> 8297c29ef (schemastore,maintainer: support PiTR schema recovery (#7036))
 	timodel "github.com/pingcap/tidb/pkg/meta/model"
 	tifilter "github.com/pingcap/tidb/pkg/util/filter"
 	tfilter "github.com/pingcap/tidb/pkg/util/table-filter"

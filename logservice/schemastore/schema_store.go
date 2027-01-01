@@ -56,17 +56,12 @@ type SchemaStore interface {
 	// info cache.
 	GetTableInfo(ctx context.Context, keyspaceMeta common.KeyspaceMeta, tableID int64, ts uint64) (*common.TableInfo, error)
 
-<<<<<<< HEAD
 	// GetTableInfoAtTs supports unregistered tables and returns a retryable error
 	// while the requested timestamp is unresolved.
 	GetTableInfoAtTs(ctx context.Context, keyspaceMeta common.KeyspaceMeta, tableID int64, ts uint64) (*common.TableInfo, error)
 
-	// TODO: how to respect tableFilter
-	GetTableDDLEventState(keyspaceMeta common.KeyspaceMeta, tableID int64) (DDLEventState, error)
-=======
 	// Both the shared frontier and physical spans report failures through targetTs (zero means unbounded).
 	GetTableDDLEventState(keyspaceMeta common.KeyspaceMeta, tableID int64, targetTs uint64) (DDLEventState, error)
->>>>>>> 8297c29ef (schemastore,maintainer: support PiTR schema recovery (#7036))
 
 	// FetchTableDDLEvents returns the next ddl events which finishedTs are within the range (start, end]
 	// The caller must ensure end <= current resolvedTs
@@ -95,6 +90,7 @@ type schemaStoreError struct {
 }
 
 type keyspaceSchemaStore struct {
+	ctx           context.Context
 	cancel        context.CancelFunc
 	ddlJobFetcher *ddlJobFetcher
 	gcKeeper      *schemaStoreGCKeeper
@@ -132,7 +128,7 @@ const schemaStoreGCDeleteTimeout = 10 * time.Second
 
 func isPermanentSchemaError(err error) bool {
 	return errors.ShouldFailChangefeed(err) || errors.Is(err, errors.ErrSnapshotSchemaNotFound) ||
-		errors.Is(err, errors.ErrSchemaStorageTableMiss) || drivererror.ErrTxnAbortedByGC.Equal(errors.Cause(err)) || isGCLifeTimeError(err)
+		errors.Is(err, errors.ErrSchemaStorageTableMiss) || drivererror.ErrGCTooEarly.Equal(errors.Cause(err)) || isGCLifeTimeError(err)
 }
 
 func (s *keyspaceSchemaStore) stopIngestion(resolvedTs, failedTs uint64, err error) uint64 {
@@ -151,6 +147,7 @@ func (s *keyspaceSchemaStore) stopIngestion(resolvedTs, failedTs uint64, err err
 
 func (s *keyspaceSchemaStore) tryUpdateResolvedTs() {
 	pendingTs := s.pendingResolvedTs.Load()
+	resolvedTs := s.resolvedTs.Load()
 	defer func() {
 		pdPhyTs := oracle.GetPhysical(s.pdClock.CurrentTime())
 		resolvedPhyTs := oracle.ExtractPhysical(pendingTs)
@@ -158,32 +155,12 @@ func (s *keyspaceSchemaStore) tryUpdateResolvedTs() {
 		metrics.SchemaStoreResolvedTsLagGauge.Set(resolvedLag)
 	}()
 
-<<<<<<< HEAD
-	if pendingTs <= s.resolvedTs.Load() {
-		return
-	}
-	resolvedEvents := s.unsortedCache.fetchSortedDDLEventBeforeTS(pendingTs)
-	for _, event := range resolvedEvents {
-		if event.Job.BinlogInfo.SchemaVersion == 0 /* means the ddl is ignored in upstream */ {
-			log.Info("skip ddl job with empty SchemaVersion",
-				zap.Any("type", event.Job.Type),
-				zap.String("job", event.Job.Query),
-				zap.Int64("jobSchemaVersion", event.Job.BinlogInfo.SchemaVersion),
-				zap.Uint64("jobFinishTs", event.Job.BinlogInfo.FinishedTS),
-				zap.Uint64("jobCommitTs", event.CommitTs),
-				zap.Any("storeSchemaVersion", s.schemaVersion),
-				zap.Uint64("storeFinishedDDLTS", s.finishedDDLTs))
-			continue
-		}
-		if event.Job.BinlogInfo.FinishedTS <= s.finishedDDLTs {
-=======
 	if s.failure.Load() != nil || pendingTs <= resolvedTs {
 		return
 	}
 	resolvedEvents := s.unsortedCache.fetchSortedDDLEventBeforeTS(pendingTs)
 	for idx, event := range resolvedEvents {
 		if event.Err == nil && event.Job.BinlogInfo.FinishedTS <= s.finishedDDLTs {
->>>>>>> 8297c29ef (schemastore,maintainer: support PiTR schema recovery (#7036))
 			log.Info("skip already applied ddl job",
 				zap.Any("type", event.Job.Type),
 				zap.String("job", event.Job.Query),
@@ -206,9 +183,6 @@ func (s *keyspaceSchemaStore) tryUpdateResolvedTs() {
 			zap.Any("storeSchemaVersion", s.schemaVersion),
 			zap.Uint64("storeFinishedDDLTS", s.finishedDDLTs))
 
-<<<<<<< HEAD
-		// need to update the following two members for every event to filter out later duplicate events
-=======
 		err := event.Err
 		if err == nil && (event.Job.Type == model.ActionRefreshMeta || s.dataStorage.isRestoreUnlock(event.Job)) {
 			_, err = s.dataStorage.refreshCatalog(s.ctx, event.CommitTs, event.Job)
@@ -254,11 +228,8 @@ func (s *keyspaceSchemaStore) tryUpdateResolvedTs() {
 		}
 
 		// Update dedup watermark only after DDL is persisted successfully.
->>>>>>> 8297c29ef (schemastore,maintainer: support PiTR schema recovery (#7036))
 		s.schemaVersion = event.Job.BinlogInfo.SchemaVersion
 		s.finishedDDLTs = event.Job.BinlogInfo.FinishedTS
-
-		s.dataStorage.handleDDLJob(event.Job)
 	}
 	// When register a new table, it will load all ddl jobs from disk for the table,
 	// so we can only update resolved ts after all ddl jobs are written to disk
@@ -534,7 +505,6 @@ func (s *schemaStore) GetTableInfo(ctx context.Context, keyspaceMeta common.Keys
 	return store.dataStorage.getTableInfo(tableID, ts)
 }
 
-<<<<<<< HEAD
 func (s *schemaStore) GetTableInfoAtTs(ctx context.Context, keyspaceMeta common.KeyspaceMeta, tableID int64, ts uint64) (*common.TableInfo, error) {
 	store, err := s.getKeyspaceSchemaStore(ctx, keyspaceMeta)
 	if err != nil {
@@ -550,12 +520,8 @@ func (s *schemaStore) GetTableInfoAtTs(ctx context.Context, keyspaceMeta common.
 	return store.dataStorage.getTableInfoAtTs(tableID, ts)
 }
 
-func (s *schemaStore) GetTableDDLEventState(keyspaceMeta common.KeyspaceMeta, tableID int64) (DDLEventState, error) {
-	store, err := s.getKeyspaceSchemaStore(context.Background(), keyspaceMeta)
-=======
 func (s *schemaStore) GetTableDDLEventState(keyspaceMeta common.KeyspaceMeta, tableID int64, targetTs uint64) (DDLEventState, error) {
-	store, err := s.acquireKeyspaceSchemaStore(context.Background(), keyspaceMeta)
->>>>>>> 8297c29ef (schemastore,maintainer: support PiTR schema recovery (#7036))
+	store, err := s.getKeyspaceSchemaStore(context.Background(), keyspaceMeta)
 	if err != nil {
 		return DDLEventState{}, err
 	}
@@ -615,12 +581,8 @@ func (s *schemaStore) FetchTableTriggerDDLEvents(
 	if err != nil {
 		return nil, 0, err
 	}
-<<<<<<< HEAD
 
 	// must get resolved ts first
-=======
-	defer store.release()
->>>>>>> 8297c29ef (schemastore,maintainer: support PiTR schema recovery (#7036))
 	currentResolvedTs := store.resolvedTs.Load()
 	if end != 0 {
 		currentResolvedTs = min(currentResolvedTs, end)
@@ -655,27 +617,7 @@ func (s *schemaStore) FetchTableTriggerDDLEvents(
 	if len(events) == limit && limit > 0 {
 		return events, events[limit-1].FinishedTs, nil
 	}
-<<<<<<< HEAD
-	resolvedTs := currentResolvedTs
-	// after we get currentResolvedTs, there may be new ddl events with FinishedTs > currentResolvedTs
-	// so we need to extend the end to include these new ddl events
-	if len(events) > 0 && events[len(events)-1].FinishedTs > currentResolvedTs {
-		resolvedTs = events[len(events)-1].FinishedTs
-	}
-	if end != 0 {
-		resolvedTs = min(resolvedTs, end)
-	}
-	log.Debug("FetchTableTriggerDDLEvents end",
-		zap.Any("keyspace", keyspaceMeta),
-		zap.Stringer("dispatcherID", dispatcherID),
-		zap.Uint64("start", start),
-		zap.Int("limit", limit),
-		zap.Uint64("end", resolvedTs),
-		zap.Any("events", events))
-	return events, resolvedTs, nil
-=======
 	return events, currentResolvedTs, nil
->>>>>>> 8297c29ef (schemastore,maintainer: support PiTR schema recovery (#7036))
 }
 
 // RegisterKeyspace register a keyspace to fetch table ddl
@@ -735,11 +677,8 @@ func (s *schemaStore) RegisterKeyspace(
 	}
 	gcCtx, stopGCRenewal := context.WithCancel(keyspaceCtx)
 	store := &keyspaceSchemaStore{
-<<<<<<< HEAD
-=======
 		stopGCRenewal: stopGCRenewal,
 		ctx:           keyspaceCtx,
->>>>>>> 8297c29ef (schemastore,maintainer: support PiTR schema recovery (#7036))
 		cancel:        cancelKeyspace,
 		gcKeeper:      gcKeeper,
 		pdClock:       s.pdClock,
@@ -789,7 +728,7 @@ func (s *schemaStore) RegisterKeyspace(
 	store.dataStorage.run()
 	// After initialization, keep advancing the GC barrier with the schema store's
 	// durable resolvedTs so the retained DDL history always covers local reads.
-	store.gcKeeper.run(keyspaceCtx, func() uint64 {
+	store.gcKeeper.run(gcCtx, func() uint64 {
 		return store.resolvedTs.Load()
 	})
 
@@ -807,18 +746,6 @@ func (s *schemaStore) RegisterKeyspace(
 			}
 		}
 	}(keyspaceCtx, store)
-<<<<<<< HEAD
-=======
-
-	// After initialization, keep advancing the GC barrier with the schema store's
-	// durable resolvedTs so the retained DDL history always covers local reads.
-	store.gcKeeper.run(
-		gcCtx,
-		func() uint64 { return store.resolvedTs.Load() },
-		func() { s.removeTombstoneKeyspace(keyspaceMeta, store) },
-	)
-
->>>>>>> 8297c29ef (schemastore,maintainer: support PiTR schema recovery (#7036))
 	s.keyspaceSchemaStoreMap[keyspaceMeta.ID] = store
 
 	return nil

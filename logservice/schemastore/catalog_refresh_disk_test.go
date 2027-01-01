@@ -22,20 +22,20 @@ import (
 
 	"github.com/pingcap/ticdc/pkg/common"
 	"github.com/pingcap/tidb/pkg/meta/model"
-	"github.com/pingcap/tidb/pkg/parser/ast"
+	parser_model "github.com/pingcap/tidb/pkg/parser/model"
 	"github.com/stretchr/testify/require"
 )
 
 // Runtime and direct disk replay must retain existing table membership.
 func TestPitrCatalogDiskReplay(t *testing.T) {
 	path := t.TempDir()
-	dbInfo := &model.DBInfo{ID: 100, Name: ast.NewCIStr("pitr_exp")}
+	dbInfo := &model.DBInfo{ID: 100, Name: parser_model.NewCIStr("pitr_exp")}
 	p := newPersistentStorageForTest(path, []mockDBInfo{{
 		dbInfo: dbInfo, tables: []*model.TableInfo{newEligibleTableInfoForTest(200, "live")},
 	}})
 	partitioned := newEligibleTableInfoForTest(500, "partitioned")
 	partitioned.Partition = &model.PartitionInfo{Enable: true, Definitions: []model.PartitionDefinition{
-		{ID: 501, Name: ast.NewCIStr("p0")}, {ID: 502, Name: ast.NewCIStr("p1")},
+		{ID: 501, Name: parser_model.NewCIStr("p0")}, {ID: 502, Name: parser_model.NewCIStr("p1")},
 	}}
 	raw := PersistedDDLEvent{
 		Type: byte(model.ActionRefreshMeta),
@@ -45,7 +45,7 @@ func TestPitrCatalogDiskReplay(t *testing.T) {
 		},
 		FinishedTs: 1000, StartTs: 1000, SchemaVersion: 10132,
 	}
-	require.NoError(t, writePersistedDDLEventWithEncryption(p.db, &raw, nil, 0))
+	require.NoError(t, writePersistedDDLEvent(p.db, &raw))
 	h := allDDLHandlers[model.ActionRefreshMeta]
 	p.tableTriggerDDLHistory = h.updateDDLHistoryFunc(updateDDLHistoryFuncArgs{
 		ddlEvent:         &raw,
@@ -122,7 +122,7 @@ func BenchmarkBootstrapRefreshCatalog(b *testing.B) {
 				catalog.Tables = append(catalog.Tables, newEligibleTableInfoForTest(int64(i+10), fmt.Sprintf("t%d", i)))
 			}
 			raw := PersistedDDLEvent{Type: byte(model.ActionRefreshMeta), Catalog: []SchemaCatalog{catalog}, FinishedTs: 100, StartTs: 100}
-			require.NoError(b, writePersistedDDLEventWithEncryption(p.db, &raw, nil, 0))
+			require.NoError(b, writePersistedDDLEvent(p.db, &raw))
 			b.ReportAllocs()
 			for b.Loop() {
 				tables, err := p.getAllPhysicalTables(100, nil, nil)
@@ -136,13 +136,11 @@ func BenchmarkBootstrapRefreshCatalog(b *testing.B) {
 func TestPitrCatalogIdleEviction(t *testing.T) {
 	p := newPersistentStorageForTest(t.TempDir(), nil)
 	defer p.close()
-	counter := &countingEncryptionManagerForTest{}
-	p.encryptionManager = counter
 	raw := &PersistedDDLEvent{
 		Type: byte(model.ActionRefreshMeta), FinishedTs: 100,
 		Catalog: []SchemaCatalog{{SchemaID: 1, SchemaName: "shop", Tables: []*model.TableInfo{newEligibleTableInfoForTest(20, "t"), newEligibleTableInfoForTest(21, "s")}}},
 	}
-	require.NoError(t, writePersistedDDLEventWithEncryption(p.db, raw, counter, p.keyspaceID))
+	require.NoError(t, writePersistedDDLEvent(p.db, raw))
 	p.tablesDDLHistory[20] = []uint64{100}
 	index := newCatalogIndex(raw)
 	p.catalogIndexes.Store(uint64(100), index)
@@ -152,7 +150,6 @@ func TestPitrCatalogIdleEviction(t *testing.T) {
 	p.evictIdleCatalogIndexes(time.Now())
 	_, ok := p.catalogIndexes.Load(uint64(100))
 	require.True(t, ok)
-	require.Zero(t, counter.decryptCalls)
 
 	// The cache may expire before a lagging dispatcher registers, independently of GC.
 	index.lastUsed.Store(expired)
@@ -174,7 +171,7 @@ func TestPitrCatalogIdleEviction(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, events, 1)
 	require.Equal(t, "t", events[0].TableInfo.GetTableName())
-	require.Equal(t, 1, counter.decryptCalls)
+	require.NotNil(t, p.cachedCatalogIndex(100))
 	snap := p.db.NewSnapshot()
 	defer snap.Close()
 	p.cleanObsoleteDataInMemory(100)

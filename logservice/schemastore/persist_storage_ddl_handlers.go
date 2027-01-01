@@ -690,11 +690,7 @@ func buildPersistedDDLEventCommon(args buildPersistedDDLEventFuncArgs) Persisted
 		SchemaID:       job.SchemaID,
 		TableID:        job.TableID,
 		Query:          query,
-<<<<<<< HEAD
-=======
-		OriginalQuery:  job.Query,
 		BRMetadataOnly: isBRMetadataOnlyDDL(job),
->>>>>>> 8297c29ef (schemastore,maintainer: support PiTR schema recovery (#7036))
 		SchemaVersion:  job.BinlogInfo.SchemaVersion,
 		DBInfo:         job.BinlogInfo.DBInfo,
 		TableInfo:      job.BinlogInfo.TableInfo,
@@ -1396,7 +1392,7 @@ func buildPersistedDDLEventForRenameTables(args buildPersistedDDLEventFuncArgs) 
 		if i != lastHop[id] {
 			intermediate := *table
 			intermediate.ID = InvalidTableID
-			intermediate.Name = ast.NewCIStr(newTableName)
+			intermediate.Name = parser_model.NewCIStr(newTableName)
 			table = &intermediate
 		} else {
 			oldSchemaID = origin.schemaID
@@ -1425,8 +1421,6 @@ func buildPersistedDDLEventForCreateTables(args buildPersistedDDLEventFuncArgs) 
 	event := buildPersistedDDLEventCommon(args)
 	event.SchemaName = getSchemaName(args.databaseMap, event.SchemaID)
 	event.MultipleTableInfos = args.job.BinlogInfo.MultipleTableInfos
-<<<<<<< HEAD
-=======
 	// On retry BR keeps the entire SQL batch, but TiDB omits tables that
 	// already exist. Protected tables need only metadata until unlock.
 	if !slices.ContainsFunc(event.MultipleTableInfos, func(info *model.TableInfo) bool {
@@ -1434,26 +1428,14 @@ func buildPersistedDDLEventForCreateTables(args buildPersistedDDLEventFuncArgs) 
 	}) {
 		return event, nil
 	}
-	if args.job.Query != "" {
-		stmts, brBatch := parseBRCreateBatch(args.job)
-		event.BRMetadataOnly = brBatch
-		if !brBatch {
-			var err error
-			stmts, err = parseCreateTableQueries(args.job)
-			if err != nil {
-				return PersistedDDLEvent{}, err
-			}
-		}
-		if len(stmts) != len(event.MultipleTableInfos) {
-			return PersistedDDLEvent{}, cerror.ErrTiDBUnexpectedJobMeta.GenWithStack(
-				"batch CREATE query count %d does not match table count %d", len(stmts), len(event.MultipleTableInfos))
-		}
-		event.OriginalQueries = make([]string, 0, len(stmts))
-		queries := make([]string, 0, len(stmts))
+	if !hasBRCreateMarker(args.job.Query) {
+		return event, nil
+	}
+	stmts, brBatch := parseBRCreateBatch(args.job)
+	var queries []string
+	if brBatch {
+		queries = make([]string, 0, len(stmts))
 		for _, stmt := range stmts {
-			// TiDB adds separators when it batches independent CREATE jobs.
-			query := strings.TrimSpace(stmt.OriginalText())
-			event.OriginalQueries = append(event.OriginalQueries, strings.TrimSpace(strings.TrimSuffix(query, ";")))
 			query, err := commonEvent.Restore(stmt)
 			if err != nil {
 				return PersistedDDLEvent{}, cerror.WrapError(cerror.ErrTiDBUnexpectedJobMeta, err)
@@ -1461,8 +1443,19 @@ func buildPersistedDDLEventForCreateTables(args buildPersistedDDLEventFuncArgs) 
 			queries = append(queries, query)
 		}
 		event.Query = strings.Join(queries, ";")
+		event.BRMetadataOnly = true
+	} else {
+		// A mixed batch still needs the usual one-to-one mapping.
+		var err error
+		queries, err = commonEvent.SplitQueries(event.Query)
+		if err != nil {
+			return PersistedDDLEvent{}, err
+		}
 	}
->>>>>>> 8297c29ef (schemastore,maintainer: support PiTR schema recovery (#7036))
+	if len(queries) != len(event.MultipleTableInfos) {
+		return PersistedDDLEvent{}, cerror.ErrTiDBUnexpectedJobMeta.GenWithStack(
+			"batch CREATE query count %d does not match table count %d", len(queries), len(event.MultipleTableInfos))
+	}
 	return event, nil
 }
 
@@ -3319,21 +3312,6 @@ func buildDDLEventForRenameTables(rawEvent *PersistedDDLEvent, tableFilter filte
 	if len(querys) != len(rawEvent.MultipleTableInfos) {
 		log.Panic("rename tables length is not equal table infos", zap.Any("querys", querys), zap.Any("tableInfos", rawEvent.MultipleTableInfos))
 	}
-<<<<<<< HEAD
-	for i, tableInfo := range rawEvent.MultipleTableInfos {
-		ignorePrevTable, ignoreCurrentTable := false, false
-		notSyncPrevTable := false
-		if tableInfo != nil {
-			ignorePrevTable, notSyncPrevTable, err = filterDDL(
-				tableFilter, rawEvent.ExtraSchemaNames[i], rawEvent.ExtraTableNames[i], rawEvent.Query, model.ActionType(rawEvent.Type), tableInfo, rawEvent.StartTs)
-			if err != nil {
-				return commonEvent.DDLEvent{}, false, err
-			}
-			ignoreCurrentTable, _, err = filterDDL(
-				tableFilter, rawEvent.SchemaNames[i], tableInfo.Name.O, rawEvent.Query, model.ActionType(rawEvent.Type), tableInfo, rawEvent.StartTs)
-			if err != nil {
-				return commonEvent.DDLEvent{}, false, err
-=======
 	// Filter every pair independently. A temporary name outside the filter
 	// can already be occupied downstream, even when both final names match.
 	// Track the original owner for scheduling and whether any SQL from
@@ -3355,10 +3333,9 @@ func buildDDLEventForRenameTables(rawEvent *PersistedDDLEvent, tableFilter filte
 			pair, ok := parseRenameTableQueryInfo(querys[i])
 			if !ok {
 				return commonEvent.DDLEvent{}, false, cerror.ErrTiDBUnexpectedJobMeta.GenWithStackByArgs()
->>>>>>> 8297c29ef (schemastore,maintainer: support PiTR schema recovery (#7036))
 			}
 			hop := *info
-			hop.Name = ast.NewCIStr(pair.newTableName)
+			hop.Name = parser_model.NewCIStr(pair.newTableName)
 			info = &hop
 		}
 		ignorePrev, notSync, err := filterDDL(tableFilter, old.SchemaName, old.TableName,

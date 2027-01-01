@@ -294,8 +294,6 @@ func (c *Controller) buildWorkingTaskMap(
 	return workingTaskMap
 }
 
-<<<<<<< HEAD
-=======
 // An older dispatcher can survive in both the runtime snapshot and an
 // unfinished scheduling journal after the trigger has readmitted this ID.
 func (c *Controller) retiredBootstrapSpan(info *heartbeatpb.BootstrapTableSpan) bool {
@@ -306,35 +304,6 @@ func (c *Controller) retiredBootstrapSpan(info *heartbeatpb.BootstrapTableSpan) 
 	return ok && info.CheckpointTs < added.startTs
 }
 
-func validBootstrapSpanInfo(
-	spanInfo *heartbeatpb.BootstrapTableSpan,
-	tableSplitMap map[int64]bool,
-	mode int64,
-	keyspaceID uint32,
-) bool {
-	if spanInfo == nil || spanInfo.ID == nil || spanInfo.Span == nil ||
-		spanInfo.Mode != mode || spanInfo.CheckpointTs == 0 {
-		return false
-	}
-	if common.NewDispatcherIDFromPB(spanInfo.ID).IsZero() {
-		return false
-	}
-	span := spanInfo.Span
-	if span.KeyspaceID != keyspaceID {
-		return false
-	}
-	if _, ok := tableSplitMap[span.TableID]; !ok {
-		return false
-	}
-	if bytes.Compare(span.StartKey, span.EndKey) >= 0 {
-		return false
-	}
-	totalSpan := common.TableIDToComparableSpan(keyspaceID, span.TableID)
-	return common.StartCompare(totalSpan.StartKey, span.StartKey) <= 0 &&
-		common.EndCompare(span.EndKey, totalSpan.EndKey) <= 0
-}
-
->>>>>>> 8297c29ef (schemastore,maintainer: support PiTR schema recovery (#7036))
 func (c *Controller) processTablesAndBuildSchemaInfo(
 	tables []commonEvent.Table,
 	workingTaskMap map[int64]utils.Map[*heartbeatpb.TableSpan, *replica.SpanReplication],

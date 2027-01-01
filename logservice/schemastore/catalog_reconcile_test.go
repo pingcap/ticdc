@@ -25,7 +25,7 @@ import (
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
-	"github.com/pingcap/tidb/pkg/parser/ast"
+	parser_model "github.com/pingcap/tidb/pkg/parser/model"
 	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/stretchr/testify/require"
 )
@@ -49,11 +49,11 @@ func TestPitrCatalogReconcileScopeAndReplay(t *testing.T) {
 	parts := newEligibleTableInfoForTest(104, "parts")
 	parts.Partition = &model.PartitionInfo{Enable: true, Definitions: []model.PartitionDefinition{{ID: 1041}, {ID: 1042}}}
 	initial := []mockDBInfo{
-		{dbInfo: &model.DBInfo{ID: 100, Name: ast.NewCIStr("a")}, tables: []*model.TableInfo{
+		{dbInfo: &model.DBInfo{ID: 100, Name: parser_model.NewCIStr("a")}, tables: []*model.TableInfo{
 			newEligibleTableInfoForTest(101, "same_name"), newEligibleTableInfoForTest(102, "gone"), newEligibleTableInfoForTest(103, "stable"), parts,
 		}},
-		{dbInfo: &model.DBInfo{ID: 200, Name: ast.NewCIStr("b")}, tables: []*model.TableInfo{newEligibleTableInfoForTest(201, "moved"), newEligibleTableInfoForTest(202, "old")}},
-		{dbInfo: &model.DBInfo{ID: 300, Name: ast.NewCIStr("outside")}, tables: []*model.TableInfo{newEligibleTableInfoForTest(301, "keep")}},
+		{dbInfo: &model.DBInfo{ID: 200, Name: parser_model.NewCIStr("b")}, tables: []*model.TableInfo{newEligibleTableInfoForTest(201, "moved"), newEligibleTableInfoForTest(202, "old")}},
+		{dbInfo: &model.DBInfo{ID: 300, Name: parser_model.NewCIStr("outside")}, tables: []*model.TableInfo{newEligibleTableInfoForTest(301, "keep")}},
 	}
 	txn, err := source.Begin()
 	require.NoError(t, err)
@@ -181,7 +181,7 @@ func TestPitrCatalogExchangePartition(t *testing.T) {
 	source, err := mockstore.NewMockStore()
 	require.NoError(t, err)
 	defer source.Close()
-	db := &model.DBInfo{ID: 10, Name: ast.NewCIStr("db")}
+	db := &model.DBInfo{ID: 10, Name: parser_model.NewCIStr("db")}
 	partitioned := func(id int64) *model.TableInfo {
 		info := newEligibleTableInfoForTest(20, "p")
 		info.Partition = &model.PartitionInfo{Enable: true, Definitions: []model.PartitionDefinition{{ID: id}, {ID: 22}}}
@@ -326,8 +326,8 @@ func TestPitrScopedExchangePartition(t *testing.T) {
 	source, err := mockstore.NewMockStore()
 	require.NoError(t, err)
 	defer source.Close()
-	a := &model.DBInfo{ID: 10, Name: ast.NewCIStr("a")}
-	b := &model.DBInfo{ID: 11, Name: ast.NewCIStr("b")}
+	a := &model.DBInfo{ID: 10, Name: parser_model.NewCIStr("a")}
+	b := &model.DBInfo{ID: 11, Name: parser_model.NewCIStr("b")}
 	parts := func(id int64) *model.TableInfo {
 		info := newEligibleTableInfoForTest(20, "p")
 		info.Partition = &model.PartitionInfo{Enable: true, Definitions: []model.PartitionDefinition{{ID: 21}, {ID: id}}}

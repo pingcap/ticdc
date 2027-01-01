@@ -362,8 +362,6 @@ func (s *Sink) WriteBlockEvent(event commonEvent.BlockEvent) error {
 	switch event.GetType() {
 	case commonEvent.TypeDDLEvent:
 		ddl := event.(*commonEvent.DDLEvent)
-<<<<<<< HEAD
-=======
 		if ddl.NotSync {
 			// Commit admissions with the trigger so a replay cannot overwrite
 			// a newer table-only DDL. Leave other barrier participants alone.
@@ -376,17 +374,6 @@ func (s *Sink) WriteBlockEvent(event commonEvent.BlockEvent) error {
 			})
 			break
 		}
-		// In enable-active-active mode, TiCDC maintains a downstream progress table for
-		// hard delete safety checks. DDLs that drop/rename tables must also clean up the
-		// corresponding progress rows by TiCDC. The cleanup is idempotent and must run before
-		// flushing the DDL event (and regardless of the BDR role).
-		if s.enableActiveActive {
-			err = s.progressTableWriter.RemoveTables(ddl)
-			if err != nil {
-				break
-			}
-		}
->>>>>>> 8297c29ef (schemastore,maintainer: support PiTR schema recovery (#7036))
 		// a BDR mode cluster, TiCDC can receive DDLs from all roles of TiDB.
 		// However, CDC only executes the DDLs from the TiDB that has BDRRolePrimary role.
 		if s.bdrMode && ddl.BDRMode != string(ast.BDRRolePrimary) {

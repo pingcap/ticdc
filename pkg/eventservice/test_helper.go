@@ -42,16 +42,9 @@ type mockSchemaStore struct {
 	// Keep table-trigger scans idle unless a test explicitly advances their history.
 	tableTriggerResolvedTs uint64
 
-<<<<<<< HEAD
 	registerTableError error
 	getTableInfoError  error
-=======
-	registerTableHook   func()
-	unregisterTableHook func()
-	getTableInfoError   error
-	ddlStateError       error
-	registerTableError  error
->>>>>>> 8297c29ef (schemastore,maintainer: support PiTR schema recovery (#7036))
+	ddlStateError      error
 
 	onGetTableDDLEventState func()
 	onFetchTableTrigger     func()
@@ -155,11 +148,7 @@ func (m *mockSchemaStore) GetAllPhysicalTables(_ context.Context, _ common.Keysp
 	return m.Tables, nil
 }
 
-<<<<<<< HEAD
-func (m *mockSchemaStore) GetTableDDLEventState(keyspaceMeta common.KeyspaceMeta, tableID int64) (schemastore.DDLEventState, error) {
-=======
 func (m *mockSchemaStore) GetTableDDLEventState(_ common.KeyspaceMeta, _ int64, _ uint64) (schemastore.DDLEventState, error) {
->>>>>>> 8297c29ef (schemastore,maintainer: support PiTR schema recovery (#7036))
 	if m.onGetTableDDLEventState != nil {
 		m.onGetTableDDLEventState()
 	}

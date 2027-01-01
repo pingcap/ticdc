@@ -381,7 +381,7 @@ func (p *persistentStorage) readTableDDL(snap *pebble.Snapshot, ts uint64) Persi
 		if idx := p.cachedCatalogIndex(ts); idx != nil {
 			return idx, nil
 		}
-		raw := readPersistedDDLEventWithEncryption(snap, ts, p.encryptionManager, p.keyspaceID)
+		raw := readPersistedDDLEvent(snap, ts)
 		if !raw.needsCatalogIndex() {
 			return &raw, nil
 		}
@@ -426,11 +426,7 @@ func (p *persistentStorage) getTableInfoAtTs(tableID int64, ts uint64) (*common.
 	}()
 
 	for _, version := range slices.Backward(history) {
-<<<<<<< HEAD
-		event := readPersistedDDLEvent(storageSnap, version)
-=======
 		event := p.readTableDDL(storageSnap, version)
->>>>>>> 8297c29ef (schemastore,maintainer: support PiTR schema recovery (#7036))
 		handler := allDDLHandlers[model.ActionType(event.Type)]
 		tableInfo, deleted := handler.extractTableInfoFunc(&event, tableID)
 		if tableInfo != nil {
@@ -503,11 +499,7 @@ func (p *persistentStorage) fetchTableDDLEvents(dispatcherID common.DispatcherID
 	// TODO: if the first event is a create table ddl, return error?
 	events := make([]commonEvent.DDLEvent, 0, len(allTargetTs))
 	for _, ts := range allTargetTs {
-<<<<<<< HEAD
-		rawEvent := readPersistedDDLEvent(storageSnap, ts)
-=======
 		rawEvent := p.readTableDDL(storageSnap, ts)
->>>>>>> 8297c29ef (schemastore,maintainer: support PiTR schema recovery (#7036))
 		ddlEvent, ok, err := buildTableDDLEvent(&rawEvent, tableFilter, txnOrderMatcher, tableID)
 		if err != nil {
 			return nil, errors.Trace(err)
@@ -625,11 +617,7 @@ func (p *persistentStorage) buildVersionedTableInfoStore(store *versionedTableIn
 	}
 
 	for _, version := range allDDLFinishedTs {
-<<<<<<< HEAD
-		ddlEvent := readPersistedDDLEvent(storageSnap, version)
-=======
 		ddlEvent := p.readTableDDL(storageSnap, version)
->>>>>>> 8297c29ef (schemastore,maintainer: support PiTR schema recovery (#7036))
 		store.applyDDLFromPersistStorage(&ddlEvent)
 	}
 	store.setTableInfoInitialized()
@@ -817,11 +805,7 @@ func (p *persistentStorage) handleDDLJob(job *model.Job) error {
 
 	// ALTER TABLE t2 ADD FULLTEXT INDEX (b) WITH PARSER standard;
 	// TODO: remove this after ADD FULLTEXT INDEX has a dedicated action type in tidb repo
-<<<<<<< HEAD
-	if strings.Contains(strings.ToUpper(job.Query), "ADD FULLTEXT INDEX") {
-=======
-	if job.Type != model.ActionCreateTables && isAddFullTextIndexDDL(job) {
->>>>>>> 8297c29ef (schemastore,maintainer: support PiTR schema recovery (#7036))
+	if job.Type != model.ActionCreateTables && strings.Contains(strings.ToUpper(job.Query), "ADD FULLTEXT INDEX") {
 		job.Type = filter.ActionAddFullTextIndex
 	}
 	// CREATE HYBRID INDEX i_idx ON t(b, c, d, e, g) PARAMETER

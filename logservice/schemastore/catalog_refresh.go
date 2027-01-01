@@ -53,7 +53,7 @@ func (p *persistentStorage) isRestoreUnlock(job *model.Job) bool {
 func (p *persistentStorage) refreshCatalog(ctx context.Context, ts uint64, job *model.Job) (*PersistedDDLEvent, error) {
 	schemaID, tableID := job.SchemaID, job.TableID
 	snap := p.db.NewSnapshot()
-	persisted, err := lookupPersistedDDLEvent(snap, ts, p.encryptionManager, p.keyspaceID)
+	persisted, err := lookupPersistedDDLEvent(snap, ts)
 	_ = snap.Close()
 	if err != nil {
 		return nil, err
@@ -104,7 +104,7 @@ func (p *persistentStorage) refreshCatalog(ctx context.Context, ts uint64, job *
 }
 
 func (p *persistentStorage) applyCatalog(raw *PersistedDDLEvent) error {
-	if err := writePersistedDDLEventWithEncryption(p.db, raw, p.encryptionManager, p.keyspaceID); err != nil {
+	if err := writePersistedDDLEvent(p.db, raw); err != nil {
 		return errors.WrapError(errors.ErrMarshalFailed, err)
 	}
 	failpoint.Inject("pauseAfterPersistingCatalog", func(v failpoint.Value) {

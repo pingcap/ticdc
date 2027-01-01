@@ -21,6 +21,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/pingcap/ticdc/heartbeatpb"
 	"github.com/pingcap/ticdc/pkg/common"
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/config"
@@ -91,6 +92,24 @@ func randomCatalogSQL(seed uint64) []string {
 	return sql
 }
 
+// MySQL tracks IDs and Kafka tracks names in release-8.5.
+type catalogTestSink struct {
+	*commonEvent.TableSchemaStore
+	names *commonEvent.TableSchemaStore
+}
+
+func newCatalogTestSink(schemas []*heartbeatpb.SchemaInfo) *catalogTestSink {
+	return &catalogTestSink{
+		TableSchemaStore: commonEvent.NewTableSchemaStore(schemas, common.MysqlSinkType),
+		names:            commonEvent.NewTableSchemaStore(schemas, common.KafkaSinkType),
+	}
+}
+
+func (s *catalogTestSink) AddEvent(event *commonEvent.DDLEvent) {
+	s.TableSchemaStore.AddEvent(event)
+	s.names.AddEvent(event)
+}
+
 // DDL2Job reconstructs multi-rename arguments assuming a single schema.
 // Read the Done row at its commit instead, before TiDB moves it to history.
 func lastCatalogJob(t *testing.T, h *commonEvent.EventTestHelper, fetcher *ddlJobFetcher) *model.Job {
@@ -113,7 +132,7 @@ func lastCatalogJob(t *testing.T, h *commonEvent.EventTestHelper, fetcher *ddlJo
 
 // Apply the Table Trigger's schedule and check the individual dispatchers
 // that must move with it. Each participant reports the same schedule.
-func replayCatalogSchedule(t *testing.T, p *persistentStorage, sink *commonEvent.TableSchemaStore, ts uint64) {
+func replayCatalogSchedule(t *testing.T, p *persistentStorage, sink *catalogTestSink, ts uint64) {
 	t.Helper()
 	events, err := p.fetchTableTriggerDDLEvents(nil, nil, ts-1, ts, 2)
 	require.NoError(t, err)
@@ -134,7 +153,7 @@ func replayCatalogSchedule(t *testing.T, p *persistentStorage, sink *commonEvent
 // Use TiDB's current catalog as the oracle, independently of how TiCDC
 // reconstructs physical partitions, historical metadata and name changes.
 func checkCatalogSQL(t *testing.T, h *commonEvent.EventTestHelper, ts uint64, p *persistentStorage,
-	sink *commonEvent.TableSchemaStore, checkpoint bool,
+	sink *catalogTestSink, checkpoint bool,
 ) {
 	t.Helper()
 	reader := h.GetCurrentMeta()
@@ -186,7 +205,9 @@ func checkCatalogSQL(t *testing.T, h *commonEvent.EventTestHelper, ts uint64, p 
 			require.Equal(t, table.TableName, info.GetTableName())
 		}
 		require.Equal(t, want, got)
-		require.ElementsMatch(t, names, sink.GetAllTableNames(ts, false))
+		// The first checkpoint also emits names dropped since the last one.
+		sink.names.GetAllTableNames(ts)
+		require.ElementsMatch(t, names, sink.names.GetAllTableNames(ts))
 	}
 }
 
@@ -276,8 +297,8 @@ func runCatalogSQL(t *testing.T, queries []string) {
 	refresh := newPersistentStorageForTest(path, nil)
 	defer func() { require.NoError(t, refresh.close()) }()
 	refresh.kvStorage = h.Storage()
-	liveSink := commonEvent.NewTableSchemaStore(nil, common.MysqlSinkType, true)
-	refreshSink := commonEvent.NewTableSchemaStore(nil, common.MysqlSinkType, true)
+	liveSink := newCatalogTestSink(nil)
+	refreshSink := newCatalogTestSink(nil)
 	for i, sql := range queries {
 		t.Log(sql)
 		h.Tk().MustExec(sql)
@@ -317,7 +338,7 @@ func runCatalogSQL(t *testing.T, queries []string) {
 // the locked table. Its physical IDs and name must be active again at
 // the first downstream checkpoint after unlock.
 func checkRestoreUnlock(t *testing.T, h *commonEvent.EventTestHelper, fetcher *ddlJobFetcher,
-	p *persistentStorage, sink *commonEvent.TableSchemaStore,
+	p *persistentStorage, sink *catalogTestSink,
 ) {
 	t.Helper()
 	var id int64
@@ -331,7 +352,7 @@ func checkRestoreUnlock(t *testing.T, h *commonEvent.EventTestHelper, fetcher *d
 	session := h.Tk().Session()
 	for _, mode := range []model.TableMode{model.TableModeRestore, model.TableModeNormal} {
 		t.Logf("set table %d mode to %s", id, mode)
-		require.NoError(t, tiddl.AlterTableMode(domain.GetDomain(session).DDLExecutor(), session, mode, db, id))
+		require.NoError(t, domain.GetDomain(session).DDLExecutor().AlterTableMode(session, &model.AlterTableModeArgs{TableMode: mode, SchemaID: db, TableID: id}))
 		job := lastCatalogJob(t, h, fetcher)
 		require.Equal(t, model.ActionAlterTableMode, job.Type)
 		ts := job.BinlogInfo.FinishedTS
@@ -501,7 +522,7 @@ func FuzzPitrRenameDDL(f *testing.F) {
 				require.NotNil(t, e.NeedDroppedTables)
 				require.ElementsMatch(t, ids, e.NeedDroppedTables.TableIDs)
 			}
-			sink := commonEvent.NewTableSchemaStore(nil, common.MysqlSinkType, true)
+			sink := newCatalogTestSink(nil)
 			for _, id := range ids {
 				sink.TableIDStore.Add(before.SchemaID, id)
 				local, err := p.fetchTableDDLEvents(common.NewDispatcherID(), id, filter, nil, ts-1, drop)
@@ -563,11 +584,11 @@ func TestRenameSwapThroughFilteredName(t *testing.T) {
 	require.Nil(t, event.NeedDroppedTables)
 	require.Empty(t, event.UpdatedSchemas)
 	require.Len(t, event.BlockedTables.TableIDs, 3)
-	require.Len(t, event.GetEvents(), 3)
-	query, skip, err := commonEvent.BuildAtomicRenameTablesQuery(event)
-	require.NoError(t, err)
-	require.False(t, skip)
-	exec(query)
+	renames := event.GetEvents()
+	require.Len(t, renames, 3)
+	for _, rename := range renames {
+		exec(rename.Query)
+	}
 	h.Tk().MustQuery("SELECT id FROM shop.a").Check(testkit.Rows("1"))
 	h.Tk().MustQuery("SELECT id FROM shop.b").Check(testkit.Rows("2"))
 }

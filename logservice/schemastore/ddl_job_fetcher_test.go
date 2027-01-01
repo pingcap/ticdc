@@ -72,13 +72,9 @@ func TestDDLJobFetcherSubscribesWithHighPriority(t *testing.T) {
 	)
 
 	require.NoError(t, fetcher.run(1))
-<<<<<<< HEAD
-	require.Equal(t, []logpuller.ScanPriorityLevel{logpuller.ScanPriorityHigh}, subClient.priorities)
-=======
 	require.Equal(t,
 		[]logpuller.ScanPriorityLevel{logpuller.ScanPriorityHigh, logpuller.ScanPriorityHigh},
-		subClient.subscriptionPriorities())
->>>>>>> 8297c29ef (schemastore,maintainer: support PiTR schema recovery (#7036))
+		subClient.priorities)
 }
 
 func TestAdvanceSchemaStoreResolvedTs(t *testing.T) {
@@ -174,12 +170,8 @@ func TestGetAllDDLSpan(t *testing.T) {
 	}
 	spans, err := getAllDDLSpan(keyspaceID)
 	require.NoError(t, err)
-<<<<<<< HEAD
-	require.Len(t, spans, 1)
-	require.Equal(t, int64(common.JobTableID), spans[0].TableID)
-=======
 	require.Len(t, spans, 2)
-	require.Equal(t, common.JobTableID, spans[0].TableID)
+	require.Equal(t, int64(common.JobTableID), spans[0].TableID)
 	require.Equal(t, keyspaceID, spans[1].KeyspaceID)
 	var prefix []byte
 	if kerneltype.IsNextGen() {
@@ -187,7 +179,6 @@ func TestGetAllDDLSpan(t *testing.T) {
 	}
 	require.Equal(t, common.ToComparableKey(append(prefix, schemaDiffStart...)), spans[1].StartKey)
 	require.Equal(t, common.ToComparableKey(append(prefix, schemaDiffEnd...)), spans[1].EndKey)
->>>>>>> 8297c29ef (schemastore,maintainer: support PiTR schema recovery (#7036))
 }
 
 func TestDDLJobFetcherInputLegacyFormat(t *testing.T) {

@@ -18,6 +18,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/cockroachdb/pebble"
 	"github.com/pingcap/ticdc/pkg/common"
 	"github.com/pingcap/ticdc/pkg/config"
 	"github.com/pingcap/ticdc/pkg/errors"
@@ -25,7 +26,7 @@ import (
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
-	"github.com/pingcap/tidb/pkg/parser/ast"
+	parser_model "github.com/pingcap/tidb/pkg/parser/model"
 	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/stretchr/testify/require"
 )
@@ -45,7 +46,7 @@ func TestPitrCatalogHistoricalScopeAndRetry(t *testing.T) {
 	require.NoError(t, err)
 	m := meta.NewMutator(txn)
 	for _, id := range []int64{100, 200} {
-		require.NoError(t, m.CreateDatabase(&model.DBInfo{ID: id, Name: ast.NewCIStr("db" + string(rune('a'+id/100)))}))
+		require.NoError(t, m.CreateDatabase(&model.DBInfo{ID: id, Name: parser_model.NewCIStr("db" + string(rune('a'+id/100)))}))
 		require.NoError(t, m.CreateTableOrView(id, newEligibleTableInfoForTest(id+1, "original")))
 	}
 	require.NoError(t, txn.Commit(context.Background()))
@@ -55,14 +56,21 @@ func TestPitrCatalogHistoricalScopeAndRetry(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, meta.NewMutator(txn).CreateTableOrView(100, newEligibleTableInfoForTest(102, "future")))
 	require.NoError(t, txn.Commit(context.Background()))
-	p := newPersistentStorageForTest(t.TempDir(), nil)
-	defer p.close()
+	// Exercise a failed catalog write before retrying the same boundary.
+	path := t.TempDir()
+	p := newPersistentStorageForTest(path, nil)
+	require.NoError(t, p.db.Close())
+	p.db, err = pebble.Open(path, &pebble.Options{ReadOnly: true})
+	require.NoError(t, err)
 	p.kvStorage = kvStore
-	p.encryptionManager = &flakyEncryptionManagerForTest{failTimes: 1}
 	_, err = p.reloadCatalog(context.Background(), boundary.Ver, 10, 100, 101)
 	require.Error(t, err)
 	require.Empty(t, p.databaseMap)
 	require.Empty(t, p.tableTriggerDDLHistory)
+	require.NoError(t, p.db.Close())
+	p.db, err = pebble.Open(path, &pebble.Options{})
+	require.NoError(t, err)
+	defer p.close()
 	raw, err := p.reloadCatalog(context.Background(), boundary.Ver, 10, 100, 101)
 	require.NoError(t, err)
 	require.Len(t, raw.Catalog, 1)
@@ -98,7 +106,7 @@ func TestDDLRejectsMissingLocalMetadata(t *testing.T) {
 	txn, err := kvStore.Begin()
 	require.NoError(t, err)
 	m := meta.NewMutator(txn)
-	db := &model.DBInfo{ID: 100, Name: ast.NewCIStr("business")}
+	db := &model.DBInfo{ID: 100, Name: parser_model.NewCIStr("business")}
 	require.NoError(t, m.CreateDatabase(db))
 	require.NoError(t, m.CreateTableOrView(100, info))
 	require.NoError(t, txn.Commit(context.Background()))
@@ -141,7 +149,7 @@ func TestDDLRejectsMissingLocalMetadata(t *testing.T) {
 
 func TestExchangePartitionRequiresBothTables(t *testing.T) {
 	p := newPersistentStorageForTest(t.TempDir(), []mockDBInfo{{
-		dbInfo: &model.DBInfo{ID: 10, Name: ast.NewCIStr("db")},
+		dbInfo: &model.DBInfo{ID: 10, Name: parser_model.NewCIStr("db")},
 		tables: []*model.TableInfo{newEligibleTableInfoForTest(30, "t")},
 	}})
 	defer p.close()
@@ -260,12 +268,12 @@ func TestMissingRenameSourceBeforePersistence(t *testing.T) {
 			name = "multi"
 		}
 		t.Run(name, func(t *testing.T) {
-			p := newPersistentStorageForTest(t.TempDir(), []mockDBInfo{{dbInfo: &model.DBInfo{ID: 1, Name: ast.NewCIStr("shop")}, tables: []*model.TableInfo{newEligibleTableInfoForTest(21, "u")}}})
+			p := newPersistentStorageForTest(t.TempDir(), []mockDBInfo{{dbInfo: &model.DBInfo{ID: 1, Name: parser_model.NewCIStr("shop")}, tables: []*model.TableInfo{newEligibleTableInfoForTest(21, "u")}}})
 			defer p.close()
 			job := buildRenameTableJobForTest(1, 20, "t2", 100, &model.InvolvingSchemaInfo{Database: "shop", Table: "t"})
 			job.Query = "RENAME TABLE shop.t TO shop.t2"
 			job.Version = model.JobVersion2
-			job.FillArgs(&model.RenameTableArgs{OldSchemaID: 1, NewSchemaID: 1, TableID: 20, OldSchemaName: ast.NewCIStr("shop"), OldTableName: ast.NewCIStr("t"), NewTableName: ast.NewCIStr("t2")})
+			job.FillArgs(&model.RenameTableArgs{OldSchemaID: 1, NewSchemaID: 1, TableID: 20, OldSchemaName: parser_model.NewCIStr("shop"), OldTableName: parser_model.NewCIStr("t"), NewTableName: parser_model.NewCIStr("t2")})
 			if multi {
 				job = buildRenameTablesJobForTest([]int64{1, 1}, []int64{1, 1}, []int64{21, 20}, []string{"shop", "shop"}, []string{"u", "t"}, []string{"u2", "t2"}, 100)
 				job.Query = "RENAME TABLE shop.u TO shop.u2, shop.t TO shop.t2"
@@ -276,7 +284,7 @@ func TestMissingRenameSourceBeforePersistence(t *testing.T) {
 			require.Equal(t, "u", p.tableMap[21].Name)
 			snap := p.db.NewSnapshot()
 			defer snap.Close()
-			stored, err := lookupPersistedDDLEvent(snap, 100, nil, 0)
+			stored, err := lookupPersistedDDLEvent(snap, 100)
 			require.NoError(t, err)
 			require.Nil(t, stored)
 		})
@@ -287,8 +295,8 @@ func TestDroppedSequenceAfterCatalogGC(t *testing.T) {
 	source, err := mockstore.NewMockStore()
 	require.NoError(t, err)
 	defer source.Close()
-	db := &model.DBInfo{ID: 1, Name: ast.NewCIStr("shop")}
-	seq := &model.TableInfo{ID: 40, Name: ast.NewCIStr("my_seq"), Sequence: &model.SequenceInfo{}}
+	db := &model.DBInfo{ID: 1, Name: parser_model.NewCIStr("shop")}
+	seq := &model.TableInfo{ID: 40, Name: parser_model.NewCIStr("my_seq"), Sequence: &model.SequenceInfo{}}
 	txn, err := source.Begin()
 	require.NoError(t, err)
 	m := meta.NewMutator(txn)

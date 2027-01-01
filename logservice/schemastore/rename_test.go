@@ -19,13 +19,13 @@ import (
 
 	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/tidb/pkg/meta/model"
-	"github.com/pingcap/tidb/pkg/parser/ast"
+	parser_model "github.com/pingcap/tidb/pkg/parser/model"
 	"github.com/stretchr/testify/require"
 )
 
 func TestRenameMissingSchemaBeforePersistence(t *testing.T) {
 	p := newPersistentStorageForTest(t.TempDir(), []mockDBInfo{{
-		dbInfo: &model.DBInfo{ID: 1, Name: ast.NewCIStr("shop")},
+		dbInfo: &model.DBInfo{ID: 1, Name: parser_model.NewCIStr("shop")},
 		tables: []*model.TableInfo{newEligibleTableInfoForTest(20, "t"), newEligibleTableInfoForTest(21, "u")},
 	}})
 	defer p.close()
@@ -36,7 +36,7 @@ func TestRenameMissingSchemaBeforePersistence(t *testing.T) {
 		require.Equal(t, "t", p.tableMap[20].Name)
 		snap := p.db.NewSnapshot()
 		defer snap.Close()
-		stored, err := lookupPersistedDDLEvent(snap, 100, nil, 0)
+		stored, err := lookupPersistedDDLEvent(snap, 100)
 		require.NoError(t, err)
 		require.Nil(t, stored)
 	}
@@ -44,7 +44,7 @@ func TestRenameMissingSchemaBeforePersistence(t *testing.T) {
 		t.Run(query, func(t *testing.T) {
 			job := buildRenameTableJobForTest(1, 22, "b", 100, nil)
 			job.Version, job.Query = model.JobVersion2, query
-			job.FillArgs(&model.RenameTableArgs{OldSchemaID: 2, OldSchemaName: ast.NewCIStr("lost"), NewTableName: ast.NewCIStr("b")})
+			job.FillArgs(&model.RenameTableArgs{OldSchemaID: 2, OldSchemaName: parser_model.NewCIStr("lost"), NewTableName: parser_model.NewCIStr("b")})
 			check(t, job)
 		})
 	}

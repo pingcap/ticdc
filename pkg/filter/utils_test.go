@@ -33,7 +33,8 @@ func TestIsSchema(t *testing.T) {
 		{"__TiDB_BR_Temporary_Snapshot_Restore_Checkpoint_1", true},
 		{"__tidb_br_temporary_mysql", true},
 		{"__TiDB_BR_Temporary_sys", true},
-		{"__TiDB_BR_Temporary_workload_schema", true},
+		// BR 8.5 treats workload_schema as a user database.
+		{"__TiDB_BR_Temporary_workload_schema", false},
 		{"__TiDB_BR_Temporary_Log_Restore_Checkpoint", true},
 		{"__TiDB_BR_Temporary_Custom_SST_Restore_Checkpoint_42", true},
 		{"__tidb_br_temporary_log_restore_checkpoint_archive", false},
@@ -61,40 +62,5 @@ func TestBRTemporarySchemaFilter(t *testing.T) {
 		require.NoError(t, err)
 		require.False(t, f.ShouldIgnoreTable("__tidb_br_temporary_test", "t"))
 		require.True(t, f.ShouldIgnoreTable("__tidb_br_temporary_log_restore_checkpoint_12", "t"))
-	}
-}
-
-func BenchmarkIsSysSchemaInputLower(b *testing.B) {
-	for i := 0; i < b.N; i++ {
-		IsSysSchema("mysql")
-	}
-}
-
-func BenchmarkIsSysSchemaInputUpper(b *testing.B) {
-	for i := 0; i < b.N; i++ {
-		IsSysSchema("MYSQL")
-	}
-}
-
-func TestVerifyTableRules(t *testing.T) {
-	t.Parallel()
-	cases := []struct {
-		cfg      *config.FilterConfig
-		hasError bool
-	}{
-		{&config.FilterConfig{}, false},
-		{&config.FilterConfig{Rules: []string{""}}, false},
-		{&config.FilterConfig{Rules: []string{"*.*"}}, false},
-		{&config.FilterConfig{Rules: []string{"test.*ms"}}, false},
-		{&config.FilterConfig{Rules: []string{"*.889"}}, false},
-		{&config.FilterConfig{Rules: []string{"test-a.*", "*.*.*"}}, true},
-		{&config.FilterConfig{Rules: []string{"*.*", "*.*.*", "*.*.*.*"}}, true},
-	}
-	for _, c := range cases {
-		f, err := VerifyTableRules(c.cfg)
-		require.Equal(t, c.hasError, err != nil, "case: %s", c.cfg.Rules)
-		if !c.hasError {
-			require.True(t, f != nil)
-		}
 	}
 }

@@ -79,12 +79,12 @@ func TestPitrMetaSignalCommitBoundary(t *testing.T) {
 }
 
 func TestPitrMetaSpanParticipatesInResolvedMinimum(t *testing.T) {
-	client := newTrackingSubscriptionClient()
+	client := &priorityRecordingSubscriptionClient{}
 	var advanced []uint64
 	fetcher := newDDLJobFetcher(context.Background(), client, nil, pitrTestKeyspaceID(), func(DDLJobWithCommitTs) {}, func(ts uint64) { advanced = append(advanced, ts) })
 	require.NoError(t, fetcher.run(1))
 	require.Len(t, fetcher.resolvedTsTracker.resolvedTsItemMap, 2)
-	require.Equal(t, []logpuller.ScanPriorityLevel{logpuller.ScanPriorityHigh, logpuller.ScanPriorityHigh}, client.subscriptionPriorities())
+	require.Equal(t, []logpuller.ScanPriorityLevel{logpuller.ScanPriorityHigh, logpuller.ScanPriorityHigh}, client.priorities)
 	var ids []logpuller.SubscriptionID
 	for id := range fetcher.resolvedTsTracker.resolvedTsItemMap {
 		ids = append(ids, id)

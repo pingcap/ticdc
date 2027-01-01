@@ -23,7 +23,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/filter"
 	"github.com/pingcap/tidb/pkg/executor"
 	"github.com/pingcap/tidb/pkg/meta/model"
-	"github.com/pingcap/tidb/pkg/parser/ast"
+	parser_model "github.com/pingcap/tidb/pkg/parser/model"
 	"github.com/stretchr/testify/require"
 )
 
@@ -40,7 +40,7 @@ func TestPitrSnapshotCreateBatch(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := newPersistentStorageForTest(t.TempDir(), []mockDBInfo{{
-				dbInfo: &model.DBInfo{ID: 100, Name: ast.NewCIStr("other")},
+				dbInfo: &model.DBInfo{ID: 100, Name: parser_model.NewCIStr("other")},
 			}})
 			defer p.close()
 			job := buildCreateTablesJobForTest(100, []int64{20, 21}, []string{"a", "b"}, 101)
@@ -49,7 +49,9 @@ func TestPitrSnapshotCreateBatch(t *testing.T) {
 			snap := p.db.NewSnapshot()
 			defer snap.Close()
 			raw := readPersistedDDLEvent(snap, 101)
-			require.Len(t, raw.OriginalQueries, 2)
+			queries, err := commonEvent.SplitQueries(raw.Query)
+			require.NoError(t, err)
+			require.Len(t, queries, 2)
 			require.Equal(t, tc.metadataOnly, raw.BRMetadataOnly)
 			ddl, ok, err := buildDDLEvent(&raw, nil, nil, common.DDLSpanTableID)
 			require.NoError(t, err)
@@ -65,13 +67,13 @@ func TestPitrSnapshotCreateBatchRetry(t *testing.T) {
 	const last = "/*from(br)*/CREATE TABLE b(id int primary key) COMMENT='a\\nb'"
 	path := t.TempDir()
 	p := newPersistentStorageForTest(path, []mockDBInfo{{
-		dbInfo: &model.DBInfo{ID: 100, Name: ast.NewCIStr("shop")},
+		dbInfo: &model.DBInfo{ID: 100, Name: parser_model.NewCIStr("shop")},
 		tables: []*model.TableInfo{newEligibleTableInfoForTest(20, "a")},
 	}})
 	// BR retries the whole batch. TiDB only includes the newly created table.
 	job := buildCreateTablesJobForTest(100, []int64{21}, []string{"b"}, 101)
 	job.BinlogInfo.MultipleTableInfos = append(job.BinlogInfo.MultipleTableInfos,
-		&model.TableInfo{ID: 23, Name: ast.NewCIStr("v"), View: &model.ViewInfo{}})
+		&model.TableInfo{ID: 23, Name: parser_model.NewCIStr("v"), View: &model.ViewInfo{}})
 	job.Query = first + ";/*from(br)*/CREATE SEQUENCE seq;" + last + ";/*from(br)*/CREATE VIEW v AS SELECT 1"
 	job.SchemaName = "shop"
 	require.NoError(t, p.handleDDLJob(job))
@@ -88,7 +90,11 @@ func TestPitrSnapshotCreateBatchRetry(t *testing.T) {
 	snap := p.db.NewSnapshot()
 	defer snap.Close()
 	raw := readPersistedDDLEvent(snap, 101)
-	require.Equal(t, []string{last}, raw.OriginalQueries)
+	expected, err := commonEvent.SplitQueries(last)
+	require.NoError(t, err)
+	queries, err := commonEvent.SplitQueries(raw.Query)
+	require.NoError(t, err)
+	require.Equal(t, expected, queries)
 
 	job = buildCreateTablesJobForTest(100, []int64{22}, []string{"c"}, 102)
 	job.SchemaName = "shop"
@@ -137,10 +143,10 @@ func TestPitrSnapshotSingleView(t *testing.T) {
 
 	// BR falls back to individual CREATE jobs when it cannot use a batch.
 	view := ordinary.BinlogInfo.TableInfo.Clone()
-	view.ID, view.Name = 0, ast.NewCIStr("restored")
+	view.ID, view.Name = 0, parser_model.NewCIStr("restored")
 	// A BR snapshot may create the view before the table it references.
 	view.View.SelectStmt = "SELECT n FROM shop.not_yet_restored"
-	require.NoError(t, executor.BRIECreateTable(h.Tk().Session(), ast.NewCIStr("shop"), view, "/*from(br)*/"))
+	require.NoError(t, executor.BRIECreateTable(h.Tk().Session(), parser_model.NewCIStr("shop"), view, "/*from(br)*/"))
 	job := lastCatalogJob(t, h, &ddlJobFetcher{ctx: t.Context(), kvStorage: h.Storage()})
 	require.Equal(t, model.ActionCreateView, job.Type)
 	require.NoError(t, p.handleDDLJob(job))
@@ -204,7 +210,7 @@ func TestBRRepairKeepsSchedulingOnReplay(t *testing.T) {
 	create := helper.DDL2Job("create table t (id bigint primary key nonclustered, v int)")
 	path := t.TempDir()
 	p := newPersistentStorageForTest(path, []mockDBInfo{{
-		dbInfo: &model.DBInfo{ID: create.SchemaID, Name: ast.NewCIStr("test")},
+		dbInfo: &model.DBInfo{ID: create.SchemaID, Name: parser_model.NewCIStr("test")},
 	}})
 	t.Cleanup(func() { require.NoError(t, p.close()) })
 	require.NoError(t, p.handleDDLJob(create))

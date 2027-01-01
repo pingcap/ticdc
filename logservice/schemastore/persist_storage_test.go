@@ -4023,7 +4023,7 @@ func TestRenameSwapKeepsOnlyFinalTableNames(t *testing.T) {
 	job.Query = "RENAME TABLE shop.a TO shop.tmp, archive.b TO shop.a, shop.tmp TO archive.b"
 	job.SchemaID, job.SchemaName, job.TableID = 2, "archive", 20
 	// TiDB can repeat the last definition for the intermediate pair.
-	job.BinlogInfo.MultipleTableInfos[0].Name = ast.NewCIStr("b")
+	job.BinlogInfo.MultipleTableInfos[0].Name = parser_model.NewCIStr("b")
 	raw, err := buildPersistedDDLEventForRenameTables(buildPersistedDDLEventFuncArgs{
 		job: job, databaseMap: map[int64]*BasicDatabaseInfo{1: {Name: "shop"}, 2: {Name: "archive"}},
 	})
@@ -4032,13 +4032,13 @@ func TestRenameSwapKeepsOnlyFinalTableNames(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, ok)
 	require.Len(t, event.GetEvents(), 3)
-	store := commonEvent.NewTableSchemaStore(nil, common.KafkaSinkType, false)
+	store := commonEvent.NewTableSchemaStore(nil, common.KafkaSinkType)
 	store.AddEvent(&event)
-	store.GetAllTableNames(100, true)
+	store.GetAllTableNames(100)
 	require.ElementsMatch(t, []*commonEvent.SchemaTableName{
 		{SchemaName: "shop", TableName: "a"},
 		{SchemaName: "archive", TableName: "b"},
-	}, store.GetAllTableNames(101, false))
+	}, store.GetAllTableNames(101))
 }
 
 func TestBuildDDLEventForRenameTablesForPartitionTable(t *testing.T) {

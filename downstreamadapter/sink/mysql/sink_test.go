@@ -197,27 +197,7 @@ func MysqlSinkForTestWithMaxTxnRows(maxTxnRows int) (*Sink, sqlmock.Sqlmock) {
 	return sink, mock
 }
 
-<<<<<<< HEAD
-func expectCreateTableDDLFlow(mock sqlmock.Sqlmock) {
-	// Step 1: FlushDDLTsPre - Create ddl_ts table and insert pre-record (finished=0)
-=======
-func TestMysqlSinkBatchConfig(t *testing.T) {
-	cfg := mysql.New()
-	cfg.MaxTxnRow = 128
-	cfg.MaxAllowedPacket = 4096
-
-	sink := &Sink{
-		cfg:        cfg,
-		maxTxnRows: cfg.MaxTxnRow,
-		dmlWriter:  make([]*mysql.Writer, 3),
-	}
-
-	require.Equal(t, 384, sink.BatchCount())
-	require.Equal(t, 4096, sink.BatchBytes())
-}
-
 func expectCreateDDLTsTable(mock sqlmock.Sqlmock) {
->>>>>>> 8297c29ef (schemastore,maintainer: support PiTR schema recovery (#7036))
 	mock.ExpectBegin()
 	mock.ExpectExec("CREATE DATABASE IF NOT EXISTS tidb_cdc").WillReturnResult(sqlmock.NewResult(1, 1))
 	mock.ExpectExec("USE tidb_cdc").WillReturnResult(sqlmock.NewResult(1, 1))
@@ -755,75 +735,13 @@ func TestGetTableRecoveryInfo_RemoveDDLTs(t *testing.T) {
 	// Check all mock expectations were met (after closing)
 	require.NoError(t, mock.ExpectationsWereMet())
 }
-<<<<<<< HEAD
-=======
-
-func TestMySQLSinkAddCheckpointTsAsyncFlush(t *testing.T) {
-	db, mock, err := sqlmock.New()
-	require.NoError(t, err)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	changefeedID := common.NewChangefeedID4Test("test", "test")
-	cfg := mysql.New()
-	cfg.WorkerCount = 1
-	cfg.DMLMaxRetry = 1
-	cfg.MaxAllowedPacket = int64(vardef.DefMaxAllowedPacket)
-	cfg.CachePrepStmts = false
-
-	sink := NewMySQLSink(ctx, changefeedID, cfg, db, false, true, time.Millisecond, common.DefaultKeyspaceID)
-	schemaStore := commonEvent.NewTableSchemaStore([]*heartbeatpb.SchemaInfo{
-		{
-			SchemaID:   1,
-			SchemaName: "db1",
-			Tables: []*heartbeatpb.TableInfo{
-				{
-					TableID:   1,
-					TableName: "t1",
-				},
-			},
-		},
-	}, common.MysqlSinkType, true)
-	sink.SetTableSchemaStore(schemaStore)
-
-	mock.ExpectExec("CREATE DATABASE IF NOT EXISTS").
-		WillDelayFor(150 * time.Millisecond).
-		WillReturnResult(sqlmock.NewResult(0, 0))
-	mock.ExpectExec("CREATE TABLE IF NOT EXISTS").
-		WillReturnResult(sqlmock.NewResult(0, 0))
-	mock.ExpectExec("INSERT INTO").
-		WithArgs(sqlmock.AnyArg(), sqlmock.AnyArg(), "db1", "t1", uint64(12345)).
-		WillReturnResult(sqlmock.NewResult(0, 1))
-
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		sink.runProgressTableWriter(ctx)
-	}()
-
-	start := time.Now()
-	sink.AddCheckpointTs(12345)
-	require.Less(t, time.Since(start), 50*time.Millisecond)
-
-	require.Eventually(t, func() bool {
-		return mock.ExpectationsWereMet() == nil
-	}, 2*time.Second, 10*time.Millisecond)
-
-	cancel()
-	<-done
-
-	mock.ExpectClose()
-	sink.Close()
-	require.NoError(t, mock.ExpectationsWereMet())
-}
 
 func TestPitrRestoreAfterFilterChange(t *testing.T) {
 	_, sink, mock := getMysqlSinkWithDDLTs()
 	// db.a was filtered out at CREATE (95). The refresh renames it to
 	// db.b, admitting ID 20. ID 21 only participates in the barrier.
 	ddl := &commonEvent.DDLEvent{
-		Type: byte(timodel.ActionRefreshMeta), NotSync: true, FinishedTs: 100,
+		Type: byte(model.ActionRefreshMeta), NotSync: true, FinishedTs: 100,
 		BlockedTables:   &commonEvent.InfluencedTables{InfluenceType: commonEvent.InfluenceTypeNormal, TableIDs: []int64{0, 21}},
 		NeedAddedTables: []commonEvent.Table{{TableID: 20, Restored: true}},
 	}
@@ -851,4 +769,3 @@ func TestPitrRestoreAfterFilterChange(t *testing.T) {
 	sink.Close()
 	require.NoError(t, mock.ExpectationsWereMet())
 }
->>>>>>> 8297c29ef (schemastore,maintainer: support PiTR schema recovery (#7036))

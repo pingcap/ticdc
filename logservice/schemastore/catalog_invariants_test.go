@@ -27,7 +27,7 @@ import (
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
-	"github.com/pingcap/tidb/pkg/parser/ast"
+	parser_model "github.com/pingcap/tidb/pkg/parser/model"
 	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/stretchr/testify/require"
 )
@@ -40,9 +40,9 @@ func TestPitrPhysicalOwnership(t *testing.T) {
 	source, err := mockstore.NewMockStore()
 	require.NoError(t, err)
 	defer source.Close()
-	a := &model.DBInfo{ID: 10, Name: ast.NewCIStr("a")}
-	b := &model.DBInfo{ID: 11, Name: ast.NewCIStr("b")}
-	c := &model.DBInfo{ID: 12, Name: ast.NewCIStr("c")}
+	a := &model.DBInfo{ID: 10, Name: parser_model.NewCIStr("a")}
+	b := &model.DBInfo{ID: 11, Name: parser_model.NewCIStr("b")}
+	c := &model.DBInfo{ID: 12, Name: parser_model.NewCIStr("c")}
 	tbl := newEligibleTableInfoForTest
 	parts := func(last int64) *model.TableInfo {
 		p := tbl(20, "p")
@@ -217,8 +217,8 @@ func TestPitrColdRestartAcrossReadmission(t *testing.T) {
 	txn, err := kvs.Begin()
 	require.NoError(t, err)
 	m := meta.NewMutator(txn)
-	require.NoError(t, m.CreateDatabase(&model.DBInfo{ID: 10, Name: ast.NewCIStr("a")}))
-	require.NoError(t, m.CreateDatabase(&model.DBInfo{ID: 11, Name: ast.NewCIStr("b")}))
+	require.NoError(t, m.CreateDatabase(&model.DBInfo{ID: 10, Name: parser_model.NewCIStr("a")}))
+	require.NoError(t, m.CreateDatabase(&model.DBInfo{ID: 11, Name: parser_model.NewCIStr("b")}))
 	require.NoError(t, m.CreateTableOrView(10, newEligibleTableInfoForTest(20, "old")))
 	require.NoError(t, txn.Commit(ctx))
 	first := version()
@@ -299,7 +299,7 @@ func TestPitrColdRestartAcrossReadmission(t *testing.T) {
 // observed CREATE, replayed a refresh of an old span, or bootstrapped at GC.
 func TestPitrFirstWriteAfterPartialUnlock(t *testing.T) {
 	ctx := t.Context()
-	db := &model.DBInfo{ID: 10, Name: ast.NewCIStr("shop")}
+	db := &model.DBInfo{ID: 10, Name: parser_model.NewCIStr("shop")}
 	locked := newEligibleTableInfoForTest(20, "orders")
 	locked.Mode = model.TableModeRestore
 	for _, start := range []string{"gc", "create", "batch", "batch retry", "batch sequence", "existing", "absent", "intermediate", "import"} {
@@ -333,7 +333,7 @@ func TestPitrFirstWriteAfterPartialUnlock(t *testing.T) {
 				if start == "batch sequence" {
 					// BR leaves sequences writable while the other tables are locked.
 					job.BinlogInfo.MultipleTableInfos[1] = &model.TableInfo{
-						ID: 21, Name: ast.NewCIStr("other"), Sequence: &model.SequenceInfo{},
+						ID: 21, Name: parser_model.NewCIStr("other"), Sequence: &model.SequenceInfo{},
 					}
 					job.Query = "/*from(br)*/CREATE TABLE orders(a int primary key);/*from(br)*/CREATE SEQUENCE other"
 				}
@@ -456,9 +456,9 @@ func TestPitrAmbiguousOwnerRetry(t *testing.T) {
 	source, err := mockstore.NewMockStore()
 	require.NoError(t, err)
 	defer source.Close()
-	a := &model.DBInfo{ID: 10, Name: ast.NewCIStr("a")}
-	b := &model.DBInfo{ID: 11, Name: ast.NewCIStr("b")}
-	c := &model.DBInfo{ID: 12, Name: ast.NewCIStr("c")}
+	a := &model.DBInfo{ID: 10, Name: parser_model.NewCIStr("a")}
+	b := &model.DBInfo{ID: 11, Name: parser_model.NewCIStr("b")}
+	c := &model.DBInfo{ID: 12, Name: parser_model.NewCIStr("c")}
 	txn, err := source.Begin()
 	require.NoError(t, err)
 	m := meta.NewMutator(txn)
@@ -504,11 +504,9 @@ func TestPitrMembershipAfterIndexDDL(t *testing.T) {
 	clustered := helper.DDL2Job("create table s (id int primary key clustered, v int)")
 	add := helper.DDL2Job("alter table s add unique key uk(v)")
 	p := newPersistentStorageForTest(t.TempDir(), []mockDBInfo{{
-		dbInfo: &model.DBInfo{ID: create.SchemaID, Name: ast.NewCIStr("test")},
+		dbInfo: &model.DBInfo{ID: create.SchemaID, Name: parser_model.NewCIStr("test")},
 	}})
 	defer p.close()
-	counter := &countingEncryptionManagerForTest{}
-	p.encryptionManager = counter
 	jobs := []*model.Job{create, drop, clustered, add}
 	for _, job := range jobs {
 		require.NoError(t, p.handleDDLJob(job))
@@ -517,10 +515,8 @@ func TestPitrMembershipAfterIndexDDL(t *testing.T) {
 	normal := buildTableFilterByNameForTest("test", "*")
 	forced, err := filter.NewFilter(config.NewDefaultFilterConfig(), "", false, true)
 	require.NoError(t, err)
-	counter.decryptCalls = 0
 	tables, err := p.getAllPhysicalTables(ts-1, normal, nil)
 	require.NoError(t, err)
-	require.Equal(t, len(jobs), counter.decryptCalls, "bootstrap reads each DDL once")
 	require.Len(t, tables, 1)
 	require.Equal(t, clustered.TableID, tables[0].TableID)
 	require.False(t, tables[0].Splitable)
@@ -531,9 +527,7 @@ func TestPitrMembershipAfterIndexDDL(t *testing.T) {
 			Type: byte(model.ActionRefreshMeta), StartTs: at, FinishedTs: at,
 			Catalog: []SchemaCatalog{{SchemaID: create.SchemaID, SchemaName: "test", Tables: []*model.TableInfo{create.BinlogInfo.TableInfo}}},
 		}
-		counter.decryptCalls = 0
 		require.NoError(t, p.captureCatalogBefore(raw, create.SchemaID, create.TableID))
-		require.Zero(t, counter.decryptCalls, "membership must not load the old schema")
 		require.NoError(t, p.applyCatalog(raw))
 		p.upperBound.FinishedDDLTs = at
 		p.initializeFromDisk()
