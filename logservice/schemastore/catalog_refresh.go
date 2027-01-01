@@ -192,6 +192,9 @@ func updateSchemaMetadataForCatalog(args updateSchemaMetadataFuncArgs) {
 		}
 		args.databaseMap[db.SchemaID].Name = db.SchemaName
 		for _, info := range db.Tables {
+			if info.IsView() {
+				continue
+			}
 			args.addTable(db.SchemaID, info)
 		}
 	}

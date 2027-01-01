@@ -49,7 +49,6 @@ type PersistedDDLEvent struct {
 	ExtraSchemaName string `msg:"extra_schema_name"`
 	// ExtraTableName corresponds to ExtraTableID
 	// - for RenameTable, it is the table name of the old table
-	// - for CreateView, it is the name of the view being replaced
 	ExtraTableName string `msg:"extra_table_name"`
 
 	// the following fields are only used for RenameTables

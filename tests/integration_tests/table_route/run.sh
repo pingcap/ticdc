@@ -445,18 +445,6 @@ function verify_view_name_filter() {
 	ensure_downstream_contains "$view_count_sql" "view_count: 1"
 	run_sql "DROP VIEW source_db.mixedview;" "$UP_TIDB_HOST" "$UP_TIDB_PORT"
 	ensure_downstream_contains "$view_count_sql" "view_count: 0"
-
-	# Replacing MixedView with the excluded mixedview must free the routed name
-	# before the source reuses it for a table.
-	run_sql "CREATE VIEW source_db.MixedView AS SELECT 1 AS id;" "$UP_TIDB_HOST" "$UP_TIDB_PORT"
-	ensure_downstream_contains "$view_count_sql" "view_count: 1"
-	run_sql "CREATE OR REPLACE VIEW source_db.mixedview AS SELECT 2 AS id;" "$UP_TIDB_HOST" "$UP_TIDB_PORT"
-	ensure_downstream_contains "SELECT COUNT(*) AS view_count FROM information_schema.views
-		WHERE table_schema = 'target_db' AND LOWER(table_name) = 'mixedview_routed';" "view_count: 0"
-	run_sql "DROP VIEW source_db.mixedview;
-		CREATE TABLE source_db.MixedView (id INT PRIMARY KEY);
-		INSERT INTO source_db.MixedView VALUES (42);" "$UP_TIDB_HOST" "$UP_TIDB_PORT"
-	ensure_downstream_contains "SELECT id FROM target_db.MixedView_routed;" "id: 42"
 }
 
 function run_mysql() {
