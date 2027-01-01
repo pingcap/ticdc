@@ -19,6 +19,7 @@ import (
 	"os"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -40,6 +41,7 @@ import (
 	"github.com/pingcap/tidb/pkg/meta/model"
 	pd "github.com/tikv/pd/client"
 	"go.uber.org/zap"
+	"golang.org/x/sync/singleflight"
 )
 
 // The parent folder to store schema data
@@ -81,6 +83,8 @@ type persistentStorage struct {
 	tableMap map[int64]*BasicTableInfo
 
 	partitionMap map[int64]BasicPartitionInfo
+	// Built lazily for physical IDs that can change owners during restore.
+	partitionOwners map[int64]int64
 
 	// schemaID -> database info
 	// it contains all databases and deleted databases
@@ -96,6 +100,9 @@ type persistentStorage struct {
 	//          for example the create table ddl, truncate table ddl(usually the first event)
 	// 2. build table info store for a table
 	tableTriggerDDLHistory []uint64
+
+	catalogIndexes sync.Map // refresh timestamp -> *catalogIndex
+	catalogLoads   singleflight.Group
 
 	// tableID -> versioned store
 	// it just contains tables which is used by dispatchers
@@ -241,6 +248,7 @@ func (p *persistentStorage) initializeFromKVStorage(ctx context.Context, dbPath 
 		return err
 	}
 
+	p.partitionOwners = nil
 	p.gcTs = gcTs
 	p.upperBound = UpperBoundMeta{
 		FinishedDDLTs: 0,
@@ -256,6 +264,7 @@ func (p *persistentStorage) initializeFromKVStorage(ctx context.Context, dbPath 
 }
 
 func (p *persistentStorage) initializeFromDisk() {
+	p.partitionOwners = nil
 	cleanObsoleteData(p.db, 0, p.gcTs)
 
 	storageSnap := p.db.NewSnapshot()
@@ -376,6 +385,34 @@ func (p *persistentStorage) getTableInfo(tableID int64, ts uint64) (*common.Tabl
 	return store.getTableInfo(ts)
 }
 
+func (p *persistentStorage) readTableDDL(snap *pebble.Snapshot, ts uint64) PersistedDDLEvent {
+	if idx := p.cachedCatalogIndex(ts); idx != nil {
+		return idx.indexedEvent()
+	}
+	// A single refresh may be read by thousands of dispatchers after idle
+	// eviction. Share the decode and let each caller apply its own filter.
+	result, _, _ := p.catalogLoads.Do(strconv.FormatUint(ts, 10), func() (any, error) {
+		if idx := p.cachedCatalogIndex(ts); idx != nil {
+			return idx, nil
+		}
+		raw := readPersistedDDLEventWithEncryption(snap, ts, p.encryptionManager, p.keyspaceID)
+		if !raw.needsCatalogIndex() {
+			return &raw, nil
+		}
+		idx := newCatalogIndex(&raw)
+		p.mu.RLock()
+		if ts > p.gcTs {
+			p.catalogIndexes.Store(ts, idx)
+		}
+		p.mu.RUnlock()
+		return idx, nil
+	})
+	if idx, ok := result.(*catalogIndex); ok {
+		return idx.indexedEvent()
+	}
+	return *result.(*PersistedDDLEvent)
+}
+
 // getTableInfoAtTs reads the table schema at ts without
 // reconstructing every retained version for tables without local dispatchers.
 func (p *persistentStorage) getTableInfoAtTs(tableID int64, ts uint64) (*common.TableInfo, error) {
@@ -403,7 +440,7 @@ func (p *persistentStorage) getTableInfoAtTs(tableID int64, ts uint64) (*common.
 	}()
 
 	for _, version := range slices.Backward(history) {
-		event := readPersistedDDLEventWithEncryption(storageSnap, version, p.encryptionManager, p.keyspaceID)
+		event := p.readTableDDL(storageSnap, version)
 		handler := allDDLHandlers[model.ActionType(event.Type)]
 		tableInfo, deleted := handler.extractTableInfoFunc(&event, tableID)
 		if tableInfo != nil {
@@ -476,7 +513,7 @@ func (p *persistentStorage) fetchTableDDLEvents(dispatcherID common.DispatcherID
 	// TODO: if the first event is a create table ddl, return error?
 	events := make([]commonEvent.DDLEvent, 0, len(allTargetTs))
 	for _, ts := range allTargetTs {
-		rawEvent := readPersistedDDLEventWithEncryption(storageSnap, ts, p.encryptionManager, p.keyspaceID)
+		rawEvent := p.readTableDDL(storageSnap, ts)
 		ddlEvent, ok, err := buildTableDDLEvent(&rawEvent, tableFilter, txnOrderMatcher, tableID)
 		if err != nil {
 			return nil, errors.Trace(err)
@@ -503,7 +540,9 @@ func (p *persistentStorage) fetchTableDDLEvents(dispatcherID common.DispatcherID
 	return events, nil
 }
 
-func (p *persistentStorage) fetchTableTriggerDDLEvents(tableFilter filter.Filter, txnOrderMatcher *ordering.TxnOrderMatcher, start uint64, limit int) ([]commonEvent.DDLEvent, error) {
+func (p *persistentStorage) fetchTableTriggerDDLEvents(
+	tableFilter filter.Filter, txnOrderMatcher *ordering.TxnOrderMatcher, start, end uint64, limit int,
+) ([]commonEvent.DDLEvent, error) {
 	// fast check
 	p.mu.RLock()
 	if len(p.tableTriggerDDLHistory) == 0 || start >= p.tableTriggerDDLHistory[len(p.tableTriggerDDLHistory)-1] {
@@ -526,6 +565,9 @@ func (p *persistentStorage) fetchTableTriggerDDLEvents(tableFilter filter.Filter
 			return events, nil
 		}
 		for i := index; i < len(p.tableTriggerDDLHistory); i++ {
+			if end != 0 && p.tableTriggerDDLHistory[i] > end {
+				break
+			}
 			allTargetTs = append(allTargetTs, p.tableTriggerDDLHistory[i])
 			if len(allTargetTs) >= limit-len(events) {
 				break
@@ -542,6 +584,7 @@ func (p *persistentStorage) fetchTableTriggerDDLEvents(tableFilter filter.Filter
 		p.mu.RLock()
 		if allTargetTs[0] < p.gcTs {
 			p.mu.RUnlock()
+			_ = storageSnap.Close()
 			return nil, fmt.Errorf("startTs %d is smaller than gcTs %d", allTargetTs[0], p.gcTs)
 		}
 		p.mu.RUnlock()
@@ -549,6 +592,7 @@ func (p *persistentStorage) fetchTableTriggerDDLEvents(tableFilter filter.Filter
 			rawEvent := readPersistedDDLEventWithEncryption(storageSnap, ts, p.encryptionManager, p.keyspaceID)
 			ddlEvent, ok, err := buildDDLEvent(&rawEvent, tableFilter, txnOrderMatcher, common.DDLSpanTableID)
 			if err != nil {
+				_ = storageSnap.Close()
 				return nil, errors.Trace(err)
 			}
 			if ok {
@@ -588,7 +632,7 @@ func (p *persistentStorage) buildVersionedTableInfoStore(store *versionedTableIn
 	}
 
 	for _, version := range allDDLFinishedTs {
-		ddlEvent := readPersistedDDLEventWithEncryption(storageSnap, version, p.encryptionManager, p.keyspaceID)
+		ddlEvent := p.readTableDDL(storageSnap, version)
 		store.applyDDLFromPersistStorage(&ddlEvent)
 	}
 	store.setTableInfoInitialized()
@@ -618,7 +662,8 @@ func (p *persistentStorage) gc(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case now := <-ticker.C:
+			p.evictIdleCatalogIndexes(now)
 			gcSafePoint, err := p.getGcSafePoint(ctx)
 			if err != nil {
 				log.Warn("get ts failed", zap.Error(err))
@@ -679,6 +724,12 @@ func (p *persistentStorage) cleanObsoleteDataInMemory(gcTs uint64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.gcTs = gcTs
+	p.catalogIndexes.Range(func(key, _ any) bool {
+		if key.(uint64) <= gcTs {
+			p.catalogIndexes.Delete(key)
+		}
+		return true
+	})
 
 	// clean tablesDDLHistory
 	tablesToRemove := make(map[int64]interface{})
@@ -753,6 +804,18 @@ func (p *persistentStorage) persistUpperBoundPeriodically(ctx context.Context) {
 }
 
 func (p *persistentStorage) handleDDLJob(job *model.Job) error {
+	if job.Type == model.ActionCreateTables {
+		// BR can batch views and writable sequences with protected tables.
+		// Only base tables participate in the physical table lifecycle.
+		nonPhysical := func(info *model.TableInfo) bool { return !info.IsBaseTable() }
+		infos := job.BinlogInfo.MultipleTableInfos
+		if slices.ContainsFunc(infos, nonPhysical) {
+			job.BinlogInfo.MultipleTableInfos = slices.DeleteFunc(slices.Clone(infos), nonPhysical)
+		}
+		if len(job.BinlogInfo.MultipleTableInfos) == 0 {
+			return nil
+		}
+	}
 	p.mu.Lock()
 
 	if shouldSkipDDL(job, p.tableMap) {
@@ -762,7 +825,7 @@ func (p *persistentStorage) handleDDLJob(job *model.Job) error {
 
 	// ALTER TABLE t2 ADD FULLTEXT INDEX (b) WITH PARSER standard;
 	// TODO: remove this after ADD FULLTEXT INDEX has a dedicated action type in tidb repo
-	if strings.Contains(strings.ToUpper(job.Query), "ADD FULLTEXT INDEX") {
+	if job.Type != model.ActionCreateTables && strings.Contains(strings.ToUpper(job.Query), "ADD FULLTEXT INDEX") {
 		job.Type = filter.ActionAddFullTextIndex
 	}
 	// CREATE HYBRID INDEX i_idx ON t(b, c, d, e, g) PARAMETER
@@ -776,6 +839,10 @@ func (p *persistentStorage) handleDDLJob(job *model.Job) error {
 		log.Warn("unknown ddl type, ignore it", zap.Any("ddlType", job.Type), zap.String("query", job.Query))
 		p.mu.Unlock()
 		return nil
+	}
+	if err := p.checkDDLMetadata(job); err != nil {
+		p.mu.Unlock()
+		return err
 	}
 	p.mu.Unlock()
 
@@ -793,17 +860,25 @@ func (p *persistentStorage) handleDDLJob(job *model.Job) error {
 		tableMap:     p.tableMap,
 		partitionMap: p.partitionMap,
 	})
-	if err != nil {
+	if err == nil && job.Type == model.ActionRenameTables && len(ddlEvent.MultipleTableInfos) == 0 {
+		// All pairs belong to system schemas or sequences.
 		p.mu.Unlock()
+		return nil
+	}
+	if err == nil && (job.Type == model.ActionRenameTable || job.Type == model.ActionRenameTables) {
+		err = p.checkRenameSources(&ddlEvent)
+	}
+	p.mu.Unlock()
+	if err != nil {
 		return err
 	}
-
-	p.mu.Unlock()
 
 	// Bind view dependencies to the catalog at this DDL's commit, before storing
 	// the SQL. Current in-memory metadata omits newly created views, and replay
 	// must not depend on the latest catalog or on a changefeed's route rules.
-	if job.Type == model.ActionCreateView && ddlEvent.TableInfo != nil && ddlEvent.TableInfo.View != nil {
+	// A marked BR view is never sent to the sink. Its sources may be restored later.
+	if job.Type == model.ActionCreateView && !ddlEvent.BRMetadataOnly &&
+		ddlEvent.TableInfo != nil && ddlEvent.TableInfo.View != nil {
 		resolve := newViewTableResolver(getSnapshotMeta(p.kvStorage, ddlEvent.FinishedTs))
 		if err := normalizeCreateViewQueryWithStoredSelect(&ddlEvent, resolve); err != nil {
 			return err
@@ -829,13 +904,25 @@ func (p *persistentStorage) handleDDLJob(job *model.Job) error {
 		failpoint.Call("github.com/pingcap/ticdc/logservice/schemastore/afterPersistingDDL")
 	})
 
+	p.applyPersistedDDL(&ddlEvent)
+	return nil
+}
+
+// Refreshes and regular DDLs publish the same history, registered table
+// versions and current metadata, in that order, after the Pebble write.
+func (p *persistentStorage) applyPersistedDDL(ddlEvent *PersistedDDLEvent) {
+	handler := getDDLHandler(ddlEvent)
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if ddlEvent.needsCatalogIndex() {
+		ddlEvent.catalogIndex = newCatalogIndex(ddlEvent)
+		p.catalogIndexes.Store(ddlEvent.FinishedTs, ddlEvent.catalogIndex)
+	}
 	// Note: `updateDDLHistory` must be before `updateDatabaseInfoAndTableInfo`,
 	// because `updateDDLHistory` will refer to the info in databaseMap and tableMap,
 	// and `updateDatabaseInfoAndTableInfo` may delete some info from databaseMap and tableMap
 	p.tableTriggerDDLHistory = handler.updateDDLHistoryFunc(updateDDLHistoryFuncArgs{
-		ddlEvent:               &ddlEvent,
+		ddlEvent:               ddlEvent,
 		databaseMap:            p.databaseMap,
 		tableMap:               p.tableMap,
 		partitionMap:           p.partitionMap,
@@ -846,33 +933,82 @@ func (p *persistentStorage) handleDDLJob(job *model.Job) error {
 	// Iterate before updating schema metadata because some DDLs, such as drop
 	// schema, need the old metadata to determine their affected physical tables.
 	handler.iterateEventTablesFunc(iterateEventTablesFuncArgs{
-		event:        &ddlEvent,
+		event:        ddlEvent,
 		databaseMap:  p.databaseMap,
 		partitionMap: p.partitionMap,
 		apply: func(tableIDs ...int64) {
 			for _, tableID := range tableIDs {
 				if store, ok := p.tableInfoStoreMap[tableID]; ok {
-					switch job.Type {
+					switch model.ActionType(ddlEvent.Type) {
 					case model.ActionCreateTable, model.ActionCreateTables:
 						log.Warn("table was registered before create DDL was handled",
 							zap.Int64("tableID", tableID),
 							zap.Uint64("finishedTs", ddlEvent.FinishedTs))
 					default:
 					}
-					store.applyDDL(&ddlEvent)
+					store.applyDDL(ddlEvent)
 				}
 			}
 		},
 	})
 
 	handler.updateSchemaMetadataFunc(updateSchemaMetadataFuncArgs{
-		event:        &ddlEvent,
-		databaseMap:  p.databaseMap,
-		tableMap:     p.tableMap,
-		partitionMap: p.partitionMap,
+		event:           ddlEvent,
+		databaseMap:     p.databaseMap,
+		tableMap:        p.tableMap,
+		partitionMap:    p.partitionMap,
+		partitionOwners: p.partitionOwners,
 	})
+}
 
+// Check decoded source names after cyclic rename IDs have been resolved,
+// before persisting any part of a rename. Requires p.mu.
+func (p *persistentStorage) checkRenameSources(event *PersistedDDLEvent) error {
+	check := func(info *model.TableInfo, source string) error {
+		if info.ID != InvalidTableID && !info.IsView() && !filter.IsSysSchema(source) && p.tableMap[info.ID] == nil {
+			return errors.ErrSchemaStorageTableMiss.GenWithStackByArgs(info.ID)
+		}
+		return nil
+	}
+	if model.ActionType(event.Type) == model.ActionRenameTable {
+		return check(event.TableInfo, event.ExtraSchemaName)
+	}
+	for i, info := range event.MultipleTableInfos {
+		if err := check(info, event.ExtraSchemaNames[i]); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+// checkDDLMetadata requires p.mu. Only a refresh marker can establish the
+// replication start of an object restored outside the DDL stream.
+func (p *persistentStorage) checkDDLMetadata(job *model.Job) error {
+	if job.SchemaID <= 0 || job.Type == model.ActionCreateSchema || job.Type == model.ActionRecoverSchema {
+		return nil
+	}
+	// A multi-rename validates each retained pair. A single rename
+	// into a system database only needs its source in the catalog.
+	if job.Type == model.ActionRenameTables || (job.Type == model.ActionRenameTable && filter.IsSysSchema(job.SchemaName)) {
+		return nil
+	}
+	if p.databaseMap[job.SchemaID] == nil {
+		return errors.ErrSnapshotSchemaNotFound.GenWithStackByArgs(job.SchemaID)
+	}
+	if job.TableID <= 0 || p.tableMap[job.TableID] != nil {
+		return nil
+	}
+	switch job.Type {
+	case model.ActionCreateTable, model.ActionCreateTables, model.ActionRecoverTable,
+		model.ActionCreateView, model.ActionDropView, model.ActionRenameTable:
+		// These jobs carry their own metadata. A rename can introduce a
+		// table whose creation in a system schema was filtered out.
+		return nil
+	}
+	if info := job.BinlogInfo.TableInfo; info != nil && info.IsView() {
+		return nil
+	}
+	return errors.ErrSchemaStorageTableMiss.GenWithStackByArgs(job.TableID)
 }
 
 func shouldSkipDDL(job *model.Job, tableMap map[int64]*BasicTableInfo) bool {
@@ -911,9 +1047,14 @@ func shouldSkipDDL(job *model.Job, tableMap map[int64]*BasicTableInfo) bool {
 				zap.Uint64("finishedTs", job.BinlogInfo.FinishedTS))
 			return true
 		}
+	case model.ActionRenameTable:
+		return filter.IsSysSchema(job.SchemaName) && tableMap[job.TableID] == nil
 	// DDLs ignored
 	case model.ActionLockTable,
 		model.ActionUnlockTable,
+		// BR changes the upstream table's write mode during restore. It does
+		// not change the row schema or the downstream table's write mode.
+		model.ActionAlterTableMode,
 		model.ActionRepairTable,
 		model.ActionSetTiFlashReplica,
 		model.ActionUpdateTiFlashReplicaStatus,
@@ -960,8 +1101,26 @@ func getDDLHandler(rawEvent *PersistedDDLEvent) *persistStorageDDLHandler {
 // NOTE: tableID identifies the dispatcher for exchange partition, rename tables,
 // and eligibility-changing DDLs. Table trigger callers use common.DDLSpanTableID.
 func buildDDLEvent(rawEvent *PersistedDDLEvent, tableFilter filter.Filter, txnOrderMatcher *ordering.TxnOrderMatcher, tableID int64) (commonEvent.DDLEvent, bool, error) {
+	// Restore mode determines admission independently of SQL markers.
+	// The unlock job publishes the final schema for scheduling.
+	if rawEvent.TableInfo != nil && rawEvent.TableInfo.Mode == model.TableModeRestore {
+		return commonEvent.DDLEvent{}, false, nil
+	}
 	ddl, ok, err := getDDLHandler(rawEvent).buildDDLEventFunc(rawEvent, tableFilter, tableID)
-	if err == nil && ok {
+	if rawEvent.BRMetadataOnly {
+		ddl.NotSync = true
+		// Rebuilding the last replication key can re-admit a retired table.
+		for i := range ddl.NeedAddedTables {
+			ddl.NeedAddedTables[i].Restored = true
+		}
+	}
+	if err == nil && ok && txnOrderMatcher != nil {
+		// A continuing dispatcher only changes its own schema. The trigger
+		// and barrier participants validate the full scheduling change.
+		if rawEvent.catalogIndex != nil && tableID != common.DDLSpanTableID && ddl.BlockedTables == nil {
+			entry := rawEvent.catalogIndex.entries[tableID]
+			rawEvent = &PersistedDDLEvent{Type: rawEvent.Type, SchemaName: entry.db.SchemaName, TableInfo: entry.info}
+		}
 		if validationErr := applyTxnOrderDDLPolicy(rawEvent, tableFilter, txnOrderMatcher, ddl.NeedAddedTables); validationErr != nil {
 			// Deliver permanent validation failures through the dispatcher error path.
 			ddl.Err = errors.WrapChangefeedUnretryableErr(validationErr).Error()
@@ -981,7 +1140,7 @@ func applyTxnOrderDDLPolicy(rawEvent *PersistedDDLEvent, tableFilter filter.Filt
 		orderedIDs = make(map[int64]struct{}, len(addedTables))
 	}
 	verify := func(schema string, info *model.TableInfo) error {
-		if info == nil || !txnOrderMatcher.Match(schema, info.Name.O) {
+		if info == nil || info.Mode == model.TableModeRestore || !txnOrderMatcher.Match(schema, info.Name.O) {
 			return nil
 		}
 		if info.GetPartitionInfo() == nil {
@@ -1014,6 +1173,13 @@ func applyTxnOrderDDLPolicy(rawEvent *PersistedDDLEvent, tableFilter filter.Filt
 		}
 		if err := verify(schema, info); err != nil {
 			return err
+		}
+	}
+	for _, catalog := range rawEvent.Catalog {
+		for _, info := range catalog.Tables {
+			if err := verify(catalog.SchemaName, info); err != nil {
+				return err
+			}
 		}
 	}
 	for i := range addedTables {

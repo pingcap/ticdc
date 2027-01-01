@@ -245,7 +245,7 @@ func (s *bootstrapSchemaStoreForTest) GetTableInfo(
 
 func (s *bootstrapSchemaStoreForTest) GetTableDDLEventState(
 	keyspaceMeta common.KeyspaceMeta,
-	tableID int64,
+	tableID int64, targetTs uint64,
 ) (schemastore.DDLEventState, error) {
 	return schemastore.DDLEventState{}, nil
 }
@@ -267,7 +267,7 @@ func (s *bootstrapSchemaStoreForTest) FetchTableTriggerDDLEvents(
 	dispatcherID common.DispatcherID,
 	tableFilter filter.Filter,
 	txnOrderMatcher *ordering.TxnOrderMatcher,
-	start uint64,
+	start, end uint64,
 	limit int,
 ) ([]event.DDLEvent, uint64, error) {
 	return nil, 0, nil

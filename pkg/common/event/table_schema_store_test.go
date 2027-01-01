@@ -132,6 +132,25 @@ func TestTableSchemaStoreActiveActiveMetadata(t *testing.T) {
 	require.Equal(t, "t1", names[0].TableName)
 }
 
+func TestTableNamesAcrossDropAndRecreate(t *testing.T) {
+	name := SchemaTableName{SchemaName: "shop", TableName: "orders"}
+	for _, sink := range []common.SinkType{common.KafkaSinkType, common.MysqlSinkType} {
+		store := NewTableSchemaStore(nil, sink, true)
+		add := &TableNameChange{AddName: []SchemaTableName{name}}
+		drop := &TableNameChange{DropName: []SchemaTableName{name}}
+		store.AddEvent(&DDLEvent{FinishedTs: 10, TableNameChange: add})
+		require.Equal(t, []*SchemaTableName{&name}, store.GetAllTableNames(10, false))
+
+		// Both transitions are pending when the next checkpoint arrives.
+		store.AddEvent(&DDLEvent{FinishedTs: 30, TableNameChange: add})
+		store.AddEvent(&DDLEvent{FinishedTs: 20, TableNameChange: drop})
+		store.AddEvent(&DDLEvent{FinishedTs: 40, TableNameChange: drop})
+		store.GetAllTableNames(30, sink == common.KafkaSinkType)
+		require.Equal(t, []*SchemaTableName{&name}, store.GetAllTableNames(31, false))
+		require.Empty(t, store.GetAllTableNames(40, false))
+	}
+}
+
 func TestTableSchemaStoreWhenNonMysqlSink(t *testing.T) {
 	schemaInfos := make([]*heartbeatpb.SchemaInfo, 0)
 	schemaInfos = append(schemaInfos, &heartbeatpb.SchemaInfo{

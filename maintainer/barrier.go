@@ -52,6 +52,10 @@ type Barrier struct {
 	// routeAdmin gates route-affecting DDLs before Barrier emits WRITE/PASS
 	// actions. A nil value keeps Barrier on the normal non-route path.
 	routeAdmin *routing.Admin
+
+	// The table trigger waits for earlier scheduling ACKs before reporting a
+	// removal. An older add arriving afterwards can only be an in-flight retry.
+	addsAckedBefore uint64
 }
 
 // NewBarrier create a new barrier for the changefeed
@@ -228,6 +232,7 @@ func (b *Barrier) HandleStatus(from node.ID,
 
 // handleBootstrapResponse rebuild the block event from the bootstrap response
 func (b *Barrier) handleBootstrapResponse(bootstrapRespMap map[node.ID]*heartbeatpb.MaintainerBootstrapResponse) {
+	doneDispatchers := make(map[eventKey][]common.DispatcherID)
 	for _, resp := range bootstrapRespMap {
 		for _, span := range resp.Spans {
 			if b.mode != span.Mode {
@@ -238,13 +243,16 @@ func (b *Barrier) handleBootstrapResponse(bootstrapRespMap map[node.ID]*heartbea
 				continue
 			}
 
-			blockState := span.BlockState
-			key := getEventKey(blockState.BlockTs, blockState.IsSyncPoint)
-			event, ok := b.blockedEvents.Get(key)
-			if !ok {
-				event = NewBlockEvent(common.NewChangefeedIDFromPB(resp.ChangefeedID), common.NewDispatcherIDFromPB(span.ID), b.spanController, b.operatorController, blockState, b.splitTableEnabled, b.mode)
-				b.blockedEvents.Set(key, event)
+			id := common.NewDispatcherIDFromPB(span.ID)
+			if b.spanController.GetTaskByID(id) == nil {
+				// As in HandleStatus, ignore retired dispatchers. A PASS for
+				// their barrier would target the new owner of the table ID.
+				continue
 			}
+			blockState := span.BlockState
+			b.observeRemoval(id, blockState)
+			key := getEventKey(blockState.BlockTs, blockState.IsSyncPoint)
+			event := b.getOrInsertNewEvent(common.NewChangefeedIDFromPB(resp.ChangefeedID), id, key, blockState)
 			switch blockState.Stage {
 			case heartbeatpb.BlockStage_WAITING:
 				// it's the dispatcher's responsibility to resend the block event
@@ -257,8 +265,9 @@ func (b *Barrier) handleBootstrapResponse(bootstrapRespMap map[node.ID]*heartbea
 				// it's the maintainer's responsibility to resend the pass action
 				event.selected.Store(true)
 				event.writerDispatcherAdvanced = true
+				doneDispatchers[key] = append(doneDispatchers[key], id)
 			}
-			event.markDispatcherEventDone(common.NewDispatcherIDFromPB(span.ID))
+			event.markDispatcherEventDone(id)
 		}
 	}
 	// Here we iter the block event, to check each whether each blockTable each the target state.
@@ -273,6 +282,18 @@ func (b *Barrier) handleBootstrapResponse(bootstrapRespMap map[node.ID]*heartbea
 	// While for the table1 in NodeB, it's still wait the pass action.
 	// So we need to check the block event when the maintainer is restarted to help block event decide its state.
 	b.blockedEvents.Range(func(key eventKey, barrierEvent *BarrierEvent) bool {
+		if barrierEvent.selected.Load() {
+			// Bootstrap responses can arrive in any order. Once any span is
+			// WRITING/DONE, only DONE reports count toward completion; the
+			// WAITING/WRITING coverage above only established readiness.
+			clear(barrierEvent.reportedDispatchers)
+			if barrierEvent.rangeChecker != nil {
+				barrierEvent.rangeChecker.Reset()
+			}
+			for _, dispatcherID := range doneDispatchers[key] {
+				barrierEvent.markDispatcherEventDone(dispatcherID)
+			}
+		}
 		if barrierEvent.allDispatcherReported() {
 			// it means the dispatchers involved in the block event are all in the cached resp, not restarted.
 			// so we don't do special check for this event
@@ -303,7 +324,7 @@ func (b *Barrier) Resend() []*messaging.TargetMessage {
 		sortBarrierEventsByKey(eventList)
 	}
 	for _, barrierEvent := range eventList {
-		if !b.prepareRouteEventForResend(barrierEvent) {
+		if !b.prepareEventForResend(barrierEvent) {
 			continue
 		}
 		// todo: we can limit the number of messages to send in one round here
@@ -328,8 +349,8 @@ func sortBarrierEventsByKey(eventList []*BarrierEvent) {
 	})
 }
 
-func (b *Barrier) prepareRouteEventForResend(event *BarrierEvent) bool {
-	if b.routeAdmin == nil {
+func (b *Barrier) prepareEventForResend(event *BarrierEvent) bool {
+	if b.routeAdmin == nil && !event.restorePending {
 		return true
 	}
 	if !event.selected.Load() {
@@ -340,13 +361,30 @@ func (b *Barrier) prepareRouteEventForResend(event *BarrierEvent) bool {
 	if !event.selected.Load() {
 		return true
 	}
+	if event.restorePending {
+		trigger := b.spanController.GetDDLDispatcher()
+		if trigger == nil {
+			return false
+		}
+		if event.commitTs < b.addsAckedBefore || forwardBarrierEvent(trigger, event) {
+			// The trigger has a newer catalog. Replaying an old addition here
+			// could resurrect a table removed by a later refresh.
+			event.restorePending = false
+		} else if !event.tableTriggerDispatcherRelated {
+			// Wait for the trigger's own report, including its route changes.
+			return false
+		}
+	}
 	if !b.precheckRouteEvent(event) {
 		return false
 	}
 	if !event.writerDispatcherAdvanced {
 		return true
 	}
-	return b.applyRouteEvent(event)
+	if !b.applyRouteEvent(event) {
+		return false
+	}
+	return !event.restorePending || event.restoreMissingTables()
 }
 
 // ShouldBlockCheckpointTs returns ture if there is a block event need block the checkpoint ts forwarding
@@ -375,12 +413,27 @@ func (b *Barrier) GetMinBlockedCheckpointTsForNewTables(minCheckpointTs uint64) 
 	return minCheckpointTs
 }
 
+func (b *Barrier) observeRemoval(id common.DispatcherID, state *heartbeatpb.State) {
+	// A table dispatcher may reach the removal while the trigger still has
+	// earlier adds in flight. Only the trigger's own report proves receipt.
+	if state.IsBlocked && state.NeedDroppedTables != nil && b.spanController.IsDDLDispatcher(id) {
+		b.addsAckedBefore = max(b.addsAckedBefore, state.BlockTs)
+	}
+}
+
 func (b *Barrier) handleOneStatus(changefeedID *heartbeatpb.ChangefeedID, status *heartbeatpb.TableSpanBlockStatus) (*BarrierEvent, *heartbeatpb.DispatcherStatus, node.ID, bool) {
 	if changefeedID == nil || status == nil || status.ID == nil || status.State == nil || status.State.BlockTs == 0 {
 		return nil, nil, "", false
 	}
 	cfID := common.NewChangefeedIDFromPB(changefeedID)
 	dispatcherID := common.NewDispatcherIDFromPB(status.ID)
+	state := status.State
+	if !state.IsBlocked && len(state.NeedAddedTables) > 0 && state.BlockTs < b.addsAckedBefore &&
+		b.spanController.IsDDLDispatcher(dispatcherID) {
+		// ACK without overwriting the trigger's current block state or scheduling again.
+		return &BarrierEvent{commitTs: state.BlockTs, isSyncPoint: state.IsSyncPoint}, nil, "", true
+	}
+	b.observeRemoval(dispatcherID, state)
 
 	// when a span send a block event, its checkpint must reached status.State.BlockTs - 1,
 	// so here we forward the span's checkpoint ts to status.State.BlockTs - 1
@@ -474,7 +527,6 @@ func (b *Barrier) handleBlockState(changefeedID common.ChangeFeedID,
 				zap.String("dispatcherID", dispatcherID.String()),
 				zap.Uint64("commitTs", blockState.BlockTs),
 				zap.Int64("mode", b.mode))
-			event.tableTriggerDispatcherRelated = true
 		}
 		if event.selected.Load() {
 			// the event already in the selected state, ignore the block event just sent ack
@@ -590,13 +642,16 @@ func (b *Barrier) getOrInsertNewEvent(changefeedID common.ChangeFeedID, dispatch
 		event = NewBlockEvent(changefeedID, dispatcherID, b.spanController, b.operatorController, blockState, b.splitTableEnabled, b.mode)
 		b.blockedEvents.Set(key, event)
 	}
+	if b.spanController.IsDDLDispatcher(dispatcherID) {
+		event.tableTriggerDispatcherRelated = true
+	}
 	return event
 }
 
 // check whether the event is get all the done message from dispatchers
 // if so, remove the event from blockedTs, not need to resend message anymore
 func (b *Barrier) checkEventFinish(be *BarrierEvent) {
-	if !be.allDispatcherReported() {
+	if be.restorePending || !be.allDispatcherReported() {
 		return
 	}
 	if be.selected.Load() {

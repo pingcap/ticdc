@@ -2513,6 +2513,10 @@ func TestApplyDDLJobs(t *testing.T) {
 
 			dbPath := fmt.Sprintf("/tmp/testdb-%s", t.Name())
 			pStorage := newPersistentStorageForTest(dbPath, tt.initailDBInfos)
+			// The fixtures use clustered primary keys without additional unique indexes.
+			for _, table := range tt.tableMap {
+				table.HasPKOrNotNullUK, table.Splitable = true, true
+			}
 			checkState := func(fromDisk bool) {
 				if (tt.tableMap != nil && !reflect.DeepEqual(tt.tableMap, pStorage.tableMap)) ||
 					(tt.tableMap == nil && len(pStorage.tableMap) != 0) {
@@ -2732,7 +2736,7 @@ func TestApplyDDLJobs(t *testing.T) {
 					}
 				}
 				for _, testCase := range tt.fetchTableTriggerDDLEvents {
-					events, err := pStorage.fetchTableTriggerDDLEvents(testCase.tableFilter, nil, testCase.startTs, testCase.limit)
+					events, err := pStorage.fetchTableTriggerDDLEvents(testCase.tableFilter, nil, testCase.startTs, 0, testCase.limit)
 					require.Nil(t, err)
 					if !checkDDLEvents(testCase.result, events) {
 						log.Warn("fetchTableTriggerDDLEvents result wrong",
@@ -4009,6 +4013,31 @@ func TestBuildPersistedDDLEventEscapesIdentifiers(t *testing.T) {
 	})
 }
 
+func TestRenameSwapKeepsOnlyFinalTableNames(t *testing.T) {
+	job := buildRenameTablesJobForTest(
+		[]int64{1, 2, 1}, []int64{1, 1, 2}, []int64{20, 30, 20},
+		[]string{"shop", "archive", "shop"}, []string{"a", "b", "tmp"}, []string{"tmp", "a", "b"}, 100)
+	job.Query = "RENAME TABLE shop.a TO shop.tmp, archive.b TO shop.a, shop.tmp TO archive.b"
+	job.SchemaID, job.SchemaName, job.TableID = 2, "archive", 20
+	// TiDB can repeat the last definition for the intermediate pair.
+	job.BinlogInfo.MultipleTableInfos[0].Name = ast.NewCIStr("b")
+	raw, err := buildPersistedDDLEventForRenameTables(buildPersistedDDLEventFuncArgs{
+		job: job, databaseMap: map[int64]*BasicDatabaseInfo{1: {Name: "shop"}, 2: {Name: "archive"}},
+	})
+	require.NoError(t, err)
+	event, ok, err := buildDDLEventForRenameTables(&raw, nil, common.DDLSpanTableID)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Len(t, event.GetEvents(), 3)
+	store := commonEvent.NewTableSchemaStore(nil, common.KafkaSinkType, false)
+	store.AddEvent(&event)
+	store.GetAllTableNames(100, true)
+	require.ElementsMatch(t, []*commonEvent.SchemaTableName{
+		{SchemaName: "shop", TableName: "a"},
+		{SchemaName: "archive", TableName: "b"},
+	}, store.GetAllTableNames(101, false))
+}
+
 func TestBuildDDLEventForRenameTablesForPartitionTable(t *testing.T) {
 	normalInfo := newEligibleTableInfoForTest(200, "normal_new")
 	partitionInfo := newEligiblePartitionTableInfoForTest(300, "partition_new", []model.PartitionDefinition{
@@ -4914,7 +4943,7 @@ func TestBuildSchemaAndViewDDLEvents(t *testing.T) {
 			newEligibleTableInfoForTest(200, "t"), view,
 		}, 1000)
 		require.NoError(t, storage.handleDDLJob(job))
-		events, err := storage.fetchTableTriggerDDLEvents(nil, nil, 999, 10)
+		events, err := storage.fetchTableTriggerDDLEvents(nil, nil, 999, 0, 10)
 		require.NoError(t, err)
 		require.Len(t, events, 1)
 		require.Len(t, events[0].MultipleTableInfos, 2)

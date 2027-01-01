@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/pingcap/ticdc/heartbeatpb"
 	"github.com/pingcap/ticdc/pkg/common"
 	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/stretchr/testify/assert"
@@ -563,4 +564,20 @@ CREATE TABLE test2 (id INT);
 			}
 		})
 	}
+}
+
+func TestPitrRestoredAdmissionRoundTrip(t *testing.T) {
+	original := DDLEvent{Version: DDLEventVersion1, NotSync: true, NeedAddedTables: []Table{{SchemaID: 1, TableID: 2, Restored: true}}}
+	value, err := original.Marshal()
+	require.NoError(t, err)
+	var decoded DDLEvent
+	require.NoError(t, decoded.Unmarshal(value))
+	require.True(t, decoded.NotSync)
+	require.True(t, decoded.NeedAddedTables[0].Restored)
+	wire := ToTablesPB(decoded.NeedAddedTables)[0]
+	value, err = wire.Marshal()
+	require.NoError(t, err)
+	var received heartbeatpb.Table
+	require.NoError(t, received.Unmarshal(value))
+	require.True(t, received.Restored)
 }

@@ -1,0 +1,12 @@
+[storage]
+reserve-space = "0MB"
+[storage.block-cache]
+capacity = "128MB"
+[rocksdb]
+max-open-files = 1024
+[raftdb]
+max-open-files = 1024
+[cdc]
+hibernate-regions-compatible = true
+[log-backup]
+max-flush-interval = "15s"
