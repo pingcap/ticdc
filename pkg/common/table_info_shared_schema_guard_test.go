@@ -66,8 +66,8 @@ type goSourceFile struct {
 // whose shared-schema compatibility has been reviewed and recorded here.
 // New upstream fields should be reviewed and then added here intentionally.
 func TestLatestTiDBTableInfoSharedSchemaGuard(t *testing.T) {
-	// This guard intentionally checks the latest TiDB master to detect
-	// upstream struct-field changes before TiCDC upgrades its pinned TiDB version.
+	// Check the latest TiDB build on the matching release branch so the
+	// guard tracks metadata the 2609 cluster can produce.
 	cases := []structGuardCase{
 		{
 			name:            "table_info_fields_for_shared_schema",
@@ -84,11 +84,8 @@ func TestLatestTiDBTableInfoSharedSchemaGuard(t *testing.T) {
 				"TempTableType", "TableCacheStatusType", "PlacementPolicyRef", "StatsOptions",
 				"ExchangePartitionInfo", "TTLInfo", "IsActiveActive", "SoftdeleteInfo", "Affinity",
 				"Revision", "DBID",
-				// Materialized-view metadata is table-level and does not affect the shared column schema.
-				"MaterializedViewBase", "MaterializedView", "MaterializedViewShadow", "MaterializedViewLog",
 				// These table-level storage settings do not affect the shared column schema.
 				"EngineAttribute", "StorageClassTier", "StorageClassTransitions", "Mode",
-				"MaterializedView", "MaterializedViewBase", "MaterializedViewLog",
 			},
 		},
 		{
@@ -125,7 +122,7 @@ func TestLatestTiDBTableInfoSharedSchemaGuard(t *testing.T) {
 			modulePath:      "github.com/pingcap/tidb/pkg/parser",
 			pkgRelativePath: "types",
 			typeName:        "FieldType",
-			expectedFields:  []string{"tp", "flag", "flen", "decimal", "charset", "collate", "elems", "elemsIsBinaryLit", "array", "subtype"},
+			expectedFields:  []string{"tp", "flag", "flen", "decimal", "charset", "collate", "elems", "elemsIsBinaryLit", "array"},
 		},
 	}
 
@@ -207,12 +204,11 @@ func buildRequiredTypesByPackage(cases []structGuardCase) map[packageKey][]strin
 	return requiredTypesByPackage
 }
 
-// queryModuleInfo resolves a module at @master and returns location/version
-// information for source-level contract checks.
+// queryModuleInfo resolves both TiDB and its parser on the 2609 release branch.
 func queryModuleInfo(t *testing.T, modulePath string) *moduleInfo {
 	t.Helper()
 
-	cmd := exec.Command("go", "mod", "download", "-json", modulePath+"@master")
+	cmd := exec.Command("go", "mod", "download", "-json", modulePath+"@release-nextgen-202609")
 	output, cmdErr := cmd.CombinedOutput()
 	mod, decodeErr := decodeModuleInfo(output)
 	require.NoError(t, decodeErr, "unmarshal module metadata for %s failed", modulePath)
