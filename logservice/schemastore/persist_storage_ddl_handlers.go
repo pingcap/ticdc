@@ -69,10 +69,11 @@ func (args *updateDDLHistoryFuncArgs) appendTablesDDLHistory(ts uint64, tableIDs
 }
 
 type updateSchemaMetadataFuncArgs struct {
-	event        *PersistedDDLEvent
-	databaseMap  map[int64]*BasicDatabaseInfo
-	tableMap     map[int64]*BasicTableInfo
-	partitionMap map[int64]BasicPartitionInfo
+	event           *PersistedDDLEvent
+	databaseMap     map[int64]*BasicDatabaseInfo
+	tableMap        map[int64]*BasicTableInfo
+	partitionMap    map[int64]BasicPartitionInfo
+	partitionOwners map[int64]int64
 }
 
 type iterateEventTablesFuncArgs struct {
@@ -82,12 +83,17 @@ type iterateEventTablesFuncArgs struct {
 	apply        func(tableIDs ...int64)
 }
 
-func (args *updateSchemaMetadataFuncArgs) addTableToDB(tableID int64, schemaID int64) {
+func (args *updateSchemaMetadataFuncArgs) addTableToDB(tableID int64, table *BasicTableInfo) {
+	schemaID := table.SchemaID
 	databaseInfo, ok := args.databaseMap[schemaID]
 	if !ok {
 		log.Panic("database not found.", zap.Int64("schemaID", schemaID), zap.Int64("tableID", tableID))
 	}
 	databaseInfo.Tables[tableID] = true
+	args.tableMap[tableID] = table
+	if names := databaseInfo.tableIDsByName; names != nil {
+		names[strings.ToLower(table.Name)] = tableID
+	}
 }
 
 func (args *updateSchemaMetadataFuncArgs) removeTableFromDB(tableID int64, schemaID int64) {
@@ -95,7 +101,14 @@ func (args *updateSchemaMetadataFuncArgs) removeTableFromDB(tableID int64, schem
 	if !ok {
 		log.Panic("database not found.", zap.Int64("schemaID", schemaID), zap.Int64("tableID", tableID))
 	}
+	if names, table := databaseInfo.tableIDsByName, args.tableMap[tableID]; names != nil && table != nil {
+		// A cyclic rename can already have reassigned this name.
+		if name := strings.ToLower(table.Name); names[name] == tableID {
+			delete(names, name)
+		}
+	}
 	delete(databaseInfo.Tables, tableID)
+	delete(args.tableMap, tableID)
 }
 
 type updateFullTableInfoFuncArgs struct {
@@ -137,6 +150,14 @@ type persistStorageDDLHandler struct {
 }
 
 var allDDLHandlers = map[model.ActionType]*persistStorageDDLHandler{
+	model.ActionRefreshMeta: {
+		updateDDLHistoryFunc:     updateDDLHistoryForCatalog,
+		updateFullTableInfoFunc:  updateFullTableInfoIgnore,
+		updateSchemaMetadataFunc: updateSchemaMetadataForCatalog,
+		iterateEventTablesFunc:   iterateEventTablesForCatalog,
+		extractTableInfoFunc:     extractTableInfoForCatalog,
+		buildDDLEventFunc:        buildDDLEventForCatalog,
+	},
 	model.ActionCreateSchema: {
 		buildPersistedDDLEventFunc: buildPersistedDDLEventForSchemaDDL,
 		updateDDLHistoryFunc:       updateDDLHistoryForTableTriggerOnlyDDL,
@@ -177,7 +198,7 @@ var allDDLHandlers = map[model.ActionType]*persistStorageDDLHandler{
 		buildPersistedDDLEventFunc: buildPersistedDDLEventForNormalDDLOnSingleTable,
 		updateDDLHistoryFunc:       updateDDLHistoryForNormalDDLOnSingleTable,
 		updateFullTableInfoFunc:    updateFullTableInfoForSingleTableDDL,
-		updateSchemaMetadataFunc:   updateSchemaMetadataIgnore,
+		updateSchemaMetadataFunc:   updateSchemaMetadataForIndexChange,
 		iterateEventTablesFunc:     iterateEventTablesForSingleTableDDL,
 		extractTableInfoFunc:       extractTableInfoFuncForSingleTableDDL,
 		buildDDLEventFunc:          buildDDLEventForNormalDDLOnSingleTable,
@@ -187,7 +208,7 @@ var allDDLHandlers = map[model.ActionType]*persistStorageDDLHandler{
 		enrichPersistedDDLEventFunc: enrichPersistedDDLEventForReplicationKey,
 		updateDDLHistoryFunc:        updateDDLHistoryForNormalDDLOnSingleTable,
 		updateFullTableInfoFunc:     updateFullTableInfoForSingleTableDDL,
-		updateSchemaMetadataFunc:    updateSchemaMetadataIgnore,
+		updateSchemaMetadataFunc:    updateSchemaMetadataForIndexChange,
 		iterateEventTablesFunc:      iterateEventTablesForSingleTableDDL,
 		extractTableInfoFunc:        extractTableInfoFuncForSingleTableDDL,
 		buildDDLEventFunc:           buildDDLEventForNormalDDLOnSingleTable,
@@ -197,7 +218,7 @@ var allDDLHandlers = map[model.ActionType]*persistStorageDDLHandler{
 		enrichPersistedDDLEventFunc: enrichPersistedDDLEventForReplicationKey,
 		updateDDLHistoryFunc:        updateDDLHistoryForNormalDDLOnSingleTable,
 		updateFullTableInfoFunc:     updateFullTableInfoForSingleTableDDL,
-		updateSchemaMetadataFunc:    updateSchemaMetadataIgnore,
+		updateSchemaMetadataFunc:    updateSchemaMetadataForIndexChange,
 		iterateEventTablesFunc:      iterateEventTablesForSingleTableDDL,
 		extractTableInfoFunc:        extractTableInfoFuncForSingleTableDDL,
 		buildDDLEventFunc:           buildDDLEventForNormalDDLOnSingleTable,
@@ -207,7 +228,7 @@ var allDDLHandlers = map[model.ActionType]*persistStorageDDLHandler{
 		enrichPersistedDDLEventFunc: enrichPersistedDDLEventForReplicationKey,
 		updateDDLHistoryFunc:        updateDDLHistoryForNormalDDLOnSingleTable,
 		updateFullTableInfoFunc:     updateFullTableInfoForSingleTableDDL,
-		updateSchemaMetadataFunc:    updateSchemaMetadataIgnore,
+		updateSchemaMetadataFunc:    updateSchemaMetadataForIndexChange,
 		iterateEventTablesFunc:      iterateEventTablesForSingleTableDDL,
 		extractTableInfoFunc:        extractTableInfoFuncForSingleTableDDL,
 		buildDDLEventFunc:           buildDDLEventForNormalDDLOnSingleTable,
@@ -244,7 +265,7 @@ var allDDLHandlers = map[model.ActionType]*persistStorageDDLHandler{
 		enrichPersistedDDLEventFunc: enrichPersistedDDLEventForReplicationKey,
 		updateDDLHistoryFunc:        updateDDLHistoryForNormalDDLOnSingleTable,
 		updateFullTableInfoFunc:     updateFullTableInfoForSingleTableDDL,
-		updateSchemaMetadataFunc:    updateSchemaMetadataIgnore,
+		updateSchemaMetadataFunc:    updateSchemaMetadataForIndexChange,
 		iterateEventTablesFunc:      iterateEventTablesForSingleTableDDL,
 		extractTableInfoFunc:        extractTableInfoFuncForSingleTableDDL,
 		buildDDLEventFunc:           buildDDLEventForNormalDDLOnSingleTable,
@@ -307,7 +328,7 @@ var allDDLHandlers = map[model.ActionType]*persistStorageDDLHandler{
 		buildPersistedDDLEventFunc: buildPersistedDDLEventForNormalPartitionDDL,
 		updateDDLHistoryFunc:       updateDDLHistoryForAddPartition,
 		updateFullTableInfoFunc:    updateFullTableInfoForSingleTableDDL,
-		updateSchemaMetadataFunc:   updateSchemaMetadataForAddPartition,
+		updateSchemaMetadataFunc:   updateSchemaMetadataForPartitions,
 		iterateEventTablesFunc:     iterateEventTablesForAddPartition,
 		extractTableInfoFunc:       extractTableInfoFuncForAddPartition,
 		buildDDLEventFunc:          buildDDLEventForAddPartition,
@@ -316,7 +337,7 @@ var allDDLHandlers = map[model.ActionType]*persistStorageDDLHandler{
 		buildPersistedDDLEventFunc: buildPersistedDDLEventForNormalPartitionDDL,
 		updateDDLHistoryFunc:       updateDDLHistoryForDropPartition,
 		updateFullTableInfoFunc:    updateFullTableInfoForSingleTableDDL,
-		updateSchemaMetadataFunc:   updateSchemaMetadataForDropPartition,
+		updateSchemaMetadataFunc:   updateSchemaMetadataForPartitions,
 		iterateEventTablesFunc:     iterateEventTablesForDropPartition,
 		extractTableInfoFunc:       extractTableInfoFuncForDropPartition,
 		buildDDLEventFunc:          buildDDLEventForDropPartition,
@@ -343,7 +364,7 @@ var allDDLHandlers = map[model.ActionType]*persistStorageDDLHandler{
 		buildPersistedDDLEventFunc: buildPersistedDDLEventForNormalPartitionDDL,
 		updateDDLHistoryFunc:       updateDDLHistoryForTruncatePartition,
 		updateFullTableInfoFunc:    updateFullTableInfoForSingleTableDDL,
-		updateSchemaMetadataFunc:   updateSchemaMetadataForTruncateTablePartition,
+		updateSchemaMetadataFunc:   updateSchemaMetadataForPartitions,
 		iterateEventTablesFunc:     iterateEventTablesForTruncatePartition,
 		extractTableInfoFunc:       extractTableInfoFuncForTruncateAndReorganizePartition,
 		buildDDLEventFunc:          buildDDLEventForTruncateAndReorganizePartition,
@@ -390,7 +411,7 @@ var allDDLHandlers = map[model.ActionType]*persistStorageDDLHandler{
 		enrichPersistedDDLEventFunc: enrichPersistedDDLEventForReplicationKey,
 		updateDDLHistoryFunc:        updateDDLHistoryForNormalDDLOnSingleTable,
 		updateFullTableInfoFunc:     updateFullTableInfoForSingleTableDDL,
-		updateSchemaMetadataFunc:    updateSchemaMetadataIgnore,
+		updateSchemaMetadataFunc:    updateSchemaMetadataForIndexChange,
 		iterateEventTablesFunc:      iterateEventTablesForSingleTableDDL,
 		extractTableInfoFunc:        extractTableInfoFuncForSingleTableDDL,
 		buildDDLEventFunc:           buildDDLEventForNormalDDLOnSingleTable,
@@ -400,7 +421,7 @@ var allDDLHandlers = map[model.ActionType]*persistStorageDDLHandler{
 		enrichPersistedDDLEventFunc: enrichPersistedDDLEventForReplicationKey,
 		updateDDLHistoryFunc:        updateDDLHistoryForNormalDDLOnSingleTable,
 		updateFullTableInfoFunc:     updateFullTableInfoForSingleTableDDL,
-		updateSchemaMetadataFunc:    updateSchemaMetadataIgnore,
+		updateSchemaMetadataFunc:    updateSchemaMetadataForIndexChange,
 		iterateEventTablesFunc:      iterateEventTablesForSingleTableDDL,
 		extractTableInfoFunc:        extractTableInfoFuncForSingleTableDDL,
 		buildDDLEventFunc:           buildDDLEventForNormalDDLOnSingleTable,
@@ -447,7 +468,7 @@ var allDDLHandlers = map[model.ActionType]*persistStorageDDLHandler{
 		enrichPersistedDDLEventFunc: enrichPersistedDDLEventForReplicationKey,
 		updateDDLHistoryFunc:        updateDDLHistoryForNormalDDLOnSingleTable,
 		updateFullTableInfoFunc:     updateFullTableInfoForSingleTableDDL,
-		updateSchemaMetadataFunc:    updateSchemaMetadataIgnore,
+		updateSchemaMetadataFunc:    updateSchemaMetadataForIndexChange,
 		iterateEventTablesFunc:      iterateEventTablesForSingleTableDDL,
 		extractTableInfoFunc:        extractTableInfoFuncForSingleTableDDL,
 		buildDDLEventFunc:           buildDDLEventForNormalDDLOnSingleTable,
@@ -456,7 +477,7 @@ var allDDLHandlers = map[model.ActionType]*persistStorageDDLHandler{
 		buildPersistedDDLEventFunc: buildPersistedDDLEventForNormalPartitionDDL,
 		updateDDLHistoryFunc:       updateDDLHistoryForReorganizePartition,
 		updateFullTableInfoFunc:    updateFullTableInfoForSingleTableDDL,
-		updateSchemaMetadataFunc:   updateSchemaMetadataForReorganizePartition,
+		updateSchemaMetadataFunc:   updateSchemaMetadataForPartitions,
 		iterateEventTablesFunc:     iterateEventTablesForReorganizePartition,
 		extractTableInfoFunc:       extractTableInfoFuncForTruncateAndReorganizePartition,
 		buildDDLEventFunc:          buildDDLEventForTruncateAndReorganizePartition,
@@ -492,7 +513,7 @@ var allDDLHandlers = map[model.ActionType]*persistStorageDDLHandler{
 		buildPersistedDDLEventFunc: buildPersistedDDLEventForRemovePartitioning,
 		updateDDLHistoryFunc:       updateDDLHistoryForRemovePartitioning,
 		updateFullTableInfoFunc:    updateFullTableInfoForPartitioningDDL,
-		updateSchemaMetadataFunc:   updateSchemaMetadataForRemovePartitioning,
+		updateSchemaMetadataFunc:   updateSchemaMetadataForAlterTablePartitioning,
 		iterateEventTablesFunc:     iterateEventTablesForRemovePartitioning,
 		extractTableInfoFunc:       extractTableInfoFuncForRemovePartitioning,
 		buildDDLEventFunc:          buildDDLEventForRemovePartitioning,
@@ -669,6 +690,7 @@ func buildPersistedDDLEventCommon(args buildPersistedDDLEventFuncArgs) Persisted
 		SchemaID:       job.SchemaID,
 		TableID:        job.TableID,
 		Query:          query,
+		BRMetadataOnly: isBRMetadataOnlyDDL(job),
 		SchemaVersion:  job.BinlogInfo.SchemaVersion,
 		DBInfo:         job.BinlogInfo.DBInfo,
 		TableInfo:      job.BinlogInfo.TableInfo,
@@ -933,9 +955,37 @@ func buildPersistedDDLEventForTruncateTable(args buildPersistedDDLEventFuncArgs)
 	return event, nil
 }
 
+func (args buildPersistedDDLEventFuncArgs) renameSchemaName(schemaID int64) (string, error) {
+	db := args.databaseMap[schemaID]
+	if db == nil {
+		return "", cerror.ErrSnapshotSchemaNotFound.GenWithStackByArgs(schemaID)
+	}
+	return db.Name, nil
+}
+
+// TiDB resolves names case-insensitively, while downstream checkpoint
+// tracking uses exact names. Use catalog spelling only for the same identity.
+// A GC snapshot can already contain the post-rename table.
+func (args buildPersistedDDLEventFuncArgs) renameSource(schemaID, tableID int64, schema, table string) (string, string) {
+	if db := args.databaseMap[schemaID]; db != nil && strings.EqualFold(db.Name, schema) {
+		schema = db.Name
+	}
+	if old := args.tableMap[tableID]; old != nil && old.SchemaID == schemaID && strings.EqualFold(old.Name, table) {
+		table = old.Name
+	}
+	return schema, table
+}
+
 func buildPersistedDDLEventForRenameTable(args buildPersistedDDLEventFuncArgs) (PersistedDDLEvent, error) {
 	event := buildPersistedDDLEventCommon(args)
-	event.SchemaName = getSchemaName(args.databaseMap, event.SchemaID)
+	var err error
+	event.SchemaName = args.job.SchemaName
+	if !filter.IsSysSchema(event.SchemaName) {
+		event.SchemaName, err = args.renameSchemaName(event.SchemaID)
+		if err != nil {
+			return PersistedDDLEvent{}, err
+		}
+	}
 	event.TableName = event.TableInfo.Name.O
 
 	// Why the old table identity must be recovered instead of being read directly from tableMap:
@@ -959,14 +1009,13 @@ func buildPersistedDDLEventForRenameTable(args buildPersistedDDLEventFuncArgs) (
 	//     old table name, but the old schema name is optional. Prefer names parsed from SQL
 	//     because they preserve the identifier capitalization written by the user.
 	//  4. Complete the old schema identity with databaseMap: look up the schema ID when only
-	//     its name is known, or look up its name when only the ID is known. If the original
-	//     SQL explicitly specifies the old schema name, preserve that spelling.
+	//     its name is known, or look up its name when only the ID is known. Use the
+	//     catalog spelling when the source is still present.
 	//
 	// Rename jobs from supported TiDB versions provide enough information to recover all three
-	// old identity fields. tableMap is only a defensive fallback for a malformed or unsupported
-	// job whose args cannot be decoded or whose SQL cannot be parsed. If this fallback is used
-	// with a post-rename snapshot, the Extra fields may describe the new table and cause incorrect
-	// filter or table-name-store behavior.
+	// old identity fields. Only fall back to the full tableMap identity if the job lacks
+	// usable arguments and SQL. With a post-rename snapshot, that fallback can
+	// incorrectly identify the new table as the source.
 	oldSchemaID := int64(0)
 	oldSchemaName := ""
 	oldTableName := ""
@@ -1010,13 +1059,16 @@ func buildPersistedDDLEventForRenameTable(args buildPersistedDDLEventFuncArgs) (
 		if queryInfo.oldSchemaName != "" {
 			queryOldSchemaID, _ := findSchemaIDByName(args.databaseMap, queryInfo.oldSchemaName)
 			if oldSchemaID != 0 && oldSchemaID != queryOldSchemaID && !filter.IsSysSchema(queryInfo.oldSchemaName) {
+				oldSchemaName, err = args.renameSchemaName(oldSchemaID)
+				if err != nil {
+					return PersistedDDLEvent{}, err
+				}
 				log.Warn("rename table old schema is inconsistent between job args and query",
 					zap.Int64("jobID", args.job.ID),
 					zap.Int64("argsOldSchemaID", oldSchemaID),
 					zap.Int64("queryOldSchemaID", queryOldSchemaID),
 					zap.String("queryOldSchemaName", queryInfo.oldSchemaName),
 					zap.String("query", event.Query))
-				oldSchemaName = getSchemaName(args.databaseMap, oldSchemaID)
 			} else {
 				// System schemas are absent from databaseMap. Keep their ID from job args.
 				if queryOldSchemaID != 0 {
@@ -1036,7 +1088,10 @@ func buildPersistedDDLEventForRenameTable(args buildPersistedDDLEventFuncArgs) (
 		if oldSchemaID != 0 {
 			// SQL does not provide the old schema spelling. Use databaseMap to replace
 			// the lower-case InvolvingSchemaInfo name with its original capitalization.
-			oldSchemaName = getSchemaName(args.databaseMap, oldSchemaID)
+			oldSchemaName, err = args.renameSchemaName(oldSchemaID)
+			if err != nil {
+				return PersistedDDLEvent{}, err
+			}
 		}
 	}
 
@@ -1047,16 +1102,21 @@ func buildPersistedDDLEventForRenameTable(args buildPersistedDDLEventFuncArgs) (
 		if event.TableInfo.IsView() && args.tableMap[event.TableID] == nil {
 			return PersistedDDLEvent{}, cerror.ErrDDLEventError.GenWithStackByArgs()
 		}
+		if args.tableMap[event.TableID] == nil {
+			return PersistedDDLEvent{}, cerror.ErrSchemaStorageTableMiss.GenWithStackByArgs(event.TableID)
+		}
 		oldSchemaID = getSchemaID(args.tableMap, event.TableID)
-		oldSchemaName = getSchemaName(args.databaseMap, oldSchemaID)
+		oldSchemaName, err = args.renameSchemaName(oldSchemaID)
+		if err != nil {
+			return PersistedDDLEvent{}, err
+		}
 		oldTableName = getTableName(args.tableMap, event.TableID)
 		oldSchemaSource = "table_map_fallback"
 	}
 
 	// Persist the recovered old identity for downstream filtering and coordination.
 	event.ExtraSchemaID = oldSchemaID
-	event.ExtraSchemaName = oldSchemaName
-	event.ExtraTableName = oldTableName
+	event.ExtraSchemaName, event.ExtraTableName = args.renameSource(oldSchemaID, event.TableID, oldSchemaName, oldTableName)
 
 	// Keep the executable query consistent with the recovered structured metadata.
 	if event.ExtraSchemaName != "" && event.ExtraTableName != "" {
@@ -1098,11 +1158,20 @@ func buildPersistedDDLEventForExchangePartition(args buildPersistedDDLEventFuncA
 	event.SchemaID = getSchemaID(args.tableMap, event.TableID)
 	event.SchemaName = getSchemaName(args.databaseMap, event.SchemaID)
 
-	// these are the info of the partition table after exchange
+	// The job identifies the standalone table. The partitioned table can
+	// belong to another database and also needs its local metadata.
 	event.ExtraTableID = event.TableInfo.ID
-	event.ExtraTableName = getTableName(args.tableMap, event.ExtraTableID)
-	event.ExtraSchemaID = getSchemaID(args.tableMap, event.ExtraTableID)
-	event.ExtraSchemaName = getSchemaName(args.databaseMap, event.ExtraSchemaID)
+	partitioned := args.tableMap[event.ExtraTableID]
+	if partitioned == nil {
+		return PersistedDDLEvent{}, cerror.ErrSchemaStorageTableMiss.GenWithStackByArgs(event.ExtraTableID)
+	}
+	db := args.databaseMap[partitioned.SchemaID]
+	if db == nil {
+		return PersistedDDLEvent{}, cerror.ErrSnapshotSchemaNotFound.GenWithStackByArgs(partitioned.SchemaID)
+	}
+	event.ExtraTableName = partitioned.Name
+	event.ExtraSchemaID = partitioned.SchemaID
+	event.ExtraSchemaName = db.Name
 	for id := range args.partitionMap[event.ExtraTableID] {
 		event.PrevPartitions = append(event.PrevPartitions, id)
 	}
@@ -1238,12 +1307,35 @@ func buildPersistedDDLEventForRenameTables(args buildPersistedDDLEventFuncArgs) 
 			zap.String("query", args.job.Query))
 	}
 
+	// System databases are absent from databaseMap. The source of a
+	// later hop can identify an unqualified temporary destination.
+	systemNames := make(map[int64]string)
+	if filter.IsSysSchema(args.job.SchemaName) {
+		systemNames[args.job.SchemaID] = args.job.SchemaName
+	}
+	lastHop := make(map[int64]int)
+	for i, info := range renameTableInfos {
+		lastHop[multipleTableInfos[i].ID] = i
+		if filter.IsSysSchema(info.OldSchemaName.O) {
+			systemNames[info.OldSchemaID] = info.OldSchemaName.O
+		}
+	}
+
+	type source struct {
+		schemaID      int64
+		schema, table string
+		previous      int // last emitted hop for this table
+	}
+	origins := make(map[int64]source)
 	var querys []string
 	for i, info := range renameTableInfos {
 		oldSchemaID := info.OldSchemaID
 		oldSchemaName := info.OldSchemaName.O
 		oldTableName := info.OldTableName.O
-		newSchemaName := getSchemaName(args.databaseMap, info.NewSchemaID)
+		newSchemaName := systemNames[info.NewSchemaID]
+		if db := args.databaseMap[info.NewSchemaID]; db != nil {
+			newSchemaName = db.Name
+		}
 		newTableName := info.NewTableName.O
 		if queryParsed {
 			queryInfo := queryInfos[i]
@@ -1253,7 +1345,7 @@ func buildPersistedDDLEventForRenameTables(args buildPersistedDDLEventFuncArgs) 
 			if queryInfo.oldTableName != "" {
 				oldTableName = queryInfo.oldTableName
 			}
-			if queryInfo.newSchemaName != "" {
+			if newSchemaName == "" {
 				newSchemaName = queryInfo.newSchemaName
 			}
 			if queryInfo.newTableName != "" {
@@ -1261,6 +1353,51 @@ func buildPersistedDDLEventForRenameTables(args buildPersistedDDLEventFuncArgs) 
 			}
 		}
 
+		if !filter.IsSysSchema(newSchemaName) && args.databaseMap[info.NewSchemaID] == nil {
+			return PersistedDDLEvent{}, cerror.ErrSnapshotSchemaNotFound.GenWithStackByArgs(info.NewSchemaID)
+		}
+		if !filter.IsSysSchema(oldSchemaName) && args.databaseMap[oldSchemaID] == nil {
+			return PersistedDDLEvent{}, cerror.ErrSnapshotSchemaNotFound.GenWithStackByArgs(oldSchemaID)
+		}
+		// Preserve SQL order, including cycles. Only the final hop owns a
+		// physical table. TiDB repeats its definition on earlier hops.
+		table := multipleTableInfos[i]
+		id := table.ID
+		origin, seen := origins[id]
+		if !seen {
+			oldSchemaName, oldTableName = args.renameSource(oldSchemaID, id, oldSchemaName, oldTableName)
+			origin = source{schemaID: oldSchemaID, schema: oldSchemaName, table: oldTableName}
+		} else if !filter.IsSysSchema(origin.schema) {
+			// Reuse the exact name created by the previous hop, even when
+			// the SQL uses different casing after an intervening rename.
+			prevSchema := event.SchemaNames[origin.previous]
+			prevTable := event.MultipleTableInfos[origin.previous].Name.O
+			if strings.EqualFold(oldSchemaName, prevSchema) && strings.EqualFold(oldTableName, prevTable) {
+				oldSchemaName, oldTableName = prevSchema, prevTable
+			}
+		}
+		origin.previous = len(event.MultipleTableInfos)
+		origins[id] = origin
+		if filter.IsSysSchema(origin.schema) {
+			// A system table has no dispatcher or downstream source. Only
+			// its admission into a user schema is visible to changefeeds.
+			if i != lastHop[id] || filter.IsSysSchema(newSchemaName) {
+				continue
+			}
+			oldSchemaID, oldSchemaName, oldTableName = origin.schemaID, origin.schema, origin.table
+		}
+		if len(event.MultipleTableInfos) == 0 {
+			event.TableID = id
+		}
+		if i != lastHop[id] {
+			intermediate := *table
+			intermediate.ID = InvalidTableID
+			intermediate.Name = parser_model.NewCIStr(newTableName)
+			table = &intermediate
+		} else {
+			oldSchemaID = origin.schemaID
+		}
+		event.MultipleTableInfos = append(event.MultipleTableInfos, table)
 		event.ExtraSchemaIDs = append(event.ExtraSchemaIDs, oldSchemaID)
 		event.ExtraSchemaNames = append(event.ExtraSchemaNames, oldSchemaName)
 		event.ExtraTableNames = append(event.ExtraTableNames, oldTableName)
@@ -1272,23 +1409,10 @@ func buildPersistedDDLEventForRenameTables(args buildPersistedDDLEventFuncArgs) 
 	}
 
 	event.Query = strings.Join(querys, "")
-	event.MultipleTableInfos = multipleTableInfos
-	// we have to reverse MultipleTableInfos to get correct schema name
-	// see https://github.com/pingcap/tidb/issues/63710
-	//
-	// If renaming tables creates cycles, some tables may not be created, and their table IDs may coincide with the latest table.
-	// For example: renaming table 'a' to 'common.c', 'b' to 'a', and 'common.c' to 'b' results in table 'c' not being created,
-	// with its table ID equal to that of 'b'. This leads to incorrect table info in the function `extractTableInfoFuncForRenameTables`.
-	// To avoid this situation, we must use the latest table info and disregard previous entries when encountering duplicate table info.
-	// Therefore, we set the table ID of the previous table info to `InvalidTableID` to ensure that each table ID is unique.
-	visitTableIDs := make(map[int64]struct{})
-	for i := len(event.MultipleTableInfos) - 1; i >= 0; i-- {
-		id := event.MultipleTableInfos[i].ID
-		if _, ok := visitTableIDs[id]; ok {
-			event.MultipleTableInfos[i].ID = InvalidTableID
-		} else {
-			visitTableIDs[id] = struct{}{}
-		}
+	if n := len(event.MultipleTableInfos); n > 0 {
+		// Match TiDB's last retained target schema and definition.
+		event.TableInfo = event.MultipleTableInfos[n-1]
+		event.SchemaID = event.SchemaIDs[n-1]
 	}
 	return event, nil
 }
@@ -1297,6 +1421,41 @@ func buildPersistedDDLEventForCreateTables(args buildPersistedDDLEventFuncArgs) 
 	event := buildPersistedDDLEventCommon(args)
 	event.SchemaName = getSchemaName(args.databaseMap, event.SchemaID)
 	event.MultipleTableInfos = args.job.BinlogInfo.MultipleTableInfos
+	// On retry BR keeps the entire SQL batch, but TiDB omits tables that
+	// already exist. Protected tables need only metadata until unlock.
+	if !slices.ContainsFunc(event.MultipleTableInfos, func(info *model.TableInfo) bool {
+		return info.Mode != model.TableModeRestore
+	}) {
+		return event, nil
+	}
+	if !hasBRCreateMarker(args.job.Query) {
+		return event, nil
+	}
+	stmts, brBatch := parseBRCreateBatch(args.job)
+	var queries []string
+	if brBatch {
+		queries = make([]string, 0, len(stmts))
+		for _, stmt := range stmts {
+			query, err := commonEvent.Restore(stmt)
+			if err != nil {
+				return PersistedDDLEvent{}, cerror.WrapError(cerror.ErrTiDBUnexpectedJobMeta, err)
+			}
+			queries = append(queries, query)
+		}
+		event.Query = strings.Join(queries, ";")
+		event.BRMetadataOnly = true
+	} else {
+		// A mixed batch still needs the usual one-to-one mapping.
+		var err error
+		queries, err = commonEvent.SplitQueries(event.Query)
+		if err != nil {
+			return PersistedDDLEvent{}, err
+		}
+	}
+	if len(queries) != len(event.MultipleTableInfos) {
+		return PersistedDDLEvent{}, cerror.ErrTiDBUnexpectedJobMeta.GenWithStack(
+			"batch CREATE query count %d does not match table count %d", len(queries), len(event.MultipleTableInfos))
+	}
 	return event, nil
 }
 
@@ -1661,110 +1820,125 @@ func updateSchemaMetadataForCreateSchema(args updateSchemaMetadataFuncArgs) {
 func updateSchemaMetadataForDropSchema(args updateSchemaMetadataFuncArgs) {
 	schemaID := args.event.SchemaID
 	for tableID := range args.databaseMap[schemaID].Tables {
-		delete(args.tableMap, tableID)
-		delete(args.partitionMap, tableID)
+		args.dropTable(schemaID, tableID)
 	}
 	delete(args.databaseMap, schemaID)
 }
 
 func updateSchemaMetadataForNewTableDDL(args updateSchemaMetadataFuncArgs) {
-	tableID := args.event.TableID
-	schemaID := args.event.SchemaID
-	args.addTableToDB(tableID, schemaID)
-	args.tableMap[tableID] = &BasicTableInfo{
-		SchemaID: schemaID,
-		Name:     args.event.TableInfo.Name.O,
+	args.addTable(args.event.SchemaID, args.event.TableInfo)
+}
+
+// Keep filter-independent traits alongside the current table binding. A
+// refresh can then identify prior dispatchers without reading old schemas.
+func basicTableInfo(schemaID int64, info *model.TableInfo) BasicTableInfo {
+	table := BasicTableInfo{
+		SchemaID: schemaID, Name: info.Name.O, Restoring: info.Mode == model.TableModeRestore,
+		NonPhysical: !info.IsBaseTable(),
 	}
-	if isPartitionTable(args.event.TableInfo) {
-		partitionInfo := make(BasicPartitionInfo)
-		partitionInfo.AddPartitionIDs(getAllPartitionIDs(args.event.TableInfo)...)
-		args.partitionMap[tableID] = partitionInfo
+	table.updateKeys(info)
+	return table
+}
+
+func (t *BasicTableInfo) updateKeys(info *model.TableInfo) {
+	t.HasPKOrNotNullUK = common.OriginalHasPKOrNotNullUK(info)
+	t.Splitable = isSplitable(info)
+}
+
+func (t BasicTableInfo) eligible(f filter.Filter) bool {
+	return !t.NonPhysical && !t.Restoring && (f == nil || t.HasPKOrNotNullUK || f.IsForceReplicateEnabled())
+}
+
+func (args *updateSchemaMetadataFuncArgs) addTable(schemaID int64, info *model.TableInfo) {
+	table := basicTableInfo(schemaID, info)
+	args.addTableToDB(info.ID, &table)
+	if isPartitionTable(info) {
+		args.setPartitions(info.ID, info.Partition)
 	}
 }
 
-func updateSchemaMetadataForDropTable(args updateSchemaMetadataFuncArgs) {
-	tableID := args.event.TableID
-	schemaID := args.event.SchemaID
+func (args *updateSchemaMetadataFuncArgs) dropTable(schemaID, tableID int64) {
 	args.removeTableFromDB(tableID, schemaID)
-	delete(args.tableMap, tableID)
-	if isPartitionTable(args.event.TableInfo) {
-		delete(args.partitionMap, tableID)
+	if args.partitionMap[tableID] != nil {
+		args.setPartitions(tableID, nil)
 	}
+}
+
+func (args *updateSchemaMetadataFuncArgs) setPartitions(tableID int64, info *model.PartitionInfo) {
+	if args.partitionOwners != nil {
+		for id := range args.partitionMap[tableID] {
+			delete(args.partitionOwners, id)
+		}
+	}
+	if info == nil {
+		delete(args.partitionMap, tableID)
+		return
+	}
+	parts := make(BasicPartitionInfo, len(info.Definitions))
+	for _, part := range info.Definitions {
+		parts[part.ID] = nil
+		if args.partitionOwners != nil {
+			args.partitionOwners[part.ID] = tableID
+		}
+	}
+	args.partitionMap[tableID] = parts
+}
+
+func updateSchemaMetadataForDropTable(args updateSchemaMetadataFuncArgs) {
+	args.dropTable(args.event.SchemaID, args.event.TableID)
 }
 
 func updateSchemaMetadataIgnore(args updateSchemaMetadataFuncArgs) {}
 
+func updateSchemaMetadataForIndexChange(args updateSchemaMetadataFuncArgs) {
+	if table := args.tableMap[args.event.TableID]; table != nil && args.event.TableInfo != nil {
+		table.updateKeys(args.event.TableInfo)
+	}
+}
+
 func updateSchemaMetadataForCreateView(args updateSchemaMetadataFuncArgs) {
 	if args.event.ExtraTableID != 0 {
-		args.removeTableFromDB(args.event.ExtraTableID, args.event.SchemaID)
-		delete(args.tableMap, args.event.ExtraTableID)
+		args.dropTable(args.event.SchemaID, args.event.ExtraTableID)
 	}
 }
 
 func updateSchemaMetadataForTruncateTable(args updateSchemaMetadataFuncArgs) {
-	oldTableID := args.event.TableID
-	newTableID := args.event.ExtraTableID
-	schemaID := args.event.SchemaID
-	args.removeTableFromDB(oldTableID, schemaID)
-	delete(args.tableMap, oldTableID)
-	args.addTableToDB(newTableID, schemaID)
-	args.tableMap[newTableID] = &BasicTableInfo{
-		SchemaID: schemaID,
-		Name:     args.event.TableInfo.Name.O,
+	args.dropTable(args.event.SchemaID, args.event.TableID)
+	args.addTable(args.event.SchemaID, args.event.TableInfo)
+}
+
+func (args *updateSchemaMetadataFuncArgs) renameTable(schemaID int64, schemaName, oldSchemaName string, info *model.TableInfo) {
+	// Incrementally created views are absent from tableMap. Snapshot views
+	// still need their existing metadata updated.
+	table := args.tableMap[info.ID]
+	if filter.IsSysSchema(schemaName) {
+		if table != nil {
+			args.dropTable(table.SchemaID, info.ID)
+		}
+		return
 	}
-	if isPartitionTable(args.event.TableInfo) {
-		delete(args.partitionMap, oldTableID)
-		partitionInfo := make(BasicPartitionInfo)
-		partitionInfo.AddPartitionIDs(getAllPartitionIDs(args.event.TableInfo)...)
-		args.partitionMap[newTableID] = partitionInfo
+	if info.IsView() && table == nil {
+		return
 	}
+	if table == nil && filter.IsSysSchema(oldSchemaName) {
+		args.addTable(schemaID, info)
+		return
+	}
+	// For a multi-hop rename only the final hop survives. Its source
+	// may be a temporary name in a different database.
+	args.removeTableFromDB(info.ID, table.SchemaID)
+	table.SchemaID, table.Name = schemaID, info.Name.O
+	table.updateKeys(info)
+	args.addTableToDB(info.ID, table)
 }
 
 func updateSchemaMetadataForRenameTable(args updateSchemaMetadataFuncArgs) {
-	// Incrementally created views are absent from tableMap. Views loaded from
-	// a snapshot still need their existing metadata updated.
-	if args.event.TableInfo != nil && args.event.TableInfo.IsView() && args.tableMap[args.event.TableID] == nil {
-		return
-	}
-	if filter.IsSysSchema(args.event.ExtraSchemaName) {
-		// The old table was filtered out. Register its metadata in the new schema.
-		updateSchemaMetadataForNewTableDDL(args)
-		return
-	}
-	tableID := args.event.TableID
-	if args.event.ExtraSchemaID != args.event.SchemaID {
-		args.tableMap[tableID].SchemaID = args.event.SchemaID
-		args.removeTableFromDB(tableID, args.event.ExtraSchemaID)
-		args.addTableToDB(tableID, args.event.SchemaID)
-	}
-	args.tableMap[tableID].Name = args.event.TableName
+	e := args.event
+	args.renameTable(e.SchemaID, e.SchemaName, e.ExtraSchemaName, e.TableInfo)
 }
 
-func updateSchemaMetadataForAddPartition(args updateSchemaMetadataFuncArgs) {
-	newCreatedIDs := getCreatedIDs(args.event.PrevPartitions, getAllPartitionIDs(args.event.TableInfo))
-	for _, id := range newCreatedIDs {
-		args.partitionMap[args.event.TableID][id] = nil
-	}
-}
-
-func updateSchemaMetadataForDropPartition(args updateSchemaMetadataFuncArgs) {
-	droppedIDs := getDroppedIDs(args.event.PrevPartitions, getAllPartitionIDs(args.event.TableInfo))
-	for _, id := range droppedIDs {
-		delete(args.partitionMap[args.event.TableID], id)
-	}
-}
-
-func updateSchemaMetadataForTruncateTablePartition(args updateSchemaMetadataFuncArgs) {
-	tableID := args.event.TableID
-	physicalIDs := getAllPartitionIDs(args.event.TableInfo)
-	droppedIDs := getDroppedIDs(args.event.PrevPartitions, physicalIDs)
-	for _, id := range droppedIDs {
-		delete(args.partitionMap[tableID], id)
-	}
-	newCreatedIDs := getCreatedIDs(args.event.PrevPartitions, physicalIDs)
-	for _, id := range newCreatedIDs {
-		args.partitionMap[tableID][id] = nil
-	}
+func updateSchemaMetadataForPartitions(args updateSchemaMetadataFuncArgs) {
+	args.setPartitions(args.event.TableID, args.event.TableInfo.Partition)
 }
 
 func updateSchemaMetadataForExchangeTablePartition(args updateSchemaMetadataFuncArgs) {
@@ -1776,47 +1950,24 @@ func updateSchemaMetadataForExchangeTablePartition(args updateSchemaMetadataFunc
 	}
 	normalTableID := args.event.TableID
 	normalSchemaID := args.event.SchemaID
-	normalTableName := getTableName(args.tableMap, normalTableID)
+	normalTable := args.tableMap[normalTableID]
 	partitionTableID := args.event.ExtraTableID
 	targetPartitionID := droppedIDs[0]
 	args.removeTableFromDB(normalTableID, normalSchemaID)
-	delete(args.tableMap, normalTableID)
-	args.addTableToDB(targetPartitionID, normalSchemaID)
-	args.tableMap[targetPartitionID] = &BasicTableInfo{
-		SchemaID: normalSchemaID,
-		Name:     normalTableName,
-	}
-	delete(args.partitionMap[partitionTableID], targetPartitionID)
-	args.partitionMap[partitionTableID][normalTableID] = nil
+	args.addTableToDB(targetPartitionID, normalTable)
+	args.setPartitions(partitionTableID, args.event.TableInfo.Partition)
 }
 
 func updateSchemaMetadataForRenameTables(args updateSchemaMetadataFuncArgs) {
-	if args.event.MultipleTableInfos == nil {
+	e := args.event
+	if e.MultipleTableInfos == nil {
 		log.Panic("multiple table infos should not be nil")
 	}
-	for i, info := range args.event.MultipleTableInfos {
+	for i, info := range e.MultipleTableInfos {
 		if info.ID == InvalidTableID {
 			continue
 		}
-		if info.IsView() && args.tableMap[info.ID] == nil {
-			continue
-		}
-		if filter.IsSysSchema(args.event.ExtraSchemaNames[i]) {
-			newTableArgs := args
-			newTableArgs.event = &PersistedDDLEvent{
-				SchemaID:  args.event.SchemaIDs[i],
-				TableID:   info.ID,
-				TableInfo: info,
-			}
-			updateSchemaMetadataForNewTableDDL(newTableArgs)
-			continue
-		}
-		if args.event.ExtraSchemaIDs[i] != args.event.SchemaIDs[i] {
-			args.tableMap[info.ID].SchemaID = args.event.SchemaIDs[i]
-			args.removeTableFromDB(info.ID, args.event.ExtraSchemaIDs[i])
-			args.addTableToDB(info.ID, args.event.SchemaIDs[i])
-		}
-		args.tableMap[info.ID].Name = info.Name.O
+		args.renameTable(e.SchemaIDs[i], e.SchemaNames[i], e.ExtraSchemaNames[i], info)
 	}
 }
 
@@ -1825,16 +1976,7 @@ func updateSchemaMetadataForCreateTables(args updateSchemaMetadataFuncArgs) {
 		log.Panic("multiple table infos should not be nil")
 	}
 	for _, info := range args.event.MultipleTableInfos {
-		args.addTableToDB(info.ID, args.event.SchemaID)
-		args.tableMap[info.ID] = &BasicTableInfo{
-			SchemaID: args.event.SchemaID,
-			Name:     info.Name.O,
-		}
-		if isPartitionTable(info) {
-			partitionInfo := make(BasicPartitionInfo)
-			partitionInfo.AddPartitionIDs(getAllPartitionIDs(info)...)
-			args.partitionMap[info.ID] = partitionInfo
-		}
+		args.addTable(args.event.SchemaID, info)
 	}
 }
 
@@ -1850,47 +1992,9 @@ func updateSchemaMetadataForRecoverSchema(args updateSchemaMetadataFuncArgs) {
 	updateSchemaMetadataForCreateTables(args)
 }
 
-func updateSchemaMetadataForReorganizePartition(args updateSchemaMetadataFuncArgs) {
-	tableID := args.event.TableID
-	physicalIDs := getAllPartitionIDs(args.event.TableInfo)
-	droppedIDs := getDroppedIDs(args.event.PrevPartitions, physicalIDs)
-	args.partitionMap[tableID].RemovePartitionIDs(droppedIDs...)
-	newCreatedIDs := getCreatedIDs(args.event.PrevPartitions, physicalIDs)
-	args.partitionMap[tableID].AddPartitionIDs(newCreatedIDs...)
-}
-
 func updateSchemaMetadataForAlterTablePartitioning(args updateSchemaMetadataFuncArgs) {
-	// drop old table and its partitions(if old table is a partition table)
-	oldTableID := args.event.ExtraTableID
-	schemaID := args.event.SchemaID
-	args.removeTableFromDB(oldTableID, schemaID)
-	delete(args.tableMap, oldTableID)
-	delete(args.partitionMap, oldTableID)
-	// add new normal table
-	newTableID := args.event.TableID
-	args.addTableToDB(newTableID, schemaID)
-	args.tableMap[newTableID] = &BasicTableInfo{
-		SchemaID: args.event.SchemaID,
-		Name:     args.event.TableName,
-	}
-	args.partitionMap[newTableID] = make(BasicPartitionInfo)
-	args.partitionMap[newTableID].AddPartitionIDs(getAllPartitionIDs(args.event.TableInfo)...)
-}
-
-func updateSchemaMetadataForRemovePartitioning(args updateSchemaMetadataFuncArgs) {
-	// drop old partition table and its partitions
-	oldTableID := args.event.ExtraTableID
-	schemaID := args.event.SchemaID
-	args.removeTableFromDB(oldTableID, schemaID)
-	delete(args.tableMap, oldTableID)
-	delete(args.partitionMap, oldTableID)
-	// add new normal table
-	newTableID := args.event.TableID
-	args.addTableToDB(newTableID, schemaID)
-	args.tableMap[newTableID] = &BasicTableInfo{
-		SchemaID: args.event.SchemaID,
-		Name:     args.event.TableName,
-	}
+	args.dropTable(args.event.SchemaID, args.event.ExtraTableID)
+	args.addTable(args.event.SchemaID, args.event.TableInfo)
 }
 
 // =======
@@ -2020,6 +2124,9 @@ func iterateEventTablesForRemovePartitioning(args iterateEventTablesFuncArgs) {
 // =======
 
 func extractTableInfoFuncForSingleTableDDL(event *PersistedDDLEvent, tableID int64) (*common.TableInfo, bool) {
+	if model.ActionType(event.Type) == model.ActionRenameTable && filter.IsSysSchema(event.SchemaName) {
+		return nil, true
+	}
 	if isPartitionTable(event.TableInfo) {
 		for _, partitionID := range getAllPartitionIDs(event.TableInfo) {
 			if tableID == partitionID {
@@ -2167,21 +2274,14 @@ func extractTableInfoFuncForTruncateAndReorganizePartition(event *PersistedDDLEv
 }
 
 func extractTableInfoFuncForRenameTables(event *PersistedDDLEvent, tableID int64) (*common.TableInfo, bool) {
-	for i, tableInfo := range event.MultipleTableInfos {
-		if tableInfo.ID == InvalidTableID {
+	for i, info := range event.MultipleTableInfos {
+		if info.ID == InvalidTableID || !slices.Contains(catalogPhysicalIDs(info), tableID) {
 			continue
 		}
-		if isPartitionTable(tableInfo) {
-			for _, partitionID := range getAllPartitionIDs(tableInfo) {
-				if tableID == partitionID {
-					return common.WrapTableInfo(event.SchemaNames[i], tableInfo), false
-				}
-			}
-		} else {
-			if tableID == tableInfo.ID {
-				return common.WrapTableInfo(event.SchemaNames[i], tableInfo), false
-			}
+		if filter.IsSysSchema(event.SchemaNames[i]) {
+			return nil, true
 		}
+		return common.WrapTableInfo(event.SchemaNames[i], info), false
 	}
 	log.Panic("should not reach here", zap.Int64("tableID", tableID))
 	return nil, false
@@ -2796,6 +2896,11 @@ func buildDDLEventForRenameTable(rawEvent *PersistedDDLEvent, tableFilter filter
 			return commonEvent.DDLEvent{}, false, err
 		}
 	}
+	// System schemas aren't replicated. Retire the source dispatchers
+	// without executing SQL against a potentially absent BR schema.
+	systemTarget := filter.IsSysSchema(rawEvent.SchemaName)
+	ignoreCurrentTable = ignoreCurrentTable || systemTarget
+	ddlEvent.NotSync = notSyncPrevTable || systemTarget
 	if rawEvent.TableInfo != nil && rawEvent.TableInfo.IsView() {
 		// Views have no physical dispatcher. Only the table trigger participates
 		// in the barrier, as it does for DROP VIEW.
@@ -2806,7 +2911,6 @@ func buildDDLEventForRenameTable(rawEvent *PersistedDDLEvent, tableFilter filter
 		if ignorePrevTable {
 			ddlEvent.Err = cerror.ErrSyncRenameTableFailed.GenWithStackByArgs(rawEvent.TableID, rawEvent.Query).Error()
 		}
-		ddlEvent.NotSync = notSyncPrevTable
 		return ddlEvent, true, nil
 	}
 	if isPartitionTable(rawEvent.TableInfo) {
@@ -2931,8 +3035,6 @@ func buildDDLEventForRenameTable(rawEvent *PersistedDDLEvent, tableFilter filter
 				zap.Int64("tableID", rawEvent.TableID))
 		}
 	}
-	// For rename table, we only set NotSync to true when the previous table is filtered.
-	ddlEvent.NotSync = notSyncPrevTable
 	return ddlEvent, true, err
 }
 
@@ -3203,182 +3305,106 @@ func buildDDLEventForRenameTables(rawEvent *PersistedDDLEvent, tableFilter filte
 	}
 	var addNames, dropNames, notSyncDropNames []commonEvent.SchemaTableName
 	allFiltered := true
+	hasUserTarget := false
 	resultQuerys := make([]string, 0)
 	tableInfos := make([]*common.TableInfo, 0)
 	blockedTableNames := make([]commonEvent.SchemaTableName, 0)
 	if len(querys) != len(rawEvent.MultipleTableInfos) {
 		log.Panic("rename tables length is not equal table infos", zap.Any("querys", querys), zap.Any("tableInfos", rawEvent.MultipleTableInfos))
 	}
-	for i, tableInfo := range rawEvent.MultipleTableInfos {
-		ignorePrevTable, ignoreCurrentTable := false, false
-		notSyncPrevTable := false
-		if tableInfo != nil {
-			ignorePrevTable, notSyncPrevTable, err = filterDDL(
-				tableFilter, rawEvent.ExtraSchemaNames[i], rawEvent.ExtraTableNames[i], rawEvent.Query, model.ActionType(rawEvent.Type), tableInfo, rawEvent.StartTs)
-			if err != nil {
-				return commonEvent.DDLEvent{}, false, err
+	// Filter every pair independently. A temporary name outside the filter
+	// can already be occupied downstream, even when both final names match.
+	// Track the original owner for scheduling and whether any SQL from
+	// its chain needs a downstream user table.
+	key := func(schema, table string) [2]string {
+		return [2]string{strings.ToLower(schema), strings.ToLower(table)}
+	}
+	type renameOrigin struct {
+		first   int
+		emitted bool
+	}
+	pending := make(map[[2]string]renameOrigin)
+	for i, info := range rawEvent.MultipleTableInfos {
+		old := commonEvent.SchemaTableName{SchemaName: rawEvent.ExtraSchemaNames[i], TableName: rawEvent.ExtraTableNames[i]}
+		schema := rawEvent.SchemaNames[i]
+		query := strings.TrimSuffix(querys[i], ";")
+		if info.ID == InvalidTableID && !strings.HasSuffix(querys[i], common.QuoteSchema(schema, info.Name.O)+";") {
+			// Older records repeated the final name on intermediate hops.
+			pair, ok := parseRenameTableQueryInfo(querys[i])
+			if !ok {
+				return commonEvent.DDLEvent{}, false, cerror.ErrTiDBUnexpectedJobMeta.GenWithStackByArgs()
 			}
-			ignoreCurrentTable, _, err = filterDDL(
-				tableFilter, rawEvent.SchemaNames[i], tableInfo.Name.O, rawEvent.Query, model.ActionType(rawEvent.Type), tableInfo, rawEvent.StartTs)
-			if err != nil {
-				return commonEvent.DDLEvent{}, false, err
-			}
+			hop := *info
+			hop.Name = parser_model.NewCIStr(pair.newTableName)
+			info = &hop
 		}
-		if ignorePrevTable && ignoreCurrentTable {
+		ignorePrev, notSync, err := filterDDL(tableFilter, old.SchemaName, old.TableName,
+			query, model.ActionRenameTables, info, rawEvent.StartTs)
+		if err != nil {
+			return commonEvent.DDLEvent{}, false, err
+		}
+		ignored, _, err := filterDDL(tableFilter, schema, info.Name.O, query, model.ActionRenameTables, info, rawEvent.StartTs)
+		if err != nil {
+			return commonEvent.DDLEvent{}, false, err
+		}
+		systemTarget := filter.IsSysSchema(schema)
+		ignored = ignored || systemTarget
+		oldKey := key(old.SchemaName, old.TableName)
+		origin, continued := pending[oldKey]
+		delete(pending, oldKey)
+		if ignorePrev && !ignored {
+			ddlEvent.Err = cerror.ErrSyncRenameTableFailed.GenWithStackByArgs(rawEvent.TableID, rawEvent.Query).Error()
+			allFiltered = false
 			continue
+		}
+		if !continued && ignorePrev {
+			continue
+		}
+		if !continued {
+			origin.first = i
 		}
 		allFiltered = false
-		if tableInfo != nil && tableInfo.IsView() {
-			if ignorePrevTable {
-				ddlEvent.Err = cerror.ErrSyncRenameTableFailed.GenWithStackByArgs(tableInfo.ID, rawEvent.Query).Error()
-			} else if !notSyncPrevTable {
-				resultQuerys = append(resultQuerys, querys[i])
-				tableInfos = append(tableInfos, common.WrapTableInfo(rawEvent.SchemaNames[i], tableInfo))
-				// GetEvents uses DropName to recover the source identity of each
-				// emitted rename. Do not add the view to the physical table names.
-				dropNames = append(dropNames, commonEvent.SchemaTableName{
-					SchemaName: rawEvent.ExtraSchemaNames[i],
-					TableName:  rawEvent.ExtraTableNames[i],
-				})
-			}
+		if !ignorePrev && !notSync {
+			resultQuerys = append(resultQuerys, querys[i])
+			tableInfos = append(tableInfos, common.WrapTableInfo(schema, info))
+			// GetEvents indexes DropName in emitted SQL order.
+			dropNames = append(dropNames, old)
+			origin.emitted = true
+		} else if !ignorePrev && !info.IsView() {
+			notSyncDropNames = append(notSyncDropNames, old)
+		}
+		if info.ID == InvalidTableID {
+			pending[key(schema, info.Name.O)] = origin
 			continue
 		}
-		if isPartitionTable(tableInfo) {
-			allPhysicalIDs := getAllPartitionIDs(tableInfo)
-			if !ignorePrevTable {
-				if !notSyncPrevTable {
-					// only when the previous table is not filtered and not NotSync, we add the query and table info
-					// to the DDLEvent. otherwise, we just skip it.
-					resultQuerys = append(resultQuerys, querys[i])
-					tableInfos = append(tableInfos, common.WrapTableInfo(rawEvent.SchemaNames[i], tableInfo))
-				}
-				blockedTableNames = append(blockedTableNames, commonEvent.SchemaTableName{
-					SchemaName: rawEvent.ExtraSchemaNames[i],
-					TableName:  rawEvent.ExtraTableNames[i],
-				})
-				if tableInfo.ID != InvalidTableID {
-					ddlEvent.BlockedTables.TableIDs = append(ddlEvent.BlockedTables.TableIDs, allPhysicalIDs...)
-				}
-				if !ignoreCurrentTable {
-					// check whether schema change
-					if rawEvent.ExtraSchemaIDs[i] != rawEvent.SchemaIDs[i] && tableInfo.ID != InvalidTableID {
-						for _, id := range allPhysicalIDs {
-							ddlEvent.UpdatedSchemas = append(ddlEvent.UpdatedSchemas, commonEvent.SchemaIDChange{
-								TableID:     id,
-								OldSchemaID: rawEvent.ExtraSchemaIDs[i],
-								NewSchemaID: rawEvent.SchemaIDs[i],
-							})
-						}
-					}
-					addNames = append(addNames, commonEvent.SchemaTableName{
-						SchemaName: rawEvent.SchemaNames[i],
-						TableName:  tableInfo.Name.O,
-					})
-					dropNames = append(dropNames, commonEvent.SchemaTableName{
-						SchemaName: rawEvent.ExtraSchemaNames[i],
-						TableName:  rawEvent.ExtraTableNames[i],
-					})
-				} else {
-					// the table is filtered out after rename table, we need drop the table
-					if ddlEvent.NeedDroppedTables == nil {
-						ddlEvent.NeedDroppedTables = &commonEvent.InfluencedTables{
-							InfluenceType: commonEvent.InfluenceTypeNormal,
-						}
-					}
-					if tableInfo.ID != InvalidTableID {
-						ddlEvent.NeedDroppedTables.TableIDs = append(ddlEvent.NeedDroppedTables.TableIDs, allPhysicalIDs...)
-					}
-					dropNames = append(dropNames, commonEvent.SchemaTableName{
-						SchemaName: rawEvent.ExtraSchemaNames[i],
-						TableName:  rawEvent.ExtraTableNames[i],
-					})
-				}
-			} else if !ignoreCurrentTable {
-				// ignorePrevTable & !ignoreCurrentTable is not allowed as in: https://docs.pingcap.com/tidb/dev/ticdc-ddl
-				ddlEvent.Err = cerror.ErrSyncRenameTableFailed.GenWithStackByArgs(rawEvent.TableID, rawEvent.Query).Error()
-			} else {
-				// if the table is both filtered out before and after rename table, ignore
-			}
-			if tableID != 0 {
-				// This ddl event is for the dispatcher corresponding to tableID,
-				// so we should set the table info in DDLEvent to the table info of tableID.
-				// Otherwise, the table info in DDLEvent is always the first table info in rename tables.
-				// And dispatcher only checks TableInfo instead of MultipleTableInfos for now, even it's a multi-table DDL.
-				// tableID will be a physical table ID if the table is a partition table.
-				// So here we need to check whether tableID is in allPhysicalIDs.
-				// If we find it, we set the TableInfo in DDLEvent to the table info of tableID.
-				for _, id := range allPhysicalIDs {
-					if id == tableID {
-						ddlEvent.TableInfo = common.WrapTableInfo(rawEvent.SchemaNames[i], tableInfo)
-						break
-					}
-				}
-			}
-		} else {
-			if !ignorePrevTable {
-				if !notSyncPrevTable {
-					// only when the previous table is not filtered and not NotSync, we add the query and table info
-					// to the DDLEvent. otherwise, we just skip it.
-					resultQuerys = append(resultQuerys, querys[i])
-					tableInfos = append(tableInfos, common.WrapTableInfo(rawEvent.SchemaNames[i], tableInfo))
-				}
-				blockedTableNames = append(blockedTableNames, commonEvent.SchemaTableName{
-					SchemaName: rawEvent.ExtraSchemaNames[i],
-					TableName:  rawEvent.ExtraTableNames[i],
-				})
-				if tableInfo.ID != InvalidTableID {
-					ddlEvent.BlockedTables.TableIDs = append(ddlEvent.BlockedTables.TableIDs, tableInfo.ID)
-				}
-				if !ignoreCurrentTable {
-					if rawEvent.ExtraSchemaIDs[i] != rawEvent.SchemaIDs[i] && tableInfo.ID != InvalidTableID {
-						ddlEvent.UpdatedSchemas = append(ddlEvent.UpdatedSchemas, commonEvent.SchemaIDChange{
-							TableID:     tableInfo.ID,
-							OldSchemaID: rawEvent.ExtraSchemaIDs[i],
-							NewSchemaID: rawEvent.SchemaIDs[i],
-						})
-					}
-					addNames = append(addNames, commonEvent.SchemaTableName{
-						SchemaName: rawEvent.SchemaNames[i],
-						TableName:  tableInfo.Name.O,
-					})
-					dropNames = append(dropNames, commonEvent.SchemaTableName{
-						SchemaName: rawEvent.ExtraSchemaNames[i],
-						TableName:  rawEvent.ExtraTableNames[i],
-					})
-				} else {
-					// the table is filtered out after rename table, we need drop the table
-					if ddlEvent.NeedDroppedTables == nil {
-						ddlEvent.NeedDroppedTables = &commonEvent.InfluencedTables{
-							InfluenceType: commonEvent.InfluenceTypeNormal,
-						}
-					}
-					if tableInfo.ID != InvalidTableID {
-						ddlEvent.NeedDroppedTables.TableIDs = append(ddlEvent.NeedDroppedTables.TableIDs, tableInfo.ID)
-					}
-					dropNames = append(dropNames, commonEvent.SchemaTableName{
-						SchemaName: rawEvent.ExtraSchemaNames[i],
-						TableName:  rawEvent.ExtraTableNames[i],
-					})
-				}
-			} else if !ignoreCurrentTable {
-				// ignorePrevTable & !ignoreCurrentTable is not allowed as in: https://docs.pingcap.com/tidb/dev/ticdc-ddl
-				ddlEvent.Err = cerror.ErrSyncRenameTableFailed.GenWithStackByArgs(rawEvent.TableID, rawEvent.Query).Error()
-			} else {
-				// ignore
-			}
-			if tableID != 0 {
-				// Here we set TableInfo to the table info of tableID.
-				// tableID is a normal table ID if the table is not a partition table.
-				if tableInfo.ID == tableID {
-					ddlEvent.TableInfo = common.WrapTableInfo(rawEvent.SchemaNames[i], tableInfo)
-				}
-			}
+		if !systemTarget && origin.emitted {
+			hasUserTarget = true
 		}
-		if !ignorePrevTable && notSyncPrevTable {
-			// Keep the first DropName entries aligned with the emitted queries.
-			// Ignored SQL still carries the table's name lifecycle change.
-			notSyncDropNames = append(notSyncDropNames, dropNames[len(dropNames)-1])
-			dropNames = dropNames[:len(dropNames)-1]
+		if info.IsView() {
+			continue
+		}
+		first := origin.first
+		original := commonEvent.SchemaTableName{SchemaName: rawEvent.ExtraSchemaNames[first], TableName: rawEvent.ExtraTableNames[first]}
+		blockedTableNames = append(blockedTableNames, original)
+		ids := catalogPhysicalIDs(info)
+		ddlEvent.BlockedTables.TableIDs = append(ddlEvent.BlockedTables.TableIDs, ids...)
+		if tableID != common.DDLSpanTableID && slices.Contains(ids, tableID) {
+			ddlEvent.TableInfo = common.WrapTableInfo(schema, info)
+		}
+		if ignored {
+			if ddlEvent.NeedDroppedTables == nil {
+				ddlEvent.NeedDroppedTables = &commonEvent.InfluencedTables{InfluenceType: commonEvent.InfluenceTypeNormal}
+			}
+			ddlEvent.NeedDroppedTables.TableIDs = append(ddlEvent.NeedDroppedTables.TableIDs, ids...)
+			continue
+		}
+		addNames = append(addNames, commonEvent.SchemaTableName{SchemaName: schema, TableName: info.Name.O})
+		if rawEvent.ExtraSchemaIDs[first] != rawEvent.SchemaIDs[i] {
+			for _, id := range ids {
+				ddlEvent.UpdatedSchemas = append(ddlEvent.UpdatedSchemas, commonEvent.SchemaIDChange{
+					TableID: id, OldSchemaID: rawEvent.ExtraSchemaIDs[first], NewSchemaID: rawEvent.SchemaIDs[i],
+				})
+			}
 		}
 	}
 	if allFiltered {
@@ -3394,9 +3420,9 @@ func buildDDLEventForRenameTables(rawEvent *PersistedDDLEvent, tableFilter filte
 	ddlEvent.Query = strings.Join(resultQuerys, "")
 	ddlEvent.BlockedTableNames = blockedTableNames
 	ddlEvent.MultipleTableInfos = tableInfos
-	// For rename tables, we don't set NotSync, because we have already filter out the querys and multiple table infos which are NotSync.
-	// So here we just set NotSync to false.
-	ddlEvent.NotSync = false
+	// Keep the batch atomic when it moves user tables. If all emitted
+	// chains end in system schemas, only the retirement schedule applies.
+	ddlEvent.NotSync = len(resultQuerys) > 0 && !hasUserTarget
 	return ddlEvent, true, err
 }
 
@@ -3413,6 +3439,9 @@ func buildDDLEventForCreateTables(rawEvent *PersistedDDLEvent, tableFilter filte
 	logicalTableCount := 0
 	allFiltered := true
 	for _, info := range rawEvent.MultipleTableInfos {
+		if info.Mode == model.TableModeRestore {
+			continue
+		}
 		if tableFilter != nil && tableFilter.ShouldDiscardDDL(
 			rawEvent.SchemaName, info.Name.O, model.ActionType(rawEvent.Type), common.WrapTableInfo(rawEvent.SchemaName, info)) {
 			continue
@@ -3443,6 +3472,9 @@ func buildDDLEventForCreateTables(rawEvent *PersistedDDLEvent, tableFilter filte
 	resultQuerys := make([]string, 0, logicalTableCount)
 	tableInfos := make([]*common.TableInfo, 0, logicalTableCount)
 	for i, info := range rawEvent.MultipleTableInfos {
+		if info.Mode == model.TableModeRestore {
+			continue
+		}
 		filtered, notSync := false, false
 		if tableFilter != nil {
 			filtered, notSync, err = filterDDL(

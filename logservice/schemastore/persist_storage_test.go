@@ -2514,6 +2514,10 @@ func TestApplyDDLJobs(t *testing.T) {
 
 			dbPath := fmt.Sprintf("/tmp/testdb-%s", t.Name())
 			pStorage := newPersistentStorageForTest(dbPath, tt.initailDBInfos)
+			// The fixtures use clustered primary keys without additional unique indexes.
+			for _, table := range tt.tableMap {
+				table.HasPKOrNotNullUK, table.Splitable = true, true
+			}
 			checkState := func(fromDisk bool) {
 				if (tt.tableMap != nil && !reflect.DeepEqual(tt.tableMap, pStorage.tableMap)) ||
 					(tt.tableMap == nil && len(pStorage.tableMap) != 0) {
@@ -4010,6 +4014,31 @@ func TestBuildPersistedDDLEventEscapesIdentifiers(t *testing.T) {
 			"ALTER TABLE `part``db`.`pt``x` EXCHANGE PARTITION `p``0` WITH TABLE `normal``db`.`normal``t` WITHOUT VALIDATION",
 			ddl.Query)
 	})
+}
+
+func TestRenameSwapKeepsOnlyFinalTableNames(t *testing.T) {
+	job := buildRenameTablesJobForTest(
+		[]int64{1, 2, 1}, []int64{1, 1, 2}, []int64{20, 30, 20},
+		[]string{"shop", "archive", "shop"}, []string{"a", "b", "tmp"}, []string{"tmp", "a", "b"}, 100)
+	job.Query = "RENAME TABLE shop.a TO shop.tmp, archive.b TO shop.a, shop.tmp TO archive.b"
+	job.SchemaID, job.SchemaName, job.TableID = 2, "archive", 20
+	// TiDB can repeat the last definition for the intermediate pair.
+	job.BinlogInfo.MultipleTableInfos[0].Name = parser_model.NewCIStr("b")
+	raw, err := buildPersistedDDLEventForRenameTables(buildPersistedDDLEventFuncArgs{
+		job: job, databaseMap: map[int64]*BasicDatabaseInfo{1: {Name: "shop"}, 2: {Name: "archive"}},
+	})
+	require.NoError(t, err)
+	event, ok, err := buildDDLEventForRenameTables(&raw, nil, common.DDLSpanTableID)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Len(t, event.GetEvents(), 3)
+	store := commonEvent.NewTableSchemaStore(nil, common.KafkaSinkType)
+	store.AddEvent(&event)
+	store.GetAllTableNames(100)
+	require.ElementsMatch(t, []*commonEvent.SchemaTableName{
+		{SchemaName: "shop", TableName: "a"},
+		{SchemaName: "archive", TableName: "b"},
+	}, store.GetAllTableNames(101))
 }
 
 func TestBuildDDLEventForRenameTablesForPartitionTable(t *testing.T) {

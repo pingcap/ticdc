@@ -362,6 +362,18 @@ func (s *Sink) WriteBlockEvent(event commonEvent.BlockEvent) error {
 	switch event.GetType() {
 	case commonEvent.TypeDDLEvent:
 		ddl := event.(*commonEvent.DDLEvent)
+		if ddl.NotSync {
+			// Commit admissions with the trigger so a replay cannot overwrite
+			// a newer table-only DDL. Leave other barrier participants alone.
+			err = s.ddlWriter.FlushDDLTs(&commonEvent.DDLEvent{
+				FinishedTs: ddl.FinishedTs,
+				BlockedTables: &commonEvent.InfluencedTables{
+					InfluenceType: commonEvent.InfluenceTypeNormal, TableIDs: []int64{common.DDLSpanTableID},
+				},
+				NeedAddedTables: ddl.NeedAddedTables,
+			})
+			break
+		}
 		// a BDR mode cluster, TiCDC can receive DDLs from all roles of TiDB.
 		// However, CDC only executes the DDLs from the TiDB that has BDRRolePrimary role.
 		if s.bdrMode && ddl.BDRMode != string(ast.BDRRolePrimary) {

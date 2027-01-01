@@ -14,6 +14,8 @@
 package event
 
 import (
+	"maps"
+	"slices"
 	"sync"
 
 	"github.com/pingcap/log"
@@ -180,27 +182,30 @@ func (s *TableNameStore) GetAllTableNames(ts uint64) []*SchemaTableName {
 	tableNames := make([]*SchemaTableName, 0)
 	s.latestTableNameChanges.mutex.Lock()
 	if len(s.latestTableNameChanges.m) > 0 {
-		// update the existingTables with the latest table changes <= ts
-		for commitTs, tableNameChange := range s.latestTableNameChanges.m {
+		// A name may be dropped and recreated between checkpoints.
+		for _, commitTs := range slices.Sorted(maps.Keys(s.latestTableNameChanges.m)) {
 			if commitTs <= ts {
+				tableNameChange := s.latestTableNameChanges.m[commitTs]
 				if tableNameChange.DropDatabaseName != "" {
 					tableNames = append(tableNames, &SchemaTableName{
 						SchemaName: tableNameChange.DropDatabaseName,
 					})
 					delete(s.existingTables, tableNameChange.DropDatabaseName)
 				} else {
-					for _, addName := range tableNameChange.AddName {
-						if s.existingTables[addName.SchemaName] == nil {
-							s.existingTables[addName.SchemaName] = make(map[string]*SchemaTableName, 0)
-						}
-						s.existingTables[addName.SchemaName][addName.TableName] = &addName
-					}
+					// A single RENAME TABLE can reuse a source name for another
+					// table. Remove the old owners before adding the final names.
 					for _, dropName := range tableNameChange.DropName {
 						tableNames = append(tableNames, &dropName)
 						delete(s.existingTables[dropName.SchemaName], dropName.TableName)
 						if len(s.existingTables[dropName.SchemaName]) == 0 {
 							delete(s.existingTables, dropName.SchemaName)
 						}
+					}
+					for _, addName := range tableNameChange.AddName {
+						if s.existingTables[addName.SchemaName] == nil {
+							s.existingTables[addName.SchemaName] = make(map[string]*SchemaTableName, 0)
+						}
+						s.existingTables[addName.SchemaName][addName.TableName] = &addName
 					}
 				}
 				delete(s.latestTableNameChanges.m, commitTs)

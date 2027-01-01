@@ -72,7 +72,9 @@ func TestDDLJobFetcherSubscribesWithHighPriority(t *testing.T) {
 	)
 
 	require.NoError(t, fetcher.run(1))
-	require.Equal(t, []logpuller.ScanPriorityLevel{logpuller.ScanPriorityHigh}, subClient.priorities)
+	require.Equal(t,
+		[]logpuller.ScanPriorityLevel{logpuller.ScanPriorityHigh, logpuller.ScanPriorityHigh},
+		subClient.priorities)
 }
 
 func TestAdvanceSchemaStoreResolvedTs(t *testing.T) {
@@ -162,19 +164,21 @@ func TestAdvanceSchemaStoreResolvedTs(t *testing.T) {
 }
 
 func TestGetAllDDLSpan(t *testing.T) {
-	// Scenario: TiCDC now watches only tidb_ddl_job after TiDB normalized
-	// create-table DDL delivery back onto the job table. Next Gen requires a
-	// non-default keyspace ID, while Classic keeps using the default keyspace.
-	// Steps: build the watched spans for a keyspace valid in the active kernel
-	// and verify there is exactly one subscription span for tidb_ddl_job.
 	keyspaceID := common.DefaultKeyspaceID
 	if kerneltype.IsNextGen() {
 		keyspaceID = 1
 	}
 	spans, err := getAllDDLSpan(keyspaceID)
 	require.NoError(t, err)
-	require.Len(t, spans, 1)
+	require.Len(t, spans, 2)
 	require.Equal(t, int64(common.JobTableID), spans[0].TableID)
+	require.Equal(t, keyspaceID, spans[1].KeyspaceID)
+	var prefix []byte
+	if kerneltype.IsNextGen() {
+		prefix = []byte{'x', 0, 0, 1}
+	}
+	require.Equal(t, common.ToComparableKey(append(prefix, schemaDiffStart...)), spans[1].StartKey)
+	require.Equal(t, common.ToComparableKey(append(prefix, schemaDiffEnd...)), spans[1].EndKey)
 }
 
 func TestDDLJobFetcherInputLegacyFormat(t *testing.T) {
@@ -182,7 +186,7 @@ func TestDDLJobFetcherInputLegacyFormat(t *testing.T) {
 		ID:         100,
 		Type:       model.ActionCreateTable,
 		State:      model.JobStateDone,
-		BinlogInfo: &model.HistoryInfo{},
+		BinlogInfo: &model.HistoryInfo{SchemaVersion: 1},
 	}
 	rawJob, err := job.Encode(true)
 	require.NoError(t, err)
@@ -206,6 +210,22 @@ func TestDDLJobFetcherInputLegacyFormat(t *testing.T) {
 	require.Equal(t, int64(100), cached[0].Job.ID)
 }
 
+func TestDDLJobFetcherSkipsNoOpJob(t *testing.T) {
+	job := &model.Job{
+		Type:       model.ActionAddColumn,
+		State:      model.JobStateDone,
+		BinlogInfo: &model.HistoryInfo{},
+	}
+	rawJob, err := job.Encode(true)
+	require.NoError(t, err)
+	fetcher := &ddlJobFetcher{cacheDDLEvent: func(DDLJobWithCommitTs) {
+		t.Fatal("a no-op job should not enter the DDL cache")
+	}}
+	fetcher.input([]common.RawKVEntry{
+		{OpType: common.OpTypePut, Key: []byte("mDDLJobList"), Value: rawJob, CRTs: 100},
+	}, nil)
+}
+
 func TestDDLJobFetcherInputJobTableFormat(t *testing.T) {
 	helper := commonEvent.NewEventTestHelperWithPrivateStore(t)
 	t.Cleanup(helper.Close)
@@ -215,7 +235,7 @@ func TestDDLJobFetcherInputJobTableFormat(t *testing.T) {
 		State:      model.JobStateDone,
 		SchemaID:   10,
 		TableID:    20,
-		BinlogInfo: &model.HistoryInfo{},
+		BinlogInfo: &model.HistoryInfo{SchemaVersion: 1},
 	}
 	rawJob, err := job.Encode(true)
 	require.NoError(t, err)
