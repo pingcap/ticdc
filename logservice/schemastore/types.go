@@ -70,7 +70,7 @@ type PersistedDDLEvent struct {
 	Query         string `msg:"query"`
 	OriginalQuery string `msg:"original_query"`
 	// OriginalQueries holds the upstream CREATE statements without batch separators,
-	// in MultipleTableInfos order. Older records fall back to the job query.
+	// in base table order, skipping views. Older records fall back to the job query.
 	OriginalQueries []string `msg:"original_queries"`
 	SchemaVersion   int64    `msg:"schema_version"`
 	FinishedTs      uint64   `msg:"finished_ts"`

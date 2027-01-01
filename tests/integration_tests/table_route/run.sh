@@ -438,13 +438,20 @@ function run_flashback_database_case() {
 }
 
 function verify_view_name_filter() {
-	# The filter excludes mixedview, but both DDLs must match the catalog name MixedView.
-	local view_count_sql="SELECT COUNT(*) AS view_count FROM information_schema.views
-		WHERE table_schema = 'target_db' AND BINARY table_name = 'MixedView_routed';"
+	# The filter excludes the lowercase spellings used in RENAME and DROP.
+	local count_views="SELECT COUNT(*) AS view_count FROM information_schema.views WHERE table_schema = 'target_db'"
+	local original_view="$count_views AND BINARY table_name = 'MixedView_routed';"
+	local renamed_view="$count_views AND BINARY table_name = 'RenamedView_routed';"
+
 	run_sql "CREATE VIEW source_db.MixedView AS SELECT id FROM source_db.users;" "$UP_TIDB_HOST" "$UP_TIDB_PORT"
-	ensure_downstream_contains "$view_count_sql" "view_count: 1"
-	run_sql "DROP VIEW source_db.mixedview;" "$UP_TIDB_HOST" "$UP_TIDB_PORT"
-	ensure_downstream_contains "$view_count_sql" "view_count: 0"
+	ensure_downstream_contains "$original_view" "view_count: 1"
+
+	run_sql "RENAME TABLE source_db.mixedview TO source_db.RenamedView;" "$UP_TIDB_HOST" "$UP_TIDB_PORT"
+	ensure_downstream_contains "$renamed_view" "view_count: 1"
+	ensure_downstream_contains "$original_view" "view_count: 0"
+
+	run_sql "DROP VIEW source_db.renamedview;" "$UP_TIDB_HOST" "$UP_TIDB_PORT"
+	ensure_downstream_contains "$renamed_view" "view_count: 0"
 }
 
 function run_mysql() {

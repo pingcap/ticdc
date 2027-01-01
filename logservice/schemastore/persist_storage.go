@@ -833,12 +833,10 @@ func isAddFullTextIndexDDL(job *model.Job) bool {
 
 func (p *persistentStorage) handleDDLJob(job *model.Job) error {
 	if job.Type == model.ActionCreateTables {
-		// BR can batch views and writable sequences with protected tables.
-		// Only base tables participate in the physical table lifecycle.
-		nonPhysical := func(info *model.TableInfo) bool { return !info.IsBaseTable() }
+		// BR can batch tables, views and sequences. Keep views for catalog replay.
 		infos := job.BinlogInfo.MultipleTableInfos
-		if slices.ContainsFunc(infos, nonPhysical) {
-			job.BinlogInfo.MultipleTableInfos = slices.DeleteFunc(slices.Clone(infos), nonPhysical)
+		if slices.ContainsFunc(infos, (*model.TableInfo).IsSequence) {
+			job.BinlogInfo.MultipleTableInfos = slices.DeleteFunc(slices.Clone(infos), (*model.TableInfo).IsSequence)
 		}
 		if len(job.BinlogInfo.MultipleTableInfos) == 0 {
 			return nil
@@ -901,9 +899,8 @@ func (p *persistentStorage) handleDDLJob(job *model.Job) error {
 		return err
 	}
 
-	// Bind view dependencies to the catalog at this DDL's commit, before storing
-	// the SQL. Current in-memory metadata omits newly created views, and replay
-	// must not depend on the latest catalog or on a changefeed's route rules.
+	// Bind view dependencies at commit time so replay uses the same names
+	// even if a referenced table or view is later renamed or dropped.
 	// A marked BR view is never sent to the sink. Its sources may be restored later.
 	if job.Type == model.ActionCreateView && !ddlEvent.BRMetadataOnly &&
 		ddlEvent.TableInfo != nil && ddlEvent.TableInfo.View != nil {
@@ -963,6 +960,7 @@ func (p *persistentStorage) applyPersistedDDL(ddlEvent *PersistedDDLEvent) {
 	handler.iterateEventTablesFunc(iterateEventTablesFuncArgs{
 		event:        ddlEvent,
 		databaseMap:  p.databaseMap,
+		tableMap:     p.tableMap,
 		partitionMap: p.partitionMap,
 		apply: func(tableIDs ...int64) {
 			for _, tableID := range tableIDs {
@@ -993,7 +991,7 @@ func (p *persistentStorage) applyPersistedDDL(ddlEvent *PersistedDDLEvent) {
 // before persisting any part of a rename. Requires p.mu.
 func (p *persistentStorage) checkRenameSources(event *PersistedDDLEvent) error {
 	check := func(info *model.TableInfo, source string) error {
-		if info.ID != InvalidTableID && !info.IsView() && !filter.IsSysSchema(source) && p.tableMap[info.ID] == nil {
+		if info.ID != InvalidTableID && !filter.IsSysSchema(source) && p.tableMap[info.ID] == nil {
 			return errors.ErrSchemaStorageTableMiss.GenWithStackByArgs(info.ID)
 		}
 		return nil
@@ -1031,9 +1029,6 @@ func (p *persistentStorage) checkDDLMetadata(job *model.Job) error {
 		model.ActionCreateView, model.ActionDropView, model.ActionRenameTable:
 		// These jobs carry their own metadata. A rename can introduce a
 		// table whose creation in a system schema was filtered out.
-		return nil
-	}
-	if info := job.BinlogInfo.TableInfo; info != nil && info.IsView() {
 		return nil
 	}
 	return errors.ErrSchemaStorageTableMiss.GenWithStackByArgs(job.TableID)

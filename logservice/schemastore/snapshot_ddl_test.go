@@ -68,17 +68,21 @@ func TestPitrSnapshotCreateBatchRetry(t *testing.T) {
 		dbInfo: &model.DBInfo{ID: 100, Name: ast.NewCIStr("shop")},
 		tables: []*model.TableInfo{newEligibleTableInfoForTest(20, "a")},
 	}})
-	// BR retries the whole batch. TiDB only includes the newly created table.
+	// BR retries the whole batch. TiDB omits the existing table a from the job.
 	job := buildCreateTablesJobForTest(100, []int64{21}, []string{"b"}, 101)
-	job.BinlogInfo.MultipleTableInfos = append(job.BinlogInfo.MultipleTableInfos,
-		&model.TableInfo{ID: 23, Name: ast.NewCIStr("v"), View: &model.ViewInfo{}})
-	job.Query = first + ";/*from(br)*/CREATE SEQUENCE seq;" + last + ";/*from(br)*/CREATE VIEW v AS SELECT 1"
+	seq := &model.TableInfo{ID: 24, Name: ast.NewCIStr("seq"), Sequence: &model.SequenceInfo{}}
+	view := &model.TableInfo{ID: 23, Name: ast.NewCIStr("OrderView"), View: &model.ViewInfo{}}
+	job.BinlogInfo.MultipleTableInfos = append([]*model.TableInfo{seq, view}, job.BinlogInfo.MultipleTableInfos...)
+	job.Query = first + ";/*from(br)*/CREATE SEQUENCE seq;/*from(br)*/CREATE VIEW OrderView AS SELECT 1;" + last
 	job.SchemaName = "shop"
 	require.NoError(t, p.handleDDLJob(job))
+	assertViewInCatalog(t, p, 100, view.ID, view.Name.O)
 	require.NoError(t, p.close())
 	p = loadPersistentStorageFromPathForTest(path, 101)
 	defer p.close()
-	require.NotContains(t, p.tableMap, int64(23))
+	require.NotContains(t, p.tableMap, seq.ID)
+	assertViewInCatalog(t, p, 100, view.ID, view.Name.O)
+	assertPhysicalTableIDs(t, p, 101, []int64{20, 21})
 	events, err := p.fetchTableTriggerDDLEvents(nil, nil, 0, 101, 10)
 	require.NoError(t, err)
 	require.Len(t, events, 1)
@@ -97,6 +101,25 @@ func TestPitrSnapshotCreateBatchRetry(t *testing.T) {
 		require.Error(t, p.handleDDLJob(job))
 		require.NotContains(t, p.tableMap, int64(22))
 	}
+}
+
+func TestPitrSnapshotViewOnlyBatch(t *testing.T) {
+	path := t.TempDir()
+	p := newPersistentStorageForTest(path, []mockDBInfo{{
+		dbInfo: &model.DBInfo{ID: 100, Name: ast.NewCIStr("shop")},
+	}})
+	job := buildCreateTablesJobForTest(100, []int64{21}, []string{"OrderView"}, 101)
+	job.BinlogInfo.MultipleTableInfos[0].View = &model.ViewInfo{}
+	job.Query = "/*from(br)*/CREATE VIEW OrderView AS SELECT 1"
+	job.SchemaName = "shop"
+	require.NoError(t, p.handleDDLJob(job))
+	require.NoError(t, p.close())
+	p = loadPersistentStorageFromPathForTest(path, 101)
+	defer p.close()
+	assertViewInCatalog(t, p, 100, 21, "OrderView")
+	events, err := p.fetchTableTriggerDDLEvents(nil, nil, 0, 101, 10)
+	require.NoError(t, err)
+	require.Empty(t, events)
 }
 
 func TestPitrSnapshotCreateIsMetadataOnly(t *testing.T) {
@@ -149,6 +172,8 @@ func TestPitrSnapshotSingleView(t *testing.T) {
 	ts := job.BinlogInfo.FinishedTS
 	p = loadPersistentStorageFromPathForTest(path, ts+1)
 	defer p.close()
+	assertViewInCatalog(t, p, ordinary.SchemaID, ordinary.TableID, "ordinary")
+	assertViewInCatalog(t, p, job.SchemaID, job.TableID, "restored")
 	events, err := p.fetchTableTriggerDDLEvents(nil, nil, ordinary.BinlogInfo.FinishedTS-1, ts, 10)
 	require.NoError(t, err)
 	require.Len(t, events, 2)

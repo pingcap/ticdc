@@ -32,7 +32,7 @@ func hasBRCreateMarker(query string) bool {
 // BR generates the entire batch in one session. OnExistIgnore preserves
 // the SQL but omits existing tables from the job. Match new tables in order
 // without guessing a separate SQL mode for each missing entry.
-func parseBRCreateBatch(job *model.Job) ([]ast.StmtNode, bool) {
+func parseBRCreateBatch(job *model.Job, tables []*model.TableInfo) ([]ast.StmtNode, bool) {
 	if job.SchemaName == "" || !hasBRCreateMarker(job.Query) {
 		return nil, false
 	}
@@ -42,7 +42,6 @@ func parseBRCreateBatch(job *model.Job) ([]ast.StmtNode, bool) {
 	if err != nil {
 		return nil, false
 	}
-	tables := job.BinlogInfo.MultipleTableInfos
 	n := 0
 	for _, stmt := range stmts {
 		if !hasBRCreateMarker(stmt.OriginalText()) {

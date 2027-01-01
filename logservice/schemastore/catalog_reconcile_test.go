@@ -71,6 +71,8 @@ func TestPitrCatalogReconcileScopeAndReplay(t *testing.T) {
 	require.NoError(t, m.DropTableOrView(100, 101))
 	require.NoError(t, m.DropTableOrView(100, 102))
 	require.NoError(t, m.CreateTableOrView(100, newEligibleTableInfoForTest(111, "same_name")))
+	view := &model.TableInfo{ID: 112, Name: ast.NewCIStr("OpenOrders"), View: &model.ViewInfo{}}
+	require.NoError(t, m.CreateTableOrView(100, view))
 	replacement := parts.Clone()
 	replacement.Partition = &model.PartitionInfo{Enable: true, Definitions: []model.PartitionDefinition{{ID: 1042}, {ID: 1043}}}
 	require.NoError(t, m.UpdateTable(100, replacement))
@@ -108,9 +110,10 @@ func TestPitrCatalogReconcileScopeAndReplay(t *testing.T) {
 			require.Equal(t, event.NeedDroppedTables, retiring.NeedDroppedTables)
 			require.Equal(t, event.NeedAddedTables, retiring.NeedAddedTables)
 			for _, added := range event.NeedAddedTables {
-				require.NotContains(t, []int64{103, 1042, 201, 301}, added.TableID)
+				require.NotContains(t, []int64{103, 1042, 201, 301, view.ID}, added.TableID)
 			}
 			if tc.schema == 0 {
+				assertViewInCatalog(t, p, 100, view.ID, view.Name.O)
 				cached, found := p.catalogIndexes.Load(version.Ver)
 				require.True(t, found)
 				require.NotNil(t, cached.(*catalogIndex).entries[103].info)
@@ -157,6 +160,9 @@ func TestPitrCatalogReconcileScopeAndReplay(t *testing.T) {
 			require.NoError(t, p.close())
 			p = loadPersistentStorageFromPathForTest(path, version.Ver+1)
 			defer p.close()
+			if tc.schema == 0 {
+				assertViewInCatalog(t, p, 100, view.ID, view.Name.O)
+			}
 			require.NotContains(t, p.tableMap, int64(101))
 			if tc.table == 101 {
 				// A new ID under the same name has its own admission marker.
