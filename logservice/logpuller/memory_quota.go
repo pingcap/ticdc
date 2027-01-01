@@ -135,8 +135,9 @@ func (n *eventMemoryNotifier) notify() {
 // blocks once it reaches the hard limit.
 //
 // Initial scans are charged by estimate instead of measured bytes. Each
-// admitted scan starts from scanBaseSize, grows logarithmically with scan lag,
-// and is capped at maxScanLagFactor times the base size. Scan admission
+// admitted scan uses observed write density when available, with a floor of
+// half scanBaseSize. The lag-based estimate caps the prediction and provides
+// the initial estimate until scans have completed. Scan admission
 // compares max(event used, scan used) with the soft capacity: low-priority
 // scans pause at pauseLowPriorityLimit and resume at
 // resumeLowPriorityLimit, while high-priority scans continue to make progress
@@ -152,9 +153,8 @@ type memoryQuotaController struct {
 	eventNotifier *eventMemoryNotifier
 	scanWaiters   atomic.Int64
 
-	// scanMu guards scan admission state and scanReady. Scan admission happens
-	// once per region rather than once per event batch, so it is intentionally
-	// kept simple instead of adding atomics to every field.
+	// scanMu guards scan admission state, table subscription counts and scanReady.
+	// Density observations use atomics and do not acquire this lock.
 	scanMu sync.Mutex
 	// scanUsed tracks the estimated memory of all admitted initial scans.
 	scanUsed uint64
@@ -171,6 +171,10 @@ type memoryQuotaController struct {
 	hardLimit              uint64
 
 	scanEstimate uint64
+	// Density values use atomics. scanMu guards tableDensity membership and
+	// subscription counts; entries live until the last subscribed span drains.
+	scanDensity  scanWriteDensity
+	tableDensity map[scanTableKey]*tableScanDensity
 }
 
 func newMemoryQuotaController(capacity, scanBaseSize uint64) *memoryQuotaController {
@@ -197,6 +201,7 @@ func newMemoryQuotaController(capacity, scanBaseSize uint64) *memoryQuotaControl
 		scanEstimate:           scanBaseSize,
 		eventNotifier:          newEventMemoryNotifier(),
 		scanReady:              make(chan struct{}),
+		tableDensity:           make(map[scanTableKey]*tableScanDensity),
 	}
 	return c
 }
@@ -346,6 +351,42 @@ func (c *memoryQuotaController) refreshAdmissionAndNotify() {
 	c.scanMu.Unlock()
 }
 
+// registerSpan attaches a subscription to its table's shared density statistics.
+func (c *memoryQuotaController) registerSpan(span *subscribedSpan) {
+	c.scanMu.Lock()
+	defer c.scanMu.Unlock()
+	key := scanTableKey{keyspaceID: span.span.KeyspaceID, tableID: span.span.TableID}
+	table := c.tableDensity[key]
+	if table == nil {
+		table = &tableScanDensity{}
+		c.tableDensity[key] = table
+	}
+	table.subscriptions++
+	span.scanDensity.Store(table)
+}
+
+// unregisterSpan drops table statistics after the last subscribed span drains.
+func (c *memoryQuotaController) unregisterSpan(span *subscribedSpan) {
+	c.scanMu.Lock()
+	defer c.scanMu.Unlock()
+	table := span.scanDensity.Swap(nil)
+	if table == nil {
+		return
+	}
+	table.subscriptions--
+	if table.subscriptions == 0 {
+		delete(c.tableDensity, scanTableKey{keyspaceID: span.span.KeyspaceID, tableID: span.span.TableID})
+	}
+}
+
+// observeScan updates both estimates from a successfully initialized Region.
+func (c *memoryQuotaController) observeScan(span *subscribedSpan, rate float64) {
+	if table := span.scanDensity.Load(); table != nil {
+		table.density.observe(rate, &c.scanDensity)
+	}
+	c.scanDensity.observe(rate, nil)
+}
+
 func (c *memoryQuotaController) estimateScanSizeLocked(region regionInfo, currentTs uint64) uint64 {
 	raw := float64(c.scanEstimate) * scanLagFactor(region.resolvedTs(), currentTs)
 	estimate := uint64(math.MaxUint64)
@@ -362,7 +403,20 @@ func (c *memoryQuotaController) estimateScanSizeLocked(region regionInfo, curren
 	if estimate == 0 {
 		estimate = c.scanEstimate
 	}
-	return estimate
+	density := &c.scanDensity
+	if table := region.subscribedSpan.scanDensity.Load(); table != nil && table.density.observed.Load() {
+		density = &table.density
+	}
+	if !density.observed.Load() {
+		return estimate
+	}
+	lag := regionScanLag(currentTs, region.resolvedTs()).Seconds()
+	predicted := math.Max(float64(max(c.scanEstimate/scanEstimateFloorDivisor, 1)),
+		scanPredictionSafetyFactor*density.bytesPerSecond()*lag)
+	if predicted >= float64(estimate) {
+		return estimate
+	}
+	return uint64(math.Ceil(predicted))
 }
 
 func scanLagFactor(startTs, currentTs uint64) float64 {

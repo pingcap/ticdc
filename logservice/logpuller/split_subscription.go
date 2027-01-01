@@ -162,6 +162,7 @@ func (g *splitSubscription) prepare(spans []heartbeatpb.TableSpan) []*subscribed
 		child.baseScanPriority = g.parent.baseScanPriority
 		child.splitSubscription = g
 		g.children[id] = &splitSubscriptionProgress{span: child, resolvedTs: child.startTs}
+		g.client.memoryQuota.registerSpan(child)
 		g.client.spanRegistry.Add(child)
 		g.client.eventSink.AddPath(child)
 		children = append(children, child)

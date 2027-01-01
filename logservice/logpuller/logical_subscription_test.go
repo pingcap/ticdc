@@ -91,6 +91,7 @@ func TestSplitSubscriptionDiscovery(t *testing.T) {
 			require.NoError(t, err)
 			client.upstream.regionCache = cache
 			require.Empty(t, client.spanRegistry.spans, "planning must not register spans")
+			require.Empty(t, client.memoryQuota.tableDensity)
 			require.Nil(t, owner.split, "planning must not create a split subscription")
 			require.False(t, owner.active)
 			require.Empty(t, client.rangeTaskCh, "planning must not submit range tasks")
@@ -116,7 +117,11 @@ func TestSplitSubscriptionDiscovery(t *testing.T) {
 			}
 			subscriptions := client.activateSubscription(owner, spans)
 			require.Len(t, subscriptions, expectedSpans)
+			density := subscriptions[0].scanDensity.Load()
+			require.NotNil(t, density)
+			require.Equal(t, expectedSpans, density.subscriptions)
 			for _, span := range subscriptions {
+				require.Same(t, density, span.scanDensity.Load())
 				require.Same(t, span, client.spanRegistry.Get(span.subID))
 			}
 			for _, span := range subscriptions {
@@ -169,6 +174,7 @@ func TestSplitSubscriptionDiscovery(t *testing.T) {
 			for _, span := range client.failureHandler.cache.popDrainedSpans(10) {
 				client.onTableDrained(span)
 			}
+			require.Empty(t, client.memoryQuota.tableDensity)
 			require.Empty(t, client.spanRegistry.spans)
 			_, exists = client.logicalSubscriptions.Load(parent.subID)
 			require.False(t, exists)
