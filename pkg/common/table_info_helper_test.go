@@ -163,8 +163,8 @@ func TestColumnIndex(t *testing.T) {
 	require.Equal(t, tableInfo.GetPKIndex(), []int64{101})
 
 	indices := []*model.IndexInfo{
-		{ID: 1, Primary: true, Columns: []*model.IndexColumn{{Offset: 0}}},
-		{ID: 2, Unique: true, Columns: []*model.IndexColumn{{Offset: 1}, {Offset: 2}}},
+		{ID: 1, Primary: true, State: model.StatePublic, Columns: []*model.IndexColumn{{Offset: 0}}},
+		{ID: 2, Unique: true, State: model.StatePublic, Columns: []*model.IndexColumn{{Offset: 1}, {Offset: 2}}},
 	}
 	tableInfo = WrapTableInfo("test", &model.TableInfo{
 		Columns: columns,
@@ -668,6 +668,67 @@ func TestGetOrSetColumnSchema_DifferentIndexState(t *testing.T) {
 
 	require.NotSame(t, publicSchema, writeOnlySchema, "Tables with different index state should not share columnSchema")
 	require.NotEqual(t, publicSchema.Digest, writeOnlySchema.Digest, "Digest should differ when index state differs")
+}
+
+func TestUniqueIndexMustBePublic(t *testing.T) {
+	col := newColumnInfo(1, "a", mysql.TypeLong, mysql.NotNullFlag)
+	idx := newIndexInfo("uk", []*model.IndexColumn{{Name: col.Name, Offset: 0}}, false, true)
+	for _, state := range []model.SchemaState{model.StateDeleteOnly, model.StateWriteOnly, model.StateWriteReorganization} {
+		idx.State = state
+		info := WrapTableInfo("test", (&model.TableInfo{
+			Columns: []*model.ColumnInfo{col},
+			Indices: []*model.IndexInfo{idx},
+		}).Clone())
+		require.False(t, info.IsEligible(false))
+		require.True(t, info.IsEligible(true))
+		require.Empty(t, info.GetPrimaryKeyColumnNames())
+		require.Empty(t, info.GetOrderedHandleKeyColumnIDs())
+	}
+}
+
+func TestUnmarshalRechecksNonPublicPrimaryKey(t *testing.T) {
+	x := newColumnInfo(1, "x", mysql.TypeLong, mysql.NotNullFlag|mysql.PriKeyFlag)
+	idx := newIndexInfo("PRIMARY", []*model.IndexColumn{{Name: x.Name, Offset: 0}}, true, true)
+	idx.State = model.StateWriteReorganization
+	schema := NewColumnSchema4Decoder(&model.TableInfo{
+		Columns: []*model.ColumnInfo{x},
+		Indices: []*model.IndexInfo{idx},
+	})
+	// Simulate an older sender selecting the unfinished nonclustered primary key.
+	schema.PKIndex = []int64{x.ID}
+	schema.IndexColumns = [][]int64{{x.ID}}
+	schema.HandleKeyIDs[x.ID] = struct{}{}
+	schema.HandleKeyIDList = []int64{x.ID}
+	data, err := schema.Marshal()
+	require.NoError(t, err)
+	restored, err := unmarshalJsonToColumnSchema(data)
+	require.NoError(t, err)
+	defer GetSharedColumnSchemaStorage().tryReleaseColumnSchema(restored)
+	require.Empty(t, restored.PKIndex)
+	require.Empty(t, restored.HandleKeyIDs)
+	require.Empty(t, restored.HandleKeyIDList)
+	require.Empty(t, restored.IndexColumns)
+}
+
+func TestUnmarshalRechecksImplicitHandle(t *testing.T) {
+	x := newColumnInfo(1, "x", mysql.TypeLong, mysql.NotNullFlag)
+	idx := newIndexInfo("uk", []*model.IndexColumn{{Name: x.Name, Offset: 0}}, false, true)
+	idx.ConditionExprString = "x > 0"
+	schema := NewColumnSchema4Decoder(&model.TableInfo{
+		Columns: []*model.ColumnInfo{x},
+		Indices: []*model.IndexInfo{idx},
+	})
+	// Older senders selected the partial index as a row handle.
+	schema.HandleKeyIDs[x.ID] = struct{}{}
+	schema.HandleKeyIDList = []int64{x.ID}
+	data, err := schema.Marshal()
+	require.NoError(t, err)
+	restored, err := unmarshalJsonToColumnSchema(data)
+	require.NoError(t, err)
+	defer GetSharedColumnSchemaStorage().tryReleaseColumnSchema(restored)
+	require.Empty(t, restored.HandleKeyIDs)
+	require.Empty(t, restored.HandleKeyIDList)
+	require.Equal(t, schema.IndexColumns, restored.IndexColumns)
 }
 
 func TestSharedColumnSchemaPartialIndex(t *testing.T) {

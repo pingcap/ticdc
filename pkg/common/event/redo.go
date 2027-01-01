@@ -15,6 +15,7 @@ package event
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/pingcap/log"
 	"github.com/pingcap/ticdc/pkg/common"
@@ -83,6 +84,10 @@ type DMLEventInRedoLog struct {
 	IndexColumns [][]int `msg:"index-columns"`
 	// Prefix lengths are aligned with IndexColumns. Older logs omit them.
 	IndexColumnLengths [][]int `msg:"index-column-lengths,omitempty"`
+	// HandleIndex is the one-based position of a verified unique handle.
+	// -1 means no usable handle. Zero (also in older logs) allows only
+	// a complete primary key inferred from the column flags.
+	HandleIndex int `msg:"handle-index,omitempty"`
 }
 
 // DDLEventInRedoLog is used to store DDLEvent in redo log v2 format
@@ -177,7 +182,7 @@ func (r *RedoRowEvent) ToRedoLog() *RedoLog {
 		Schema: r.TableInfo.GetSchemaName(), Table: r.TableInfo.GetTableName(),
 		TableID: r.PhysicalTableID, IsPartition: r.TableInfo.IsPartitionTable(),
 	}
-	row.IndexColumns, row.IndexColumnLengths = getIndexColumns(r.TableInfo)
+	row.IndexColumns, row.IndexColumnLengths, row.HandleIndex = getIndexColumns(r.TableInfo)
 
 	columnCount := len(r.TableInfo.GetColumns())
 	var columnsVal, preColumnsVal []RedoColumnValue
@@ -335,6 +340,7 @@ func (r *RedoDMLEvent) ToDMLEvent() *DMLEvent {
 		rawCols = r.Row.PreColumns
 		rawColsValue = r.PreColumns
 	}
+	primaryColumns := 0
 	for idx, col := range rawCols {
 		colInfo := &model.ColumnInfo{
 			ID:     int64(idx),
@@ -346,10 +352,6 @@ func (r *RedoDMLEvent) ToDMLEvent() *DMLEvent {
 		colInfo.SetCharset(col.Charset)
 		colInfo.SetCollate(col.Collation)
 		flag := common.ColumnFlagType(rawColsValue[idx].Flag)
-		// if flag.IsHandleKey() {
-		// }
-		// if flag.IsBinary(){
-		// }
 		if flag.IsGeneratedColumn() {
 			// The sink only needs to know whether this is a generated column;
 			// the downstream table evaluates its original expression.
@@ -357,6 +359,7 @@ func (r *RedoDMLEvent) ToDMLEvent() *DMLEvent {
 			colInfo.GeneratedStored = !col.Virtual
 		}
 		if flag.IsPrimaryKey() {
+			primaryColumns++
 			colInfo.AddFlag(mysql.PriKeyFlag)
 		}
 		if flag.IsUniqueKey() {
@@ -380,11 +383,11 @@ func (r *RedoDMLEvent) ToDMLEvent() *DMLEvent {
 			State:  model.StatePublic,
 			Unique: true,
 		}
-		isPrimary := true
+		isPrimary := r.Row.HandleIndex == 0 && primaryColumns > 0 && len(index) == primaryColumns
 		for j, id := range index {
 			col := tidbTableInfo.Columns[id]
-			// When only all columns in the index are primary key, then the index is primary key.
-			if col == nil || !mysql.HasPriKeyFlag(col.GetFlag()) {
+			// A primary key must cover every flagged column exactly once.
+			if isPrimary && (!mysql.HasPriKeyFlag(col.GetFlag()) || slices.Contains(index[:j], id)) {
 				isPrimary = false
 			}
 			length := types.UnspecifiedLength
@@ -398,6 +401,12 @@ func (r *RedoDMLEvent) ToDMLEvent() *DMLEvent {
 			})
 		}
 		indexInfo.Primary = isPrimary
+		// Redo stores all unique indexes for conflict detection, but omits
+		// their predicates and DDL states. Only a primary key or the verified
+		// source handle can be used to locate a row during replay.
+		if !isPrimary && i+1 != r.Row.HandleIndex {
+			indexInfo.State = model.StateNone
+		}
 		tidbTableInfo.Indices = append(tidbTableInfo.Indices, indexInfo)
 	}
 	event := &DMLEvent{
@@ -534,9 +543,13 @@ func convertFlag(colInfo *model.ColumnInfo, isHandleKey bool) uint64 {
 	return uint64(flag)
 }
 
-func getIndexColumns(tableInfo *common.TableInfo) ([][]int, [][]int) {
-	var indexColumns, indexLengths [][]int
+func getIndexColumns(tableInfo *common.TableInfo) (indexColumns, indexLengths [][]int, handleIndex int) {
 	pkIndex := tableInfo.GetPKIndex()
+	handle := tableInfo.GetOrderedHandleKeyColumnIDs()
+	if len(pkIndex) == 0 {
+		// Column flags may still include a primary key being dropped.
+		handleIndex = -1
+	}
 	if tableInfo.PKIsHandle() || (len(pkIndex) == 1 && pkIndex[0] == model.ExtraHandleID) {
 		indexColumns = append(indexColumns, []int{tableInfo.MustGetColumnOffsetByID(pkIndex[0])})
 		indexLengths = append(indexLengths, []int{types.UnspecifiedLength})
@@ -548,18 +561,26 @@ func getIndexColumns(tableInfo *common.TableInfo) ([][]int, [][]int) {
 		}
 		offsets := make([]int, 0, len(index.Columns))
 		lengths := make([]int, 0, len(index.Columns))
-		for _, column := range index.Columns {
+		isHandle := len(pkIndex) == 0 && len(handle) > 0 && len(handle) == len(index.Columns) &&
+			index.State == model.StatePublic && !index.HasCondition()
+		for i, column := range index.Columns {
+			if isHandle && tableInfo.GetColumns()[column.Offset].ID != handle[i] {
+				isHandle = false
+			}
 			offsets = append(offsets, column.Offset)
 			lengths = append(lengths, column.Length)
 			hasPrefix = hasPrefix || column.Length > 0
 		}
 		indexColumns = append(indexColumns, offsets)
 		indexLengths = append(indexLengths, lengths)
+		if isHandle {
+			handleIndex = len(indexColumns)
+		}
 	}
 	if !hasPrefix {
 		indexLengths = nil
 	}
-	return indexColumns, indexLengths
+	return indexColumns, indexLengths, handleIndex
 }
 
 func collectAllColumnsValue(data []RedoColumnValue, columns []*model.ColumnInfo, chk *chunk.Chunk) {

@@ -531,6 +531,12 @@ func SetHandleKeyFlags(tableInfo *model.TableInfo) {
 	tableInfo.IsCommonHandle = true
 }
 
+// A unique key can identify a replicated row only if every column has a
+// non-NULL value in the row image. Virtual generated columns are absent.
+func isUsableUniqueKeyColumn(col *model.ColumnInfo) bool {
+	return col != nil && !col.Hidden && IsColCDCVisible(col) && mysql.HasNotNullFlag(col.GetFlag())
+}
+
 func OriginalHasPKOrNotNullUK(tableInfo *model.TableInfo) bool {
 	// If the table has primary key, it is eligible.
 	// the PKIsHandle can not handle all primary key cases, for example:
@@ -543,35 +549,27 @@ func OriginalHasPKOrNotNullUK(tableInfo *model.TableInfo) bool {
 
 	// If the table has unique key on not null columns, it is eligible.
 	for _, idx := range tableInfo.Indices {
+		// An index being built has not yet validated existing rows.
+		if idx.State != model.StatePublic {
+			continue
+		}
 		// If the primary key is clustered, it will be stored in the index info.
 		if idx.Primary {
 			return true
 		}
-		if len(idx.Columns) == 0 {
+		// A partial unique index cannot identify rows outside its predicate.
+		if len(idx.Columns) == 0 || idx.HasCondition() {
 			continue
 		}
 		if idx.Unique {
-			// ensure all columns in unique key have NOT NULL flag
-			allColNotNull := true
-			skip := false
+			usable := true
 			for _, idxCol := range idx.Columns {
-				col := tableInfo.Columns[idxCol.Offset]
-				// This index has a column in DeleteOnly state,
-				// or it is expression index (it defined on a hidden column),
-				// it can not be implicit PK, go to next index iterator
-				if col == nil || col.Hidden {
-					skip = true
-					break
-				}
-				if !mysql.HasNotNullFlag(col.GetFlag()) {
-					allColNotNull = false
+				if !isUsableUniqueKeyColumn(tableInfo.Columns[idxCol.Offset]) {
+					usable = false
 					break
 				}
 			}
-			if skip {
-				continue
-			}
-			if allColNotNull {
+			if usable {
 				return true
 			}
 		}

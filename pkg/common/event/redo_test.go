@@ -460,6 +460,46 @@ func TestRedoRowEventPreservesIndexAndGeneratedColumnMetadata(t *testing.T) {
 	}
 }
 
+func TestRedoDoesNotReviveDroppingPrimaryKey(t *testing.T) {
+	helper := NewEventTestHelper(t)
+	defer helper.Close()
+	helper.DDL2Job("create table test.t(a int primary key nonclustered, x int not null)")
+	event := helper.DML2Event("test", "t", "insert into test.t values (1, 10)")
+	row, ok := event.GetNextRow()
+	require.True(t, ok)
+	source := event.TableInfo.ToTiDBTableInfo().Clone()
+	source.Indices[0].State = model.StateDeleteOnly
+	info := commonType.WrapTableInfo("test", source)
+	require.Empty(t, info.GetOrderedHandleKeyColumnIDs())
+	redo := (&RedoRowEvent{TableInfo: info, PhysicalTableID: event.PhysicalTableID, Event: row}).ToRedoLog()
+	data, err := redo.MarshalMsg(nil)
+	require.NoError(t, err)
+	var decoded RedoLog
+	_, err = decoded.UnmarshalMsg(data)
+	require.NoError(t, err)
+	replayed := decoded.RedoRow.ToDMLEvent()
+	defer replayed.PostFlush()
+	require.Empty(t, replayed.TableInfo.GetOrderedHandleKeyColumnIDs())
+	require.Empty(t, replayed.TableInfo.GetPrimaryKeyColumnNames())
+}
+
+func TestRedoLegacyRequiresCompletePrimaryKey(t *testing.T) {
+	var primary commonType.ColumnFlagType
+	primary.SetIsPrimaryKey()
+	redo := &RedoDMLEvent{
+		Row: &DMLEventInRedoLog{
+			Table:        &commonType.TableName{Schema: "test", Table: "t", TableID: 1},
+			Columns:      []*RedoColumn{{Name: "a", Type: mysql.TypeLong}, {Name: "b", Type: mysql.TypeLong}},
+			IndexColumns: [][]int{{0}, {0, 0}, {0, 1}},
+		},
+		Columns: []RedoColumnValue{{Value: int64(1), Flag: uint64(primary)}, {Value: int64(2), Flag: uint64(primary)}},
+	}
+	event := redo.ToDMLEvent()
+	defer event.PostFlush()
+	require.Equal(t, []string{"a", "b"}, event.TableInfo.GetPrimaryKeyColumnNames())
+	require.Equal(t, []int64{0, 1}, event.TableInfo.GetOrderedHandleKeyColumnIDs())
+}
+
 func TestRedoRowEventLegacyGeneratedColumn(t *testing.T) {
 	var primary, generated commonType.ColumnFlagType
 	primary.SetIsPrimaryKey()

@@ -27,8 +27,7 @@ type WhereHandle struct {
 	UniqueNotNullIdx *model.IndexInfo
 	// If the index and columns have no NOT NULL constraint, but all data is NOT
 	// NULL, we can still use it.
-	// every index that is UNIQUE should be added to UniqueIdxs, even for
-	// PK and NOT NULL.
+	// Include full-table unique indexes, even for PK and NOT NULL.
 	UniqueIdxs []*model.IndexInfo
 }
 
@@ -43,7 +42,8 @@ func GetWhereHandle(source, target *common.TableInfo) *WhereHandle {
 	}
 
 	for _, idx := range indices {
-		if !idx.Unique {
+		// Rows outside a partial index can share identical key values.
+		if !idx.Unique || idx.HasCondition() {
 			continue
 		}
 		// when the tableInfo is from CDC, it may contain some index that is

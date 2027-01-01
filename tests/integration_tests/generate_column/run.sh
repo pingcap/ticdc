@@ -28,14 +28,16 @@ function run() {
 		;;
 	*) SINK_URI="mysql://normal:123456@127.0.0.1:3306/" ;;
 	esac
-	cdc_cli_changefeed create --start-ts=$start_ts --sink-uri="$SINK_URI"
+	# v1, v3, v4 and v6 have no usable key outside their virtual columns.
+	cdc_cli_changefeed create --start-ts=$start_ts --sink-uri="$SINK_URI" --config "$CUR/conf/changefeed.toml"
 	case $SINK_TYPE in
-	kafka) run_consumer $WORK_DIR $SINK_URI ;;
-	storage | pulsar) run_consumer "$WORK_DIR" "$SINK_URI" $CUR/conf/changefeed.toml ;;
+	kafka | storage | pulsar) run_consumer "$WORK_DIR" "$SINK_URI" "$CUR/conf/changefeed.toml" ;;
 	esac
 	run_sql_file $CUR/data/virtual.sql ${UP_TIDB_HOST} ${UP_TIDB_PORT}
 	# sync_diff can't check non-exist table, so we check expected tables are created in downstream first
-	check_table_exists generate_column.v7 ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT}
+	for table in v1 v2 v3 v4 v5 v6 v7; do
+		check_table_exists "generate_column.$table" ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT}
+	done
 	if [[ "$SINK_TYPE" != "storage" && "$SINK_TYPE" != "pulsar" ]]; then
 		run_sql_file $CUR/data/stored.sql ${UP_TIDB_HOST} ${UP_TIDB_PORT}
 		check_table_exists generate_column.s5 ${DOWN_TIDB_HOST} ${DOWN_TIDB_PORT}

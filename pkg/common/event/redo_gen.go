@@ -916,6 +916,12 @@ func (z *DMLEventInRedoLog) DecodeMsg(dc *msgp.Reader) (err error) {
 					}
 				}
 			}
+		case "handle-index":
+			z.HandleIndex, err = dc.ReadInt()
+			if err != nil {
+				err = msgp.WrapError(err, "HandleIndex")
+				return
+			}
 		default:
 			err = dc.Skip()
 			if err != nil {
@@ -930,8 +936,8 @@ func (z *DMLEventInRedoLog) DecodeMsg(dc *msgp.Reader) (err error) {
 // EncodeMsg implements msgp.Encodable
 func (z *DMLEventInRedoLog) EncodeMsg(en *msgp.Writer) (err error) {
 	// check for omitted fields
-	zb0001Len := uint32(8)
-	var zb0001Mask uint8 /* 8 bits */
+	zb0001Len := uint32(9)
+	var zb0001Mask uint16 /* 9 bits */
 	_ = zb0001Mask
 	if z.SourceTable == nil {
 		zb0001Len--
@@ -940,6 +946,10 @@ func (z *DMLEventInRedoLog) EncodeMsg(en *msgp.Writer) (err error) {
 	if z.IndexColumnLengths == nil {
 		zb0001Len--
 		zb0001Mask |= 0x80
+	}
+	if z.HandleIndex == 0 {
+		zb0001Len--
+		zb0001Mask |= 0x100
 	}
 	// variable map header, size zb0001Len
 	err = en.Append(0x80 | uint8(zb0001Len))
@@ -1103,6 +1113,18 @@ func (z *DMLEventInRedoLog) EncodeMsg(en *msgp.Writer) (err error) {
 				}
 			}
 		}
+		if (zb0001Mask & 0x100) == 0 { // if not omitted
+			// write "handle-index"
+			err = en.Append(0xac, 0x68, 0x61, 0x6e, 0x64, 0x6c, 0x65, 0x2d, 0x69, 0x6e, 0x64, 0x65, 0x78)
+			if err != nil {
+				return
+			}
+			err = en.WriteInt(z.HandleIndex)
+			if err != nil {
+				err = msgp.WrapError(err, "HandleIndex")
+				return
+			}
+		}
 	}
 	return
 }
@@ -1111,8 +1133,8 @@ func (z *DMLEventInRedoLog) EncodeMsg(en *msgp.Writer) (err error) {
 func (z *DMLEventInRedoLog) MarshalMsg(b []byte) (o []byte, err error) {
 	o = msgp.Require(b, z.Msgsize())
 	// check for omitted fields
-	zb0001Len := uint32(8)
-	var zb0001Mask uint8 /* 8 bits */
+	zb0001Len := uint32(9)
+	var zb0001Mask uint16 /* 9 bits */
 	_ = zb0001Mask
 	if z.SourceTable == nil {
 		zb0001Len--
@@ -1121,6 +1143,10 @@ func (z *DMLEventInRedoLog) MarshalMsg(b []byte) (o []byte, err error) {
 	if z.IndexColumnLengths == nil {
 		zb0001Len--
 		zb0001Mask |= 0x80
+	}
+	if z.HandleIndex == 0 {
+		zb0001Len--
+		zb0001Mask |= 0x100
 	}
 	// variable map header, size zb0001Len
 	o = append(o, 0x80|uint8(zb0001Len))
@@ -1204,6 +1230,11 @@ func (z *DMLEventInRedoLog) MarshalMsg(b []byte) (o []byte, err error) {
 					o = msgp.AppendInt(o, z.IndexColumnLengths[za0005][za0006])
 				}
 			}
+		}
+		if (zb0001Mask & 0x100) == 0 { // if not omitted
+			// string "handle-index"
+			o = append(o, 0xac, 0x68, 0x61, 0x6e, 0x64, 0x6c, 0x65, 0x2d, 0x69, 0x6e, 0x64, 0x65, 0x78)
+			o = msgp.AppendInt(o, z.HandleIndex)
 		}
 	}
 	return
@@ -1397,6 +1428,12 @@ func (z *DMLEventInRedoLog) UnmarshalMsg(bts []byte) (o []byte, err error) {
 					}
 				}
 			}
+		case "handle-index":
+			z.HandleIndex, bts, err = msgp.ReadIntBytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "HandleIndex")
+				return
+			}
 		default:
 			bts, err = msgp.Skip(bts)
 			if err != nil {
@@ -1447,6 +1484,7 @@ func (z *DMLEventInRedoLog) Msgsize() (s int) {
 	for za0005 := range z.IndexColumnLengths {
 		s += msgp.ArrayHeaderSize + (len(z.IndexColumnLengths[za0005]) * (msgp.IntSize))
 	}
+	s += 13 + msgp.IntSize
 	return
 }
 

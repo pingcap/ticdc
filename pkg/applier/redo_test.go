@@ -114,6 +114,9 @@ func newFlag(flag uint) uint64 {
 }
 
 func TestSplitUpdatePreservesIndexPrefixLength(t *testing.T) {
+	var flag common.ColumnFlagType
+	flag.SetIsHandleKey()
+	flag.SetIsUniqueKey()
 	update := &commonEvent.RedoDMLEvent{
 		Row: &commonEvent.DMLEventInRedoLog{
 			Table:              &common.TableName{Schema: "test", Table: "t", TableID: 42},
@@ -122,9 +125,10 @@ func TestSplitUpdatePreservesIndexPrefixLength(t *testing.T) {
 			PreColumns:         []*commonEvent.RedoColumn{{Name: "id", Type: pmysql.TypeVarchar}},
 			IndexColumns:       [][]int{{0}},
 			IndexColumnLengths: [][]int{{4}},
+			HandleIndex:        1,
 		},
-		Columns:    []commonEvent.RedoColumnValue{{Value: []byte("same-b"), Flag: newFlag(pmysql.PriKeyFlag)}},
-		PreColumns: []commonEvent.RedoColumnValue{{Value: []byte("same-a"), Flag: newFlag(pmysql.PriKeyFlag)}},
+		Columns:    []commonEvent.RedoColumnValue{{Value: []byte("same-b"), Flag: uint64(flag)}},
+		PreColumns: []commonEvent.RedoColumnValue{{Value: []byte("same-a"), Flag: uint64(flag)}},
 	}
 	deleted, inserted, err := splitUpdateEvent(update)
 	require.NoError(t, err)
@@ -135,7 +139,9 @@ func TestSplitUpdatePreservesIndexPrefixLength(t *testing.T) {
 		_, err = decoded.UnmarshalMsg(data)
 		require.NoError(t, err)
 		require.Equal(t, update.Row.SourceTable, decoded.Row.SourceTable)
+		require.Equal(t, update.Row.HandleIndex, decoded.Row.HandleIndex)
 		event := decoded.ToDMLEvent()
+		require.Equal(t, []string{"id"}, event.TableInfo.GetPrimaryKeyColumnNames())
 		require.Equal(t, 4, event.TableInfo.GetIndices()[0].Columns[0].Length)
 		event.PostFlush()
 	}

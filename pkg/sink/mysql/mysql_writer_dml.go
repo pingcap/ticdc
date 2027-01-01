@@ -193,12 +193,14 @@ func (w *Writer) canBatchTable(tableInfo *common.TableInfo) bool {
 	// because the value of the virtual generated column is calculated by other column,
 	// and we can't guarantee the value of the virtual generated column is the same for the same pk or uk.
 	colIDs := tableInfo.GetOrderedHandleKeyColumnIDs()
+	// An older sender can report an eligible table while the local schema
+	// has rejected its virtual unique key. Batching requires a complete key.
+	if len(colIDs) == 0 {
+		return false
+	}
 	for _, colID := range colIDs {
 		info, exist := tableInfo.GetColumnInfo(colID)
-		if !exist {
-			continue
-		}
-		if info.IsVirtualGenerated() {
+		if !exist || info.IsVirtualGenerated() {
 			return false
 		}
 	}
