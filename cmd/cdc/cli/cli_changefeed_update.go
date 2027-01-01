@@ -22,6 +22,7 @@ import (
 	"github.com/pingcap/ticdc/cmd/cdc/factory"
 	"github.com/pingcap/ticdc/cmd/util"
 	apiv2client "github.com/pingcap/ticdc/pkg/api/v2"
+	"github.com/pingcap/ticdc/pkg/errors"
 	putil "github.com/pingcap/ticdc/pkg/util"
 	"github.com/r3labs/diff"
 	"github.com/spf13/cobra"
@@ -50,6 +51,7 @@ func newUpdateChangefeedOptions(commonChangefeedOptions *changefeedCommonOptions
 // flags related to template printing to it.
 func (o *updateChangefeedOptions) addFlags(cmd *cobra.Command) {
 	o.commonChangefeedOptions.addFlags(cmd)
+	cmd.PersistentFlags().Lookup("target-ts").Usage = "Target TSO of the changefeed. Set to 0 to clear it on the new architecture."
 	cmd.PersistentFlags().StringVarP(&o.keyspace, "keyspace", "k", "default", "Replication task (changefeed) Keyspace")
 	cmd.PersistentFlags().StringVarP(&o.changefeedID, "changefeed-id", "c", "", "Replication task (changefeed) ID")
 	cmd.PersistentFlags().BoolVarP(&o.verbose, "verbose", "v", false, "Print verbose information when updating a changefeed. Caution: This will list all tables to be replicated by the changefeed. If the number of tables is extremely large, it may flood your screen.")
@@ -67,6 +69,8 @@ func (o *updateChangefeedOptions) getChangefeedConfig(cmd *cobra.Command,
 	}
 	cmd.Flags().Visit(func(flag *pflag.Flag) {
 		switch flag.Name {
+		case "target-ts":
+			res.ClearTargetTs = info.TargetTs == 0
 		case "upstream-pd":
 			res.PDAddrs = strings.Split(o.commonChangefeedOptions.upstreamPDAddrs, ",")
 		case "upstream-ca":
@@ -181,6 +185,10 @@ func (o *updateChangefeedOptions) run(cmd *cobra.Command) error {
 	info, err := o.apiV2Client.Changefeeds().Update(ctx, changefeedConfig, o.keyspace, o.changefeedID)
 	if err != nil {
 		return err
+	}
+	if changefeedConfig.ClearTargetTs && info.TargetTs != 0 {
+		return errors.ErrChangefeedUpdateRefused.GenWithStackByArgs(
+			"the server did not clear target-ts. Other configuration changes may have been applied")
 	}
 	maskedInfo, err := info.CloneWithMaskedSensitiveData()
 	if err != nil {

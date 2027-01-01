@@ -33,6 +33,14 @@ function check_target_data() {
 	[ "$actual" = "$(printf '%s\n' "$expected" 'id,v,marker' 1 0)" ]
 }
 
+function check_resumed_data() {
+	local database=$1 actual
+	actual=$(mysql -uroot -h "$DOWN_TIDB_HOST" -P "$DOWN_TIDB_PORT" -Nse \
+		"SELECT GROUP_CONCAT(CONCAT(id, ':', v, ':', marker, ':', beyond_target) ORDER BY id) FROM $database.t;
+        SELECT id FROM $database.after_target") || return 1
+	[ "$actual" = "$(printf '%s\n' '1:1000:7:9,4:40:7:9,5:50:7:9,11:1:7:9,12:2:7:9,13:3:7:9' 1)" ]
+}
+
 function run_target_ts_regression() {
 	local mode=$1 database="target_ts_$1" id="target-ts-$1"
 	local start_ts target_ts expected
@@ -87,6 +95,20 @@ EOF
 		check_target_finished "$id" "$target_ts"
 		check_target_data "$database" "$expected"
 	done
+	if [ "$mode" = resume ]; then
+		cdc_cli_changefeed pause --changefeed-id="$id"
+		ensure 30 check_changefeed_state "$pd_addr" "$id" stopped null ""
+		cdc_cli_changefeed update --changefeed-id="$id" --target-ts=0 --no-confirm >/dev/null
+		ensure 30 "cdc_cli_changefeed query --changefeed-id=$id | grep -v 'Command to ticdc' |
+			jq -e '.state == \"stopped\" and .target_ts == 0' >/dev/null"
+		ensure 30 check_target_checkpoint "$id" "$target_ts"
+		cdc_cli_changefeed resume --changefeed-id="$id" --no-confirm
+		ensure 30 check_changefeed_state "$pd_addr" "$id" normal null ""
+		# Check both the backlog beyond T and a fresh write to a table created after T.
+		run_sql "INSERT INTO $database.after_target VALUES (1)" "$UP_TIDB_HOST" "$UP_TIDB_PORT"
+		ensure 30 check_resumed_data "$database"
+		cdc_cli_changefeed pause --changefeed-id="$id"
+	fi
 }
 
 function check_target_checkpoint() {
@@ -166,7 +188,7 @@ EOF
 	check_table_not_exists "$database.t" "$DOWN_TIDB_HOST" "$DOWN_TIDB_PORT"
 }
 
-export -f check_target_finished check_target_data check_target_checkpoint check_target_ddl_written
+export -f check_target_finished check_target_data check_resumed_data check_target_checkpoint check_target_ddl_written
 
 function run() {
 	rm -rf $WORK_DIR && mkdir -p $WORK_DIR
