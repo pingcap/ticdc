@@ -28,9 +28,10 @@ import (
 	"go.uber.org/zap"
 )
 
+const columnFlagsCacheSize = 32
+
 const (
-	batchVersion1        uint64 = 1
-	columnFlagsCacheSize        = 32
+	batchVersion1 uint64 = 1
 
 	// Open protocol framing: one version head per record, and a length prefix
 	// before each row's key and value. The size estimates in codec.go count
