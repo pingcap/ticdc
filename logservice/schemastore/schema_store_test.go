@@ -434,12 +434,12 @@ func TestRenameTableFromSystemSchema(t *testing.T) {
 				buildTableFilterByNameForTest("test", "a"),
 				buildTableFilterByNameForTest("*", "*"),
 			} {
-				events, err := pstorage.fetchTableTriggerDDLEvents(tableFilter, nil, 1000, 10)
+				events, err := pstorage.fetchTableTriggerDDLEvents(tableFilter, nil, 1000, 0, 10)
 				require.NoError(t, err)
 				require.Len(t, events, 1)
 				require.Contains(t, events[0].Err, "ErrSyncRenameTableFailed")
 			}
-			events, err := pstorage.fetchTableTriggerDDLEvents(buildTableFilterByNameForTest("other", "*"), nil, 1000, 10)
+			events, err := pstorage.fetchTableTriggerDDLEvents(buildTableFilterByNameForTest("other", "*"), nil, 1000, 0, 10)
 			require.NoError(t, err)
 			require.Empty(t, events)
 

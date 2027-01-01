@@ -563,11 +563,11 @@ func TestRenameSwapThroughFilteredName(t *testing.T) {
 	require.Nil(t, event.NeedDroppedTables)
 	require.Empty(t, event.UpdatedSchemas)
 	require.Len(t, event.BlockedTables.TableIDs, 3)
-	require.Len(t, event.GetEvents(), 3)
-	query, skip, err := commonEvent.BuildAtomicRenameTablesQuery(event)
-	require.NoError(t, err)
-	require.False(t, skip)
-	exec(query)
+	renames := event.GetEvents()
+	require.Len(t, renames, 3)
+	for _, rename := range renames {
+		exec(rename.Query)
+	}
 	h.Tk().MustQuery("SELECT id FROM shop.a").Check(testkit.Rows("1"))
 	h.Tk().MustQuery("SELECT id FROM shop.b").Check(testkit.Rows("2"))
 }

@@ -52,18 +52,10 @@ type Barrier struct {
 	// routeAdmin gates route-affecting DDLs before Barrier emits WRITE/PASS
 	// actions. A nil value keeps Barrier on the normal non-route path.
 	routeAdmin *routing.Admin
-<<<<<<< HEAD
-=======
 
 	// The table trigger waits for earlier scheduling ACKs before reporting a
 	// removal. An older add arriving afterwards can only be an in-flight retry.
 	addsAckedBefore uint64
-
-	// lastSyncPointTs is the commitTs of the latest syncpoint whose writer dispatcher
-	// reported it done, i.e. it has been written to the downstream. It is read by the
-	// maintainer's checkpoint goroutine for metrics, so it must be atomic.
-	lastSyncPointTs atomic.Uint64
->>>>>>> 8297c29ef (schemastore,maintainer: support PiTR schema recovery (#7036))
 }
 
 // NewBarrier create a new barrier for the changefeed
@@ -240,6 +232,7 @@ func (b *Barrier) HandleStatus(from node.ID,
 
 // handleBootstrapResponse rebuild the block event from the bootstrap response
 func (b *Barrier) handleBootstrapResponse(bootstrapRespMap map[node.ID]*heartbeatpb.MaintainerBootstrapResponse) {
+	doneDispatchers := make(map[eventKey][]common.DispatcherID)
 	for _, resp := range bootstrapRespMap {
 		for _, span := range resp.Spans {
 			if b.mode != span.Mode {
@@ -272,10 +265,7 @@ func (b *Barrier) handleBootstrapResponse(bootstrapRespMap map[node.ID]*heartbea
 				// it's the maintainer's responsibility to resend the pass action
 				event.selected.Store(true)
 				event.writerDispatcherAdvanced = true
-<<<<<<< HEAD
-=======
 				doneDispatchers[key] = append(doneDispatchers[key], id)
->>>>>>> 8297c29ef (schemastore,maintainer: support PiTR schema recovery (#7036))
 			}
 			event.markDispatcherEventDone(id)
 		}
@@ -292,6 +282,18 @@ func (b *Barrier) handleBootstrapResponse(bootstrapRespMap map[node.ID]*heartbea
 	// While for the table1 in NodeB, it's still wait the pass action.
 	// So we need to check the block event when the maintainer is restarted to help block event decide its state.
 	b.blockedEvents.Range(func(key eventKey, barrierEvent *BarrierEvent) bool {
+		if barrierEvent.selected.Load() {
+			// Bootstrap responses can arrive in any order. Once any span is
+			// WRITING/DONE, only DONE reports count toward completion; the
+			// WAITING/WRITING coverage above only established readiness.
+			clear(barrierEvent.reportedDispatchers)
+			if barrierEvent.rangeChecker != nil {
+				barrierEvent.rangeChecker.Reset()
+			}
+			for _, dispatcherID := range doneDispatchers[key] {
+				barrierEvent.markDispatcherEventDone(dispatcherID)
+			}
+		}
 		if barrierEvent.allDispatcherReported() {
 			// it means the dispatchers involved in the block event are all in the cached resp, not restarted.
 			// so we don't do special check for this event

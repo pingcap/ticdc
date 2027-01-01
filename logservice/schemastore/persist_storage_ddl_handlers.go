@@ -1419,23 +1419,20 @@ func buildPersistedDDLEventForCreateTables(args buildPersistedDDLEventFuncArgs) 
 		return event, nil
 	}
 	if args.job.Query != "" {
-<<<<<<< HEAD
-		stmts, err := parseCreateTableQueries(args.job)
-		if err != nil {
-			log.Warn("cannot parse batch CREATE, preserve original query",
-				zap.Int64("jobID", args.job.ID),
-				zap.Error(err))
-			return event, nil
-=======
 		stmts, brBatch := parseBRCreateBatch(args.job)
 		event.BRMetadataOnly = brBatch
 		if !brBatch {
 			var err error
 			stmts, err = parseCreateTableQueries(args.job)
 			if err != nil {
-				return PersistedDDLEvent{}, err
+				if hasBRCreateMarker(args.job.Query) {
+					return PersistedDDLEvent{}, err
+				}
+				log.Warn("cannot parse batch CREATE, preserve original query",
+					zap.Int64("jobID", args.job.ID),
+					zap.Error(err))
+				return event, nil
 			}
->>>>>>> 8297c29ef (schemastore,maintainer: support PiTR schema recovery (#7036))
 		}
 		if len(stmts) != len(event.MultipleTableInfos) {
 			return PersistedDDLEvent{}, cerror.ErrTiDBUnexpectedJobMeta.GenWithStack(
@@ -1446,14 +1443,12 @@ func buildPersistedDDLEventForCreateTables(args buildPersistedDDLEventFuncArgs) 
 		for _, stmt := range stmts {
 			// TiDB adds separators when it batches independent CREATE jobs.
 			query := strings.TrimSpace(stmt.OriginalText())
-<<<<<<< HEAD
 			originalQueries = append(originalQueries, strings.TrimSpace(strings.TrimSuffix(query, ";")))
-			query, err = commonEvent.Restore(stmt)
-=======
-			event.OriginalQueries = append(event.OriginalQueries, strings.TrimSpace(strings.TrimSuffix(query, ";")))
 			query, err := commonEvent.Restore(stmt)
->>>>>>> 8297c29ef (schemastore,maintainer: support PiTR schema recovery (#7036))
 			if err != nil {
+				if brBatch {
+					return PersistedDDLEvent{}, cerror.WrapError(cerror.ErrTiDBUnexpectedJobMeta, err)
+				}
 				log.Warn("cannot restore batch CREATE, preserve original query",
 					zap.Int64("jobID", args.job.ID),
 					zap.Error(err))

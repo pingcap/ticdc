@@ -28,30 +28,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-<<<<<<< HEAD
-=======
-func TestDDLJobFetcherSubscribesWithHighPriority(t *testing.T) {
-	keyspaceID := common.DefaultKeyspaceID
-	if kerneltype.IsNextGen() {
-		keyspaceID = 1
-	}
-	subClient := newTrackingSubscriptionClient()
-	fetcher := newDDLJobFetcher(
-		context.Background(),
-		subClient,
-		nil,
-		keyspaceID,
-		func(DDLJobWithCommitTs) {},
-		func(uint64) {},
-	)
-
-	require.NoError(t, fetcher.run(1))
-	require.Equal(t,
-		[]logpuller.ScanPriorityLevel{logpuller.ScanPriorityHigh, logpuller.ScanPriorityHigh},
-		subClient.subscriptionPriorities())
-}
-
->>>>>>> 8297c29ef (schemastore,maintainer: support PiTR schema recovery (#7036))
 func TestAdvanceSchemaStoreResolvedTs(t *testing.T) {
 	tsCh := make(chan uint64, 100)
 	advanceResolvedTs := func(resolvedTS uint64) {

@@ -92,7 +92,11 @@ func TestPitrSnapshotCreateBatchRetry(t *testing.T) {
 
 	job = buildCreateTablesJobForTest(100, []int64{22}, []string{"c"}, 102)
 	job.SchemaName = "shop"
-	for _, query := range []string{first + ";CREATE TABLE c(id int)", first + ";" + last} {
+	for _, query := range []string{
+		first + ";CREATE TABLE c(id int)",
+		first + ";" + last,
+		first + ";/*from(br)*/CREATE TABLE c(id int",
+	} {
 		job.Query = query
 		require.Error(t, p.handleDDLJob(job))
 		require.NotContains(t, p.tableMap, int64(22))

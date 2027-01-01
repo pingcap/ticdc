@@ -540,7 +540,9 @@ func (p *persistentStorage) fetchTableDDLEvents(dispatcherID common.DispatcherID
 	return events, nil
 }
 
-func (p *persistentStorage) fetchTableTriggerDDLEvents(tableFilter filter.Filter, txnOrderMatcher *ordering.TxnOrderMatcher, start uint64, limit int) ([]commonEvent.DDLEvent, error) {
+func (p *persistentStorage) fetchTableTriggerDDLEvents(
+	tableFilter filter.Filter, txnOrderMatcher *ordering.TxnOrderMatcher, start, end uint64, limit int,
+) ([]commonEvent.DDLEvent, error) {
 	// fast check
 	p.mu.RLock()
 	if len(p.tableTriggerDDLHistory) == 0 || start >= p.tableTriggerDDLHistory[len(p.tableTriggerDDLHistory)-1] {
@@ -563,6 +565,9 @@ func (p *persistentStorage) fetchTableTriggerDDLEvents(tableFilter filter.Filter
 			return events, nil
 		}
 		for i := index; i < len(p.tableTriggerDDLHistory); i++ {
+			if end != 0 && p.tableTriggerDDLHistory[i] > end {
+				break
+			}
 			allTargetTs = append(allTargetTs, p.tableTriggerDDLHistory[i])
 			if len(allTargetTs) >= limit-len(events) {
 				break
@@ -579,6 +584,7 @@ func (p *persistentStorage) fetchTableTriggerDDLEvents(tableFilter filter.Filter
 		p.mu.RLock()
 		if allTargetTs[0] < p.gcTs {
 			p.mu.RUnlock()
+			_ = storageSnap.Close()
 			return nil, fmt.Errorf("startTs %d is smaller than gcTs %d", allTargetTs[0], p.gcTs)
 		}
 		p.mu.RUnlock()
@@ -586,6 +592,7 @@ func (p *persistentStorage) fetchTableTriggerDDLEvents(tableFilter filter.Filter
 			rawEvent := readPersistedDDLEventWithEncryption(storageSnap, ts, p.encryptionManager, p.keyspaceID)
 			ddlEvent, ok, err := buildDDLEvent(&rawEvent, tableFilter, txnOrderMatcher, common.DDLSpanTableID)
 			if err != nil {
+				_ = storageSnap.Close()
 				return nil, errors.Trace(err)
 			}
 			if ok {
@@ -818,11 +825,7 @@ func (p *persistentStorage) handleDDLJob(job *model.Job) error {
 
 	// ALTER TABLE t2 ADD FULLTEXT INDEX (b) WITH PARSER standard;
 	// TODO: remove this after ADD FULLTEXT INDEX has a dedicated action type in tidb repo
-<<<<<<< HEAD
-	if strings.Contains(strings.ToUpper(job.Query), "ADD FULLTEXT INDEX") {
-=======
-	if job.Type != model.ActionCreateTables && isAddFullTextIndexDDL(job) {
->>>>>>> 8297c29ef (schemastore,maintainer: support PiTR schema recovery (#7036))
+	if job.Type != model.ActionCreateTables && strings.Contains(strings.ToUpper(job.Query), "ADD FULLTEXT INDEX") {
 		job.Type = filter.ActionAddFullTextIndex
 	}
 	// CREATE HYBRID INDEX i_idx ON t(b, c, d, e, g) PARAMETER
