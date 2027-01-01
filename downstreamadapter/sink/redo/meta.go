@@ -208,13 +208,8 @@ func (m *RedoMeta) initMeta(ctx context.Context) error {
 		&meta,
 	}
 	var toRemoveMetaFiles []string
-	err := m.extStorage.WalkDir(ctx, nil, func(path string, size int64) error {
-		log.Info("redo: meta manager walk dir",
-			zap.String("keyspace", m.changeFeedID.Keyspace()),
-			zap.String("changefeed", m.changeFeedID.Name()),
-			zap.String("path", path), zap.Int64("size", size))
-		// TODO: use prefix to accelerate traverse operation
-		if !strings.HasSuffix(path, redo.MetaEXT) {
+	err := m.extStorage.WalkDir(ctx, nil, func(path string, _ int64) error {
+		if !m.ownsMetaFile(path) {
 			return nil
 		}
 		toRemoveMetaFiles = append(toRemoveMetaFiles, path)
@@ -289,14 +284,7 @@ func (m *RedoMeta) preCleanupExtStorage(ctx context.Context) error {
 		return err
 	}
 
-	changefeedMatcher := getChangefeedMatcher(m.changeFeedID)
-	err = util.RemoveFilesIf(ctx, m.extStorage, func(path string) bool {
-		if path == deleteMarker || !strings.Contains(path, changefeedMatcher) {
-			return false
-		}
-		return true
-	}, nil)
-	if err != nil {
+	if err := m.removeChangefeedFiles(ctx); err != nil {
 		return err
 	}
 
@@ -311,35 +299,14 @@ func (m *RedoMeta) preCleanupExtStorage(ctx context.Context) error {
 	return nil
 }
 
-// shouldRemoved remove the file which maxCommitTs in file name less than checkPointTs, since
-// all event ts < checkPointTs already sent to sink, the log is not needed any more for recovery
+// shouldRemoved only collects finalized logs strictly before the checkpoint.
+// A DDL at the checkpoint may still need to be replayed.
 func (m *RedoMeta) shouldRemoved(path string, checkPointTs uint64) bool {
-	changefeedMatcher := getChangefeedMatcher(m.changeFeedID)
-	if !strings.Contains(path, changefeedMatcher) {
-		return false
-	}
 	if filepath.Ext(path) != redo.LogEXT {
 		return false
 	}
-
-	commitTs, fileType, err := redo.ParseLogFileName(path)
-	if err != nil {
-		log.Error("parse file name failed",
-			zap.String("keyspace", m.changeFeedID.Keyspace()),
-			zap.String("changefeed", m.changeFeedID.Name()),
-			zap.String("path", path), zap.Error(err))
-		return false
-	}
-	if fileType != redo.RedoDDLLogFileType && fileType != redo.RedoRowLogFileType {
-		log.Panic("unknown file type",
-			zap.String("keyspace", m.changeFeedID.Keyspace()),
-			zap.String("changefeed", m.changeFeedID.Name()),
-			zap.String("path", path), zap.Any("fileType", fileType))
-	}
-
-	// if commitTs == checkPointTs, the DDL may be executed in the owner,
-	// so we should not delete it.
-	return commitTs < checkPointTs
+	commitTs, owned := m.ownedLogCommitTs(path)
+	return owned && commitTs < checkPointTs
 }
 
 // deleteAllLogs delete all redo logs and leave a deleted mark.
@@ -374,12 +341,17 @@ func (m *RedoMeta) deleteAllLogs(ctx context.Context) error {
 	if err := writelease.WaitForWrite(ctx, m.writeGate); err != nil {
 		return err
 	}
-	changefeedMatcher := getChangefeedMatcher(m.changeFeedID)
+	return m.removeChangefeedFiles(ctx)
+}
+
+func (m *RedoMeta) removeChangefeedFiles(ctx context.Context) error {
 	return util.RemoveFilesIf(ctx, m.extStorage, func(path string) bool {
-		if path == deleteMarker || !strings.Contains(path, changefeedMatcher) {
-			return false
+		if strings.HasSuffix(path, redo.MetaEXT) {
+			return m.ownsMetaFile(path)
 		}
-		return true
+		// Deletion markers are removed by exact path in preCleanupExtStorage.
+		_, owned := m.ownedLogCommitTs(path)
+		return owned
 	}, nil)
 }
 
@@ -560,16 +532,24 @@ func getMetafileName(
 		redo.RedoMetaFileType, uuidGenerator.NewString(), redo.MetaEXT)
 }
 
-func getChangefeedMatcher(changeFeedID common.ChangeFeedID) string {
-	if changeFeedID.Keyspace() == "default" {
-		return fmt.Sprintf("_%s_", changeFeedID.Name())
-	}
-	return fmt.Sprintf("_%s_%s_", changeFeedID.Keyspace(), changeFeedID.Name())
+func (m *RedoMeta) ownsMetaFile(path string) bool {
+	keyspace, name, ok := redo.ParseMetaFileName(path)
+	return ok && keyspace == m.changeFeedID.Keyspace() && name == m.changeFeedID.Name()
 }
+
+func (m *RedoMeta) ownedLogCommitTs(path string) (uint64, bool) {
+	keyspace, name, commitTs, ok := redo.ParseLogFileIdentity(path)
+	if keyspace == "" {
+		keyspace = common.DefaultKeyspaceName
+	}
+	return commitTs, ok && keyspace == m.changeFeedID.Keyspace() && name == m.changeFeedID.Name()
+}
+
+const deleteMarkerPrefix = "delete_"
 
 func getDeletedChangefeedMarker(changeFeedID common.ChangeFeedID) string {
 	if changeFeedID.Keyspace() == common.DefaultKeyspaceName {
-		return fmt.Sprintf("delete_%s", changeFeedID.Name())
+		return deleteMarkerPrefix + changeFeedID.Name()
 	}
-	return fmt.Sprintf("delete_%s_%s", changeFeedID.Keyspace(), changeFeedID.Name())
+	return deleteMarkerPrefix + changeFeedID.Keyspace() + "_" + changeFeedID.Name()
 }
