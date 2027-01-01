@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/pingcap/ticdc/downstreamadapter/dispatcher"
@@ -517,6 +518,70 @@ func TestRecvMaintainerRequestRejectsMissingChangefeedID(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestStorageErrorsOnlyReachChangefeedsWithLocalDispatchers(t *testing.T) {
+	setupBootstrapTestServices(t, messaging.NewMockMessageCenter(), true)
+	first, second, idle := newTestChangefeedID(1), newTestChangefeedID(2), newTestChangefeedID(3)
+	managers := map[common.ChangeFeedID]*dispatchermanager.DispatcherManager{idle: {}}
+	require.True(t, managers[idle].TryUpdateMaintainer("maintainer-3", 1))
+	for i, id := range []common.ChangeFeedID{first, second} {
+		manager, err := dispatchermanager.NewDispatcherManager(
+			0, id, newBootstrapResponseTestChangefeedConfig(id),
+			common.NewDispatcherID().ToPB(), nil, 100, node.ID(fmt.Sprintf("maintainer-%d", i+1)), 1, false, nil,
+		)
+		require.NoError(t, err)
+		cleanupDispatcherManager(t, manager)
+		managers[id] = manager
+	}
+
+	synctest.Test(t, func(t *testing.T) {
+		mc := messaging.NewMockMessageCenter()
+		m := &DispatcherOrchestrator{
+			mc:                 mc,
+			dispatcherManagers: map[common.ChangeFeedID]*dispatchermanager.DispatcherManager{idle: managers[idle]},
+		}
+		storageErrCh := make(chan error, 1)
+		m.Run(t.Context(), storageErrCh)
+		defer m.cancel()
+
+		// A failure before any dispatcher starts must not consume the first report.
+		storageErrCh <- errors.ErrDiskFull
+		synctest.Wait()
+		require.Empty(t, mc.GetMessageChannel())
+		m.mutex.Lock()
+		m.dispatcherManagers = managers
+		m.mutex.Unlock()
+
+		// Several DBs fail together. Each affected changefeed gets one report per burst.
+		for range 2 {
+			for i := range 4 {
+				storageErrCh <- errors.WrapError(errors.ErrDiskFull, fmt.Errorf("write %d.sst: no space left on device", i))
+			}
+			synctest.Wait()
+			targets := map[common.ChangeFeedID]node.ID{first: "maintainer-1", second: "maintainer-2"}
+			require.Len(t, mc.GetMessageChannel(), len(targets))
+			for len(targets) > 0 {
+				msg := requireMessage(t, mc.GetMessageChannel(), "missing disk full heartbeat")
+				require.Equal(t, messaging.MaintainerManagerTopic, msg.Topic)
+				req := msg.Message[0].(*heartbeatpb.HeartBeatRequest)
+				id := common.NewChangefeedIDFromPB(req.ChangefeedID)
+				require.Contains(t, targets, id)
+				require.Equal(t, targets[id], msg.To)
+				require.Equal(t, string(errors.ErrDiskFull.RFCCode()), req.Err.Code)
+				require.Equal(t, errors.ErrDiskFull.Error(), req.Err.Message)
+				delete(targets, id)
+			}
+			time.Sleep(common.DiskFullReportInterval)
+		}
+	})
+}
+
+func TestStorageErrorListenerStopsOnFence(t *testing.T) {
+	m := &DispatcherOrchestrator{mc: messaging.NewMockMessageCenter()}
+	m.Run(t.Context(), make(chan error))
+	m.LocalFence()
+	m.Close()
 }
 
 func TestDispatcherOrchestratorLocalFenceDropsNewMessages(t *testing.T) {

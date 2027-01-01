@@ -319,7 +319,7 @@ var (
 		errors.RFCCodeText("CDC:ErrOperateOnClosedNotifier"),
 	)
 	ErrDiskFull = errors.Normalize(
-		"failed to preallocate file because disk is full",
+		"failed to write local data because disk is full",
 		errors.RFCCodeText("CDC:ErrDiskFull"))
 	ErrWaitFreeMemoryTimeout = errors.Normalize(
 		"wait free memory timeout",

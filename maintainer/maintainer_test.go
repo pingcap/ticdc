@@ -23,6 +23,7 @@ import (
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/log"
 	"github.com/pingcap/ticdc/heartbeatpb"
+	"github.com/pingcap/ticdc/logservice/schemastore"
 	"github.com/pingcap/ticdc/maintainer/operator"
 	"github.com/pingcap/ticdc/maintainer/replica"
 	"github.com/pingcap/ticdc/maintainer/span"
@@ -32,9 +33,12 @@ import (
 	appcontext "github.com/pingcap/ticdc/pkg/common/context"
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/config"
+	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/eventservice"
+	"github.com/pingcap/ticdc/pkg/filter"
 	"github.com/pingcap/ticdc/pkg/messaging"
 	"github.com/pingcap/ticdc/pkg/node"
+	"github.com/pingcap/ticdc/pkg/ordering"
 	"github.com/pingcap/ticdc/pkg/pdutil"
 	"github.com/pingcap/ticdc/pkg/util"
 	"github.com/pingcap/ticdc/server/watcher"
@@ -962,6 +966,73 @@ func TestMaintainerHandleRedoMetaTsMessageUsesRedoCheckpointForRedoController(t 
 
 	cancel()
 	wg.Wait()
+}
+
+type stalledBootstrapStore struct {
+	schemastore.SchemaStore
+	waiting chan struct{}
+}
+
+func (s *stalledBootstrapStore) GetAllPhysicalTables(
+	ctx context.Context, _ common.KeyspaceMeta, _ uint64, _ filter.Filter, _ *ordering.TxnOrderMatcher,
+) ([]commonEvent.Table, error) {
+	close(s.waiting)
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestDiskFullDuringBootstrap(t *testing.T) {
+	self := testutil.SetUpTestServices(t)
+	info := &node.Info{ID: self, AdvertiseAddr: "127.0.0.1:8300"}
+	appcontext.GetService[*watcher.NodeManager](watcher.NodeManagerName).GetAliveNodes()[self] = info
+	store := &stalledBootstrapStore{SchemaStore: eventservice.NewMockSchemaStore(), waiting: make(chan struct{})}
+	appcontext.SetService(appcontext.SchemaStore, store)
+	t.Cleanup(func() { appcontext.SetService(appcontext.SchemaStore, store.SchemaStore) })
+	cfID := common.NewChangeFeedIDWithName("stalled", common.DefaultKeyspaceName)
+	m := NewMaintainer(cfID, config.NewDefaultSchedulerConfig(), &config.ChangeFeedInfo{
+		ChangefeedID: cfID, Config: config.GetDefaultReplicaConfig(), SinkURI: "blackhole://",
+	}, info, &mockThreadPool{}, 10, true, common.DefaultKeyspaceID)
+	defer m.Close()
+	mc := messaging.NewMockMessageCenter()
+	manager := &Manager{maintainers: &managerMaintainerSet{}, mc: mc, coordinatorVersion: 1, coordinatorID: "coordinator"}
+	manager.maintainers.registry.Store(cfID, m)
+	m.pushEvent(&Event{changefeedID: cfID, eventType: EventInit})
+	resp := messaging.NewSingleTargetMessage(self, messaging.MaintainerManagerTopic, &heartbeatpb.MaintainerBootstrapResponse{
+		ChangefeedID: cfID.ToPB(), CheckpointTs: 10,
+	})
+	resp.From = self
+	require.NoError(t, manager.recvMessages(t.Context(), resp))
+	select {
+	case <-store.waiting:
+	case <-time.After(5 * time.Second):
+		t.Fatal("bootstrap did not reach GetAllPhysicalTables")
+	}
+	m.statusChanged.Store(false)
+	m.lastReportTime = time.Now()
+
+	diskFull := &heartbeatpb.RunningError{Code: string(errors.ErrDiskFull.RFCCode())}
+	msg := messaging.NewSingleTargetMessage(self, messaging.MaintainerManagerTopic, &heartbeatpb.HeartBeatRequest{
+		ChangefeedID: m.changefeedID.ToPB(), Err: diskFull,
+	})
+	msg.From = self
+	require.NoError(t, manager.recvMessages(t.Context(), msg))
+	require.True(t, m.statusChanged.Load())
+	manager.sendHeartbeat()
+	require.Len(t, mc.GetMessageChannel(), 1)
+	report := <-mc.GetMessageChannel()
+	require.Equal(t, manager.coordinatorID, report.To)
+	require.Equal(t, messaging.CoordinatorTopic, report.Topic)
+	hb := report.Message[0].(*heartbeatpb.MaintainerHeartbeat)
+	require.Len(t, hb.Statuses, 1)
+	require.False(t, hb.Statuses[0].BootstrapDone)
+	require.Equal(t, m.selfNode.AdvertiseAddr, diskFull.Node)
+	require.Equal(t, []*heartbeatpb.RunningError{diskFull}, hb.Statuses[0].Err)
+	require.Empty(t, m.GetMaintainerStatus().Err)
+
+	fatal := &heartbeatpb.RunningError{Code: string(errors.ErrSnapshotLostByGC.RFCCode())}
+	m.onError(self, fatal)
+	require.NoError(t, manager.recvMessages(t.Context(), msg))
+	require.ElementsMatch(t, []*heartbeatpb.RunningError{diskFull, fatal}, m.GetMaintainerStatus().Err)
 }
 
 func newMaintainerForCheckpointCalculationTest(t testing.TB) (*Maintainer, node.ID) {

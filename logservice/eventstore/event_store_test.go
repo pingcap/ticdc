@@ -152,7 +152,7 @@ func newEventStoreForTest(path string) (logpuller.SubscriptionClient, EventStore
 	mc := messaging.NewMockMessageCenter()
 	appcontext.SetService(appcontext.MessageCenter, mc)
 	subClient := NewMockSubscriptionClient()
-	store := New(path, subClient)
+	store := New(path, subClient, make(chan error, 1))
 	return subClient, store
 }
 

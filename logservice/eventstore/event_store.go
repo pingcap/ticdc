@@ -291,6 +291,7 @@ const (
 func New(
 	root string,
 	subClient logpuller.SubscriptionClient,
+	storageErrCh chan<- error,
 ) EventStore {
 	dbPath := fmt.Sprintf("%s/%s", root, dataDir)
 
@@ -302,7 +303,7 @@ func New(
 
 	// Try to get encryption manager from appcontext (optional)
 	encMgr, _ := appcontext.TryGetService[encryption.EncryptionManager](appcontext.EncryptionManager)
-	dbs, pebbleCache, tableCache := createPebbleDBs(dbPath, dbCount)
+	dbs, pebbleCache, tableCache := createPebbleDBs(dbPath, dbCount, storageErrCh)
 	store := &eventStore{
 		pdClock:   appcontext.GetService[pdutil.Clock](appcontext.DefaultPDClock),
 		subClient: subClient,

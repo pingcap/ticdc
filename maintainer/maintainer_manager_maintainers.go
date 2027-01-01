@@ -454,6 +454,17 @@ func (p *managerMaintainerSet) dispatchMaintainerMessage(
 		return errors.Trace(ctx.Err())
 	default:
 		maintainer := c.(*Maintainer)
+		// Schema Store can stall the event loop inside FinishBootstrap. An
+		// error-only storage heartbeat needs no dispatcher state, so publish it
+		// directly to the manager's independently scheduled heartbeat.
+		if msg.Type == messaging.TypeHeartBeatRequest {
+			req := msg.Message[0].(*heartbeatpb.HeartBeatRequest)
+			if common.IsDiskFullError(req.Err) && req.Watermark == nil &&
+				req.RedoWatermark == nil && len(req.Statuses) == 0 && !req.CompeleteStatus {
+				maintainer.onError(msg.From, req.Err)
+				return nil
+			}
+		}
 		maintainer.pushEvent(&Event{
 			changefeedID: changefeed,
 			eventType:    EventMessage,
