@@ -18,6 +18,8 @@ import (
 
 	"github.com/pingcap/ticdc/pkg/common"
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
+	"github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/stretchr/testify/require"
 )
 
@@ -413,6 +415,69 @@ func TestWhereSliceWithGeneratedUniqueKey(t *testing.T) {
 			require.Len(t, sqls, 1)
 			require.Contains(t, sqls[0], "WHERE (`a`,`"+tc.key[1]+"`) IN ((?,?),(?,?))")
 			require.Equal(t, [][]any{{int64(1), int64(20), int64(1), int64(30)}}, values)
+		})
+	}
+}
+
+func TestDeleteWithUnfinishedOrPartialIndex(t *testing.T) {
+	helper := commonEvent.NewEventTestHelper(t)
+	defer helper.Close()
+	helper.Tk().MustExec("use test")
+	helper.DDL2Job("create table t(a int not null, x int not null, v int as (x) virtual not null, " +
+		"unique key uk_v(v), unique key uk_a(a) where a < 0, unique key uk_ax(a, x))")
+
+	for _, state := range []model.SchemaState{model.StateWriteOnly, model.StateWriteReorganization, model.StatePublic} {
+		t.Run(state.String(), func(t *testing.T) {
+			helper.Tk().MustExec("delete from t")
+			helper.Tk().MustExec("insert into t(a,x) values (1,10)")
+			event := helper.DML2Event("test", "t", "insert into t(a,x) values (1,20)")
+			row, ok := event.GetNextRow()
+			require.True(t, ok)
+			source := event.TableInfo.ToTiDBTableInfo().Clone()
+			if state != model.StatePublic {
+				// Simulate an online ADD UNIQUE(a) before uniqueness is guaranteed.
+				source.Indices[1].ConditionExprString = ""
+				source.Indices[1].State = state
+			}
+			info := common.WrapTableInfo("test", source)
+			del := commonEvent.RowChange{RowType: common.RowTypeDelete, PreRow: row.Row}
+			sql, args := buildDelete(info, del)
+			require.Equal(t, []any{int64(1), int64(20)}, args)
+
+			redo := (&commonEvent.RedoRowEvent{TableInfo: info, PhysicalTableID: event.PhysicalTableID, Event: del}).ToRedoLog()
+			data, err := redo.MarshalMsg(nil)
+			require.NoError(t, err)
+			var decoded commonEvent.RedoLog
+			_, err = decoded.UnmarshalMsg(data)
+			require.NoError(t, err)
+			replayed := decoded.RedoRow.ToDMLEvent()
+			defer replayed.PostFlush()
+			require.Len(t, replayed.TableInfo.GetIndices(), 3, "keep unique indexes for conflict detection")
+			require.Equal(t, []string{"a", "x"}, replayed.TableInfo.GetPrimaryKeyColumnNames())
+			change, ok := replayed.GetNextRow()
+			require.True(t, ok)
+			replaySQL, replayArgs := buildDelete(replayed.TableInfo, change)
+			require.Equal(t, sql, replaySQL)
+			require.Equal(t, args, replayArgs)
+			helper.Tk().MustExec(replaySQL, replayArgs...)
+			helper.Tk().MustQuery("select x from t").Check(testkit.Rows("10"))
+
+			// Old records have index offsets but no DDL states or predicates.
+			// Replay must not promote a shorter, potentially unsafe index.
+			redo.RedoRow.Row.HandleIndex = 0
+			data, err = redo.MarshalMsg(nil)
+			require.NoError(t, err)
+			var legacy commonEvent.RedoLog
+			_, err = legacy.UnmarshalMsg(data)
+			require.NoError(t, err)
+			fallback := legacy.RedoRow.ToDMLEvent()
+			defer fallback.PostFlush()
+			require.Empty(t, fallback.TableInfo.GetOrderedHandleKeyColumnIDs())
+			change, ok = fallback.GetNextRow()
+			require.True(t, ok)
+			fallbackSQL, fallbackArgs := buildDelete(fallback.TableInfo, change)
+			require.Equal(t, sql, fallbackSQL)
+			require.Equal(t, args, fallbackArgs)
 		})
 	}
 }

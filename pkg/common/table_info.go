@@ -549,6 +549,10 @@ func OriginalHasPKOrNotNullUK(tableInfo *model.TableInfo) bool {
 
 	// If the table has unique key on not null columns, it is eligible.
 	for _, idx := range tableInfo.Indices {
+		// An index being built has not yet validated existing rows.
+		if idx.State != model.StatePublic {
+			continue
+		}
 		// If the primary key is clustered, it will be stored in the index info.
 		if idx.Primary {
 			return true

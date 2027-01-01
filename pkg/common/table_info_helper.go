@@ -504,10 +504,12 @@ func unmarshalJsonToColumnSchema(data []byte) (*columnSchema, error) {
 	if err != nil {
 		return nil, err
 	}
-	// A sender on an earlier version may have selected a virtual or partial
-	// unique index. Recompute implicit handles before sharing the schema.
-	if len(colSchema.PKIndex) == 0 && len(colSchema.HandleKeyIDs) > 0 {
+	// Earlier senders could select virtual, partial or unfinished indexes.
+	// Recheck index-backed keys without replacing physical row handles.
+	extraHandle := len(colSchema.PKIndex) == 1 && colSchema.PKIndex[0] == model.ExtraHandleID
+	if !colSchema.PKIsHandle && !colSchema.IsCommonHandle && !extraHandle && len(colSchema.HandleKeyIDs) > 0 {
 		clear(colSchema.HandleKeyIDs)
+		colSchema.PKIndex = colSchema.PKIndex[:0]
 		colSchema.HandleKeyIDList = colSchema.HandleKeyIDList[:0]
 		colSchema.IndexColumns = colSchema.IndexColumns[:0]
 		colSchema.initIndexColumns()
@@ -630,6 +632,9 @@ func (s *columnSchema) GetPrimaryKey() *model.IndexInfo {
 	var implicitPK *model.IndexInfo
 
 	for _, key := range s.Indices {
+		if key.State != model.StatePublic {
+			continue
+		}
 		if key.Primary {
 			// table has explicit primary key
 			return key
@@ -685,6 +690,9 @@ func (s *columnSchema) initIndexColumns() {
 	hasPrimary := len(s.HandleKeyIDs) != 0
 	for i, idx := range s.Indices {
 		if idx.Primary {
+			if idx.State != model.StatePublic {
+				continue
+			}
 			// append index
 			indexColOffset := make([]int64, 0, len(idx.Columns))
 			for _, idxCol := range idx.Columns {
@@ -706,7 +714,7 @@ func (s *columnSchema) initIndexColumns() {
 				hasPrimary = true
 			}
 		} else if idx.Unique {
-			usable := len(idx.Columns) > 0 && !idx.HasCondition()
+			usable := idx.State == model.StatePublic && len(idx.Columns) > 0 && !idx.HasCondition()
 			// append index
 			indexColOffset := make([]int64, 0, len(idx.Columns))
 			for _, idxCol := range idx.Columns {

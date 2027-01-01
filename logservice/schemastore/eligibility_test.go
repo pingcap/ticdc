@@ -330,6 +330,10 @@ func TestDDLTableBecomesEligible(t *testing.T) {
 	}{
 		{"primary key", "create table a (pk bigint not null)", "alter table a add primary key (pk)", true},
 		{"unique index", "create table a (pk bigint not null)", "create unique index uk on a (pk)", true},
+		{
+			"virtual key to real key", "create table a (pk bigint not null, v bigint as (pk) virtual not null, unique (v))",
+			"create unique index uk on a (pk)", true,
+		},
 		{"partition primary key", "create table a (pk bigint not null) partition by hash(pk) partitions 2", "alter table a add primary key (pk)", true},
 		{"partition unique index", "create table a (pk bigint not null) partition by hash(pk) partitions 2", "create unique index uk on a (pk)", true},
 		{"multi schema change", "create table a (pk bigint not null)", "alter table a add unique index uk (pk), add column v int", true},
