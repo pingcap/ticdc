@@ -29,10 +29,10 @@ func hasBRCreateMarker(query string) bool {
 	return len(query) >= len(marker) && strings.EqualFold(query[:len(marker)], marker)
 }
 
-// BR generates the entire batch in one session. OnExistIgnore preserves
-// the SQL but omits existing tables from the job. Match new tables in order
-// without guessing a separate SQL mode for each missing entry.
-func parseBRCreateBatch(job *model.Job, tables []*model.TableInfo) ([]ast.StmtNode, bool) {
+// BR generates the entire batch in one session. On retry the SQL still
+// includes existing objects, so match CREATE TABLE statements by name
+// in the order of the newly created base tables.
+func parseBRCreateBatch(job *model.Job, baseTables []*model.TableInfo) ([]ast.StmtNode, bool) {
 	if job.SchemaName == "" || !hasBRCreateMarker(job.Query) {
 		return nil, false
 	}
@@ -49,7 +49,7 @@ func parseBRCreateBatch(job *model.Job, tables []*model.TableInfo) ([]ast.StmtNo
 		}
 		switch create := stmt.(type) {
 		case *ast.CreateTableStmt:
-			if n < len(tables) && tables[n].Name.L == create.Table.Name.L {
+			if n < len(baseTables) && baseTables[n].Name.L == create.Table.Name.L {
 				stmts[n] = stmt
 				n++
 			}

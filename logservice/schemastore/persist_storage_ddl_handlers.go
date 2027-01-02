@@ -1437,16 +1437,16 @@ func buildPersistedDDLEventForCreateTables(args buildPersistedDDLEventFuncArgs) 
 	event := buildPersistedDDLEventCommon(args)
 	event.SchemaName = getSchemaName(args.databaseMap, event.SchemaID)
 	event.MultipleTableInfos = args.job.BinlogInfo.MultipleTableInfos
-	tables := event.createdBaseTables()
+	baseTables := event.createdBaseTables()
 	// On retry BR keeps the entire SQL batch, but TiDB omits tables that
 	// already exist. Protected tables need only metadata until unlock.
-	if !slices.ContainsFunc(tables, func(info *model.TableInfo) bool {
+	if !slices.ContainsFunc(baseTables, func(info *model.TableInfo) bool {
 		return info.Mode != model.TableModeRestore
 	}) {
 		return event, nil
 	}
 	if args.job.Query != "" {
-		stmts, brBatch := parseBRCreateBatch(args.job, tables)
+		stmts, brBatch := parseBRCreateBatch(args.job, baseTables)
 		event.BRMetadataOnly = brBatch
 		if !brBatch {
 			var err error
@@ -1455,9 +1455,9 @@ func buildPersistedDDLEventForCreateTables(args buildPersistedDDLEventFuncArgs) 
 				return PersistedDDLEvent{}, err
 			}
 		}
-		if len(stmts) != len(tables) {
+		if len(stmts) != len(baseTables) {
 			return PersistedDDLEvent{}, cerror.ErrTiDBUnexpectedJobMeta.GenWithStack(
-				"batch CREATE query count %d does not match table count %d", len(stmts), len(tables))
+				"batch CREATE query count %d does not match table count %d", len(stmts), len(baseTables))
 		}
 		event.OriginalQueries = make([]string, 0, len(stmts))
 		queries := make([]string, 0, len(stmts))
@@ -3440,11 +3440,11 @@ func buildDDLEventForCreateTables(rawEvent *PersistedDDLEvent, tableFilter filte
 		InfluenceType: commonEvent.InfluenceTypeNormal,
 		TableIDs:      []int64{common.DDLSpanTableID},
 	}
-	tables := rawEvent.createdBaseTables()
+	baseTables := rawEvent.createdBaseTables()
 	physicalTableCount := 0
 	logicalTableCount := 0
 	allFiltered := true
-	for _, info := range tables {
+	for _, info := range baseTables {
 		if info.Mode == model.TableModeRestore {
 			continue
 		}
@@ -3467,10 +3467,10 @@ func buildDDLEventForCreateTables(rawEvent *PersistedDDLEvent, tableFilter filte
 	if err != nil {
 		log.Panic("split queries failed", zap.Error(err))
 	}
-	if len(querys) != len(tables) {
+	if len(querys) != len(baseTables) {
 		log.Panic("query count not match table count",
 			zap.Int("queryCount", len(querys)),
-			zap.Int("tableCount", len(tables)),
+			zap.Int("tableCount", len(baseTables)),
 			zap.String("query", rawEvent.Query))
 	}
 	if len(rawEvent.OriginalQueries) > 0 && len(rawEvent.OriginalQueries) != len(querys) {
@@ -3481,7 +3481,7 @@ func buildDDLEventForCreateTables(rawEvent *PersistedDDLEvent, tableFilter filte
 	addName := make([]commonEvent.SchemaTableName, 0, logicalTableCount)
 	resultQuerys := make([]string, 0, logicalTableCount)
 	tableInfos := make([]*common.TableInfo, 0, logicalTableCount)
-	for i, info := range tables {
+	for i, info := range baseTables {
 		if info.Mode == model.TableModeRestore {
 			continue
 		}

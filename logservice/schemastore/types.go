@@ -69,8 +69,9 @@ type PersistedDDLEvent struct {
 	// DDL job query for ignore-sql matching before normalization.
 	Query         string `msg:"query"`
 	OriginalQuery string `msg:"original_query"`
-	// OriginalQueries holds the upstream CREATE statements without batch separators,
-	// in base table order, skipping views. Older records fall back to the job query.
+	// OriginalQueries holds the upstream CREATE TABLE statements without batch
+	// separators, in the order returned by createdBaseTables. Older records
+	// fall back to the job query.
 	OriginalQueries []string `msg:"original_queries"`
 	SchemaVersion   int64    `msg:"schema_version"`
 	FinishedTs      uint64   `msg:"finished_ts"`
@@ -88,7 +89,8 @@ type PersistedDDLEvent struct {
 	// - for TableLostReplicationKey, it is the table info before losing the key
 	ExtraTableInfo      *common.TableInfo `msg:"-"`
 	ExtraTableInfoValue []byte            `msg:"extra_table_info_value"`
-	// the following fields are just used for CreateTables and RenameTables
+	// MultipleTableInfos includes views so replay can restore their names.
+	// In a BR create batch only the base tables have entries in OriginalQueries.
 	MultipleTableInfos      []*model.TableInfo `msg:"-"`
 	MultipleTableInfosValue [][]byte           `msg:"multi_table_info_value"`
 
