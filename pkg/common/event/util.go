@@ -98,6 +98,12 @@ var (
 // alone and have to be closed by it.
 func takeHelperStore(t testing.TB, forcePrivate bool) (store kv.Storage, dom *domain.Domain, private bool) {
 	sharedStoreMu.Lock()
+	if forcePrivate && liveHelpers == 0 {
+		// Starting a TiDB domain replaces global system variable callbacks.
+		// Stop the idle domain first so its background refresh cannot read
+		// the callbacks while the new domain replaces them.
+		closeSharedEventTestStoreLocked()
+	}
 	liveHelpers++
 	first := liveHelpers == 1 && !forcePrivate
 	sharedStoreMu.Unlock()
@@ -178,13 +184,15 @@ func newEventTestHelper(t testing.TB, tz *time.Location, privateStore bool) *Eve
 	return helper
 }
 
-// CloseSharedEventTestStore closes the domain and the mock store that the
-// helpers of a test binary share. Both are kept for the whole test binary, so a
-// test binary that checks for leaked goroutines has to close them after all
-// tests finished.
+// CloseSharedEventTestStore releases the shared domain and mock store before
+// the test binary checks for leaked goroutines.
 func CloseSharedEventTestStore() {
 	sharedStoreMu.Lock()
 	defer sharedStoreMu.Unlock()
+	closeSharedEventTestStoreLocked()
+}
+
+func closeSharedEventTestStoreLocked() {
 	if sharedDomain != nil {
 		sharedDomain.Close()
 		sharedDomain = nil
