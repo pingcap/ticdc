@@ -147,6 +147,15 @@ func (c *ColumnSelectors) VerifyTables(
 				}
 			}
 
+			// Virtual column values are unavailable in the row, so a virtual column
+			// can only be part of a retained key when its inputs are retained.
+			for _, columnInfo := range table.GetColumns() {
+				if columnInfo.IsVirtualGenerated() &&
+					!isValueRetained(table.GetColumns(), columnInfo, retainedColumns) {
+					delete(retainedColumns, columnInfo.Name.O)
+				}
+			}
+
 			if !verifyIndices(table, retainedColumns) {
 				return errors.ErrColumnSelectorFailed.GenWithStack(
 					"no primary key columns or unique key columns obtained after filter out, table: %+v", table.TableName)
@@ -156,6 +165,30 @@ func (c *ColumnSelectors) VerifyTables(
 		}
 	}
 	return nil
+}
+
+// isValueRetained returns whether the retained columns determine the value of col.
+// The value of a virtual column is not in the row, but a generated column is
+// also determined by its inputs, including those reached through other
+// generated columns.
+func isValueRetained(
+	columns []*model.ColumnInfo, col *model.ColumnInfo, retainedColumns map[string]struct{},
+) bool {
+	if !col.IsVirtualGenerated() {
+		if _, ok := retainedColumns[col.Name.O]; ok {
+			return true
+		}
+	}
+	if !col.IsGenerated() {
+		return false
+	}
+	for name := range col.Dependences {
+		dependence := model.FindColumnInfo(columns, name)
+		if dependence == nil || !isValueRetained(columns, dependence, retainedColumns) {
+			return false
+		}
+	}
+	return true
 }
 
 // verifyIndices return true if the primary key retained,
