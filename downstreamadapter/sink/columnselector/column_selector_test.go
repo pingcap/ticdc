@@ -343,6 +343,149 @@ func TestVerifyTablesRequiresFullUniqueKey(t *testing.T) {
 	require.NoError(t, selectors.VerifyTables([]*commonType.TableInfo{tableInfo}, nil))
 }
 
+func TestVerifyTablesWithVirtualColumnInUniqueKey(t *testing.T) {
+	t.Parallel()
+
+	newVirtualColumn := func(id int64, name, expr string, dependences ...string) *model.ColumnInfo {
+		col := newColumnInfoForSelectorTest(id, name, mysql.NotNullFlag)
+		col.GeneratedExprString = expr
+		col.Dependences = make(map[string]struct{}, len(dependences))
+		for _, dependence := range dependences {
+			col.Dependences[dependence] = struct{}{}
+		}
+		return col
+	}
+	hidden := newVirtualColumn(4, "_V$_uk_0", "lower(`name`)", "name")
+	hidden.Hidden = true
+	stored := newVirtualColumn(4, "v", "lower(`name`)", "name")
+	stored.GeneratedStored = true
+	storedInput := newVirtualColumn(5, "s", "lower(`name`)", "name")
+	storedInput.GeneratedStored = true
+
+	for _, tc := range []struct {
+		name      string
+		noPK      bool
+		generated []*model.ColumnInfo
+		columns   []string
+		wantError bool
+	}{
+		{
+			name:      "expression index without its base column",
+			generated: []*model.ColumnInfo{hidden},
+			columns:   []string{"*", "!id", "!name"},
+			wantError: true,
+		},
+		{
+			name:      "expression index with its base column",
+			generated: []*model.ColumnInfo{hidden},
+			columns:   []string{"*", "!id"},
+		},
+		{
+			name:      "expression index with the primary key",
+			generated: []*model.ColumnInfo{hidden},
+			columns:   []string{"id", "payload"},
+		},
+		{
+			name:      "virtual column without its base column",
+			generated: []*model.ColumnInfo{newVirtualColumn(4, "v", "lower(`name`)", "name")},
+			columns:   []string{"v", "payload"},
+			wantError: true,
+		},
+		{
+			name:      "virtual column without its base column or a primary key",
+			noPK:      true,
+			generated: []*model.ColumnInfo{newVirtualColumn(4, "v", "lower(`name`)", "name")},
+			columns:   []string{"*", "!name"},
+			wantError: true,
+		},
+		{
+			name:      "virtual column with its base column and no primary key",
+			noPK:      true,
+			generated: []*model.ColumnInfo{newVirtualColumn(4, "v", "lower(`name`)", "name")},
+			columns:   []string{"*"},
+		},
+		{
+			name: "virtual column on a virtual column without its base column",
+			generated: []*model.ColumnInfo{
+				newVirtualColumn(5, "w", "lower(`name`)", "name"),
+				newVirtualColumn(4, "v", "trim(`w`)", "w"),
+			},
+			columns:   []string{"*", "!id", "!name"},
+			wantError: true,
+		},
+		{
+			name: "virtual column on a filtered virtual column with its base column",
+			generated: []*model.ColumnInfo{
+				newVirtualColumn(5, "w", "lower(`name`)", "name"),
+				newVirtualColumn(4, "v", "trim(`w`)", "w"),
+			},
+			columns: []string{"*", "!id", "!w"},
+		},
+		{
+			name: "virtual column on a filtered stored column with its base column",
+			generated: []*model.ColumnInfo{
+				storedInput,
+				newVirtualColumn(4, "v", "trim(`s`)", "s"),
+			},
+			columns: []string{"*", "!id", "!s"},
+		},
+		{
+			name: "virtual column on a filtered stored column without its base column",
+			generated: []*model.ColumnInfo{
+				storedInput,
+				newVirtualColumn(4, "v", "trim(`s`)", "s"),
+			},
+			columns:   []string{"*", "!id", "!name", "!s"},
+			wantError: true,
+		},
+		{
+			name:      "stored column without its base column",
+			generated: []*model.ColumnInfo{stored},
+			columns:   []string{"v", "payload"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			selectors, err := New(&config.SinkConfig{
+				ColumnSelectors: []*config.ColumnSelector{{
+					Matcher: []string{"test.t"},
+					Columns: tc.columns,
+				}},
+			}, false)
+			require.NoError(t, err)
+
+			idFlag := mysql.NotNullFlag
+			if !tc.noPK {
+				idFlag |= mysql.PriKeyFlag
+			}
+			columns := append([]*model.ColumnInfo{
+				newColumnInfoForSelectorTest(1, "id", idFlag),
+				newColumnInfoForSelectorTest(2, "name", mysql.NotNullFlag),
+				newColumnInfoForSelectorTest(3, "payload", mysql.NotNullFlag),
+			}, tc.generated...)
+			tableInfo := commonType.WrapTableInfo("test", &model.TableInfo{
+				Name:       ast.NewCIStr("t"),
+				PKIsHandle: !tc.noPK,
+				Columns:    columns,
+				Indices: []*model.IndexInfo{{
+					Name: ast.NewCIStr("uk"),
+					Columns: []*model.IndexColumn{
+						{Name: columns[len(columns)-1].Name, Offset: len(columns) - 1},
+					},
+					Unique: true,
+					State:  model.StatePublic,
+				}},
+			})
+
+			err = selectors.VerifyTables([]*commonType.TableInfo{tableInfo}, nil)
+			if tc.wantError {
+				require.True(t, errors.ErrColumnSelectorFailed.Equal(err), "got %v", err)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
 func newColumnInfoForSelectorTest(id int64, name string, flag uint) *model.ColumnInfo {
 	ft := types.NewFieldType(mysql.TypeLong)
 	ft.AddFlag(flag)
