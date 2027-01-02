@@ -437,6 +437,23 @@ function run_flashback_database_case() {
 	cleanup_flashback_route_databases
 }
 
+function verify_view_name_filter() {
+	# The filter excludes the lowercase spellings used in RENAME and DROP.
+	local count_views="SELECT COUNT(*) AS view_count FROM information_schema.views WHERE table_schema = 'target_db'"
+	local original_view="$count_views AND BINARY table_name = 'MixedView_routed';"
+	local renamed_view="$count_views AND BINARY table_name = 'RenamedView_routed';"
+
+	run_sql "CREATE VIEW source_db.MixedView AS SELECT id FROM source_db.users;" "$UP_TIDB_HOST" "$UP_TIDB_PORT"
+	ensure_downstream_contains "$original_view" "view_count: 1"
+
+	run_sql "RENAME TABLE source_db.mixedview TO source_db.RenamedView;" "$UP_TIDB_HOST" "$UP_TIDB_PORT"
+	ensure_downstream_contains "$renamed_view" "view_count: 1"
+	ensure_downstream_contains "$original_view" "view_count: 0"
+
+	run_sql "DROP VIEW source_db.renamedview;" "$UP_TIDB_HOST" "$UP_TIDB_PORT"
+	ensure_downstream_contains "$renamed_view" "view_count: 0"
+}
+
 function run_mysql() {
 	rm -rf "$WORK_DIR" && mkdir -p "$WORK_DIR"
 
@@ -451,6 +468,7 @@ function run_mysql() {
 	run_sql_file "$CUR/data/test.sql" "$UP_TIDB_HOST" "$UP_TIDB_PORT"
 
 	verify_table_route_result "$WORK_DIR"
+	verify_view_name_filter
 	run_sql_file "$CUR/data/exchange_partition.sql" "$UP_TIDB_HOST" "$UP_TIDB_PORT"
 	check_cdc_server_guard --workdir "$WORK_DIR"
 	check_sync_diff "$WORK_DIR" "$CUR/conf/diff_config.toml" 120

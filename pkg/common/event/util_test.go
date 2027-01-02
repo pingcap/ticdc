@@ -23,6 +23,20 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestPrivateStoreClosesIdleSharedStore(t *testing.T) {
+	shared := NewEventTestHelper(t)
+	shared.Close()
+	require.False(t, shared.privateStore)
+
+	private := NewEventTestHelperWithPrivateStore(t)
+	defer private.Close()
+
+	sharedStoreMu.Lock()
+	defer sharedStoreMu.Unlock()
+	require.Nil(t, sharedDomain)
+	require.Nil(t, sharedStore)
+}
+
 func TestRestorePreservesBackslashesInStringLiterals(t *testing.T) {
 	t.Parallel()
 

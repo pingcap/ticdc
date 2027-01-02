@@ -4229,6 +4229,52 @@ func TestParseRenameTablesQueryInfos(t *testing.T) {
 	}
 }
 
+func TestViewDDLCatalogNames(t *testing.T) {
+	helper := commonEvent.NewEventTestHelper(t)
+	t.Cleanup(helper.Close)
+	storage := newPersistentStorageForTest(t.TempDir(), nil)
+	t.Cleanup(func() { require.NoError(t, storage.close()) })
+	storage.kvStorage = helper.Storage()
+	db := helper.DDL2Job("CREATE DATABASE Sales")
+	require.NoError(t, storage.handleDDLJob(db))
+	create := helper.DDL2Job("CREATE VIEW Sales.OpenOrders AS SELECT 1 AS id")
+	require.NoError(t, storage.handleDDLJob(create))
+	assertViewInCatalog(t, storage, create.SchemaID, create.TableID, "OpenOrders")
+	rename := helper.DDL2Job("RENAME TABLE Sales.openorders TO Sales.ClosedOrders")
+	require.NoError(t, storage.handleDDLJob(rename))
+	assertViewInCatalog(t, storage, create.SchemaID, create.TableID, "ClosedOrders")
+	assertPhysicalTableIDs(t, storage, rename.BinlogInfo.FinishedTS, nil)
+	drop := helper.DDL2Job("DROP VIEW sales.closedorders")
+	require.NoError(t, storage.handleDDLJob(drop))
+	require.NotContains(t, storage.tableMap, create.TableID)
+	require.NotContains(t, storage.databaseMap[create.SchemaID].Tables, create.TableID)
+	require.NotContains(t, storage.tablesDDLHistory, create.TableID)
+
+	for _, tc := range []struct {
+		caseSensitive bool
+		rules         []string
+		wantEvents    int
+	}{
+		{true, []string{"Sales.OpenOrders", "Sales.ClosedOrders"}, 3},
+		{true, []string{"Sales.openorders", "Sales.closedorders"}, 0},
+		{false, []string{"sales.openorders", "sales.closedorders"}, 3},
+	} {
+		f, err := filter.NewFilter(&config.FilterConfig{Rules: tc.rules}, "UTC", tc.caseSensitive, false)
+		require.NoError(t, err)
+		events, err := storage.fetchTableTriggerDDLEvents(f, nil, db.BinlogInfo.FinishedTS, 0, 10)
+		require.NoError(t, err)
+		require.Len(t, events, tc.wantEvents)
+		if tc.wantEvents == 0 {
+			continue
+		}
+		require.Equal(t, "OpenOrders", events[0].TableName)
+		require.Empty(t, events[1].Err)
+		require.Equal(t, "RENAME TABLE `Sales`.`OpenOrders` TO `Sales`.`ClosedOrders`", events[1].Query)
+		require.Equal(t, []int64{common.DDLSpanTableID}, events[1].BlockedTables.TableIDs)
+		require.Equal(t, "DROP VIEW `Sales`.`ClosedOrders`", events[2].Query)
+	}
+}
+
 func TestBuildPersistedDDLEventForCreateViewUsesStoredSelectStmt(t *testing.T) {
 	job := buildCreateViewJobForTest(101, 100)
 	job.TableName = "v"
@@ -4942,7 +4988,7 @@ func TestRegisteredTableInfoForComplexDDL(t *testing.T) {
 
 func TestBuildSchemaAndViewDDLEvents(t *testing.T) {
 	t.Run("drop snapshot view and reuse name", func(t *testing.T) {
-		view := newEligibleTableInfoForTest(500, "v")
+		view := newEligibleTableInfoForTest(500, "V")
 		view.View = &model.ViewInfo{}
 		storage := newPersistentStorageForTest(t.TempDir(), []mockDBInfo{{
 			dbInfo: &model.DBInfo{ID: 10, Name: ast.NewCIStr("test")},
@@ -4952,6 +4998,10 @@ func TestBuildSchemaAndViewDDLEvents(t *testing.T) {
 		drop := buildDropViewJobForTest(10, 1000)
 		drop.TableID, drop.TableName = view.ID, "v"
 		require.NoError(t, storage.handleDDLJob(drop))
+		events, err := storage.fetchTableTriggerDDLEvents(nil, nil, 0, 0, 10)
+		require.NoError(t, err)
+		require.Len(t, events, 1)
+		require.Equal(t, "DROP VIEW `test`.`V`", events[0].Query)
 		require.NotContains(t, storage.tableMap, view.ID)
 		require.NotContains(t, storage.databaseMap[10].Tables, view.ID)
 		require.NoError(t, storage.handleDDLJob(buildCreateTableJobForTest(10, 600, "v", 1100)))
@@ -4968,7 +5018,7 @@ func TestBuildSchemaAndViewDDLEvents(t *testing.T) {
 		t.Cleanup(helper.Close)
 		helper.DDL2Job("CREATE DATABASE view_lifecycle")
 		create := helper.DDL2Job("CREATE VIEW view_lifecycle.v AS SELECT 1 AS id")
-		replace := helper.DDL2Job("CREATE OR REPLACE VIEW view_lifecycle.v AS SELECT 2 AS id")
+		replace := helper.DDL2Job("CREATE OR REPLACE VIEW view_lifecycle.V AS SELECT 2 AS id")
 		path := t.TempDir()
 		storage := newPersistentStorageForTest(path, []mockDBInfo{{
 			dbInfo: &model.DBInfo{ID: create.SchemaID, Name: ast.NewCIStr("view_lifecycle")},
@@ -4979,9 +5029,12 @@ func TestBuildSchemaAndViewDDLEvents(t *testing.T) {
 		require.NoError(t, storage.handleDDLJob(replace))
 		require.NotContains(t, storage.tableMap, create.TableID)
 		require.NotContains(t, storage.databaseMap[create.SchemaID].Tables, create.TableID)
+		assertViewInCatalog(t, storage, replace.SchemaID, replace.TableID, "V")
 		require.NoError(t, storage.close())
 		storage = loadPersistentStorageFromPathForTest(path, replace.BinlogInfo.FinishedTS+1)
 		require.NotContains(t, storage.tableMap, create.TableID)
+		assertViewInCatalog(t, storage, replace.SchemaID, replace.TableID, "V")
+		require.NotContains(t, storage.tablesDDLHistory, create.TableID)
 		assertPhysicalTableIDs(t, storage, replace.BinlogInfo.FinishedTS, nil)
 	})
 	t.Run("recover schema with view", func(t *testing.T) {
@@ -5000,6 +5053,11 @@ func TestBuildSchemaAndViewDDLEvents(t *testing.T) {
 		require.Equal(t, []commonEvent.Table{{SchemaID: 10, TableID: 200, Splitable: true}}, events[0].NeedAddedTables)
 		require.Equal(t, []commonEvent.SchemaTableName{{SchemaName: "test", TableName: "t"}}, events[0].TableNameChange.AddName)
 		assertPhysicalTableIDs(t, storage, 1000, []int64{200})
+		assertViewInCatalog(t, storage, 10, view.ID, view.Name.O)
+		require.NoError(t, storage.handleDDLJob(buildDropSchemaJobForTest(10, 1100)))
+		require.NotContains(t, storage.tableMap, view.ID)
+		require.NotContains(t, storage.tablesDDLHistory, view.ID)
+		require.Equal(t, []uint64{1000, 1100}, storage.tablesDDLHistory[200])
 	})
 	testCases := []struct {
 		name                 string
@@ -5210,6 +5268,17 @@ func TestHandleDDLJobSkipRules(t *testing.T) {
 		require.Empty(t, storage.databaseMap)
 		require.Empty(t, storage.tableMap)
 	})
+}
+
+func assertViewInCatalog(t *testing.T, storage *persistentStorage, schemaID, viewID int64, name string) {
+	t.Helper()
+	view := storage.tableMap[viewID]
+	require.NotNil(t, view)
+	require.Equal(t, schemaID, view.SchemaID)
+	require.Equal(t, name, view.Name)
+	require.True(t, view.NonPhysical)
+	require.Contains(t, storage.databaseMap[schemaID].Tables, viewID)
+	require.NotContains(t, storage.tablesDDLHistory, viewID)
 }
 
 func assertPhysicalTableIDs(t *testing.T, storage *persistentStorage, ts uint64, expected []int64) {

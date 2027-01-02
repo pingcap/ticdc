@@ -78,6 +78,7 @@ type updateSchemaMetadataFuncArgs struct {
 type iterateEventTablesFuncArgs struct {
 	event        *PersistedDDLEvent
 	databaseMap  map[int64]*BasicDatabaseInfo
+	tableMap     map[int64]*BasicTableInfo
 	partitionMap map[int64]BasicPartitionInfo
 	apply        func(tableIDs ...int64)
 }
@@ -389,10 +390,10 @@ var allDDLHandlers = map[model.ActionType]*persistStorageDDLHandler{
 	model.ActionRecoverSchema: {
 		prepareJobFunc:             prepareRecoverSchemaJob,
 		buildPersistedDDLEventFunc: buildPersistedDDLEventForRecoverSchema,
-		updateDDLHistoryFunc:       updateDDLHistoryForCreateTables,
+		updateDDLHistoryFunc:       updateDDLHistoryForMultipleTables,
 		updateFullTableInfoFunc:    updateFullTableInfoForRecoverSchema,
 		updateSchemaMetadataFunc:   updateSchemaMetadataForRecoverSchema,
-		iterateEventTablesFunc:     iterateEventTablesForCreateTables,
+		iterateEventTablesFunc:     iterateEventTablesForMultipleTables,
 		extractTableInfoFunc:       extractTableInfoFuncForCreateTables,
 		buildDDLEventFunc:          buildDDLEventForRecoverSchema,
 	},
@@ -446,19 +447,19 @@ var allDDLHandlers = map[model.ActionType]*persistStorageDDLHandler{
 	},
 	model.ActionRenameTables: {
 		buildPersistedDDLEventFunc: buildPersistedDDLEventForRenameTables,
-		updateDDLHistoryFunc:       updateDDLHistoryForRenameTables,
+		updateDDLHistoryFunc:       updateDDLHistoryForMultipleTables,
 		updateFullTableInfoFunc:    updateFullTableInfoForMultiTablesDDL,
 		updateSchemaMetadataFunc:   updateSchemaMetadataForRenameTables,
-		iterateEventTablesFunc:     iterateEventTablesForRenameTables,
+		iterateEventTablesFunc:     iterateEventTablesForMultipleTables,
 		extractTableInfoFunc:       extractTableInfoFuncForRenameTables,
 		buildDDLEventFunc:          buildDDLEventForRenameTables,
 	},
 	model.ActionCreateTables: {
 		buildPersistedDDLEventFunc: buildPersistedDDLEventForCreateTables,
-		updateDDLHistoryFunc:       updateDDLHistoryForCreateTables,
+		updateDDLHistoryFunc:       updateDDLHistoryForMultipleTables,
 		updateFullTableInfoFunc:    updateFullTableInfoForMultiTablesDDL,
 		updateSchemaMetadataFunc:   updateSchemaMetadataForCreateTables,
-		iterateEventTablesFunc:     iterateEventTablesForCreateTables,
+		iterateEventTablesFunc:     iterateEventTablesForMultipleTables,
 		extractTableInfoFunc:       extractTableInfoFuncForCreateTables,
 		buildDDLEventFunc:          buildDDLEventForCreateTables,
 	},
@@ -741,13 +742,30 @@ func buildPersistedDDLEventForRecoverSchema(args buildPersistedDDLEventFuncArgs)
 	return event, nil
 }
 
+// resolveViewName tries to preserve the view name's original capitalization
+// so case-sensitive filters can match CREATE VIEW and DROP VIEW events.
+//
+// It first reads the name from the job's TableInfo. If the name is missing,
+// it looks up the view by ID in tableMap. If that lookup also fails, it uses
+// Job.TableName, which TiDB stores in lowercase. For a view named OpenOrders,
+// this means the event carries "openorders" and no longer matches a
+// case-sensitive rule for OpenOrders.
+func resolveViewName(args buildPersistedDDLEventFuncArgs) string {
+	if info := args.job.BinlogInfo.TableInfo; info != nil && info.Name.O != "" {
+		return info.Name.O
+	}
+	if info := args.tableMap[args.job.TableID]; info != nil {
+		return info.Name
+	}
+	return args.job.TableName
+}
+
 func buildPersistedDDLEventForCreateView(args buildPersistedDDLEventFuncArgs) (PersistedDDLEvent, error) {
 	event := buildPersistedDDLEventCommon(args)
 	event.SchemaName = getSchemaName(args.databaseMap, event.SchemaID)
-	event.TableName = args.job.TableName
-	// CREATE OR REPLACE VIEW invalidates the old ID. Snapshot views may still
-	// have catalog entries even though incremental views are not registered.
-	if oldID, ok := findTableIDByName(args.tableMap, event.SchemaID, event.TableName); ok {
+	event.TableName = resolveViewName(args)
+	// CREATE OR REPLACE VIEW assigns a new ID to the same name.
+	if oldID, ok := findTableIDByName(args.tableMap, event.SchemaID, event.TableName); ok && oldID != event.TableID {
 		event.ExtraTableID = oldID
 	}
 	return event, nil
@@ -756,8 +774,7 @@ func buildPersistedDDLEventForCreateView(args buildPersistedDDLEventFuncArgs) (P
 func buildPersistedDDLEventForDropView(args buildPersistedDDLEventFuncArgs) (PersistedDDLEvent, error) {
 	event := buildPersistedDDLEventCommon(args)
 	event.SchemaName = getSchemaName(args.databaseMap, event.SchemaID)
-	// Incremental views are absent from tableMap; the job carries their name.
-	event.TableName = args.job.TableName
+	event.TableName = resolveViewName(args)
 	// The query in job maybe "DROP VIEW test1.view1, test2.view2", we need rebuild it here.
 	event.Query = fmt.Sprintf("DROP VIEW %s", common.QuoteSchema(event.SchemaName, event.TableName))
 	return event, nil
@@ -1077,9 +1094,6 @@ func buildPersistedDDLEventForRenameTable(args buildPersistedDDLEventFuncArgs) (
 	// through SQL. For malformed or unsupported jobs, fall back to the complete snapshot
 	// identity instead of combining fields from different sources.
 	if oldSchemaID == 0 || oldSchemaName == "" || oldTableName == "" {
-		if event.TableInfo.IsView() && args.tableMap[event.TableID] == nil {
-			return PersistedDDLEvent{}, cerror.ErrDDLEventError.GenWithStackByArgs()
-		}
 		if args.tableMap[event.TableID] == nil {
 			return PersistedDDLEvent{}, cerror.ErrSchemaStorageTableMiss.GenWithStackByArgs(event.TableID)
 		}
@@ -1408,20 +1422,31 @@ func buildPersistedDDLEventForRenameTables(args buildPersistedDDLEventFuncArgs) 
 	return event, nil
 }
 
+// BR batches can include views. Keep them in MultipleTableInfos for catalog
+// replay, but match CREATE TABLE statements only with the base tables.
+func (e *PersistedDDLEvent) createdBaseTables() []*model.TableInfo {
+	infos := e.MultipleTableInfos
+	if slices.ContainsFunc(infos, (*model.TableInfo).IsView) {
+		return slices.DeleteFunc(slices.Clone(infos), (*model.TableInfo).IsView)
+	}
+	return infos
+}
+
 // buildPersistedDDLEventForCreateTables preserves each upstream CREATE for filtering after replay.
 func buildPersistedDDLEventForCreateTables(args buildPersistedDDLEventFuncArgs) (PersistedDDLEvent, error) {
 	event := buildPersistedDDLEventCommon(args)
 	event.SchemaName = getSchemaName(args.databaseMap, event.SchemaID)
 	event.MultipleTableInfos = args.job.BinlogInfo.MultipleTableInfos
+	baseTables := event.createdBaseTables()
 	// On retry BR keeps the entire SQL batch, but TiDB omits tables that
 	// already exist. Protected tables need only metadata until unlock.
-	if !slices.ContainsFunc(event.MultipleTableInfos, func(info *model.TableInfo) bool {
+	if !slices.ContainsFunc(baseTables, func(info *model.TableInfo) bool {
 		return info.Mode != model.TableModeRestore
 	}) {
 		return event, nil
 	}
 	if args.job.Query != "" {
-		stmts, brBatch := parseBRCreateBatch(args.job)
+		stmts, brBatch := parseBRCreateBatch(args.job, baseTables)
 		event.BRMetadataOnly = brBatch
 		if !brBatch {
 			var err error
@@ -1430,9 +1455,9 @@ func buildPersistedDDLEventForCreateTables(args buildPersistedDDLEventFuncArgs) 
 				return PersistedDDLEvent{}, err
 			}
 		}
-		if len(stmts) != len(event.MultipleTableInfos) {
+		if len(stmts) != len(baseTables) {
 			return PersistedDDLEvent{}, cerror.ErrTiDBUnexpectedJobMeta.GenWithStack(
-				"batch CREATE query count %d does not match table count %d", len(stmts), len(event.MultipleTableInfos))
+				"batch CREATE query count %d does not match table count %d", len(stmts), len(baseTables))
 		}
 		event.OriginalQueries = make([]string, 0, len(stmts))
 		queries := make([]string, 0, len(stmts))
@@ -1518,16 +1543,23 @@ func updateDDLHistoryForTableTriggerOnlyDDL(args updateDDLHistoryFuncArgs) []uin
 	return args.tableTriggerDDLHistory
 }
 
+func (args *updateDDLHistoryFuncArgs) appendPhysicalTableHistory(tableID int64) {
+	if args.tableMap[tableID].NonPhysical {
+		return
+	}
+	if partitions, ok := args.partitionMap[tableID]; ok {
+		for id := range partitions {
+			args.appendTablesDDLHistory(args.ddlEvent.FinishedTs, id)
+		}
+	} else {
+		args.appendTablesDDLHistory(args.ddlEvent.FinishedTs, tableID)
+	}
+}
+
 func updateDDLHistoryForSchemaDDL(args updateDDLHistoryFuncArgs) []uint64 {
 	args.appendTableTriggerDDLHistory(args.ddlEvent.FinishedTs)
 	for tableID := range args.databaseMap[args.ddlEvent.SchemaID].Tables {
-		if partitionInfo, ok := args.partitionMap[tableID]; ok {
-			for partitionID := range partitionInfo {
-				args.appendTablesDDLHistory(args.ddlEvent.FinishedTs, partitionID)
-			}
-		} else {
-			args.appendTablesDDLHistory(args.ddlEvent.FinishedTs, tableID)
-		}
+		args.appendPhysicalTableHistory(tableID)
 	}
 	return args.tableTriggerDDLHistory
 }
@@ -1637,13 +1669,7 @@ func updateDDLHistoryForDropPartition(args updateDDLHistoryFuncArgs) []uint64 {
 func updateDDLHistoryForCreateView(args updateDDLHistoryFuncArgs) []uint64 {
 	args.appendTableTriggerDDLHistory(args.ddlEvent.FinishedTs)
 	for tableID := range args.tableMap {
-		if partitionInfo, ok := args.partitionMap[tableID]; ok {
-			for id := range partitionInfo {
-				args.appendTablesDDLHistory(args.ddlEvent.FinishedTs, id)
-			}
-		} else {
-			args.appendTablesDDLHistory(args.ddlEvent.FinishedTs, tableID)
-		}
+		args.appendPhysicalTableHistory(tableID)
 	}
 	return args.tableTriggerDDLHistory
 }
@@ -1666,32 +1692,12 @@ func updateDDLHistoryForExchangeTablePartition(args updateDDLHistoryFuncArgs) []
 	return args.tableTriggerDDLHistory
 }
 
-func updateDDLHistoryForRenameTables(args updateDDLHistoryFuncArgs) []uint64 {
+func updateDDLHistoryForMultipleTables(args updateDDLHistoryFuncArgs) []uint64 {
 	args.appendTableTriggerDDLHistory(args.ddlEvent.FinishedTs)
-	// it won't be send to table dispatchers, just for build version store
-	for _, info := range args.ddlEvent.MultipleTableInfos {
-		if info.ID == InvalidTableID || info.IsView() {
-			continue
-		}
-		if isPartitionTable(info) {
-			args.appendTablesDDLHistory(args.ddlEvent.FinishedTs, getAllPartitionIDs(info)...)
-		} else {
-			args.appendTablesDDLHistory(args.ddlEvent.FinishedTs, info.ID)
-		}
-	}
-	return args.tableTriggerDDLHistory
-}
-
-func updateDDLHistoryForCreateTables(args updateDDLHistoryFuncArgs) []uint64 {
-	args.appendTableTriggerDDLHistory(args.ddlEvent.FinishedTs)
-	// it won't be send to table dispatchers, just for build version store
-	for _, info := range args.ddlEvent.MultipleTableInfos {
-		if isPartitionTable(info) {
-			args.appendTablesDDLHistory(args.ddlEvent.FinishedTs, getAllPartitionIDs(info)...)
-		} else {
-			args.appendTablesDDLHistory(args.ddlEvent.FinishedTs, info.ID)
-		}
-	}
+	iterateEventTablesForMultipleTables(iterateEventTablesFuncArgs{
+		event: args.ddlEvent,
+		apply: func(ids ...int64) { args.appendTablesDDLHistory(args.ddlEvent.FinishedTs, ids...) },
+	})
 	return args.tableTriggerDDLHistory
 }
 
@@ -1736,8 +1742,10 @@ func updateDDLHistoryForAlterTableTTL(args updateDDLHistoryFuncArgs) []uint64 {
 func updateFullTableInfoIgnore(args updateFullTableInfoFuncArgs) {}
 
 func updateFullTableInfoForCreateView(args updateFullTableInfoFuncArgs) {
-	// View definitions are carried by DDL events. Remove the replaced snapshot entry.
 	delete(args.tableInfoMap, args.event.ExtraTableID)
+	if info := args.event.TableInfo; info != nil {
+		args.tableInfoMap[info.ID] = info
+	}
 }
 
 func updateFullTableInfoForDropSchema(args updateFullTableInfoFuncArgs) {
@@ -1892,6 +1900,9 @@ func updateSchemaMetadataForCreateView(args updateSchemaMetadataFuncArgs) {
 	if args.event.ExtraTableID != 0 {
 		args.dropTable(args.event.SchemaID, args.event.ExtraTableID)
 	}
+	if info := args.event.TableInfo; info != nil {
+		args.addTable(args.event.SchemaID, info)
+	}
 }
 
 func updateSchemaMetadataForTruncateTable(args updateSchemaMetadataFuncArgs) {
@@ -1899,9 +1910,7 @@ func updateSchemaMetadataForTruncateTable(args updateSchemaMetadataFuncArgs) {
 	args.addTable(args.event.SchemaID, args.event.TableInfo)
 }
 
-func (args *updateSchemaMetadataFuncArgs) renameTable(schemaID int64, schemaName, oldSchemaName string, info *model.TableInfo) {
-	// Incrementally created views are absent from tableMap. Snapshot views
-	// still need their existing metadata updated.
+func (args *updateSchemaMetadataFuncArgs) renameTable(schemaID int64, schemaName string, info *model.TableInfo) {
 	table := args.tableMap[info.ID]
 	if filter.IsSysSchema(schemaName) {
 		if table != nil {
@@ -1909,10 +1918,8 @@ func (args *updateSchemaMetadataFuncArgs) renameTable(schemaID int64, schemaName
 		}
 		return
 	}
-	if info.IsView() && table == nil {
-		return
-	}
-	if table == nil && filter.IsSysSchema(oldSchemaName) {
+	if table == nil {
+		// checkRenameSources allows a missing source when moving out of a system schema.
 		args.addTable(schemaID, info)
 		return
 	}
@@ -1926,7 +1933,7 @@ func (args *updateSchemaMetadataFuncArgs) renameTable(schemaID int64, schemaName
 
 func updateSchemaMetadataForRenameTable(args updateSchemaMetadataFuncArgs) {
 	e := args.event
-	args.renameTable(e.SchemaID, e.SchemaName, e.ExtraSchemaName, e.TableInfo)
+	args.renameTable(e.SchemaID, e.SchemaName, e.TableInfo)
 }
 
 func updateSchemaMetadataForPartitions(args updateSchemaMetadataFuncArgs) {
@@ -1959,7 +1966,7 @@ func updateSchemaMetadataForRenameTables(args updateSchemaMetadataFuncArgs) {
 		if info.ID == InvalidTableID {
 			continue
 		}
-		args.renameTable(e.SchemaIDs[i], e.SchemaNames[i], e.ExtraSchemaNames[i], info)
+		args.renameTable(e.SchemaIDs[i], e.SchemaNames[i], info)
 	}
 }
 
@@ -1997,6 +2004,9 @@ func iterateEventTablesIgnore(_ iterateEventTablesFuncArgs) {}
 
 func iterateEventTablesForDropSchema(args iterateEventTablesFuncArgs) {
 	for tableID := range args.databaseMap[args.event.SchemaID].Tables {
+		if args.tableMap[tableID].NonPhysical {
+			continue
+		}
 		if partitionInfo, ok := args.partitionMap[tableID]; ok {
 			for partitionID := range partitionInfo {
 				args.apply(partitionID)
@@ -2057,24 +2067,10 @@ func iterateEventTablesForExchangeTablePartition(args iterateEventTablesFuncArgs
 	apply(targetPartitionID, event.TableID)
 }
 
-func iterateEventTablesForRenameTables(args iterateEventTablesFuncArgs) {
+func iterateEventTablesForMultipleTables(args iterateEventTablesFuncArgs) {
 	event, apply := args.event, args.apply
 	for _, info := range event.MultipleTableInfos {
 		if info.ID == InvalidTableID || info.IsView() {
-			continue
-		}
-		if isPartitionTable(info) {
-			apply(getAllPartitionIDs(info)...)
-		} else {
-			apply(info.ID)
-		}
-	}
-}
-
-func iterateEventTablesForCreateTables(args iterateEventTablesFuncArgs) {
-	event, apply := args.event, args.apply
-	for _, info := range event.MultipleTableInfos {
-		if info.IsView() {
 			continue
 		}
 		if isPartitionTable(info) {
@@ -3444,10 +3440,11 @@ func buildDDLEventForCreateTables(rawEvent *PersistedDDLEvent, tableFilter filte
 		InfluenceType: commonEvent.InfluenceTypeNormal,
 		TableIDs:      []int64{common.DDLSpanTableID},
 	}
+	baseTables := rawEvent.createdBaseTables()
 	physicalTableCount := 0
 	logicalTableCount := 0
 	allFiltered := true
-	for _, info := range rawEvent.MultipleTableInfos {
+	for _, info := range baseTables {
 		if info.Mode == model.TableModeRestore {
 			continue
 		}
@@ -3470,10 +3467,10 @@ func buildDDLEventForCreateTables(rawEvent *PersistedDDLEvent, tableFilter filte
 	if err != nil {
 		log.Panic("split queries failed", zap.Error(err))
 	}
-	if len(querys) != len(rawEvent.MultipleTableInfos) {
+	if len(querys) != len(baseTables) {
 		log.Panic("query count not match table count",
 			zap.Int("queryCount", len(querys)),
-			zap.Int("tableCount", len(rawEvent.MultipleTableInfos)),
+			zap.Int("tableCount", len(baseTables)),
 			zap.String("query", rawEvent.Query))
 	}
 	if len(rawEvent.OriginalQueries) > 0 && len(rawEvent.OriginalQueries) != len(querys) {
@@ -3484,7 +3481,7 @@ func buildDDLEventForCreateTables(rawEvent *PersistedDDLEvent, tableFilter filte
 	addName := make([]commonEvent.SchemaTableName, 0, logicalTableCount)
 	resultQuerys := make([]string, 0, logicalTableCount)
 	tableInfos := make([]*common.TableInfo, 0, logicalTableCount)
-	for i, info := range rawEvent.MultipleTableInfos {
+	for i, info := range baseTables {
 		if info.Mode == model.TableModeRestore {
 			continue
 		}
